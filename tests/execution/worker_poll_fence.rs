@@ -1,9 +1,9 @@
 //! A held workflow or activity poll belongs to the registration it started
-//! under (`WorkerPollFence`), as recorded against published 2.11.1: a
-//! re-registration or a heartbeat ends it with `stale_worker_registration`,
-//! leasing nothing, and the worker's next poll leases the work. A worker that
-//! reports its process keeps its poll across a heartbeat from the same
-//! process. A workflow task claim whose owner has gone stale is refused
+//! under (`WorkerPollFence`): a re-registration ends it with
+//! `stale_worker_registration`, leasing nothing, and the worker's next poll
+//! leases the work. The worker's own heartbeat keeps it, whether or not the
+//! worker reports its process (Server #2034; published 2.11.1 ended the poll
+//! of a worker that didn't). A workflow task claim whose owner has gone stale is refused
 //! `stale_worker_registration` and recovered by the next poll on its queue.
 use super::*;
 use std::time::Duration;
@@ -95,21 +95,15 @@ async fn held_workflow_polls_end_when_the_registration_changes() {
     start_on(&app, "fence-control").await;
     assert_eq!(outcome(&answer(poll).await, "fence-control"), leased());
 
-    // A heartbeat, or a same-ID re-registration with the same queue and
-    // types: stale, and the next poll leases the work.
-    for (worker, change) in [("fence-heartbeat", "heartbeat"), ("fence-replaced", "register")] {
-        register_on_own_queue(&app, worker, None).await;
-        let poll = held(&app, worker, "workflow").await;
-        if change == "heartbeat" {
-            heartbeat(&app, worker, None).await;
-        } else {
-            let (status, body) = request(&app, "POST", "/api/worker/register", registration(worker, None)).await;
-            assert_eq!(status, StatusCode::CREATED, "{body}");
-        }
-        start_on(&app, worker).await;
-        assert_eq!(outcome(&answer(poll).await, worker), stale(), "{change}");
-        assert_eq!(outcome(&poll_now(&app, worker, "workflow").await, worker), leased(), "{change}");
-    }
+    // A same-ID re-registration with the same queue and types: stale, and the
+    // next poll leases the work.
+    register_on_own_queue(&app, "fence-replaced", None).await;
+    let poll = held(&app, "fence-replaced", "workflow").await;
+    let (status, body) = request(&app, "POST", "/api/worker/register", registration("fence-replaced", None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    start_on(&app, "fence-replaced").await;
+    assert_eq!(outcome(&answer(poll).await, "fence-replaced"), stale());
+    assert_eq!(outcome(&poll_now(&app, "fence-replaced", "workflow").await, "fence-replaced"), leased());
 
     // A worker that reports its process keeps the poll across its own
     // heartbeat and loses it to a new process.
@@ -124,6 +118,50 @@ async fn held_workflow_polls_end_when_the_registration_changes() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     start_on(&app, "fence-new-process").await;
     assert_eq!(outcome(&answer(poll).await, "fence-new-process"), stale(), "new process");
+}
+
+// Server #2034: a heartbeat keeps the registration, so it keeps the poll. The
+// TypeScript SDK reports no process, and registers again when its poll is
+// answered stale, which put the activities it was running back in the queue.
+#[tokio::test]
+async fn a_heartbeat_keeps_the_workers_own_held_polls() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for (case, registered, beat) in [("silent", None, None), ("same", Some("t0"), Some("t0")),
+        ("reports-later", None, Some("t0")), ("stops-reporting", Some("t0"), None)] {
+        for kind in ["workflow", "activity"] {
+            let worker = format!("beat-{case}-{kind}");
+            register_on_own_queue(&app, &worker, registered).await;
+            let poll = held(&app, &worker, kind).await;
+            heartbeat(&app, &worker, beat).await;
+            if kind == "workflow" {
+                start_on(&app, &worker).await;
+            } else {
+                schedule_activity(&app, &worker).await;
+            }
+            assert_eq!(outcome(&answer(poll).await, &worker), leased(), "{worker}");
+        }
+    }
+    // Another process heartbeating under the same worker ID is a conflict.
+    register_on_own_queue(&app, "beat-other", Some("t0")).await;
+    let poll = held(&app, "beat-other", "workflow").await;
+    heartbeat(&app, "beat-other", Some("t1")).await;
+    start_on(&app, "beat-other").await;
+    assert_eq!(outcome(&answer(poll).await, "beat-other"), stale());
+}
+
+// A registration without a token, kept by a takeover from PHP, has only PHP's
+// checks: its held poll still ends at a heartbeat.
+#[tokio::test]
+async fn a_heartbeat_ends_a_held_poll_only_without_a_registration_token() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register_on_own_queue(&app, "tokenless", None).await;
+    database.execute("DELETE FROM dw_worker_registration_incarnations WHERE worker_id='tokenless'").await;
+    let poll = held(&app, "tokenless", "workflow").await;
+    heartbeat(&app, "tokenless", None).await;
+    start_on(&app, "tokenless").await;
+    assert_eq!(outcome(&answer(poll).await, "tokenless"), stale());
 }
 
 #[tokio::test]
@@ -192,10 +230,10 @@ async fn a_silent_registration_is_answered_stale_at_admission() {
     assert_eq!((status, outcome(&body, "silent")), (StatusCode::OK, leased()), "{body}");
 }
 
-// A held query poll fenced off by a heartbeat ends empty, as published
-// 2.11.1's `performPoll` answers, and the next poll leases the query.
+// A held query poll outlives its worker's heartbeat and leases the query
+// (Server #2034).
 #[tokio::test]
-async fn a_held_query_poll_ends_empty_when_the_worker_heartbeats() {
+async fn a_held_query_poll_outlives_the_workers_heartbeat() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     query_worker(&app, "query-fence").await;
@@ -217,11 +255,8 @@ async fn a_held_query_poll_ends_empty_when_the_worker_heartbeats() {
         let path = format!("/api/workflows/query-fence-run/runs/{}/query/state", started["run_id"].as_str().unwrap());
         tokio::spawn(async move { request(&app, "POST", &path, json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await })
     };
-    let (status, ended) = held.await.unwrap();
-    assert_eq!((status, ended["poll_status"].clone(), ended["task"].clone()), (StatusCode::OK, json!("empty"), Value::Null), "{ended}");
-    let (status, next) = request(&app, "POST", "/api/worker/query-tasks/poll",
-        json!({"worker_id":"query-fence","task_queue":"test","timeout_seconds":2})).await;
-    assert_eq!((status, next["task"]["query_name"].clone()), (StatusCode::OK, json!("state")), "{next}");
+    let (status, answered) = held.await.unwrap();
+    assert_eq!((status, answered["task"]["query_name"].clone()), (StatusCode::OK, json!("state")), "{answered}");
     query.abort();
 }
 

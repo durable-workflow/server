@@ -466,6 +466,11 @@ Without heartbeats the registration goes stale after a few missed intervals.
 Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
 until the worker registers again.
 
+A heartbeat doesn't end the worker's own held polls. Registering the same
+`worker_id` again does: the earlier registration's polls return
+`stale_worker_registration`. So does a heartbeat that reports a different
+process in `process_metrics`.
+
 When a worker re-registers the same active `worker_id`, any advertised
 workflow type must keep the same `workflow_definition_fingerprints` value. A
 changed fingerprint is rejected with `workflow_definition_changed`; restart

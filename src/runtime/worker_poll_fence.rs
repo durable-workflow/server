@@ -8,24 +8,25 @@
 //!
 //! A snapshot is the routing revision (queue, build ID, workflow and
 //! activity types, definition fingerprints, command contracts and
-//! capabilities and the parallel group policy descriptor), the process
-//! identity a worker reports (host, process ID, process start), and the
-//! registration's update and heartbeat times. A
-//! worker that reports its process is matched by that identity; one that
-//! does not, by those times, which PHP keeps in whole seconds, so a heartbeat
-//! ends its held poll. A registration that is not active or has not
-//! heartbeated within the stale window is never current.
+//! capabilities and the parallel group policy descriptor), the
+//! registration's incarnation token, and the process identity a worker
+//! reports (host, process ID, process start). A registration that is not
+//! active or has not heartbeated within the stale window is never current.
 //!
-//! Native is stricter than published PHP in one place. Every registration
-//! native accepts rotates a unique incarnation token, and a heartbeat keeps
-//! it; a snapshot whose token is no longer the active one is never current,
-//! on top of PHP's checks. PHP's heuristic alone leaves an old poll current
-//! when its replacement registers in the same stored second without process
-//! metadata, or reports the same process metadata (Server #749). Fixtures
-//! never take either path, since every PHP replacement they record lands in
-//! a later second with different metadata. A registration without a token,
-//! such as one kept by a takeover from PHP, keeps that absence, so only the
-//! heuristic applies to it.
+//! Every registration native accepts rotates the token, and a heartbeat
+//! keeps it, so the token says whether the registration was replaced. Two
+//! processes that both report an identity under one token still differ when
+//! those identities do.
+//!
+//! Published PHP has no token and compares the update and heartbeat times of
+//! a worker that reports no process. Native did so too until Server #2034:
+//! a worker's own heartbeat then ended its held poll as stale, and a worker
+//! that answers this by registering again lost the activities it was
+//! running. A registration without a token, such as one kept by a takeover
+//! from PHP, still has only PHP's checks, times included (kept in whole
+//! seconds). PHP's heuristic alone also leaves an old poll current when its
+//! replacement registers in the same stored second without process metadata,
+//! or reports the same process metadata (Server #749).
 use super::backend::Backend;
 use super::{Result, store::now};
 use serde_json::{Value, json};
@@ -193,10 +194,15 @@ impl WorkerPollFence {
             return Ok(false);
         }
         // A re-registration native accepted rotates the incarnation, which
-        // ends the snapshot whatever its metadata and timing; PHP's checks
-        // below still apply on top.
+        // ends the snapshot whatever its metadata and timing.
         if current.incarnation != self.incarnation {
             return Ok(false);
+        }
+        if self.incarnation.is_some() {
+            // The registration is the same one. A heartbeat moves its times
+            // and may report a process it hadn't, neither of which replaces
+            // it (Server #2034); another process's heartbeat does.
+            return Ok(self.process.is_empty() || current.process.is_empty() || current.process == self.process);
         }
         if !self.process.is_empty() || !current.process.is_empty() {
             return Ok(current.process == self.process);
