@@ -385,6 +385,50 @@ async fn a_condition_that_lost_its_evaluation_or_replay_is_found_by_a_pass() {
     database.remove().await;
 }
 
+/// The embedded engine runs an update's handler and the workflow in one task.
+/// In a run imported from it, the workflow has already acted on that update.
+#[tokio::test]
+async fn an_update_whose_task_also_ran_the_workflow_leaves_no_wake_up_to_find() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    condition_worker(&app, false).await;
+    // The update leads to the next condition, or meets the one it waits for.
+    for met in [false, true] {
+        let workflow = format!("imported-{met}");
+        let run = start(&app, &workflow).await;
+        let first = cooperative_poll(&app, "workflow").await;
+        call(&app, &first, "complete", json!({"commands":[condition(false)]})).await;
+        let update = send_update(&app, &workflow).await;
+        let handler = cooperative_poll(&app, "workflow").await;
+        assert_eq!(handler["workflow_update_id"], update, "{handler}");
+        call(&app, &handler, "complete", json!({"commands":settle_update(&update, false)})).await;
+        let mut turn = cooperative_poll(&app, "workflow").await;
+        if met {
+            call(&app, &turn, "complete", json!({"commands":[condition(false)]})).await;
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/go"), json!([])).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            turn = cooperative_poll(&app, "workflow").await;
+            call(&app, &turn, "complete", json!({"commands":[{"type":"start_timer","delay_seconds":3600}]})).await;
+        } else {
+            let mut next = condition(false);
+            next["condition_key"] = json!("next");
+            next["condition_wait_occurrence_id"] = json!("python:condition-wait:1");
+            call(&app, &turn, "complete", json!({"commands":[next]})).await;
+        }
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        assert_eq!(count(&history, "ConditionWaitSatisfied"), usize::from(met), "{history}");
+        // Every turn since the update becomes an update's task, as in an export.
+        database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET payload='{{\"resume_source_kind\":\"workflow_update\"}}' \
+            WHERE task_type='workflow' AND workflow_run_id='{}' AND id<>'{}'", run["run_id"].as_str().unwrap(), first["task_id"].as_str().unwrap()))).await;
+    }
+    let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+    assert_eq!((status, &report["repaired_missing_tasks"]), (StatusCode::OK, &json!(0)), "{report}");
+    assert!(cooperative_poll(&app, "workflow").await.is_null());
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// The workflow's own turn, which comes before the update's.
 async fn own_turn(app: &Router) -> Value {
     let task = cooperative_poll(app, "workflow").await;

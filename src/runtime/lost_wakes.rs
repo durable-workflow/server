@@ -145,10 +145,14 @@ store_methods! {
             let kind = DB::string(row, "event_type")?;
             let payload = DB::document_row(row, "payload")?;
             let own = DB::optional_string(row, "workflow_task_id")?.as_deref() == Some(last_turn);
+            // The embedded engine ran the workflow in the update's own task, so
+            // an imported run can have taken its turn there.
+            let recorded_by_task = DB::optional_string(row, "workflow_task_id")?.is_some();
             let lost = match kind.as_str() {
-                "UpdateApplied" => Self::waits(tx, run_id).await?.latest_open_condition().is_some(),
+                "UpdateApplied" => Self::waits(tx, run_id).await?.latest_open_condition().is_some()
+                    && !Self::condition_opened_after(tx, run_id, &DB::string(row, "id")?).await?,
                 // A turn that only confirmed its condition ends there.
-                "ConditionWaitSatisfied" if own => Self::ends_history(tx, run_id, &DB::string(row, "id")?).await?,
+                "ConditionWaitSatisfied" if recorded_by_task => Self::ends_history(tx, run_id, &DB::string(row, "id")?).await?,
                 _ if own => false,
                 "SelectionResolved" | "ConditionWaitSatisfied" => true,
                 _ => {
@@ -169,6 +173,15 @@ store_methods! {
             }
         }
         Ok(false)
+    }
+
+    /// Whether the workflow opened a condition after the event, and so
+    /// evaluated it with what the event changed.
+    async fn condition_opened_after(tx: &mut Transaction<'_, DB>, run_id: &str, event_id: &str) -> Result<bool> {
+        let latest = Self::query("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ConditionWaitOpened' \
+            AND sequence>(SELECT sequence FROM workflow_history_events WHERE id=$2) ORDER BY sequence DESC LIMIT 1")
+            .bind(run_id).bind(event_id).fetch_optional(&mut **tx).await?;
+        Ok(latest.is_some())
     }
 
     /// Whether the workflow recorded no step after the event.
