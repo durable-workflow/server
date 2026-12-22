@@ -209,6 +209,10 @@ store_methods! {
             (attempt, expires, activity_deadlines::deadlines_view::<DB>(&activity, Some(deadlines))?)
         };
         tx.commit().await?;
+        // The grant's `deadlines` is always an object, which released SDKs
+        // require. Native gives each activity it schedules an attempt
+        // timeout; one imported without timeouts has none (Server #2037).
+        let deadlines = if deadlines.is_null() { json!({}) } else { deadlines };
         Ok(json!({"task_id":task_id,"activity_attempt_id":request.attempt_id,"lease_owner":request.owner,
             "attempt_number":attempt,"outcome":"admitted","lease_expires_at":super::cooperative::timestamp(expires),
             "deadlines":deadlines}))

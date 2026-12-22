@@ -865,7 +865,7 @@ where
                 "contract": parameters,
                 "require_build_match": build.is_some() || super::query_route::declares_queries(&started),
                 "build": build,
-                "fingerprint": super::query_route::trimmed(started["workflow_definition_fingerprint"].as_str()),
+                "fingerprint": super::definition_routing::worker_fingerprint(&started),
             });
         }
         // `WorkflowQueryTaskBroker`: the task keeps the request's command

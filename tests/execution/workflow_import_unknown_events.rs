@@ -1,9 +1,7 @@
 //! Server #1910: an embedded v2 import refuses a bundle holding an event type
 //! the Server does not carry, instead of dropping the event as Workflow
-//! does. Of the two Workflow types native never records, an
-//! `ActivityOutcomeRejected` audit imports unchanged in any run, and a
-//! `ServiceOperationScheduled` only in a closed run, because native never
-//! runs a call scheduled before the import. Each test runs on the selected
+//! does. The two Workflow types native never records, `ActivityOutcomeRejected`
+//! and `ServiceOperationScheduled`, import unchanged in a closed run only. Each test runs on the selected
 //! execution backend (SQLite, PostgreSQL or MySQL).
 use super::workflow_import_fences::{CREATED_AT, bundle, fresh_id, import, refused, run_of};
 use super::*;
@@ -120,23 +118,12 @@ async fn a_scheduled_service_operation_imports_only_in_a_closed_run() {
 async fn an_activity_outcome_rejection_is_carried_unchanged() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
-    for (template, instance, sequence) in [("terminated", "wi-rejection-closed", 5), ("running", "wi-rejection-live", 3)] {
-        let document = with_events(template, instance, &[(json!("ActivityOutcomeRejected"), outcome_rejection())]);
-        let history = imported_history(&app, &document).await;
-        contiguous(&history);
-        assert_eq!(stored(&history, "ActivityOutcomeRejected"), [(sequence, outcome_rejection())], "{history:?}");
-    }
+    let closed = with_events("terminated", "wi-rejection-closed", &[(json!("ActivityOutcomeRejected"), outcome_rejection())]);
+    let history = imported_history(&app, &closed).await;
+    contiguous(&history);
+    assert_eq!(stored(&history, "ActivityOutcomeRejected"), [(5, outcome_rejection())], "{history:?}");
 
-    // The live run's worker replays the audit with the rest of its history.
-    let (status, body) = request(&app, "POST", "/api/worker/register", json!({"worker_id":"importer","task_queue":"q-src",
-        "runtime":"php","supported_workflow_types":["parity.import"],"supported_activity_types":[]})).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let (status, body) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
-        json!({"worker_id":"importer","task_queue":"q-src","timeout_seconds":0})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let task = &body["task"];
-    assert_eq!(task["workflow_id"], "wi-rejection-live", "{body}");
-    let kinds: Vec<&str> = task["history_events"].as_array().unwrap().iter()
-        .map(|event| event["event_type"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["StartAccepted", "WorkflowStarted", "ActivityOutcomeRejected"], "{body}");
+    // No open run with the audit has been shown to finish (Server #2037).
+    let open = with_events("running", "wi-rejection-live", &[(json!("ActivityOutcomeRejected"), outcome_rejection())]);
+    refused_without_rows(&app, &open, "open_run.history_unproven", "\"ActivityOutcomeRejected\"").await;
 }

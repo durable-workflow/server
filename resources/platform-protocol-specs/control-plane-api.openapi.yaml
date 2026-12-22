@@ -435,9 +435,15 @@ paths:
     post:
       tags: [workflows]
       operationId: importEmbeddedV2WorkflowHistory
+      description: >
+        Native administrators can import a closed run, or an open run in a
+        state this server has been shown to continue. Other open runs are
+        refused with a rule that names the state. With dry_run true, or for a
+        run that is already imported, nothing is written.
       parameters: [{ $ref: "#/components/parameters/ControlPlaneVersionHeader" }]
       requestBody: { $ref: "#/components/requestBodies/JsonObject" }
       responses:
+        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
         "422": { $ref: "#/components/responses/ImportRefusal" }

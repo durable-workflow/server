@@ -403,13 +403,22 @@ pub(super) fn child_metadata(path: Option<Value>) -> Result<Value> {
     path_metadata(path, "child")
 }
 
+/// A stored `parallel_group_path`. An empty list is no group: Workflow
+/// exports one for an ordinary activity and an import keeps it (Server #2037).
+pub(super) fn stored_path<DB: Backend>(row: &DB::Row) -> Result<Option<Value>> {
+    Ok(DB::optional_document_row(row, "parallel_group_path")?.filter(|path| !ungrouped(path)))
+}
+
+fn ungrouped(path: &Value) -> bool {
+    path.as_array().is_some_and(Vec::is_empty)
+}
+
 fn path_metadata(path: Option<Value>, kind: &str) -> Result<Value> {
-    let Some(path) = path else {
+    let Some(path) = path.filter(|path| !ungrouped(path)) else {
         return Ok(json!({}));
     };
     let leaf = path
         .as_array()
-        .filter(|path| !path.is_empty())
         .and_then(|path| path.last())
         .ok_or_else(unqualified)?;
     let mut value = leaf.clone();

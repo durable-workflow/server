@@ -256,7 +256,7 @@ store_methods! {
         if Self::cancellation_request(run)?.is_some() {
             return Ok(Some("cancellation_requested"));
         }
-        if DB::optional_document_row(activity, "parallel_group_path")?.is_some() {
+        if super::selections::stored_path::<DB>(activity)?.is_some() {
             return Ok(Some("parallel_group"));
         }
         let last = DB::number(run, "last_history_sequence")?;

@@ -346,7 +346,7 @@ store_methods! {
             Some("standalone_activity")
         } else if Self::cancellation_request(&run)?.is_some() {
             Some("cancellation_requested")
-        } else if DB::optional_document_row(&activity, "parallel_group_path")?.is_some() {
+        } else if super::selections::stored_path::<DB>(&activity)?.is_some() {
             Some("parallel_group")
         } else if pending > 0 {
             Some("pending_workflow_task")

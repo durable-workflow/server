@@ -515,6 +515,8 @@ mod worker_sessions;
 mod workflow_import_fences;
 #[path = "execution/workflow_import_live_run.rs"]
 mod workflow_import_live_run;
+#[path = "execution/workflow_import_open_runs.rs"]
+mod workflow_import_open_runs;
 #[path = "execution/workflow_import_unknown_events.rs"]
 mod workflow_import_unknown_events;
 

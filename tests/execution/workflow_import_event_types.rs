@@ -273,8 +273,9 @@ async fn a_selection_candidate_recorded_before_the_move_wins_after_it() {
 
 /// An embedded application's live run whose external signal request has no
 /// outcome yet: native would never deliver it, so the import waits for the
-/// outcome. A closed run, or one with the outcome, imports with its events,
-/// and a request's arguments must use a codec native replays.
+/// outcome. A run still open after the outcome is refused too, until one is
+/// shown to finish (Server #2037). A closed run imports with its events, and a
+/// request's arguments must use a codec native replays.
 #[tokio::test]
 async fn an_embedded_run_imports_its_external_signals_once_each_has_an_outcome() {
     let database = TestDatabase::new().await;
@@ -302,6 +303,7 @@ async fn an_embedded_run_imports_its_external_signals_once_each_has_an_outcome()
     for (instance, outcome, codec, rule, text) in [
         ("wi-external-pending", false, "avro", "history_events.external_signal_unresolved", "requests an external signal"),
         ("wi-external-json", true, "json", "payload_codec.unsupported", ".payload.payload_codec"),
+        ("wi-external-resolved", true, "avro", "open_run.history_unproven", "\"ExternalSignalRequested\", \"ExternalSignalFailed\""),
     ] {
         let document = with_events("running", instance, outcome, codec);
         let (status, report) = workflow_import_fences::import(&app, "default", &document).await;
@@ -310,7 +312,7 @@ async fn an_embedded_run_imports_its_external_signals_once_each_has_an_outcome()
     }
 
     for (template, instance, outcome, kinds) in [
-        ("running", "wi-external-resolved", true, vec!["ChildWorkflowAwaited", "ExternalSignalRequested", "ExternalSignalFailed"]),
+        ("terminated", "wi-external-closed-resolved", true, vec!["ChildWorkflowAwaited", "ExternalSignalRequested", "ExternalSignalFailed"]),
         ("terminated", "wi-external-closed", false, vec!["ChildWorkflowAwaited", "ExternalSignalRequested"]),
     ] {
         let document = with_events(template, instance, outcome, "avro");

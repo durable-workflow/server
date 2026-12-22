@@ -346,7 +346,7 @@ where
         let sqlite = DB::NAME == "SQLite";
         let mut statement = Statement::new(DB::NAME == "MySQL");
         statement.push(if sqlite { "WITH runs AS (SELECT " } else { "SELECT " });
-        statement.push("r.id,r.workflow_instance_id,r.workflow_type,r.queue,r.status,r.compatibility,r.started_at,r.closed_at,COALESCE(r.business_key,i.business_key) AS business_key");
+        statement.push("r.id,r.workflow_instance_id,r.workflow_type,r.queue,r.status,r.compatibility,r.started_at,r.closed_at,r.import_source,r.import_id,COALESCE(r.business_key,i.business_key) AS business_key");
         // An open run can carry timeout cleanup only through a cancellation
         // request or an import (`cleanup_candidates!`).
         statement.push(",CASE WHEN r.cancellation_request_command_id IS NOT NULL OR r.import_source IS NOT NULL THEN 1 ELSE 0 END AS _dw_cleanup_open");
@@ -648,6 +648,7 @@ where
             if let Some(cleanup) = timeout_cleanup.remove(&run_id) {
                 workflow[super::timeout_cleanup::STARTED_KEY] = cleanup;
             }
+            workflow.as_object_mut().expect("run entry").extend(super::workflow_import::provenance::<DB>(row)?);
             workflows.push(workflow);
         }
         let next =

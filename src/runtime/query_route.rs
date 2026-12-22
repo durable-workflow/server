@@ -111,7 +111,7 @@ pub(super) fn route(
             [active, query.len(), typed.len(), 0],
         );
     }
-    let recorded = trimmed(started["workflow_definition_fingerprint"].as_str());
+    let recorded = super::definition_routing::worker_fingerprint(started);
     let compatible = built
         .iter()
         .filter(|worker| match recorded {
@@ -174,12 +174,16 @@ mod tests {
 
     #[test]
     fn recorded_fingerprints_must_match() {
-        let started = json!({"workflow_definition_fingerprint":"sha256:a"});
+        let started = json!({"workflow_definition_fingerprint":"sha256:a","workflow_definition_fingerprint_source":"worker"});
         let matching = worker(&["query_tasks"], &["echo"], Some("b1"), json!({"echo":" sha256:a "}));
         let stale = worker(&["query_tasks"], &["echo"], Some("b1"), json!({"echo":"sha256:b"}));
         assert!(route("q", Some("echo"), None, &started, &[matching]).servable);
         let refused = route("q", Some("echo"), None, &started, &[stale]);
         assert!(refused.message.unwrap().ends_with("recorded workflow definition fingerprint."));
+        // An embedded application's own fingerprint pins no worker (Server #2037).
+        let imported = json!({"workflow_definition_fingerprint":"sha256:embedded"});
+        let other = worker(&["query_tasks"], &["echo"], Some("b1"), json!({"echo":"sha256:b"}));
+        assert!(route("q", Some("echo"), None, &imported, &[other]).servable);
         // Without declared queries an unversioned run accepts any build.
         assert!(route("q", Some("echo"), None, &json!({}), &[worker(&["query_tasks"], &["echo"], Some("b9"), json!({}))]).servable);
     }
