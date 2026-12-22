@@ -71,6 +71,69 @@ upgrades.
 The [Helm chart](../k8s/helm/durable-workflow/README.md#read-only-root-filesystems)
 configures the tested mounts for its standard deployments.
 
+### Official Image + MySQL or PostgreSQL
+
+Use this path to run the image against a MySQL or PostgreSQL database that you
+run yourself. The database user needs no special rights. The Server waits until
+the database accepts connections, and creates its tables on the first start.
+
+With MySQL:
+
+<!-- first-start:mysql -->
+```bash
+docker network create durable-workflow
+docker run -d --name durable-workflow-mysql --network durable-workflow \
+  -v durable-workflow-mysql:/var/lib/mysql \
+  -e MYSQL_DATABASE=durable_workflow \
+  -e MYSQL_USER=workflow \
+  -e MYSQL_PASSWORD=choose-a-password \
+  -e MYSQL_RANDOM_ROOT_PASSWORD=yes \
+  mysql:8.4
+docker run -d --name durable-workflow-server --network durable-workflow \
+  -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token \
+  -e DB_CONNECTION=mysql \
+  -e DB_HOST=durable-workflow-mysql \
+  -e DB_DATABASE=durable_workflow \
+  -e DB_USERNAME=workflow \
+  -e DB_PASSWORD=choose-a-password \
+  "$DW_SERVER_IMAGE"
+```
+<!-- /first-start:mysql -->
+
+With PostgreSQL:
+
+<!-- first-start:postgres -->
+```bash
+docker network create durable-workflow
+docker run -d --name durable-workflow-postgres --network durable-workflow \
+  -v durable-workflow-postgres:/var/lib/postgresql \
+  -e POSTGRES_DB=durable_workflow \
+  -e POSTGRES_USER=workflow \
+  -e POSTGRES_PASSWORD=choose-a-password \
+  postgres:18
+docker run -d --name durable-workflow-server --network durable-workflow \
+  -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token \
+  -e DB_CONNECTION=pgsql \
+  -e DB_HOST=durable-workflow-postgres \
+  -e DB_DATABASE=durable_workflow \
+  -e DB_USERNAME=workflow \
+  -e DB_PASSWORD=choose-a-password \
+  "$DW_SERVER_IMAGE"
+```
+<!-- /first-start:postgres -->
+
+If the Server doesn't start, `docker logs durable-workflow-server` says what is
+wrong and what to do.
+
+**A warning about triggers on MySQL.** On MySQL with binary logging, which is
+its default, an ordinary user may not create triggers. The Server works without
+them and logs one line about it. They only make large groups of child workflows
+faster. To add them, start MySQL with `--log-bin-trust-function-creators=1` and
+restart the Server, or let an administrator run the output of
+[`schema-checkpoint-ddl`](native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb).
+
 ### Official Image + Compose
 
 Use this path when you want a source-free stack: the native server backed by
@@ -255,8 +318,10 @@ PostgreSQL database, with independently scaled external SDK workers. Each
 replica runs the API and its maintenance (timers, schedules, repair and
 retention) in one process and coordinates through the database, so the shape
 has no Redis, queue worker, scheduler or bootstrap process. Prepare the schema
-once before the replicas start: `schema-bootstrap`, plus the staged checkpoint
-DDL on MySQL when the application account cannot create it. Route the load
+once before the replicas start with `schema-bootstrap`. On MySQL, its report says
+when the application account may not create the
+[triggers for large groups of children](native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb).
+The Server works without them. Route the load
 balancer on `/api/ready`; sticky sessions are not required.
 
 Replacing replicas one at a time is supported between patch releases of one
@@ -2963,6 +3028,8 @@ DW_WATERLINE_ENABLED=true
 DW_WATERLINE_PATH=/waterline
 ```
 
+While it is off, `/waterline/` answers 404 and names this setting.
+
 Then open `https://<server>/waterline/` and sign in with a Server token. The
 published `durableworkflow/server` images include the UI. A
 Server built from source without it refuses to start when
@@ -3362,8 +3429,9 @@ caps, so `DW_POLLING_CACHE_PATH` is not needed.
 Across Compose, plain Docker, and Kubernetes, the supported bootstrap contract
 is the same: on MySQL, MariaDB or PostgreSQL, run the image's
 `schema-bootstrap` command once before starting the API replicas (SQLite
-creates its schema on first start). A replica never creates or upgrades its
-schema on start. `/api/health` is a liveness check; `/api/ready` is the
+creates its schema on first start). A single Server also creates it itself when
+it starts on an empty database. A replica never upgrades an existing schema on
+start. `/api/health` is a liveness check; `/api/ready` is the
 readiness check to gate workers and load balancers. It checks the database,
 the native schema and the in-process maintenance loop.
 

@@ -3,7 +3,7 @@
 use super::{Result, refuse};
 
 #[path = "mysql_checkpoint_catalog.rs"]
-mod checkpoint_catalog;
+pub(super) mod checkpoint_catalog;
 use checkpoint_catalog::CheckpointCode;
 use axum::http::StatusCode;
 use sqlx::{
@@ -1985,6 +1985,10 @@ pub(super) async fn ensure_child_summary_checkpoints(connection: &mut MySqlConne
     ensure_child_summary_code(connection).await
 }
 
+/// Installs the checkpoint code that is missing. A database user that may not
+/// create it goes without: the triggers only make large groups of children
+/// faster (Server #2105). [`warn_missing_checkpoint_triggers`] says so. The
+/// code of an earlier version has to be replaced as a whole.
 async fn ensure_child_summary_code(connection: &mut MySqlConnection) -> Result<()> {
     let (_, installed) = physical_scope(connection).await?;
     for statement in installed.missing_ddl() {
@@ -1992,6 +1996,9 @@ async fn ensure_child_summary_code(connection: &mut MySqlConnection) -> Result<(
         // never keeps a `;` that breaks a logical restore (Server #1514).
         let statement = checkpoint_catalog::executable(&statement).to_owned();
         if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
+            if missing_right(&error).is_some() && physical_scope(connection).await?.1.usable() {
+                return Ok(());
+            }
             if child_summary_trigger_privilege_required(&error) {
                 return Err(refuse(StatusCode::CONFLICT, "native_child_checkpoint_trigger_privilege_required"));
             }
@@ -2043,6 +2050,45 @@ pub(super) async fn ensure_run_fence_index(connection: &mut MySqlConnection, fla
     connection.execute(flavor.step(run_fence_step(flavor)).expect("compiled run fence step")).await?;
     if workflow_task_table(catalog(connection).await?) != expected {
         return Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch"));
+    }
+    Ok(())
+}
+
+/// What an administrator has to change before this database user can create
+/// the checkpoint code.
+fn missing_right(error: &sqlx::Error) -> Option<&'static str> {
+    let number = error.as_database_error()?.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()?.number();
+    match number {
+        // Binary logging without SUPER or trusted function creators.
+        1419 => Some("start the database with log_bin_trust_function_creators=1"),
+        // Denied: a schema, table, routine or global privilege.
+        1044 | 1142 | 1227 | 1370 => Some("grant the database user TRIGGER, CREATE ROUTINE, ALTER ROUTINE, EXECUTE and CREATE VIEW on this database"),
+        _ => None,
+    }
+}
+
+const FEWER_TRIGGERS: &str = "Warning: this Server can't use the database triggers that make large groups of child workflows faster. \
+    Everything works without them, but each child that finishes in such a group takes longer.";
+
+/// Installs missing checkpoint triggers on a database that runs without them,
+/// now that its user may be allowed to, and otherwise logs one line that names
+/// what is missing. Never refuses a start.
+async fn warn_missing_checkpoint_triggers(connection: &mut MySqlConnection) -> Result<()> {
+    let (_, installed) = physical_scope(connection).await?;
+    for statement in installed.missing_ddl() {
+        let statement = checkpoint_catalog::executable(&statement).to_owned();
+        let Err(error) = connection.execute(AssertSqlSafe(statement)).await else { continue };
+        match missing_right(&error) {
+            Some(remedy) => eprintln!("{FEWER_TRIGGERS} To add them, {remedy} and restart the Server, \
+                or let an administrator run the output of the command schema-checkpoint-ddl."),
+            None => eprintln!("{FEWER_TRIGGERS} The next start tries again to add them. The database answered: {error}"),
+        }
+        return Ok(());
+    }
+    // Another database user installed them, and this one doesn't see them.
+    if checkpoint_catalog::installed_triggers(connection).await?.is_empty() {
+        eprintln!("{FEWER_TRIGGERS} They exist, but the database user may not see them. \
+            Grant it the TRIGGER right on this database and restart the Server.");
     }
     Ok(())
 }
@@ -2252,7 +2298,13 @@ async fn table_inventory(connection: &mut MySqlConnection) -> Result<(Vec<String
 async fn physical_scope(connection: &mut MySqlConnection) -> Result<(Vec<String>, CheckpointCode)> {
     let (tables, view) = table_inventory(connection).await?;
     let marked = tables.iter().any(|name| name == "dw_server_schema");
-    let code = checkpoint_catalog::direct(connection, marked, view, None).await?;
+    let code = match checkpoint_catalog::direct(connection, marked, view, None).await {
+        // Another database user may have installed the code. The view attests
+        // it for everybody, with that user's rights (Server #2105).
+        Err(error) if marked && view && matches!(error, super::RuntimeError::Refused { reason: "native_schema_catalog_mismatch", .. }) =>
+            checkpoint_catalog::read_only(connection).await.map_err(|_| error)?,
+        code => code?,
+    };
     Ok((tables, code))
 }
 
@@ -2457,7 +2509,8 @@ async fn history(
     Ok(Some(applied[0].1))
 }
 
-/// Export the missing, compiled checkpoint code from a fenced schema.
+/// Export the missing, compiled checkpoint code: of a database that runs
+/// without it, or of an upgrade that may not replace the earlier function.
 pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOptions) -> Result<String> {
     let mut connection = MySqlConnection::connect_with(&options(connect_options)).await?;
     configure(&mut connection).await?;
@@ -2477,7 +2530,6 @@ pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOp
     };
     let mut expected = flavor.expected()?;
     match engine.as_str() {
-        "rust-initializing" if verify_initializing(&mut tx, flavor).await? == Some(false) => {}
         super::schema_upgrade::UPGRADING_ENGINE => {
             let (previous, _) = flavor.earlier(*version).ok_or_else(refused)?;
             let ledger: Vec<(i64, bool, Vec<u8>)> =
@@ -2498,13 +2550,9 @@ pub(super) async fn child_summary_checkpoint_ddl(connect_options: MySqlConnectOp
                 expected = serde_json::from_str(&canonical(checkpoint_catalog))?;
             }
         }
-        engine if engine.starts_with(TAKEOVER_ENGINE)
-            && *version == super::upgrade::takeover::MYSQL_FINAL_STEP
-            && checksum.len() == 32 =>
-        {
-            // The initial ledger is created after the takeover's final DDL.
-            expected.retain(|(table, _)| table != "_sqlx_migrations");
-        }
+        // A Server runs on this database without the whole code (Server #2105).
+        super::schema_upgrade::DEVELOPMENT_ENGINE if installed.usable() && !installed.complete() =>
+            history(&mut tx, flavor, false, &tables).await.map(drop)?,
         _ => return Err(refused()),
     }
     // An upgrade or takeover pauses for this code before it adds the
@@ -2536,7 +2584,7 @@ pub(super) async fn verify_history(connection: &mut MySqlConnection) -> Result<(
     let flavor = Flavor::detect(connection).await?;
     let (tables, code) = physical_scope(connection).await?;
     history(connection, flavor, false, &tables).await?;
-    if !code.complete() {
+    if !code.usable() {
         return Err(checkpoint_catalog::mismatch());
     }
     Ok(())
@@ -2545,7 +2593,7 @@ pub(super) async fn verify_history(connection: &mut MySqlConnection) -> Result<(
 pub(super) async fn verify(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     let (tables, code) = physical_scope(connection).await?;
     history(connection, flavor, false, &tables).await?;
-    if !code.complete() || catalog_tables(connection, tables).await? != flavor.expected()? {
+    if !code.usable() || catalog_tables(connection, tables).await? != flavor.expected()? {
         return Err(checkpoint_catalog::mismatch());
     }
     Ok(())
@@ -2713,8 +2761,15 @@ async fn execute_checkpoint_ddl(connection: &mut MySqlConnection, statement: Str
 async fn verify_inspection(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     let (tables, view) = table_inventory(connection).await?;
     history(connection, flavor, false, &tables).await?;
-    if !view || catalog_tables(connection, tables).await? != flavor.expected()? {
+    if catalog_tables(connection, tables).await? != flavor.expected()? {
         return Err(checkpoint_catalog::mismatch());
+    }
+    if !view {
+        // No checkpoint code at all, or the first part of it.
+        return match checkpoint_catalog::direct(connection, true, false, None).await?.usable() {
+            true => Ok(()),
+            false => Err(checkpoint_catalog::mismatch()),
+        };
     }
     // The ordinary application account attests every definition directly.
     // A SELECT-only account cannot see triggers, but can read the fixed
@@ -2727,7 +2782,16 @@ async fn verify_inspection(connection: &mut MySqlConnection, flavor: Flavor) -> 
                 "SELECT DEFINER FROM information_schema.VIEWS
                  WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='dw_child_summary_catalog'")
                 .fetch_one(&mut *connection).await?;
-            if !checkpoint_catalog::direct(connection, true, true, Some(&definer)).await?.complete() {
+            if !checkpoint_catalog::direct(connection, true, true, Some(&definer)).await?.usable() {
+                return Err(checkpoint_catalog::mismatch());
+            }
+        }
+        // 1360: there is no such trigger. The database runs without it.
+        Err(error) if error.as_database_error()
+            .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+            .is_some_and(|error| error.number() == 1360) =>
+        {
+            if !checkpoint_catalog::direct(connection, true, view, None).await?.usable() {
                 return Err(checkpoint_catalog::mismatch());
             }
         }
@@ -2879,7 +2943,7 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
             // only the exact predecessor function is accepted; a resumed
             // upgrade accepts a dropped one.
             let code_matches = if from > child_summary_catalog_lookup_step(flavor) {
-                installed_code.complete()
+                installed_code.usable()
             } else if from > child_summary_checkpoint_step(flavor) {
                 installed_code.predecessor_routine && installed_code.awaiting_routine()
             } else {
@@ -3101,6 +3165,8 @@ impl MySqlStorage {
     pub(super) fn into_pool(self) -> MySqlPool {
         self.pool
     }
+    /// Opens the database for a Server and creates its tables on the first
+    /// start. Works without the checkpoint triggers.
     pub async fn open(connect_options: MySqlConnectOptions) -> Result<Self> {
         let connect_options = options(connect_options);
         let mut read = MySqlConnection::connect_with(&connect_options).await?;
@@ -3164,6 +3230,7 @@ impl MySqlStorage {
             }
             verify(&mut connection,flavor).await?;
             warn_terminated_checkpoint_triggers(&mut connection).await?;
+            warn_missing_checkpoint_triggers(&mut connection).await?;
             Ok::<_,super::RuntimeError>(())
         }.await;
         // Named locks are session scoped, including on errors/process death.
@@ -3202,6 +3269,11 @@ impl MySqlStorage {
             return Err(error);
         }
         Ok(pool)
+    }
+    /// Whether the database runs without a part of the checkpoint code that
+    /// an administrator can add from `schema-checkpoint-ddl` (Server #2105).
+    pub async fn lacks_child_summary_triggers(&self) -> Result<bool> {
+        Ok(!physical_scope(&mut *self.pool.acquire().await?).await?.1.complete())
     }
     pub async fn check(connect_options: MySqlConnectOptions) -> Result<()> {
         let mut connection = MySqlConnection::connect_with(&options(connect_options)).await?;
@@ -5914,7 +5986,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires an isolated binlogged database with trigger trust disabled"]
-    async fn binlogged_checkpoint_upgrade_resumes_with_scoped_trigger_definer() {
+    async fn a_binlogged_database_runs_without_triggers_until_an_administrator_adds_them() {
         for upgrading in [true, false] {
             let db = Database::new().await;
             let mut connection = db.connection().await;
@@ -5934,25 +6006,26 @@ mod tests {
                 retained_version_database(&db, from).await;
             }
             let app = db.options.clone().username(&account).password(&password);
-            let denied = if upgrading {
-                upgrade(app.clone()).await.unwrap_err()
-            } else {
-                MySqlStorage::open(app.clone()).await.err().expect("bootstrap requires trigger privileges")
-            };
-            assert!(matches!(denied, super::super::RuntimeError::Refused { reason: "native_child_checkpoint_trigger_privilege_required", .. }));
+            // The account may not create the code, and both go on without it.
+            if upgrading {
+                assert_eq!(upgrade(app.clone()).await.unwrap(), (flavor.name(), from, flavor.version()));
+            }
+            let storage = MySqlStorage::open(app.clone()).await.unwrap();
+            assert!(storage.lacks_child_summary_triggers().await.unwrap());
+            storage.close().await;
+            MySqlStorage::check(app.clone()).await.unwrap();
 
+            // An administrator adds it for that account.
             let mut connection = db.connection().await;
             let marker: String = sqlx::query_scalar("SELECT engine FROM dw_server_schema").fetch_one(&mut connection).await.unwrap();
-            assert_eq!(marker, if upgrading { "rust-upgrading" } else { "rust-initializing" });
+            assert_eq!(marker, "rust-development");
             let ddl = child_summary_checkpoint_ddl(app.clone()).await.unwrap();
             assert_eq!(ddl.matches("CREATE DEFINER=").count(), checkpoint_catalog::trigger_count() + 2);
             connection.execute(AssertSqlSafe(ddl)).await.unwrap();
             connection.close().await.unwrap();
-            if upgrading {
-                assert_eq!(upgrade(app.clone()).await.unwrap(), (flavor.name(), from, flavor.version()));
-            } else {
-                MySqlStorage::open(app.clone()).await.unwrap().close().await;
-            }
+            let storage = MySqlStorage::open(app.clone()).await.unwrap();
+            assert!(!storage.lacks_child_summary_triggers().await.unwrap());
+            storage.close().await;
             MySqlStorage::check(app.clone()).await.unwrap();
             MySqlStorage::check(db.options.clone()).await.unwrap();
             assert!(matches!(child_summary_checkpoint_ddl(app).await,

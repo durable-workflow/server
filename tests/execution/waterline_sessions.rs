@@ -91,6 +91,9 @@ async fn waterline_routes_do_not_exist_while_it_is_disabled() {
     for path in ["/waterline", "/waterline/", "/waterline/api/workflows", "/waterline/session"] {
         let reply = send(&app, "GET", path, &[("authorization", "Bearer operator-token")], None).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}: {}", reply.body);
+        // It says why, and which setting turns it on (Server #2105).
+        assert_eq!(reply.body["reason"], "waterline_disabled", "{path}: {}", reply.body);
+        assert!(reply.body["message"].as_str().unwrap().contains("DW_WATERLINE_ENABLED=true"), "{path}: {}", reply.body);
     }
     assert_eq!(session_rows(&database).await, 0);
     runtime.close().await;

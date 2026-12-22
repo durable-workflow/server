@@ -687,7 +687,7 @@ digest) or the source changed after the first check (restore).
 | `upgrade_source_readonly_filesystem_required` | SQLite inspections and fingerprint: the file or its directory is on a writable mount. | Mount it `:ro`. |
 | `upgrade_inline_codec_budget_unavailable` | `upgrade-payload-inspect` could not set its decoder budget. | Rerun; report it if it repeats. |
 | `upgrade_inspection_unavailable`, `upgrade_fingerprint_unavailable`, `upgrade_prepare_unavailable` | Any failure that is not a refusal in an inspection, fingerprint or `upgrade-prepare-sqlite`, including a role that cannot read the named database (such as `workflow_restored` before its grant in step 3). | Check connectivity and credentials, then rerun. These commands do not change the database (`upgrade-prepare-sqlite` only switches the journal mode). |
-| `native_takeover_incomplete` | Native startup, which prints it as `Error: Refused { status: 409, reason: "native_takeover_incomplete" }`; MySQL/MariaDB: a takeover wrote the marker and has not finished. | Resume with `upgrade-takeover` and the same digest, or restore. |
+| `native_takeover_incomplete` | Native startup, which prints it at the end of a line that says what to do; MySQL/MariaDB: a takeover wrote the marker and has not finished. | Resume with `upgrade-takeover` and the same digest, or restore. |
 | `existing_database_requires_qualified_takeover` | Native startup on a PHP database that was not taken over. | Take it over first, or point native at the right database. |
 
 ## Rollback

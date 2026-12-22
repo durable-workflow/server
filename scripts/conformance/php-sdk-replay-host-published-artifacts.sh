@@ -142,9 +142,10 @@ if (( 10#${native_minor%%.*} >= 15 )); then
     -e DB_DATABASE=durable_workflow -e DB_USERNAME=workflow -e DB_PASSWORD=workflow \
     --entrypoint bash "$server_image" -euc '
       if durable-workflow-server schema-bootstrap >/tmp/bootstrap.stdout 2>/tmp/bootstrap.stderr; then
-        exit 0
-      fi
-      if grep -Fxq native_child_checkpoint_trigger_privilege_required /tmp/bootstrap.stderr; then
+        if grep -Fq "\"child_summary_triggers\":\"missing\"" /tmp/bootstrap.stdout; then
+          durable-workflow-server schema-checkpoint-ddl
+        fi
+      elif grep -Fxq native_child_checkpoint_trigger_privilege_required /tmp/bootstrap.stderr; then
         durable-workflow-server schema-checkpoint-ddl
       else
         cat /tmp/bootstrap.stderr >&2

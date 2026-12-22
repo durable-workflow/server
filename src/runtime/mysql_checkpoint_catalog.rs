@@ -24,7 +24,8 @@ type View = (String, String, String, String, i64);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct CheckpointCode {
-    pub(super) triggers: usize,
+    /// One bit for each of [`definitions`] that is installed.
+    triggers: u32,
     /// The catalog function with the current body.
     pub(super) routine: bool,
     /// The catalog function with the schema MySQL 21-22 / MariaDB 20-21 body.
@@ -34,7 +35,15 @@ pub(super) struct CheckpointCode {
 
 impl CheckpointCode {
     pub(super) fn complete(self) -> bool {
-        self.routine && self.view && self.triggers == definitions().len()
+        self.routine && self.view && self.triggers == all_triggers()
+    }
+
+    /// Whether a Server can run on this database: with the whole code, or
+    /// without a part that its database user may not create (Server #2105).
+    /// Without all triggers no cached child summary is reused ([`epoch`]). A
+    /// view without its function is broken, and breaks a dump as well.
+    pub(super) fn usable(self) -> bool {
+        !self.predecessor_routine && (!self.view || self.routine)
     }
 
     pub(super) fn empty(self) -> bool {
@@ -45,7 +54,7 @@ impl CheckpointCode {
     /// still need its current body: a schema MySQL 21-22 / MariaDB 20-21 database,
     /// or one whose replacement stopped after dropping the predecessor.
     pub(super) fn awaiting_routine(self) -> bool {
-        self.view && self.triggers == definitions().len()
+        self.view && self.triggers == all_triggers()
     }
 
     pub(super) fn missing_ddl(self) -> Vec<String> {
@@ -71,7 +80,8 @@ fn missing_ddl(code: CheckpointCode, body: &str) -> Vec<String> {
     if !code.view {
         statements.push(VIEW_SQL.to_owned());
     }
-    statements.extend(definitions()[code.triggers..].iter().map(|trigger| trigger.statement()));
+    statements.extend(definitions().iter().enumerate()
+        .filter(|(index, _)| code.triggers & (1 << index) == 0).map(|(_, trigger)| trigger.statement()));
     statements
 }
 
@@ -315,15 +325,62 @@ fn matches_view((security, option, updatable, hash, owner): &View) -> bool {
         && *hash == digest(VIEW_DEFINITION) && *owner == 1
 }
 
-fn matches_triggers(rows: &[Trigger]) -> bool {
-    let Some(prefix) = definitions().get(..rows.len()) else { return false; };
-    rows.iter().all(|(name, table, event, timing, orientation, order, hash, owner)| {
-        prefix.iter().any(|expected| {
+fn all_triggers() -> u32 {
+    (1 << definitions().len()) - 1
+}
+
+/// The bits of the installed triggers, if each is exactly one of the
+/// [`definitions`]. A trigger name exists once in a database.
+fn matches_triggers(rows: &[Trigger]) -> Option<u32> {
+    rows.iter().try_fold(0, |found, (name, table, event, timing, orientation, order, hash, owner)| {
+        let index = definitions().iter().position(|expected| {
             name == &expected.name && table == expected.table && event == expected.event
                 && timing == "AFTER" && orientation == "ROW" && *order == 1
                 && hash == &expected.hash && *owner == 1
-        })
+        })?;
+        Some(found | 1 << index)
     })
+}
+
+/// What [`epoch`] needs of each trigger in this database. `created` doesn't
+/// depend on the session's time zone, and `age` comes from the database's own
+/// clock. A user without the `TRIGGER` privilege gets no rows.
+pub(in crate::runtime) const EPOCH_SQL: &str = "SELECT TRIGGER_NAME AS name,EVENT_OBJECT_TABLE AS watched,EVENT_MANIPULATION AS event,ACTION_TIMING AS timing,
+    ACTION_ORIENTATION AS orientation,CAST(ACTION_ORDER AS SIGNED) AS position,SHA2(TRIM(TRAILING ';' FROM TRIM(ACTION_STATEMENT)),256) AS body,
+    CAST(UNIX_TIMESTAMP(CREATED) AS CHAR) AS created,CAST(COALESCE(TIMESTAMPDIFF(SECOND,CREATED,NOW()),0) AS SIGNED) AS age
+    FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 28";
+
+/// One row of [`EPOCH_SQL`].
+pub(in crate::runtime) struct Installed {
+    pub(in crate::runtime) name: String,
+    pub(in crate::runtime) watched: String,
+    pub(in crate::runtime) event: String,
+    pub(in crate::runtime) timing: String,
+    pub(in crate::runtime) orientation: String,
+    pub(in crate::runtime) position: i64,
+    pub(in crate::runtime) body: String,
+    pub(in crate::runtime) created: Option<String>,
+    pub(in crate::runtime) age: i64,
+}
+
+/// Names the triggers that watch a cached child summary: which they are and
+/// when each was created. A summary may be reused only while this stays the
+/// same. Triggers that were away for a while have another time, so a change
+/// they missed is never taken for none (Server #2105).
+///
+/// `None` if one is missing, another trigger exists, one differs from the
+/// compiled definition, or one was created in the last two seconds, when its
+/// time may not tell it from the one before.
+pub(in crate::runtime) fn epoch(installed: Vec<Installed>) -> Option<String> {
+    let mut times = Sha256::new();
+    let mut rows = Vec::new();
+    for trigger in installed {
+        let created = trigger.created.filter(|_| trigger.age >= 2)?;
+        times.update(format!("{}\n{created}\n", trigger.name));
+        rows.push((trigger.name, trigger.watched, trigger.event, trigger.timing, trigger.orientation, trigger.position, trigger.body, 1));
+    }
+    (matches_triggers(&rows)? == all_triggers())
+        .then(|| times.finalize().iter().take(8).map(|byte| format!("{byte:02x}")).collect())
 }
 
 pub(super) fn mismatch() -> super::super::RuntimeError {
@@ -388,25 +445,24 @@ pub(super) async fn direct(
             return Err(mismatch());
         }
     }
-    if !matches_triggers(&triggers) || (!triggers.is_empty() && !view_present) {
+    let Some(triggers) = matches_triggers(&triggers) else { return Err(mismatch()) };
+    if triggers != 0 && !view_present {
         return Err(mismatch());
     }
-    Ok(CheckpointCode { triggers: triggers.len(), routine, predecessor_routine, view: view_present })
+    Ok(CheckpointCode { triggers, routine, predecessor_routine, view: view_present })
 }
 
 /// MySQL hides trigger definitions from SELECT-only accounts. This fixed
 /// definer query returns only catalog metadata and definition digests.
-pub(super) async fn read_only(connection: &mut MySqlConnection) -> Result<()> {
+pub(super) async fn read_only(connection: &mut MySqlConnection) -> Result<CheckpointCode> {
     let json: String = sqlx::query_scalar("SELECT catalog FROM dw_child_summary_catalog")
         .fetch_one(connection).await?;
     let catalog: ReadOnlyCatalog = serde_json::from_str(&json)?;
-    if catalog.routines != 1 || catalog.events != 0 || catalog.triggers.len() != definitions().len()
-        || !matches_routine(&catalog.routine) || !matches_view(&catalog.view)
-        || !matches_triggers(&catalog.triggers)
-    {
+    let triggers = matches_triggers(&catalog.triggers);
+    if catalog.routines != 1 || catalog.events != 0 || !matches_routine(&catalog.routine) || !matches_view(&catalog.view) {
         return Err(mismatch());
     }
-    Ok(())
+    Ok(CheckpointCode { triggers: triggers.ok_or_else(mismatch)?, routine: true, predecessor_routine: false, view: true })
 }
 
 #[cfg(test)]
