@@ -89,6 +89,8 @@ pub(crate) struct Summary {
     pub(crate) diverged: usize,
     /// Orderings the budget left unexplored.
     pub(crate) waiting: usize,
+    /// Orderings that ended in a failure, so what follows them wasn't seen.
+    pub(crate) failed: usize,
     /// Coverage by step type.
     pub(crate) steps: BTreeMap<String, Covered>,
 }
@@ -111,12 +113,21 @@ impl Summary {
 
     /// What was really explored: one line for the scenario, one per step type.
     pub(crate) fn coverage(&self) -> String {
-        let rest = if self.waiting == 0 { "every reachable state seen".to_owned() } else { format!("{} orderings left when the budget ended", self.waiting) };
+        let ended = self.failed + self.diverged;
+        let failed = format!("{ended} orderings ended in a failure, and what follows them wasn't explored");
+        let rest = match (self.states - ended, self.waiting, ended) {
+            (0, _, 0) => "nothing was explored".to_owned(),
+            (0, ..) => format!("nothing was explored: {failed}"),
+            (_, 0, 0) => "every reachable state seen".to_owned(),
+            (_, 0, _) => failed,
+            (_, waiting, 0) => format!("{waiting} orderings left when the budget ended"),
+            (_, waiting, _) => format!("{waiting} orderings left when the budget ended; {failed}"),
+        };
         let mut text = format!(
             "coverage {} on {}: {} orderings reached a new state, {} a known one, {} walks, {} diverged; {rest}",
             self.scenario,
             harness::backend(),
-            self.states,
+            self.states - ended,
             self.merged,
             self.walks,
             self.diverged,
@@ -440,6 +451,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         merged: 0,
         diverged: 0,
         waiting: 0,
+        failed: 0,
         steps: BTreeMap::new(),
     };
     let mut told = Instant::now();
@@ -472,6 +484,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
             if failure.invariant == REPLAYED {
                 eprintln!("diverged {}: {}", scenario.trace(&outcome.prefix), failure.message);
             }
+            summary.failed += usize::from(failure.invariant != REPLAYED);
             if invariants.insert(failure.invariant) {
                 let how = format!("breadth-first search, depth {} (state {})", outcome.prefix.len(), summary.states + 1);
                 summary.found.push(found(scenario, outcome.prefix, failure, diagnosis, how).await);

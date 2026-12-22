@@ -328,3 +328,21 @@ fn a_refused_keyed_signal_is_refused_the_same_way_again() {
         panic!("[{}] {}\n{diagnosis}", failure.invariant, failure.message);
     }
 }
+
+// A scenario that fails before its first step, for example because the
+// database isn't there, has explored nothing.
+#[test]
+fn coverage_says_what_a_failure_left_unexplored() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let budget = explore::Budget { states: 1, walks: 0, walk_steps: 0, seed: 0 };
+    let mut summary = explore::block_on(move || explore::explore(&scenarios::PLANTED, budget));
+    assert!(!summary.coverage().contains("nothing was explored"), "{}", summary.coverage());
+    (summary.states, summary.failed, summary.waiting) = (1, 1, 0);
+    let coverage = summary.coverage();
+    assert!(coverage.contains(" 0 orderings reached a new state") && coverage.contains("nothing was explored: 1 orderings ended"), "{coverage}");
+    (summary.states, summary.failed) = (5, 2);
+    let coverage = summary.coverage();
+    assert!(coverage.contains(" 3 orderings reached") && !coverage.contains("every reachable state seen"), "{coverage}");
+    (summary.states, summary.failed) = (5, 0);
+    assert!(summary.coverage().contains("every reachable state seen"), "{}", summary.coverage());
+}
