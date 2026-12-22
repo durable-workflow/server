@@ -122,6 +122,8 @@ jobs:
         run: |
           set -euo pipefail
           docker network create "$RESOURCE_SCOPE"
+          # While it sets itself up, the image runs a temporary server that
+          # answers only on its socket. So the checks below ask over TCP.
           if [ "$DATABASE" = postgres ]; then
             docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=explorer-db \
               --cpus=1 --memory=1g --memory-swap=1g \
@@ -130,7 +132,7 @@ jobs:
               "$DATABASE_IMAGE" -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200
             echo "DATABASE_ENV=DW_EXECUTION_POSTGRES_URL=postgres://explorer:explorer-disposable-password@explorer-db:5432/explorer" >> "$GITHUB_ENV"
             for attempt in $(seq 1 90); do
-              if docker exec "$RESOURCE_SCOPE-db" pg_isready -U explorer -d explorer; then exit 0; fi
+              if docker exec "$RESOURCE_SCOPE-db" pg_isready -h 127.0.0.1 -U explorer -d explorer; then exit 0; fi
               sleep 2
             done
           else
@@ -142,7 +144,7 @@ jobs:
               --innodb-flush-log-at-trx-commit=0 --max-connections=300
             echo "DATABASE_ENV=DW_EXECUTION_MYSQL_URL=mysql://root:explorer-disposable-password@explorer-db:3306/explorer" >> "$GITHUB_ENV"
             for attempt in $(seq 1 90); do
-              if docker exec "$RESOURCE_SCOPE-db" mysql -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
+              if docker exec "$RESOURCE_SCOPE-db" mysql --protocol=TCP -h127.0.0.1 -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
               sleep 2
             done
           fi
