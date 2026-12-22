@@ -54,12 +54,18 @@ the same occurrence once with any version markers needed to pin the signal view,
 or end with a terminal `fail_workflow`. An unconfirmed
 `fail_workflow` closes the run with no satisfaction: the open wait closes with
 the run and its timeout timer is cancelled with the run's other open work.
-This covers a cancellation delivered at the wait and a signal handler that
-throws. Without confirmation the write refuses `complete_workflow`,
+This covers a signal handler that throws. Without confirmation the write refuses `complete_workflow`,
 `continue_as_new`, and every other command that advances the run, such as
 `start_timer`, `schedule_activity`, `start_child_workflow`, `open_signal_wait`
 or an `open_condition_wait` for a different occurrence. The refusal reason is
 `condition_wait_resolution_clock_confirmation_required`.
+
+A run's cancellation delivered at a condition wait closes the wait, whether
+or not it is marked. From then on a signal is applied without it: the worker
+sends no confirmation, the Server records no `ConditionWaitSatisfied`, and
+every cleanup command is accepted. The delivery covers each condition wait in
+its sequence range or its operation range, and a wait that opened again under
+the same occurrence ID. There is no separate `ConditionWaitCancelled` event.
 
 When the original marked wait has no fixed deadline, a reopen keeps its key
 and definition fingerprint. An untimed wait remains untimed. A timed wait may

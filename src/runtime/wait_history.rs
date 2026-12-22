@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::{HashMap, HashSet};
 
-const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled') ORDER BY sequence";
+const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationDelivered') ORDER BY sequence";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignalStatus {
@@ -102,6 +102,10 @@ pub(super) struct ConditionWait {
     /// The history sequence of the `ConditionWaitCancelled` its scope's
     /// fence recorded while it was open.
     fenced_at: Option<i64>,
+    /// The history sequence of the run's cancellation delivery that covered
+    /// it while it could still be satisfied (Server #2053). The delivery is
+    /// its outcome, so no `ConditionWaitCancelled` is recorded.
+    delivered_at: Option<i64>,
 }
 
 impl ConditionWait {
@@ -379,7 +383,29 @@ impl Waits {
                     }
                 }
             }
+            "CooperativeCancellationDelivered" => self.cancellation_delivered(at, payload),
             _ => {}
+        }
+    }
+
+    /// Server #2053: the workflow raised the run's cancellation at this
+    /// boundary, so no later signal or update can satisfy the condition
+    /// waits it covers. A wait that opened again after a false evaluation
+    /// has a later sequence and keeps its occurrence id.
+    fn cancellation_delivered(&mut self, at: i64, payload: &Value) {
+        let within = |sequence: i64, base: &str, span: &str| {
+            int(&payload[base]).is_some_and(|base| sequence >= base && sequence - base < int(&payload[span]).unwrap_or(1).max(1))
+        };
+        let covered = |wait: &ConditionWait| wait.sequence.is_some_and(|sequence| {
+            within(sequence, "sequence", "sequence_span") || within(sequence, "operation_sequence", "operation_sequence_span")
+        });
+        let occurrences: HashSet<String> = self.conditions.iter()
+            .filter(|wait| covered(wait)).filter_map(|wait| wait.occurrence.clone()).collect();
+        for wait in &mut self.conditions {
+            if wait.advanceable() && (covered(wait) || wait.occurrence.as_ref().is_some_and(|id| occurrences.contains(id))) {
+                wait.status = ConditionStatus::Cancelled;
+                wait.delivered_at = Some(at);
+            }
         }
     }
 
@@ -400,6 +426,7 @@ impl Waits {
             opened_at: at,
             scoped: string(&payload["cancellation_scope_id"]).is_some_and(|scope| scope != super::cancellation_scopes::ROOT),
             fenced_at: None,
+            delivered_at: None,
         }
     }
 
@@ -498,14 +525,23 @@ impl Waits {
     /// next turn. The workflow's replay may have run its handler there, so
     /// the signal keeps the turn that wait gave it: it still advances the
     /// run, and a close waits for it, as one a recorded contract declares.
-    /// A signal received after the fence is buffered as usual.
+    /// A signal received after the fence is buffered as usual. A run's
+    /// cancellation delivered at the wait closes it the same way.
     pub(super) fn fenced_condition_input(&self, signal_id: &str) -> bool {
         let Some(receipt) = self.received_at(signal_id) else { return false };
         self.conditions.iter().any(|wait| {
-            wait.scoped
-                && wait.opened_at < receipt
-                && wait.fenced_at.is_some_and(|fenced| receipt < fenced)
+            wait.opened_at < receipt
+                && wait.fenced_at.filter(|_| wait.scoped).or(wait.delivered_at).is_some_and(|fenced| receipt < fenced)
                 && wait.fired_at.is_none_or(|fired| receipt < fired)
+        })
+    }
+
+    /// Whether the run's cancellation was delivered at a condition wait that
+    /// this signal could otherwise have satisfied. An earlier Server gave
+    /// such a signal a task even after the delivery.
+    pub(super) fn delivered_condition_input(&self, signal_id: &str) -> bool {
+        self.received_at(signal_id).is_some_and(|receipt| {
+            self.conditions.iter().any(|wait| wait.delivered_at.is_some() && wait.opened_at < receipt)
         })
     }
 
@@ -872,5 +908,39 @@ mod tests {
             ("ConditionWaitCancelled", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope":fence})),
         ]);
         assert!(!fired.fenced_condition_input("after"));
+    }
+
+    // Server #2053: a run's cancellation delivery closes the condition waits
+    // in its sequence range and its operation range, with their later
+    // openings, and leaves every other wait as it was.
+    #[test]
+    fn a_delivery_closes_the_condition_waits_it_covers() {
+        let opened = |id: &str, sequence: i64, occurrence: &str| ("ConditionWaitOpened",
+            json!({"condition_wait_id":id,"sequence":sequence,"condition_wait_occurrence_id":occurrence}));
+        let received = |signal: &str| ("SignalReceived", json!({"signal_id":signal,"signal_name":"go"}));
+        let open = |delivery: Value| {
+            let waits = fold(&[
+                received("early"),
+                opened("a", 1, "a"), opened("b", 2, "b"), opened("c", 3, "c"),
+                ("ConditionWaitSatisfied", json!({"condition_wait_id":"b","sequence":2})),
+                opened("b2", 4, "b"),
+                ("TimerFired", json!({"condition_wait_id":"c","sequence":3,"timer_kind":"condition_timeout"})),
+                received("during"),
+                ("CooperativeCancellationDelivered", delivery),
+                received("late"),
+                // An earlier Server recorded this after the delivery.
+                ("ConditionWaitSatisfied", json!({"condition_wait_id":"a","sequence":1})),
+            ]);
+            let open: Vec<_> = waits.conditions.iter().filter(|wait| wait.is_open()).map(|wait| wait.id.clone()).collect();
+            let inputs = ["early", "during", "late"].map(|signal| (waits.fenced_condition_input(signal), waits.delivered_condition_input(signal)));
+            (open.join(","), inputs)
+        };
+        let kept = [(false, false), (true, true), (false, true)];
+        assert_eq!(open(json!({"sequence":1})), ("c,b2".into(), kept));
+        assert_eq!(open(json!({"sequence":2})), ("c".into(), kept));
+        assert_eq!(open(json!({"sequence":1,"sequence_span":3})), ("c".into(), kept));
+        assert_eq!(open(json!({"sequence":5,"operation_sequence":1,"operation_sequence_span":2})), ("c".into(), kept));
+        assert_eq!(open(json!({"sequence":5,"operation_sequence":2})), ("c".into(), kept));
+        assert_eq!(open(json!({"sequence":5})), ("c,b2".into(), [(false, false); 3]));
     }
 }
