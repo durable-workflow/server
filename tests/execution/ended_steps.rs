@@ -491,6 +491,9 @@ async fn long_table(step: &'static str, policies: &[&'static str], ends: &[End],
                         // Whatever is left must not reach the next case.
                         let _ = request(&app, "POST", &format!("/api/workflows/{}/terminate", case.workflow), json!({})).await;
                     }
+                    if base > 0 {
+                        drop_filled(&database, &case.run["run_id"]).await;
+                    }
                     // Neither may a child that outlived its parent.
                     for started in case.history().await.as_array().unwrap().iter().filter(|event| event["event_type"] == "ChildWorkflowScheduled") {
                         let child = started["payload"]["child_workflow_instance_id"].as_str().unwrap();
@@ -968,6 +971,12 @@ async fn fill_history(database: &TestDatabase, run_id: &Value, events: i64) {
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET last_history_sequence=last_history_sequence+{events} WHERE id='{run_id}'"))).await;
 }
 
+/// Frees the rows of `fill_history`: CI keeps its MySQL database in little memory.
+async fn drop_filled(database: &TestDatabase, run_id: &Value) {
+    let run_id = run_id.as_str().unwrap();
+    database.execute(sqlx::AssertSqlSafe(format!("DELETE FROM workflow_history_events WHERE workflow_run_id='{run_id}' AND event_type='SideEffectRecorded'"))).await;
+}
+
 // Server #2091: a run whose task starts above 10,000 events takes its next
 // step, waits, and then completes or continues as new.
 #[tokio::test]
@@ -994,6 +1003,7 @@ async fn a_run_above_the_event_limit_goes_on_and_closes() {
         if close == "continue_as_new" {
             finish(&app, &next(&app, "test", "workflow").await.unwrap(), waiting()).await.unwrap();
         }
+        drop_filled(&database, &run["run_id"]).await;
     }
     runtime.close().await;
     database.remove().await;
