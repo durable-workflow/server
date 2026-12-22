@@ -5719,6 +5719,44 @@ where
             limits, checkpoint, signal, None, None, false, None).map(|result| result.map(|(_, answer)| answer)))
     }
 
+    /// The checks that put a completed task back behind the run's next turn,
+    /// and the answer for its worker. Nothing of the completion is recorded.
+    ///
+    /// Not an `async fn`, like
+    /// [`complete_or_checkpoint`](Self::complete_or_checkpoint): the
+    /// completion's own poll frame is the largest there is.
+    fn release_behind_turn<'a>(
+        tx: &'a mut Transaction<'_, DB>, run: &'a DB::Row, task: &'a DB::Row, attempt: &'a Value, commands: &'a [Value], deferred: bool,
+    ) -> super::group_commit::BoxedTurn<'a, Option<Value>> {
+        Box::pin(async move {
+            let run_id = DB::string(run, "id")?;
+            let refused = |reason| if deferred { Err(refuse(StatusCode::CONFLICT, reason)) } else { Ok(()) };
+            // Server #1811: an update completed at a wait that resolved after
+            // the history its task was delivered is not recorded. The task
+            // returns to polling, behind the run's pending workflow task, and
+            // its worker applies the update again against the newer history.
+            if commands.iter().any(|command| command["type"] == "complete_update")
+                && let Some(resolved) = Self::update_behind_wake(tx, &run_id, task).await?
+            {
+                refused(super::updates::QUEUED_BEHIND_WAKE)?;
+                return Self::release_update_behind_wake(tx, &run_id, task, attempt, resolved).await.map(Some);
+            }
+            // Server #2063: likewise an update completed after the run's
+            // cancellation was requested.
+            if let Some(response) = Self::release_update_behind_cancellation(tx, run, task, attempt, commands).await? {
+                refused(super::updates::QUEUED_BEHIND_WAKE)?;
+                return Ok(Some(response));
+            }
+            // Server #1875: likewise a signal applied to a selection that
+            // another member won after the history its task was delivered.
+            if let Some(resolved) = Self::signal_behind_selection(tx, &run_id, task).await? {
+                refused(super::updates::SIGNAL_BEHIND_SELECTION)?;
+                return Self::release_signal_behind_selection(tx, &run_id, task, attempt, resolved).await.map(Some);
+            }
+            Ok(None)
+        })
+    }
+
     /// Reuse the ordinary completion validators and mutations while the
     /// caller retains the enclosing atomic transition (Server #1078).
     ///
@@ -6158,38 +6196,7 @@ where
         } else {
             self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"]).await?
         };
-        // Server #1811: an update completed at a wait that resolved after the
-        // history its task was delivered is not recorded. The task returns to
-        // polling, behind the run's pending workflow task, and its worker
-        // applies the update again against the newer history.
-        if commands.iter().any(|command| command["type"] == "complete_update")
-            && let Some(resolved) = Self::update_behind_wake(&mut tx, &run_id, &task).await?
-        {
-            if deferred {
-                return Err(refuse(StatusCode::CONFLICT, super::updates::QUEUED_BEHIND_WAKE));
-            }
-            let response = Self::release_update_behind_wake(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
-            tx.commit().await?;
-            self.wake.notify_waiters();
-            return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
-        }
-        // Server #2063: likewise an update completed after the run's
-        // cancellation was requested.
-        if let Some(response) = Self::release_update_behind_cancellation(&mut tx, &run, &task, &body["workflow_task_attempt"], &commands).await? {
-            if deferred {
-                return Err(refuse(StatusCode::CONFLICT, super::updates::QUEUED_BEHIND_WAKE));
-            }
-            tx.commit().await?;
-            self.wake.notify_waiters();
-            return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
-        }
-        // Server #1875: likewise a signal applied to a selection that another
-        // member won after the history its task was delivered.
-        if let Some(resolved) = Self::signal_behind_selection(&mut tx, &run_id, &task).await? {
-            if deferred {
-                return Err(refuse(StatusCode::CONFLICT, super::updates::SIGNAL_BEHIND_SELECTION));
-            }
-            let response = Self::release_signal_behind_selection(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
+        if let Some(response) = Self::release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], &commands, deferred).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
