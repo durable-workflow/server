@@ -931,13 +931,7 @@ async fn a_completion_that_crosses_the_event_limit_closes_or_continues_the_run()
         let workflow = format!("long-{close}");
         let run = start(&app, &workflow).await["run_id"].as_str().unwrap().parse::<ulid::Ulid>().unwrap();
         let task = next(&app, "test", "workflow").await.unwrap();
-        // 9,950 earlier events, written at once.
-        for batch in 0..10 {
-            let values = (1..=995).map(|offset| format!("('{close:.8}-{batch}-{offset}','{run}',(SELECT last_history_sequence FROM workflow_runs WHERE id='{run}')+{offset},'SideEffectRecorded','{{}}')"))
-                .collect::<Vec<_>>().join(",");
-            database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload) VALUES {values}"))).await;
-            database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET last_history_sequence=last_history_sequence+995 WHERE id='{run}'"))).await;
-        }
+        fill_history(&database, &json!(run.to_string()), 9_950).await;
         if asked {
             assert_eq!(request_cancellation(&app, &workflow).await.0, StatusCode::ACCEPTED);
         }
@@ -956,14 +950,21 @@ async fn a_completion_that_crosses_the_event_limit_closes_or_continues_the_run()
     database.remove().await;
 }
 
+async fn last_sequence(database: &TestDatabase, run_id: &str) -> i64 {
+    let of = |text: &str| format!("SELECT CAST(last_history_sequence AS {text}),'' FROM workflow_runs WHERE id='{run_id}'");
+    text_rows(database, &of("TEXT"), &of("TEXT"), &of("CHAR")).await[0].0.parse().unwrap()
+}
+
 /// Gives a run without commands `events` recorded side effects.
 async fn fill_history(database: &TestDatabase, run_id: &Value, events: i64) {
     let run_id = run_id.as_str().unwrap();
+    // Read once: MySQL opens the table again for each subquery of a statement
+    // and keeps it open, which took hundreds of MB.
+    let last = last_sequence(database, run_id).await;
     for first in (1..=events).step_by(500) {
-        let last = events.min(first + 499);
-        let rows: Vec<_> = (first..=last)
-            .map(|step| format!("('{step:07}{}','{run_id}',(SELECT last_history_sequence+{step} FROM workflow_runs WHERE id='{run_id}'),\
-                'SideEffectRecorded','{{\"sequence\":{step}}}','2026-12-22 12:00:00','2026-12-22 12:00:00','2026-12-22 12:00:00')", &run_id[7..]))
+        let rows: Vec<_> = (first..=events.min(first + 499))
+            .map(|step| format!("('{step:07}{}','{run_id}',{},\
+                'SideEffectRecorded','{{\"sequence\":{step}}}','2026-12-22 12:00:00','2026-12-22 12:00:00','2026-12-22 12:00:00')", &run_id[7..], last + step))
             .collect();
         database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,recorded_at,created_at,updated_at) VALUES {}",
             rows.join(",")))).await;
