@@ -13,6 +13,8 @@
 //!   by name, to look past a known finding.
 //! - `DW_EXPLORER_REPLAY='<scenario>:<step>,<step>,...'` replays one
 //!   reported ordering with every exchange printed (the `replay` test).
+//!   With `DW_EXPLORER_REPEAT=<n>` it runs the steps n times and compares the
+//!   states they reach.
 #![cfg(debug_assertions)]
 
 use axum::{
@@ -144,6 +146,24 @@ fn replay() {
         .filter(|step| !step.is_empty())
         .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
         .collect();
+    // `DW_EXPLORER_REPEAT=<n>`: do these steps always reach the same state?
+    if let Some(times) = number("DW_EXPLORER_REPEAT") {
+        let mut reached: Vec<(Vec<String>, usize)> = Vec::new();
+        for _ in 0..times {
+            let steps = actions.clone();
+            let state = explore::block_on(move || explore::reached(scenario, steps));
+            match reached.iter_mut().find(|(known, _)| *known == state) {
+                Some((_, count)) => *count += 1,
+                None => reached.push((state, 1)),
+            }
+        }
+        for (state, count) in &reached {
+            let difference = explore::difference(&reached[0].0, state).unwrap_or_else(|| "the first state".into());
+            eprintln!("{count} of {times} on {}: {difference}", harness::backend());
+        }
+        assert_eq!(reached.len(), 1, "the same steps reached several states");
+        return;
+    }
     let (taken, result) = explore::block_on(move || explore::replay(scenario, actions, true));
     eprintln!("replayed {}: {}", scenario.name, scenario.trace(&taken));
     if let Err((failure, diagnosis)) = result {
@@ -164,6 +184,27 @@ fn a_query_after_the_clock_moves_is_answered() {
     let (_, result) = explore::block_on(move || explore::replay(scenario, actions, false));
     if let Err((failure, diagnosis)) = result {
         panic!("[{}] {}\n{diagnosis}", failure.invariant, failure.message);
+    }
+}
+
+/// An activity's timeout is explored on both sides of a lease's end: while a
+/// worker still holds the workflow task, and after its lease is over.
+#[test]
+fn an_activity_times_out_before_and_after_a_lease_ends() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scenario = scenarios::SCENARIOS.iter().find(|scenario| scenario.name == "activity-signal").expect("the activity-signal scenario");
+    let held = "register[s],start,poll-workflow,turn-step,poll-activity,signal:stop=now,poll-workflow";
+    for (steps, task) in [
+        (format!("{held},expire-lease,poll-workflow,activity-timeout"), "pending_workflow_tasks \"leased\""),
+        (format!("{held},activity-timeout"), "pending_workflow_tasks \"ready\""),
+    ] {
+        let actions: Vec<model::Action> = steps
+            .split(',')
+            .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
+            .collect();
+        let state = explore::block_on(move || explore::reached(scenario, actions));
+        assert!(state.iter().any(|part| part.starts_with(task)), "{steps}: {state:#?}");
+        assert!(!state.iter().any(|part| part.starts_with("pending_activities \"act\"/\"running\"")), "{steps}: {state:#?}");
     }
 }
 
@@ -191,24 +232,37 @@ fn the_breadth_first_search_finds_a_planted_bug_behind_two_early_clock_steps() {
 fn a_prefix_that_replays_differently_is_reported() {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let steps = vec![model::Action::Register(0), model::Action::Send(0), model::Action::PollWorkflow];
-    let failure = explore::block_on(move || explore::replayed_from(&scenarios::PLANTED, steps, 1)).expect("another state is reported");
+    let failure = explore::block_on(move || explore::replayed_from(&scenarios::PLANTED, steps, vec!["another state".to_owned()])).expect("another state is reported");
     assert_eq!(failure.invariant, explore::REPLAYED, "{}", failure.message);
 }
 
-/// The nightly run splits the scenarios over jobs: together they run all.
+/// The nightly run splits the scenarios over jobs: together they run all, and
+/// of a scenario with two jobs, one runs the search and one the walks.
 #[test]
 fn the_nightly_jobs_cover_every_scenario() {
     let workflow = include_str!("../.github/workflows/interleavings-nightly.yml");
-    let mut sharded = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-    let mut database = "";
+    let mut sharded = std::collections::BTreeMap::<&str, Vec<(&str, &str)>>::new();
+    // Each job: its database, its scenarios and the half it leaves out.
+    let mut jobs: Vec<(&str, &str, [bool; 2])> = Vec::new();
     for line in workflow.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix("- database: ") {
-            database = name;
-        } else if let Some(names) = line.strip_prefix("scenarios: ") {
-            sharded.entry(database).or_default().extend(names.split(','));
+            jobs.push((name, "", [true; 2]));
+        } else if let Some(job) = jobs.last_mut() {
+            match line {
+                "states: \"0\"" => job.2[0] = false,
+                "walks: \"0\"" => job.2[1] = false,
+                _ => job.1 = line.strip_prefix("scenarios: ").unwrap_or(job.1),
+            }
         }
     }
-    let mut every: Vec<&str> = scenarios::SCENARIOS.iter().map(|scenario| scenario.name).collect();
+    for (database, names, [search, walks]) in jobs {
+        for name in names.split(',') {
+            let halves = [(search, "search"), (walks, "walks")].into_iter().filter(|(runs, _)| *runs);
+            sharded.entry(database).or_default().extend(halves.map(|(_, half)| (name, half)));
+        }
+    }
+    let mut every: Vec<(&str, &str)> =
+        scenarios::SCENARIOS.iter().flat_map(|scenario| [(scenario.name, "search"), (scenario.name, "walks")]).collect();
     every.sort_unstable();
     for database in ["sqlite", "postgres", "mysql"] {
         let mut names = sharded.remove(database).unwrap_or_default();
@@ -327,4 +381,22 @@ fn a_refused_keyed_signal_is_refused_the_same_way_again() {
     if let Err((failure, diagnosis)) = result {
         panic!("[{}] {}\n{diagnosis}", failure.invariant, failure.message);
     }
+}
+
+// A scenario that fails before its first step, for example because the
+// database isn't there, has explored nothing.
+#[test]
+fn coverage_says_what_a_failure_left_unexplored() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let budget = explore::Budget { states: 1, walks: 0, walk_steps: 0, seed: 0 };
+    let mut summary = explore::block_on(move || explore::explore(&scenarios::PLANTED, budget));
+    assert!(!summary.coverage().contains("nothing was explored"), "{}", summary.coverage());
+    (summary.states, summary.failed, summary.waiting) = (1, 1, 0);
+    let coverage = summary.coverage();
+    assert!(coverage.contains(" 0 orderings reached a new state") && coverage.contains("nothing was explored: 1 orderings ended"), "{coverage}");
+    (summary.states, summary.failed) = (5, 2);
+    let coverage = summary.coverage();
+    assert!(coverage.contains(" 3 orderings reached") && !coverage.contains("every reachable state seen"), "{coverage}");
+    (summary.states, summary.failed) = (5, 0);
+    assert!(summary.coverage().contains("every reachable state seen"), "{}", summary.coverage());
 }

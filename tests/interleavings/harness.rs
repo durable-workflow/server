@@ -119,6 +119,9 @@ pub(crate) struct Server {
     /// a live worker heartbeats every 10 seconds, and the Server offers
     /// update tasks only to a worker heard from in the last 60.
     pub(crate) heartbeat: Option<Value>,
+    /// The longest exchange, in real time. Leases run in real time too, so a
+    /// machine that stalls for seconds can end one.
+    pub(crate) slowest: (std::time::Duration, String),
 }
 
 impl Server {
@@ -138,6 +141,7 @@ impl Server {
             advanced_seconds: 0,
             server_error: None,
             heartbeat: None,
+            slowest: Default::default(),
         }
     }
 
@@ -150,7 +154,11 @@ impl Server {
     }
 
     pub(crate) async fn call(&mut self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let started = std::time::Instant::now();
         let (status, answer) = exchange(self.router(), method.to_owned(), path.to_owned(), body.clone()).await;
+        if started.elapsed() > self.slowest.0 {
+            self.slowest = (started.elapsed(), format!("{method} {path}"));
+        }
         self.record(method, path, &body, status, &answer);
         (status, answer)
     }
