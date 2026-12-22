@@ -2997,25 +2997,32 @@ where
                 .bind(stored_wait_id).bind(DB::optional_integer(record_sequence)).bind(DB::bind_time(applied_at))
                 .bind(DB::bind_time(applied_at)).bind(signal_id).execute(&mut **tx).await?;
             let run = Self::query(
-                "SELECT workflow_instance_id,message_cursor_position FROM workflow_runs WHERE id=$1",
+                "SELECT workflow_instance_id,message_cursor_position,import_source FROM workflow_runs WHERE id=$1",
             )
             .bind(run_id)
             .fetch_one(&mut **tx)
             .await?;
             let previous = DB::number(&run, "message_cursor_position")?;
             let position = DB::number(&signal, "message_sequence")?;
-            if position <= previous {
+            // An imported run's cursor starts after every message in its
+            // export, so a signal that was still waiting there lies behind
+            // it. The cursor only moves forward, as Workflow's does
+            // (Server #2037).
+            let behind = position <= previous;
+            if behind && !super::workflow_import::imported::<DB>(&run)? {
                 return Err(refuse(
                     StatusCode::CONFLICT,
                     "signal_message_order_mismatch",
                 ));
             }
-            Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
-                .bind(position)
-                .bind(run_id)
-                .execute(&mut **tx)
-                .await?;
-            Self::append(tx, run_id, "MessageCursorAdvanced", json!({"stream_key":format!("instance:{}",DB::string(&run,"workflow_instance_id")?),"previous_position":previous,"new_position":position,"task":Self::task_snapshot(task)?}), Some(task_id), None).await?;
+            if !behind {
+                Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
+                    .bind(position)
+                    .bind(run_id)
+                    .execute(&mut **tx)
+                    .await?;
+                Self::append(tx, run_id, "MessageCursorAdvanced", json!({"stream_key":format!("instance:{}",DB::string(&run,"workflow_instance_id")?),"previous_position":previous,"new_position":position,"task":Self::task_snapshot(task)?}), Some(task_id), None).await?;
+            }
             if records_application {
                 if let (Some(sequence), Some(id)) = (sequence, wait_id.as_deref()) {
                     Self::cancel_wait_timeout(tx, run_id, &json!({"sequence":sequence,"signal_wait_id":id}), task_id, applied_at).await?;

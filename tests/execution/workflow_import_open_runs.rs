@@ -23,8 +23,8 @@ exports!("activity", "activity-backoff", "activity-done", "activity-failed", "ac
     "cancel-requested", "child", "child-closed", "child-of-parent", "compatibility", "compensating", "condition",
     "condition-timeout", "continued", "local-activity", "long-history", "markers", "nested-parallel",
     "parallel-activities", "parallel-children", "parallel-half", "parallel-mixed", "select", "signal",
-    "signal-consumed", "signal-received", "signal-timed-out", "signal-timeout", "signal-timeout-fired",
-    "timed-signal-applied", "timer", "timer-fired", "updatable", "update-applied", "update-pending",
+    "signal-consumed", "signal-early", "signal-received", "signal-timed-out", "signal-timeout", "signal-timeout-fired",
+    "signals-two", "timed-signal-applied", "timer", "timer-fired", "updatable", "update-applied", "update-pending",
     "update-submitted", "validated-update", "workflow-task");
 
 /// The export with every time moved by one offset: the export happened 46
@@ -70,6 +70,35 @@ async fn next(app: &Router, kind: &str, token: &Value) -> Value {
     let (status, reply) = request_protocol(app, "POST", &format!("/api/worker/{kind}-tasks/poll"), body, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     reply["task"].clone()
+}
+
+/// Completes the updates whose tasks are waiting, then the run.
+pub(super) async fn finish_after_updates(app: &Router, name: &str, token: &Value) -> usize {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut updates = 0;
+    loop {
+        let task = next(app, "workflow", token).await;
+        if task.is_null() {
+            assert!(tokio::time::Instant::now() < deadline, "{name} has no workflow task after {updates} updates");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+        let update = task["workflow_update_id"].is_string();
+        let commands = if update {
+            json!([{"type":"complete_update","update_id":task["workflow_update_id"],"result":envelope(Payload::Boolean(true))}])
+        } else {
+            complete()
+        };
+        let (status, reply) = finish_task(app, &task, commands).await;
+        if update && reply["reason"] == "update_queued_behind_wake" {
+            continue; // Something ended the wait meanwhile, so the update comes again after it.
+        }
+        assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        if !update {
+            return updates;
+        }
+        updates += 1;
+    }
 }
 
 /// Takes one activity through delivery, admission and completion.
@@ -190,6 +219,17 @@ async fn an_imported_run_that_waits_for_a_signal_finishes() {
     }
 }
 
+/// Workflow stores a signal that arrives while nothing waits for it, and the
+/// import's message cursor starts behind it. The next wait takes it, once.
+#[tokio::test]
+async fn an_imported_run_takes_a_signal_it_received_before_the_export() {
+    // It arrived during an activity, or before the ready task saw it.
+    continues("signal-early", false, vec![wait(), complete()]).await;
+    continues("signal-received", false, vec![complete()]).await;
+    // Two arrived at one wait. The second stays for the next wait.
+    continues("signals-two", false, vec![wait(), complete()]).await;
+}
+
 #[tokio::test]
 async fn an_imported_activity_keeps_its_schedule_timeouts() {
     let database = TestDatabase::new().await;
@@ -223,6 +263,30 @@ fn contract(validators: Option<Value>) -> Value {
         contract["update_validators"] = validators;
     }
     contract
+}
+
+/// The signal arrives while the update's own task waits for a worker.
+#[tokio::test]
+async fn an_update_waiting_for_a_worker_does_not_hold_a_signal_back() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    accept(&app, "updatable", &export("updatable")).await;
+    let body = json!({"worker_id":"worker","task_queue":"orders","runtime":"php","supported_workflow_types":["orders.shape.updatable-wait"],
+        "supported_activity_types":[],"workflow_command_contracts":{"orders.shape.updatable-wait":contract(Some(json!([])))},
+        "capabilities":["workflow_updates","update_validation_tasks","activity_delivery_release_v1"]});
+    let (status, reply) = request_protocol(&app, "POST", "/api/worker/register", body, "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let (status, update) = request(&app, "POST", "/api/workflows/updatable/update/note",
+        json!({"input":envelope(Payload::Array(vec![Payload::String("one".into())])),"wait_for":"accepted"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{update}");
+    approve(&app, "updatable").await;
+    finish_after_updates(&app, "updatable", &reply["registration_token"]).await;
+    let (_, run) = request(&app, "GET", "/api/workflows/updatable", Value::Null).await;
+    assert_eq!(run["status"], "completed", "{run}");
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
 }
 
 #[tokio::test]
@@ -323,7 +387,6 @@ async fn every_other_open_state_is_refused_by_the_dry_run_and_the_import() {
         ("validated-update", "open_run.condition_wait", "on a condition"),
         ("update-submitted", "open_run.update_not_applied", "hasn't applied"),
         ("update-pending", "open_run.update_not_applied", "hasn't applied"),
-        ("signal-received", "open_run.signal_not_consumed", "hasn't consumed"),
         ("signal-timeout", "open_run.signal_timeout", "a signal with a timeout"),
         ("signal-timed-out", "open_run.signal_timeout", "a signal with a timeout"),
         ("signal-timeout-fired", "open_run.signal_timeout", "a signal with a timeout"),

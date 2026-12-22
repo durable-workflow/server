@@ -57,6 +57,8 @@ Accepted states:
 - A timer is running.
 - The run waits for a signal without a timeout. Updates to such a run work
   once a worker registers their handlers.
+- The run has received signals its workflow hasn't consumed. The next waits take
+  them, in the order they arrived.
 - An `all()` of activities and timers is running, with any number of them done.
 - The history before that point holds only the events above, applied signals
   (with or without a timeout) and updates, activity heartbeats, local activities, side effects, version
@@ -73,7 +75,6 @@ application, then import it.
 | `open_run.selection` | uses `select()` |
 | `open_run.nested_group` | has a group inside another group |
 | `open_run.group_member` | has a group with members other than activities and timers |
-| `open_run.signal_not_consumed` | has received a signal its workflow hasn't consumed |
 | `open_run.signal_timeout` | waits for a signal with a timeout, or such a wait timed out |
 | `open_run.update_not_applied` | has accepted an update its workflow hasn't applied |
 | `open_run.timer_cancelled` | has a cancelled timer, other than the timeout of a signal that arrived |
