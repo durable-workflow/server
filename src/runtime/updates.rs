@@ -1740,11 +1740,7 @@ where
     /// Without such a turn, which only an earlier Server leaves out, the
     /// update's completion creates it (`release_update_behind_cancellation`).
     pub(super) async fn update_waits_behind_wake(executor: &mut DB::Connection, run_id: &str, task_id: &str) -> Result<bool> {
-        let cancelled = Self::query("SELECT cancellation_requested_at FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL")
-            .bind(run_id).fetch_optional(&mut *executor).await?;
-        if let Some(run) = cancelled
-            && Self::turn_since(&mut *executor, run_id, DB::optional_instant(&run, "cancellation_requested_at")?).await?
-        {
+        if Self::updates_held(&mut *executor, run_id).await? {
             return Ok(true);
         }
         let tasks = Self::query("SELECT status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND id<>$2")
@@ -1765,6 +1761,53 @@ where
             }
         }
         Ok(false)
+    }
+
+    /// Whether the run's accepted updates can no longer be delivered: its
+    /// cancellation was requested, and the workflow has had a turn since.
+    pub(super) async fn updates_held(executor: &mut DB::Connection, run_id: &str) -> Result<bool> {
+        let cancelled = Self::query("SELECT cancellation_requested_at FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL")
+            .bind(run_id).fetch_optional(&mut *executor).await?;
+        match cancelled {
+            Some(run) => Self::turn_since(executor, run_id, DB::optional_instant(&run, "cancellation_requested_at")?).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Closes the ready update tasks of a run whose updates are held. The
+    /// updates stay accepted and close with the run, which needs no task.
+    ///
+    /// This is the one place that decides it. A held task must not stay open:
+    /// everything that asks whether a run has an open workflow task would
+    /// count one that no worker ever gets. Signals would wait behind it,
+    /// queries too, and a lost wake-up wouldn't be found. A task that a worker
+    /// still holds follows when it comes back or its lease runs out. Then the
+    /// signals that waited behind it get their turn.
+    pub(super) async fn retire_held_updates(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        if !Self::updates_held(tx, run_id).await? {
+            return Ok(());
+        }
+        let (mut retired, at) = (false, now());
+        for task in Self::query("SELECT id,status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let held = DB::string(&task, "status")? == "leased" && DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires > at);
+            if held || !carries_update(&DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null)) {
+                continue;
+            }
+            let task_id = DB::string(&task, "id")?;
+            Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,updated_at=$1 WHERE id=$2")
+                .bind(DB::bind_time(now())).bind(&task_id).execute(&mut **tx).await?;
+            Self::query("UPDATE workflow_run_waits SET task_backed=FALSE,task_id=NULL,task_type=NULL,task_status=NULL,updated_at=$1 WHERE workflow_run_id=$2 AND task_id=$3 AND kind='update' AND status='open'")
+                .bind(DB::bind_time(now())).bind(run_id).bind(&task_id).execute(&mut **tx).await?;
+            retired = true;
+        }
+        if retired {
+            let run = Self::query("SELECT queue FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+            Self::enqueue_next_message(tx, run_id, &DB::string(&run, "queue")?, super::wait_history::HeldWaits::Scoped).await?;
+            tx.summary_changed(run_id);
+        }
+        Ok(())
     }
 
     /// Server #1811: whether the task writes the run's open logical turn.
@@ -1876,6 +1919,7 @@ where
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(tx, run_id, ordinal, &task_id).await?;
         }
+        Self::retire_held_updates(tx, run_id).await?;
         Ok(json!({"task_id":task_id,"workflow_task_attempt":attempt.as_i64().map_or(Value::Null, Value::from),
             "error":error,
             "reason":reason,"protocol_version":super::WORKER_PROTOCOL_VERSION,

@@ -163,6 +163,10 @@ where
         let Some(wait) = open else {
             return Ok(true);
         };
+        // A held update has no task and needs none (`retire_held_updates`).
+        if DB::optional_string(wait, "task_id")?.is_none() && Self::updates_held(tx, run).await? {
+            return Ok(true);
+        }
         let id = DB::string(wait, "update_id")?;
         let name = DB::string(wait, "target_name")?;
         let Some(task_id) = DB::optional_string(wait, "task_id")? else {

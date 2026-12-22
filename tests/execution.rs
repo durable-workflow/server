@@ -253,6 +253,8 @@ mod retry_message_tasks;
 mod signal_applied_values;
 #[path = "execution/update_admission.rs"]
 mod update_admission;
+#[path = "execution/cancellation_beside_messages.rs"]
+mod cancellation_beside_messages;
 #[path = "execution/updates_beside_wakes.rs"]
 mod updates_beside_wakes;
 #[path = "execution/update_wake_order.rs"]

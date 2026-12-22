@@ -2751,6 +2751,9 @@ where
         } else {
             None
         };
+        // Server #2063: a cancelled run's updates are held once its workflow
+        // had a turn. They close with the run, and signals go on.
+        let update = if update.is_some() && Self::updates_held(&mut *tx, run_id).await? { None } else { update };
         if let Some(update) = update
             && Self::blocking_signal(
                 tx,
@@ -4587,6 +4590,8 @@ where
                 && !(self.workflow_turn_mode.records()
                     && Self::writes_open_turn(&mut **tx, &run_id, &DB::string(&task, "id")?).await?)
             {
+                // Its worker lost the lease, or an earlier Server left it.
+                Self::retire_held_updates(tx, &run_id).await?;
                 continue;
             }
             if kind == "workflow" && !Self::workflow_history_supported(&mut **tx, &worker, &run_id).await? {
@@ -4846,6 +4851,10 @@ where
                 .bind(DB::optional_time(ready_origin)).bind(worker_id).bind(DB::bind_time(expires)).bind(count).bind(DB::bind_time(leased_at))
                 .bind(DB::document(&task_payload)).bind(sticky_worker.as_deref()).bind(DB::optional_time(sticky_until)).bind(sticky_mode)
                 .bind(DB::optional_time(sticky_mode.map(|_| leased_at))).bind(&task_id).execute(&mut **tx).await?;
+            // The workflow's turn after its cancellation holds its updates.
+            if kind == "workflow" && cancellation.is_some() && !update_task(&task_payload) {
+                Self::retire_held_updates(tx, &run_id).await?;
+            }
             // A lease is worker authority, not an authored lifecycle commit.
             if kind == "workflow" {
                 Self::query("UPDATE workflow_run_waits SET task_status='leased',updated_at=$1 WHERE workflow_run_id=$2 AND task_id=$3 AND ((kind='child' AND status IN ('resolved','cancelled')) OR (kind='update' AND status='open'))")
@@ -5538,10 +5547,16 @@ where
                     "outcome":"failed","recorded":true,"reason":null,"next_task_id":null}),
                 );
             }
-            let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-                .bind(&run_id).fetch_one(&mut *tx).await?;
+            // Another turn takes the place of this one's retry. An update's
+            // task doesn't, because it doesn't run the workflow (Server #2063).
+            let open = if update_task(&payload) {
+                Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
+                    .bind(&run_id).fetch_one(&mut *tx).await? != 0
+            } else {
+                Self::turn_open(&mut tx, &run_id).await?
+            };
             let mut next_task_id = None;
-            if open == 0 || turn.is_some() {
+            if !open || turn.is_some() {
                 for field in [
                     "failure_reason",
                     "failure_sequence",
@@ -5601,6 +5616,10 @@ where
                     }
                 }
                 next_task_id = Some(next);
+                if update_task(&payload) && Self::updates_held(&mut tx, &run_id).await? {
+                    Self::retire_held_updates(&mut tx, &run_id).await?;
+                    next_task_id = None;
+                }
             }
             tx.commit().await?;
             self.wake.notify_waiters();
