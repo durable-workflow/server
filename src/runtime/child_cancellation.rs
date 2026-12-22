@@ -77,15 +77,6 @@ fn descendant(parent: &Value, request_id: &str, instance: &str, run: &str) -> Va
         "cleanup_deadline_at": parent["cleanup_deadline_at"], "lineage": lineage})
 }
 
-pub(super) fn child_status(event_type: &str) -> &'static str {
-    match event_type {
-        "WorkflowCompleted" => "completed",
-        "WorkflowFailed" => "failed",
-        "WorkflowCancelled" => "cancelled",
-        _ => "terminated",
-    }
-}
-
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -130,22 +121,25 @@ where
         let task_id = DB::string(task, "id")?;
         let marks = Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type IN ('ChildCancellationRequested','ChildCancellationResolved')")
             .bind(&parent_run).bind(request_id).fetch_all(&mut **tx).await?;
-        let mut requested = false;
+        // The call is asked once. A child that continued as new since then
+        // took the request along (Server #2088).
+        let mut requested = None;
         let mut resolved = false;
         for mark in &marks {
             let payload = DB::document_row(mark, "payload")?;
-            if payload["sequence"] == sequence && payload["child_workflow_run_id"] == boundary.child_run.as_str() {
+            if payload["sequence"] == sequence && payload["child_workflow_instance_id"] == boundary.child_instance.as_str() {
                 match DB::string(mark, "event_type")?.as_str() {
-                    "ChildCancellationRequested" => requested = true,
+                    "ChildCancellationRequested" => requested = Some(payload),
                     _ => resolved = true,
                 }
             }
         }
-        // `ChildRunHistory`: a timed-out child is not a terminal resolution here.
-        let terminal = Self::query("SELECT id,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCompleted','WorkflowFailed','WorkflowCancelled','WorkflowTerminated') ORDER BY sequence LIMIT 1")
+        // `ChildRunHistory` leaves out a timed-out child. The delivery then
+        // waited for a child that had already ended (Server #2084).
+        let terminal = Self::query(super::step_outcomes::RUN_CLOSURE_SQL)
             .bind(&boundary.child_run).fetch_optional(&mut **tx).await?;
         let snapshot = Self::task_snapshot(task)?;
-        if !requested && terminal.is_none() {
+        if requested.is_none() && terminal.is_none() {
             let RequestOutcome { outcome, rejection, .. } =
                 Self::request_child_cancellation_from_parent(tx, boundary, parent_context, None, codec).await?;
             let mut payload = Self::child_cancellation_payload(tx, sequence, boundary, parent_context).await?;
@@ -159,9 +153,18 @@ where
         {
             let kind = DB::string(terminal, "event_type")?;
             let mut payload = Self::child_cancellation_payload(tx, sequence, boundary, parent_context).await?;
-            payload["child_status"] = json!(child_status(&kind));
+            // It resolves the request the parent recorded, which the Go SDK
+            // compares, and not the one a continued child derived from it.
+            if let Some(requested) = requested.as_ref().filter(|requested| requested["request_outcome"] == "accepted") {
+                for field in ["child_request_id", "child_root_request_id", "child_cleanup_deadline_at"] {
+                    payload[field] = requested[field].clone();
+                }
+            }
+            let (status, event_type) = super::step_outcomes::child_closure(&kind)
+                .ok_or_else(|| refuse(StatusCode::CONFLICT, "child_terminal_history_not_recorded"))?;
+            payload["child_status"] = json!(status);
             payload["child_terminal_history_event_id"] = json!(DB::string(terminal, "id")?);
-            payload["child_terminal_event_type"] = json!(kind);
+            payload["child_terminal_event_type"] = json!(event_type);
             payload["reason"] = DB::document_row(terminal, "payload")?["reason"].clone();
             payload["task"] = snapshot;
             Self::append_by_command_id(tx, &parent_run, "ChildCancellationResolved", payload, Some(&task_id), request_id).await?;
@@ -572,6 +575,28 @@ where
             .await?;
         Self::finish_close(tx, &run, command, &command_id, reason.as_deref(), at, depth + 1).await?;
         Ok(None)
+    }
+
+    /// Whether the run holds a cancellation request that its workflow hasn't
+    /// seen, and that a continued run can take over (Server #2088). A run's
+    /// timeout cleanup stays with the run that timed out.
+    pub(super) async fn request_movable(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<bool> {
+        Ok(Self::cancellation_request(run)?.is_some()
+            && DB::optional_number(run, "cancellation_delivery_sequence")?.is_none()
+            && Self::active_timeout_cleanup(tx, run).await?.is_none())
+    }
+
+    /// Gives a run's request to the run it continued as. The continued run's
+    /// request descends from the first one, as a child's request does, so the
+    /// root and the cleanup deadline stay the same.
+    pub(super) async fn move_cancellation_request(tx: &mut Transaction<'_, DB>, old: &str, instance: &str, next: &str) -> Result<()> {
+        let unavailable = || refuse(StatusCode::CONFLICT, "cancellation_parent_context_unavailable");
+        let context = Self::current_cancellation_context(tx, old).await?.ok_or_else(unavailable)?;
+        let caller = json!({"caller": {"type": "workflow", "label": "Workflow"}, "auth": {"status": "not_applicable", "method": "none"},
+            "workflow": {"continued_from_run_id": old}});
+        let boundary = ChildBoundary { child_instance: instance.to_owned(), child_run: next.to_owned(), policy: "continue_as_new".into() };
+        let moved = Self::request_child_cancellation_from_parent(tx, &boundary, &context, Some(&caller), Arc::new(Semaphore::new(1))).await?;
+        if moved.outcome == "accepted" { Ok(()) } else { Err(unavailable()) }
     }
 
     /// `WorkflowStub::attemptRequestCancellationFromParent`: the child takes

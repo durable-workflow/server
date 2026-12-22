@@ -632,3 +632,22 @@ async fn a_waiting_local_policy_holds_delivery_until_the_stop_receipt() {
             "request_id":request_id,"sequence":1,"call_kind":"local_activity"}), "1.20").await;
     assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
 }
+
+// Server #2085: before the delivery, the prefix of a local activity accepts
+// what a completion accepts.
+#[tokio::test]
+async fn a_local_prefix_is_accepted_before_a_cancellation_is_delivered() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "local-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "local-cancelled").await;
+    let task = claim(&app, "local-worker").await;
+    let (status, body) = request(&app, "POST", "/api/workflows/local-cancelled/request-cancellation", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let commands = json!([{"type":"record_side_effect","result":envelope(Payload::Long(7))}, marker("before-local")]);
+    let (status, receipt) = checkpoint(&app, &task, json!({"checkpoint_id":"local-1","start_sequence":1,"commands":commands}), "1.20").await;
+    assert_eq!((status, receipt["checkpointed"].clone(), receipt["next_sequence"].clone()), (StatusCode::OK, json!(true), json!(3)), "{receipt}");
+    let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    assert!(recorded.ends_with(&["SideEffectRecorded".to_owned(), "VersionMarkerRecorded".to_owned()]), "{recorded:?}");
+    database.remove().await;
+}

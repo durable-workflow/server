@@ -178,6 +178,20 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-before-scope",
+            summary: "a run is cancelled around a turn that checkpoints a side effect, opens a scope and waits in it",
+            workflow_type: "explore.prefix",
+            activity_types: &["cleanup"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::RequestCancellation],
+            script: cancelled_scope_prefix,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            replay_blocks: 0,
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "mixed",
             summary: "two signals, an update, a query, an activity with retry and a timer at once",
             workflow_type: "explore.mixed",
@@ -605,6 +619,38 @@ fn cancelled_wait(turn: &Turn) -> Step {
     } else {
         vec![]
     })
+}
+
+/// A side effect, then a scope with a signal wait in it. An SDK checkpoints
+/// the side effect before it opens the scope, so a cancellation requested
+/// before or during the turn meets the checkpoint first (Server #2085). It is
+/// delivered at the wait and one cleanup activity follows.
+fn cancelled_scope_prefix(turn: &Turn) -> Step {
+    if turn.has("CancellationScopeDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    if !turn.has("SideEffectRecorded") && !turn.calls.iter().any(|call| call["checkpointed"] == true) {
+        return Step::Call("cancellation-scopes/checkpoint", json!({"checkpoint_id": "prefix", "start_sequence": 1,
+            "commands": [{"type": "record_side_effect", "result": envelope(Payload::Long(1))}]}));
+    }
+    let opened = turn.of("CancellationScopeOpened").next().map(|event| event["payload"]["scope_id"].clone());
+    let Some(scope) = opened.or_else(|| turn.calls.iter().find(|call| call["opened"] == true).map(|call| call["scope_id"].clone())) else {
+        return Step::Call("cancellation-scopes/open", json!({"sequence": 2, "parent_scope_id": "root", "shield_parent": false}));
+    };
+    if !turn.delivered("stop").is_empty() {
+        return Step::Complete(vec![complete_workflow("signalled")]);
+    }
+    if let Some(event) = turn.of("CancellationScopeRequested").next() {
+        let at = json!({"scope_id": scope, "request_id": event["payload"]["request_id"], "sequence": 3, "call_kind": "signal"});
+        let prepared = turn.calls.iter().any(|call| call["prepared"] == true);
+        return Step::Call(if prepared { "cancellation-scopes/deliver" } else { "cancellation-scopes/prepare" }, at);
+    }
+    // The scope took the request as it opened. This turn's history was read
+    // before that, so the next one delivers.
+    if turn.has("SignalWaitOpened") || turn.task["cancellation_request"].is_object() {
+        return Step::Complete(vec![]);
+    }
+    Step::Complete(vec![json!({"type": "open_signal_wait", "signal_name": "stop", "cancellation_scope_id": scope})])
 }
 
 /// Everything at once: an activity with retry and a timer, a `note` handler,

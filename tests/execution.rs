@@ -197,6 +197,8 @@ mod prepared_local_activities;
 mod prepared_local_groups;
 #[path = "execution/scope_execution.rs"]
 mod scope_execution;
+#[path = "execution/ended_steps.rs"]
+mod ended_steps;
 #[path = "execution/scoped_task_history.rs"]
 mod scoped_task_history;
 #[path = "execution/scope_cleanup.rs"]
@@ -1736,7 +1738,7 @@ async fn request_protocol_with(
         .get("x-durable-workflow-protocol-version")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = to_bytes(response.into_body(), 4 * 1024 * 1024)
+    let body = to_bytes(response.into_body(), 16 * 1024 * 1024)
         .await
         .unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();

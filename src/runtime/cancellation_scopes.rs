@@ -106,13 +106,6 @@ const STEP_EVENTS: &[&str] = &[
     // Native's scope cancellation request owns its sequence (Server #1800).
     "ScopeCancellationRequested",
 ];
-/// `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
-const RESOLUTION_EVENTS: &[&str] = &[
-    "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut", "TimerFired", "TimerCancelled",
-    "ConditionWaitSatisfied", "ConditionWaitTimedOut", "SignalApplied", "ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled",
-    "ChildRunTerminated", "ServiceCallCompleted", "ServiceCallFailed", "ServiceCallCancelled", "SelectionResolved",
-    "SelectionOperationCancelled",
-];
 const OPERATION_EVENTS: &[&str] =
     &["ActivityScheduled", "TimerScheduled", "ChildWorkflowScheduled", "SignalWaitOpened", "ConditionWaitOpened"];
 
@@ -1275,7 +1268,7 @@ fn parallel_eligibility(events: &[Event], sequence: i64, span: i64, request_sequ
 fn resolved_before(events: &[Event], sequence: i64, request_sequence: i64) -> bool {
     events.iter().any(|event| {
         event.sequence < request_sequence
-            && RESOLUTION_EVENTS.contains(&event.kind.as_str())
+            && super::step_outcomes::resolves_call(&event.kind)
             && (event.payload["sequence"] == sequence
                 || event.kind == "SelectionOperationCancelled"
                     && event.payload["member_base_sequence"].as_i64().zip(event.payload["member_size"].as_i64())
@@ -2414,8 +2407,14 @@ store_methods! {
             Some(child) if DB::string(child, "workflow_instance_id")? == child_instance && DB::string(child, "namespace")? == parent_namespace => {}
             _ => return Err(no("cancellation_scope_child_target_mismatch")),
         }
-        let terminal_sql = "SELECT id,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCompleted','WorkflowFailed','WorkflowCancelled','WorkflowTerminated') ORDER BY sequence LIMIT 1";
-        let mut terminal = Self::query(terminal_sql).bind(&child_run).fetch_optional(&mut **tx).await?;
+        let terminal_sql = super::step_outcomes::RUN_CLOSURE_SQL;
+        // A child that continued as new after the preparation is still the
+        // prepared member: its current run is asked to cancel, and ends it.
+        let target_run = match Self::current_child_run(tx, &child_run, &child_instance).await? {
+            Some(run) => DB::string(&run, "id")?,
+            None => child_run.clone(),
+        };
+        let mut terminal = Self::query(terminal_sql).bind(&target_run).fetch_optional(&mut **tx).await?;
         let base = child_base(run_id, reference, member);
         let snapshot = Self::task_snapshot(&claim)?;
         let receipt = child_receipt(&events, reference, member, "ChildCancellationRequested")?.cloned();
@@ -2431,11 +2430,11 @@ store_methods! {
                         "workflow": {"parent_instance_id": facts.instance, "parent_run_id": run_id, "sequence": member["sequence"],
                             "child_call_id": member["child_call_id"], "cancellation_scope_id": reference.scope_id}});
                     let boundary = super::child_cancellation::ChildBoundary { child_instance: child_instance.clone(),
-                        child_run: child_run.clone(), policy: policy.clone() };
+                        child_run: target_run.clone(), policy: policy.clone() };
                     Self::request_scoped_child_cancellation(tx, &boundary, &parent, &caller).await?;
-                    context = Self::current_cancellation_context(tx, &child_run).await?.unwrap_or(Value::Null);
+                    context = Self::current_cancellation_context(tx, &target_run).await?.unwrap_or(Value::Null);
                     outcome = "accepted";
-                    terminal = Self::query(terminal_sql).bind(&child_run).fetch_optional(&mut **tx).await?;
+                    terminal = Self::query(terminal_sql).bind(&target_run).fetch_optional(&mut **tx).await?;
                 }
                 let events = Self::scope_events(tx, run_id).await?;
                 if expired(&events, &scopes)? {
@@ -2468,9 +2467,10 @@ store_methods! {
             payload["child_request_id"] = receipt["child_request_id"].clone();
             payload["child_root_request_id"] = receipt["child_root_request_id"].clone();
             payload["child_cleanup_deadline_at"] = receipt["child_cleanup_deadline_at"].clone();
-            payload["child_status"] = json!(super::child_cancellation::child_status(&kind));
+            let (status, event_type) = super::step_outcomes::child_closure(&kind).ok_or_else(|| no("cancellation_scope_child_history_invalid"))?;
+            payload["child_status"] = json!(status);
             payload["child_terminal_history_event_id"] = json!(DB::string(terminal, "id")?);
-            payload["child_terminal_event_type"] = json!(kind);
+            payload["child_terminal_event_type"] = json!(event_type);
             payload["reason"] = DB::document_row(terminal, "payload")?["reason"].clone();
             payload["task"] = snapshot;
             Self::append_returning(tx, run_id, "ChildCancellationResolved", payload, Some(task_id), None).await?;
@@ -3465,18 +3465,27 @@ fn activity_resolved(events: &[Event], facts: &RunFacts, execution_id: &str) -> 
         return false;
     };
     let cancelled = events.iter().find(|event| event.kind == "ActivityCancelled" && event.payload["activity_execution_id"] == execution_id);
+    // A deadline can end an activity before its first attempt or between two,
+    // so its own end is an outcome whichever attempt it names (Server #2084).
+    if events.iter().any(|event| {
+        super::step_outcomes::ends_activity_itself(&event.kind)
+            && event.payload["activity_execution_id"] == execution_id
+            && event.payload["sequence"] == sequence
+            && event.sequence > scheduled.sequence
+            && cancelled.is_none_or(|cancelled| event.sequence < cancelled.sequence)
+    }) {
+        return true;
+    }
     let started = events.iter().filter(|event| event.kind == "ActivityStarted" && event.payload["activity_execution_id"] == execution_id).last();
     if let Some(started) = started
         && let Some(attempt) = started.payload["activity_attempt_id"].as_str()
         && events.iter().any(|event| {
-            let closed = matches!(event.kind.as_str(), "ActivityCompleted" | "ActivityFailed")
-                || event.kind == "ActivityRetryScheduled"
-                    && event.payload["activity_attempt"]["id"] == attempt
-                    && event.payload["activity_attempt"]["activity_execution_id"] == execution_id
-                    && event.payload["activity_attempt"]["status"] == "failed"
-                    && event.payload["activity_attempt"]["closed_at"].is_string()
-                    && event.payload["timeout_kind"].is_null();
-            closed
+            event.kind == "ActivityRetryScheduled"
+                && event.payload["activity_attempt"]["id"] == attempt
+                && event.payload["activity_attempt"]["activity_execution_id"] == execution_id
+                && event.payload["activity_attempt"]["status"] == "failed"
+                && event.payload["activity_attempt"]["closed_at"].is_string()
+                && event.payload["timeout_kind"].is_null()
                 && event.payload["activity_execution_id"] == execution_id
                 && event.payload["activity_attempt_id"] == attempt
                 && event.payload["sequence"] == sequence

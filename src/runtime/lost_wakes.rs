@@ -25,11 +25,11 @@ pub(super) const CANDIDATES: &str = "SELECT r.id FROM workflow_runs r WHERE r.st
     AND EXISTS (SELECT 1 FROM workflow_updates u WHERE u.workflow_run_id=r.id) \
     AND NOT EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=r.id AND t.task_type='workflow' AND t.status IN ('ready','leased'))";
 const WORKFLOW_TASKS: &str = "SELECT id,status,payload,leased_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' ORDER BY available_at,id";
-const OUTCOMES: &str = "SELECT id,event_type,payload,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
+pub(super) const OUTCOMES: &str = "SELECT id,event_type,payload,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
     AND event_type IN ('TimerFired','ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCompleted','ChildRunFailed',\
     'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied','UpdateApplied') ORDER BY sequence DESC LIMIT 200";
 /// The latest of those, or of the stop receipts a held delivery waits for.
-const LATEST_OUTCOME: &str = "SELECT recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
+pub(super) const LATEST_OUTCOME: &str = "SELECT recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
     AND event_type IN ('TimerFired','ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCompleted','ChildRunFailed',\
     'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied','UpdateApplied','ActivityCancellationAcknowledged') \
     ORDER BY sequence DESC LIMIT 1";

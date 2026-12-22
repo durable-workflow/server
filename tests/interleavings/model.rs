@@ -1129,16 +1129,8 @@ impl World {
             }
         }
         let mut history = task["history_events"].as_array().cloned().unwrap_or_default();
-        let mut token = task["next_history_page_token"].as_str().map(str::to_owned);
-        while let Some(page) = token.take() {
-            let mut body = self.fence(&task);
-            body["next_history_page_token"] = json!(page);
-            let (status, answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/history"), body).await;
-            if status != StatusCode::OK {
-                return Err(fail("worker-polls", format!("task history page -> {status}: {}", short(&answer, 300))));
-            }
-            history.extend(answer["history_events"].as_array().cloned().unwrap_or_default());
-            token = answer["next_history_page_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        if let Some(page) = task["next_history_page_token"].as_str() {
+            history.extend(self.history_pages(&task, page.to_owned()).await?);
         }
         if let Some(signal) = task["workflow_signal_id"].as_str() {
             self.delivered_signals.insert(signal.to_owned());
@@ -1263,6 +1255,7 @@ impl World {
         let step = (self.scenario.script)(turn);
         let id = turn.task["task_id"].as_str().unwrap_or_default().to_owned();
         let fence = self.fence(&turn.task);
+        let turn_task = turn.task.clone();
         let snapshot = turn.history.last().and_then(|event| event["sequence"].as_i64()).unwrap_or(0);
         match step {
             Step::Call(route, fields) => {
@@ -1272,7 +1265,20 @@ impl World {
                 }
                 let (status, mut answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/{route}"), body).await;
                 answer["http_status"] = json!(status.as_u16());
-                let released = answer["claim_released"] != false;
+                // Once the lease has passed, the Server names the lost claim.
+                let lost = matches!(answer["reason"].as_str(), Some("lease_owner_mismatch" | "workflow_task_attempt_mismatch" | "task_not_leased"
+                    | "workflow_claim_mismatch" | "workflow_claim_expired"));
+                let released = lost || answer["claim_released"] != false;
+                // An SDK reads its history again after it opened a scope or
+                // saved a prefix: the scope may have taken a request at once.
+                if (answer["opened"] == true || answer["checkpointed"] == true)
+                    && let Some(token) = answer["history_refresh_page_token"].as_str()
+                {
+                    let history = self.history_pages(&turn_task, token.to_owned()).await?;
+                    if let Some(turn) = self.turn.as_mut() {
+                        turn.history = history;
+                    }
+                }
                 if let Some(turn) = self.turn.as_mut() {
                     turn.calls.push(answer);
                 }
@@ -1332,6 +1338,24 @@ impl World {
             _ => return false,
         };
         source.is_some() && turn.history.iter().any(|event| event["payload"][field].as_str() == source)
+    }
+
+    /// A leased task's history from a page token on.
+    async fn history_pages(&mut self, task: &Value, first: String) -> Result<Vec<Value>, Failure> {
+        let id = task["task_id"].as_str().unwrap_or_default();
+        let mut history = Vec::new();
+        let mut token = Some(first);
+        while let Some(page) = token {
+            let mut body = self.fence(task);
+            body["next_history_page_token"] = json!(page);
+            let (status, answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/history"), body).await;
+            if status != StatusCode::OK {
+                return Err(fail("worker-polls", format!("task history page -> {status}: {}", short(&answer, 300))));
+            }
+            history.extend(answer["history_events"].as_array().cloned().unwrap_or_default());
+            token = answer["next_history_page_token"].as_str().filter(|token| !token.is_empty()).map(str::to_owned);
+        }
+        Ok(history)
     }
 
     fn finish_turn(&mut self, snapshot: i64) {

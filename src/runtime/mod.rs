@@ -134,6 +134,7 @@ mod memo_limits;
 mod observability_context;
 mod history_meter;
 mod standalone_activities;
+mod step_outcomes;
 mod archive;
 mod auth_guard;
 pub mod backup_hold;

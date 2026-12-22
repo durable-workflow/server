@@ -215,7 +215,7 @@ async fn the_route_checks_protocol_fields_and_claim_before_core() {
 }
 
 #[tokio::test]
-async fn a_prefix_waits_for_a_root_cancellation_to_be_delivered() {
+async fn after_a_root_cancellation_is_delivered_only_cleanup_is_checkpointed() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
@@ -225,7 +225,10 @@ async fn a_prefix_waits_for_a_root_cancellation_to_be_delivered() {
     assert_eq!(response.0, StatusCode::ACCEPTED, "{}", response.1);
     let pending = response.1["cancellation_request"].clone();
     let task = claim(&app, "scope-worker").await;
-    let (status, refused) = checkpoint(&app, &task, json!({"checkpoint_id":"c","start_sequence":1,"commands":prefix()}), "1.20").await;
+
+    // Before the delivery, a checkpoint refuses what a completion refuses.
+    let child = json!([{"type":"start_child_workflow","workflow_type":"echo","arguments":envelope(Payload::Array(vec![]))}]);
+    let (status, refused) = checkpoint(&app, &task, json!({"checkpoint_id":"c","start_sequence":1,"commands":child}), "1.20").await;
     assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_requested")), "{refused}");
 
     // Delivered at sequence 1, a prefix after the boundary is cleanup.

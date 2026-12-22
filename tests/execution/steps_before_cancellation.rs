@@ -205,7 +205,6 @@ fn refused_endings() -> Vec<(&'static str, Value, &'static str)> {
         ("condition", json!([condition()]), command),
         ("signal", json!([{"type":"open_signal_wait","signal_name":"go"}]), command),
         ("child", json!([{"type":"start_child_workflow","workflow_type":"echo","arguments":envelope(Payload::Array(vec![]))}]), command),
-        ("continue", json!([{"type":"continue_as_new","arguments":envelope(Payload::Array(vec![]))}]), command),
         ("group", json!([in_group(clean(), 0, false), in_group(timer.clone(), 1, false)]), group),
         ("selection", json!([in_group(clean(), 0, true), in_group(timer, 1, true)]), group),
     ]
@@ -358,6 +357,122 @@ async fn a_task_that_ends_in_a_wait_inside_a_scope_is_delivered_again_with_the_c
     let task = claim(&app, &run).await;
     delivers(&app, &task, &request_id, 4).await;
     closes_cancelled(&app, &task).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+fn effect() -> Value {
+    json!({"type":"record_side_effect","result":envelope(Payload::Long(1))})
+}
+
+async fn checkpoints(app: &Router, task: &Value, id: &str, sequence: i64, commands: &Value) -> Value {
+    let (status, body) = call(app, task, "cancellation-scopes/checkpoint",
+        json!({"checkpoint_id":id,"start_sequence":sequence,"commands":commands})).await;
+    assert_eq!((status, &body["checkpointed"]), (StatusCode::OK, &json!(true)), "{commands}: {body}");
+    body
+}
+
+/// Delivers at the first wait in the scope, cleans up once and closes.
+async fn cleans_up_in_scope(app: &Router, workflow: &str, run: &Value, task: &Value, scope: &str, sequence: i64, kind: &str) -> Value {
+    let history = run_history(app, &json!(workflow), run).await;
+    let requests = payloads(&history, "CancellationScopeRequested");
+    assert_eq!(requests.len(), 1, "{workflow}: {history}");
+    let boundary = json!({"scope_id":scope,"request_id":requests[0]["request_id"],"sequence":sequence,"call_kind":kind});
+    for route in ["prepare", "deliver"] {
+        let (status, body) = call(app, task, &format!("cancellation-scopes/{route}"), boundary.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+    }
+    completes(app, task, json!([clean()])).await;
+    finish_clean(app).await;
+    let task = claim(app, run).await;
+    completes(app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+    run_history(app, &json!(workflow), run).await
+}
+
+// Server #2085: an SDK checkpoints its earlier steps before it opens a scope.
+// With the run's cancellation requested and not yet delivered, the checkpoint
+// takes the same steps as a completion.
+#[tokio::test]
+async fn a_step_checkpointed_before_a_scope_does_not_block_the_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let steps = [
+        ("effect", "SideEffectRecorded", effect()),
+        ("marker", "VersionMarkerRecorded", json!({"type":"record_version_marker","change_id":"rate","version":1,"min_supported":-1,"max_supported":1})),
+        ("memo", "MemoUpserted", json!({"type":"upsert_memo","entries":envelope(Payload::Map(std::collections::BTreeMap::from([("k".into(), Payload::Long(1))])))})),
+        ("attributes", "SearchAttributesUpserted", json!({"type":"upsert_search_attributes","attributes":{"K":"v"}})),
+    ];
+    for (name, event, step) in steps {
+        for started in [false, true] {
+            let workflow = format!("checkpoint-{name}-{started}");
+            let run = start(&app, &workflow).await["run_id"].clone();
+            let mut next = 1;
+            if started {
+                completes(&app, &claim(&app, &run).await, json!([clean()])).await;
+                finish_clean(&app).await;
+                next = 2;
+            }
+            cancel(&app, &workflow).await;
+            let task = claim(&app, &run).await;
+            let first = checkpoints(&app, &task, "c", next, &json!([step])).await;
+            assert_eq!((&first["duplicate"], &first["next_sequence"]), (&json!(false), &json!(next + 1)), "{workflow}: {first}");
+            let again = checkpoints(&app, &task, "c", next, &json!([step])).await;
+            assert_eq!(again["duplicate"], true, "{workflow}: {again}");
+            let scope = opens(&app, &task, next + 1, "root", false).await;
+            let history = cleans_up_in_scope(&app, &workflow, &run, &task, &scope, next + 2, "timer").await;
+            let sequences: Vec<_> = payloads(&history, event).iter().map(|payload| payload["sequence"].clone()).collect();
+            assert_eq!(sequences, [json!(next)], "{workflow}: {history}");
+            assert_eq!(payloads(&history, "ActivityScheduled").last().unwrap()["sequence"], next + 3, "{workflow}: {history}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// With Server #2078: the cancellation arrives while the worker runs the task.
+// Its checkpoint is recorded, its completion isn't, and the task is delivered
+// again. The next worker replays the recorded step and can't record it twice.
+#[tokio::test]
+async fn a_checkpointed_step_is_applied_once_when_the_completion_is_refused() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    for requested_first in [false, true] {
+        let workflow = format!("checkpoint-refused-{requested_first}");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let stale = claim(&app, &run).await;
+        if requested_first {
+            cancel(&app, &workflow).await;
+        }
+        checkpoints(&app, &stale, "c", 1, &json!([effect()])).await;
+        if !requested_first {
+            cancel(&app, &workflow).await;
+        }
+        let scope = opens(&app, &stale, 2, "root", false).await;
+        let signal = json!({"type":"open_signal_wait","signal_name":"go","cancellation_scope_id":scope});
+        let answer = call(&app, &stale, "complete", json!({"commands":[signal]})).await;
+        claim_is_over(&stale, &answer, "cancellation_cleanup_command_not_available");
+
+        let task = claim(&app, &run).await;
+        assert_eq!(task["task_id"], stale["task_id"], "{task}");
+        assert!(task["cancellation_request"].is_object(), "{task}");
+        let effects = |history: &Value| payloads(history, "SideEffectRecorded").iter().map(|payload| payload["sequence"].clone()).collect::<Vec<_>>();
+        let delivered = json!(task["history_events"]);
+        assert_eq!(effects(&delivered), [json!(1)], "{workflow}: the next delivery replays the step: {delivered}");
+        // Neither worker can write the step again.
+        for (worker, reason) in [(&stale, "workflow_task_attempt_mismatch"), (&task, "cancellation_scope_checkpoint_sequence_mismatch")] {
+            let (status, refused) = call(&app, worker, "cancellation-scopes/checkpoint",
+                json!({"checkpoint_id":"again","start_sequence":1,"commands":[effect()]})).await;
+            assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!(reason)), "{workflow}: {refused}");
+        }
+        assert_eq!(opens(&app, &task, 2, "root", false).await, scope, "{workflow}");
+        let history = cleans_up_in_scope(&app, &workflow, &run, &task, &scope, 3, "signal").await;
+        assert_eq!(effects(&history), [json!(1)], "{workflow}: {history}");
+        assert_eq!(payloads(&history, "CancellationScopeOpened").len(), 1, "{workflow}: {history}");
+    }
     runtime.close().await;
     database.remove().await;
 }

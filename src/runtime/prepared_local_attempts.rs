@@ -1456,8 +1456,8 @@ store_methods! {
         // Accepted cancellation fences the attempt at once, without waiting
         // for its lease to lapse; the new claim stays intact.
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && run_cleanup.is_none() {
-            let (_, event) = match Self::cancellation_fence(tx, &run, &execution_row, &attempt_id).await? {
-                Ok(fence) => fence,
+            let event = match self.cancelled_attempt_fence(tx, &run, task, &execution_row, &attempt_id, owner, task_attempt).await? {
+                Ok(event) => event,
                 Err(reason) => return refusal(reason),
             };
             let mut fenced = refused_recovery("cancellation_requested");
@@ -2197,8 +2197,8 @@ store_methods! {
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some()
             && (run_cleanup.is_none() || DB::optional_instant(&run, "cancellation_deadline_at")?.is_none_or(|deadline| at >= deadline))
         {
-            let (_, event) = match Self::cancellation_fence(tx, &run, &execution_row, attempt_id).await? {
-                Ok(fence) => fence,
+            let event = match self.cancelled_attempt_fence(tx, &run, &task, &execution_row, attempt_id, owner, task_attempt).await? {
+                Ok(event) => event,
                 Err(reason) => return refusal(reason),
             };
             let mut fenced = refused_outcome(if run_cleanup.is_some() { "cancellation_deadline_expired" } else { "cancellation_requested" }, attempt_id);
@@ -2509,6 +2509,46 @@ store_methods! {
         }
         Self::deliver_activity_cancellation(tx, &run_id, &request_id, DB::number(execution_row, "sequence")?, now()).await?;
         Ok(Ok((context, Self::cancelled_event(tx, &run_id, &request_id, attempt_id).await?)))
+    }
+
+    /// The fence for an outcome or a recovery that meets the run's request
+    /// (Server #2084). A member of a requested scope is fenced by its scope's
+    /// request, as its control route does: the scope's delivery doesn't accept
+    /// a fence under the run's. Returns the fence's event.
+    #[allow(clippy::too_many_arguments)]
+    async fn cancelled_attempt_fence(&self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, execution_row: &DB::Row,
+        attempt_id: &str, owner: &str, task_attempt: i64) -> Result<std::result::Result<Option<String>, &'static str>>
+    {
+        let run_id = DB::string(run, "id")?;
+        let options = DB::optional_document_row(execution_row, "activity_options")?.unwrap_or(Value::Null);
+        let scope_id = options["cancellation_scope_id"].as_str().unwrap_or(super::cancellation_scopes::ROOT);
+        if scope_id == super::cancellation_scopes::ROOT || options.get("cancellation_cleanup").is_some()
+            || !Self::scope_requested(tx, &run_id, scope_id).await?
+        {
+            return Ok(Self::cancellation_fence(tx, run, execution_row, attempt_id).await?.map(|(_, event)| event));
+        }
+        let held = DB::string(task, "status")? == "leased" && DB::optional_string(task, "lease_owner")?.as_deref() == Some(owner)
+            && DB::number(task, "attempt_count")? == task_attempt;
+        if !held {
+            return Ok(Err("workflow_claim_mismatch"));
+        }
+        if DB::optional_instant(task, "lease_expires_at")?.is_none_or(|expires| now() >= expires) {
+            return Ok(Err("workflow_claim_expired"));
+        }
+        let (task_id, execution_id) = (DB::string(task, "id")?, DB::string(execution_row, "id")?);
+        match self.local_scope_control(tx, &task_id, &run_id, owner, task_attempt, &execution_id, DB::number(execution_row, "sequence")?, scope_id).await? {
+            Some(Ok(())) => {}
+            Some(Err(reason)) => return Ok(Err(reason)),
+            None => return Ok(Err("cancellation_scope_request_history_invalid")),
+        }
+        for row in Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityCancelled' ORDER BY sequence")
+            .bind(&run_id).fetch_all(&mut **tx).await?
+        {
+            if DB::document_row(&row, "payload")?["activity_attempt_id"] == json!(attempt_id) {
+                return Ok(Ok(Some(DB::string(&row, "id")?)));
+            }
+        }
+        Ok(Ok(None))
     }
 
     /// This attempt's `ActivityCancelled` under the request.

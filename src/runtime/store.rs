@@ -5765,10 +5765,7 @@ where
             if !deferred
                 && Self::cancellation_request(run)?.is_some()
                 && DB::document_row(task, "payload")?[super::cooperative::CLAIM_KEY]["carried_cancellation"].is_null()
-                && let Some(reason) = commands.iter().find_map(|command| {
-                    if refused_in_cleanup(command) { Some("cancellation_cleanup_command_not_available") }
-                    else { command.get("parallel_group_path").map(|_| "development_selection_cancellation_unqualified") }
-                })
+                && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?)
             {
                 return Self::release_behind_request(tx, &run_id, task, attempt, reason).await.map(Some);
             }
@@ -6307,23 +6304,13 @@ where
         // cleanup deadline has passed
         // (Server #1821). Local activities cannot join a cancellation scope,
         // so a scope's cleanup records them at the root, as the engine does.
+        // A request that wasn't delivered moves along when the run continues
+        // as new (Server #2088).
+        let request_moves = Self::request_movable(&mut tx, &run).await?;
         if Self::cancellation_request(&run)?.is_some()
-            && commands.iter().any(refused_in_cleanup)
+            && let Some(reason) = refused_under_request(commands, request_moves)
         {
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "cancellation_cleanup_command_not_available",
-            ));
-        }
-        if Self::cancellation_request(&run)?.is_some()
-            && commands
-                .iter()
-                .any(|command| command.get("parallel_group_path").is_some())
-        {
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "development_selection_cancellation_unqualified",
-            ));
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, reason));
         }
         // `validateCancellationScopeMembership` in the bridge's completion: a
         // prepared scope admits no new member, and an undelivered preparation
@@ -6397,7 +6384,7 @@ where
                 continue;
             } else if command["type"] == "continue_as_new" {
                 sequence += 1;
-                if Self::cancellation_request(&run)?.is_none()
+                if (request_moves || Self::cancellation_request(&run)?.is_none())
                     && Self::deliverable_signal(&mut tx, &run_id, task_payload["workflow_signal_id"].as_str()).await?
                 {
                     Self::mark_run_waiting(&mut tx, &run_id).await?;
@@ -9107,20 +9094,33 @@ fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
     }
 }
 
-/// PHP's `TERMINAL_TYPES`: the commands that close the run.
-/// A command no worker may write once the run holds a cancellation request
-/// (Server #2056).
-fn refused_in_cleanup(command: &Value) -> bool {
-    !matches!(
-        command["type"].as_str(),
-        Some(
-            "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
-                | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
-                | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
+/// Why a batch holds a command no worker may write once the run holds a
+/// cancellation request (Server #2056). A completion and a checkpoint before
+/// the delivery accept the same commands (Server #2085).
+///
+/// `movable`: the request wasn't delivered yet, so the run may still continue
+/// as new and take the request along (Server #2088).
+pub(super) fn refused_under_request(commands: &[Value], movable: bool) -> Option<&'static str> {
+    let accepted = |command: &Value| {
+        movable && command["type"] == "continue_as_new" || matches!(
+            command["type"].as_str(),
+            Some(
+                "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
+                    | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
+                    | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
+            )
         )
-    )
+    };
+    if !commands.iter().all(accepted) {
+        Some("cancellation_cleanup_command_not_available")
+    } else if commands.iter().any(|command| command.get("parallel_group_path").is_some()) {
+        Some("development_selection_cancellation_unqualified")
+    } else {
+        None
+    }
 }
 
+/// PHP's `TERMINAL_TYPES`: the commands that close the run.
 fn is_terminal(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
