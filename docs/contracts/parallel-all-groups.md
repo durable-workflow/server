@@ -72,6 +72,23 @@ terminated child resumes it at once (after every outcome under `settle`), and
 `parallel` boundary that contains a child member is still refused with
 `cancellation_delivery_boundary_not_available`.
 
+Cancellation before the group is scheduled (Server #2050). A run can be
+cancelled before it schedules a group. The delivery then names the whole group
+in `sequence_span`, but history has no members. The next command's sequence
+depends on how the worker's SDK replays such a group:
+
+| Runtime of the worker that holds the workflow task | Next sequence |
+| --- | --- |
+| PHP, Python, Rust | the delivery's sequence plus `sequence_span` |
+| Go | the delivery's sequence plus 1 |
+| TypeScript and any other runtime, including a new SDK | the delivery's sequence plus 1 |
+
+Only the first command after the delivery depends on the runtime. Once a member
+or a command is recorded, the next sequence is the highest recorded one plus 1,
+for every runtime. Released Servers up to 3.74.0 always add 1. A PHP, Python or
+Rust run that recorded a cleanup step that way can't replay it, and ends at its
+cleanup deadline.
+
 References: published Workflow `AllCall`, `ParallelChildGroup`,
 `DefaultWorkflowTaskBridge::normalizeParallelCommandMetadata`,
 `parallelCommandsMatchSequences`, `RunActivityView`, `RunTimerView`,

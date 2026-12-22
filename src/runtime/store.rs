@@ -17,11 +17,31 @@ use ulid::Ulid;
 // wait and redrive authority is still read by authored_sequence. Server
 // #1683: the statement also says whether the history holds any event the
 // wait and scope reads select, so a run without one skips those reads.
-pub(super) const AUTHORED_RUN_SQL: &str = "SELECT r.cancellation_delivery_sequence,r.run_number,(SELECT sequence FROM activity_executions WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1) AS authored_activity_sequence,(SELECT sequence FROM workflow_run_timers WHERE workflow_run_id=$2 ORDER BY sequence DESC LIMIT 1) AS authored_timer_sequence,(SELECT sequence FROM workflow_child_calls WHERE parent_workflow_run_id=$3 ORDER BY sequence DESC LIMIT 1) AS authored_child_sequence,CASE WHEN EXISTS (SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$4 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested')) THEN 1 ELSE 0 END AS authored_waits,CASE WHEN EXISTS (SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$5 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')) THEN 1 ELSE 0 END AS authored_scopes FROM workflow_runs r WHERE r.id=$6";
+/// A run with a delivered cancellation also reads that delivery and the
+/// runtime of the worker that holds its workflow task (Server #2050).
+pub(super) const AUTHORED_RUN_SQL: &str = "SELECT r.cancellation_delivery_sequence,CASE WHEN r.cancellation_delivery_sequence IS NULL THEN NULL ELSE (SELECT payload FROM workflow_history_events WHERE workflow_run_id=r.id AND event_type='CooperativeCancellationDelivered' ORDER BY sequence LIMIT 1) END AS cancellation_delivery,CASE WHEN r.cancellation_delivery_sequence IS NULL THEN NULL ELSE (SELECT w.runtime FROM workflow_tasks t JOIN workflow_worker_registrations w ON w.namespace=t.namespace AND w.worker_id=t.lease_owner WHERE t.workflow_run_id=r.id AND t.task_type='workflow' AND t.status='leased' ORDER BY t.id DESC LIMIT 1) END AS cancellation_runtime,r.run_number,(SELECT sequence FROM activity_executions WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1) AS authored_activity_sequence,(SELECT sequence FROM workflow_run_timers WHERE workflow_run_id=$2 ORDER BY sequence DESC LIMIT 1) AS authored_timer_sequence,(SELECT sequence FROM workflow_child_calls WHERE parent_workflow_run_id=$3 ORDER BY sequence DESC LIMIT 1) AS authored_child_sequence,CASE WHEN EXISTS (SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$4 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested')) THEN 1 ELSE 0 END AS authored_waits,CASE WHEN EXISTS (SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$5 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')) THEN 1 ELSE 0 END AS authored_scopes FROM workflow_runs r WHERE r.id=$6";
 /// The latest logical history event that consumed an authored sequence.
 pub(super) const AUTHORED_WAIT_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','ConditionWaitOpened','VersionMarkerRecorded','MemoUpserted','SideEffectRecorded','SearchAttributesUpserted','ExternalSignalRequested','ScopeCancellationRequested') ORDER BY sequence DESC LIMIT 1";
 /// Scope openings, delivered scope boundaries and service call events.
 pub(super) const AUTHORED_SCOPES_SQL: &str = "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')";
+
+/// The SDKs whose replay skips every member of a parallel group that was
+/// cancelled before it was scheduled. Go's replay takes such a group as one
+/// step, and any other runtime keeps that count (Server #2050).
+const SPAN_COUNTING_RUNTIMES: [&str; 3] = ["php", "python", "rust"];
+
+/// The last sequence of a run whose cancellation was delivered at `delivered`
+/// and whose other records end at `recorded`. Once anything is recorded from
+/// the delivery on, the group's members or a cleanup step, that record alone
+/// decides. Only the first step after a group that was never scheduled
+/// depends on how the worker's SDK counts the group.
+pub(super) fn after_delivery(recorded: i64, delivered: i64, delivery: Option<&Value>, runtime: Option<&str>) -> i64 {
+    if recorded >= delivered || !runtime.is_some_and(|runtime| SPAN_COUNTING_RUNTIMES.contains(&runtime)) {
+        return recorded.max(delivered);
+    }
+    delivery.and_then(|delivery| delivery["sequence_span"].as_i64()).filter(|span| *span > 1)
+        .and_then(|span| delivered.checked_add(span - 1)).unwrap_or(delivered)
+}
 
 pub(super) struct PreparedControlArguments {
     pub(super) arguments: String,
@@ -2417,13 +2437,17 @@ where
                 }
             }
         }
-        Ok(activities
+        let recorded = activities
             .max(timers)
             .max(wait_sequence)
             .max(children)
             .max(scoped)
-            .max(reused)
-            .max(DB::optional_number(&run, "cancellation_delivery_sequence")?.unwrap_or(0)))
+            .max(reused);
+        let Some(delivered) = DB::optional_number(&run, "cancellation_delivery_sequence")? else {
+            return Ok(recorded);
+        };
+        Ok(after_delivery(recorded, delivered, DB::optional_document_row(&run, "cancellation_delivery")?.as_ref(),
+            DB::optional_string(&run, "cancellation_runtime")?.as_deref()))
     }
 
     #[cfg(test)]
@@ -2493,13 +2517,26 @@ where
                 }
             }
         }
-        Ok(activities
+        let recorded = activities
             .max(timers)
             .max(wait_sequence)
             .max(children)
             .max(scoped)
-            .max(reused)
-            .max(DB::optional_number(&run, "cancellation_delivery_sequence")?.unwrap_or(0)))
+            .max(reused);
+        let Some(delivered) = DB::optional_number(&run, "cancellation_delivery_sequence")? else {
+            return Ok(recorded);
+        };
+        let delivery = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationDelivered' ORDER BY sequence LIMIT 1")
+            .bind(run_id).fetch_optional(&mut **tx).await?.map(|row| DB::document_row(&row, "payload")).transpose()?;
+        let task = Self::query("SELECT namespace,lease_owner FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' ORDER BY id DESC LIMIT 1")
+            .bind(run_id).fetch_optional(&mut **tx).await?;
+        let mut runtime = None;
+        if let Some(task) = task {
+            runtime = Self::query("SELECT runtime FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+                .bind(DB::string(&task, "namespace")?).bind(DB::string(&task, "lease_owner")?).fetch_optional(&mut **tx).await?
+                .map(|row| DB::string(&row, "runtime")).transpose()?;
+        }
+        Ok(after_delivery(recorded, delivered, delivery.as_ref(), runtime.as_deref()))
     }
 
     /// `pendingSignalWaitIdForOpenSignalWait`: a new signal wait takes the

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "110"
+  version: "111"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -341,6 +341,18 @@ x-durable-workflow-cooperative-cancellation-contract:
   delivery_operation: POST /worker/workflow-tasks/{taskId}/deliver-cancellation
   canonical_history_event: CooperativeCancellationDelivered
   delivery_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span]
+  next_sequence_after_parallel_delivery:
+    description: >
+      The sequence of the first command after a delivery at a parallel group.
+      A group that was scheduled before the delivery counts every member for
+      every runtime. A group that was never scheduled has no recorded members,
+      and the count then depends on the runtime that the worker holding the
+      workflow task registered with. PHP, Python and Rust replays skip every
+      member. Every other runtime, including a new SDK, gets a count of one.
+      From the first recorded command on, the highest recorded sequence plus
+      one applies to every runtime.
+    scheduled_group: sequence + sequence_span
+    never_scheduled_group: { go: sequence + 1, php: sequence + sequence_span, python: sequence + sequence_span, rust: sequence + sequence_span, typescript: sequence + 1, any_other_runtime: sequence + 1 }
   pending_child_delivery: { status: 200, delivered: false, reason: cancellation_waiting_for_child, claim_released: true, canonical_delivery_recorded: false, resume_source: child_terminal_history }
   pending_activity_delivery: { status: 200, delivered: false, reason: cancellation_waiting_for_activity, claim_released: true, canonical_delivery_recorded: false, resume_source: canonical_callback_outcome_or_original_stop_receipt_or_fenced_never_started_operation }
   pending_service_operation_delivery: { status: 200, delivered: false, reason: cancellation_waiting_for_service_operation, claim_released: true, canonical_delivery_recorded: false, resume_source: canonical_owned_target_terminal_history }
@@ -3820,7 +3832,7 @@ components:
         request_id: { type: string, minLength: 1 }
         sequence: { type: integer, minimum: 1 }
         call_kind: { type: string, enum: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle, service_operation] }
-        sequence_span: { type: [integer, "null"], minimum: 1, default: 1 }
+        sequence_span: { type: [integer, "null"], minimum: 1, default: 1, description: "The size of the parallel group. next_sequence_after_parallel_delivery says which sequence the next command gets." }
         operation_sequence: { type: [integer, "null"], minimum: 1 }
         operation_sequence_span: { type: [integer, "null"], minimum: 1, default: 1 }
     CooperativeCancellationDeliveryResponse:

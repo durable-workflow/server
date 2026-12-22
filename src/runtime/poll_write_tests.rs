@@ -403,9 +403,50 @@ store_methods! {
             assert_eq!(fast.count(super::store::AUTHORED_RUN_SQL),1);
             assert_eq!(fast.count(super::store::AUTHORED_WAIT_SQL),usize::from(waits));
             assert_eq!(fast.count(super::store::AUTHORED_SCOPES_SQL),usize::from(scopes));
-            assert_eq!(old.total(),fast.total()+3+usize::from(!waits)+usize::from(!scopes),
-                "four physical/run reads become one, and history reads remain only for a run with those events");
+            assert_eq!(old.total(),fast.total()+3+usize::from(!waits)+usize::from(!scopes)+2*usize::from(cancellation.is_some()),
+                "four physical/run reads, the delivery and its worker become one, and history reads remain only for a run with those events");
             tx.rollback().await.unwrap();
+        }
+        // Server #2050: the first step after a group that was cancelled before
+        // it was scheduled follows the whole span for PHP, Python and Rust,
+        // and one sequence for Go and any other runtime. Once a member or a
+        // step is recorded, every runtime gets the same count.
+        let span = |sequence: i64, span: serde_json::Value| json!({"sequence":sequence,"call_kind":"parallel","sequence_span":span});
+        for (runtime, members) in [("php",3), ("python",3), ("rust",3), ("go",1), ("typescript",1), ("other",1), ("gone",1)] {
+            if runtime != "gone" {
+                self.register(json!({"worker_id":format!("authored-{runtime}"),"task_queue":"authored-counter","runtime":runtime,
+                    "supported_workflow_types":["authored-counter"],"supported_activity_types":[]}),
+                    &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            }
+            for (activities, delivered, payload, expected) in [
+                (vec![], 5, span(5, json!(3)), 4 + members),
+                (vec![4], 5, span(5, json!(3)), 4 + members),
+                (vec![5,6,7], 5, span(5, json!(3)), 7),
+                (vec![5,6,7,8], 5, span(5, json!(3)), 8),
+                (vec![6], 5, span(5, json!(3)), 6),
+                (vec![8], 5, span(5, json!(3)), 8),
+                (vec![], 5, json!({"sequence":5,"call_kind":"timer"}), 5),
+                (vec![1,2], 3, json!({"sequence":3,"call_kind":"selection_handle","operation_sequence":1,"operation_sequence_span":2}), 3),
+                (vec![], 5, span(5, json!(i64::MAX)), 5),
+            ] {
+                let mut tx = self.begin().await.unwrap();
+                Self::query("UPDATE workflow_runs SET run_number=1,cancellation_delivery_sequence=$1 WHERE id=$2")
+                    .bind(delivered).bind(run_id).execute(&mut *tx).await.unwrap();
+                Self::query("UPDATE workflow_tasks SET status='leased',lease_owner=$1 WHERE workflow_run_id=$2 AND task_type='workflow'")
+                    .bind(format!("authored-{runtime}")).bind(run_id).execute(&mut *tx).await.unwrap();
+                for sequence in &activities {
+                    Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_class,activity_type,status) VALUES ($1,$2,$3,'counter','counter','completed')")
+                        .bind(super::store::id()).bind(run_id).bind(*sequence).execute(&mut *tx).await.unwrap();
+                }
+                Self::query("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,recorded_at) VALUES ($1,$2,1000,'CooperativeCancellationDelivered',$3,$4)")
+                    .bind(super::store::id()).bind(run_id).bind(DB::document(&payload)).bind(DB::bind_time(super::store::now()))
+                    .execute(&mut *tx).await.unwrap();
+                let (actual, fast) = super::sql_counts::measure(Self::authored_sequence(&mut tx,run_id)).await;
+                assert_eq!(actual.unwrap(),expected,"{runtime} {activities:?} {payload}");
+                assert_eq!(Self::authored_sequence_reference(&mut tx,run_id).await.unwrap(),expected,"{runtime} {activities:?} {payload}");
+                assert_eq!(fast.total(),1,"a delivered cancellation adds no statement");
+                tx.rollback().await.unwrap();
+            }
         }
         let mut tx = self.begin().await.unwrap();
         let actual = Self::authored_sequence(&mut tx,"missing-counter-run").await.unwrap_err();
