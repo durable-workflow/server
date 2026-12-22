@@ -223,6 +223,9 @@ def _start_replicas(
                 "-e", "DW_AUTH_DRIVER=token",
                 "-e", "DW_AUTH_TOKEN",
                 "-e", "DW_HTTP_ACCESS_LOG=false",
+                # An activity handed out in an answer a killed replica never
+                # sent waits for its lease; end that within the drain window.
+                "-e", "DW_ACTIVITY_TASK_TIMEOUT=30",
                 *_db_env_flags(backend, host),
                 server_image,
             ],

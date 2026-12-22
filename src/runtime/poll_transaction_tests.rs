@@ -460,14 +460,13 @@ store_methods! {
         let mut tx = self.begin().await.unwrap();
         assert!(self.fenced_claim_registration(&mut tx,&fence,"fence-reuse").await.unwrap().is_none());
         tx.rollback().await.unwrap();
-        // An unfenced internal claim still performs its original registration
-        // read. The optional optimization cannot bypass that fallback.
+        // An unfenced internal claim still reads its registration. The optional
+        // optimization cannot bypass that fallback.
         let body = json!({"worker_id":"fence-reuse","task_queue":"fence-reuse"});
         let mut tx = self.begin().await.unwrap();
         let (claimed,reads) = super::sql_counts::measure(self.claim_in(&mut tx,&body,"activity","1.20",None,None)).await;
         assert!(claimed.unwrap().is_none());
-        assert_eq!(reads.count("SELECT * FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2"),1);
-        assert_eq!(reads.count(super::worker_poll_fence::FENCE_REGISTRATION),0);
+        assert_eq!(reads.count(super::worker_poll_fence::FENCE_REGISTRATION),1);
         tx.rollback().await.unwrap();
     }
 

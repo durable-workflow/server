@@ -98,7 +98,7 @@
       "prepare_order": "src/runtime/execution.rs::Runtime::fail_activity -> prepare_failure -> backend fail_activity",
       "attempt_order": "src/runtime/activity_failures.rs::Store::fail_activity",
       "namespace_lookup": "src/runtime/store.rs::task_row",
-      "replacement": "src/runtime/worker_management.rs::release_replaced_activity_leases",
+      "replacement": "src/runtime/activity_deadlines.rs::revoke_worker_activity_leases",
       "http_envelope": "src/runtime/http.rs::activity_not_found and worker_protocol_envelope; src/runtime/mod.rs::RuntimeError::into_response"
     },
     "required_source_boundary": "These are required version-2 adoption controls, not an executing result or a claim that reference v1 implements each cross-graph guard. Return any missing task/run/execution consistency check in the future v2 source review; generic backend refusal never passes."
@@ -218,9 +218,9 @@
       "expected": {"durable_write_count": 0, "either_namespace_mutated": false, "http_status": 404, "reason": "task_not_found", "response_contract": "activity_task_not_found", "authority_metadata_disclosed": false}
     },
     {
-      "id": "native_registration_replacement_revokes_original_claim",
+      "id": "native_worker_removal_revokes_original_claim",
       "canonical_ids": ["stale_attempt_cannot_schedule"],
-      "carrier": {"actions": ["claim-original-attempt", "commit-worker-registration-replacement", "submit-old-original-attempt"], "preconditions": "Committed replacement expires A and returns T to ready through release_replaced_activity_leases; observe that state before the old report, with no re-poll, repair, cancellation or other maintenance."},
+      "carrier": {"actions": ["claim-original-attempt", "commit-worker-deregistration", "submit-old-original-attempt"], "preconditions": "Committed deregistration expires A, closes T and schedules the retry E's policy allows, on a new task, through revoke_worker_activity_leases. A registration that only replaces the token leaves A leased, so it is no such boundary; observe that state before the old report, with no re-poll, repair, cancellation or other maintenance."},
       "expected": {"old_claim_accepted": false, "durable_write_count_from_old_report": 0, "replacement_authority_changed": false, "http_status": 409, "reason": "stale_attempt", "recorded": false, "next_task_id": null, "response_contract": "stale_activity_acknowledgement", "replacement_snapshot_unchanged_by_old_report": true}
     },
     {

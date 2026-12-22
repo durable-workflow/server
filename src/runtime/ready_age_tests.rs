@@ -48,19 +48,27 @@ store_methods! {
 
     async fn qualify_ready_age_transitions(&mut self) {
         let legacy=DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z").unwrap().with_timezone(&Utc);
-        // Replacing a registration releases both task families in the same
-        // production transaction, without reusing their old readiness episode.
+        // Replacing a registration returns its workflow task in the same
+        // production transaction, without reusing the old readiness episode.
+        // A started activity keeps its lease and its origin.
         for kind in ["workflow","activity"] {
             let task=self.ready_age_task(kind).await;
             Self::query("UPDATE workflow_tasks SET ready_origin_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(legacy)).bind(&task).execute(&self.pool).await.unwrap();
             self.poll(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0}),kind,"1.20").await.unwrap();
+            let leased=self.ready_age_origin(&task).await;
             let before=now();
             self.ready_age_registration().await;
             let after=now();
-            let origin=self.ready_age_origin(&task).await.unwrap();
-            assert!(origin>=before && origin<=after,"{kind} replacement origin {origin}");
-            assert_eq!(DB::string(&self.ready_age_row(&task).await,"status").unwrap(),"ready");
+            let status=DB::string(&self.ready_age_row(&task).await,"status").unwrap();
+            let origin=self.ready_age_origin(&task).await;
+            if kind=="workflow" {
+                assert_eq!(status,"ready");
+                let origin=origin.unwrap();
+                assert!(origin>=before && origin<=after,"{kind} replacement origin {origin}");
+            } else {
+                assert_eq!((status.as_str(),origin),("leased",leased));
+            }
             self.ready_age_retire(&task).await;
         }
         // Ordinary workflow faults schedule a new readiness episode. Move

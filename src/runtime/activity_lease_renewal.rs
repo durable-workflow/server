@@ -83,7 +83,7 @@ store_methods! {
             error["lease_owner"] = observed["lease_owner"].clone();
             return Err(worker(StatusCode::CONFLICT, error));
         }
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, &body).await?;
+        Self::verify_activity_credential(&mut tx, self.namespace.as_ref(), task_id, owner, &body).await?;
         if observed["can_continue"] != true {
             let mut response = observed;
             response["lease_renewed"] = json!(false);
@@ -104,8 +104,8 @@ store_methods! {
                 .and_then(|options| super::worker_sessions::CommandSession::from_snapshot(&options["worker_session"])),
             None => None,
         };
-        if leased_by_owner && let Some(session) = &session {
-            match self.renew_session_for_attempt(&mut tx, session, owner).await? {
+        if leased_by_owner && let (Some(session), Some(task)) = (&session, &rows.task) {
+            match self.renew_session_for_attempt(&mut tx, session, owner, task).await? {
                 Ok(snapshot) => worker_session = snapshot,
                 Err((status, snapshot, renewal)) => {
                     let mut response = observed;

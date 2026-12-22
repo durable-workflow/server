@@ -298,6 +298,7 @@ def kindName : Kind → String
 def scenarioEntry (sc : Scenario) : String :=
   "    {" ++ field "id" (jsonString sc.id) ++ ", " ++ field "kind" (jsonString (kindName sc.kind)) ++
   ", " ++ field "abandon" (if sc.abandon then "true" else "false") ++
+  ", " ++ field "single_attempt" (if sc.singleAttempt then "true" else "false") ++
   ", \"steps\": [\n" ++
   ",\n".intercalate (sc.outcomes.map fun (step, outcome) =>
     "      {" ++ ", ".intercalate (stepFields step ++ expectation outcome) ++ "}") ++

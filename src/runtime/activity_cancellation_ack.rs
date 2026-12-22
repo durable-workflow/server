@@ -80,7 +80,7 @@ store_methods! {
             error["lease_owner"] = observed["lease_owner"].clone();
             return Err(worker(StatusCode::CONFLICT, error));
         }
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, &body).await?;
+        Self::verify_activity_credential(&mut tx, self.namespace.as_ref(), task_id, owner, &body).await?;
         let (Some(activity), Some(run), Some(task)) = (&rows.activity, &rows.run, &rows.task) else {
             return Err(refused("activity_attempt_not_found"));
         };
@@ -225,8 +225,8 @@ store_methods! {
         {
             return Ok(None);
         }
-        match Self::verify_lease_credential(tx, self.namespace.as_ref(), owner, body).await {
-            Ok(()) => {}
+        match Self::verify_activity_credential(tx, self.namespace.as_ref(), task_id, owner, body).await {
+            Ok(_) => {}
             Err(RuntimeError::Refused { .. } | RuntimeError::Protocol { .. }) => return Ok(None),
             Err(error) => return Err(error),
         }

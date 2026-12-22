@@ -191,7 +191,7 @@ def processLine (st : CheckerState) (lineNo : Nat) (raw : String) : Except Strin
       ttl := 60
       nextToken := 1
       workers := fun _ => none
-      tasks := fun k => if k = 0 then some ⟨kind, 0, .ready, true, abandon, false⟩ else none
+      tasks := fun k => if k = 0 then some ⟨kind, 0, .ready, true, abandon, false, true⟩ else none
       settled := []
     }
     pure { st with leaseState := some (kindStr, init) }

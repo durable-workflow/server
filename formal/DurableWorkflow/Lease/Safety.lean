@@ -4,15 +4,26 @@ import DurableWorkflow.Lease.Model
 # Lease and fence safety
 
 * `only_holder_acts`: a request on a lease that is not refused was made by
-  the lease's current holder, with its current registration token and the
-  current attempt, before the lease expired. Settling and renewing need an
+  the lease's current holder, with the current attempt, before the lease
+  expired. It presented the holder's current registration token, or the token
+  that claimed this admitted activity attempt. Settling and renewing need an
   admitted lease (`settles_need_admission`).
 * `refusal_changes_nothing`.
 * `at_most_once`: in any sequence of requests, each attempt of each task
   settles at most once.
-* `rotated_token_refused`, `stale_attempt_refused`, `expired_lease_refused`:
-  a replaced registration, an earlier attempt or an expired lease never
-  settles or renews.
+* `stale_attempt_refused`, `expired_lease_refused`: an earlier attempt or an
+  expired lease never settles or renews.
+* `rotated_token_refused`: a token that isn't the worker's current one is
+  refused for everything except the live activity attempt it claimed
+  (`Claimed`). In particular it never acts on a workflow task or a provisional
+  delivery (`rotated_token_refused_unless_activity`).
+* `claimed_attempt_survives_registration`: that one exception is granted. A
+  live admitted activity attempt can still be completed with the token that
+  claimed it, and with the new one, after its worker registers again
+  (Server #2033).
+* `spent_attempt_never_redelivered`: once the only attempt a retry policy
+  allows has started, no sequence of requests, lost leases and registrations
+  delivers the activity again.
 * `strict_worker_never_gets_binary`.
 * `closed_run_refuses`: once the run is completed, failed, terminated or
   cancelled directly, every lease request on its tasks is refused.
@@ -50,9 +61,11 @@ def Outcome.isRefused : Outcome → Bool
   | _ => false
 
 /-- `c`'s owner holds the named lease of `c.task` under `c.attempt`, presents
-its current registration token, and the lease is live. -/
+its current registration token or the one that claimed this admitted activity
+attempt, and the lease is live. -/
 def Holds (s : State) (c : Claim) (t : Task) (l : Lease) : Prop :=
-  l.owner = c.owner ∧ l.attempt = c.attempt ∧ (s.workers c.owner).map (·.token) = some c.token ∧
+  l.owner = c.owner ∧ l.attempt = c.attempt ∧
+    ((s.workers c.owner).map (·.token) = some c.token ∨ t.claimedBy c.token = true) ∧
     s.clock < l.expires ∧ t.runAllows s.run = true
 
 theorem authorize_none {s : State} {c : Claim} {t : Task} {l : Lease} (h : authorize s c t l = none) : Holds s c t l := by
@@ -62,7 +75,11 @@ theorem authorize_none {s : State} {c : Claim} {t : Task} {l : Lease} (h : autho
   split at h; · cases h
   split at h; · cases h
   split at h; · cases h
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp_all <;> omega
+  rename_i hrun hexp howner hattempt hcred
+  refine ⟨by simpa using howner, by simpa using hattempt, ?_, by omega, by simpa using hrun⟩
+  by_cases hcur : (s.workers c.owner).map (·.token) = some c.token
+  · exact .inl hcur
+  · exact .inr (by simpa [hcur] using hcred)
 
 /-! ## Only the holder acts -/
 
@@ -174,17 +191,60 @@ theorem expired_lease_refused {s : State} {op : Op} {c : Claim} (hc : op.claim? 
 /-- Every registration token issued so far is below `nextToken`. -/
 def TokensIssued (s : State) : Prop := ∀ w worker, s.workers w = some worker → worker.token < s.nextToken
 
-/-- After a worker registers again, a request with a token issued before the
-registration is refused, whatever it names. -/
-theorem rotated_token_refused {s : State} {w : WorkerId} {strict : Bool} {op : Op} {c : Claim}
-    (hc : op.claim? = some c) (howner : c.owner = w) (hold : c.token < s.nextToken) :
-    (step (step s (.register w strict)).1 op).2.isRefused = true := by
-  cases h : (step (step s (.register w strict)).1 op).2.isRefused
-  · obtain ⟨_, _, _, _, hholds⟩ := only_holder_acts hc h
-    have := hholds.2.2.1
-    simp [step, update, howner] at this
-    omega
+/-- `c` names a live admitted activity attempt that its own token claimed:
+the one thing a replaced registration may still report. -/
+def Claimed (s : State) (c : Claim) : Prop :=
+  ∃ t l, s.tasks c.task = some t ∧ t.kind = .activity ∧ t.status = .leased l ∧
+    l.owner = c.owner ∧ l.attempt = c.attempt ∧ l.token = c.token ∧ s.clock < l.expires ∧ t.runAllows s.run = true
+
+/-- **A token that isn't its worker's current one opens nothing but the
+activity attempt it claimed**, whatever the request names and however the
+worker came by a newer token. -/
+theorem rotated_token_refused {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
+    (hrotated : (s.workers c.owner).map (·.token) ≠ some c.token) (hnot : ¬ Claimed s c) :
+    (step s op).2.isRefused = true := by
+  cases h : (step s op).2.isRefused
+  · obtain ⟨t, l, ht, hl, howner, hattempt, hcred, hlive, hrun⟩ := only_holder_acts hc h
+    rcases hcred with hcur | hclaimed
+    · exact absurd hcur hrotated
+    · refine absurd ⟨t, l, ht, ?_, ?_, howner, hattempt, ?_, hlive, hrun⟩ hnot <;>
+        (unfold Task.claimedBy at hclaimed; cases hst : t.status <;> simp_all [Status.lease?])
   · rfl
+
+/-- A rotated token never acts on a workflow task, nor on a delivery that was
+never admitted. -/
+theorem rotated_token_refused_unless_activity {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
+    (hrotated : (s.workers c.owner).map (·.token) ≠ some c.token) {t : Task} (ht : s.tasks c.task = some t)
+    (hnot : t.kind = .workflow ∨ ∀ l, t.status ≠ .leased l) : (step s op).2.isRefused = true := by
+  refine rotated_token_refused hc hrotated ?_
+  rintro ⟨t', l, ht', hkind, hst, -⟩
+  rw [ht] at ht'; cases ht'
+  rcases hnot with hw | hl
+  · rw [hkind] at hw; cases hw
+  · exact hl l hst
+
+/-- After a worker registers again, a token issued before that is no longer
+its current one, so `rotated_token_refused` applies to it. -/
+theorem registration_rotates {s : State} {w : WorkerId} {strict : Bool} {c : Claim}
+    (howner : c.owner = w) (hold : c.token < s.nextToken) :
+    ((step s (.register w strict)).1.workers c.owner).map (·.token) ≠ some c.token := by
+  simp [step, update, howner]
+  omega
+
+/-- **A live activity attempt survives its worker's registration.** After any
+worker registers, a claimed attempt can be completed with the token that
+claimed it. If that was its own worker, the new token completes it too. -/
+theorem claimed_attempt_survives_registration {s : State} {c : Claim} (h : Claimed s c) (w : WorkerId) (strict : Bool) :
+    (step (step s (.register w strict)).1 (.complete c)).2 = .accepted ∧
+      (c.owner = w → (step (step s (.register w strict)).1 (.complete { c with token := s.nextToken })).2 = .accepted) := by
+  obtain ⟨t, l, ht, hkind, hst, howner, hattempt, htoken, hlive, hrun⟩ := h
+  have hkeep : releaseReplaced w t = t := by simp [releaseReplaced, hst, hkind]
+  have hlive' : ¬ s.clock ≥ l.expires := by omega
+  have hrun' : (step s (.register w strict)).1.run = s.run := rfl
+  constructor
+  · simp [step, ht, hkeep, hst, authorize, hrun, hlive', howner, hattempt, Task.claimedBy, hkind, htoken, settle]
+  · intro hw
+    simp [step, ht, hkeep, hst, authorize, hrun, hlive', howner, hattempt, update, hw, settle]
 
 /-- Only registration touches workers and tokens. -/
 theorem step_workers (s : State) (op : Op) (h : ∀ v b, op ≠ .register v b) :
@@ -252,12 +312,25 @@ def Inv (s : State) : Prop :=
 theorem update_eq {α : Type} {f : Nat → Option α} {k k' : Nat} {v : α} :
     update f k v k' = if k' = k then some v else f k' := rfl
 
+theorem loseLease_attempt (t : Task) : (loseLease t).attempt = t.attempt := by
+  unfold loseLease; split <;> (try split) <;> rfl
+
+theorem loseLease_kind (t : Task) : (loseLease t).kind = t.kind := by
+  unfold loseLease; split <;> (try split) <;> rfl
+
+theorem loseLease_abandon (t : Task) : (loseLease t).abandon = t.abandon := by
+  unfold loseLease; split <;> (try split) <;> rfl
+
+/-- A task that lost its lease holds none. -/
+theorem loseLease_lease (t : Task) : (loseLease t).status.lease? = none := by
+  unfold loseLease; split <;> (try split) <;> simp_all [Status.lease?]
+
 theorem releaseReplaced_attempt (w : WorkerId) (t : Task) : (releaseReplaced w t).attempt = t.attempt := by
-  unfold releaseReplaced; split <;> (try split) <;> rfl
+  unfold releaseReplaced; split <;> (try split) <;> simp [loseLease_attempt]
 
 theorem releaseReplaced_lease (w : WorkerId) (t : Task) {l : Lease} (h : (releaseReplaced w t).status.lease? = some l) :
     t.status.lease? = some l := by
-  unfold releaseReplaced at h; split at h <;> (try split at h) <;> simp_all [Status.lease?]
+  unfold releaseReplaced at h; split at h <;> (try split at h) <;> simp_all [loseLease_lease]
 
 theorem closeTask_attempt (r : RunState) (t : Task) : (closeTask r t).attempt = t.attempt := by
   unfold closeTask; split <;> rfl
@@ -429,7 +502,7 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
     | some l =>
     by_cases hexp : s.clock ≥ l.expires
     · simp only [step, ht, hl, hexp, ↓reduceIte]
-      exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by simp [Status.lease?] at h)
+      exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht (loseLease_attempt t) (fun l' h => by simp [loseLease_lease] at h)
     · simp [step, ht, hl, hexp, Outcome.isRefused] at hr
   | admit c | release c =>
     cases ht : s.tasks c.task with
@@ -510,6 +583,114 @@ theorem inv_initial {s : State} (hleases : ∀ k t, s.tasks k = some t → t.sta
   ⟨fun k t l hk hl => (by rw [hleases k t hk] at hl; cases hl),
     fun k a ha => (by simp [hsettled] at ha), (by simp [hsettled])⟩
 
+/-! ## Retry policy -/
+
+/-- The only attempt `t`'s retry policy allows has started: it is still
+leased, or the activity is closed. -/
+def Spent (t : Task) : Prop :=
+  t.kind = .activity ∧ t.retryable = false ∧ t.started = true ∧ t.status ≠ .ready ∧ ∀ l, t.status ≠ .provisional l
+
+theorem spent_loseLease {t : Task} (h : Spent t) : Spent (loseLease t) := by
+  obtain ⟨hk, hr, hs, hready, hprov⟩ := h
+  cases hst : t.status with
+  | ready => exact absurd hst hready
+  | provisional l => exact absurd hst (hprov l)
+  | leased l => simp [Spent, loseLease, hst, Task.mayRetry, hk, hr, hs]
+  | closed => simp [Spent, loseLease, hst, hk, hr, hs]
+
+/-- No transition gives a spent activity another attempt. -/
+theorem spent_step {s : State} {k : TaskId} {t : Task} (ht : s.tasks k = some t) (h : Spent t) (op : Op) :
+    ∃ t', (step s op).1.tasks k = some t' ∧ Spent t' ∧ t'.attempt = t.attempt := by
+  have same : ∃ t', s.tasks k = some t' ∧ Spent t' ∧ t'.attempt = t.attempt := ⟨t, ht, h, rfl⟩
+  obtain ⟨hk, hr, hs, hready, hprov⟩ := h
+  have h : Spent t := ⟨hk, hr, hs, hready, hprov⟩
+  cases op with
+  | advance => exact same
+  | register w strict =>
+    refine ⟨releaseReplaced w t, by simp [step, ht], ?_, releaseReplaced_attempt w t⟩
+    unfold releaseReplaced; split <;> (try split) <;> first | exact spent_loseLease h | exact h
+  | closeRun to =>
+    simp only [step]; split
+    · exact same
+    · refine ⟨closeTask to t, by simp [ht], ?_, closeTask_attempt to t⟩
+      unfold closeTask; split
+      · exact h
+      · simp [Spent, hk, hr, hs]
+  | poll w k' admission =>
+    cases hw : s.workers w <;> cases hk' : s.tasks k' <;> simp only [step, hw, hk']
+    · exact same
+    · exact same
+    · exact same
+    · split; · exact same
+      split; · exact same
+      split; · exact same
+      rename_i hclaim _
+      simp only [update_eq]; split
+      · rename_i heq; subst heq; rw [ht] at hk'; cases hk'
+        cases hst : t.status <;> simp_all [claimable]
+      · exact same
+  | expire k' =>
+    cases hk' : s.tasks k' <;> simp only [step, hk']
+    · exact same
+    · rename_i t0; cases t0.status.lease? <;> simp only
+      · exact same
+      · split
+        · simp only [update_eq]; split
+          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'
+            exact ⟨_, rfl, spent_loseLease h, loseLease_attempt t⟩
+          · exact same
+        · exact same
+  | admit c | release c =>
+    cases hk' : s.tasks c.task <;> simp only [step, hk']
+    · exact same
+    · rename_i t0
+      split
+      · exact same
+      · cases hst : t0.status with
+        | ready | closed | leased _ => exact same
+        | provisional l =>
+          simp only
+          cases authorize s c t0 l with
+          | some r => exact same
+          | none =>
+            simp only [update_eq]; split
+            · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact absurd hst (hprov l)
+            · exact same
+  | heartbeat c | complete c | fail c retry =>
+    cases hk' : s.tasks c.task <;> simp only [step, hk']
+    · exact same
+    · rename_i t0
+      cases hst : t0.status with
+      | ready | closed | provisional _ => exact same
+      | leased l =>
+        simp only
+        cases authorize s c t0 l with
+        | some r => exact same
+        | none =>
+          simp only [settle, update_eq]; split
+          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'
+            exact ⟨_, rfl, by simp [Spent, Task.mayRetry, hk, hr, hs], rfl⟩
+          · exact same
+
+/-- **A spent attempt is never delivered again.** Once the only attempt an
+activity's retry policy allows has started, no sequence of requests makes the
+activity available: not a lost lease, and not its worker registering again
+(Server #2033). -/
+theorem spent_attempt_never_redelivered {s : State} {k : TaskId} {t : Task} (ht : s.tasks k = some t) (h : Spent t) :
+    ∀ ops w admission, (step (run s ops).1 (.poll w k admission)).2.isRefused = true
+  | [], w, admission => by
+    obtain ⟨hk, hr, hs, hready, hprov⟩ := h
+    have hclaim : claimable s t = false := by
+      cases hst : t.status <;> simp_all [claimable]
+    simp only [run, step, ht]
+    cases s.workers w with
+    | none => rfl
+    | some worker => cases hrun : t.runAllows s.run <;> simp [hrun, hclaim, Outcome.isRefused]
+  | op :: ops, w, admission => by
+    obtain ⟨t', ht', h', -⟩ := spent_step ht h op
+    simp only [run]
+    exact spent_attempt_never_redelivered ht' h' ops w admission
+
 /-! ## Strict Avro JSON workers -/
 
 /-- **A strict Avro JSON worker never receives binary**, and is only given a
@@ -534,9 +715,8 @@ theorem strict_worker_never_gets_binary {s : State} {w : WorkerId} {k : TaskId} 
     · simp [hc] at h
 
 /-- **Provisional delivery requires an open run and an unstarted activity.**
-An abandoned activity polled after cooperative cancellation, or a leased
-activity returned to ready by worker re-registration, is delivered directly
-instead of provisionally (`store.rs` / `worker_management.rs`). -/
+An abandoned activity polled after cooperative cancellation is delivered
+directly instead of provisionally (`store.rs`). -/
 theorem provisional_delivery_requires_open_unstarted {s : State} {w : WorkerId} {k : TaskId}
     {admission : Bool} {attempt : Nat} {encoding : Encoding}
     (h : (step s (.poll w k admission)).2 = .delivered attempt encoding true) :
@@ -638,8 +818,8 @@ theorem step_task_identity {s : State} {k : TaskId} {t : Task} (ht : s.tasks k =
   | advance => exact ⟨t, ht, rfl, rfl⟩
   | register w strict =>
     refine ⟨releaseReplaced w t, by simp [step, ht], ?_, ?_⟩
-    · unfold releaseReplaced; split <;> (try split) <;> rfl
-    · unfold releaseReplaced; split <;> (try split) <;> rfl
+    · unfold releaseReplaced; split <;> (try split) <;> simp [loseLease_kind]
+    · unfold releaseReplaced; split <;> (try split) <;> simp [loseLease_abandon]
   | closeRun to =>
     simp only [step]; split
     · exact ⟨t, ht, rfl, rfl⟩
@@ -667,7 +847,8 @@ theorem step_task_identity {s : State} {k : TaskId} {t : Task} (ht : s.tasks k =
       · exact ⟨t, ht, rfl, rfl⟩
       · split
         · simp only [update_eq]; split
-          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
+          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'
+            exact ⟨_, rfl, loseLease_kind _, loseLease_abandon _⟩
           · exact ⟨t, ht, rfl, rfl⟩
         · exact ⟨t, ht, rfl, rfl⟩
   | admit c | release c =>

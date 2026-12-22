@@ -600,7 +600,7 @@ class _LeaseTaskRenderer:
         self.lines.append(f"lease_op\tregister\t{widx}\tregistered")
         self.worker_token[widx] = self.next_token
         self.next_token += 1
-        if self.task_status == "leased":
+        if self.task_status == "leased" and self.trace.kind == "workflow":
             self.task_status = "ready"
 
     def _expire_current(self) -> None:
@@ -647,6 +647,10 @@ class _LeaseTaskRenderer:
             or (token_rotated and reason in ROTATED_REFUSAL_REASONS)
         )
         if outcome == "refused" and rotated_refusal and claim_tok == self.worker_token[widx]:
+            if self.trace.kind == "activity" and self.task_status == "leased":
+                # An activity attempt outlives its registration (Server #2033),
+                # so a refusal means its lease ended first.
+                self._expire_current()
             self._rotate_worker(widx)
         elif outcome == "refused" and reason == "lease_expired":
             self.lines.append("lease_op\tadvance\t61")

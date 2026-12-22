@@ -11,7 +11,8 @@
 //!
 //! `cancel_run` and `terminate_run` close the scenario's run through the
 //! control plane. An `abandon` scenario schedules its activity with the
-//! abandon cancellation policy (Server #971).
+//! abandon cancellation policy (Server #971). A `single_attempt` scenario
+//! schedules it without a retry policy (Server #2033).
 use super::*;
 use std::collections::HashMap;
 
@@ -33,6 +34,9 @@ struct Scenario {
     steps: Vec<Value>,
     #[serde(default)]
     abandon: bool,
+    /// The activity has no retry policy, so its first attempt is its only one.
+    #[serde(default)]
+    single_attempt: bool,
 }
 
 struct Replay<'a> {
@@ -175,14 +179,14 @@ impl Replay<'_> {
             .await;
     }
 
-    /// The Server's repair loop returns an expired activity lease; waits for
-    /// its retry to be ready.
+    /// The Server's repair loop settles an expired activity lease; waits until
+    /// it has.
     async fn repair(&self) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let ready = task_retry::rows(self.database,
-                "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='activity' AND status='ready'").await;
-            if ready > 0 {
+            let leased = task_retry::rows(self.database,
+                "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='activity' AND status='leased'").await;
+            if leased == 0 {
                 return;
             }
             assert!(tokio::time::Instant::now() < deadline, "scenario {}: no repaired activity", self.scenario.id);
@@ -249,8 +253,10 @@ impl Replay<'_> {
 }
 
 /// Runs the scenario's setup: one run whose task the scenario drives. An
-/// activity scenario's run schedules one retryable activity first.
-async fn setup(app: &Router, kind: &str, abandon: bool) {
+/// activity scenario's run schedules one activity first, retryable unless the
+/// scenario allows a single attempt.
+async fn setup(app: &Router, scenario: &Scenario) {
+    let (kind, abandon) = (scenario.kind.as_str(), scenario.abandon);
     start(app, "formal-lease").await;
     if kind == "activity" {
         if abandon {
@@ -271,8 +277,10 @@ async fn setup(app: &Router, kind: &str, abandon: bool) {
         } else {
             poll(app, "setup", "workflow").await
         };
-        let mut command = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![])),
-            "retry_policy":{"max_attempts":10,"backoff_seconds":[0]}});
+        let mut command = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))});
+        if !scenario.single_attempt {
+            command["retry_policy"] = json!({"max_attempts":10,"backoff_seconds":[0]});
+        }
         if abandon {
             command["cancellation_policy"] = json!("abandon");
             command["start_to_close_timeout"] = json!(300);
@@ -297,7 +305,7 @@ async fn the_server_follows_the_lease_model_in_every_scenario() {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
-        setup(&app, &scenario.kind, scenario.abandon).await;
+        setup(&app, scenario).await;
         let admission = scenario.steps.iter().any(|step| step["admission"] == true);
         let mut replay = Replay {
             app,

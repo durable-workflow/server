@@ -1,21 +1,23 @@
 //! A lease's owner and attempt number are not secret: another worker can
 //! read them from history, worker listings and refusal bodies. Settling,
 //! renewing or releasing a lease also proves the caller holds the lease
-//! owner's current registration token, which only that worker received.
+//! owner's current registration token, which only that worker received. A
+//! started activity attempt also accepts the token that claimed it, which its
+//! own process may still hold (`activity_registrations.rs`, Server #2033).
 //!
 //! Every worker proves the request by default. The explicit
 //! `DW_WORKER_LEASE_CREDENTIAL=declared` compatibility opt-down requires the
 //! token only after a worker declares [`LEASE_TOKEN_CAPABILITY`].
 //!
-//! Consistency: registration (which rotates the token and releases the
-//! replaced worker's leases), the fenced deregistration and every lease
+//! Consistency: registration (which rotates the token and takes back the
+//! replaced worker's workflow leases), the fenced deregistration and every lease
 //! request run as serialized transitions (`Store::begin`): one in-process
 //! transition queue, and a store-wide lock taken by the transaction itself:
 //! `BEGIN IMMEDIATE` on SQLite, `pg_advisory_xact_lock` on PostgreSQL and a
 //! `FOR UPDATE` read of the schema row on MySQL/MariaDB. The token is read in
 //! the same transaction that changes the lease, so a request either commits
 //! before a rotation, with the token that was current, or after it, when the
-//! old token no longer matches and the replaced leases were already released.
+//! old token matches nothing but the activity attempts it claimed.
 use std::sync::OnceLock;
 
 use super::transaction::Transaction;

@@ -143,7 +143,7 @@ where
                 let queue = DB::optional_string(&activity, "queue")?.unwrap_or_default();
                 let connection = DB::optional_string(&activity, "connection")?;
                 let (view, usable) = self.session_for_status(tx, session, &queue, connection.as_deref(), owner).await?;
-                if read_only_status && can_continue && !usable {
+                if read_only_status && can_continue && !usable && !self.replaced_attempt(tx, &task).await? {
                     (view, false, Some("worker_session_unavailable"))
                 } else {
                     (view, can_continue, reason)
@@ -257,7 +257,7 @@ where
         // Prove the lease credential before answering even on closed,
         // cancelled or expired runs, so public lease identifiers alone cannot
         // probe another worker's activity state.
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), text(&body, "lease_owner")?, &body).await?;
+        Self::verify_activity_credential(&mut tx, self.namespace.as_ref(), task_id, text(&body, "lease_owner")?, &body).await?;
         // Published PHP answers with this structured refusal for ordinary
         // expired authority, for any closed run, whose activity is told it
         // was cancelled, and for an attempt a cooperative cancellation
@@ -283,7 +283,7 @@ where
         if DB::string(&task, "status")? == "cancelled" {
             return Err(refuse(StatusCode::CONFLICT, "stale_attempt"));
         }
-        Self::fence_credentialed(&mut tx, &task, &body).await?;
+        Self::fence_activity(&mut tx, &task, &body).await?;
         let attempt =
             Self::query("SELECT * FROM activity_attempts WHERE id=$1 AND workflow_task_id=$2")
                 .bind(attempt_id)
@@ -317,7 +317,7 @@ where
         if let Some(session) = DB::optional_document_row(&activity, "activity_options")?
             .and_then(|options| super::worker_sessions::CommandSession::from_snapshot(&options["worker_session"]))
         {
-            match self.renew_session_for_attempt(&mut tx, &session, text(&body, "lease_owner")?).await? {
+            match self.renew_session_for_attempt(&mut tx, &session, text(&body, "lease_owner")?, &task).await? {
                 Ok(snapshot) => worker_session = snapshot,
                 Err((status, snapshot, renewal)) => {
                     return Err(super::RuntimeError::Protocol { status,

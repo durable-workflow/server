@@ -61,11 +61,11 @@ open DurableWorkflow.Lease
 /-- info: 'DurableWorkflow.Codec.textBytes_bytesText' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms textBytes_bytesText
-/-- info: 'DurableWorkflow.Lease.only_holder_acts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'DurableWorkflow.Lease.only_holder_acts' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms only_holder_acts
 
-/-- info: 'DurableWorkflow.Lease.settles_need_admission' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'DurableWorkflow.Lease.settles_need_admission' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms settles_need_admission
 
@@ -73,11 +73,11 @@ open DurableWorkflow.Lease
 #guard_msgs in
 #print axioms refusal_changes_nothing
 
-/-- info: 'DurableWorkflow.Lease.stale_attempt_refused' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'DurableWorkflow.Lease.stale_attempt_refused' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms stale_attempt_refused
 
-/-- info: 'DurableWorkflow.Lease.expired_lease_refused' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'DurableWorkflow.Lease.expired_lease_refused' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms expired_lease_refused
 
@@ -85,11 +85,27 @@ open DurableWorkflow.Lease
 #guard_msgs in
 #print axioms rotated_token_refused
 
+/--
+info: 'DurableWorkflow.Lease.rotated_token_refused_unless_activity' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms rotated_token_refused_unless_activity
+
+/-- info: 'DurableWorkflow.Lease.registration_rotates' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms registration_rotates
+
+/--
+info: 'DurableWorkflow.Lease.claimed_attempt_survives_registration' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms claimed_attempt_survives_registration
+
 /-- info: 'DurableWorkflow.Lease.tokensIssued_step' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms tokensIssued_step
 
-/-- info: 'DurableWorkflow.Lease.at_most_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'DurableWorkflow.Lease.at_most_once' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms at_most_once
 
@@ -174,14 +190,12 @@ open DurableWorkflow.Lease
 #guard_msgs in
 #print axioms DurableWorkflow.Compensation.compensate_reverse
 
-/-- info: 'DurableWorkflow.Lease.closed_run_refuses' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'DurableWorkflow.Lease.closed_run_refuses' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms closed_run_refuses
 
 /--
-info: 'DurableWorkflow.Lease.cancelled_run_refuses_unless_abandoned' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
+info: 'DurableWorkflow.Lease.cancelled_run_refuses_unless_abandoned' depends on axioms: [propext, Quot.sound]
 -/
 #guard_msgs in
 #print axioms cancelled_run_refuses_unless_abandoned
@@ -194,17 +208,21 @@ info: 'DurableWorkflow.Lease.cancelled_run_refuses_unless_abandoned' depends on 
 #guard_msgs in
 #print axioms run_stays_closed
 
-/-- info: 'DurableWorkflow.Lease.closed_run_never_settles' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'DurableWorkflow.Lease.closed_run_never_settles' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms closed_run_never_settles
 
 /--
-info: 'DurableWorkflow.Lease.cancelled_run_never_settles_unabandoned' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
+info: 'DurableWorkflow.Lease.cancelled_run_never_settles_unabandoned' depends on axioms: [propext, Quot.sound]
 -/
 #guard_msgs in
 #print axioms cancelled_run_never_settles_unabandoned
+
+/--
+info: 'DurableWorkflow.Lease.spent_attempt_never_redelivered' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms spent_attempt_never_redelivered
 
 /-- info: 'DurableWorkflow.Lease.provisional_delivery_requires_open_unstarted' depends on axioms: [propext] -/
 #guard_msgs in
@@ -273,6 +291,10 @@ info: 'DurableWorkflow.LeaseExtended.extended_task_completion_fenced' depends on
 -/
 #guard_msgs in
 #print axioms DurableWorkflow.LeaseExtended.extended_task_completion_fenced
+
+/-- info: 'DurableWorkflow.LeaseExtended.leftover_attempt_kept' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms DurableWorkflow.LeaseExtended.leftover_attempt_kept
 
 /-- info: 'DurableWorkflow.LeaseExtended.sweep_never_settles' depends on axioms: [propext] -/
 #guard_msgs in

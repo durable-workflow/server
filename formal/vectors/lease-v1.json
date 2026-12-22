@@ -2,14 +2,14 @@
   "fixture_schema": "durable-workflow.formal-lease/v1",
   "generator": "formal/Vectors.lean (lake exe vectors lease)",
   "scenarios": [
-    {"id": "workflow-holder-settles-once", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-holder-settles-once", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
-    {"id": "workflow-another-worker-cannot-act", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-another-worker-cannot-act", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
@@ -18,7 +18,7 @@
       {"op": "heartbeat", "owner": "b", "registration": ["b", 1], "attempt": 1, "expect": "refused", "model_reason": "owner_mismatch"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
-    {"id": "workflow-visible-owner-is-not-proof", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-visible-owner-is-not-proof", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
@@ -26,14 +26,14 @@
       {"op": "heartbeat", "owner": "a", "registration": ["b", 1], "attempt": 1, "expect": "refused", "model_reason": "credential_mismatch"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
-    {"id": "workflow-wrong-attempt", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-wrong-attempt", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 2, "expect": "refused", "model_reason": "attempt_mismatch"},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 0, "expect": "refused", "model_reason": "attempt_mismatch"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
-    {"id": "workflow-reregistration-returns-the-task", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-reregistration-returns-the-task", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "register", "worker": "a", "expect": "registered"},
@@ -44,14 +44,14 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 2, "expect": "refused", "model_reason": "credential_mismatch"},
       {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 2, "expect": "accepted"}
     ]},
-    {"id": "workflow-heartbeat-renews", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-heartbeat-renews", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
-    {"id": "workflow-expired-lease", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-expired-lease", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
@@ -62,7 +62,7 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "owner_mismatch"},
       {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"}
     ]},
-    {"id": "activity-holder-settles-once", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-holder-settles-once", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
@@ -71,7 +71,7 @@
       {"op": "fail", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
-    {"id": "activity-another-worker-cannot-act", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-another-worker-cannot-act", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
@@ -81,18 +81,119 @@
       {"op": "complete", "owner": "a", "registration": ["b", 1], "attempt": 1, "expect": "refused", "model_reason": "credential_mismatch"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
-    {"id": "activity-reregistration-returns-the-task", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-reregistration-keeps-the-attempt-old-token", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "register", "worker": "a", "expect": "registered"},
-      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "poll", "worker": "b", "admission": false, "expect": "refused", "model_reason": "task_not_ready"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "refused", "model_reason": "task_not_ready"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "poll", "worker": "b", "admission": false, "expect": "refused", "model_reason": "task_not_ready"}
+    ]},
+    {"id": "activity-reregistration-keeps-the-attempt-new-token", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "poll", "worker": "b", "admission": false, "expect": "refused", "model_reason": "task_not_ready"}
+    ]},
+    {"id": "activity-reregistration-both-tokens-take-turns", "kind": "activity", "abandon": false, "single_attempt": true, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "accepted"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "accepted"}
+    ]},
+    {"id": "activity-reregistration-failure-old-token-retries", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "fail_retry", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 2, "provisional": false},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "attempt_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 2, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 2, "expect": "accepted"}
+    ]},
+    {"id": "activity-reregistration-failure-new-token-retries", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "fail_retry", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "accepted"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 2, "provisional": false},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 2, "expect": "accepted"}
+    ]},
+    {"id": "activity-reregistration-an-uninvolved-token-is-refused", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["b", 1], "attempt": 1, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "complete", "owner": "b", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "owner_mismatch"},
+      {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 1, "expect": "refused", "model_reason": "owner_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "accepted"}
+    ]},
+    {"id": "activity-reregistration-lease-end-retries", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "expire_leases", "expect": "accepted"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "lease_expired"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "lease_expired"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "lease_expired"},
+      {"op": "repair", "expect": "accepted"},
       {"op": "poll", "worker": "b", "admission": false, "expect": "delivered", "attempt": 2, "provisional": false},
-      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 2, "expect": "refused", "model_reason": "owner_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "owner_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "owner_mismatch"},
       {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"}
     ]},
-    {"id": "activity-expired-lease", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-repeated-registration-keeps-one-attempt", "kind": "activity", "abandon": false, "single_attempt": true, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "refused", "model_reason": "task_not_ready"},
+      {"op": "poll", "worker": "b", "admission": false, "expect": "refused", "model_reason": "task_not_ready"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["a", 3], "attempt": 1, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 4], "attempt": 1, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
+    ]},
+    {"id": "activity-reregistration-old-token-cannot-admit", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_provisional"},
+      {"op": "release", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_provisional"},
+      {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 2, "provisional": true},
+      {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 2, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "admit", "owner": "a", "registration": ["a", 2], "attempt": 2, "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 2, "expect": "refused", "model_reason": "credential_mismatch"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 2, "expect": "accepted"}
+    ]},
+    {"id": "activity-reregistration-cancelled-run-fences-both-tokens", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "cancel_run", "expect": "accepted"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
+    ]},
+    {"id": "activity-expired-lease", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
@@ -104,7 +205,7 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "owner_mismatch"},
       {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"}
     ]},
-    {"id": "activity-failed-attempt-is-fenced", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-failed-attempt-is-fenced", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "fail_retry", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
@@ -113,7 +214,7 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "attempt_mismatch"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 2, "expect": "accepted"}
     ]},
-    {"id": "activity-admission", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-admission", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
@@ -125,7 +226,7 @@
       {"op": "release", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_provisional"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
-    {"id": "activity-release", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-release", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
@@ -136,7 +237,7 @@
       {"op": "admit", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"},
       {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"}
     ]},
-    {"id": "workflow-cancelled-run-fences-the-lease", "kind": "workflow", "abandon": false, "steps": [
+    {"id": "workflow-cancelled-run-fences-the-lease", "kind": "workflow", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "cancel_run", "expect": "accepted"},
@@ -144,7 +245,7 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "refused", "model_reason": "run_closed"}
     ]},
-    {"id": "activity-cancelled-run-fences-the-lease", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-cancelled-run-fences-the-lease", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "cancel_run", "expect": "accepted"},
@@ -153,21 +254,21 @@
       {"op": "fail_retry", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "refused", "model_reason": "run_closed"}
     ]},
-    {"id": "activity-terminated-run-fences-the-lease", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-terminated-run-fences-the-lease", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "terminate_run", "expect": "accepted"},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
-    {"id": "activity-abandoned-refused-after-direct-cancel", "kind": "activity", "abandon": true, "steps": [
+    {"id": "activity-abandoned-refused-after-direct-cancel", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "cancel_run", "expect": "accepted"},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
-    {"id": "activity-abandoned-survives-cooperative-cancel", "kind": "activity", "abandon": true, "steps": [
+    {"id": "activity-abandoned-survives-cooperative-cancel", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
@@ -177,7 +278,7 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
-    {"id": "activity-abandoned-unclaimed-pollable-after-cooperative-cancel", "kind": "activity", "abandon": true, "steps": [
+    {"id": "activity-abandoned-unclaimed-pollable-after-cooperative-cancel", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "cancel_run_cooperatively", "expect": "accepted"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
@@ -185,30 +286,77 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
-    {"id": "activity-abandoned-poll-after-cooperative-cancel-skips-provisional", "kind": "activity", "abandon": true, "steps": [
+    {"id": "activity-abandoned-poll-after-cooperative-cancel-skips-provisional", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "cancel_run_cooperatively", "expect": "accepted"},
       {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
-    {"id": "activity-reregistration-after-lease-skips-provisional", "kind": "activity", "abandon": false, "steps": [
+    {"id": "activity-reregistration-keeps-an-admitted-attempt", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "register", "worker": "b", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
       {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "register", "worker": "a", "expect": "registered"},
-      {"op": "poll", "worker": "b", "admission": true, "expect": "delivered", "attempt": 2, "provisional": false},
+      {"op": "poll", "worker": "b", "admission": true, "expect": "refused", "model_reason": "task_not_ready"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
+    ]},
+    {"id": "activity-expired-attempt-after-reregistration-offers-provisional", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
+      {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "expire_leases", "expect": "accepted"},
+      {"op": "repair", "expect": "accepted"},
+      {"op": "poll", "worker": "b", "admission": true, "expect": "delivered", "attempt": 2, "provisional": true},
+      {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "admit", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"},
       {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"}
     ]},
-    {"id": "activity-abandoned-provisional-refused-after-cooperative-cancel", "kind": "activity", "abandon": true, "steps": [
+    {"id": "activity-reregistration-lease-end-ends-the-only-attempt", "kind": "activity", "abandon": false, "single_attempt": true, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
+      {"op": "expire_leases", "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "lease_expired"},
+      {"op": "complete", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "lease_expired"},
+      {"op": "repair", "expect": "accepted"},
+      {"op": "poll", "worker": "b", "admission": false, "expect": "refused", "model_reason": "task_not_ready"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "refused", "model_reason": "task_not_ready"}
+    ]},
+    {"id": "activity-reregistration-returns-an-unadmitted-only-attempt", "kind": "activity", "abandon": false, "single_attempt": true, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_provisional"},
+      {"op": "admit", "owner": "a", "registration": ["a", 2], "attempt": 1, "expect": "refused", "model_reason": "not_provisional"},
+      {"op": "poll", "worker": "b", "admission": true, "expect": "delivered", "attempt": 2, "provisional": true},
+      {"op": "admit", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"},
+      {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"}
+    ]},
+    {"id": "activity-expired-lease-ends-the-only-attempt", "kind": "activity", "abandon": false, "single_attempt": true, "steps": [
+      {"op": "register", "worker": "a", "expect": "registered"},
+      {"op": "register", "worker": "b", "expect": "registered"},
+      {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "expire_leases", "expect": "accepted"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "lease_expired"},
+      {"op": "repair", "expect": "accepted"},
+      {"op": "poll", "worker": "b", "admission": false, "expect": "refused", "model_reason": "task_not_ready"},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
+    ]},
+    {"id": "activity-abandoned-provisional-refused-after-cooperative-cancel", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
       {"op": "cancel_run_cooperatively", "expect": "accepted"},
       {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "run_closed"},
       {"op": "release", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "run_closed"}
     ]},
-    {"id": "activity-abandoned-refused-after-terminate", "kind": "activity", "abandon": true, "steps": [
+    {"id": "activity-abandoned-refused-after-terminate", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "poll", "worker": "a", "admission": false, "expect": "delivered", "attempt": 1, "provisional": false},
       {"op": "terminate_run", "expect": "accepted"},

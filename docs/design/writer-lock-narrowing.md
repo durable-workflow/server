@@ -166,7 +166,7 @@ only" means no constraint or compare-and-set backs it today.
 
 | ID | Invariant | Where | Backing | Key needed |
 | --- | --- | --- | --- | --- |
-| W1 | **Registration rotates the token and releases every lease** the replaced process held: workflow tasks, activities, validations and sticky runs. That is an unknown set of runs. | `store.rs:2719-2798` (bulk UPDATEs at `2753-2768`); `docs/server-reference.md:1634-1641` | Lock only | Worker, exclusive |
+| W1 | **Registration rotates the token and takes back the leases** the replaced process held: workflow tasks, unadmitted activity deliveries, validations and sticky runs. Started activity attempts keep theirs (Server #2033). That is an unknown set of runs. | `store.rs:2719-2798` (bulk UPDATEs at `2753-2768`); `docs/server-reference.md:1634-1641` | Lock only | Worker, exclusive |
 | W2 | A lease request checks the current token with a plain read, in the transaction that changes the lease | `lease_credentials.rs:10-18`, `39`, `140`, `169` | Lock only; no unique "one active incarnation" | Worker, shared |
 | W3 | Fenced and admin deregistration | `worker_incarnations.rs:310-370`, `488-520`; `store.rs:2818-2860` | Lock only | Worker, exclusive |
 | W4 | Registration expiry deletes only workers with no live lease | `worker_management.rs:822-843` | Lock only | Worker, exclusive (claims take it shared) |

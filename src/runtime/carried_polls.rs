@@ -376,7 +376,9 @@ store_methods! {
         };
         let occupied = Self::scalar(occupied_activity_slots_sql(DB::PHP_CONNECTION))
             .bind(self.namespace.as_ref()).bind(owner).bind(DB::bind_time(super::store::now())).fetch_one(&mut **tx).await?;
-        if occupied > 0 { return Ok(Outcome::Declined); }
+        // An activity a replaced registration left behind isn't running in this
+        // worker's slot (Server #2033).
+        if occupied > 0 && self.occupied_activity_slots(tx, owner).await? > 0 { return Ok(Outcome::Declined); }
         let saved = tx.poll_savepoint().await?;
         let result: Result<Outcome> = async {
             // A preceding ordinary empty poll is already an answer for this
@@ -521,5 +523,13 @@ pub(super) fn occupied_activity_slots_sql(connection: &str) -> &'static str {
     match connection {
         "sqlite" => "SELECT COUNT(*) FROM workflow_tasks WHERE +namespace=$1 AND lease_owner=$2 AND task_type='activity' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)",
         _ => "SELECT COUNT(*) FROM workflow_tasks WHERE namespace=$1 AND lease_owner=$2 AND task_type='activity' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)",
+    }
+}
+
+/// The tasks [`occupied_activity_slots_sql`] counts.
+pub(super) fn leased_activity_payloads_sql(connection: &str) -> &'static str {
+    match connection {
+        "sqlite" => "SELECT payload FROM workflow_tasks WHERE +namespace=$1 AND lease_owner=$2 AND task_type='activity' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)",
+        _ => "SELECT payload FROM workflow_tasks WHERE namespace=$1 AND lease_owner=$2 AND task_type='activity' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$3)",
     }
 }

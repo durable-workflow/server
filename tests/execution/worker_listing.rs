@@ -297,7 +297,7 @@ async fn named_namespaces_list_only_their_own_workers() {
 }
 
 #[tokio::test]
-async fn a_replacement_registration_releases_the_activity_lease_at_once() {
+async fn an_attempt_whose_lease_ends_after_a_registration_is_stale() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -309,17 +309,28 @@ async fn a_replacement_registration_releases_the_activity_lease_at_once() {
         &task,
         json!([{"type":"schedule_activity","activity_type":"echo-activity",
         "arguments":envelope(Payload::Array(vec![Payload::Long(7)])),
-        "retry_policy":{"max_attempts":1,"backoff_seconds":[]}}]),
+        "retry_policy":{"max_attempts":2,"backoff_seconds":[0]}}]),
     )
     .await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     let original = poll(&app, "replaced", "activity").await;
     assert_eq!(original["attempt_number"], 1);
-    // The same worker_id registering again replaces a process that may have
-    // died holding the lease; the task does not wait out the activity lease.
+    // The same worker_id registering again may be the same process, so the
+    // attempt keeps its lease; the retry its policy allows follows once the
+    // lease has ended.
     register(&app, "replaced", json!(["echo"]), json!(["echo-activity"])).await;
-    let replacement = poll(&app, "replaced", "activity").await;
-    assert_eq!(replacement["task_id"], original["task_id"]);
+    assert!(poll(&app, "replaced", "activity").await.is_null());
+    database.execute("UPDATE workflow_tasks SET lease_expires_at='2020-01-02 03:04:05.000000' WHERE status='leased'").await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let replacement = loop {
+        let task = poll(&app, "replaced", "activity").await;
+        if !task.is_null() {
+            break task;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the activity wasn't retried");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    assert_ne!(replacement["task_id"], original["task_id"]);
     assert_eq!(replacement["attempt_number"], 2);
     assert_ne!(
         replacement["activity_attempt_id"],
@@ -341,10 +352,11 @@ async fn a_replacement_registration_releases_the_activity_lease_at_once() {
         stale,
         json!({"task_id":original["task_id"],"activity_attempt_id":original["activity_attempt_id"],
         "outcome":"completed","recorded":false,"reason":"stale_attempt","next_task_id":null,
-        "lease_owner":"replaced","activity_status":"running","attempt_status":"expired","task_status":"leased",
+        "lease_owner":"replaced","activity_status":"running","attempt_status":"expired","task_status":"cancelled",
         "protocol_version":"1.20"})
     );
-    let (status, done) = request(&app, "POST", &path, complete(&replacement)).await;
+    let retry_path = format!("/api/worker/activity-tasks/{}/complete", replacement["task_id"].as_str().unwrap());
+    let (status, done) = request(&app, "POST", &retry_path, complete(&replacement)).await;
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["recorded"], true);
     // After the replacement finished the task, the original attempt's late
@@ -357,7 +369,7 @@ async fn a_replacement_registration_releases_the_activity_lease_at_once() {
         late,
         json!({"task_id":original["task_id"],"activity_attempt_id":original["activity_attempt_id"],
         "outcome":"completed","recorded":false,"reason":"stale_attempt","next_task_id":null,
-        "lease_owner":"replaced","activity_status":"completed","attempt_status":"expired","task_status":"completed",
+        "lease_owner":"replaced","activity_status":"completed","attempt_status":"expired","task_status":"cancelled",
         "protocol_version":"1.20"})
     );
     let fail_path = format!(
@@ -377,7 +389,7 @@ async fn a_replacement_registration_releases_the_activity_lease_at_once() {
     );
     // The replacement's own repeated result is stale too, as in published
     // PHP; the receipt names its owner and the closed statuses.
-    let (status, again) = request(&app, "POST", &path, complete(&replacement)).await;
+    let (status, again) = request(&app, "POST", &retry_path, complete(&replacement)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
     assert_eq!((again["reason"].clone(), again["recorded"].clone(), again["attempt_status"].clone()),
         (json!("stale_attempt"), json!(false), json!("completed")), "{again}");
