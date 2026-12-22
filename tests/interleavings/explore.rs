@@ -46,7 +46,7 @@ pub(crate) struct Found {
 struct Outcome {
     /// Fingerprint and enabled actions of the state the prefix reached;
     /// `None` when the state was seen before.
-    expanded: Option<(u64, Vec<Action>)>,
+    expanded: Expanded,
     prefix: Vec<Action>,
     failure: Option<(Failure, String)>,
     /// The explicit steps taken, and whether each did anything.
@@ -189,7 +189,7 @@ fn panic_failure(payload: Box<dyn std::any::Any + Send>) -> Failure {
 /// `parent` is the state that all steps but the last reached when they were
 /// first explored. Reaching another one means a step did something else this
 /// time, or nothing, and the search isn't exploring what it reports.
-async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option<u64>, seen: Arc<Mutex<HashSet<u64>>>) -> Outcome {
+async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option<Vec<String>>, seen: Arc<Mutex<HashSet<u64>>>) -> Outcome {
     match guarded(branch_execution(scenario, prefix.clone(), parent, seen)).await {
         Ok((effects, Ok(expanded))) => Outcome { expanded, prefix, failure: None, effects },
         Ok((effects, Err(failure))) => Outcome { expanded: None, prefix, failure: Some(failure), effects },
@@ -200,12 +200,12 @@ async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option
 /// The invariant that a replayed prefix reaches the state it reached before.
 pub(crate) const REPLAYED: &str = "prefix-replays";
 
-type Expanded = Option<(u64, Vec<Action>)>;
+type Expanded = Option<(Vec<String>, Vec<Action>)>;
 
 async fn branch_execution(
     scenario: &'static Scenario,
     prefix: Vec<Action>,
-    parent: Option<u64>,
+    parent: Option<Vec<String>>,
     seen: Arc<Mutex<HashSet<u64>>>,
 ) -> (Vec<(Action, bool)>, Result<Expanded, (Failure, String)>) {
     let mut world = World::open(scenario, true).await;
@@ -222,7 +222,7 @@ async fn branch_execution(
 async fn branch_steps(
     world: &mut World,
     prefix: Vec<Action>,
-    parent: Option<u64>,
+    parent: Option<Vec<String>>,
     seen: Arc<Mutex<HashSet<u64>>>,
 ) -> Result<Expanded, Failure> {
     world.checking = false;
@@ -233,25 +233,41 @@ async fn branch_steps(
         }
         world.server.specs = true;
         world.observe().await?;
-        if parent.is_some_and(|parent| parent != world.fingerprint()) && !model::skipped(REPLAYED) {
-            return Err(fail(REPLAYED, "replaying these steps, without the last, reached another state than when they were first explored"));
+        if let Some(parent) = parent
+            && !model::skipped(REPLAYED)
+            && let Some(difference) = difference(&parent, &world.state())
+        {
+            return Err(fail(REPLAYED, format!(
+                "replaying these steps, without the last, reached another state than when they were first explored: {difference}")));
         }
         world.checking = true;
         world.perform(last).await?;
     }
     world.checking = true;
     world.observe().await?;
-    let fingerprint = world.fingerprint();
+    let (state, fingerprint) = (world.state(), world.fingerprint());
     if !seen.lock().unwrap().insert(fingerprint) {
         return Ok(None);
     }
     let enabled = world.enabled();
     world.drain().await?;
-    Ok(Some((fingerprint, enabled)))
+    Ok(Some((state, enabled)))
+}
+
+/// The parts of two states that only one of them has.
+pub(crate) fn difference(first: &[String], now: &[String]) -> Option<String> {
+    let only = |these: &[String], those: &[String]| {
+        let mut rest = those.to_vec();
+        these.iter().filter(|part| match rest.iter().position(|other| other == *part) {
+            Some(at) => { rest.remove(at); false }
+            None => true,
+        }).cloned().collect::<Vec<_>>().join("; ")
+    };
+    (first != now).then(|| format!("first [{}], now [{}]", only(first, now), only(now, first)))
 }
 
 /// What replaying `prefix` reports when its parent's state was `parent`.
-pub(crate) async fn replayed_from(scenario: &'static Scenario, prefix: Vec<Action>, parent: u64) -> Option<Failure> {
+pub(crate) async fn replayed_from(scenario: &'static Scenario, prefix: Vec<Action>, parent: Vec<String>) -> Option<Failure> {
     branch(scenario, prefix, Some(parent), Arc::default()).await.failure.map(|(failure, _)| failure)
 }
 
@@ -412,7 +428,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
     let started = Instant::now();
     let seen = Arc::new(Mutex::new(HashSet::new()));
     // Each ordering, with the state its parent reached.
-    let mut queue: VecDeque<(Vec<Action>, Option<u64>)> = VecDeque::from([(Vec::new(), None)]);
+    let mut queue: VecDeque<(Vec<Action>, Option<Vec<String>>)> = VecDeque::from([(Vec::new(), None)]);
     let mut summary = Summary {
         scenario: scenario.name,
         states: 0,
@@ -453,6 +469,9 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         summary.cover(scenario, &outcome.effects, outcome.expanded.is_some());
         if let Some((failure, diagnosis)) = outcome.failure {
             summary.diverged += usize::from(failure.invariant == REPLAYED);
+            if failure.invariant == REPLAYED {
+                eprintln!("diverged {}: {}", scenario.trace(&outcome.prefix), failure.message);
+            }
             if invariants.insert(failure.invariant) {
                 let how = format!("breadth-first search, depth {} (state {})", outcome.prefix.len(), summary.states + 1);
                 summary.found.push(found(scenario, outcome.prefix, failure, diagnosis, how).await);
@@ -469,7 +488,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         for action in enabled {
             let mut next = outcome.prefix.clone();
             next.push(action);
-            queue.push_back((next, Some(state)));
+            queue.push_back((next, Some(state.clone())));
         }
     }
     summary.waiting = queue.len();

@@ -191,7 +191,7 @@ fn the_breadth_first_search_finds_a_planted_bug_behind_two_early_clock_steps() {
 fn a_prefix_that_replays_differently_is_reported() {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let steps = vec![model::Action::Register(0), model::Action::Send(0), model::Action::PollWorkflow];
-    let failure = explore::block_on(move || explore::replayed_from(&scenarios::PLANTED, steps, 1)).expect("another state is reported");
+    let failure = explore::block_on(move || explore::replayed_from(&scenarios::PLANTED, steps, vec!["another state".to_owned()])).expect("another state is reported");
     assert_eq!(failure.invariant, explore::REPLAYED, "{}", failure.message);
 }
 

@@ -553,48 +553,39 @@ impl World {
     /// from here on.
     pub(crate) fn fingerprint(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.declaration.hash(&mut hasher);
-        self.sent.hash(&mut hasher);
+        self.state().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// What the fingerprint covers, one readable part each, so that two
+    /// states can be compared.
+    pub(crate) fn state(&self) -> Vec<String> {
+        let mut state = vec![format!("declaration {:?}", self.declaration), format!("sent {:?}", self.sent)];
         for (index, (status, body)) in &self.answers {
-            index.hash(&mut hasher);
-            status.as_u16().hash(&mut hasher);
-            body["outcome"].to_string().hash(&mut hasher);
+            state.push(format!("answer {index}: {} {}", status.as_u16(), body["outcome"]));
         }
-        self.turn.as_ref().map(|turn| (turn.calls.len(), turn.task["resume_source_kind"].to_string())).hash(&mut hasher);
-        self.activity
-            .as_ref()
-            .map(|held| (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token))
-            .hash(&mut hasher);
-        (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned, self.blocks_used, self.blocked, self.repairs_refused).hash(&mut hasher);
-        self.status.hash(&mut hasher);
+        state.push(format!("turn {:?}", self.turn.as_ref().map(|turn| (turn.calls.len(), turn.task["resume_source_kind"].to_string()))));
+        state.push(format!("activity {:?}", self.activity.as_ref().map(|held| {
+            (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token)
+        })));
+        state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned,
+            self.blocks_used, self.blocked, self.repairs_refused)));
+        state.push(format!("run {}", self.status));
         for event in &self.history {
             let payload = &event["payload"];
-            (
-                event["event_type"].as_str(),
-                payload["sequence"].as_i64(),
-                payload["signal_name"].as_str(),
-                payload["update_name"].as_str(),
-                payload["activity_type"].as_str(),
-            )
-                .hash(&mut hasher);
+            state.push(format!("event {} {} {} {} {}", event["event_type"], payload["sequence"], payload["signal_name"],
+                payload["update_name"], payload["activity_type"]));
         }
-        let mut tasks: Vec<String> = self.debug["pending_workflow_tasks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|task| format!("{}/{}/{}", task["status"], task["workflow_resume_source_kind"], task["workflow_wait_kind"]))
-            .collect();
-        tasks.sort();
-        tasks.hash(&mut hasher);
-        let mut activities: Vec<String> = self.debug["pending_activities"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|activity| format!("{}/{}/{}", activity["activity_type"], activity["status"], activity["attempt_count"]))
-            .collect();
-        activities.sort();
-        activities.hash(&mut hasher);
-        hasher.finish()
+        let rows = |list: &str, fields: [&str; 3]| {
+            let mut rows: Vec<String> = self.debug[list].as_array().into_iter().flatten()
+                .map(|row| format!("{list} {}/{}/{}", row[fields[0]], row[fields[1]], row[fields[2]]))
+                .collect();
+            rows.sort();
+            rows
+        };
+        state.extend(rows("pending_workflow_tasks", ["status", "workflow_resume_source_kind", "workflow_wait_kind"]));
+        state.extend(rows("pending_activities", ["activity_type", "status", "attempt_count"]));
+        state
     }
 
     // ------------------------------------------------------------ observation
@@ -974,6 +965,10 @@ impl World {
         let path = format!("/api/workflows/{WORKFLOW_ID}/query/{name}");
         let body = json!({"input": envelope(Payload::Array(vec![]))});
         let pending = tokio::spawn(self.server.detached("POST", &path, body.clone()));
+        let mut task = Value::Null;
+        if self.turn.is_some() && self.token.is_some() {
+            task = self.query_enqueued(&pending).await?;
+        }
         // A query waits behind a leased workflow task (its history cutoff
         // is fixed then; src/runtime/queries.rs): the worker finishes the
         // turn it holds before it can take the query.
@@ -988,8 +983,10 @@ impl World {
             // task appears or the request has answered.
             let poll = json!({"worker_id": WORKER_ID, "task_queue": QUEUE, "timeout_seconds": 0,
                 "registration_token": self.token});
-            let mut task = Value::Null;
             for _ in 0..60 {
+                if task.is_object() {
+                    break;
+                }
                 let (_, polled) = self.server.call("POST", "/api/worker/query-tasks/poll", poll.clone()).await;
                 task = polled["task"].clone();
                 if task.is_object() || pending.is_finished() {
@@ -1045,6 +1042,23 @@ impl World {
         }
         self.answers.insert(index, (status, answer));
         Ok(())
+    }
+
+    /// Waits until the Server has the query, held behind the worker's turn,
+    /// and returns its task if that turn's lease no longer holds it. The request runs beside the worker's own calls, and one that
+    /// arrives after the turn has finished reads a later history and waits
+    /// for the next ready task: another ordering, which `turn-step` before
+    /// the query explores.
+    async fn query_enqueued(&mut self, pending: &tokio::task::JoinHandle<(StatusCode, Value)>) -> Result<Value, Failure> {
+        let poll = json!({"worker_id": WORKER_ID, "task_queue": QUEUE, "timeout_seconds": 0, "registration_token": self.token});
+        for _ in 0..200 {
+            let (_, polled) = self.server.call("POST", "/api/worker/query-tasks/poll", poll.clone()).await;
+            if polled["poll_status"] != "empty" || pending.is_finished() {
+                return Ok(polled["task"].clone());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Err(fail("query-answers", "a query sent during a turn did not reach the queue"))
     }
 
     /// Sends an idempotent request again and checks the answer repeats
