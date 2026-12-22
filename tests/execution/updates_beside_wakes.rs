@@ -497,8 +497,10 @@ async fn a_cancellation_gets_its_turn_while_an_update_waits() {
     call(&app, &own_turn(&app).await, "complete", timer()).await;
     let update = send_update(&app, "stranded").await;
     let request_id = cancel(&app, "stranded").await;
-    let turn = own_turn(&app).await;
-    database.execute(sqlx::AssertSqlSafe(format!("DELETE FROM workflow_tasks WHERE id='{}'", turn["task_id"].as_str().unwrap()))).await;
+    let (_, debug) = request(&app, "GET", "/api/workflows/stranded/debug", Value::Null).await;
+    let turn = debug["pending_workflow_tasks"].as_array().unwrap().iter()
+        .find(|task| task["workflow_resume_source_kind"] != "workflow_update").expect("the cancellation's turn")["task_id"].clone();
+    database.execute(sqlx::AssertSqlSafe(format!("DELETE FROM workflow_tasks WHERE id='{}'", turn.as_str().unwrap()))).await;
     let task = cooperative_poll(&app, "workflow").await;
     assert_eq!(task["workflow_update_id"], update, "{task}");
     let (status, released) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),

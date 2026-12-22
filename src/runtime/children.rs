@@ -40,7 +40,6 @@ pub(super) enum ChildResolution<'a> {
 pub(super) enum ChildParentResume {
     New,
     Existing { id: String, status: String },
-    UpdateOnly,
 }
 
 fn requested_id(command: &Value) -> Result<Option<&str>> {
@@ -245,7 +244,6 @@ where
         } else {
             None
         };
-        let mut deferred = false;
         for task in &tasks {
             let status = DB::string(task, "status")?;
             // An ordinary ready task replays the parent. A leased task may
@@ -260,13 +258,13 @@ where
             // A replacement that owns an open turn reads the same frozen cut.
             // A later group outcome needs a task eligible for the next turn.
             if group_wake.is_some() && (status != "ready" || frozen_writer.as_deref() == Some(id.as_str())) {
-                deferred = true;
                 continue;
             }
             return Ok(ChildParentResume::Existing { id, status });
         }
-        // Update tasks do not replay the root workflow.
-        Ok(if cancelling && !deferred { ChildParentResume::UpdateOnly } else { ChildParentResume::New })
+        // An update's task doesn't run the workflow, so the parent needs its
+        // own turn beside it, to deliver a cancellation as well (Server #2063).
+        Ok(ChildParentResume::New)
     }
 
     /// A child link whose call row agrees with it, and its recorded parent-close
@@ -776,7 +774,6 @@ where
         };
         let parent_resume = Self::child_parent_resume(tx, &parent, group_wake.as_ref()).await?;
         let (task_id, task_status) = match parent_resume {
-            ChildParentResume::UpdateOnly => return Ok(()),
             ChildParentResume::Existing { id, status } => (id, status),
             ChildParentResume::New => {
                 let mut resume = json!({"workflow_wait_kind":"child","child_call_id":call_id,"child_workflow_run_id":child_run,
