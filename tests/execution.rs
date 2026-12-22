@@ -96,6 +96,8 @@ mod signal_claims;
 mod parallel_cancellation;
 #[path = "execution/unscheduled_group_cancellation.rs"]
 mod unscheduled_group_cancellation;
+#[path = "execution/delivered_condition_waits.rs"]
+mod delivered_condition_waits;
 #[path = "execution/parallel_group_policies.rs"]
 mod parallel_group_policies;
 #[path = "execution/parallel_group_replay_tasks.rs"]

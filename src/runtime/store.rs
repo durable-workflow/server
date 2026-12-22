@@ -2940,11 +2940,12 @@ where
             // refuses such a completion, unless Core's own history explains
             // it: the signal names a wait the run has had, or a condition wait
             // that could take it timed out after it arrived, or a scope's
-            // fence cancelled it after it arrived (Server #1895).
+            // fence cancelled it after it arrived (Server #1895), or the run's
+            // cancellation was delivered at it (Server #2053).
             let known = wait_id.as_deref().is_some_and(|id| waits.knows(id));
             let raced = waits.received_at(signal_id).is_some_and(|received| {
                 waits.conditions.iter().any(|wait| wait.is_open() && wait.fired_at.is_some_and(|fired| fired > received))
-            }) || waits.fenced_condition_input(signal_id);
+            }) || waits.fenced_condition_input(signal_id) || waits.delivered_condition_input(signal_id);
             if checkpoint || known || raced {
                 return Ok(None);
             }
