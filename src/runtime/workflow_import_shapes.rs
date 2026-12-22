@@ -113,11 +113,6 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
     if tasks.iter().any(|task| text(task.get("status")) == Some("failed")) {
         refuse(errors, "open_run.task_failed", "A task of the open run has failed");
     }
-    for signal in list(bundle.get("signals")) {
-        if text(signal.get("status")) == Some("received") {
-            refuse(errors, "open_run.signal_not_consumed", "The open run has received a signal that its workflow hasn't consumed");
-        }
-    }
     for update in list(bundle.get("updates")) {
         if text(update.get("status")) == Some("accepted") {
             refuse(errors, "open_run.update_not_applied", "The open run has accepted an update that its workflow hasn't applied");
