@@ -314,8 +314,9 @@ jobs:
     # linux/amd64 candidate and fails on a run left waiting with nothing to
     # wake it, a lost signal or update, broken history or an undocumented
     # result. `--strict` ignores the client's list of known failures, so every
-    # ordering must pass on a candidate. The job is unprivileged: it pulls the public digest, holds no
-    # secrets and writes nothing. Publishing waits for it.
+    # ordering must pass on a candidate. The job is unprivileged: it pulls the
+    # public digest, holds no secrets and writes nothing. Publishing waits for
+    # it.
     name: Raw protocol gate on linux/amd64
     needs: [plan, build-amd64]
     if: github.ref == format('refs/tags/{0}', inputs.tag)
@@ -328,7 +329,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           repository: durable-workflow/.github
-          ref: 7107806d85aee49acaa03bd45a534ed679469897  # durable-workflow/.github raw protocol client
+          ref: 6ea66501e1a9606b678759465969027c63e778f3  # durable-workflow/.github raw protocol client
           path: raw-protocol-client
           persist-credentials: false
 
