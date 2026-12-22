@@ -27,6 +27,18 @@ async fn claim(app: &Router, worker: &str, queue: &str) -> Value {
     body["task"].clone()
 }
 
+/// The next task, once the Server's timer pass has made it.
+async fn claim_soon(app: &Router) -> Value {
+    for _ in 0..50 {
+        let task = claim(app, "scope-worker", "test").await;
+        if task.is_object() {
+            return task;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Value::Null
+}
+
 fn owned(task: &Value, extra: Value) -> Value {
     let mut body = json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"]});
     for (key, value) in extra.as_object().unwrap() {
@@ -544,7 +556,7 @@ async fn run_cancellation_waits_out_a_shielded_scope(first: Member) {
     // The first member's resolution wakes the run, still undelivered. The
     // scope waits on its other member, so the worker waits again.
     if first == Member::Activity { complete_activity().await } else { fire_timer().await }
-    let woken = claim(&app, "scope-worker", "test").await;
+    let woken = claim_soon(&app).await;
     assert!(woken.is_object(), "the first shielded member wakes the run");
     assert_eq!((woken["cancellation_request"]["request_id"].clone(), woken["cancellation_request"]["delivered_at"].clone()),
         (request_id.clone(), Value::Null), "{woken}");
@@ -553,7 +565,7 @@ async fn run_cancellation_waits_out_a_shielded_scope(first: Member) {
     // The second member's resolution closes the scope, and the request is
     // delivered at the next wait outside it.
     if first == Member::Activity { fire_timer().await } else { complete_activity().await }
-    let outside = claim(&app, "scope-worker", "test").await;
+    let outside = claim_soon(&app).await;
     assert!(outside.is_object(), "the second shielded member wakes the run");
     assert_eq!(outside["cancellation_request"]["request_id"], request_id, "{outside}");
     let (status, delivered) = task_call(&app, &outside, "deliver-cancellation",

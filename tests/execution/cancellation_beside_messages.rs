@@ -440,3 +440,42 @@ async fn a_run_that_an_earlier_server_left_behind_an_update_cleans_up() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// A run that nobody cancels: a turn that fails beside an update's open task is
+/// tried again, before the update. Each of the two runs once.
+#[tokio::test]
+async fn a_failed_turn_and_an_update_of_an_ordinary_run_each_run_once_in_order() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    let run = start(&app, "ordinary").await;
+    let mut child = child_command(1);
+    child["queue"] = json!("children");
+    ok(&app, &parent_turn(&app).await, "complete", json!({"commands":[child]})).await;
+    let child = turn(&app, "child-worker", "children").await;
+    send(&app, "ordinary", "update").await;
+    ok(&app, &child, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
+    assert_eq!(open_tasks(&database).await, 2, "the parent's turn is ready beside the update's task");
+
+    let failed = parent_turn(&app).await;
+    assert!(failed["workflow_update_id"].is_null(), "{failed}");
+    let answer = ok(&app, &failed, "fail", json!({"failure":{"type":"RuntimeException","message":"not now"}})).await;
+    assert!(answer["next_task_id"].is_string(), "the turn is tried again: {answer}");
+    assert_eq!(open_tasks(&database).await, 2);
+    let again = parent_turn(&app).await;
+    assert_eq!(again["task_id"], answer["next_task_id"], "the turn comes before the update: {again}");
+    ok(&app, &again, "complete", json!({"commands":[{"type":"start_timer","delay_seconds":3600}]})).await;
+
+    let update = parent_turn(&app).await;
+    assert!(update["workflow_update_id"].is_string(), "{update}");
+    ok(&app, &update, "complete", json!({"commands":[{"type":"complete_update","update_id":update["workflow_update_id"],"result":envelope(Payload::Null)}]})).await;
+    assert!(cooperative_poll(&app, "workflow").await.is_null(), "nothing runs twice");
+    assert_eq!(open_tasks(&database).await, 0);
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let steps = history.as_array().unwrap().iter().filter_map(|event| event["event_type"].as_str())
+        .filter(|kind| matches!(*kind, "ChildRunCompleted" | "TimerScheduled" | "UpdateAccepted" | "UpdateApplied" | "UpdateCompleted")).collect::<Vec<_>>();
+    assert_eq!(steps, ["UpdateAccepted", "ChildRunCompleted", "TimerScheduled", "UpdateApplied", "UpdateCompleted"], "{history}");
+    runtime.close().await;
+    database.remove().await;
+}
