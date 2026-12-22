@@ -2998,9 +2998,7 @@ store_methods! {
         let Some(requested) = requested else {
             return Ok(None);
         };
-        let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        if open > 0 {
+        if Self::turn_open(tx, run_id).await? {
             return Ok(None);
         }
         let task = Self::create_task(tx, run_id, queue, "workflow", json!({"resume_source_kind": "cancellation_scope_request",
@@ -3111,10 +3109,7 @@ store_methods! {
         -> Result<(bool, Option<DateTime<Utc>>)>
     {
         let (run, facts) = Self::scope_run(tx, run_id).await?;
-        if facts.status != "waiting"
-            || Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-                .bind(run_id).fetch_one(&mut **tx).await? > 0
-        {
+        if facts.status != "waiting" || Self::turn_open(tx, run_id).await? {
             return Ok((false, None));
         }
         let events = Self::scope_events(tx, run_id).await?;
@@ -3263,7 +3258,8 @@ store_methods! {
                     .execute(&mut **tx).await?;
             }
         }
-        if open.is_empty() {
+        // An update's task doesn't deliver the request (Server #2063).
+        if !Self::turn_open(tx, run_id).await? {
             Self::create_task(tx, run_id, &DB::string(&run, "queue")?, "workflow", json!({"resume_source_kind": "cancellation_scope_request",
                 "resume_source_id": event_id, "workflow_command_id": request_id, "scope_id": scope_id})).await?;
         }

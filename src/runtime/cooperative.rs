@@ -1545,8 +1545,8 @@ where
         let Some(request_id) = DB::optional_string(&run, "cancellation_request_command_id")? else {
             return Ok(None);
         };
-        if Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await?==0 {
+        // An update's task doesn't deliver the request (Server #2063).
+        if !Self::turn_open(tx, run_id).await? {
             return Self::create_task(tx,run_id,queue,"workflow",json!({"resume_source_kind":"cancellation_request",
                 "resume_source_id":request_id,"workflow_command_id":request_id})).await.map(Some);
         }
@@ -1727,9 +1727,8 @@ where
         // The unshielded scope subtree is requested in the same transaction;
         // the first request leaves a scope-request task when none is open.
         self.request_scope_descendants(&mut tx, run_id, super::cancellation_scopes::ROOT).await?;
-        let open_tasks = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut *tx).await?;
-        if open_tasks == 0 {
+        // An update's task doesn't deliver the request (Server #2063).
+        if !Self::turn_open(&mut tx, run_id).await? {
             Self::create_task(&mut tx,run_id,&DB::string(&run,"queue")?,"workflow",json!({
                 "resume_source_kind":"cancellation_request","resume_source_id":request_id,"workflow_command_id":request_id})).await?;
         }

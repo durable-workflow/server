@@ -318,12 +318,11 @@ async fn cooperative_child_resume_update_only_task_is_not_a_root_resume() {
     assert_eq!(child_claim(&database, &update_task).await, original);
     let projected = wait(&database, &parent).await;
     assert_eq!(projected["status"], "resolved");
-    assert_eq!(projected["task_backed"], false);
-    assert!(projected["task_id"].is_null());
-    assert_eq!(
-        parent_task(&database, &parent).await["task_id"],
-        update_task["task_id"]
-    );
+    // The cancellation has its own turn (Server #2063), and only that one can
+    // resume the parent.
+    assert_eq!(projected["task_backed"], true);
+    assert!(projected["task_id"].is_string());
+    assert_ne!(projected["task_id"], update_task["task_id"]);
     let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let described = request(

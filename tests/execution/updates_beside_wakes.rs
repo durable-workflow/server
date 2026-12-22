@@ -385,44 +385,102 @@ async fn a_condition_that_lost_its_evaluation_or_replay_is_found_by_a_pass() {
     database.remove().await;
 }
 
-/// Settles the update if it comes first, and returns the workflow's own turn.
-async fn own_turn(app: &Router, update: &Value) -> Value {
+/// The workflow's own turn, which comes before the update's.
+async fn own_turn(app: &Router) -> Value {
     let task = cooperative_poll(app, "workflow").await;
-    if !task["workflow_update_id"].is_string() {
-        return task;
-    }
-    call(app, &task, "complete", json!({"commands":settle_update(update, false)})).await;
-    cooperative_poll(app, "workflow").await
+    assert!(task.is_object() && !task["workflow_update_id"].is_string(), "the workflow has a turn: {task}");
+    task
+}
+
+async fn cancel(app: &Router, workflow: &str) -> Value {
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"), json!({"cleanup_timeout_seconds":300})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    body["cancellation_request"]["request_id"].clone()
+}
+
+fn update_events<'a>(history: &'a Value, update: &Value) -> Vec<&'a str> {
+    history.as_array().unwrap().iter().filter(|event| &event["payload"]["update_id"] == update)
+        .map(|event| event["event_type"].as_str().unwrap()).collect()
+}
+
+/// Takes the cancellation at the run's timer, cleans up with an activity and
+/// closes. The update stays pending meanwhile and closes with the run.
+async fn cleans_up(app: &Router, run: &Value, request_id: &Value, update: &Value) {
+    let turn = own_turn(app).await;
+    assert_eq!(&turn["cancellation_request"]["request_id"], request_id, "{turn}");
+    call(app, &turn, "deliver-cancellation", json!({"request_id":request_id,"sequence":1,"call_kind":"timer"})).await;
+    call(app, &turn, "complete", json!({"commands":[{"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))}]})).await;
+    assert!(cooperative_poll(app, "workflow").await.is_null(), "the update isn't delivered during cleanup");
+    redrive::complete_activity(app, &cooperative_poll(app, "activity").await).await;
+    let last = own_turn(app).await;
+    let closed = call(app, &last, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
+    assert_eq!(closed["run_status"], "cancelled", "{closed}");
+    let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(update_events(&history, update), ["UpdateAccepted", "UpdateCompleted"], "{history}");
 }
 
 #[tokio::test]
-async fn a_cancellation_and_the_stop_it_waits_for_arrive_while_an_update_waits() {
+async fn a_cancellation_gets_its_turn_while_an_update_waits() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
+    let timer = || json!({"commands":[{"type":"start_timer","delay_seconds":3600}]});
 
-    start(&app, "requested").await;
-    let first = cooperative_poll(&app, "workflow").await;
-    call(&app, &first, "complete", json!({"commands":[{"type":"start_timer","delay_seconds":3600}]})).await;
-    let update = send_update(&app, "requested").await;
-    let (status, body) = request(&app, "POST", "/api/workflows/requested/request-cancellation", json!({"cleanup_timeout_seconds":300})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let turn = own_turn(&app, &update).await;
-    assert_eq!(turn["cancellation_request"]["request_id"], body["cancellation_request"]["request_id"], "{turn}");
-    call(&app, &turn, "deliver-cancellation", json!({"request_id":turn["cancellation_request"]["request_id"],"sequence":1,"call_kind":"timer"})).await;
-    call(&app, &turn, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
+    // The update's task is ready when the cancellation is requested.
+    let run = start(&app, "ready").await;
+    call(&app, &own_turn(&app).await, "complete", timer()).await;
+    let update = send_update(&app, "ready").await;
+    let request_id = cancel(&app, "ready").await;
+    cleans_up(&app, &run, &request_id, &update).await;
 
+    // A worker has the update's task and completes it after the request.
+    let run = start(&app, "leased").await;
+    call(&app, &own_turn(&app).await, "complete", timer()).await;
+    let update = send_update(&app, "leased").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    assert_eq!(task["workflow_update_id"], update, "{task}");
+    let request_id = cancel(&app, "leased").await;
+    let (status, released) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"commands":settle_update(&update, false)}), PROTOCOL).await;
+    assert_eq!((status, &released["reason"], &released["recorded"]),
+        (StatusCode::CONFLICT, &json!("update_queued_behind_wake"), &json!(false)), "{released}");
+    cleans_up(&app, &run, &request_id, &update).await;
+
+    // An earlier Server left the cancellation without a turn. The update's
+    // next completion gives it one.
+    let run = start(&app, "stranded").await;
+    call(&app, &own_turn(&app).await, "complete", timer()).await;
+    let update = send_update(&app, "stranded").await;
+    let request_id = cancel(&app, "stranded").await;
+    let turn = own_turn(&app).await;
+    database.execute(sqlx::AssertSqlSafe(format!("DELETE FROM workflow_tasks WHERE id='{}'", turn["task_id"].as_str().unwrap()))).await;
+    let task = cooperative_poll(&app, "workflow").await;
+    assert_eq!(task["workflow_update_id"], update, "{task}");
+    let (status, released) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"commands":settle_update(&update, true)}), PROTOCOL).await;
+    assert_eq!((status, &released["reason"]), (StatusCode::CONFLICT, &json!("update_queued_behind_wake")), "{released}");
+    cleans_up(&app, &run, &request_id, &update).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_stop_that_a_cancellation_waits_for_arrives_while_an_update_waits() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
     let (_, activity, request_id) = activity_cancellation_ack::cancel_with_policy(&app, "stopped",
         json!({"cancellation_policy":"wait_cancellation_completed"})).await;
-    let delivering = cooperative_poll(&app, "workflow").await;
+    let delivering = own_turn(&app).await;
     let (status, held) = activity_cancellation_ack::deliver(&app, &delivering, &request_id).await;
     assert_eq!((status, &held["delivered"]), (StatusCode::OK, &json!(false)), "{held}");
-    let update = send_update(&app, "stopped").await;
+    send_update(&app, "stopped").await;
     let (status, stopped) = activity_cancellation_ack::acknowledge(&app, &activity["task_id"], &activity["activity_attempt_id"],
         &activity["lease_owner"], &request_id).await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
-    let turn = own_turn(&app, &update).await;
+    let turn = own_turn(&app).await;
     let (status, delivered) = activity_cancellation_ack::deliver(&app, &turn, &request_id).await;
     assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
     runtime.close().await;

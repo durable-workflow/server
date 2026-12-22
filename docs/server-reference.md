@@ -762,6 +762,10 @@ accepted both before the cancellation is delivered and during cleanup, because
 a workflow can take such a step before the wait at which it sees the
 cancellation. Any other command is refused with
 `422 cancellation_cleanup_command_not_available`, and nothing is recorded.
+An update's completion is answered with `409 update_queued_behind_wake`
+instead: the update goes back to the queue, and the workflow gets a turn to see
+the cancellation first. Once the cancellation is delivered, open updates are
+not delivered to workers any more and close with the run.
 A workflow can also open a cancellation scope until the cancellation is
 delivered. The scope takes the run's request at once unless it is shielded,
 so the workflow sees the cancellation at the first wait inside the scope.

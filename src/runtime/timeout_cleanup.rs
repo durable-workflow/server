@@ -466,9 +466,7 @@ store_methods! {
             "workflow_instance_id": instance, "workflow_run_id": run_id, "command_type": "request_cancellation",
             "reason": REASON, "cleanup_deadline_at": timestamp(hard), "cancellation": context}), None, Some(&request_id)).await?;
         self.request_scope_descendants(tx, &run_id, super::cancellation_scopes::ROOT).await?;
-        let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(&run_id).fetch_one(&mut **tx).await?;
-        if open == 0 {
+        if !Self::turn_open(tx, &run_id).await? {
             Self::create_task(tx, &run_id, &DB::string(run, "queue")?, "workflow", json!({"resume_source_kind": "cancellation_request",
                 "resume_source_id": request_id, "workflow_command_id": request_id})).await?;
         }

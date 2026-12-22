@@ -6173,6 +6173,16 @@ where
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
         }
+        // Server #2063: likewise an update completed after the run's
+        // cancellation was requested.
+        if let Some(response) = Self::release_update_behind_cancellation(&mut tx, &run, &task, &body["workflow_task_attempt"], &commands).await? {
+            if deferred {
+                return Err(refuse(StatusCode::CONFLICT, super::updates::QUEUED_BEHIND_WAKE));
+            }
+            tx.commit().await?;
+            self.wake.notify_waiters();
+            return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
+        }
         // Server #1875: likewise a signal applied to a selection that another
         // member won after the history its task was delivered.
         if let Some(resolved) = Self::signal_behind_selection(&mut tx, &run_id, &task).await? {

@@ -649,9 +649,7 @@ where
             payload["reason"] = json!(reason);
         }
         Self::append(tx, &boundary.child_run, "CooperativeCancellationRequested", payload, None, Some(&request_id)).await?;
-        let open = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(&boundary.child_run).fetch_one(&mut **tx).await?;
-        if open == 0 {
+        if !Self::turn_open(tx, &boundary.child_run).await? {
             Self::create_task(tx, &boundary.child_run, &DB::string(&run, "queue")?, "workflow", json!({
                 "resume_source_kind": "cancellation_request", "resume_source_id": request_id, "workflow_command_id": request_id})).await?;
         }

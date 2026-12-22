@@ -347,7 +347,10 @@ x-durable-workflow-cooperative-cancellation-contract:
       cooperative cancellation request, before and after its delivery. A
       workflow can take one of these steps before the wait at which it sees the
       cancellation. Any other command is refused with
-      cancellation_cleanup_command_not_available.
+      cancellation_cleanup_command_not_available. An update task's
+      complete_update or fail_update is answered with 409
+      update_queued_behind_wake instead: nothing is recorded, and the update is
+      delivered again or closes with the run.
     accepted: [schedule_activity, start_timer, record_local_activity, record_side_effect, record_version_marker, upsert_memo, upsert_search_attributes, signal_external_workflow, complete_workflow, fail_workflow]
   next_sequence_after_parallel_delivery:
     description: >

@@ -1733,12 +1733,18 @@ where
     /// update claimed before such a task ran would see a resolved wait that
     /// no workflow task has consumed, and could not apply at an open wait.
     /// A lease without an expiry never fences, as in Server #1282.
-    pub(super) async fn update_waits_behind_wake<'e, E>(executor: E, run_id: &str, task_id: &str) -> Result<bool>
-    where
-        E: Executor<'e, Database = DB>,
-    {
+    ///
+    /// Server #2063: an update also waits once the run's cancellation is
+    /// delivered. Cleanup can't complete it, and it closes with the run
+    /// (`docs/contracts/terminal-update-closure.md`).
+    pub(super) async fn update_waits_behind_wake(executor: &mut DB::Connection, run_id: &str, task_id: &str) -> Result<bool> {
+        let cleaning = Self::query("SELECT id FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL AND cancellation_delivery_sequence IS NOT NULL")
+            .bind(run_id).fetch_optional(&mut *executor).await?;
+        if cleaning.is_some() {
+            return Ok(true);
+        }
         let tasks = Self::query("SELECT status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND id<>$2")
-            .bind(run_id).bind(task_id).fetch_all(executor).await?;
+            .bind(run_id).bind(task_id).fetch_all(&mut *executor).await?;
         for task in &tasks {
             let payload = DB::optional_document_row(task, "payload")?.unwrap_or(Value::Null);
             if carries_update(&payload) {
@@ -1781,6 +1787,34 @@ where
     ) -> Result<Value> {
         Self::release_behind_resolution(tx, run_id, task, attempt, resolved, QUEUED_BEHIND_WAKE,
             "A wait resolved after the history this update task was delivered. The update is delivered again after that resolution.").await
+    }
+
+    /// Server #2063: returns an update task whose completion came after the
+    /// run's cancellation was requested, which no longer accepts one. The
+    /// cancellation gets its turn first. The update is delivered again if the
+    /// workflow hasn't seen the cancellation by then, and closes with the run
+    /// otherwise. `None` when the task or its commands are something else.
+    pub(super) async fn release_update_behind_cancellation(
+        tx: &mut Transaction<'_, DB>,
+        run: &DB::Row,
+        task: &DB::Row,
+        attempt: &Value,
+        commands: &[Value],
+    ) -> Result<Option<Value>> {
+        if Self::cancellation_request(run)?.is_none()
+            || !carries_update(&DB::document_row(task, "payload")?)
+            || !commands.iter().any(|command| matches!(command["type"].as_str(), Some("complete_update" | "fail_update")))
+        {
+            return Ok(None);
+        }
+        let run_id = DB::string(run, "id")?;
+        let requested = Self::query("SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationRequested' ORDER BY sequence DESC LIMIT 1")
+            .bind(&run_id).fetch_optional(&mut **tx).await?;
+        let Some(requested) = requested else { return Ok(None) };
+        let response = Self::release_behind_resolution(tx, &run_id, task, attempt, DB::number(&requested, "sequence")?, QUEUED_BEHIND_WAKE,
+            "The run's cancellation was requested. The workflow sees the cancellation before the update is delivered again.").await?;
+        Self::resume_undelivered_cancellation(tx, &run_id, task, &DB::string(run, "queue")?).await?;
+        Ok(Some(response))
     }
 
     /// Server #1875: returns a signal task whose completion came after a
