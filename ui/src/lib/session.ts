@@ -15,7 +15,7 @@ export interface SessionState {
   namespace: string;
   namespaces: string[];
   error: string;
-  /** Set when a 401 sent the user back to sign-in from a page. */
+  /** Set when a 401 ended the session this page had, and not on a first visit. */
   expired: boolean;
 }
 
@@ -96,15 +96,25 @@ export function createSessionStore(api: Api) {
     try {
       await api.client.signOut();
     } finally {
-      markSignedOut(false);
+      markSignedOut();
+      state.expired = false;
     }
   }
 
-  function markSignedOut(expired: boolean): void {
+  /**
+   * A request got a 401. The Server answers alike for an ended session and for
+   * no session, so only a page that had one says that it ended. Other requests
+   * of the page can get a 401 too, and they keep what the first one found.
+   */
+  function sessionRefused(): void {
+    state.expired = state.expired || state.document !== null;
+    markSignedOut();
+  }
+
+  function markSignedOut(): void {
     state.document = null;
     state.cluster = null;
     state.status = 'signed-out';
-    state.expired = expired;
     api.client.clearSession();
   }
 
@@ -129,7 +139,7 @@ export function createSessionStore(api: Api) {
     return value !== undefined && value !== null && value !== false;
   }
 
-  return { state, load, signIn, signOut, markSignedOut, setNamespace, can, serverHas };
+  return { state, load, signIn, signOut, sessionRefused, setNamespace, can, serverHas };
 }
 
 export type SessionStore = ReturnType<typeof createSessionStore>;

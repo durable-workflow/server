@@ -16,7 +16,7 @@ restarts.
 Pin an immutable version tag or digest for production change control.
 
 ```bash
-export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.28.0}"
+export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.75.0}"
 export DW_AUTH_TOKEN=dev-token
 docker volume create durable-workflow-sqlite
 
@@ -482,8 +482,8 @@ deregistered stays over: its worker has to register again.
 
 A heartbeat doesn't end the worker's own held polls. Registering the same
 `worker_id` again does: the earlier registration's polls return
-`stale_worker_registration`. So does a heartbeat that reports a different
-process in `process_metrics`.
+`stale_worker_registration`. A heartbeat that reports a different process in
+`process_metrics` ends only the polls that carry no `registration_token`.
 
 **Registering a `worker_id` again** replaces the earlier registration. The
 Server can't tell whether the process behind it has died, is the same process
