@@ -89,12 +89,19 @@ allow these, and nothing else:
 - **Queries.** A query waits behind a leased workflow task, and a ready
   workflow task holds it until a worker takes that turn
   (`src/runtime/queries.rs`). The explorer's worker finishes those turns
-  before it takes the query, including after the clock has moved.
+  before it takes the query, including after the clock has moved. A query
+  sent during a turn reaches the Server before that turn ends: the step waits
+  for it. Finishing the turn first is a step of its own.
 - **A task per wake.** An activity's outcome records a workflow task even
   when one is already ready. Only parallel groups coalesce
   (`src/runtime/selections.rs`). A task that stayed ready while another
   turn ran may therefore name a wake that turn already consumed. The
   resume-context check accepts that wake, provided the history records it.
+- **The repaired first task.** A run's first task names no source. When it is
+  blocked, a later task can take its turn before a repair makes it ready
+  again, and then its history holds events that woke other tasks. The check
+  accepts that, provided the task named no source before either. Every task
+  that is leased again must name the source it named the last time.
 
 ## Exploration
 
@@ -107,7 +114,7 @@ allow these, and nothing else:
 - **Replayed prefixes.** Before its last step, each ordering must be in the
   state that its earlier steps reached when they were first explored.
   Otherwise the run fails with `prefix-replays`, because the search would no
-  longer explore what it reports.
+  longer explore what it reports. The failure names what differs.
 - **Seeded random walks.** Walks use SplitMix64, so the same seed gives the
   same walk. Each walk ends with a drain.
 - **Shrinking.** For each broken invariant, the explorer deletes chunks of
