@@ -19,6 +19,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: signal_handler,
             activity: |_| ActivityRules::default(),
             lease_expiry: true,
+            replay_blocks: 0,
             states: (48, 1200),
             walks: (3, 200),
         },
@@ -32,6 +33,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: activity_signal,
             activity: |_| ActivityRules { failures: 1, timeout: true, restart: true, cancellable: false },
             lease_expiry: true,
+            replay_blocks: 0,
             states: (64, 2600),
             walks: (3, 200),
         },
@@ -49,6 +51,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: update,
             activity: |_| ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false },
             lease_expiry: true,
+            replay_blocks: 0,
             states: (40, 1500),
             walks: (3, 200),
         },
@@ -66,6 +69,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: group_update,
             activity: |_| ActivityRules::default(),
             lease_expiry: false,
+            replay_blocks: 0,
             states: (48, 400),
             walks: (3, 200),
         },
@@ -82,6 +86,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
                 _ => ActivityRules::default(),
             },
             lease_expiry: true,
+            replay_blocks: 0,
             states: (48, 2500),
             walks: (3, 200),
         },
@@ -95,6 +100,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: closing,
             activity: |_| ActivityRules { failures: 0, timeout: true, restart: true, cancellable: false },
             lease_expiry: true,
+            replay_blocks: 0,
             states: (56, 2000),
             walks: (3, 200),
         },
@@ -108,7 +114,36 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: timer_signal,
             activity: |_| ActivityRules::default(),
             lease_expiry: true,
+            replay_blocks: 0,
             states: (40, 1000),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "repair-timer",
+            summary: "a blocked run is repaired while its timer fires and a signal arrives",
+            workflow_type: "explore.race",
+            activity_types: &[],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
+            script: timer_signal,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            replay_blocks: 2,
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "repair-cancel",
+            summary: "a blocked run with a requested cancellation is repaired while its timer fires",
+            workflow_type: "explore.repair",
+            activity_types: &["cleanup"],
+            declarations: vec![("s".into(), json!({"signals": []}))],
+            events: vec![Event::Start, Event::RequestCancellation],
+            script: cancelled_timer,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            replay_blocks: 2,
+            states: (60, 1500),
             walks: (3, 200),
         },
         Scenario {
@@ -132,6 +167,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: mixed,
             activity: |_| ActivityRules { failures: 1, timeout: true, restart: false, cancellable: false },
             lease_expiry: true,
+            replay_blocks: 0,
             states: (0, 3000),
             walks: (8, 600),
         },
@@ -253,6 +289,7 @@ pub(crate) static PLANTED: LazyLock<Scenario> = LazyLock::new(|| Scenario {
     script: planted,
     activity: |_| ActivityRules::default(),
     lease_expiry: false,
+    replay_blocks: 0,
     states: (0, 0),
     walks: (0, 0),
 });
@@ -405,6 +442,34 @@ fn timer_signal(turn: &Turn) -> Step {
         return Step::Complete(vec![complete_workflow("timer")]);
     }
     Step::Complete(vec![])
+}
+
+/// A timer, then a completed run. When the run's cancellation is requested, it
+/// is delivered at the timer, or at the wait after it, and one cleanup
+/// activity follows.
+fn cancelled_timer(turn: &Turn) -> Step {
+    let request = &turn.task["cancellation_request"];
+    let delivered = turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true);
+    if delivered {
+        return Step::Complete(if outcome(turn, "cleanup").is_some() {
+            vec![complete_workflow("cleaned up")]
+        } else if turn.has("ActivityScheduled") {
+            vec![]
+        } else {
+            vec![schedule("cleanup", json!({"start_to_close_timeout": 300}))]
+        });
+    }
+    if let Some(request_id) = request["request_id"].as_str().filter(|_| turn.calls.is_empty()) {
+        let sequence = if turn.has("TimerFired") { 2 } else { 1 };
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": sequence, "call_kind": "timer"}));
+    }
+    Step::Complete(if turn.has("TimerFired") {
+        vec![complete_workflow("timer")]
+    } else if turn.has("TimerScheduled") {
+        vec![]
+    } else {
+        vec![json!({"type": "start_timer", "delay_seconds": 600})]
+    })
 }
 
 /// Everything at once: an activity with retry and a timer, a `note` handler,

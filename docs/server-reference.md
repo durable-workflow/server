@@ -1203,10 +1203,18 @@ send `POST /api/workflows/{id}/repair`. Repair makes the same task ready again
 on the same run with a higher attempt number. A signal or update that arrived
 before the failure is kept, and the replacement worker receives and consumes it.
 
-Repair returns `422 development_workflow_task_repair_active_work_unqualified`
-and changes nothing when the run also has a cancellation request, another ready
-or leased task, or a pending or running activity. The one admitted activity is
-the unclaimed losing member of a selection that a timer has already won.
+A pending timer, a pending or running activity, an open child workflow and a
+waiting update don't stop a repair. They go on, and the repaired run sees their
+outcome. If more than one task of the run is blocked, one repair makes them all
+ready again. A run whose
+cancellation is requested can be repaired until its cleanup time is over. The
+task carries the request if it wasn't delivered yet, and the cleanup deadline
+stays the same.
+
+| Answer | Meaning | What to do |
+| --- | --- | --- |
+| `422 development_workflow_task_repair_active_work_unqualified` | The run has another ready or leased workflow task, for example because a timer fired or a signal arrived. `blocking_task_id` names it, and nothing changed | Let a worker that can replay the history run that task. If it's blocked too, repair the run then |
+| `409 cancellation_deadline_expired` | The run was cancelled and its cleanup time is over, so the Server is closing it | Nothing. The run can't be repaired |
 
 #### Signal-with-start
 
