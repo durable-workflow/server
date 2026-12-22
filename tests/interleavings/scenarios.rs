@@ -20,6 +20,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules::default(),
             lease_expiry: true,
             replay_blocks: 0,
+            opening: "",
             states: (48, 1200),
             walks: (3, 200),
         },
@@ -34,6 +35,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules { failures: 1, timeout: true, restart: true, cancellable: false },
             lease_expiry: true,
             replay_blocks: 0,
+            opening: "",
             states: (64, 2600),
             walks: (3, 200),
         },
@@ -52,6 +54,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false },
             lease_expiry: true,
             replay_blocks: 0,
+            opening: "",
             states: (40, 1500),
             walks: (3, 200),
         },
@@ -70,6 +73,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules::default(),
             lease_expiry: false,
             replay_blocks: 0,
+            opening: "",
             states: (48, 400),
             walks: (3, 200),
         },
@@ -87,6 +91,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             },
             lease_expiry: true,
             replay_blocks: 0,
+            opening: "",
             states: (48, 2500),
             walks: (3, 200),
         },
@@ -101,6 +106,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules { failures: 0, timeout: true, restart: true, cancellable: false },
             lease_expiry: true,
             replay_blocks: 0,
+            opening: "",
             states: (56, 2000),
             walks: (3, 200),
         },
@@ -115,6 +121,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules::default(),
             lease_expiry: true,
             replay_blocks: 0,
+            opening: "",
             states: (40, 1000),
             walks: (3, 200),
         },
@@ -129,6 +136,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules::default(),
             lease_expiry: false,
             replay_blocks: 2,
+            opening: "",
             states: (60, 1500),
             walks: (3, 200),
         },
@@ -143,6 +151,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules::default(),
             lease_expiry: false,
             replay_blocks: 2,
+            opening: "",
             states: (60, 1500),
             walks: (3, 200),
         },
@@ -157,6 +166,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules::default(),
             lease_expiry: false,
             replay_blocks: 0,
+            opening: "",
             states: (60, 1500),
             walks: (3, 200),
         },
@@ -174,6 +184,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             },
             lease_expiry: false,
             replay_blocks: 0,
+            opening: "",
             states: (60, 1500),
             walks: (3, 200),
         },
@@ -188,6 +199,26 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules::default(),
             lease_expiry: false,
             replay_blocks: 0,
+            opening: "",
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "cancel-child-update",
+            summary: "a run is cancelled while it waits for a child or an activity to stop, and an update arrives",
+            workflow_type: "explore.child",
+            activity_types: &["long", "cleanup"],
+            declarations: vec![(
+                "u".into(),
+                json!({"signals": [], "updates": ["bump"], "update_validators": [],
+                    "update_contracts": [{"name": "bump", "parameters": [{"name": "n", "type": "int"}]}]}),
+            )],
+            events: vec![Event::Start, Event::RequestCancellation, Event::Update { name: "bump", value: 2 }],
+            script: cancelled_child,
+            activity: |kind| ActivityRules { failures: 0, timeout: false, restart: false, cancellable: kind == "long" },
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "start,register[u],poll-workflow,turn-step,request-cancellation,poll-workflow,turn-step",
             states: (60, 1500),
             walks: (3, 200),
         },
@@ -213,6 +244,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             activity: |_| ActivityRules { failures: 1, timeout: true, restart: false, cancellable: false },
             lease_expiry: true,
             replay_blocks: 0,
+            opening: "",
             states: (0, 3000),
             walks: (8, 600),
         },
@@ -335,6 +367,7 @@ pub(crate) static PLANTED: LazyLock<Scenario> = LazyLock::new(|| Scenario {
     activity: |_| ActivityRules::default(),
     lease_expiry: false,
     replay_blocks: 0,
+    opening: "",
     states: (0, 0),
     walks: (0, 0),
 });
@@ -654,6 +687,44 @@ fn cancelled_scope_prefix(turn: &Turn) -> Step {
         return Step::Complete(vec![]);
     }
     Step::Complete(vec![json!({"type": "open_signal_wait", "signal_name": "stop", "cancellation_scope_id": scope})])
+}
+
+/// A child on a queue of its own, then an activity, both with
+/// `wait_cancellation_completed`. A cancellation is delivered at the one the
+/// run waits for, once that has stopped, and one cleanup activity follows. An
+/// update's task runs only its handler, so it can't deliver the cancellation
+/// (Server #2063).
+fn cancelled_child(turn: &Turn) -> Step {
+    if let Some((id, value)) = turn.update() {
+        return Step::Complete(vec![json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))})]);
+    }
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    let requested = turn.of("CooperativeCancellationRequested").next().and_then(|event| event["sequence"].as_i64()).unwrap_or(i64::MAX);
+    // A step that ended before the request stays done; the request meets the next one.
+    let over = |ended: Option<&Value>| ended.is_some_and(|event| event["sequence"].as_i64().is_some_and(|at| at < requested));
+    let long = outcome(turn, "long");
+    let child = turn.history.iter().find(|event| model::CHILD_ENDED.contains(&event["event_type"].as_str().unwrap_or_default()));
+    if over(long) {
+        return Step::Complete(vec![complete_workflow("done")]);
+    }
+    if let Some(request) = turn.task["cancellation_request"]["request_id"].as_str() {
+        if !turn.calls.is_empty() {
+            // Not delivered yet: the end of the activity or child wakes the run.
+            return Step::Complete(vec![]);
+        }
+        let (sequence, kind) = if over(child) { (2, "activity") } else { (1, "child") };
+        return Step::Call("deliver-cancellation", json!({"request_id": request, "sequence": sequence, "call_kind": kind}));
+    }
+    Step::Complete(if !turn.has("ChildRunStarted") {
+        vec![json!({"type": "start_child_workflow", "workflow_type": model::CHILD_TYPE, "queue": model::CHILD_QUEUE,
+            "arguments": envelope(Payload::Array(vec![])), "cancellation_policy": "wait_cancellation_completed"})]
+    } else if child.is_some() && !turn.has("ActivityScheduled") {
+        vec![schedule("long", json!({"cancellation_policy": "wait_cancellation_completed", "start_to_close_timeout": 900}))]
+    } else {
+        vec![]
+    })
 }
 
 /// Everything at once: an activity with retry and a timer, a `note` handler,

@@ -282,6 +282,26 @@ pub(crate) async fn replayed_from(scenario: &'static Scenario, prefix: Vec<Actio
     branch(scenario, prefix, Some(parent), Arc::default()).await.failure.map(|(failure, _)| failure)
 }
 
+/// The state that `prefix` reaches, or why it ended.
+pub(crate) async fn reached(scenario: &'static Scenario, prefix: Vec<Action>) -> Vec<String> {
+    let run = async {
+        let mut world = World::open(scenario, true).await;
+        world.checking = false;
+        let mut result = Ok(());
+        for action in prefix {
+            if result.is_ok() { result = world.perform(action).await; }
+        }
+        if result.is_ok() { result = world.observe().await; }
+        let state = world.state();
+        world.close().await;
+        result.map(|()| state)
+    };
+    match guarded(run).await {
+        Ok(Ok(state)) => state,
+        Ok(Err(failure)) | Err(failure) => vec![format!("{}: {}", failure.invariant, failure.message)],
+    }
+}
+
 /// A seeded random walk of at most `steps` explicit steps, checked
 /// throughout, then a drain.
 async fn walk(scenario: &'static Scenario, seed: u64, steps: usize) -> Outcome {
@@ -440,6 +460,10 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
     let seen = Arc::new(Mutex::new(HashSet::new()));
     // Each ordering, with the state its parent reached.
     let mut queue: VecDeque<(Vec<Action>, Option<Vec<String>>)> = VecDeque::from([(Vec::new(), None)]);
+    if !scenario.opening.is_empty() {
+        let step = |label: &str| scenario.parse(label).unwrap_or_else(|| panic!("{}: no step {label}", scenario.name));
+        queue.push_front((scenario.opening.split(',').map(step).collect(), None));
+    }
     let mut summary = Summary {
         scenario: scenario.name,
         states: 0,

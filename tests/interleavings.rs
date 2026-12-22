@@ -13,6 +13,8 @@
 //!   by name, to look past a known finding.
 //! - `DW_EXPLORER_REPLAY='<scenario>:<step>,<step>,...'` replays one
 //!   reported ordering with every exchange printed (the `replay` test).
+//!   With `DW_EXPLORER_REPEAT=<n>` it runs the steps n times and compares the
+//!   states they reach.
 #![cfg(debug_assertions)]
 
 use axum::{
@@ -144,6 +146,24 @@ fn replay() {
         .filter(|step| !step.is_empty())
         .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
         .collect();
+    // `DW_EXPLORER_REPEAT=<n>`: do these steps always reach the same state?
+    if let Some(times) = number("DW_EXPLORER_REPEAT") {
+        let mut reached: Vec<(Vec<String>, usize)> = Vec::new();
+        for _ in 0..times {
+            let steps = actions.clone();
+            let state = explore::block_on(move || explore::reached(scenario, steps));
+            match reached.iter_mut().find(|(known, _)| *known == state) {
+                Some((_, count)) => *count += 1,
+                None => reached.push((state, 1)),
+            }
+        }
+        for (state, count) in &reached {
+            let difference = explore::difference(&reached[0].0, state).unwrap_or_else(|| "the first state".into());
+            eprintln!("{count} of {times} on {}: {difference}", harness::backend());
+        }
+        assert_eq!(reached.len(), 1, "the same steps reached several states");
+        return;
+    }
     let (taken, result) = explore::block_on(move || explore::replay(scenario, actions, true));
     eprintln!("replayed {}: {}", scenario.name, scenario.trace(&taken));
     if let Err((failure, diagnosis)) = result {
