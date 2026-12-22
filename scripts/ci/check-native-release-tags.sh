@@ -762,7 +762,7 @@ grep -q 'run: scripts/ci/verify-native-release-dispatch.sh' .github/workflows/na
 # docs-only client against the pushed linux/amd64 digest without secrets.
 grep -q '^    needs: \[plan, build-amd64, build-arm64, raw-protocol\]$' .github/workflows/native-release.yml \
   || fail "publish must wait for the raw protocol gate."
-grep -q '^        run: python3 -I raw-protocol-client/conformance/raw-protocol/run.py --report raw-protocol/report.json$' \
+grep -q '^        run: python3 -I raw-protocol-client/conformance/raw-protocol/run.py --strict --report raw-protocol/report.json$' \
   .github/workflows/native-release.yml || fail "the raw protocol gate must run every scenario ordering."
 # Server #1012: the publish job generates both platform SBOMs from the
 # smoked digests before it tags anything, and attests both to the index in
