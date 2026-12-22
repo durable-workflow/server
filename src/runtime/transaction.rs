@@ -480,6 +480,7 @@ where
         // finishes. SQLite keeps its process queue through the commit because
         // its busy handler polls rather than handing the lock to a waiter.
         if DB::COMMIT_HANDOFF { drop(self._queue_guard.take()); }
+        if let Some(turn) = self._queue_guard.as_mut() { turn.committing(); }
         #[cfg(test)]
         if let Some(gate) = self.commit_gate.as_ref() {
             gate.entered.notify_one();
