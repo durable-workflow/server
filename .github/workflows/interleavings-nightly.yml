@@ -30,31 +30,57 @@ env:
 
 jobs:
   deep:
-    name: deep tier (${{ matrix.database }})
+    name: deep tier (${{ matrix.database }}, ${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The scenarios are split so that each job stays well below the
+          # time limit; a test checks that every database runs them all.
           - database: sqlite
+            part: mixed
             scale: 100
+            scenarios: mixed
+          - database: sqlite
+            part: scope-cancel
+            scale: 100
+            scenarios: scope-cancel
+          - database: sqlite
+            part: activity-signal
+            scale: 100
+            scenarios: activity-signal
+          - database: sqlite
+            part: rest
+            scale: 100
+            scenarios: signal-handler,update,group-update,cancel-terminate,timer-signal
           # Each execution creates and migrates its own database: about
           # 0.85 s on PostgreSQL and 10 s on MySQL, against 0.19 s on SQLite.
           - database: postgres
+            part: mixed
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
             scale: 25
+            scenarios: mixed
+          - database: postgres
+            part: rest
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+            scale: 25
+            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,cancel-terminate,timer-signal
           - database: mysql
             image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
+            part: all
             scale: 5
+            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,cancel-terminate,timer-signal,mixed
     env:
-      RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}
+      RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}-${{ matrix.part }}
       DATABASE: ${{ matrix.database }}
       DATABASE_IMAGE: ${{ matrix.image }}
       DW_EXPLORER_TIER: deep
       DW_EXPLORER_SCALE: ${{ matrix.scale }}
       DW_EXPLORER_SEED: ${{ inputs.seed || github.run_id }}
       DW_EXPLORER_SCENARIO: ${{ inputs.scenario }}
+      DW_EXPLORER_SHARD: ${{ matrix.scenarios }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -132,16 +158,25 @@ jobs:
             database_env=(-e "$DATABASE_ENV")
           fi
           docker run --rm --init --user="$(id -u):$(id -g)" --network="$network" --cpus=2 --memory=6g --memory-swap=6g \
-            -e DW_EXPLORER_TIER -e DW_EXPLORER_SCALE -e DW_EXPLORER_SEED -e DW_EXPLORER_SCENARIO "${database_env[@]}" \
+            -e DW_EXPLORER_TIER -e DW_EXPLORER_SCALE -e DW_EXPLORER_SEED -e DW_EXPLORER_SCENARIO -e DW_EXPLORER_SHARD "${database_env[@]}" \
             -v "$PWD:/source:ro" -v "$PWD/rust-target:/target:ro" -w /source \
             "${NATIVE_RUST_IMAGE}" \
             "/target/$EXPLORER_BINARY" every_scenario_keeps_its_invariants_in_every_explored_ordering --exact --nocapture --test-threads=1 \
             2>&1 | tee evidence/interleavings-deep.txt
+      - name: Report what was explored
+        if: always()
+        run: |
+          {
+            echo "### $DATABASE: $DW_EXPLORER_SHARD"
+            echo '```'
+            grep -E '^(interleavings |coverage |  [^ ]+: took effect)' evidence/interleavings-deep.txt || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the exploration log
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: interleavings-deep-${{ matrix.database }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: interleavings-deep-${{ matrix.database }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: evidence/
           if-no-files-found: ignore
           retention-days: 14

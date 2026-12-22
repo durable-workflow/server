@@ -351,6 +351,10 @@ pub(crate) struct World {
     polls: u64,
     /// The first broken invariant, kept when an action cannot return it.
     pending: Option<Failure>,
+    /// Each step performed, and whether it did anything.
+    pub(crate) effects: Vec<(Action, bool)>,
+    /// The step being performed found nothing to do.
+    idle: bool,
 }
 
 impl World {
@@ -383,6 +387,8 @@ impl World {
             checking: true,
             polls: 0,
             pending: None,
+            effects: Vec::new(),
+            idle: false,
         }
     }
 
@@ -741,15 +747,18 @@ impl World {
 
     // ------------------------------------------------------------ actions
 
+    /// Performs one step. A step that finds nothing to do says so in
+    /// `effects`, so that the coverage report counts it.
     pub(crate) async fn perform(&mut self, action: Action) -> Check {
         self.trace.push(action);
+        self.idle = false;
         let result = match action {
             Action::Register(index) => self.register(index).await,
             Action::Send(index) => self.send(index).await,
-            Action::PollWorkflow => self.poll_workflow().await.map(|_| ()),
+            Action::PollWorkflow => self.poll_workflow().await.map(|leased| self.idle = !leased),
             Action::TurnStep => self.turn_step().await,
             Action::ExpireLease => self.expire_lease().await,
-            Action::PollActivity => self.poll_activity().await.map(|_| ()),
+            Action::PollActivity => self.poll_activity().await.map(|leased| self.idle = !leased),
             Action::Heartbeat => self.heartbeat().await,
             Action::CompleteActivity => self.complete_activity().await,
             Action::FailActivity => self.fail_activity().await,
@@ -758,6 +767,7 @@ impl World {
             Action::Reregister(holder) => self.reregister(holder).await,
             Action::AdvanceClock => self.advance_clock().await,
         };
+        self.effects.push((action, !self.idle));
         result?;
         if let Some(failure) = self.pending.take() {
             return Err(failure);
@@ -1199,8 +1209,13 @@ impl World {
         Ok(())
     }
 
+    fn nothing_to_do(&mut self) -> Check {
+        self.idle = true;
+        Ok(())
+    }
+
     async fn turn_step(&mut self) -> Check {
-        let Some(turn) = self.turn.as_ref() else { return Ok(()) };
+        let Some(turn) = self.turn.as_ref() else { return self.nothing_to_do() };
         let step = (self.scenario.script)(turn);
         let id = turn.task["task_id"].as_str().unwrap_or_default().to_owned();
         let fence = self.fence(&turn.task);
@@ -1276,7 +1291,7 @@ impl World {
     }
 
     async fn expire_lease(&mut self) -> Check {
-        let Some(turn) = self.turn.take() else { return Ok(()) };
+        let Some(turn) = self.turn.take() else { return self.nothing_to_do() };
         self.expiries_used += 1;
         let expires = turn.task["lease_expires_at"]
             .as_str()
@@ -1290,8 +1305,8 @@ impl World {
     async fn advance_clock(&mut self) -> Check {
         // A breadth-first prefix is replayed without observing each step, so
         // read which timers are due now rather than trusting an old reading.
-        self.observe().await?;
-        let Some(at) = self.next_wake() else { return Ok(()) };
+        self.observe_quietly().await?;
+        let Some(at) = self.next_wake() else { return self.nothing_to_do() };
         let seconds = ((at - self.server.now()).num_milliseconds() / 1000 + 2).max(1);
         self.server.advance(seconds).await;
         Ok(())
@@ -1379,11 +1394,14 @@ impl World {
     async fn heartbeat(&mut self) -> Check {
         let (status, answer, _) = self.activity_call("heartbeat", json!({})).await;
         if status == StatusCode::OK && answer["cancel_requested"] == true {
-            let request = answer["cancellation_request_id"]
+            let mut request = answer["cancellation_request_id"]
                 .as_str()
                 .or_else(|| answer["cancellation"]["request_id"].as_str())
-                .map(str::to_owned)
-                .or_else(|| self.scope_request_id());
+                .map(str::to_owned);
+            if request.is_none() {
+                self.observe_quietly().await?;
+                request = self.scope_request_id();
+            }
             if let Some(held) = self.activity.as_mut() {
                 held.cancel_requested = true;
                 held.request_id = request;
@@ -1406,14 +1424,21 @@ impl World {
     }
 
     async fn acknowledge(&mut self) -> Check {
-        let request = self.activity.as_ref().and_then(|held| held.request_id.clone()).or_else(|| self.scope_request_id());
+        let mut request = self.activity.as_ref().and_then(|held| held.request_id.clone());
+        if request.is_none() {
+            self.observe_quietly().await?;
+            request = self.scope_request_id();
+        }
+        if request.is_none() {
+            return self.nothing_to_do();
+        }
         self.activity_call("acknowledge-cancellation", json!({"request_id": request})).await;
         self.activity = None;
         Ok(())
     }
 
     async fn timeout_activity(&mut self) -> Check {
-        let Some(held) = self.activity.as_ref() else { return Ok(()) };
+        let Some(held) = self.activity.as_ref() else { return self.nothing_to_do() };
         self.timeouts_used += 1;
         let deadlines = &held.task["deadlines"];
         let nearest = ["heartbeat", "start_to_close", "schedule_to_close"]
@@ -1432,7 +1457,7 @@ impl World {
     /// attempt goes on for both tokens as it did before, and registering
     /// records nothing.
     async fn reregister(&mut self, holder: Holder) -> Check {
-        let Some(mut held) = self.activity.take() else { return Ok(()) };
+        let Some(mut held) = self.activity.take() else { return self.nothing_to_do() };
         self.restarts_used += 1;
         self.turn = None;
         let starting = held.token.clone();

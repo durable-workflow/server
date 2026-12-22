@@ -6,7 +6,8 @@
 //!
 //! - `cargo test --test interleavings` runs the fast tier.
 //! - `DW_EXPLORER_TIER=deep` runs the deep tier; `DW_EXPLORER_SCENARIO`
-//!   picks one scenario; `DW_EXPLORER_SEED` changes the walk seeds.
+//!   picks scenarios (comma-separated), and `DW_EXPLORER_SHARD` the ones
+//!   this job runs of those; `DW_EXPLORER_SEED` changes the walk seeds.
 //! - `DW_EXPLORER_STATES`, `DW_EXPLORER_WALKS` and `DW_EXPLORER_SCALE`
 //!   (percent) change the budgets; `DW_EXPLORER_SKIP` turns invariants off
 //!   by name, to look past a known finding.
@@ -74,7 +75,14 @@ fn every_scenario_keeps_its_invariants_in_every_explored_ordering() {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // An empty setting (a blank workflow input) is no setting.
     let setting = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
-    let only = setting("DW_EXPLORER_SCENARIO");
+    let names = |name: &str| {
+        let names: Vec<String> = setting(name)?.split(',').map(|name| name.trim().to_owned()).collect();
+        for wanted in &names {
+            assert!(scenarios::SCENARIOS.iter().any(|scenario| scenario.name == wanted), "{name} names an unknown scenario {wanted:?}");
+        }
+        Some(names)
+    };
+    let (only, shard) = (names("DW_EXPLORER_SCENARIO"), names("DW_EXPLORER_SHARD"));
     let seed = setting("DW_EXPLORER_SEED")
         .map(|seed| {
             let seed = seed.trim();
@@ -86,9 +94,10 @@ fn every_scenario_keeps_its_invariants_in_every_explored_ordering() {
         .unwrap_or(0x0823_1946_1947_1968);
     let tier = if deep() { "deep" } else { "fast" };
     let mut found = Vec::new();
+    let mut coverage = Vec::new();
     let started = std::time::Instant::now();
     for scenario in scenarios::SCENARIOS.iter() {
-        if only.as_deref().is_some_and(|only| only != scenario.name) {
+        if ![&only, &shard].iter().all(|names| names.as_ref().is_none_or(|names| names.iter().any(|name| name == scenario.name))) {
             continue;
         }
         // `DW_EXPLORER_SCALE` (percent) shrinks or grows every scenario's
@@ -112,8 +121,10 @@ fn every_scenario_keeps_its_invariants_in_every_explored_ordering() {
             summary.elapsed.as_secs_f64(),
             summary.found.len()
         );
+        coverage.push(summary.coverage());
         found.extend(summary.found);
     }
+    eprintln!("\n{}\n", coverage.join("\n"));
     eprintln!("interleavings {tier}: {:.1}s in all, walk seed {seed:#x}", started.elapsed().as_secs_f64());
     let reports: Vec<String> = found.iter().map(explore::report).collect();
     for report in &reports {
@@ -153,6 +164,54 @@ fn a_query_after_the_clock_moves_is_answered() {
     let (_, result) = explore::block_on(move || explore::replay(scenario, actions, false));
     if let Err((failure, diagnosis)) = result {
         panic!("[{}] {}\n{diagnosis}", failure.invariant, failure.message);
+    }
+}
+
+/// The search itself: a planted bug that only an ordering with two clock
+/// steps in a row, and more steps after them, reaches.
+#[test]
+fn the_breadth_first_search_finds_a_planted_bug_behind_two_early_clock_steps() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let budget = explore::Budget { states: 120, walks: 0, walk_steps: 0, seed: 0 };
+    let summary = explore::block_on(move || explore::explore(&scenarios::PLANTED, budget));
+    let coverage = summary.coverage();
+    let found = summary.found.iter().find(|found| found.invariant == "turn-accepted").unwrap_or_else(|| panic!("not found; {coverage}"));
+    assert!(found.how.starts_with("breadth-first search"), "{}", found.how);
+    let clock = found.original.iter().filter(|action| **action == model::Action::AdvanceClock).count();
+    assert_eq!(clock, 2, "{}", scenarios::PLANTED.trace(&found.original));
+    assert_eq!((summary.found.len(), summary.diverged), (1, 0), "{coverage}");
+    assert!(summary.steps["advance-clock"].early > 0, "{coverage}");
+}
+
+/// A prefix that doesn't reach the state it reached before is a finding, not
+/// a quiet gap in the search.
+#[test]
+fn a_prefix_that_replays_differently_is_reported() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let steps = vec![model::Action::Register(0), model::Action::Send(0), model::Action::PollWorkflow];
+    let failure = explore::block_on(move || explore::replayed_from(&scenarios::PLANTED, steps, 1)).expect("another state is reported");
+    assert_eq!(failure.invariant, explore::REPLAYED, "{}", failure.message);
+}
+
+/// The nightly run splits the scenarios over jobs: together they run all.
+#[test]
+fn the_nightly_jobs_cover_every_scenario() {
+    let workflow = include_str!("../.github/workflows/interleavings-nightly.yml");
+    let mut sharded = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    let mut database = "";
+    for line in workflow.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("- database: ") {
+            database = name;
+        } else if let Some(names) = line.strip_prefix("scenarios: ") {
+            sharded.entry(database).or_default().extend(names.split(','));
+        }
+    }
+    let mut every: Vec<&str> = scenarios::SCENARIOS.iter().map(|scenario| scenario.name).collect();
+    every.sort_unstable();
+    for database in ["sqlite", "postgres", "mysql"] {
+        let mut names = sharded.remove(database).unwrap_or_default();
+        names.sort_unstable();
+        assert_eq!(names, every, "{database}");
     }
 }
 

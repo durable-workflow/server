@@ -3,7 +3,7 @@
 
 use super::*;
 use model::{Action, Failure, Scenario, World, fail};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,24 @@ struct Outcome {
     expanded: Option<(u64, Vec<Action>)>,
     prefix: Vec<Action>,
     failure: Option<(Failure, String)>,
+    /// The explicit steps taken, and whether each did anything.
+    effects: Vec<(Action, bool)>,
 }
+
+/// How often one step type was explored.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Covered {
+    /// Orderings in which the step did something: those that reached a new
+    /// state, and random walks.
+    pub(crate) orderings: usize,
+    /// Of those, orderings in which at least two more steps followed it.
+    pub(crate) early: usize,
+    /// Times the step had nothing to do.
+    pub(crate) idle: usize,
+}
+
+/// How often a long exploration says how far it is.
+const PROGRESS: Duration = Duration::from_secs(60);
 
 pub(crate) struct Budget {
     pub(crate) states: usize,
@@ -66,6 +83,52 @@ pub(crate) struct Summary {
     pub(crate) walks: usize,
     pub(crate) elapsed: Duration,
     pub(crate) found: Vec<Found>,
+    /// Orderings that reached a state seen before.
+    pub(crate) merged: usize,
+    /// Orderings that no longer reached their earlier state when replayed.
+    pub(crate) diverged: usize,
+    /// Orderings the budget left unexplored.
+    pub(crate) waiting: usize,
+    /// Coverage by step type.
+    pub(crate) steps: BTreeMap<String, Covered>,
+}
+
+impl Summary {
+    fn cover(&mut self, scenario: &Scenario, effects: &[(Action, bool)], explored: bool) {
+        let mut seen = HashSet::new();
+        let mut early = HashSet::new();
+        for (index, (action, effective)) in effects.iter().enumerate() {
+            let label = scenario.label(*action);
+            let step = self.steps.entry(label.clone()).or_default();
+            if !effective {
+                step.idle += 1;
+            } else if explored {
+                step.orderings += usize::from(seen.insert(label.clone()));
+                step.early += usize::from(index + 2 < effects.len() && early.insert(label));
+            }
+        }
+    }
+
+    /// What was really explored: one line for the scenario, one per step type.
+    pub(crate) fn coverage(&self) -> String {
+        let rest = if self.waiting == 0 { "every reachable state seen".to_owned() } else { format!("{} orderings left when the budget ended", self.waiting) };
+        let mut text = format!(
+            "coverage {} on {}: {} orderings reached a new state, {} a known one, {} walks, {} diverged; {rest}",
+            self.scenario,
+            harness::backend(),
+            self.states,
+            self.merged,
+            self.walks,
+            self.diverged,
+        );
+        for (label, step) in &self.steps {
+            text.push_str(&format!(
+                "\n  {label}: took effect in {} orderings, {} of them with at least two steps after it; did nothing {} times",
+                step.orderings, step.early, step.idle
+            ));
+        }
+        text
+    }
 }
 
 thread_local! {
@@ -122,29 +185,46 @@ fn panic_failure(payload: Box<dyn std::any::Any + Send>) -> Failure {
 
 /// Replays `prefix` without checks up to its last step, checks that step
 /// and the state it reaches, then (unless the state was seen) drains.
-async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, seen: Arc<Mutex<HashSet<u64>>>) -> Outcome {
-    match guarded(branch_execution(scenario, prefix.clone(), seen)).await {
-        Ok(Ok(expanded)) => Outcome { expanded, prefix, failure: None },
-        Ok(Err(failure)) => Outcome { expanded: None, prefix, failure: Some(failure) },
-        Err(error) => Outcome { expanded: None, prefix, failure: Some((error, String::new())) },
+///
+/// `parent` is the state that all steps but the last reached when they were
+/// first explored. Reaching another one means a step did something else this
+/// time, or nothing, and the search isn't exploring what it reports.
+async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option<u64>, seen: Arc<Mutex<HashSet<u64>>>) -> Outcome {
+    match guarded(branch_execution(scenario, prefix.clone(), parent, seen)).await {
+        Ok((effects, Ok(expanded))) => Outcome { expanded, prefix, failure: None, effects },
+        Ok((effects, Err(failure))) => Outcome { expanded: None, prefix, failure: Some(failure), effects },
+        Err(error) => Outcome { expanded: None, prefix, failure: Some((error, String::new())), effects: Vec::new() },
     }
 }
+
+/// The invariant that a replayed prefix reaches the state it reached before.
+pub(crate) const REPLAYED: &str = "prefix-replays";
 
 type Expanded = Option<(u64, Vec<Action>)>;
 
 async fn branch_execution(
     scenario: &'static Scenario,
     prefix: Vec<Action>,
+    parent: Option<u64>,
     seen: Arc<Mutex<HashSet<u64>>>,
-) -> Result<Expanded, (Failure, String)> {
+) -> (Vec<(Action, bool)>, Result<Expanded, (Failure, String)>) {
     let mut world = World::open(scenario, true).await;
-    let result = branch_steps(&mut world, prefix, seen).await;
+    let steps = prefix.len();
+    let result = branch_steps(&mut world, prefix, parent, seen).await;
     let diagnosis = world.diagnosis();
+    let mut effects = std::mem::take(&mut world.effects);
+    // The drain's steps aren't part of the ordering.
+    effects.truncate(steps);
     world.close().await;
-    result.map_err(|failure| (failure, diagnosis))
+    (effects, result.map_err(|failure| (failure, diagnosis)))
 }
 
-async fn branch_steps(world: &mut World, prefix: Vec<Action>, seen: Arc<Mutex<HashSet<u64>>>) -> Result<Expanded, Failure> {
+async fn branch_steps(
+    world: &mut World,
+    prefix: Vec<Action>,
+    parent: Option<u64>,
+    seen: Arc<Mutex<HashSet<u64>>>,
+) -> Result<Expanded, Failure> {
     world.checking = false;
     if let Some(last) = prefix.last().copied() {
         world.server.specs = false;
@@ -153,6 +233,9 @@ async fn branch_steps(world: &mut World, prefix: Vec<Action>, seen: Arc<Mutex<Ha
         }
         world.server.specs = true;
         world.observe().await?;
+        if parent.is_some_and(|parent| parent != world.fingerprint()) && !model::skipped(REPLAYED) {
+            return Err(fail(REPLAYED, "replaying these steps, without the last, reached another state than when they were first explored"));
+        }
         world.checking = true;
         world.perform(last).await?;
     }
@@ -167,19 +250,29 @@ async fn branch_steps(world: &mut World, prefix: Vec<Action>, seen: Arc<Mutex<Ha
     Ok(Some((fingerprint, enabled)))
 }
 
+/// What replaying `prefix` reports when its parent's state was `parent`.
+pub(crate) async fn replayed_from(scenario: &'static Scenario, prefix: Vec<Action>, parent: u64) -> Option<Failure> {
+    branch(scenario, prefix, Some(parent), Arc::default()).await.failure.map(|(failure, _)| failure)
+}
+
 /// A seeded random walk of at most `steps` explicit steps, checked
 /// throughout, then a drain.
 async fn walk(scenario: &'static Scenario, seed: u64, steps: usize) -> Outcome {
     match guarded(walk_execution(scenario, seed, steps)).await {
-        Ok((prefix, result)) => Outcome { expanded: None, prefix, failure: result.err() },
-        Err(error) => Outcome { expanded: None, prefix: Vec::new(), failure: Some((error, String::new())) },
+        Ok((prefix, effects, result)) => Outcome { expanded: None, prefix, failure: result.err(), effects },
+        Err(error) => Outcome { expanded: None, prefix: Vec::new(), failure: Some((error, String::new())), effects: Vec::new() },
     }
 }
 
-async fn walk_execution(scenario: &'static Scenario, seed: u64, steps: usize) -> (Vec<Action>, Result<(), (Failure, String)>) {
+async fn walk_execution(
+    scenario: &'static Scenario,
+    seed: u64,
+    steps: usize,
+) -> (Vec<Action>, Vec<(Action, bool)>, Result<(), (Failure, String)>) {
     let mut world = World::open(scenario, true).await;
     let result = walk_steps(&mut world, seed, steps).await;
     let prefix = world.trace.clone();
+    let effects = world.effects.clone();
     let result = match result {
         Ok(()) => world.drain().await,
         Err(failure) => Err(failure),
@@ -195,7 +288,7 @@ async fn walk_execution(scenario: &'static Scenario, seed: u64, steps: usize) ->
         );
     }
     world.close().await;
-    (prefix, result.map_err(|failure| (failure, diagnosis)))
+    (prefix, effects, result.map_err(|failure| (failure, diagnosis)))
 }
 
 async fn walk_steps(world: &mut World, seed: u64, steps: usize) -> Result<(), Failure> {
@@ -318,15 +411,48 @@ async fn found(scenario: &'static Scenario, prefix: Vec<Action>, failure: Failur
 pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summary {
     let started = Instant::now();
     let seen = Arc::new(Mutex::new(HashSet::new()));
-    let mut queue: VecDeque<Vec<Action>> = VecDeque::from([Vec::new()]);
-    let mut summary =
-        Summary { scenario: scenario.name, states: 0, executions: 0, depth: 0, walks: 0, elapsed: Duration::ZERO, found: Vec::new() };
+    // Each ordering, with the state its parent reached.
+    let mut queue: VecDeque<(Vec<Action>, Option<u64>)> = VecDeque::from([(Vec::new(), None)]);
+    let mut summary = Summary {
+        scenario: scenario.name,
+        states: 0,
+        executions: 0,
+        depth: 0,
+        walks: 0,
+        elapsed: Duration::ZERO,
+        found: Vec::new(),
+        merged: 0,
+        diverged: 0,
+        waiting: 0,
+        steps: BTreeMap::new(),
+    };
+    let mut told = Instant::now();
+    let mut progress = |summary: &Summary, waiting: usize| {
+        if told.elapsed() >= PROGRESS {
+            told = Instant::now();
+            eprintln!(
+                "progress {} on {}: {} of at most {} states, depth {}, {waiting} orderings waiting, {} of {} walks, {} executions, {:.0}s",
+                summary.scenario,
+                harness::backend(),
+                summary.states,
+                budget.states,
+                summary.depth,
+                summary.walks,
+                budget.walks,
+                summary.executions,
+                started.elapsed().as_secs_f64()
+            );
+        }
+    };
     let mut invariants: HashSet<&'static str> = HashSet::new();
     while summary.states < budget.states {
-        let Some(prefix) = queue.pop_front() else { break };
+        let Some((prefix, parent)) = queue.pop_front() else { break };
+        progress(&summary, queue.len());
         summary.executions += 1;
-        let outcome = branch(scenario, prefix, seen.clone()).await;
+        let outcome = branch(scenario, prefix, parent, seen.clone()).await;
+        summary.cover(scenario, &outcome.effects, outcome.expanded.is_some());
         if let Some((failure, diagnosis)) = outcome.failure {
+            summary.diverged += usize::from(failure.invariant == REPLAYED);
             if invariants.insert(failure.invariant) {
                 let how = format!("breadth-first search, depth {} (state {})", outcome.prefix.len(), summary.states + 1);
                 summary.found.push(found(scenario, outcome.prefix, failure, diagnosis, how).await);
@@ -334,21 +460,27 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
             summary.states += 1;
             continue;
         }
-        let Some((_, enabled)) = outcome.expanded else { continue };
+        let Some((state, enabled)) = outcome.expanded else {
+            summary.merged += 1;
+            continue;
+        };
         summary.states += 1;
         summary.depth = summary.depth.max(outcome.prefix.len());
         for action in enabled {
             let mut next = outcome.prefix.clone();
             next.push(action);
-            queue.push_back(next);
+            queue.push_back((next, Some(state)));
         }
     }
+    summary.waiting = queue.len();
     let mut seeds = Rng::new(budget.seed ^ fnv(scenario.name));
     for _ in 0..budget.walks {
         let seed = seeds.next_u64();
+        progress(&summary, 0);
         summary.walks += 1;
         summary.executions += 1;
         let outcome = walk(scenario, seed, budget.walk_steps).await;
+        summary.cover(scenario, &outcome.effects, true);
         if let Some((failure, diagnosis)) = outcome.failure
             && invariants.insert(failure.invariant)
         {

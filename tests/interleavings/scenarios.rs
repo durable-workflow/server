@@ -238,6 +238,46 @@ fn update(turn: &Turn) -> Step {
     Step::Complete(commands)
 }
 
+/// A scenario with a planted bug, to prove the search itself. It isn't one of
+/// [`SCENARIOS`]. The worker sends an unknown command when both timers fired
+/// before `go` arrived and no turn ran between the two. Only an ordering with
+/// two clock steps in a row and more steps after them gets there: a drain
+/// sends `go` before it moves the clock.
+pub(crate) static PLANTED: LazyLock<Scenario> = LazyLock::new(|| Scenario {
+    name: "planted",
+    summary: "a planted bug that needs two early clock steps",
+    workflow_type: "explore.planted",
+    activity_types: &[],
+    declarations: vec![("s".into(), json!({"signals": ["go"]}))],
+    events: vec![Event::Start, Event::Signal { name: "go", value: "now" }],
+    script: planted,
+    activity: |_| ActivityRules::default(),
+    lease_expiry: false,
+    states: (0, 0),
+    walks: (0, 0),
+});
+
+fn planted(turn: &Turn) -> Step {
+    if !turn.has("TimerScheduled") {
+        return Step::Complete(vec![
+            json!({"type": "start_timer", "delay_seconds": 600}),
+            json!({"type": "start_timer", "delay_seconds": 900}),
+        ]);
+    }
+    let kinds: Vec<&str> = turn.history.iter().filter_map(|event| event["event_type"].as_str()).collect();
+    if kinds.windows(3).any(|three| three == ["TimerFired", "TimerFired", "SignalReceived"]) {
+        return Step::Complete(vec![json!({"type": "planted_bug"})]);
+    }
+    if turn.of("TimerFired").count() == 2 && !turn.delivered("go").is_empty() {
+        return Step::Complete(vec![complete_workflow("both fired")]);
+    }
+    // A turn between the two timers leaves its mark in history.
+    if turn.has("TimerFired") && !turn.has("SideEffectRecorded") {
+        return Step::Complete(vec![json!({"type": "record_side_effect", "result": envelope(Payload::Null)})]);
+    }
+    Step::Complete(vec![])
+}
+
 /// Awaits two timers together inside a scope, as an SDK's
 /// all-of does. An update's task runs only the handler (Server #2063), so the
 /// workflow continues in the turn that the group's last outcome starts.
