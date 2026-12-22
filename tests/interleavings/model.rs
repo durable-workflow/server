@@ -18,6 +18,10 @@ pub(crate) const CHILD_TYPE: &str = "explore.stopping-child";
 pub(crate) const CHILD_ENDED: [&str; 4] = ["ChildRunCompleted", "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated"];
 /// How close to a deadline a clock step may not end, in milliseconds.
 const CLOSE_MS: i64 = 5000;
+
+/// Clock steps that went past a nearby deadline. The order in which the step
+/// ends before that deadline isn't explored then.
+pub(crate) static STRETCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const WAITING: &str = "WorkflowTaskWaitingForHistory";
 
 const TERMINAL_STATUSES: [&str; 6] = ["completed", "failed", "cancelled", "terminated", "timed_out", "continued"];
@@ -1174,7 +1178,7 @@ impl World {
         if status != StatusCode::OK {
             return Err(fail("worker-polls", format!("workflow poll -> {status}: {}", short(&answer, 300))));
         }
-        let task = answer["task"].clone();
+        let mut task = answer["task"].clone();
         if !task.is_object() {
             return Ok(false);
         }
@@ -1197,7 +1201,14 @@ impl World {
         };
         if self.checking {
             let (_, again) = self.server.call("POST", &receipt.path, receipt.body.clone()).await;
-            if again["task"]["task_id"] != task["task_id"] || again["task"]["workflow_task_attempt"] != task["workflow_task_attempt"] {
+            // A cancelled run's lease lasts ten seconds of real time. If the
+            // machine stalled for that long, the repeat leases the task anew.
+            let ended = task["lease_expires_at"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at| at <= self.server.now());
+            if ended && again["task"]["task_id"] == task["task_id"] {
+                eprintln!("a lease ended between two polls: slowest exchange {:.1}s, {}", self.server.slowest.0.as_secs_f64(), self.server.slowest.1);
+                task = again["task"].clone();
+            } else if again["task"]["task_id"] != task["task_id"] || again["task"]["workflow_task_attempt"] != task["workflow_task_attempt"] {
                 return Err(fail("idempotent-retry", format!("repeating a workflow poll leased {} after {id}", again["task"]["task_id"])));
             }
         }
@@ -1466,10 +1477,15 @@ impl World {
         deadlines.sort();
         let from = self.server.now();
         let mut to = from + chrono::Duration::seconds(seconds);
+        let aimed = to;
         for at in deadlines {
             if (at - to).num_milliseconds().abs() <= CLOSE_MS {
                 to = to.max(at + chrono::Duration::seconds(2));
             }
+        }
+        // The deadline a step aims at is up to two seconds before its end.
+        if (to - aimed).num_milliseconds() > 1000 {
+            STRETCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.server.advance(((to - from).num_milliseconds() + 999) / 1000).await;
     }
@@ -2020,7 +2036,7 @@ impl World {
             String::new()
         };
         format!(
-            "  run status: {} (clock moved {}s, now {})\n  liveness: {} ({})\n  pending workflow tasks: {}\n  history tail: {}\n  last exchanges:\n{}",
+            "  run status: {} (clock moved {}s, now {})\n  liveness: {} ({})\n  pending workflow tasks: {}\n  history tail: {}\n  slowest exchange: {:.1}s, {}\n  last exchanges:\n{}",
             self.status,
             self.server.advanced_seconds,
             self.server.now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -2028,6 +2044,8 @@ impl World {
             self.debug["execution"]["liveness_reason"],
             short(&self.debug["pending_workflow_tasks"], if std::env::var_os("DW_EXPLORER_REPLAY").is_some() { 4000 } else { 500 }),
             tail.join(", "),
+            self.server.slowest.0.as_secs_f64(),
+            self.server.slowest.1,
             exchanges.join("\n")
         ) + &verbose
     }

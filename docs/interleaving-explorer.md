@@ -145,7 +145,13 @@ fails if they reach different states. It prints what differs. Use it for a
 the steps depend on how long they take.
 
 A clock step that would end within five seconds of another deadline goes on
-until two seconds after it, for that reason.
+until two seconds after it, for that reason. The order in which the step ends
+before that deadline is then missing, so the coverage counts such steps. Give
+the scenario deadlines that lie further apart, so that both orders are explored.
+
+Leases run in real time too, and a cancelled run's lease lasts only ten
+seconds. A finding names its slowest exchange, which tells whether the machine
+stalled.
 
 ## What a run covered
 

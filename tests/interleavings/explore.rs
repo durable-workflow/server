@@ -91,6 +91,8 @@ pub(crate) struct Summary {
     pub(crate) waiting: usize,
     /// Orderings that ended in a failure, so what follows them wasn't seen.
     pub(crate) failed: usize,
+    /// Clock steps that went past a nearby deadline.
+    pub(crate) stretched: usize,
     /// Coverage by step type.
     pub(crate) steps: BTreeMap<String, Covered>,
 }
@@ -132,6 +134,9 @@ impl Summary {
             self.walks,
             self.diverged,
         );
+        if self.stretched > 0 {
+            text.push_str(&format!("\n  {} clock steps went past a nearby deadline, so the order before it wasn't explored there", self.stretched));
+        }
         for (label, step) in &self.steps {
             text.push_str(&format!(
                 "\n  {label}: took effect in {} orderings, {} of them with at least two steps after it; did nothing {} times",
@@ -457,6 +462,7 @@ async fn found(scenario: &'static Scenario, prefix: Vec<Action>, failure: Failur
 /// Explores one scenario: breadth-first over distinct states, then random walks.
 pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summary {
     let started = Instant::now();
+    let stretched = super::model::STRETCHED.load(std::sync::atomic::Ordering::Relaxed);
     let seen = Arc::new(Mutex::new(HashSet::new()));
     // Each ordering, with the state its parent reached.
     let mut queue: VecDeque<(Vec<Action>, Option<Vec<String>>)> = VecDeque::from([(Vec::new(), None)]);
@@ -476,6 +482,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         diverged: 0,
         waiting: 0,
         failed: 0,
+        stretched: 0,
         steps: BTreeMap::new(),
     };
     let mut told = Instant::now();
@@ -545,6 +552,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         }
     }
     summary.elapsed = started.elapsed();
+    summary.stretched = super::model::STRETCHED.load(std::sync::atomic::Ordering::Relaxed) - stretched;
     summary
 }
 

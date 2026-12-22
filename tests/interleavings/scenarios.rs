@@ -317,13 +317,15 @@ fn signal_handler(turn: &Turn) -> Step {
     Step::Complete(vec![])
 }
 
-/// An activity (two attempts, two-minute start-to-close) and a handler-only
-/// signal; completes once both have happened.
+/// An activity (two attempts, 90 seconds start-to-close) and a handler-only
+/// signal; completes once both have happened. A task's lease lasts 60 seconds,
+/// so the activity times out clearly after a first lease has ended and clearly
+/// before a renewed one does.
 fn activity_signal(turn: &Turn) -> Step {
     if !turn.has("ActivityScheduled") {
         return Step::Complete(vec![schedule(
             "act",
-            json!({"start_to_close_timeout": 120, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}}),
+            json!({"start_to_close_timeout": 90, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}}),
         )]);
     }
     let signalled = turn.delivered("stop");
@@ -344,7 +346,7 @@ fn update(turn: &Turn) -> Step {
     }
     if !turn.has("ActivityScheduled") {
         commands
-            .push(schedule("act", json!({"start_to_close_timeout": 120, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
+            .push(schedule("act", json!({"start_to_close_timeout": 90, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
     } else if outcome(turn, "act").is_some() && turn.open_updates() == 0 {
         commands.push(complete_workflow("updated"));
     }
@@ -573,7 +575,7 @@ fn scope_policy(turn: &Turn) -> Step {
 fn closing(turn: &Turn) -> Step {
     if !turn.has("ActivityScheduled") {
         return Step::Complete(vec![
-            schedule("act", json!({"start_to_close_timeout": 120})),
+            schedule("act", json!({"start_to_close_timeout": 90})),
             json!({"type": "start_timer", "delay_seconds": 600}),
         ]);
     }
@@ -737,7 +739,7 @@ fn mixed(turn: &Turn) -> Step {
     }
     if !turn.has("ActivityScheduled") {
         commands
-            .push(schedule("act", json!({"start_to_close_timeout": 120, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
+            .push(schedule("act", json!({"start_to_close_timeout": 90, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
         commands.push(json!({"type": "start_timer", "delay_seconds": 900}));
     } else if !turn.delivered("stop").is_empty() && outcome(turn, "act").is_some() && turn.has("TimerFired") && turn.open_updates() == 0 {
         commands.push(complete_workflow(&format!("notes:{}", turn.delivered("note").len())));

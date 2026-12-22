@@ -187,6 +187,27 @@ fn a_query_after_the_clock_moves_is_answered() {
     }
 }
 
+/// An activity's timeout is explored on both sides of a lease's end: while a
+/// worker still holds the workflow task, and after its lease is over.
+#[test]
+fn an_activity_times_out_before_and_after_a_lease_ends() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scenario = scenarios::SCENARIOS.iter().find(|scenario| scenario.name == "activity-signal").expect("the activity-signal scenario");
+    let held = "register[s],start,poll-workflow,turn-step,poll-activity,signal:stop=now,poll-workflow";
+    for (steps, task) in [
+        (format!("{held},expire-lease,poll-workflow,activity-timeout"), "pending_workflow_tasks \"leased\""),
+        (format!("{held},activity-timeout"), "pending_workflow_tasks \"ready\""),
+    ] {
+        let actions: Vec<model::Action> = steps
+            .split(',')
+            .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
+            .collect();
+        let state = explore::block_on(move || explore::reached(scenario, actions));
+        assert!(state.iter().any(|part| part.starts_with(task)), "{steps}: {state:#?}");
+        assert!(!state.iter().any(|part| part.starts_with("pending_activities \"act\"/\"running\"")), "{steps}: {state:#?}");
+    }
+}
+
 /// The search itself: a planted bug that only an ordering with two clock
 /// steps in a row, and more steps after them, reaches.
 #[test]
