@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "112"
+  version: "116"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -31,6 +31,7 @@ x-durable-workflow-workflow-task-turns:
   versioned_posts:
     - /worker/workflow-tasks/poll
     - /worker/workflow-tasks/{taskId}/history
+    - /worker/workflow-tasks/{taskId}/heartbeat
     - /worker/workflow-tasks/{taskId}/complete
     - /worker/workflow-tasks/{taskId}/fail
     - /worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint
@@ -297,6 +298,14 @@ x-durable-workflow-cancellation-scope-execution:
     ready: on_receipt
     lifetime: original_finite_schedule_to_close_timeout
     invalid_member: { status: 409, reason: cancellation_scope_activity_abandon_not_supported }
+  members_cancelled_by_the_run:
+    issue: https://github.com/durable-workflow/server/issues/2077
+    by: [failed_cancel_remaining_group, resolved_selection]
+    events: [ActivityCancelled, TimerCancelled]
+    recognized_by: neither_cancellation_scope_nor_workflow_command_id
+    receipt: { fenced: false, history_event_id: null }
+    history: none
+    ready: at_once_also_when_recorded_after_the_preparation
   scoped_activity_stop:
     issue: https://github.com/durable-workflow/server/issues/1991
     policy: wait_cancellation_completed
@@ -328,6 +337,7 @@ x-durable-workflow-cancellation-scope-execution:
     child_request_context_v2: not_sent_children_may_be_replayed_by_sdks_that_read_only_v1
     ready: { try_cancel: on_receipt, abandon: on_receipt, wait_cancellation_completed: on_resolution, already_terminal: on_resolution }
     not_ready: { status: 409, delivered: false, reason: cancellation_scope_child_completion_not_established }
+    child_requested_by_a_failed_group_of_this_run: { request_outcome: accepted, request: the_groups_request_is_kept }
     competing_child_root: { status: 409, reason: cancellation_scope_child_request_refused, recorded: false }
   competing_roots: { event: CancellationScopeRequestConflicted, reason: cancellation_root_conflict, recorded: once_per_parent_and_incoming_root }
 x-durable-workflow-cooperative-cancellation-contract:
@@ -347,7 +357,32 @@ x-durable-workflow-cooperative-cancellation-contract:
       cooperative cancellation request, before and after its delivery. A
       workflow can take one of these steps before the wait at which it sees the
       cancellation. Any other command is refused with
-      cancellation_cleanup_command_not_available.
+      cancellation_cleanup_command_not_available. An update task's
+      complete_update or fail_update is answered with 409
+      update_queued_behind_wake instead: nothing is recorded, and the update is
+      delivered again or closes with the run.
+    refused_command_ends_the_claim:
+      description: >
+        When the request came while a worker ran the task, the claim didn't
+        carry it. A refused command, or a command of a parallel group or a
+        selection, then ends that claim. The Server records nothing of the
+        completion and offers the task again at once, with the cancellation
+        request. It answers the ended claim with the fields below. The worker
+        drops the task. It must not send the completion again and must not
+        report a failure for the task, because the claim is over and another
+        worker may already hold the next one. refused_reason is for its logs.
+        A claim that carried the request is not ended: the same command is
+        refused with 422 and the reason named in refused_reason, and the task
+        stays leased.
+      status: 409
+      fields:
+        reason: task_not_leased
+        recorded: false
+        task_status: ready
+        task_id: The task's id.
+        run_id: The run's id.
+        workflow_task_attempt: The ended claim's attempt, as the worker sent it. The next delivery has the next number.
+        refused_reason: cancellation_cleanup_command_not_available or development_selection_cancellation_unqualified
     accepted: [schedule_activity, start_timer, record_local_activity, record_side_effect, record_version_marker, upsert_memo, upsert_search_attributes, signal_external_workflow, complete_workflow, fail_workflow]
   next_sequence_after_parallel_delivery:
     description: >
@@ -857,7 +892,10 @@ paths:
             schema: { $ref: "#/components/schemas/WorkflowTaskHeartbeatRequest" }
       responses:
         "200":
-          description: Lease renewal with optional durable cancellation observation.
+          description: >-
+            Lease renewal with optional durable cancellation observation. The
+            answer is the same for request version 1.20 and for 1.24, which a
+            worker that negotiated workflow_task_turns may send.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkflowTaskHeartbeatResponse" }

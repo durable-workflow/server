@@ -307,7 +307,15 @@ store_methods! {
                 return refusal(reason);
             }
         } else if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
-            if !Self::root_cleanup_proved(&mut tx, &run, checkpoint.start_sequence).await? {
+            // Until the delivery, the steps before the wait at which the
+            // workflow sees the cancellation are recorded as a completion
+            // records them (Server #2085). Afterwards only cleanup is.
+            let admitted = if DB::optional_number(&run, "cancellation_delivery_sequence")?.is_none() {
+                super::store::refused_under_request(commands, false).is_none()
+            } else {
+                Self::root_cleanup_proved(&mut tx, &run, checkpoint.start_sequence).await?
+            };
+            if !admitted {
                 tx.rollback().await?;
                 return refusal("cancellation_requested");
             }

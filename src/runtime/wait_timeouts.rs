@@ -195,10 +195,19 @@ where
     ) -> Result<Option<String>> {
         let ordered_history = Self::query(DB::ORDERED_CONDITION_HISTORY)
             .bind(run_id).fetch_optional(&mut **tx).await?.is_some();
-        if !ordered_history && !completed_update {
-            return Ok(None);
-        }
-        let source = Self::query(
+        // A failed update applied nothing itself, but an update before it may
+        // have, and left its evaluation to this one (Server #2063).
+        let earlier = if !ordered_history && !completed_update {
+            let earlier = Self::unevaluated_update(tx, run_id).await?;
+            if earlier.is_none() {
+                return Ok(None);
+            }
+            earlier
+        } else {
+            None
+        };
+        let completed_update = completed_update || earlier.is_some();
+        let source = if earlier.is_some() { None } else { Self::query(
             "SELECT e.id,e.event_type FROM workflow_history_events e
              JOIN workflow_runs r ON r.id=e.workflow_run_id
              WHERE e.workflow_run_id=$1 AND e.workflow_task_id=$2
@@ -210,8 +219,12 @@ where
                      AND pending.status IN ('ready','leased'))
              ORDER BY e.sequence DESC LIMIT 1",
         ).bind(run_id).bind(task_id).bind(i64::from(completed_update)).bind(i64::from(ordered_history))
-            .fetch_optional(&mut **tx).await?;
-        let Some(source) = source else { return Ok(None); };
+            .fetch_optional(&mut **tx).await? };
+        let source = match (earlier, source) {
+            (Some((id, event)), _) => (id, event.to_owned()),
+            (None, Some(source)) => (DB::string(&source, "id")?, DB::string(&source, "event_type")?),
+            (None, None) => return Ok(None),
+        };
         let waits = Self::waits(tx, run_id).await?;
         let ordered = waits.conditions.iter().filter(|wait| wait.is_open())
             .filter_map(|wait| waits.condition_opening(&wait.id).map(|opening| (wait, opening)))
@@ -228,8 +241,8 @@ where
         payload["workflow_wait_kind"] = json!("condition");
         payload["open_wait_id"] = json!(wait.id);
         payload["resume_source_kind"] = json!("condition_input");
-        payload["resume_source_id"] = json!(DB::string(&source, "id")?);
-        payload["workflow_event_type"] = json!(DB::string(&source, "event_type")?);
+        payload["resume_source_id"] = json!(source.0);
+        payload["workflow_event_type"] = json!(source.1);
         payload["workflow_sequence"] = json!(wait.sequence);
         Self::create_condition_input_task(tx, run_id, queue, payload).await.map(Some)
     }
@@ -275,13 +288,9 @@ where
         queue: &str,
         wait_id: &str,
     ) -> Result<Option<String>> {
-        let needs_replay = Self::query(
-            "SELECT r.id FROM workflow_runs r
-             WHERE r.id=$1 AND r.status IN ('pending','running','waiting')
-               AND NOT EXISTS (SELECT 1 FROM workflow_tasks t
-                   WHERE t.workflow_run_id=r.id AND t.task_type='workflow'
-                     AND t.status IN ('ready','leased'))",
-        ).bind(run_id).fetch_optional(&mut **tx).await?.is_some();
+        let needs_replay = Self::query("SELECT id FROM workflow_runs WHERE id=$1 AND status IN ('pending','running','waiting')")
+            .bind(run_id).fetch_optional(&mut **tx).await?.is_some()
+            && !Self::turn_open(tx, run_id).await?;
         if !needs_replay {
             return Ok(None);
         }

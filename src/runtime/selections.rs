@@ -708,10 +708,10 @@ where
             // A leased worker may be replaying an older history snapshot.
             // Coalesce only a ready wakeup, otherwise preserve a later task
             // even if the active lease subsequently acknowledges waiting.
-            let open = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY available_at,id LIMIT 1")
-                .bind(run_id).fetch_optional(&mut **tx).await?;
-            if let Some(task) = open {
-                return DB::string(&task, "id").map(Some);
+            // An update's task doesn't advance the workflow, so it can't stand
+            // in for the group's wake-up (Server #2063).
+            if let Some(task) = Self::ready_turn(tx, run_id).await? {
+                return Ok(Some(task));
             }
         }
         Self::create_task(tx, run_id, queue, "workflow", payload).await.map(Some)
@@ -812,77 +812,5 @@ where
             }
         }
         Ok(true)
-    }
-
-    /// Only the proven timer-won, unclaimed losing activity checkpoint widens
-    /// explicit range repair. Running activities and unrelated open work remain
-    /// refused; none of their rows or attempts are changed by this inspection.
-    pub(super) async fn range_repair_wait(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-    ) -> Result<Option<&'static str>> {
-        let open = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased') ORDER BY id LIMIT 3")
-            .bind(run_id).fetch_all(&mut **tx).await?;
-        let pending = Self::scalar("SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1 AND status IN ('pending','running')")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        if open.is_empty() && pending == 0 {
-            return Ok(None);
-        }
-        let bad = || {
-            refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "development_workflow_task_repair_active_work_unqualified",
-            )
-        };
-        if open.len() != 1 || pending != 1 {
-            return Err(bad());
-        }
-        let task = &open[0];
-        if DB::string(task, "task_type")? != "activity"
-            || DB::string(task, "status")? != "ready"
-            || DB::number(task, "attempt_count")? != 0
-            || DB::optional_string(task, "lease_owner")?.is_some()
-        {
-            return Err(bad());
-        }
-        let payload = DB::document_row(task, "payload")?;
-        let activity_id = payload["activity_execution_id"].as_str().ok_or_else(bad)?;
-        let activity =
-            Self::query("SELECT * FROM activity_executions WHERE id=$1 AND workflow_run_id=$2")
-                .bind(activity_id)
-                .bind(run_id)
-                .fetch_optional(&mut **tx)
-                .await?
-                .ok_or_else(bad)?;
-        if DB::string(&activity, "status")? != "pending"
-            || DB::number(&activity, "attempt_count")? != 0
-            || DB::optional_string(&activity, "current_attempt_id")?.is_some()
-            || DB::optional_instant(&activity, "started_at")?.is_some()
-        {
-            return Err(bad());
-        }
-        let metadata =
-            activity_metadata(DB::optional_document_row(&activity, "parallel_group_path")?)?;
-        let group = metadata["parallel_group_id"].as_str().ok_or_else(bad)?;
-        let resolution = Self::query(DB::SELECTION_RESOLUTION_SQL)
-            .bind(run_id)
-            .bind(group)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or_else(bad)?;
-        let winner = DB::document_row(&resolution, "payload")?;
-        if winner["operation_kind"] != "timer"
-            || winner["outcome"] != "completed"
-            || winner["selection_group_base_sequence"] != metadata["parallel_group_base_sequence"]
-            || winner["selection_group_size"] != 2
-        {
-            return Err(bad());
-        }
-        let timers = Self::scalar("SELECT COUNT(*) FROM workflow_run_timers WHERE workflow_run_id=$1 AND status='pending'")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        if timers != 0 {
-            return Err(bad());
-        }
-        Ok(Some("activity"))
     }
 }

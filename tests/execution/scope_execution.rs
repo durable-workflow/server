@@ -933,3 +933,92 @@ async fn a_held_scope_delivery_wakes_once_when_its_authority_expires() {
     assert!(claim(&app, "scope-worker", "test").await.is_null(), "the late stop adds no task");
     assert_eq!(resumes(&database, &held.run, "cancellation_scope_authority_expired").await, 1);
 }
+
+/// Server #2063: an update's task doesn't deliver the scope's cancellation,
+/// so the stop that arrives while one is open still wakes the held delivery.
+#[tokio::test]
+async fn a_stop_wakes_a_held_scope_delivery_while_an_update_waits() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "scope-worker", "task_queue": "test",
+        "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
+        "capabilities": ["cooperative_cancellation", "workflow_updates"],
+        "workflow_command_contracts": {"echo": {"signals": ["stop"], "signal_contracts": [{"name": "stop", "parameters": []}],
+            "updates": ["set"], "update_validators": [], "update_contracts": [{"name": "set", "parameters": []}]}}}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let held = hold(&app, "scope-stop-beside-update", 300).await;
+    wait_for_history(&app, &held.delivering).await;
+    let (status, update) = request(&app, "POST", "/api/workflows/scope-stop-beside-update/update/set",
+        json!({"input": envelope(Payload::Array(vec![])), "wait_for": "accepted"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{update}");
+    let (status, refused) = report(&app, &held.leased, Outcome::Complete).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let mut woken = claim(&app, "scope-worker", "test").await;
+    if woken["workflow_update_id"].is_string() {
+        let (status, body) = complete(&app, &woken, json!([{"type": "complete_update", "update_id": update["update_id"],
+            "result": envelope(Payload::Null)}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        woken = claim(&app, "scope-worker", "test").await;
+    }
+    assert_eq!(woken["resume_source_kind"], "activity_cancellation_acknowledged", "{woken}");
+    let (status, delivered) = task_call(&app, &woken, "cancellation-scopes/deliver", held.at.clone()).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+}
+
+/// A timed-out activity is finished, whenever its deadline came, so its scope
+/// can still be cancelled (Server #2084).
+#[tokio::test]
+async fn a_scope_is_cancelled_after_its_activity_timed_out() {
+    for (case, options) in [
+        ("during its attempt", json!({"start_to_close_timeout": 1, "retry_policy": {"max_attempts": 1}})),
+        ("before its first attempt", json!({"schedule_to_close_timeout": 1})),
+        ("between two attempts", json!({"schedule_to_close_timeout": 3, "retry_policy": {"max_attempts": 3, "backoff_seconds": [1]}})),
+    ] {
+        let database = TestDatabase::new().await;
+        let app = scoped_app(&database).await;
+        register_scope_workers(&app).await;
+        let run = start(&app, "scope-after-timeout").await;
+        let first = claim(&app, "scope-worker", "test").await;
+        let scope = open_scope(&app, &first, 1, "root").await;
+        let mut command = activity(&scope);
+        command.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let (status, body) = complete(&app, &first, json!([command])).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        if case != "before its first attempt" {
+            let leased = activity_poll(&app).await;
+            assert!(leased["task_id"].is_string(), "{case}: {leased}");
+            if case == "between two attempts" {
+                let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/fail", leased["task_id"].as_str().unwrap()),
+                    json!({"lease_owner": leased["lease_owner"], "activity_attempt_id": leased["activity_attempt_id"],
+                        "failure": {"type": "RuntimeException", "message": "try again", "non_retryable": false}}), PROTOCOL).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            }
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let caught = loop {
+            let task = claim(&app, "scope-worker", "test").await;
+            if !task.is_null() {
+                break task;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{case}: the timeout never woke the run");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        assert_eq!(events_of(&history, "ActivityTimedOut").len(), 1, "{case}: {history}");
+        let (status, body) = complete(&app, &caught, json!([timer(&scope), cancel(&scope)])).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let request = requested(&run_history(&app, &run["workflow_id"], &run["run_id"]).await)["request_id"].clone();
+        let resume = claim(&app, "scope-worker", "test").await;
+        let at = boundary(&scope, &request, 3, "timer");
+        let (status, prepared) = task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
+        assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{case}: {prepared}");
+        let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at.clone()).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{case}: {delivered}");
+        let receipt = &delivered["activity_cancellations"][0];
+        assert_eq!((&receipt["fenced"], &receipt["history_event_id"]), (&json!(false), &Value::Null), "{case}: {delivered}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        assert!(events_of(&history, "ActivityCancelled").is_empty(), "{case}: {history}");
+        let (status, again) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+        assert_eq!((status, &again["activity_cancellations"]), (StatusCode::OK, &delivered["activity_cancellations"]), "{case}: {again}");
+    }
+}

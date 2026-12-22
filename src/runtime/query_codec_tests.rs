@@ -11,6 +11,12 @@ fn envelope(value: Payload) -> Value {
     json!({"codec":"avro","blob":ValueCodec::new().unwrap().encode(&value).unwrap()})
 }
 
+/// How long a call may take that must not wait for the writer or the codec
+/// slot. The test holds both until the call has answered, and a wait for the
+/// writer fails after five seconds, so a longer limit proves the same. The
+/// call takes under a millisecond, but it took 250 when the machine was busy.
+const NOT_BLOCKED: Duration = Duration::from_secs(10);
+
 struct Original {
     _directory: tempfile::TempDir,
     runtime: Runtime,
@@ -72,7 +78,7 @@ async fn original(timeout_seconds: i64) -> Original {
                 .await
         })
     };
-    let task = tokio::time::timeout(Duration::from_secs(1), async {
+    let task = tokio::time::timeout(Duration::from_secs(timeout_seconds as u64), async {
         loop {
             let response = runtime
                 .poll_query(
@@ -245,7 +251,7 @@ async fn committed_query_receipt_ignores_writer_and_codec_pressure_before_and_af
             .await;
         }
         let duplicate = tokio::time::timeout(
-            Duration::from_millis(250),
+            NOT_BLOCKED,
             runtime.complete_query(id, body.clone()),
         )
         .await
@@ -258,7 +264,7 @@ async fn committed_query_receipt_ignores_writer_and_codec_pressure_before_and_af
     let mut different = body;
     different["result_envelope"] = json!({"codec":"avro","blob":"different-invalid-bytes"});
     let conflict = tokio::time::timeout(
-        Duration::from_millis(250),
+        NOT_BLOCKED,
         runtime.complete_query(id, different),
     )
     .await

@@ -762,6 +762,14 @@ accepted both before the cancellation is delivered and during cleanup, because
 a workflow can take such a step before the wait at which it sees the
 cancellation. Any other command is refused with
 `422 cancellation_cleanup_command_not_available`, and nothing is recorded.
+If the cancellation was requested while the worker ran the task, the refusal
+also ends that claim: the answer is `409 task_not_leased` with the reason in
+`refused_reason`, and the task is offered again at once with the cancellation.
+The worker drops the task and reports no failure for it.
+An update's completion is answered with `409 update_queued_behind_wake`
+instead: the update goes back to the queue, and the workflow gets a turn to see
+the cancellation first. From that turn on, open updates are not delivered to
+workers any more and close with the run.
 A workflow can also open a cancellation scope until the cancellation is
 delivered. The scope takes the run's request at once unless it is shielded,
 so the workflow sees the cancellation at the first wait inside the scope.
@@ -1199,10 +1207,18 @@ send `POST /api/workflows/{id}/repair`. Repair makes the same task ready again
 on the same run with a higher attempt number. A signal or update that arrived
 before the failure is kept, and the replacement worker receives and consumes it.
 
-Repair returns `422 development_workflow_task_repair_active_work_unqualified`
-and changes nothing when the run also has a cancellation request, another ready
-or leased task, or a pending or running activity. The one admitted activity is
-the unclaimed losing member of a selection that a timer has already won.
+A pending timer, a pending or running activity, an open child workflow and a
+waiting update don't stop a repair. They go on, and the repaired run sees their
+outcome. If more than one task of the run is blocked, one repair makes them all
+ready again. A run whose
+cancellation is requested can be repaired until its cleanup time is over. The
+task carries the request if it wasn't delivered yet, and the cleanup deadline
+stays the same.
+
+| Answer | Meaning | What to do |
+| --- | --- | --- |
+| `422 development_workflow_task_repair_active_work_unqualified` | The run has another ready or leased workflow task, for example because a timer fired or a signal arrived. `blocking_task_id` names it, and nothing changed | Let a worker that can replay the history run that task. If it's blocked too, repair the run then |
+| `409 cancellation_deadline_expired` | The run was cancelled and its cleanup time is over, so the Server is closing it | Nothing. The run can't be repaired |
 
 #### Signal-with-start
 

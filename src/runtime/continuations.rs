@@ -607,7 +607,13 @@ where
         if DB::document_row(task, "payload")?[super::workflow_turns::CLAIM_ORDINAL].is_i64() {
             payload[super::workflow_turns::ENROLLMENT] = json!(true);
         }
-        Self::create_task(tx, &next, &queue, "workflow", payload).await
+        let created = Self::create_task(tx, &next, &queue, "workflow", payload).await?;
+        // Server #2088: the workflow hasn't seen its cancellation yet, so the
+        // continued run takes the request, with the same root and deadline.
+        if Self::request_movable(tx, run).await? {
+            Self::move_cancellation_request(tx, &old, &workflow, &next).await?;
+        }
+        Ok(created)
     }
 
     /// `applyContinueAsNew` for a child run: the continued run stays its

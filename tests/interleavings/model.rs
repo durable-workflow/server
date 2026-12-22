@@ -79,6 +79,10 @@ pub(crate) enum Action {
     /// The clock reaches the next pending timer or the next scheduled
     /// task (a retry's backoff).
     AdvanceClock,
+    /// The worker can't replay the history and reports its turn as blocked.
+    BlockReplay,
+    /// An operator repairs the run while a task of it is blocked.
+    Repair,
 }
 
 /// An external event; each happens at most once per execution.
@@ -89,6 +93,8 @@ pub(crate) enum Event {
     Update { name: &'static str, value: i64 },
     Query { name: &'static str },
     Cancel,
+    /// A cooperative cancellation with an hour to clean up.
+    RequestCancellation,
     Terminate,
 }
 
@@ -100,6 +106,7 @@ impl Event {
             Self::Update { name, value } => format!("update:{name}={value}"),
             Self::Query { name } => format!("query:{name}"),
             Self::Cancel => "cancel".into(),
+            Self::RequestCancellation => "request-cancellation".into(),
             Self::Terminate => "terminate".into(),
         }
     }
@@ -214,6 +221,9 @@ pub(crate) struct Scenario {
     pub(crate) activity: fn(&str) -> ActivityRules,
     /// The explorer may let the leased workflow task's lease expire once.
     pub(crate) lease_expiry: bool,
+    /// How many turns the explorer may report as replay blocked. A blocked
+    /// run continues with a repair or with a later wake.
+    pub(crate) replay_blocks: u8,
     /// Breadth-first state budget per tier: (fast, deep).
     pub(crate) states: (usize, usize),
     /// Random-walk budget per tier: (fast, deep).
@@ -238,6 +248,8 @@ impl Scenario {
             Action::Reregister(Holder::Overlapping) => "overlapping-worker".into(),
             Action::Reregister(Holder::Dead) => "restart-worker".into(),
             Action::AdvanceClock => "advance-clock".into(),
+            Action::BlockReplay => "block-replay".into(),
+            Action::Repair => "repair".into(),
         }
     }
 
@@ -258,6 +270,8 @@ impl Scenario {
             Action::Reregister(Holder::Overlapping),
             Action::Reregister(Holder::Dead),
             Action::AdvanceClock,
+            Action::BlockReplay,
+            Action::Repair,
         ]);
         all.into_iter().find(|action| self.label(*action) == label)
     }
@@ -328,6 +342,11 @@ pub(crate) struct World {
     timeouts_used: u8,
     expiries_used: u8,
     restarts_used: u8,
+    blocks_used: u8,
+    /// A task of the run is blocked, and no repair has made it ready since.
+    blocked: bool,
+    /// Repairs refused since the last one that worked.
+    repairs_refused: u8,
     pub(crate) history: Vec<Value>,
     pub(crate) status: String,
     pub(crate) debug: Value,
@@ -351,6 +370,10 @@ pub(crate) struct World {
     polls: u64,
     /// The first broken invariant, kept when an action cannot return it.
     pending: Option<Failure>,
+    /// Each step performed, and whether it did anything.
+    pub(crate) effects: Vec<(Action, bool)>,
+    /// The step being performed found nothing to do.
+    idle: bool,
 }
 
 impl World {
@@ -370,6 +393,9 @@ impl World {
             timeouts_used: 0,
             expiries_used: 0,
             restarts_used: 0,
+            blocks_used: 0,
+            blocked: false,
+            repairs_refused: 0,
             history: Vec::new(),
             status: "none".into(),
             debug: Value::Null,
@@ -383,6 +409,8 @@ impl World {
             checking: true,
             polls: 0,
             pending: None,
+            effects: Vec::new(),
+            idle: false,
         }
     }
 
@@ -469,6 +497,12 @@ impl World {
         if self.turn.is_some() && self.scenario.lease_expiry && self.expiries_used == 0 {
             actions.push(Action::ExpireLease);
         }
+        if self.turn.is_some() && self.blocks_used < self.scenario.replay_blocks {
+            actions.push(Action::BlockReplay);
+        }
+        if self.blocked && !self.closed() && self.repairs_refused < 2 {
+            actions.push(Action::Repair);
+        }
         actions
     }
 
@@ -531,7 +565,7 @@ impl World {
             .as_ref()
             .map(|held| (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token))
             .hash(&mut hasher);
-        (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned).hash(&mut hasher);
+        (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned, self.blocks_used, self.blocked, self.repairs_refused).hash(&mut hasher);
         self.status.hash(&mut hasher);
         for event in &self.history {
             let payload = &event["payload"];
@@ -633,11 +667,14 @@ impl World {
             // terminal reason and the cursor past it, as PHP records them
             // (tests/execution/terminal_updates.rs). An update sent to the
             // closed run leaves UpdateRejected (tests/execution/rejected_updates.rs).
+            // A signal the workflow never read is rejected in the same way
+            // (tests/execution/signal_rejection.rs).
             let late: Vec<&Value> = self.history.iter().skip(last["sequence"].as_u64().unwrap_or(0) as usize).collect();
             let resolution = |event: &&Value| {
                 (event["event_type"] == "UpdateCompleted" && event["payload"]["terminal_reason"].is_string())
                     || event["event_type"] == "MessageCursorAdvanced"
                     || event["event_type"] == "UpdateRejected"
+                    || (event["event_type"] == "SignalRejected" && event["payload"]["rejection_reason"] == "run_closed_before_signal_applied")
             };
             if !late.iter().all(resolution) {
                 let names: Vec<&Value> = late.iter().map(|event| &event["event_type"]).collect();
@@ -666,7 +703,8 @@ impl World {
             return Ok(());
         }
         let tasks = self.debug["pending_workflow_tasks"].as_array().map(Vec::len).unwrap_or(0);
-        if tasks > 0 {
+        // A blocked run waits for its repair.
+        if tasks > 0 || self.blocked {
             return Ok(());
         }
         let undelivered = self.undelivered_signals();
@@ -741,15 +779,18 @@ impl World {
 
     // ------------------------------------------------------------ actions
 
+    /// Performs one step. A step that finds nothing to do says so in
+    /// `effects`, so that the coverage report counts it.
     pub(crate) async fn perform(&mut self, action: Action) -> Check {
         self.trace.push(action);
+        self.idle = false;
         let result = match action {
             Action::Register(index) => self.register(index).await,
             Action::Send(index) => self.send(index).await,
-            Action::PollWorkflow => self.poll_workflow().await.map(|_| ()),
+            Action::PollWorkflow => self.poll_workflow().await.map(|leased| self.idle = !leased),
             Action::TurnStep => self.turn_step().await,
             Action::ExpireLease => self.expire_lease().await,
-            Action::PollActivity => self.poll_activity().await.map(|_| ()),
+            Action::PollActivity => self.poll_activity().await.map(|leased| self.idle = !leased),
             Action::Heartbeat => self.heartbeat().await,
             Action::CompleteActivity => self.complete_activity().await,
             Action::FailActivity => self.fail_activity().await,
@@ -757,7 +798,10 @@ impl World {
             Action::TimeoutActivity => self.timeout_activity().await,
             Action::Reregister(holder) => self.reregister(holder).await,
             Action::AdvanceClock => self.advance_clock().await,
+            Action::BlockReplay => self.block_replay().await,
+            Action::Repair => self.repair().await,
         };
+        self.effects.push((action, !self.idle));
         result?;
         if let Some(failure) = self.pending.take() {
             return Err(failure);
@@ -778,8 +822,9 @@ impl World {
             "supported_workflow_types": [self.scenario.workflow_type],
             "supported_activity_types": self.scenario.activity_types,
             "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement",
-                "update_validation_tasks", "workflow_updates", "query_tasks"],
+                "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies"],
             "capability_manifest": {
+                "parallel_group_policies": {"supported": true, "version": 1, "policies": ["cancel_remaining"]},
                 "local_activities": {"supported": false},
                 "worker_sessions": {"supported": false},
                 "sticky_execution": {"supported": false},
@@ -828,6 +873,15 @@ impl World {
             ),
             Event::Query { name } => return self.query(index, name).await,
             Event::Cancel => (format!("{control}/cancel"), json!({"reason": "explorer cancel"}), &["run_id"]),
+            Event::RequestCancellation => {
+                let body = json!({"reason": "explorer cancel", "cleanup_timeout_seconds": 3600});
+                let (status, answer) = self.server.call("POST", &format!("{control}/request-cancellation"), body).await;
+                if status.is_server_error() {
+                    return Err(fail("cancellation-requested", format!("request-cancellation -> {status}: {}", short(&answer, 400))));
+                }
+                self.answers.insert(index, (status, answer));
+                return Ok(());
+            }
             Event::Terminate => (format!("{control}/terminate"), json!({"reason": "explorer terminate"}), &["run_id"]),
         };
         let (status, answer) = self.server.call("POST", &path, body.clone()).await;
@@ -1075,16 +1129,8 @@ impl World {
             }
         }
         let mut history = task["history_events"].as_array().cloned().unwrap_or_default();
-        let mut token = task["next_history_page_token"].as_str().map(str::to_owned);
-        while let Some(page) = token.take() {
-            let mut body = self.fence(&task);
-            body["next_history_page_token"] = json!(page);
-            let (status, answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/history"), body).await;
-            if status != StatusCode::OK {
-                return Err(fail("worker-polls", format!("task history page -> {status}: {}", short(&answer, 300))));
-            }
-            history.extend(answer["history_events"].as_array().cloned().unwrap_or_default());
-            token = answer["next_history_page_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        if let Some(page) = task["next_history_page_token"].as_str() {
+            history.extend(self.history_pages(&task, page.to_owned()).await?);
         }
         if let Some(signal) = task["workflow_signal_id"].as_str() {
             self.delivered_signals.insert(signal.to_owned());
@@ -1199,11 +1245,17 @@ impl World {
         Ok(())
     }
 
+    fn nothing_to_do(&mut self) -> Check {
+        self.idle = true;
+        Ok(())
+    }
+
     async fn turn_step(&mut self) -> Check {
-        let Some(turn) = self.turn.as_ref() else { return Ok(()) };
+        let Some(turn) = self.turn.as_ref() else { return self.nothing_to_do() };
         let step = (self.scenario.script)(turn);
         let id = turn.task["task_id"].as_str().unwrap_or_default().to_owned();
         let fence = self.fence(&turn.task);
+        let turn_task = turn.task.clone();
         let snapshot = turn.history.last().and_then(|event| event["sequence"].as_i64()).unwrap_or(0);
         match step {
             Step::Call(route, fields) => {
@@ -1213,7 +1265,20 @@ impl World {
                 }
                 let (status, mut answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/{route}"), body).await;
                 answer["http_status"] = json!(status.as_u16());
-                let released = answer["claim_released"] != false;
+                // Once the lease has passed, the Server names the lost claim.
+                let lost = matches!(answer["reason"].as_str(), Some("lease_owner_mismatch" | "workflow_task_attempt_mismatch" | "task_not_leased"
+                    | "workflow_claim_mismatch" | "workflow_claim_expired"));
+                let released = lost || answer["claim_released"] != false;
+                // An SDK reads its history again after it opened a scope or
+                // saved a prefix: the scope may have taken a request at once.
+                if (answer["opened"] == true || answer["checkpointed"] == true)
+                    && let Some(token) = answer["history_refresh_page_token"].as_str()
+                {
+                    let history = self.history_pages(&turn_task, token.to_owned()).await?;
+                    if let Some(turn) = self.turn.as_mut() {
+                        turn.history = history;
+                    }
+                }
                 if let Some(turn) = self.turn.as_mut() {
                     turn.calls.push(answer);
                 }
@@ -1221,7 +1286,7 @@ impl World {
                     // The claim ended under the worker (closed run or lost
                     // lease). A refusal that keeps the claim (`claim_released:
                     // false`) leaves the turn to the script.
-                    self.finish_turn(snapshot);
+                    self.turn = None;
                 }
                 Ok(())
             }
@@ -1237,7 +1302,13 @@ impl World {
                 };
                 let path = format!("/api/worker/workflow-tasks/{id}/{route}");
                 let (status, answer) = self.server.call("POST", &path, body.clone()).await;
-                self.finish_turn(snapshot);
+                if status == StatusCode::OK {
+                    self.finish_turn(snapshot);
+                } else {
+                    // Nothing was recorded, for example because the lease had
+                    // ended: what woke this turn wakes the next one again.
+                    self.turn = None;
+                }
                 if status == StatusCode::UNPROCESSABLE_ENTITY {
                     return Err(fail("turn-accepted", format!("{route} -> 422: {}", short(&answer, 400))));
                 }
@@ -1269,6 +1340,24 @@ impl World {
         source.is_some() && turn.history.iter().any(|event| event["payload"][field].as_str() == source)
     }
 
+    /// A leased task's history from a page token on.
+    async fn history_pages(&mut self, task: &Value, first: String) -> Result<Vec<Value>, Failure> {
+        let id = task["task_id"].as_str().unwrap_or_default();
+        let mut history = Vec::new();
+        let mut token = Some(first);
+        while let Some(page) = token {
+            let mut body = self.fence(task);
+            body["next_history_page_token"] = json!(page);
+            let (status, answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/history"), body).await;
+            if status != StatusCode::OK {
+                return Err(fail("worker-polls", format!("task history page -> {status}: {}", short(&answer, 300))));
+            }
+            history.extend(answer["history_events"].as_array().cloned().unwrap_or_default());
+            token = answer["next_history_page_token"].as_str().filter(|token| !token.is_empty()).map(str::to_owned);
+        }
+        Ok(history)
+    }
+
     fn finish_turn(&mut self, snapshot: i64) {
         self.turn = None;
         self.turned = true;
@@ -1276,7 +1365,7 @@ impl World {
     }
 
     async fn expire_lease(&mut self) -> Check {
-        let Some(turn) = self.turn.take() else { return Ok(()) };
+        let Some(turn) = self.turn.take() else { return self.nothing_to_do() };
         self.expiries_used += 1;
         let expires = turn.task["lease_expires_at"]
             .as_str()
@@ -1288,9 +1377,74 @@ impl World {
     }
 
     async fn advance_clock(&mut self) -> Check {
-        let Some(at) = self.next_wake() else { return Ok(()) };
+        // A breadth-first prefix is replayed without observing each step, so
+        // read which timers are due now rather than trusting an old reading.
+        self.observe_quietly().await?;
+        let Some(at) = self.next_wake() else { return self.nothing_to_do() };
         let seconds = ((at - self.server.now()).num_milliseconds() / 1000 + 2).max(1);
         self.server.advance(seconds).await;
+        Ok(())
+    }
+
+    /// The run's ready and leased workflow tasks.
+    async fn open_workflow_tasks(&mut self) -> Vec<String> {
+        let (_, debug) = self.server.call("GET", &format!("/api/workflows/{WORKFLOW_ID}/debug"), Value::Null).await;
+        let open = |task: &&Value| matches!(task["status"].as_str(), Some("ready" | "leased"));
+        debug["pending_workflow_tasks"].as_array().into_iter().flatten().filter(open)
+            .filter_map(|task| task["task_id"].as_str().map(str::to_owned)).collect()
+    }
+
+    async fn block_replay(&mut self) -> Check {
+        let Some(turn) = self.turn.take() else { return Ok(()) };
+        self.blocks_used += 1;
+        let id = turn.task["task_id"].as_str().unwrap_or_default().to_owned();
+        let mut body = self.fence(&turn.task);
+        body["failure"] = json!({"type": "NonDeterministicReplayError", "message": "the explorer can't replay this history",
+            "reason": "condition_wait_key_mismatch", "sequence": 1});
+        let (status, answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/fail"), body).await;
+        if status == StatusCode::CONFLICT || status == StatusCode::GONE {
+            return Ok(());
+        }
+        if status != StatusCode::OK || answer["recorded"] != true {
+            return Err(fail("replay-blocks", format!("fail -> {status}: {}", short(&answer, 400))));
+        }
+        if let Some(signal) = turn.task["workflow_signal_id"].as_str() {
+            self.delivered_signals.remove(signal);
+        }
+        self.blocked = true;
+        self.repairs_refused = 0;
+        Ok(())
+    }
+
+    /// Server #2057 and #2060: a repair makes the blocked task the run's one
+    /// open workflow task. If another one is open, for example because a
+    /// timer fired first, the repair names it and changes nothing.
+    async fn repair(&mut self) -> Check {
+        self.observe().await?;
+        let open = self.open_workflow_tasks().await;
+        let recorded = self.history.len();
+        let (status, answer) = self.server.call("POST", &format!("/api/workflows/{WORKFLOW_ID}/repair"), json!({})).await;
+        let after = self.open_workflow_tasks().await;
+        if open.is_empty() {
+            if status != StatusCode::OK || answer["outcome"] != "repair_dispatched" {
+                return Err(fail("repair-frees-the-run", format!("repair -> {status}: {}", short(&answer, 400))));
+            }
+            if after.len() != 1 {
+                return Err(fail("repair-frees-the-run", format!("open workflow tasks after the repair: {after:?}")));
+            }
+            self.blocked = false;
+            self.repairs_refused = 0;
+            return Ok(());
+        }
+        let names_it = answer["blocking_task_id"].as_str().is_some_and(|id| open.iter().any(|task| task == id));
+        if status != StatusCode::UNPROCESSABLE_ENTITY || !names_it || after != open {
+            return Err(fail("repair-keeps-open-work", format!("beside {open:?}, repair -> {status}: {}; then {after:?}", short(&answer, 400))));
+        }
+        self.repairs_refused += 1;
+        self.observe().await?;
+        if self.history.len() != recorded {
+            return Err(fail("repair-keeps-open-work", "a refused repair recorded history"));
+        }
         Ok(())
     }
 
@@ -1376,11 +1530,14 @@ impl World {
     async fn heartbeat(&mut self) -> Check {
         let (status, answer, _) = self.activity_call("heartbeat", json!({})).await;
         if status == StatusCode::OK && answer["cancel_requested"] == true {
-            let request = answer["cancellation_request_id"]
+            let mut request = answer["cancellation_request_id"]
                 .as_str()
                 .or_else(|| answer["cancellation"]["request_id"].as_str())
-                .map(str::to_owned)
-                .or_else(|| self.scope_request_id());
+                .map(str::to_owned);
+            if request.is_none() {
+                self.observe_quietly().await?;
+                request = self.scope_request_id();
+            }
             if let Some(held) = self.activity.as_mut() {
                 held.cancel_requested = true;
                 held.request_id = request;
@@ -1403,14 +1560,21 @@ impl World {
     }
 
     async fn acknowledge(&mut self) -> Check {
-        let request = self.activity.as_ref().and_then(|held| held.request_id.clone()).or_else(|| self.scope_request_id());
+        let mut request = self.activity.as_ref().and_then(|held| held.request_id.clone());
+        if request.is_none() {
+            self.observe_quietly().await?;
+            request = self.scope_request_id();
+        }
+        if request.is_none() {
+            return self.nothing_to_do();
+        }
         self.activity_call("acknowledge-cancellation", json!({"request_id": request})).await;
         self.activity = None;
         Ok(())
     }
 
     async fn timeout_activity(&mut self) -> Check {
-        let Some(held) = self.activity.as_ref() else { return Ok(()) };
+        let Some(held) = self.activity.as_ref() else { return self.nothing_to_do() };
         self.timeouts_used += 1;
         let deadlines = &held.task["deadlines"];
         let nearest = ["heartbeat", "start_to_close", "schedule_to_close"]
@@ -1429,7 +1593,7 @@ impl World {
     /// attempt goes on for both tokens as it did before, and registering
     /// records nothing.
     async fn reregister(&mut self, holder: Holder) -> Check {
-        let Some(mut held) = self.activity.take() else { return Ok(()) };
+        let Some(mut held) = self.activity.take() else { return self.nothing_to_do() };
         self.restarts_used += 1;
         self.turn = None;
         let starting = held.token.clone();
@@ -1577,6 +1741,11 @@ impl World {
                 continue;
             }
             self.trace.pop();
+            if self.blocked && !self.closed() {
+                self.perform(Action::Repair).await?;
+                self.observe().await?;
+                continue;
+            }
             return Ok(());
         }
         Err(fail("liveness", "the worker took 120 tasks without the run settling"))
@@ -1663,6 +1832,9 @@ impl World {
             let accepted = *status == StatusCode::OK || *status == StatusCode::ACCEPTED;
             let sequence = answer["command_sequence"].as_i64().unwrap_or(i64::MAX);
             match self.scenario.events[*index as usize] {
+                // A turn leased before the request arrived may still
+                // complete the run.
+                Event::RequestCancellation if accepted => return vec!["cancelled", "completed"],
                 Event::Cancel if accepted => closing.push(("cancelled", sequence)),
                 Event::Terminate if accepted => closing.push(("terminated", sequence)),
                 _ => {}

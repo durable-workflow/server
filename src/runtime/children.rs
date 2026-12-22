@@ -290,24 +290,30 @@ where
         };
         let metadata = DB::document_row(call, "metadata")?;
         let cancellation = metadata["cancellation_policy"].as_str().unwrap_or("abandon").to_owned();
-        // A retried call (`markChildCallRetryStarted`) has a link per attempt:
-        // the first under the call's id, each retry under its own, and the
-        // call names the latest attempt's run.
-        let retried = metadata["attempt_count"].as_i64().is_some_and(|attempts| attempts > 1);
+        let moved = Self::child_call_moved(&metadata);
         let consistent = DB::string(call, "parent_workflow_instance_id")?
             == DB::string(link, "parent_workflow_instance_id")?
             && DB::optional_string(call, "resolved_child_instance_id")?
                 == Some(DB::string(link, "child_workflow_instance_id")?)
-            && (retried
+            && (moved
                 || DB::optional_string(call, "resolved_child_run_id")?
                     == Some(DB::string(link, "child_workflow_run_id")?))
             && DB::optional_string(call, "parent_close_policy")?.as_deref() == Some(parent_close.as_str())
-            && (retried || metadata["child_call_id"] == DB::string(link, "id")?)
+            && (moved || metadata["child_call_id"] == DB::string(link, "id")?)
             && matches!(
                 DB::string(call, "status")?.as_str(),
-                "started" | "completed" | "failed" | "cancelled"
+                "started" | "completed" | "failed" | "cancelled" | "terminated"
             );
         Ok(consistent.then_some((parent_close, cancellation)))
+    }
+
+    /// Whether a child call has more than its first run. A retry
+    /// (`markChildCallRetryStarted`) and a child that continues as new
+    /// (`markChildCallContinued`) each add a link of their own; the first link
+    /// keeps the call's id, and the call names the latest run.
+    pub(super) fn child_call_moved(metadata: &Value) -> bool {
+        metadata["attempt_count"].as_i64().is_some_and(|attempts| attempts > 1)
+            || metadata["continuation_count"].as_i64().is_some_and(|continued| continued > 0)
     }
 
     /// `externalCommandContract`: the type's contract from the most recently
@@ -814,6 +820,11 @@ where
     ) -> Result<bool> {
         let parent_run = DB::string(parent, "id")?;
         let failed_run = DB::string(failed, "id")?;
+        // A cancelled child isn't started again: the new run wouldn't know of
+        // the cancellation (Server #2088).
+        if DB::optional_string(failed, "cancellation_request_command_id")?.is_some() {
+            return Ok(false);
+        }
         let parallel = super::selections::child_metadata(DB::optional_document_row(
             link,
             "parallel_group_path",

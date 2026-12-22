@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 pub(super) const CLAIM_KEY: &str = "_server_workflow_claim";
@@ -169,14 +170,6 @@ const STEP_EVENTS: [&str; 30] = [
     "TimerCancelled",
 ];
 
-/// `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
-const RESOLUTION_EVENTS: [&str; 18] = [
-    "ActivityCompleted", "ActivityFailed", "ActivityCancelled", "ActivityTimedOut", "TimerFired", "TimerCancelled",
-    "ConditionWaitSatisfied", "ConditionWaitTimedOut", "SignalApplied", "ChildRunCompleted", "ChildRunFailed",
-    "ChildRunCancelled", "ChildRunTerminated", "ServiceCallCompleted", "ServiceCallFailed", "ServiceCallCancelled",
-    "SelectionResolved", "SelectionOperationCancelled",
-];
-
 /// The typed history a group or selection-handle member check reads: each
 /// member's opening event and its resolutions, a service call's admission
 /// (`callKindAt` names it), and selection outcomes.
@@ -204,7 +197,7 @@ fn handle_member_kind(event_type: &str, payload: &Value) -> Option<std::result::
 fn resolved_in(events: &[(i64, String, Value)], sequence: i64, request_sequence: i64) -> bool {
     events.iter().any(|(at, event_type, payload)| {
         *at < request_sequence
-            && RESOLUTION_EVENTS.contains(&event_type.as_str())
+            && super::step_outcomes::resolves_call(event_type)
             && (payload["sequence"].as_i64() == Some(sequence)
                 || (event_type == "SelectionOperationCancelled"
                     && payload["member_base_sequence"].as_i64().zip(payload["member_size"].as_i64())
@@ -794,9 +787,7 @@ where
         {
             return Ok(false);
         }
-        if Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await? > 0
-        {
+        if Self::turn_open(tx, run_id).await? {
             return Ok(false);
         }
         // The latest held delivery for this request names what it waits on.
@@ -1104,7 +1095,7 @@ where
                     && payload["member_base_sequence"].as_i64().zip(payload["member_size"].as_i64())
                         .is_some_and(|(base, size)| base >= 1 && base <= sequence && size > sequence - base));
             resolved |= covered
-                && RESOLUTION_EVENTS.contains(&kind.as_str())
+                && super::step_outcomes::resolves_call(&kind)
                 && DB::number(event, "sequence")? < request_sequence;
         }
         if conflicting || (authored && !typed) {
@@ -1166,50 +1157,51 @@ where
         request_sequence: i64,
     ) -> Result<super::child_cancellation::ChildBoundary> {
         let mismatch = || refuse(StatusCode::CONFLICT, "cancellation_delivery_shape_mismatch");
-        // One link per attempt of the call: a retried child
-        // (`startChildRetryIfAvailable`) adds a link per retry, and the call
-        // names the current attempt's run.
+        // One link per run of the call: a retried child
+        // (`startChildRetryIfAvailable`) and a child that continues as new each
+        // add one, and the call names the current run.
         let links = Self::query(
-            "SELECT * FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 ORDER BY id LIMIT 101",
+            "SELECT * FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND link_type='child_workflow' ORDER BY id LIMIT 10001",
         )
         .bind(run_id)
         .bind(sequence)
         .fetch_all(&mut **tx)
         .await?;
-        if links.is_empty() || links.len() > 100 {
+        if links.is_empty() {
             return Err(mismatch());
+        }
+        if links.len() > 10000 {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
         }
         let call = Self::query("SELECT child_workflow_type,child_workflow_class,resolved_child_run_id,metadata FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence=$2")
             .bind(run_id).bind(sequence).fetch_one(&mut **tx).await?;
         let metadata = DB::document_row(&call, "metadata")?;
         let call_id = metadata["child_call_id"].as_str().map(str::to_owned).ok_or_else(mismatch)?;
-        let retried = metadata["attempt_count"].as_i64().is_some_and(|attempts| attempts > 1);
-        if links.len() > 1 && !retried {
+        if links.len() > 1 && !Self::child_call_moved(&metadata) {
             return Err(mismatch());
         }
         let current_run = DB::optional_string(&call, "resolved_child_run_id")?.ok_or_else(mismatch)?;
         let mut current = None;
-        let mut first = None;
+        let mut by_id = HashMap::with_capacity(links.len());
         for link in &links {
             if DB::string(link, "child_workflow_run_id")? == current_run {
                 current = Some(link);
             }
-            if DB::string(link, "id")? == call_id {
-                first = Some(link);
-            }
+            by_id.insert(DB::string(link, "id")?, link);
         }
+        let first = by_id.get(&call_id).copied();
         let (current, first) = (current.ok_or_else(mismatch)?, first.ok_or_else(mismatch)?);
         let (parent_close, cancellation) = Self::child_link_policies(tx, current).await?.ok_or_else(mismatch)?;
-        let events = Self::query("SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') ORDER BY sequence LIMIT 1001")
+        let events = Self::query("SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') ORDER BY sequence LIMIT 10001")
             .bind(run_id).fetch_all(&mut **tx).await?;
-        if events.len() > 1000 {
+        if events.len() > 10000 {
             return Err(refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "cancellation_inventory_exceeds_budget",
             ));
         }
         let mut scheduled = false;
-        let mut started_links: Vec<String> = Vec::new();
+        let mut started_links = HashSet::new();
         let mut resolved_before_request = false;
         for event in events {
             let payload = DB::document_row(&event, "payload")?;
@@ -1224,29 +1216,26 @@ where
                     first
                 } else {
                     let named = payload["workflow_link_id"].as_str().unwrap_or_default();
-                    let mut found = None;
-                    for link in &links {
-                        if DB::string(link, "id")? == named {
-                            found = Some(link);
-                        }
-                    }
-                    found.ok_or_else(mismatch)?
+                    by_id.get(named).copied().ok_or_else(mismatch)?
                 };
                 let link_id = DB::string(link, "id")?;
-                // PHP records a retry's `ChildRunStarted` without the call's
-                // cancellation policy.
-                let retry = kind == "ChildRunStarted" && payload["retry_attempt"].is_i64();
+                // The `ChildRunStarted` of a retry, and of a child that
+                // continued as new, comes without the call's cancellation policy.
+                let later = kind == "ChildRunStarted" && link_id != call_id;
                 if payload["workflow_link_id"] != link_id.as_str()
                     || payload["child_call_id"] != call_id.as_str()
                     || payload["child_workflow_instance_id"]
                         != DB::string(link, "child_workflow_instance_id")?
                     || payload["child_workflow_run_id"]
                         != DB::string(link, "child_workflow_run_id")?
-                    || payload["child_workflow_type"] != DB::string(&call, "child_workflow_type")?
-                    || payload["child_workflow_class"] != DB::string(&call, "child_workflow_class")?
+                    // A child may continue as another workflow type; the call
+                    // keeps the one it started with.
+                    || (!later
+                        && (payload["child_workflow_type"] != DB::string(&call, "child_workflow_type")?
+                            || payload["child_workflow_class"] != DB::string(&call, "child_workflow_class")?))
                     || payload["parent_close_policy"] != parent_close.as_str()
                     || (payload["cancellation_policy"] != cancellation.as_str()
-                        && !(retry && payload.get("cancellation_policy").is_none()))
+                        && !(later && payload.get("cancellation_policy").is_none()))
                     || payload.get("child_workflow").is_some()
                 {
                     return Err(mismatch());
@@ -1266,10 +1255,9 @@ where
                     }
                     scheduled = true;
                 } else {
-                    if started_links.contains(&link_id) {
+                    if !started_links.insert(link_id) {
                         return Err(mismatch());
                     }
-                    started_links.push(link_id);
                 }
             } else if DB::number(&event, "sequence")? < request_sequence {
                 resolved_before_request = true;
@@ -1547,8 +1535,8 @@ where
         let Some(request_id) = DB::optional_string(&run, "cancellation_request_command_id")? else {
             return Ok(None);
         };
-        if Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await?==0 {
+        // An update's task doesn't deliver the request (Server #2063).
+        if !Self::turn_open(tx, run_id).await? {
             return Self::create_task(tx,run_id,queue,"workflow",json!({"resume_source_kind":"cancellation_request",
                 "resume_source_id":request_id,"workflow_command_id":request_id})).await.map(Some);
         }
@@ -1644,19 +1632,28 @@ where
                 });
             }
         }
-        let children = Self::query("SELECT * FROM workflow_links WHERE parent_workflow_run_id=$1 OR child_workflow_run_id=$2 ORDER BY id LIMIT 1001")
+        // Parent-child links only: the link between a run and the run it
+        // continued as, or was redriven into, propagates no cancellation
+        // (Server #2088).
+        let links = Self::query("SELECT * FROM workflow_links WHERE link_type='child_workflow' AND (parent_workflow_run_id=$1 OR child_workflow_run_id=$2) ORDER BY id LIMIT 10001")
             .bind(run_id).bind(run_id).fetch_all(&mut *tx).await?;
-        if children.len() > 1000 {
+        if links.len() > 10000 {
             return Err(refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "cancellation_inventory_exceeds_budget",
             ));
         }
+        // A child call has a link per run of the child. The latest stands for
+        // the call.
+        let mut calls = BTreeMap::new();
+        for link in links {
+            let call = (DB::string(&link, "parent_workflow_run_id")?, DB::optional_number(&link, "sequence")?);
+            calls.insert(call, link);
+        }
         let mut unsupported_child = false;
-        for child in children {
-            if DB::string(&child, "parent_workflow_run_id")?
-                == DB::string(&child, "child_workflow_run_id")?
-                || Self::child_link_policies(&mut tx, &child).await?.is_none()
+        for link in calls.values() {
+            if DB::string(link, "parent_workflow_run_id")? == DB::string(link, "child_workflow_run_id")?
+                || Self::child_link_policies(&mut tx, link).await?.is_none()
             {
                 unsupported_child = true;
                 break;
@@ -1729,9 +1726,8 @@ where
         // The unshielded scope subtree is requested in the same transaction;
         // the first request leaves a scope-request task when none is open.
         self.request_scope_descendants(&mut tx, run_id, super::cancellation_scopes::ROOT).await?;
-        let open_tasks = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut *tx).await?;
-        if open_tasks == 0 {
+        // An update's task doesn't deliver the request (Server #2063).
+        if !Self::turn_open(&mut tx, run_id).await? {
             Self::create_task(&mut tx,run_id,&DB::string(&run,"queue")?,"workflow",json!({
                 "resume_source_kind":"cancellation_request","resume_source_id":request_id,"workflow_command_id":request_id})).await?;
         }

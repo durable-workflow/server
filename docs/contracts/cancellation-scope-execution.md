@@ -58,6 +58,12 @@ needs worker protocol 1.20 and a claim from a worker that registered
   where the workflow sees the cancellation. After the delivery, or once the
   cleanup time is over, opening is refused with
   `cancellation_scope_run_not_active`.
+- `cancellation-scopes/checkpoint` and `local-activities/checkpoint` record a
+  task's earlier steps before a scope opens or a local activity starts. While
+  the run's cancellation is requested and not yet delivered, they accept the
+  steps a completion accepts then (Server #2085). Other steps, and after the
+  delivery everything that isn't cleanup, are refused with
+  `cancellation_requested`.
 - `schedule_activity`, `start_timer`, `start_child_workflow`,
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the
@@ -241,6 +247,16 @@ then `deliver` at the same boundary.
 - **Timers** are fenced with `TimerCancelled`
   (`scoped-timer-cancellation/v1`). A timer that has already fired is
   reported with `fenced: false`.
+- **Finished activities.** An activity that completed, failed or timed out
+  before the delivery keeps that outcome and is reported with `fenced:
+  false`.
+- **Members the run already cancelled.** A failed `cancel_remaining` group
+  and a resolved selection cancel activities and timers themselves. Such an
+  `ActivityCancelled` or `TimerCancelled` has no `cancellation_scope` block
+  and no `workflow_command_id`. It is the member's outcome: delivery writes
+  nothing for it, reports it with `fenced: false` and `history_event_id:
+  null`, and counts it as ready. This also holds if it was recorded after
+  the preparation.
 - **Children.** The parent records `ChildCancellationRequested` once per
   child, with no `workflow_command_id` and a `cancellation_scope` block of
   schema `durable-workflow.scoped-child-cancellation/v1` that names the
@@ -252,7 +268,10 @@ then `deliver` at the same boundary.
   - `already_terminal`: the child had closed.
   - `abandoned`: the `abandon` policy. The child keeps running.
 
-  A child that holds a request under another root is refused with
+  A child that a failed `cancel_remaining` group of this run has already
+  asked to cancel keeps that request, with its own root and deadline. The
+  receipt is `accepted` and names that request. A child that holds any other
+  request under another root is refused with
   `cancellation_scope_child_request_refused`, and nothing is written. Once
   the child has closed, the parent records `ChildCancellationResolved` with
   `child_status`, `child_terminal_history_event_id` and
@@ -300,6 +319,46 @@ already cancelled no longer fails a run cancellation.
   that carries its `complete_update` or `fail_update`.
 - Run cancellation keeps its authority over every scope. The run's
   execution and run deadlines cap every scope request.
+
+### A cancelled run that continues as new
+
+A run can be cancelled while a worker runs one of its tasks. If that task ends
+in `continue_as_new`, what counts is whether the workflow has seen the request
+(Server #2088).
+
+- **Not delivered yet:** the run continues, and the new run takes the request
+  along. Its first task already carries `cancellation_request`. This is also so
+  when the task that continues the run carried the request itself.
+- **Delivered:** only cleanup is left, so `continue_as_new` is refused with
+  `422 cancellation_cleanup_command_not_available`. The cleanup belongs to the
+  run that received the cancellation.
+
+The new run has a request of its own with a new `request_id`. It keeps the
+`root_request_id` and the `cleanup_deadline_at` of the first request, and its
+`lineage` lists every run from the first to the current one. The deadline never
+moves, so a workflow that continues as new again and again without a wait still
+ends at that deadline, with `cancellation_cleanup.outcome: "deadline_expired"`.
+
+**For a caller that asked to cancel run A, which continued as run B:**
+
+| The caller reads or asks | Answer |
+| --- | --- |
+| The history of A | `CooperativeCancellationRequested`, then `WorkflowContinuedAsNew`. Its `continued_to_run_id` is B. A is closed as continued and has no `WorkflowCancelled`. |
+| The history of B | `CooperativeCancellationRequested` with A's request as `root_request_id`, then the outcome: `WorkflowCancelled`, or how the workflow ended otherwise. |
+| The debug view of A or B | `cancellation_cascade.runs` lists the whole chain. |
+| Cancel the workflow ID again | `200` with `duplicate: true`, the `run_id` of B, and B's request with the same deadline. |
+| Cancel run A by its run ID again | `409 selected_run_not_current` |
+
+**Children.** A parent's cancellation goes to the current run of its child, also
+when that child continued as new or was retried. The parent records the
+request it made once, in `ChildCancellationRequested`. If the child then
+continues as new, `ChildCancellationResolved` names the same request, although
+the child's last run has one derived from it. A child whose cancellation is
+requested isn't retried when it fails. Activities in its cleanup keep their
+retry policy.
+
+A workflow without a parent has no retry policy, so nothing starts it again
+after its cancellation.
 
 ## Versioning
 

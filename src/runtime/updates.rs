@@ -45,7 +45,7 @@ pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequen
 pub(super) const QUEUED_BEHIND_WAKE: &str = "update_queued_behind_wake";
 /// The wait resolutions other writers recorded after a claim's history cut.
 /// The event types are `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
-const RESOLUTION_AFTER_CUT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type IN ('ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','TimerFired','TimerCancelled','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
+pub(super) const RESOLUTION_AFTER_CUT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type IN ('ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','TimerFired','TimerCancelled','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
 
 /// Server #1875: a signal task's completion refused because a selection
 /// resolved after the history the task was delivered. Its worker applied
@@ -55,7 +55,8 @@ pub(super) const SIGNAL_BEHIND_SELECTION: &str = "signal_queued_behind_selection
 /// cut: a child or child group wins without a workflow task.
 const SELECTION_AFTER_CUT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type='SelectionResolved' ORDER BY sequence";
 
-fn carries_update(payload: &Value) -> bool {
+/// The task runs an update's handler and doesn't advance the workflow.
+pub(super) fn carries_update(payload: &Value) -> bool {
     payload["resume_source_kind"] == "workflow_update"
 }
 
@@ -1732,12 +1733,22 @@ where
     /// update claimed before such a task ran would see a resolved wait that
     /// no workflow task has consumed, and could not apply at an open wait.
     /// A lease without an expiry never fences, as in Server #1282.
-    pub(super) async fn update_waits_behind_wake<'e, E>(executor: E, run_id: &str, task_id: &str) -> Result<bool>
-    where
-        E: Executor<'e, Database = DB>,
-    {
+    ///
+    /// Server #2063: an update also waits from the workflow's first turn
+    /// after the run's cancellation was requested. Cleanup can't complete it,
+    /// and it closes with the run (`docs/contracts/terminal-update-closure.md`).
+    /// Without such a turn, which only an earlier Server leaves out, the
+    /// update's completion creates it (`release_update_behind_cancellation`).
+    pub(super) async fn update_waits_behind_wake(executor: &mut DB::Connection, run_id: &str, task_id: &str) -> Result<bool> {
+        let cancelled = Self::query("SELECT cancellation_requested_at FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL")
+            .bind(run_id).fetch_optional(&mut *executor).await?;
+        if let Some(run) = cancelled
+            && Self::turn_since(&mut *executor, run_id, DB::optional_instant(&run, "cancellation_requested_at")?).await?
+        {
+            return Ok(true);
+        }
         let tasks = Self::query("SELECT status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND id<>$2")
-            .bind(run_id).bind(task_id).fetch_all(executor).await?;
+            .bind(run_id).bind(task_id).fetch_all(&mut *executor).await?;
         for task in &tasks {
             let payload = DB::optional_document_row(task, "payload")?.unwrap_or(Value::Null);
             if carries_update(&payload) {
@@ -1780,6 +1791,49 @@ where
     ) -> Result<Value> {
         Self::release_behind_resolution(tx, run_id, task, attempt, resolved, QUEUED_BEHIND_WAKE,
             "A wait resolved after the history this update task was delivered. The update is delivered again after that resolution.").await
+    }
+
+    /// Server #2063: returns an update task whose completion came after the
+    /// run's cancellation was requested, which no longer accepts one. The
+    /// cancellation gets its turn first. The update is delivered again if the
+    /// workflow hasn't seen the cancellation by then, and closes with the run
+    /// otherwise. `None` when the task or its commands are something else.
+    pub(super) async fn release_update_behind_cancellation(
+        tx: &mut Transaction<'_, DB>,
+        run: &DB::Row,
+        task: &DB::Row,
+        attempt: &Value,
+        commands: &[Value],
+    ) -> Result<Option<Value>> {
+        if Self::cancellation_request(run)?.is_none()
+            || !carries_update(&DB::document_row(task, "payload")?)
+            || !commands.iter().any(|command| matches!(command["type"].as_str(), Some("complete_update" | "fail_update")))
+        {
+            return Ok(None);
+        }
+        let run_id = DB::string(run, "id")?;
+        let requested = Self::query("SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationRequested' ORDER BY sequence DESC LIMIT 1")
+            .bind(&run_id).fetch_optional(&mut **tx).await?;
+        let Some(requested) = requested else { return Ok(None) };
+        let response = Self::release_behind_resolution(tx, &run_id, task, attempt, DB::number(&requested, "sequence")?, QUEUED_BEHIND_WAKE,
+            "The run's cancellation was requested. The workflow sees the cancellation before the update is delivered again.").await?;
+        Self::resume_undelivered_cancellation(tx, &run_id, task, &DB::string(run, "queue")?).await?;
+        Ok(Some(response))
+    }
+
+    /// Returns a task whose commands can't follow the cancellation that was
+    /// requested while the worker ran it.
+    pub(super) async fn release_behind_request(
+        tx: &mut Transaction<'_, DB>, run_id: &str, task: &DB::Row, attempt: &Value, reason: &'static str,
+    ) -> Result<Value> {
+        let mut response = Self::release_behind_resolution(tx, run_id, task, attempt, 0, reason,
+            "The run's cancellation was requested while this task ran. The task is delivered again with the cancellation.").await?;
+        // Every released SDK takes this reason for a claim it no longer holds
+        // and goes on. The refused step's reason stays beside it.
+        response["reason"] = json!("task_not_leased");
+        response["refused_reason"] = json!(reason);
+        response.as_object_mut().map(|fields| fields.shift_remove("resolved_sequence"));
+        Ok(response)
     }
 
     /// Server #1875: returns a signal task whose completion came after a

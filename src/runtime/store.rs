@@ -295,6 +295,9 @@ pub(super) struct Store<DB: Backend> {
     /// Server #1683 (D): open runs' cached summary folds, shared by the
     /// store's namespaces because they share its database.
     pub(super) summary_folds: Arc<super::terminal_summary::SummaryFolds>,
+    /// Server #2063: the maintenance loop's walk over runs that may have
+    /// lost a wake-up, shared by the store's namespaces.
+    pub(super) lost_wakes: Arc<std::sync::Mutex<super::lost_wakes::Sweep>>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -679,6 +682,7 @@ where
             wake: Arc::new(Notify::new()),
             history_wakes: Arc::default(),
             summary_folds: Arc::default(),
+            lost_wakes: Arc::default(),
             run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
                 DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested(),
             )),
@@ -747,6 +751,7 @@ where
             history_wakes: self.history_wakes.clone(),
             run_summaries: self.run_summaries.clone(),
             summary_folds: self.summary_folds.clone(),
+            lost_wakes: self.lost_wakes.clone(),
             namespace: namespace.into(),
             memo_codec: self.memo_codec.clone(),
             memo_size_limit: self.memo_size_limit,
@@ -4809,6 +4814,9 @@ where
             let allow_condition_clock = kind == "workflow" && super::condition_resolution_clock::enabled(
                 &task_payload[super::cooperative::CLAIM_KEY]["capabilities"],
             );
+            if kind == "workflow" && cancellation.is_some() {
+                task_payload[super::cooperative::CLAIM_KEY]["carried_cancellation"] = json!(true);
+            }
             let condition_clock_wait = if allow_condition_clock {
                 let wait = Self::condition_clock_wait_for_claim(tx, &run_id, &task_payload).await?;
                 let claim = &mut task_payload[super::cooperative::CLAIM_KEY];
@@ -5721,6 +5729,56 @@ where
             limits, checkpoint, signal, None, None, false, None).map(|result| result.map(|(_, answer)| answer)))
     }
 
+    /// The checks that put a completed task back behind the run's next turn,
+    /// and the answer for its worker. Nothing of the completion is recorded.
+    ///
+    /// Not an `async fn`, like
+    /// [`complete_or_checkpoint`](Self::complete_or_checkpoint): the
+    /// completion's own poll frame is the largest there is.
+    fn release_behind_turn<'a>(
+        tx: &'a mut Transaction<'_, DB>, run: &'a DB::Row, task: &'a DB::Row, attempt: &'a Value, commands: &'a [Value], deferred: bool,
+    ) -> super::group_commit::BoxedTurn<'a, Option<Value>> {
+        Box::pin(async move {
+            let run_id = DB::string(run, "id")?;
+            let refused = |reason| if deferred { Err(refuse(StatusCode::CONFLICT, reason)) } else { Ok(()) };
+            // Server #1811: an update completed at a wait that resolved after
+            // the history its task was delivered is not recorded. The task
+            // returns to polling, behind the run's pending workflow task, and
+            // its worker applies the update again against the newer history.
+            if commands.iter().any(|command| command["type"] == "complete_update")
+                && let Some(resolved) = Self::update_behind_wake(tx, &run_id, task).await?
+            {
+                refused(super::updates::QUEUED_BEHIND_WAKE)?;
+                return Self::release_update_behind_wake(tx, &run_id, task, attempt, resolved).await.map(Some);
+            }
+            // Server #2063: likewise an update completed after the run's
+            // cancellation was requested.
+            if let Some(response) = Self::release_update_behind_cancellation(tx, run, task, attempt, commands).await? {
+                refused(super::updates::QUEUED_BEHIND_WAKE)?;
+                return Ok(Some(response));
+            }
+            // The cancellation was requested while the worker ran this task,
+            // and a command of it can't follow the request. The worker has
+            // nothing left to do with the task, so it is delivered again at
+            // once, with the request. A claim that carried the request keeps
+            // its lease: its cleanup would write the same command again.
+            if !deferred
+                && Self::cancellation_request(run)?.is_some()
+                && DB::document_row(task, "payload")?[super::cooperative::CLAIM_KEY]["carried_cancellation"].is_null()
+                && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?)
+            {
+                return Self::release_behind_request(tx, &run_id, task, attempt, reason).await.map(Some);
+            }
+            // Server #1875: likewise a signal applied to a selection that
+            // another member won after the history its task was delivered.
+            if let Some(resolved) = Self::signal_behind_selection(tx, &run_id, task).await? {
+                refused(super::updates::SIGNAL_BEHIND_SELECTION)?;
+                return Self::release_signal_behind_selection(tx, &run_id, task, attempt, resolved).await.map(Some);
+            }
+            Ok(None)
+        })
+    }
+
     /// Reuse the ordinary completion validators and mutations while the
     /// caller retains the enclosing atomic transition (Server #1078).
     ///
@@ -6160,28 +6218,7 @@ where
         } else {
             self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"]).await?
         };
-        // Server #1811: an update completed at a wait that resolved after the
-        // history its task was delivered is not recorded. The task returns to
-        // polling, behind the run's pending workflow task, and its worker
-        // applies the update again against the newer history.
-        if commands.iter().any(|command| command["type"] == "complete_update")
-            && let Some(resolved) = Self::update_behind_wake(&mut tx, &run_id, &task).await?
-        {
-            if deferred {
-                return Err(refuse(StatusCode::CONFLICT, super::updates::QUEUED_BEHIND_WAKE));
-            }
-            let response = Self::release_update_behind_wake(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
-            tx.commit().await?;
-            self.wake.notify_waiters();
-            return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
-        }
-        // Server #1875: likewise a signal applied to a selection that another
-        // member won after the history its task was delivered.
-        if let Some(resolved) = Self::signal_behind_selection(&mut tx, &run_id, &task).await? {
-            if deferred {
-                return Err(refuse(StatusCode::CONFLICT, super::updates::SIGNAL_BEHIND_SELECTION));
-            }
-            let response = Self::release_signal_behind_selection(&mut tx, &run_id, &task, &body["workflow_task_attempt"], resolved).await?;
+        if let Some(response) = Self::release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], &commands, deferred).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
@@ -6267,32 +6304,13 @@ where
         // cleanup deadline has passed
         // (Server #1821). Local activities cannot join a cancellation scope,
         // so a scope's cleanup records them at the root, as the engine does.
+        // A request that wasn't delivered moves along when the run continues
+        // as new (Server #2088).
+        let request_moves = Self::request_movable(&mut tx, &run).await?;
         if Self::cancellation_request(&run)?.is_some()
-            && commands.iter().any(|command| {
-                !matches!(
-                    command["type"].as_str(),
-                    Some(
-                        "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
-                            | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
-                            | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
-                    )
-                )
-            })
+            && let Some(reason) = refused_under_request(commands, request_moves)
         {
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "cancellation_cleanup_command_not_available",
-            ));
-        }
-        if Self::cancellation_request(&run)?.is_some()
-            && commands
-                .iter()
-                .any(|command| command.get("parallel_group_path").is_some())
-        {
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "development_selection_cancellation_unqualified",
-            ));
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, reason));
         }
         // `validateCancellationScopeMembership` in the bridge's completion: a
         // prepared scope admits no new member, and an undelivered preparation
@@ -6366,7 +6384,7 @@ where
                 continue;
             } else if command["type"] == "continue_as_new" {
                 sequence += 1;
-                if Self::cancellation_request(&run)?.is_none()
+                if (request_moves || Self::cancellation_request(&run)?.is_none())
                     && Self::deliverable_signal(&mut tx, &run_id, task_payload["workflow_signal_id"].as_str()).await?
                 {
                     Self::mark_run_waiting(&mut tx, &run_id).await?;
@@ -9073,6 +9091,32 @@ fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
         // A receipt written before #1234 holds the whole request.
         (None, Some(request)) => request == body,
         (None, None) => false,
+    }
+}
+
+/// Why a batch holds a command no worker may write once the run holds a
+/// cancellation request (Server #2056). A completion and a checkpoint before
+/// the delivery accept the same commands (Server #2085).
+///
+/// `movable`: the request wasn't delivered yet, so the run may still continue
+/// as new and take the request along (Server #2088).
+pub(super) fn refused_under_request(commands: &[Value], movable: bool) -> Option<&'static str> {
+    let accepted = |command: &Value| {
+        movable && command["type"] == "continue_as_new" || matches!(
+            command["type"].as_str(),
+            Some(
+                "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
+                    | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
+                    | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
+            )
+        )
+    };
+    if !commands.iter().all(accepted) {
+        Some("cancellation_cleanup_command_not_available")
+    } else if commands.iter().any(|command| command.get("parallel_group_path").is_some()) {
+        Some("development_selection_cancellation_unqualified")
+    } else {
+        None
     }
 }
 
