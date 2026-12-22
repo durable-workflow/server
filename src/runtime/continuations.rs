@@ -330,7 +330,7 @@ where
         let current = DB::string(&current, "id")?;
         macro_rules! runs_page {
             ($tail:literal) => {
-                concat!("SELECT r.id,r.workflow_type,r.business_key,r.status,r.run_number,r.queue,r.compatibility,r.started_at,r.closed_at,r.import_source FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE i.id=$1 AND i.namespace=$2 AND r.namespace=$3", $tail)
+                concat!("SELECT r.id,r.workflow_type,r.business_key,r.status,r.run_number,r.queue,r.compatibility,r.started_at,r.closed_at,r.import_source,r.import_id FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE i.id=$1 AND i.namespace=$2 AND r.namespace=$3", $tail)
             };
         }
         let limit = i64::try_from(page.size).unwrap_or(i64::MAX).saturating_add(1);
@@ -381,6 +381,7 @@ where
             if let Some(cleanup) = timeout_cleanup.remove(&run) {
                 entry[super::timeout_cleanup::STARTED_KEY] = cleanup;
             }
+            entry.as_object_mut().expect("run entry").extend(super::workflow_import::provenance::<DB>(&row)?);
             // `formatRunListEntry` leaves a Waterline v1 projection's memo out.
             if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
                 entry.as_object_mut().expect("run entry").remove("memo");

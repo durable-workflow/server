@@ -4,10 +4,11 @@ The standalone server supports importing embedded v2 history through the v2
 history-export bundle:
 
 - Export source: `workflow:v2:history-export`
-- Import CLI: `workflow:v2:history-import {bundle}`
-- Import HTTP: `POST /api/workflows/import/embedded-v2`
-- Discovery: `/api/cluster/info` exposes
-  `embedded_v2_import_contract`
+- Import HTTP: `POST /api/workflows/import/embedded-v2`, with the bundle in
+  `bundle`. Send `dry_run: true` to get the same answer without writing.
+
+The server has no import command and doesn't list this contract in
+`/api/cluster/info`.
 
 Eligibility:
 
@@ -38,6 +39,59 @@ Eligibility:
   scheduled before the import. It refuses such a run with
   `history_events.service_operation_scheduled`. A terminal run imports with
   the event.
+
+Open runs:
+
+A run that is still open must be able to continue on the server. The import
+accepts an open run only in a state that has been shown to finish: tests
+import real Workflow 2.52.0 exports of each accepted state and run them to
+completion. It refuses every other open run, in the dry run and the write
+alike. None of this applies to a closed run.
+
+Accepted states:
+
+- The workflow task is ready: at the start, after an activity completed or
+  failed, or after a timer fired.
+- An activity is scheduled or waiting for a retry. Its schedule-to-start and
+  schedule-to-close timeouts keep counting from the times in the export.
+- A timer is running.
+- The run waits for a signal without a timeout. Updates to such a run work
+  once a worker registers their handlers.
+- An `all()` of activities and timers is running, with any number of them done.
+- The history before that point holds only the events above, applied signals
+  (with or without a timeout) and updates, activity heartbeats, local activities, side effects, version
+  markers, memo and search attribute changes, or a continue-as-new.
+
+Refused states, each with its rule. Let the run finish in the source
+application, then import it.
+
+| Rule | The open run |
+| --- | --- |
+| `open_run.child_workflow` | has started a child workflow, open or closed |
+| `open_run.child_of_parent` | is a child workflow |
+| `open_run.condition_wait` | waits, or has waited, on a condition |
+| `open_run.selection` | uses `select()` |
+| `open_run.nested_group` | has a group inside another group |
+| `open_run.group_member` | has a group with members other than activities and timers |
+| `open_run.signal_not_consumed` | has received a signal its workflow hasn't consumed |
+| `open_run.signal_timeout` | waits for a signal with a timeout, or such a wait timed out |
+| `open_run.update_not_applied` | has accepted an update its workflow hasn't applied |
+| `open_run.timer_cancelled` | has a cancelled timer, other than the timeout of a signal that arrived |
+| `open_run.cancellation_delivered` | is cleaning up after a cancellation |
+| `open_run.workflow_timeout` | has an execution or run timeout |
+| `open_run.message_stream` | reads a message stream |
+| `open_run.compatibility` | is pinned to a worker compatibility marker |
+| `open_run.task_failed` | has a failed task |
+| `open_run.nothing_pending` | has no ready task and waits for no signal |
+| `open_run.history_unproven` | has an event of any other type; the message lists the types |
+
+The import accepts a run with a cancellation it hasn't seen yet and returns the
+warning `open_run.cancellation_requested`. Only a worker that registers the
+`cooperative_cancellation` capability can continue it.
+
+An update on an imported run runs the worker's validator when it has one. If an
+active worker doesn't say which validators it has, the update is refused with
+`update_validator_contract_missing`.
 
 Signing keys:
 
@@ -109,6 +163,9 @@ Rollback and audit:
 - The import writes inside one database transaction.
 - A failed or interrupted import commits no partial rows.
 - Retrying the same bundle is idempotent by `run_id` plus `dedupe_key`.
-- Imported runs carry `import_source=embedded_v2`, `import_id`,
-  `import_dedupe_key`, `import_contract_version`, `imported_at`, and summary
-  `engine_source=embedded_v2_import`.
+- The server stores `import_source=embedded_v2`, `import_id`,
+  `import_dedupe_key`, `import_contract_version` and `imported_at` with each
+  imported run, and `engine_source=embedded_v2_import` in its summary.
+- Describing an imported run, listing workflows and listing a workflow's runs
+  return `engine_source`, `import_source` and `import_id`. Runs the server
+  started itself don't have these fields.

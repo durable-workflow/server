@@ -792,16 +792,30 @@ where
             // a live run's declared update on a durable contract checks its
             // validator declaration before anything is recorded.
             let payload_limit = super::memo_limits::Exceeded::payload(limits.payload_bytes, prepared.frame());
+            let imported = super::workflow_import::imported::<DB>(&run)?;
             if active && declared && approval.is_none()
-                && (protected && payload_limit.is_none() || !protected && super::update_validation::durable_contract(&contract))
+                && (protected && payload_limit.is_none()
+                    || !protected && (imported || super::update_validation::durable_contract(&contract)))
             {
-                let Some(validators) = contract.get("declared_update_validators") else {
-                    let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
-                        "update_validator_contract_missing",
-                        "The durable workflow contract does not state whether this update has a validator.", false, None);
-                    return Ok(UpdateAdmitted::Answer(StatusCode::CONFLICT, validation_response(failure, wait_for, context, name)));
+                // Workflow's contract never says which updates have a
+                // validator, so an imported run asks the workers that serve
+                // it now (Server #2037).
+                let has_validator = match contract.get("declared_update_validators").filter(|validators| !imported || validators.is_array()) {
+                    Some(validators) => Ok(super::query_route::strings(validators).iter().any(|validator| validator == name)),
+                    None if imported => {
+                        self.worker_declares_validator(&mut **tx, &run, name).await?
+                    }
+                    None => Err(("update_validator_contract_missing",
+                        "The durable workflow contract does not state whether this update has a validator.", false)),
                 };
-                let has_validator = super::query_route::strings(validators).iter().any(|validator| validator == name);
+                let has_validator = match has_validator {
+                    Ok(has_validator) => has_validator,
+                    Err((reason, message, retryable)) => {
+                        let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
+                            reason, message, retryable, None);
+                        return Ok(UpdateAdmitted::Answer(StatusCode::CONFLICT, validation_response(failure, wait_for, context, name)));
+                    }
+                };
                 if protected || has_validator {
                     if let Some(values) = prepared.plain_values() {
                         match validate_arguments(&contract, "declared_update_contracts", name, values,
@@ -828,7 +842,7 @@ where
                     return Ok(UpdateAdmitted::Validate(ValidationNeeded {
                         queue: DB::optional_string(&run, "queue")?.filter(|queue| !queue.trim().is_empty()),
                         compatibility: DB::optional_string(&run, "compatibility")?.filter(|build| !build.is_empty()),
-                        fingerprint: super::query_route::trimmed(contract["workflow_definition_fingerprint"].as_str()).map(str::to_owned),
+                        fingerprint: super::definition_routing::worker_fingerprint(&contract).map(str::to_owned),
                         workflow_type: DB::string(&run, "workflow_type")?,
                         run_id,
                     }));

@@ -2077,7 +2077,7 @@ where
                 workflow_type: DB::string(&run, "workflow_type")?,
                 task_queue: DB::string(&run, "queue")?,
                 compatibility: DB::optional_string(&run, "compatibility")?.filter(|id| !id.is_empty()),
-                fingerprint: contract["workflow_definition_fingerprint"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
+                fingerprint: super::definition_routing::worker_fingerprint(&contract).map(str::to_owned),
                 contract: parameters.clone(),
             };
             match verified {
@@ -7175,7 +7175,7 @@ where
         super::activity_deadlines::fence::<DB>(&activity)?;
         let mut v2_decline = None;
         let prefix_holds = match prefix {
-            Some(super::continuation::Prefix::V1(through, last_event_id)) => Some(DB::optional_document_row(&activity, "parallel_group_path")?.is_none()
+            Some(super::continuation::Prefix::V1(through, last_event_id)) => Some(super::selections::stored_path::<DB>(&activity)?.is_none()
                 && Self::continuation_prefix_holds(tx, &run_id, through, last_event_id).await?),
             Some(super::continuation::Prefix::V2(request)) => {
                 let decline = self.continuation_v2_decline(tx, task, &run, &activity, request).await?;

@@ -58,6 +58,27 @@ pub(super) const PORTABLE_ENGINE_SOURCE: &str = "history_v3_import";
 const REPORT_SCHEMA: &str = "durable-workflow.v2.embedded-v2-import.report";
 const SOURCE_RUNTIME: &str = "embedded";
 
+/// Whether a run row came from a Workflow export.
+pub(super) fn imported<DB: super::backend::Backend>(run: &DB::Row) -> Result<bool> {
+    Ok(DB::optional_string(run, "import_source")?.as_deref() == Some(IMPORT_SOURCE))
+}
+
+/// The fields a run view adds for an imported run: where the run came from
+/// and the import that wrote it. A run started here has none of them.
+pub(super) fn provenance<DB: super::backend::Backend>(run: &DB::Row) -> Result<Map<String, Value>> {
+    let source = DB::optional_string(run, "import_source")?;
+    let engine = match source.as_deref() {
+        Some(IMPORT_SOURCE) => ENGINE_SOURCE,
+        Some(PORTABLE_IMPORT_SOURCE) => PORTABLE_ENGINE_SOURCE,
+        _ => return Ok(Map::new()),
+    };
+    Ok(Map::from_iter([
+        ("engine_source".into(), json!(engine)),
+        ("import_source".into(), json!(source)),
+        ("import_id".into(), json!(DB::optional_string(run, "import_id")?)),
+    ]))
+}
+
 fn import_source(revision: Revision) -> &'static str {
     match revision {
         Revision::Legacy => IMPORT_SOURCE,
@@ -390,7 +411,7 @@ impl Eligibility {
     }
 }
 
-fn finding(rule: &str, message: &str) -> Value {
+pub(super) fn finding(rule: &str, message: &str) -> Value {
     json!({"rule": rule, "message": message})
 }
 
@@ -439,6 +460,9 @@ fn eligibility(bundle: &PhpArray, integrity: &str, signature_verified: bool, sum
     if revision == Revision::Legacy {
         reject_unsupported_event_types(&root, &mut errors);
         reject_scheduled_service_operations(&root, summary, &mut errors);
+        if !summary.terminal() {
+            super::workflow_import_shapes::check(&root, text(summary.get("compatibility")), &mut errors, &mut warnings);
+        }
     }
     if revision == Revision::Legacy && list(bundle.get("history_events")).iter().any(|event| {
         matches!(event.at(&["payload", "staged_workflow_patch"]), Some(Php::Bool(true)))
@@ -2033,6 +2057,16 @@ store_methods! {
             .bind(DB::bind_time(started.unwrap_or(imported).wall)).bind(DB::bind_time(progress.unwrap_or(imported).wall))
             .execute(&mut **tx).await.map_err(db)?;
         rows[row("workflow_runs")] += 1;
+        // An open run's cancellation is pending until a worker takes it.
+        if plan.revision == Revision::Legacy && !summary.terminal()
+            && let Some(request) = events.iter().find(|event| text(event.get("type")) == Some("CooperativeCancellationRequested"))
+        {
+            let requested = time(request.at(&["payload", "cancellation", "requested_at"]))?;
+            let deadline = time(request.at(&["payload", "cleanup_deadline_at"]))?;
+            Self::query("UPDATE workflow_runs SET cancellation_request_command_id=$1,cancellation_requested_at=$2,cancellation_deadline_at=$3 WHERE id=$4")
+                .bind(text(request.at(&["payload", "workflow_command_id"]))).bind(DB::optional_time(wall(requested)))
+                .bind(DB::optional_time(wall(deadline))).bind(run_id).execute(&mut **tx).await.map_err(db)?;
+        }
 
         // The run becomes current when it says so, or when it closes an
         // instance with no current run.
@@ -2199,7 +2233,22 @@ store_methods! {
             let result = payload_row_value(activity.get("result"))?;
             let row_created = created.unwrap_or_else(stamp_now);
             let row_updated = closed.or(created).unwrap_or_else(stamp_now);
-            Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_class,activity_type,status,payload_codec,arguments,result,exception,connection,queue,attempt_count,current_attempt_id,retry_policy,parallel_group_path,started_at,closed_at,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)")
+            // The export holds a pending activity's timeouts, not the
+            // deadlines Workflow derived from them: to start, from when the
+            // attempt became available; to close, from when it was scheduled.
+            let deadline = |field: &str, from: DateTime<Utc>| {
+                int(activity.at(&["retry_policy", field])).filter(|seconds| status == "pending" && *seconds > 0)
+                    .and_then(chrono::Duration::try_seconds).and_then(|timeout| from.checked_add_signed(timeout))
+            };
+            let mut available = row_created;
+            for task in list(bundle.get("tasks")) {
+                if text(task.at(&["payload", "activity_execution_id"])) == Some(activity_id) && text(task.get("status")) == Some("ready") {
+                    available = time(task.get("available_at"))?.unwrap_or(available);
+                }
+            }
+            let start_by = deadline("schedule_to_start_timeout", available.utc);
+            let close_by = deadline("schedule_to_close_timeout", row_created.utc);
+            Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_class,activity_type,status,payload_codec,arguments,result,exception,connection,queue,attempt_count,current_attempt_id,retry_policy,parallel_group_path,started_at,closed_at,last_heartbeat_at,created_at,updated_at,schedule_deadline_at,schedule_to_close_deadline_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)")
                 .bind(activity_id).bind(run_id).bind(int(activity.get("sequence")).unwrap_or(0)).bind(class).bind(kind).bind(status)
                 .bind(text(activity.get("payload_codec")).unwrap_or(payload_codec.as_str())).bind(arguments.as_deref()).bind(result.as_deref())
                 .bind(text(activity.get("exception"))).bind(text(activity.get("connection"))).bind(text(activity.get("queue")))
@@ -2208,6 +2257,7 @@ store_methods! {
                 .bind(DB::document(&document_or_empty(activity.get("parallel_group_path"))))
                 .bind(DB::optional_time(wall(started))).bind(DB::optional_time(wall(closed))).bind(DB::optional_time(wall(heartbeat)))
                 .bind(DB::bind_time(row_created.wall)).bind(DB::bind_time(row_updated.wall))
+                .bind(DB::optional_time(start_by)).bind(DB::optional_time(close_by))
                 .execute(&mut **tx).await.map_err(db)?;
             rows[row("activity_executions")] += 1;
         }

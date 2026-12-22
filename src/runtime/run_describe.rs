@@ -375,6 +375,7 @@ where
             fields.insert("continued_from_run_id".into(), started["continued_from_run_id"].clone());
         }
         fields.extend(compatibility);
+        fields.extend(super::workflow_import::provenance::<DB>(run)?);
         // `ServerWorkflowControlPlane::withDefinitionRouting`.
         // A Waterline v1 projection has no standalone routing, and may have
         // no task queue at all.

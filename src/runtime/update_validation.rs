@@ -289,6 +289,34 @@ impl Registration {
     }
 }
 
+/// What the workers that serve `workflow_type` state about a validator for
+/// update `name`: declared, absent, or the refusal when they don't say.
+fn validator_declared(workers: &[Registration], workflow_type: &str, name: &str)
+    -> std::result::Result<bool, (&'static str, &'static str, bool)>
+{
+    let contracts: Vec<_> = workers.iter()
+        .filter(|worker| worker.workflow_types.iter().any(|kind| kind == workflow_type))
+        .map(|worker| &worker.contracts[workflow_type])
+        .collect();
+    let lists = |contract: &Value, field: &str| string_list(&contract[field]).iter().any(|entry| entry == name);
+    if contracts.iter().any(|contract| lists(contract, CONTRACT_FIELD)) {
+        return Ok(true);
+    }
+    // A worker without a contract, or whose contract has the update but no
+    // list of validators, may hold a validator the Server can't see.
+    if contracts.iter().any(|contract| !contract["updates"].is_array()
+        || lists(contract, "updates") && !contract[CONTRACT_FIELD].is_array())
+    {
+        return Err(("update_validator_contract_missing",
+            "A worker that serves this imported run does not state whether the update has a validator, so the Server can't apply it safely. Use an SDK release that declares update validators on every worker for this workflow type.", true));
+    }
+    if !contracts.iter().any(|contract| lists(contract, "updates")) {
+        return Err(("update_validator_worker_incompatible",
+            "No active worker for this imported run declares the update. Register its handler, then retry.", true));
+    }
+    Ok(false)
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -331,6 +359,38 @@ where
             Some(row) => self.registration(&row)?.capable,
             None => false,
         })
+    }
+
+    /// Whether update `name` has a validator, as the live workers that serve
+    /// `run` declare it. One worker that declares a validator is enough. No
+    /// validator is an answer only when every worker that serves the run
+    /// states its validators, so an update never skips one silently. Without
+    /// an answer: the reason, the message and whether a retry may help
+    /// (Server #2037).
+    pub(super) async fn worker_declares_validator(
+        &self, connection: &mut DB::Connection, run: &DB::Row, name: &str,
+    ) -> Result<std::result::Result<bool, (&'static str, &'static str, bool)>> {
+        let queue = DB::optional_string(run, "queue")?.filter(|queue| !queue.trim().is_empty());
+        let workflow_type = DB::string(run, "workflow_type")?;
+        let compatibility = DB::optional_string(run, "compatibility")?.filter(|build| !build.is_empty());
+        let rows = Self::query("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active'")
+            .bind(self.namespace.as_ref())
+            .bind(queue.as_deref().unwrap_or("default"))
+            .fetch_all(&mut *connection)
+            .await?;
+        let mut workers = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let worker = self.registration(row)?;
+            if worker.fresh {
+                workers.push(worker);
+            }
+        }
+        if workers.is_empty() {
+            return Ok(Err(("update_validator_worker_unavailable",
+                "No active worker is registered for this imported run, so the Server can't tell whether the update has a validator. Retry after a worker registers.", true)));
+        }
+        workers.retain(|worker| compatibility.is_none() || worker.build_id == compatibility);
+        Ok(validator_declared(&workers, &workflow_type, name))
     }
 
     /// `route`: the first missing link between the queue's workers and this
@@ -937,7 +997,7 @@ where
         let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue, super::WORKER_PROTOCOL_VERSION).await? else {
             return Ok(None);
         };
-        Self::update_validation_payload_in(tx, &claim.task_id, claim.attempt, self.workflow_turn_mode.negotiates()).await.map(Some)
+        self.update_validation_payload_in(tx, &claim.task_id, claim.attempt, self.workflow_turn_mode.negotiates()).await.map(Some)
     }
 
     #[cfg(test)]
@@ -1035,15 +1095,15 @@ where
         let projected = self.workflow_turn_mode.negotiates();
         if projected {
             let mut tx = self.begin_repeatable_read().await?;
-            let task = Self::update_validation_payload_in(&mut tx, task_id, attempt, projected).await?;
+            let task = self.update_validation_payload_in(&mut tx, task_id, attempt, projected).await?;
             tx.commit().await?;
             return Ok(task);
         }
-        Self::update_validation_payload_in(&mut *self.pool.acquire().await?, task_id, attempt, projected).await
+        self.update_validation_payload_in(&mut *self.pool.acquire().await?, task_id, attempt, projected).await
     }
 
     async fn update_validation_payload_in(
-        connection: &mut DB::Connection, task_id: &str, attempt: i64, projected: bool,
+        &self, connection: &mut DB::Connection, task_id: &str, attempt: i64, projected: bool,
     ) -> Result<Value> {
         let task = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1")
             .bind(task_id)
@@ -1121,8 +1181,20 @@ where
             let name = DB::string(&task, "update_name")?;
             let parameters = contract["declared_update_contracts"].as_array()
                 .and_then(|contracts| contracts.iter().find(|entry| entry["name"] == name));
-            payload["protected_update"] = json!({"contract":parameters,
-                "require_validator":string_list(&contract["declared_update_validators"]).iter().any(|validator| validator == &name)});
+            // An imported run's contract names no validators. The workers do,
+            // and one that disagrees with the answer refuses the task.
+            let require_validator = match contract["declared_update_validators"].as_array() {
+                Some(_) => string_list(&contract["declared_update_validators"]).iter().any(|validator| validator == &name),
+                None => match Self::query("SELECT queue,workflow_type,compatibility,import_source FROM workflow_runs WHERE id=$1")
+                    .bind(&run_id).fetch_optional(&mut *connection).await?
+                {
+                    Some(run) if super::workflow_import::imported::<DB>(&run)? => {
+                        self.worker_declares_validator(&mut *connection, &run, &name).await?.unwrap_or(true)
+                    }
+                    _ => false,
+                },
+            };
+            payload["protected_update"] = json!({"contract":parameters,"require_validator":require_validator});
             payload["namespace"] = json!(DB::string(&task, "namespace")?);
         }
         let fields = json!({"task_kind":"update_validation","update_validation_task_id":task_id,"update_id":task_id,
@@ -1887,6 +1959,34 @@ mod tests {
         assert!(failed.get("update_status").is_none());
         assert_eq!(failed["outcome"], "update_validation_failed");
         assert_eq!(failed["approved"], false);
+    }
+
+    #[test]
+    fn an_update_skips_validation_only_when_every_worker_states_its_validators() {
+        let worker = |contract: Value| Registration {
+            worker_id: "w".into(), fresh: true, capable: true, protected: false, protected_signals: false,
+            workflow_types: vec!["t".into()], contracts: json!({"t":contract}), build_id: None, fingerprints: Value::Null,
+        };
+        let ask = |contracts: &[Value]| {
+            let workers: Vec<_> = contracts.iter().cloned().map(worker).collect();
+            validator_declared(&workers, "t", "release").map_err(|(reason, ..)| reason)
+        };
+        let validated = json!({"updates":["release"],"update_validators":["release"]});
+        let plain = json!({"updates":["release"],"update_validators":[]});
+        let silent = json!({"updates":["release"]});
+        let other = json!({"updates":["other"]});
+        assert_eq!(ask(&[validated.clone()]), Ok(true));
+        assert_eq!(ask(&[plain.clone()]), Ok(false));
+        assert_eq!(ask(&[plain.clone(), other.clone()]), Ok(false));
+        // One worker with the validator decides, whatever its peers say.
+        assert_eq!(ask(&[plain.clone(), silent.clone(), validated]), Ok(true));
+        // A worker that does not say leaves no answer, even beside one that does.
+        for unknown in [silent, Value::Null, json!({}), json!({"updates":["release"],"update_validators":null})] {
+            assert_eq!(ask(&[unknown.clone()]), Err("update_validator_contract_missing"));
+            assert_eq!(ask(&[plain.clone(), unknown]), Err("update_validator_contract_missing"));
+        }
+        assert_eq!(ask(&[other]), Err("update_validator_worker_incompatible"));
+        assert_eq!(ask(&[]), Err("update_validator_worker_incompatible"));
     }
 
     #[test]

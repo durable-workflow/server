@@ -307,6 +307,8 @@ async fn successor_resolution_prefers_a_live_run_then_run_order_over_row_order()
 /// and an explicit query refusal while none is active. Present evidence,
 /// including null or an unknown schema, needs a worker that interprets its
 /// replay semantics. A history with an absent carrier retains legacy routing.
+/// The import refuses an open run with a condition wait (Server #2037), so the
+/// events take their types after it, as in a run imported before that.
 #[tokio::test]
 async fn live_import_routes_a_recorded_condition_clock_to_a_capable_replayer() {
     for clock in [
@@ -331,7 +333,7 @@ async fn route_imported_condition_clock(clock: Option<Value>) {
         let wait = fresh_id();
         let events = document["history_events"].as_array_mut().unwrap();
         events.push(json!({
-            "id":fresh_id(), "sequence":3, "type":"ConditionWaitOpened",
+            "id":fresh_id(), "sequence":3, "type":"SideEffectRecorded",
             "recorded_at":CREATED_AT, "workflow_task_id":null, "workflow_command_id":null,
             "payload":{"condition_wait_id":wait, "sequence":1},
         }));
@@ -340,7 +342,7 @@ async fn route_imported_condition_clock(clock: Option<Value>) {
             satisfied[CLOCK] = clock.clone();
         }
         events.push(json!({
-            "id":fresh_id(), "sequence":4, "type":"ConditionWaitSatisfied",
+            "id":fresh_id(), "sequence":4, "type":"SideEffectRecorded",
             "recorded_at":RECORDED_AT, "workflow_task_id":null, "workflow_command_id":null,
             "payload":satisfied,
         }));
@@ -348,6 +350,12 @@ async fn route_imported_condition_clock(clock: Option<Value>) {
         document["workflow"]["last_progress_at"] = json!(RECORDED_AT);
     });
     let run = imported(&app, &document).await;
+    for (sql, kind) in [
+        ("UPDATE workflow_history_events SET event_type=$1 WHERE workflow_run_id=$2 AND sequence=3", "ConditionWaitOpened"),
+        ("UPDATE workflow_history_events SET event_type=$1 WHERE workflow_run_id=$2 AND sequence=4", "ConditionWaitSatisfied"),
+    ] {
+        assert_eq!(database.forge(sql, &[kind, &run]).await, 1);
+    }
 
     let register = async |worker: &str, flags: Value| {
         let (status, result) = request(&app, "POST", "/api/worker/register", json!({
