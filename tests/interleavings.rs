@@ -236,20 +236,33 @@ fn a_prefix_that_replays_differently_is_reported() {
     assert_eq!(failure.invariant, explore::REPLAYED, "{}", failure.message);
 }
 
-/// The nightly run splits the scenarios over jobs: together they run all.
+/// The nightly run splits the scenarios over jobs: together they run all, and
+/// of a scenario with two jobs, one runs the search and one the walks.
 #[test]
 fn the_nightly_jobs_cover_every_scenario() {
     let workflow = include_str!("../.github/workflows/interleavings-nightly.yml");
-    let mut sharded = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-    let mut database = "";
+    let mut sharded = std::collections::BTreeMap::<&str, Vec<(&str, &str)>>::new();
+    // Each job: its database, its scenarios and the half it leaves out.
+    let mut jobs: Vec<(&str, &str, [bool; 2])> = Vec::new();
     for line in workflow.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix("- database: ") {
-            database = name;
-        } else if let Some(names) = line.strip_prefix("scenarios: ") {
-            sharded.entry(database).or_default().extend(names.split(','));
+            jobs.push((name, "", [true; 2]));
+        } else if let Some(job) = jobs.last_mut() {
+            match line {
+                "states: \"0\"" => job.2[0] = false,
+                "walks: \"0\"" => job.2[1] = false,
+                _ => job.1 = line.strip_prefix("scenarios: ").unwrap_or(job.1),
+            }
         }
     }
-    let mut every: Vec<&str> = scenarios::SCENARIOS.iter().map(|scenario| scenario.name).collect();
+    for (database, names, [search, walks]) in jobs {
+        for name in names.split(',') {
+            let halves = [(search, "search"), (walks, "walks")].into_iter().filter(|(runs, _)| *runs);
+            sharded.entry(database).or_default().extend(halves.map(|(_, half)| (name, half)));
+        }
+    }
+    let mut every: Vec<(&str, &str)> =
+        scenarios::SCENARIOS.iter().flat_map(|scenario| [(scenario.name, "search"), (scenario.name, "walks")]).collect();
     every.sort_unstable();
     for database in ["sqlite", "postgres", "mysql"] {
         let mut names = sharded.remove(database).unwrap_or_default();
