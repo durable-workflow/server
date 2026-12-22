@@ -174,10 +174,10 @@ pub(super) fn interrupted_repair_ddl(installed: &[String]) -> Vec<String> {
     statements
 }
 
-/// Every trigger installed in this database, by name.
+/// Every trigger of this database whose definition the user may see, by name.
 pub(super) async fn installed_triggers(connection: &mut MySqlConnection) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() AND ACTION_STATEMENT IS NOT NULL
          ORDER BY TRIGGER_NAME LIMIT 64")
         .fetch_all(connection).await?)
 }
@@ -195,7 +195,7 @@ pub(super) async fn repair_state_valid(connection: &mut MySqlConnection, shadows
     type Row = (String, String, String, String, String, i64, String, i64);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORIENTATION,
-         CAST(ACTION_ORDER AS SIGNED),ACTION_STATEMENT,CAST(BINARY DEFINER=BINARY CURRENT_USER() AS SIGNED)
+         CAST(ACTION_ORDER AS SIGNED),COALESCE(ACTION_STATEMENT,''),COALESCE(CAST(BINARY DEFINER=BINARY CURRENT_USER() AS SIGNED),0)
          FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 64")
         .fetch_all(&mut *connection).await?;
     let mut matched = 0;
@@ -344,11 +344,12 @@ fn matches_triggers(rows: &[Trigger]) -> Option<u32> {
 
 /// What [`epoch`] needs of each trigger in this database. `created` doesn't
 /// depend on the session's time zone, and `age` comes from the database's own
-/// clock. A user without the `TRIGGER` privilege gets no rows.
+/// clock. A user without the `TRIGGER` right gets no rows. MariaDB would list
+/// the triggers, without their bodies.
 pub(in crate::runtime) const EPOCH_SQL: &str = "SELECT TRIGGER_NAME AS name,EVENT_OBJECT_TABLE AS watched,EVENT_MANIPULATION AS event,ACTION_TIMING AS timing,
     ACTION_ORIENTATION AS orientation,CAST(ACTION_ORDER AS SIGNED) AS position,SHA2(TRIM(TRAILING ';' FROM TRIM(ACTION_STATEMENT)),256) AS body,
     CAST(UNIX_TIMESTAMP(CREATED) AS CHAR) AS created,CAST(COALESCE(TIMESTAMPDIFF(SECOND,CREATED,NOW()),0) AS SIGNED) AS age
-    FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 28";
+    FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() AND ACTION_STATEMENT IS NOT NULL ORDER BY TRIGGER_NAME LIMIT 28";
 
 /// One row of [`EPOCH_SQL`].
 pub(in crate::runtime) struct Installed {
@@ -404,10 +405,12 @@ pub(super) async fn direct(
     // the rows TRIGGER_SCHEMA=DATABASE() did. MariaDB looks up only
     // EVENT_OBJECT_SCHEMA; filtering on TRIGGER_SCHEMA read every database's
     // tables and waited behind other databases' DDL (Server #1204).
+    // Without the TRIGGER right, MySQL lists no trigger, and MariaDB lists it
+    // with neither body nor definer: a mismatch here, which the view settles.
     let triggers: Vec<Trigger> = sqlx::query_as(
         "SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORIENTATION,
-         CAST(ACTION_ORDER AS SIGNED), SHA2(TRIM(TRAILING ';' FROM TRIM(ACTION_STATEMENT)),256),
-         CAST(BINARY DEFINER=BINARY COALESCE(?,CURRENT_USER()) AS SIGNED)
+         CAST(ACTION_ORDER AS SIGNED), COALESCE(SHA2(TRIM(TRAILING ';' FROM TRIM(ACTION_STATEMENT)),256),''),
+         COALESCE(CAST(BINARY DEFINER=BINARY COALESCE(?,CURRENT_USER()) AS SIGNED),0)
          FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 28")
         .bind(observer_definer)
         .fetch_all(&mut *connection).await?;

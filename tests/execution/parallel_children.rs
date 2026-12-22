@@ -787,7 +787,7 @@ async fn child_groups_finish_right_without_the_checkpoint_triggers() {
 }
 
 /// Server #2105: the Server starts as a database user that may create tables
-/// but no triggers or functions, also when another user has added them.
+/// but no triggers or functions, even when another user has added them.
 #[tokio::test]
 async fn the_server_starts_without_the_right_to_create_triggers() {
     let database = TestDatabase::new().await;
