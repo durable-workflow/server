@@ -3367,6 +3367,13 @@ mod tests {
             MySql::drop_database(&self.url).await.unwrap();
         }
     }
+    /// The statement for a trigger of the same name, table and event that does nothing.
+    async fn other_trigger_body(connection: &mut MySqlConnection, name: &str) -> String {
+        let (timing, event, table): (String, String, String) = sqlx::query_as(
+            "SELECT ACTION_TIMING,EVENT_MANIPULATION,EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND TRIGGER_NAME=?")
+            .bind(name).fetch_one(connection).await.unwrap();
+        format!("CREATE TRIGGER {name} {timing} {event} ON {table} FOR EACH ROW SET @dw_other_trigger=1")
+    }
     fn refused(result: Result<MySqlStorage>, expected: &str) {
         match result {
             Err(super::super::RuntimeError::Refused { reason, .. }) => assert_eq!(reason, expected),
@@ -4150,7 +4157,13 @@ mod tests {
                     .is_err()
             );
             read.close().await.unwrap();
-            admin.execute("DROP TRIGGER dw_child_summary_history_update").await.unwrap();
+            // The database works without a trigger, but not with another one
+            // in its place (Server #2105).
+            let trigger = "dw_child_summary_history_update";
+            let other = other_trigger_body(&mut admin, trigger).await;
+            admin.execute(AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).await.unwrap();
+            MySqlStorage::check(reader.clone()).await.unwrap();
+            admin.execute(AssertSqlSafe(other)).await.unwrap();
             let changed = MySqlStorage::check(reader).await.unwrap_err();
             assert!(matches!(changed, super::super::RuntimeError::Refused {
                 reason: "native_schema_catalog_mismatch", ..
@@ -5781,8 +5794,16 @@ mod tests {
         let mut connection = db.connection().await;
         assert_eq!(terminated_code(&mut connection).await.0, 0);
         assert_compiled_trigger_bodies(&mut connection).await;
-        // Any other trigger change is still refused, never repaired.
-        connection.execute(AssertSqlSafe(format!("DROP TRIGGER {}", checkpoint_catalog::trigger_bodies()[3].0))).await.unwrap();
+        // A missing trigger is added again (Server #2105). Another one in its
+        // place is still refused, never repaired.
+        let trigger = checkpoint_catalog::trigger_bodies()[3].0.clone();
+        let other = other_trigger_body(&mut connection, &trigger).await;
+        connection.execute(AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).await.unwrap();
+        MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
+        assert_compiled_trigger_bodies(&mut connection).await;
+        assert_eq!(fire_checkpoint_triggers(&mut connection).await, total);
+        connection.execute(AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).await.unwrap();
+        connection.execute(AssertSqlSafe(other)).await.unwrap();
         connection.close().await.unwrap();
         refused(MySqlStorage::open(db.options.clone()).await, "native_schema_catalog_mismatch");
         db.remove().await;
