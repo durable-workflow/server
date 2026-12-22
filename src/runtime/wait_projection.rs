@@ -395,8 +395,12 @@ where
             };
             let name = super::text(payload, "signal_name")?;
             let command_id = super::text(payload, "workflow_command_id")?;
-            let command = Self::query("SELECT command_sequence,status,outcome FROM workflow_commands WHERE id=$1 AND workflow_run_id=$2")
-                .bind(command_id).bind(run_id).fetch_one(&mut **tx).await?;
+            // A signal a redrive reuses was sent to an earlier run.
+            let command = if payload.get("reused_from_run_id").is_some() {
+                Self::query("SELECT command_sequence,status,outcome FROM workflow_commands WHERE id=$1 AND workflow_instance_id=(SELECT workflow_instance_id FROM workflow_runs WHERE id=$2)")
+            } else {
+                Self::query("SELECT command_sequence,status,outcome FROM workflow_commands WHERE id=$1 AND workflow_run_id=$2")
+            }.bind(command_id).bind(run_id).fetch_one(&mut **tx).await?;
             let outcome = DB::optional_string(&command, "outcome")?;
             // A buffered receipt can precede the opening event. Application then
             // resolves that authored wait. Neither event creates a missing row.

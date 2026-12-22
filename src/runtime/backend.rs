@@ -216,17 +216,20 @@ where
         })
 }
 
+// The external results only history holds: side effects, child results and,
+// in a run a redrive started, the activity results it reuses, which have no
+// `activity_executions` row there.
 macro_rules! history_payload_references {
     ($reference:literal, $column:literal) => {
         concat!("SELECT h.payload FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
-            $column, "=$1 AND h.event_type IN ('SideEffectRecorded','ChildRunCompleted') AND ", $reference, " IS NOT NULL")
+            $column, "=$1 AND (h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ", $reference, " IS NOT NULL")
     };
 }
 
 macro_rules! retained_history_payload {
     ($reference:literal, $column:literal) => {
         concat!("SELECT COUNT(*) FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
-            $column, "<>$1 AND r.details_pruned_at IS NULL AND h.event_type IN ('SideEffectRecorded','ChildRunCompleted') AND ", $reference, "=$2")
+            $column, "<>$1 AND r.details_pruned_at IS NULL AND (h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ", $reference, "=$2")
     };
 }
 

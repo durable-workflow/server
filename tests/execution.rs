@@ -322,6 +322,8 @@ mod standalone_activities;
 mod archive;
 #[path = "execution/redrive.rs"]
 mod redrive;
+#[path = "execution/redrive_records.rs"]
+mod redrive_records;
 #[path = "execution/build_pins.rs"]
 mod build_pins;
 #[path = "execution/deployments.rs"]

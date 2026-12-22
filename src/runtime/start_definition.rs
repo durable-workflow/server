@@ -14,6 +14,20 @@ pub(super) struct CohortWorker {
     pub(super) workflow_types: Value,
     pub(super) fingerprints: Value,
     pub(super) heartbeated: bool,
+    pub(super) runtime: Option<String>,
+}
+
+/// The SDKs that replay a copied local activity or parallel group (Server
+/// #2012). The Go SDK expects every copied activity to be one completion
+/// outside any group.
+const COPIED_RECORD_RUNTIMES: [&str; 4] = ["php", "python", "rust", "typescript"];
+
+/// Whether every worker in the cohort that supports the type replays those
+/// copied steps. True when none is registered: the caller decides whether the
+/// run has a worker at all.
+pub(super) fn replays_copied_records(workers: &[CohortWorker], workflow_type: &str, cohort: &Cohort) -> bool {
+    workers.iter().filter(|worker| worker.supports(workflow_type.trim()) && cohort.admits(worker.build()))
+        .all(|worker| worker.runtime.as_deref().is_some_and(|runtime| COPIED_RECORD_RUNTIMES.contains(&runtime)))
 }
 
 #[derive(Debug, PartialEq)]
@@ -123,7 +137,7 @@ mod tests {
     use serde_json::json;
 
     fn worker(build: Option<&str>, types: Value, fingerprints: Value) -> CohortWorker {
-        CohortWorker { build_id: build.map(str::to_owned), workflow_types: types, fingerprints, heartbeated: true }
+        CohortWorker { build_id: build.map(str::to_owned), workflow_types: types, fingerprints, heartbeated: true, runtime: None }
     }
 
     #[test]

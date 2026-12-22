@@ -1,8 +1,8 @@
 //! Failed-run redrive follows Core's `DefaultWorkflowControlPlane::redrive`
 //! and `FailedRunRedriveEligibility` (Workflow 2.33.0; the plan itself is
 //! `redrive_plan`): a failed run continues in a new run whose history reuses
-//! completed activities, side effects, version markers and fired plain
-//! timers before the failed step. The workflow resumes at that step.
+//! the steps recorded before the failed step. The workflow resumes at that
+//! step.
 use super::laravel_rules::{self, Rule};
 use super::redrive_plan::{self, Event, Plan, SourceRun};
 use super::workflow_turn_import::{Application, Projection, StagedMarker, Turn};
@@ -58,6 +58,20 @@ fn decodes(codec: &str, blob: &str) -> bool {
     crate::codec::ValueCodec::new().is_ok_and(|codec| codec.decode(blob).is_ok())
 }
 
+/// Replaces each id that is a whole string value.
+fn renamed(value: &mut Value, ids: &BTreeMap<String, String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(new) = ids.get(text.as_str()) {
+                new.clone_into(text);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| renamed(item, ids)),
+        Value::Object(fields) => fields.values_mut().for_each(|item| renamed(item, ids)),
+        _ => {}
+    }
+}
+
 /// PHP's answer for a redrive that was not accepted.
 fn rejected(workflow_id: &str, source: &str, reason: &str, status: StatusCode) -> (StatusCode, Value) {
     (status, json!({"workflow_run_id":null,"continued_from_run_id":source,"resume_step_sequence":null,"task_id":null,
@@ -111,7 +125,7 @@ where
         let payload_codec = DB::optional_string(source, "payload_codec")?;
         let run = SourceRun { id: source_id, instance_id: &instance_id, workflow_class: &workflow_class, workflow_type: &workflow_type,
             status: &status, payload_codec: payload_codec.as_deref(), earlier_runs: &earlier_runs };
-        let Plan { resume, resume_history_sequence, failed_step_kind, reused, service_unqualified } = match redrive_plan::plan(&run, &events, &decodes) {
+        let Plan { resume, resume_history_sequence, failed_step_kind, reused, service_unqualified, references } = match redrive_plan::plan(&run, &events, &decodes) {
             Ok(plan) => plan,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -132,9 +146,25 @@ where
         }
         let child = Self::scalar("SELECT COUNT(*) FROM workflow_links WHERE child_workflow_run_id=$1 AND link_type='child_workflow'")
             .bind(source_id).fetch_one(&mut **tx).await?;
-        let arguments = DB::optional_string(source, "arguments")?;
-        if child > 0 || arguments.as_deref().is_some_and(|blob| blob.starts_with(super::external_resolution::STORED_PREFIX)) {
+        if child > 0 {
             return Ok(Err("unsupported_source_link_or_payload"));
+        }
+        // The successor names the same stored objects, and retention keeps an
+        // object while any run names it. One that is already gone would leave
+        // the successor unable to replay.
+        let arguments = DB::optional_string(source, "arguments")?;
+        if let Some(blob) = arguments.as_deref().filter(|blob| blob.starts_with(super::external_resolution::STORED_PREFIX)) {
+            let Some(input) = super::retention_payloads::native_reference(blob) else {
+                return Ok(Err("unsupported_source_link_or_payload"));
+            };
+            if !self.payload_registered(tx, &input.reference_id).await? {
+                return Ok(Err("unsupported_source_link_or_payload"));
+            }
+        }
+        for reference in &references {
+            if !self.payload_registered(tx, reference).await? {
+                return Ok(Err("unavailable_activity_result"));
+            }
         }
         let at = now();
         let execution_deadline = DB::optional_instant(source, "execution_deadline_at")?;
@@ -150,10 +180,8 @@ where
         if filled(&started["parent_workflow_run_id"]) {
             return Ok(Err("unsupported_source_metadata"));
         }
-        // Service-mode SDK workers are qualified to replay reused activities,
-        // side effects, version markers and timers. Reused signal, memo,
-        // search-attribute, update and child workflow steps are not qualified
-        // yet, so a run a worker started refuses them before anything is
+        // An applied update ran a handler at a point between steps that the
+        // plan doesn't keep, so a run with one is refused before anything is
         // written.
         if started["workflow_definition_fingerprint_source"] == "worker" && service_unqualified {
             return Ok(Err("service_redrive_history_not_qualified"));
@@ -168,11 +196,15 @@ where
         // redrive`: the source run's own cohort, its build or the unversioned
         // workers). Describe cannot know which worker will take the run, so it
         // needs only a recorded one.
-        if presented {
+        let restricted = redrive_plan::RESTRICTED.iter().find(|(holds, _)| reused.iter().any(holds)).map(|(_, reason)| *reason);
+        if presented || restricted.is_some() {
             let workers = Self::start_workers(tx, &self.namespace, &queue, self.worker_stale_after_seconds).await?;
             let source_cohort = super::start_definition::Cohort::of_run(DB::optional_string(source, "compatibility")?.as_deref());
+            if let Some(reason) = restricted.filter(|_| !super::start_definition::replays_copied_records(&workers, &workflow_type, &source_cohort)) {
+                return Ok(Err(reason));
+            }
             let cohort = super::start_definition::fingerprint_for(&workers, &workflow_type, &source_cohort);
-            if recorded != cohort.as_deref() {
+            if presented && recorded != cohort.as_deref() {
                 return Ok(Err("workflow_definition_unavailable_or_changed"));
             }
         }
@@ -194,6 +226,11 @@ where
         Ok(Ok(Decision { resume, reused, started, tracked }))
     }
 
+    async fn payload_registered(&self, tx: &mut Transaction<'_, DB>, reference_id: &str) -> Result<bool> {
+        Ok(Self::scalar("SELECT COUNT(*) FROM runtime_external_payloads WHERE id=$1 AND namespace=$2")
+            .bind(reference_id).bind(self.namespace.as_ref()).fetch_one(&mut **tx).await? > 0)
+    }
+
     /// Retain the command and outcome history that a turn-aware worker
     /// replays. The failed step is authored again in its original turn.
     async fn tracked_redrive(
@@ -211,6 +248,11 @@ where
             } else {
                 Ok(None)
             });
+        }
+        // The turn copy keeps the original interleaving. Only steps that one
+        // event settles are qualified for it.
+        if reused.iter().any(|step| !step.lifecycle.is_empty() || matches!(step.kind.as_str(), "MemoUpserted" | "SearchAttributesUpserted")) {
+            return Ok(Err("service_redrive_history_not_qualified"));
         }
         let Some(resume) = resume_history_sequence else {
             return Ok(Err(UNSUPPORTED));
@@ -374,7 +416,17 @@ where
     ) -> Result<String> {
         // Core's redrive writer copies each reused step in step
         // order. A step reused more than once keeps the time it first ran.
+        let position = reused.iter().flat_map(|step| &step.lifecycle).filter_map(|event| event.payload["new_position"].as_i64()).max();
+        if let Some(position) = position {
+            // The run has consumed the messages its copied signal waits took.
+            Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
+                .bind(position).bind(run_id).execute(&mut **tx).await?;
+        }
         for step in reused {
+            if !step.lifecycle.is_empty() {
+                Self::write_whole_step(tx, source_id, run_id, step.lifecycle).await?;
+                continue;
+            }
             let payload = &step.payload;
             let recorded_at = payload["reused_recorded_at"].as_str().map(str::to_owned).unwrap_or_else(|| replay_time(step.recorded_at));
             if let Some(mut scheduled) = step.scheduled_payload {
@@ -397,13 +449,50 @@ where
                 Self::append(tx, run_id, &step.kind, marker, None, None).await?;
                 continue;
             }
-            Self::append(tx, run_id, "ActivityCompleted", json!({"activity_execution_id":id(),
+            let mut completed = json!({"activity_execution_id":id(),
                 "activity_class":payload["activity_class"],"activity_type":payload["activity_type"],"sequence":payload["sequence"],
                 "result":payload["result"],"payload_codec":payload["payload_codec"].as_str().unwrap_or("avro"),
                 "reused_from_run_id":source_id,"reused_activity_execution_id":payload["activity_execution_id"],
-                "reused_recorded_at":recorded_at}), None, None).await?;
+                "reused_recorded_at":recorded_at});
+            // A group member replays only with the group it was authored in.
+            for field in super::completion_rules::PARALLEL_FIELDS {
+                if let Some(value) = payload.get(*field).filter(|value| !value.is_null()) {
+                    completed[*field] = value.clone();
+                }
+            }
+            Self::append(tx, run_id, "ActivityCompleted", completed, None, None).await?;
         }
         Self::create_task(tx, run_id, queue, "workflow", json!({})).await
+    }
+
+    /// Every event of a step, in order. An activity gets a new execution and
+    /// attempts, as a reused completion does, because the ids are unique
+    /// across runs. Its children and signals keep theirs: they are the same
+    /// child runs and signals.
+    async fn write_whole_step(tx: &mut Transaction<'_, DB>, source_id: &str, run_id: &str, events: Vec<Event>) -> Result<()> {
+        let mut ids: BTreeMap<String, String> = BTreeMap::new();
+        for event in &events {
+            for field in ["activity_execution_id", "activity_attempt_id"] {
+                if let Some(known) = event.payload[field].as_str().filter(|known| !known.is_empty() && !ids.contains_key(*known)) {
+                    let known = known.to_owned();
+                    ids.insert(known, id());
+                }
+            }
+        }
+        for event in events {
+            let mut payload = event.payload;
+            let execution = payload["activity_execution_id"].as_str().map(str::to_owned);
+            renamed(&mut payload, &ids);
+            if let Some(execution) = execution {
+                payload["reused_activity_execution_id"] = json!(execution);
+            }
+            payload["reused_from_run_id"] = json!(source_id);
+            if payload["reused_recorded_at"].is_null() {
+                payload["reused_recorded_at"] = json!(replay_time(event.recorded_at));
+            }
+            Self::append(tx, run_id, &event.kind, payload, None, None).await?;
+        }
+        Ok(())
     }
 
     async fn write_tracked_redrive(

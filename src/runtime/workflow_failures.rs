@@ -194,7 +194,7 @@ where
             event
                 .map(|event| -> Result<bool> {
                     let payload = DB::document_row(&event, "payload")?;
-                    Ok(DB::string(&event, "event_type")? == "ActivityFailed"
+                    Ok(matches!(DB::string(&event, "event_type")?.as_str(), "ActivityFailed" | "ActivityTimedOut")
                         && payload["sequence"] == *sequence
                         && payload["activity_execution_id"] == *activity)
                 })
