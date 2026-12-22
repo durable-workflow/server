@@ -79,8 +79,14 @@ class NativePublishedComposeContractTest extends TestCase
         $this->assertArrayNotHasKey('DW_PRINCIPAL_TOKENS', $environment);
         $this->assertSame('mysql', $environment['DB_CONNECTION']);
         $this->assertSame('mysql', $environment['DB_HOST']);
-        foreach (['DW_AUTH_TOKEN', 'DW_WORKER_TOKEN', 'DW_OPERATOR_TOKEN', 'DW_ADMIN_TOKEN'] as $token) {
+        foreach (['DW_AUTH_TOKEN', 'DW_WORKER_TOKEN', 'DW_OPERATOR_TOKEN', 'DW_ADMIN_TOKEN', 'DW_VIEWER_TOKEN'] as $token) {
             $this->assertArrayHasKey($token, $environment);
+        }
+        $this->assertSame('${DW_WATERLINE_ENABLED:-false}', $environment['DW_WATERLINE_ENABLED']);
+        $this->assertSame('${DW_WATERLINE_PATH:-/waterline}', $environment['DW_WATERLINE_PATH']);
+        // The Server reads an empty value as its default.
+        foreach (['COOKIE_SECURE', 'SESSION_TTL_SECONDS', 'SESSION_IDLE_SECONDS', 'ENV_NAME', 'ENV_COLOR'] as $setting) {
+            $this->assertSame('${DW_WATERLINE_'.$setting.':-}', $environment['DW_WATERLINE_'.$setting] ?? null);
         }
         foreach (array_keys($environment) as $name) {
             $this->assertDoesNotMatchRegularExpression('/^(REDIS_|QUEUE_|CACHE_|APP_)/', $name);
