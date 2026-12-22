@@ -500,7 +500,10 @@ fn scope_policy(turn: &Turn) -> Step {
     }
     let request = turn.of("CancellationScopeRequested").next().and_then(|event| event["payload"]["request_id"].as_str());
     if let Some(request) = request {
-        let at = if resolved {
+        // A preparation fixes the boundary: a worker that lost its task after
+        // it finishes the same delivery, even if the group has ended since.
+        let prepared = turn.of("CancellationScopeDeliveryPrepared").any(|event| event["payload"]["sequence"] == 2);
+        let at = if resolved && !prepared {
             json!({"scope_id": scope, "request_id": request, "sequence": 4, "call_kind": "timer"})
         } else if turn.has("ActivityScheduled") {
             json!({"scope_id": scope, "request_id": request, "sequence": 2, "call_kind": "parallel", "sequence_span": 2})

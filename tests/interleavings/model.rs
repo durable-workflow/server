@@ -355,6 +355,8 @@ pub(crate) struct World {
     /// Workflow tasks that were ready while another task was leased: a
     /// turn may have consumed what they resume.
     overtaken: BTreeSet<String>,
+    /// The source each workflow task named when it was last leased.
+    sources: BTreeMap<String, [Value; 2]>,
     /// Whether any turn has finished.
     turned: bool,
     /// Whether the run has a bound command contract: the worker registered
@@ -401,6 +403,7 @@ impl World {
             debug: Value::Null,
             seen_through: 0,
             overtaken: BTreeSet::new(),
+            sources: BTreeMap::new(),
             turned: false,
             bound: false,
             delivered_signals: BTreeSet::new(),
@@ -1149,16 +1152,24 @@ impl World {
         if let Some(signal) = task["workflow_signal_id"].as_str() {
             self.delivered_signals.insert(signal.to_owned());
         }
+        let named = [task["resume_source_kind"].clone(), task["resume_source_id"].clone()];
+        let before = self.sources.insert(id.clone(), named.clone());
+        let again = before.is_some();
         let turn = Turn { task, history, calls: Vec::new() };
         if self.checking {
-            self.check_resume(&turn)?;
+            if let Some(before) = before.filter(|before| *before != named && !skipped("resume-context")) {
+                return Err(fail("resume-context", format!("task {id} named {before:?} when it was leased before and names {named:?} now")));
+            }
+            self.check_resume(&turn, again)?;
         }
         self.turn = Some(turn);
         Ok(true)
     }
 
-    /// The task names what woke it.
-    fn check_resume(&self, turn: &Turn) -> Check {
+    /// The task names what woke it. One leased `again` that never named a
+    /// source is the run's first, repaired after a later task took its turn:
+    /// what arrived since then has tasks of its own, right behind it.
+    fn check_resume(&self, turn: &Turn, again: bool) -> Check {
         if skipped("resume-context") {
             return Ok(());
         }
@@ -1205,7 +1216,7 @@ impl World {
         };
         let Some(kind) = kind else {
             // The first task resumes nothing; later ones resume what arrived.
-            if self.turned && !wakes.is_empty() {
+            if self.turned && !again && !wakes.is_empty() {
                 let named: Vec<String> = wakes.iter().map(|(_, _, e)| format!("{} {}", e["sequence"], e["event_type"])).collect();
                 return Err(fail(
                     "resume-context",
