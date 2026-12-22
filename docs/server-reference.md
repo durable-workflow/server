@@ -2650,7 +2650,9 @@ Continue-as-new from workflow code is what bounds a long-lived history.
 One operation has a limit: a workflow can open or cancel a cancellation scope
 only while its history has at most 200,000 events. Beyond that the Server
 answers 422 `history_too_long_for_cancellation_scope`. Every other step works,
-and so does cancelling the run while it waits outside a scope.
+and so does cancelling the run while it waits outside a scope. A run that waits
+inside a scope can't be cancelled with its cleanup then. It can still go on and
+continue as new, or you can terminate it, which runs no cleanup.
 
 Plan a continuation when a run reaches `approaching`. Carry the state needed
 by the next run explicitly through the SDK's continue-as-new command, and

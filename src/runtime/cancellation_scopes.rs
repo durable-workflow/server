@@ -272,6 +272,10 @@ pub(super) struct Event {
 /// each has come.
 const SCOPE_MARKERS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeRequested','CancellationScopeDeliveryPrepared','CancellationScopeDelivered') ORDER BY sequence";
 
+/// The event types that `SCOPE_MARKERS_SQL` selects.
+const SCOPE_MARKERS: [&str; 4] =
+    ["CancellationScopeOpened", "CancellationScopeRequested", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered"];
+
 /// The events one read of `scope_events` fetches.
 const SCOPE_PAGE: usize = 2000;
 
@@ -284,6 +288,16 @@ const STOP_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_co
 /// transition lock, about 1 KB an event. It is 20 times the length at which a
 /// run is advised to continue as new.
 const MAX_SCOPE_HISTORY: usize = 200_000;
+
+#[cfg(not(test))]
+fn max_scope_history() -> usize {
+    MAX_SCOPE_HISTORY
+}
+
+#[cfg(test)]
+fn max_scope_history() -> usize {
+    history_cache::LIMIT.with(std::cell::Cell::get)
+}
 
 /// The members of a recorded step that hold what a workflow or an activity
 /// passed on. No scope check reads them, and they can be large.
@@ -1817,11 +1831,12 @@ store_methods! {
                 .await?;
             #[cfg(test)]
             history_cache::ROWS_READ.with(|read| read.set(read.get() + rows.len()));
-            if events.len() + rows.len() > MAX_SCOPE_HISTORY {
+            let limit = max_scope_history();
+            if events.len() + rows.len() > limit {
                 return Err(RuntimeError::Protocol {
                     status: StatusCode::UNPROCESSABLE_ENTITY,
                     response: json!({"reason": "history_too_long_for_cancellation_scope", "message": format!(
-                        "The run's history has more than {MAX_SCOPE_HISTORY} events, too many to open or cancel a cancellation scope. Continue the run as new.")}),
+                        "The run's history has more than {limit} events, too many to open or cancel a cancellation scope. Continue the run as new from its workflow code. If it can't get there, terminate it.")}),
                 });
             }
             let mut fetched = rows.iter().map(Self::scope_event).collect::<Result<Vec<_>>>()?;
@@ -1849,6 +1864,11 @@ store_methods! {
     /// is all that most scope checks read. Almost every run has none, and a run
     /// with a long history never reads the rest for them (Server #2091).
     async fn scope_markers(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<Event>> {
+        if tx.scope_history.as_ref().is_some_and(|cache| cache.run_id == run_id) {
+            // Only the rows written since are read.
+            let events = Self::scope_events(tx, run_id).await?;
+            return Ok(events.iter().filter(|event| SCOPE_MARKERS.contains(&event.kind.as_str())).cloned().collect());
+        }
         Self::write_local_activities(tx).await?;
         Self::query(SCOPE_MARKERS_SQL).bind(run_id).fetch_all(&mut **tx).await?.iter().map(Self::scope_event).collect()
     }
@@ -1887,6 +1907,9 @@ store_methods! {
     /// operations can only lift a refusal, when a command repeats one of them.
     /// So the markers alone admit a batch, and only a refusal reads the history.
     async fn checked_membership(tx: &mut Transaction<'_, DB>, run_id: &str, commands: &[&Value], start: i64) -> Result<Option<&'static str>> {
+        if commands.is_empty() {
+            return Ok(None);
+        }
         let markers = Self::scope_markers(tx, run_id).await?;
         let scopes = scopes(&markers, run_id)?;
         let facts = Self::cleanup_run_facts(tx, run_id, commands.iter().copied()).await?;
@@ -3678,6 +3701,8 @@ mod history_cache {
     thread_local! {
         /// History rows `scope_events` fetched on this thread.
         pub(super) static ROWS_READ: Cell<usize> = const { Cell::new(0) };
+        /// The longest history that `scope_events` reads on this thread.
+        pub(super) static LIMIT: Cell<usize> = const { Cell::new(super::MAX_SCOPE_HISTORY) };
     }
 
     fn read() -> usize {
@@ -3778,6 +3803,8 @@ mod history_cache {
         use super::super::backend::Backend;
         assert_eq!(sqlx::MySql::statement(super::SCOPE_MARKERS_SQL).matches('?').count(), 1);
         assert_eq!(sqlx::MySql::statement(super::STOP_EVENTS_SQL).matches('?').count(), 2);
+        assert!(super::SCOPE_MARKERS.iter().all(|kind| super::SCOPE_MARKERS_SQL.contains(&format!("'{kind}'"))));
+        assert_eq!(super::SCOPE_MARKERS_SQL.matches("'Cancellation").count(), super::SCOPE_MARKERS.len());
     }
 
     // Server #2091: a history of several pages is read whole, and a snapshot
@@ -3833,6 +3860,57 @@ mod history_cache {
             object.remove("server_capabilities");
         }
         body
+    }
+
+    // Server #2091: above its limit a run can't open or cancel a scope. Its
+    // steps go on, also inside a scope, and it can be terminated.
+    #[tokio::test]
+    async fn a_run_above_the_scope_limit_takes_steps_and_can_be_terminated() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scope-limit.sqlite");
+        let runtime = super::super::Runtime::open(path.to_str().unwrap(), "test-token".into()).await.unwrap();
+        let app = super::super::http::router(runtime.clone());
+        let (status, body) = call(&app, "/api/worker/register", json!({"worker_id": "limit-worker", "task_queue": "limit",
+            "runtime": "python", "supported_workflow_types": ["scope.limit"], "supported_activity_types": [],
+            "capabilities": ["cooperative_cancellation"], "capability_manifest": {
+                "local_activities": {"supported": false, "minimum_protocol_version": "1.18", "reason": "raw_http"},
+                "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18", "reason": "raw_http"},
+                "sticky_execution": {"supported": false, "minimum_protocol_version": "1.18", "reason": "raw_http"}}})).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", brief(&body));
+        let (status, started) = call(&app, "/api/workflows", json!({"workflow_id": "scope-limit", "workflow_type": "scope.limit",
+            "task_queue": "limit"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", brief(&started));
+        let run = format!("/api/workflows/scope-limit/runs/{}", started["run_id"].as_str().unwrap());
+        let (status, polled) = call(&app, "/api/worker/workflow-tasks/poll",
+            json!({"worker_id": "limit-worker", "task_queue": "limit", "timeout_seconds": 0})).await;
+        assert_eq!(status, StatusCode::OK, "{}", brief(&polled));
+        let task = format!("/api/worker/workflow-tasks/{}", polled["task"]["task_id"].as_str().unwrap());
+        let with = |extra: serde_json::Value| {
+            let mut body = json!({"lease_owner": polled["task"]["lease_owner"], "workflow_task_attempt": polled["task"]["workflow_task_attempt"]});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let open = |sequence: i64| with(json!({"sequence": sequence, "parent_scope_id": "root"}));
+        let (status, scope) = call(&app, &format!("{task}/cancellation-scopes/open"), open(1)).await;
+        assert_eq!((status, &scope["opened"]), (StatusCode::OK, &json!(true)), "{}", brief(&scope));
+
+        LIMIT.set(1);
+        let refused = |(status, body): (StatusCode, serde_json::Value)| {
+            assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("history_too_long_for_cancellation_scope")), "{}", brief(&body));
+            assert!(body["message"].as_str().unwrap().contains("more than 1 events"), "{}", brief(&body));
+        };
+        refused(call(&app, &format!("{task}/cancellation-scopes/open"), open(2)).await);
+        let (status, body) = call(&app, &format!("{task}/complete"), with(json!({"commands": [
+            {"type": "start_timer", "delay_seconds": 3600, "cancellation_scope_id": scope["scope_id"]}]}))).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("waiting")), "{}", brief(&body));
+
+        refused(call(&app, &format!("{run}/request-cancellation"), json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await);
+        let (status, body) = call(&app, &format!("{run}/terminate"), json!({"reason": "stop"})).await;
+        assert!(status.is_success(), "{status} {}", brief(&body));
+        let status: String = sqlx::query_scalar("SELECT status FROM workflow_runs").fetch_one(runtime.sqlite_pool()).await.unwrap();
+        assert_eq!(status, "terminated");
     }
 
     /// A run cancellation and a scope delivery over a wide tree read the
