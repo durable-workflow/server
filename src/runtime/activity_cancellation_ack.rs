@@ -106,7 +106,7 @@ store_methods! {
         }
         // The run's request, or a scope request the run recorded.
         let (run_row, facts) = Self::scope_run(&mut tx, &run_id).await?;
-        let events = Self::scope_events(&mut tx, &run_id).await?;
+        let events = Self::stop_events(&mut tx, &run_id, &execution_id).await?;
         if facts.request_id.as_deref() != Some(request_id)
             && !events.iter().any(|event| event.kind == "CancellationScopeRequested" && event.payload["request_id"] == request_id)
         {
@@ -234,7 +234,7 @@ store_methods! {
         if !matches!(facts.status.as_str(), "pending" | "running" | "waiting") {
             return Ok(None);
         }
-        let events = Self::scope_events(tx, &run_id).await?;
+        let events = Self::stop_events(tx, &run_id, &execution_id).await?;
         // A scope fence of a remote attempt, under `wait_cancellation_completed`.
         let Some(cancelled) = events.iter().find(|event| event.kind == "ActivityCancelled"
             && event.payload["activity_execution_id"] == execution_id.as_str() && event.payload["activity_attempt_id"] == attempt_id)
@@ -325,7 +325,7 @@ store_methods! {
             return refused("activity_cancellation_acknowledgement_fence_mismatch");
         }
         let (_, facts) = Self::scope_run(tx, &run_id).await?;
-        let events = Self::scope_events(tx, &run_id).await?;
+        let events = Self::stop_events(tx, &run_id, &execution_id).await?;
         if facts.request_id.as_deref() != Some(request_id)
             && !events.iter().any(|event| event.kind == "CancellationScopeRequested" && event.payload["request_id"] == request_id)
         {
@@ -400,7 +400,7 @@ store_methods! {
         // The execution's original fence, whichever request recorded it.
         let run_id = DB::string(run, "id")?;
         let (_, facts) = Self::scope_run(tx, &run_id).await?;
-        let events = Self::scope_events(tx, &run_id).await?;
+        let events = Self::stop_events(tx, &run_id, execution_id).await?;
         let Some(cancelled) = events.iter().find(|event| event.kind == "ActivityCancelled" && event.payload["activity_execution_id"] == execution_id)
             .filter(|event| event.payload["activity_attempt_id"] == attempt_id)
         else {

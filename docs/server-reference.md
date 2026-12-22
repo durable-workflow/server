@@ -2647,6 +2647,11 @@ The Server does not cap history per run. `DW_MAX_HISTORY_EVENTS` has no
 effect: no Server release has read it, so setting it does not limit anything.
 Continue-as-new from workflow code is what bounds a long-lived history.
 
+One operation has a limit: a workflow can open or cancel a cancellation scope
+only while its history has at most 200,000 events. Beyond that the Server
+answers 422 `history_too_long_for_cancellation_scope`. Every other step works,
+and so does cancelling the run while it waits outside a scope.
+
 Plan a continuation when a run reaches `approaching`. Carry the state needed
 by the next run explicitly through the SDK's continue-as-new command, and
 check the resulting run chain. Watch workflow-task latency, repairs and

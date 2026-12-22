@@ -275,6 +275,10 @@ const SCOPE_MARKERS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_
 /// The events one read of `scope_events` fetches.
 const SCOPE_PAGE: usize = 2000;
 
+/// The events that say whether an activity's stop answers a cancellation:
+/// every request, and the activity's own schedule, starts and cancellations.
+const STOP_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('CooperativeCancellationRequested','CancellationScopeRequested','ActivityScheduled','ActivityStarted','ActivityCancelled') ORDER BY sequence LIMIT 2000";
+
 /// The longest history a scope can be opened or cancelled in. Unlike every
 /// other step, that keeps the history's structure in memory while it holds the
 /// transition lock, about 1 KB an event. It is 20 times the length at which a
@@ -1849,6 +1853,26 @@ store_methods! {
         Self::query(SCOPE_MARKERS_SQL).bind(run_id).fetch_all(&mut **tx).await?.iter().map(Self::scope_event).collect()
     }
 
+    /// The requests of the run, and one activity's events that a stop is
+    /// checked against. Read in pages, like `scope_events`.
+    pub(super) async fn stop_events(tx: &mut Transaction<'_, DB>, run_id: &str, execution_id: &str) -> Result<Vec<Event>> {
+        Self::write_local_activities(tx).await?;
+        let (mut kept, mut after) = (Vec::new(), 0);
+        loop {
+            let rows = Self::query(STOP_EVENTS_SQL).bind(run_id).bind(after).fetch_all(&mut **tx).await?;
+            for row in &rows {
+                let event = Self::scope_event(row)?;
+                after = event.sequence;
+                if event.kind.ends_with("Requested") || event.payload["activity_execution_id"] == execution_id {
+                    kept.push(event);
+                }
+            }
+            if rows.len() < SCOPE_PAGE {
+                return Ok(kept);
+            }
+        }
+    }
+
     fn scope_event(row: &DB::Row) -> Result<Event> {
         Ok(Event {
             id: DB::string(row, "id")?,
@@ -3190,7 +3214,7 @@ store_methods! {
         if facts.status != "waiting" || Self::turn_open(tx, run_id).await? {
             return Ok((false, None));
         }
-        let events = Self::scope_events(tx, run_id).await?;
+        let events = Self::scope_markers(tx, run_id).await?;
         let Ok(scopes) = scopes(&events, run_id) else {
             return Ok((false, None));
         };
