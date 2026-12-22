@@ -1734,13 +1734,17 @@ where
     /// no workflow task has consumed, and could not apply at an open wait.
     /// A lease without an expiry never fences, as in Server #1282.
     ///
-    /// Server #2063: an update also waits once the run's cancellation is
-    /// delivered. Cleanup can't complete it, and it closes with the run
-    /// (`docs/contracts/terminal-update-closure.md`).
+    /// Server #2063: an update also waits from the workflow's first turn
+    /// after the run's cancellation was requested. Cleanup can't complete it,
+    /// and it closes with the run (`docs/contracts/terminal-update-closure.md`).
+    /// Without such a turn, which only an earlier Server leaves out, the
+    /// update's completion creates it (`release_update_behind_cancellation`).
     pub(super) async fn update_waits_behind_wake(executor: &mut DB::Connection, run_id: &str, task_id: &str) -> Result<bool> {
-        let cleaning = Self::query("SELECT id FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL AND cancellation_delivery_sequence IS NOT NULL")
+        let cancelled = Self::query("SELECT cancellation_requested_at FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL")
             .bind(run_id).fetch_optional(&mut *executor).await?;
-        if cleaning.is_some() {
+        if let Some(run) = cancelled
+            && Self::turn_since(&mut *executor, run_id, DB::optional_instant(&run, "cancellation_requested_at")?).await?
+        {
             return Ok(true);
         }
         let tasks = Self::query("SELECT status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND id<>$2")

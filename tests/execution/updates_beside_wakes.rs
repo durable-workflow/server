@@ -465,6 +465,41 @@ async fn a_cancellation_gets_its_turn_while_an_update_waits() {
     database.remove().await;
 }
 
+/// The wait is inside a scope, whose cancellation is delivered. The run's own
+/// request stays undelivered while the scope cleans up.
+#[tokio::test]
+async fn an_update_waits_while_a_scope_cleans_up_after_the_runs_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    let run = start(&app, "scoped").await;
+    let first = own_turn(&app).await;
+    let scope = call(&app, &first, "cancellation-scopes/open", json!({"sequence":1,"parent_scope_id":"root"})).await["scope_id"].clone();
+    call(&app, &first, "complete", json!({"commands":[{"type":"start_timer","delay_seconds":3600,"cancellation_scope_id":scope}]})).await;
+    let update = send_update(&app, "scoped").await;
+    cancel(&app, "scoped").await;
+    let turn = own_turn(&app).await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let request_id = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").unwrap()["payload"]["request_id"].clone();
+    let at = json!({"scope_id":scope,"request_id":request_id,"sequence":2,"call_kind":"timer"});
+    call(&app, &turn, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!(call(&app, &turn, "cancellation-scopes/deliver", at).await["delivered"], true);
+    call(&app, &turn, "complete", json!({"commands":[{"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))}]})).await;
+    // The run's own request, still undelivered, gets a turn. The update doesn't.
+    let turn = own_turn(&app).await;
+    let waiting = call(&app, &turn, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"cleaning up"}})).await;
+    assert_eq!(waiting["outcome"], "waiting_for_history", "{waiting}");
+    assert!(cooperative_poll(&app, "workflow").await.is_null(), "the update isn't delivered during cleanup");
+    redrive::complete_activity(&app, &cooperative_poll(&app, "activity").await).await;
+    let last = own_turn(&app).await;
+    call(&app, &last, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(update_events(&history, &update), ["UpdateAccepted", "UpdateCompleted"], "{history}");
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn a_stop_that_a_cancellation_waits_for_arrives_while_an_update_waits() {
     let database = TestDatabase::new().await;

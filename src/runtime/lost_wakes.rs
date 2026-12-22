@@ -91,6 +91,12 @@ store_methods! {
         Self::turns_in(Self::query(WORKFLOW_TASKS).bind(run_id).fetch_all(&mut **tx).await?)
     }
 
+    /// Whether a task that runs workflow code was leased at or after `since`.
+    pub(super) async fn turn_since(executor: &mut DB::Connection, run_id: &str, since: Option<DateTime<Utc>>) -> Result<bool> {
+        let turns = Self::turns_in(Self::query(WORKFLOW_TASKS).bind(run_id).fetch_all(executor).await?)?;
+        Ok(turns.last.is_some_and(|(leased, _)| since.is_none_or(|since| leased >= since)))
+    }
+
     fn turns_in(tasks: Vec<DB::Row>) -> Result<Turns> {
         let mut turns = Turns { open: Vec::new(), last: None, held: false };
         for row in tasks {
