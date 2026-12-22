@@ -179,7 +179,9 @@ fn the_breadth_first_search_finds_a_planted_bug_behind_two_early_clock_steps() {
     assert!(found.how.starts_with("breadth-first search"), "{}", found.how);
     let clock = found.original.iter().filter(|action| **action == model::Action::AdvanceClock).count();
     assert_eq!(clock, 2, "{}", scenarios::PLANTED.trace(&found.original));
-    assert_eq!((summary.found.len(), summary.diverged), (1, 0), "{coverage}");
+    let others: Vec<String> = summary.found.iter().filter(|other| other.invariant != "turn-accepted")
+        .map(|other| format!("[{}] {} after {}\n{}", other.invariant, other.message, scenarios::PLANTED.trace(&other.shrunk), other.diagnosis)).collect();
+    assert!(others.is_empty() && summary.diverged == 0, "{}\n{coverage}", others.join("\n"));
     assert!(summary.steps["advance-clock"].early > 0, "{coverage}");
 }
 

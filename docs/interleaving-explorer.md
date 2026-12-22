@@ -104,6 +104,10 @@ allow these, and nothing else:
   task and activity, and which events have been sent. Each new state is
   drained once. A state already seen is pruned, together with everything
   under it.
+- **Replayed prefixes.** Before its last step, each ordering must be in the
+  state that its earlier steps reached when they were first explored.
+  Otherwise the run fails with `prefix-replays`, because the search would no
+  longer explore what it reports.
 - **Seeded random walks.** Walks use SplitMix64, so the same seed gives the
   same walk. Each walk ends with a drain.
 - **Shrinking.** For each broken invariant, the explorer deletes chunks of
@@ -123,6 +127,30 @@ DW_EXPLORER_REPLAY='scope-cancel:register[s],start,poll-workflow,turn-step,turn-
 
 `replay` prints every exchange of that ordering.
 
+## What a run covered
+
+At the end, each scenario reports what was really explored:
+
+```
+coverage planted on sqlite: 112 orderings reached a new state, 24 a known one, 0 walks, 0 diverged; every reachable state seen
+  advance-clock: took effect in 92 orderings, 73 of them with at least two steps after it; did nothing 0 times
+```
+
+- **Did nothing** counts steps that found nothing to do. A poll can be empty
+  for a good reason, for example when the ready task is one that waits. A clock
+  step that does nothing is a sign that something is wrong.
+- **At least two steps after it** shows whether a step was tried early in an
+  ordering and not only at its end.
+- **Orderings left when the budget ended** tells that the scenario has more
+  states than the budget allowed.
+
+A long run also prints its progress every minute. The nightly run puts the
+coverage on the page of each job.
+
+The search is tested too: a scenario with a planted bug that needs two clock
+steps in a row, with more steps after them, must be found by the breadth-first
+search. A test also checks that the nightly jobs together run every scenario.
+
 ## Tiers and settings
 
 - **Fast tier.** `cargo test --test interleavings` runs every scenario at its
@@ -134,11 +162,13 @@ DW_EXPLORER_REPLAY='scope-cancel:register[s],start,poll-workflow,turn-step,turn-
   execution on a networked backend creates and migrates its own database.
   That takes about 0.85 s on PostgreSQL and about 10 s on MySQL, against
   0.19 s on SQLite. For that reason PostgreSQL explores 25% of the SQLite
-  budget and MySQL 5%.
+  budget and MySQL 5%. The scenarios are split over parallel jobs so that each
+  stays well below the time limit of five hours.
 
 | Setting | Effect |
 | --- | --- |
-| `DW_EXPLORER_SCENARIO` | runs one scenario |
+| `DW_EXPLORER_SCENARIO` | runs the named scenarios, separated by commas |
+| `DW_EXPLORER_SHARD` | of those, runs only the ones named here; the nightly jobs split the scenarios with it |
 | `DW_EXPLORER_SEED` | changes the walk seeds |
 | `DW_EXPLORER_STATES`, `DW_EXPLORER_WALKS` | set one budget for every scenario |
 | `DW_EXPLORER_SCALE` | scales every budget, as a percentage |

@@ -1236,7 +1236,7 @@ impl World {
                     // The claim ended under the worker (closed run or lost
                     // lease). A refusal that keeps the claim (`claim_released:
                     // false`) leaves the turn to the script.
-                    self.finish_turn(snapshot);
+                    self.turn = None;
                 }
                 Ok(())
             }
@@ -1252,7 +1252,13 @@ impl World {
                 };
                 let path = format!("/api/worker/workflow-tasks/{id}/{route}");
                 let (status, answer) = self.server.call("POST", &path, body.clone()).await;
-                self.finish_turn(snapshot);
+                if status == StatusCode::OK {
+                    self.finish_turn(snapshot);
+                } else {
+                    // Nothing was recorded, for example because the lease had
+                    // ended: what woke this turn wakes the next one again.
+                    self.turn = None;
+                }
                 if status == StatusCode::UNPROCESSABLE_ENTITY {
                     return Err(fail("turn-accepted", format!("{route} -> 422: {}", short(&answer, 400))));
                 }
