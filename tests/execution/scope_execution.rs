@@ -933,3 +933,34 @@ async fn a_held_scope_delivery_wakes_once_when_its_authority_expires() {
     assert!(claim(&app, "scope-worker", "test").await.is_null(), "the late stop adds no task");
     assert_eq!(resumes(&database, &held.run, "cancellation_scope_authority_expired").await, 1);
 }
+
+/// Server #2063: an update's task doesn't deliver the scope's cancellation,
+/// so the stop that arrives while one is open still wakes the held delivery.
+#[tokio::test]
+async fn a_stop_wakes_a_held_scope_delivery_while_an_update_waits() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "scope-worker", "task_queue": "test",
+        "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
+        "capabilities": ["cooperative_cancellation", "workflow_updates"],
+        "workflow_command_contracts": {"echo": {"signals": ["stop"], "signal_contracts": [{"name": "stop", "parameters": []}],
+            "updates": ["set"], "update_validators": [], "update_contracts": [{"name": "set", "parameters": []}]}}}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let held = hold(&app, "scope-stop-beside-update", 300).await;
+    wait_for_history(&app, &held.delivering).await;
+    let (status, update) = request(&app, "POST", "/api/workflows/scope-stop-beside-update/update/set",
+        json!({"input": envelope(Payload::Array(vec![])), "wait_for": "accepted"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{update}");
+    let (status, refused) = report(&app, &held.leased, Outcome::Complete).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let mut woken = claim(&app, "scope-worker", "test").await;
+    if woken["workflow_update_id"].is_string() {
+        let (status, body) = complete(&app, &woken, json!([{"type": "complete_update", "update_id": update["update_id"],
+            "result": envelope(Payload::Null)}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        woken = claim(&app, "scope-worker", "test").await;
+    }
+    assert_eq!(woken["resume_source_kind"], "activity_cancellation_acknowledged", "{woken}");
+    let (status, delivered) = task_call(&app, &woken, "cancellation-scopes/deliver", held.at.clone()).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+}

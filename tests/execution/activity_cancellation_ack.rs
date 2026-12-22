@@ -5,7 +5,7 @@
 //! records as a documented reference boundary.
 use super::*;
 
-async fn acknowledge(app: &Router, task: &Value, attempt: &Value, owner: &Value, request_id: &Value) -> (StatusCode, Value) {
+pub(super) async fn acknowledge(app: &Router, task: &Value, attempt: &Value, owner: &Value, request_id: &Value) -> (StatusCode, Value) {
     request_protocol(app, "POST",
         &format!("/api/worker/activity-tasks/{}/acknowledge-cancellation", task.as_str().unwrap()),
         json!({"activity_attempt_id":attempt,"lease_owner":owner,"request_id":request_id}), "1.20").await
@@ -199,7 +199,7 @@ async fn register_cooperative(app: &Router) {
 /// Starts a run whose first command schedules `stop-activity` with `options`,
 /// leases the activity and requests the run's cancellation. Returns the run,
 /// the leased activity task and the request id.
-async fn cancel_with_policy(app: &Router, workflow: &str, options: Value) -> (Value, Value, Value) {
+pub(super) async fn cancel_with_policy(app: &Router, workflow: &str, options: Value) -> (Value, Value, Value) {
     register_cooperative(app).await;
     let started = start(app, workflow).await;
     let task = cooperative_poll(app, "workflow").await;
@@ -219,7 +219,7 @@ async fn cancel_with_policy(app: &Router, workflow: &str, options: Value) -> (Va
     (started, activity, requested.1["cancellation_request"]["request_id"].clone())
 }
 
-async fn deliver(app: &Router, task: &Value, request_id: &Value) -> (StatusCode, Value) {
+pub(super) async fn deliver(app: &Router, task: &Value, request_id: &Value) -> (StatusCode, Value) {
     request_protocol(app, "POST",
         &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap()),
         json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],

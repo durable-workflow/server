@@ -53,6 +53,23 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "group-update",
+            summary: "two timers awaited together in a scope, with an update before, between or after them",
+            workflow_type: "explore.group",
+            activity_types: &[],
+            declarations: vec![(
+                "u".into(),
+                json!({"updates": ["bump"], "update_validators": [],
+                    "update_contracts": [{"name": "bump", "parameters": [{"name": "n", "type": "int"}]}]}),
+            )],
+            events: vec![Event::Start, Event::Update { name: "bump", value: 2 }],
+            script: group_update,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            states: (48, 400),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "scope-cancel",
             summary: "a signal cancels a scope whose activity waits for its stop acknowledgement",
             workflow_type: "explore.scope",
@@ -219,6 +236,45 @@ fn update(turn: &Turn) -> Step {
         commands.push(complete_workflow("updated"));
     }
     Step::Complete(commands)
+}
+
+/// Awaits two timers together inside a scope, as an SDK's
+/// all-of does. An update's task runs only the handler (Server #2063), so the
+/// workflow continues in the turn that the group's last outcome starts.
+fn group_update(turn: &Turn) -> Step {
+    if let Some((id, value)) = turn.update() {
+        return Step::Complete(vec![json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))})]);
+    }
+    if !turn.has("TimerScheduled") {
+        let opened = turn.of("CancellationScopeOpened").next().and_then(|event| event["payload"]["scope_id"].as_str().map(str::to_owned));
+        let scope = opened.or_else(|| turn.calls.iter().find_map(|call| call["scope_id"].as_str().map(str::to_owned)));
+        let Some(scope) = scope else {
+            return Step::Call(
+                "cancellation-scopes/open",
+                json!({"sequence": turn.next_sequence(), "parent_scope_id": "root", "shield_parent": false}),
+            );
+        };
+        let members = [
+            json!({"type": "start_timer", "delay_seconds": 600}),
+            json!({"type": "start_timer", "delay_seconds": 900}),
+        ];
+        let members = members.into_iter().enumerate().map(|(index, mut command)| {
+            // The scope is step 1, so the group starts at step 2.
+            let frame = json!({"parallel_group_id": "parallel-timers:2:2", "parallel_group_kind": "timer",
+                "parallel_group_base_sequence": 2, "parallel_group_size": 2, "parallel_group_index": index});
+            for (field, value) in frame.as_object().unwrap() {
+                command[field] = value.clone();
+            }
+            command["parallel_group_path"] = json!([frame]);
+            command["cancellation_scope_id"] = json!(scope);
+            command
+        });
+        return Step::Complete(members.collect());
+    }
+    if turn.of("TimerFired").count() == 2 {
+        return Step::Complete(vec![complete_workflow("both fired")]);
+    }
+    Step::Complete(vec![])
 }
 
 /// Opens a scope around a `wait_cancellation_completed` activity and waits

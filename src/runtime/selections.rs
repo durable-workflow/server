@@ -708,10 +708,10 @@ where
             // A leased worker may be replaying an older history snapshot.
             // Coalesce only a ready wakeup, otherwise preserve a later task
             // even if the active lease subsequently acknowledges waiting.
-            let open = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY available_at,id LIMIT 1")
-                .bind(run_id).fetch_optional(&mut **tx).await?;
-            if let Some(task) = open {
-                return DB::string(&task, "id").map(Some);
+            // An update's task doesn't advance the workflow, so it can't stand
+            // in for the group's wake-up (Server #2063).
+            if let Some(task) = Self::ready_turn(tx, run_id).await? {
+                return Ok(Some(task));
             }
         }
         Self::create_task(tx, run_id, queue, "workflow", payload).await.map(Some)

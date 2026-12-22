@@ -1288,6 +1288,9 @@ impl World {
     }
 
     async fn advance_clock(&mut self) -> Check {
+        // A breadth-first prefix is replayed without observing each step, so
+        // read which timers are due now rather than trusting an old reading.
+        self.observe().await?;
         let Some(at) = self.next_wake() else { return Ok(()) };
         let seconds = ((at - self.server.now()).num_milliseconds() / 1000 + 2).max(1);
         self.server.advance(seconds).await;

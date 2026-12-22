@@ -55,7 +55,8 @@ pub(super) const SIGNAL_BEHIND_SELECTION: &str = "signal_queued_behind_selection
 /// cut: a child or child group wins without a workflow task.
 const SELECTION_AFTER_CUT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type='SelectionResolved' ORDER BY sequence";
 
-fn carries_update(payload: &Value) -> bool {
+/// The task runs an update's handler and doesn't advance the workflow.
+pub(super) fn carries_update(payload: &Value) -> bool {
     payload["resume_source_kind"] == "workflow_update"
 }
 

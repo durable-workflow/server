@@ -3054,10 +3054,7 @@ store_methods! {
     pub(super) async fn resume_scope_activity_wait(tx: &mut Transaction<'_, DB>, run: &DB::Row, facts: &RunFacts, request_id: &str,
         execution: &str, receipt_event: &str) -> Result<bool>
     {
-        if facts.status != "waiting"
-            || Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-                .bind(&facts.id).fetch_one(&mut **tx).await? > 0
-        {
+        if facts.status != "waiting" || Self::turn_open(tx, &facts.id).await? {
             return Ok(false);
         }
         let events = Self::scope_events(tx, &facts.id).await?;

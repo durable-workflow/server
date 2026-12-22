@@ -531,6 +531,16 @@ store_methods! {
             };
             record_failure(&mut report, "missing_run_failures", "run_id", run_id, message);
         }
+        for run_id in self.lost_wake_candidates(request).await? {
+            match self.recover_lost_wake_candidate(&run_id, request).await {
+                Ok(true) => {
+                    bump(&mut report, "repaired_missing_tasks");
+                    bump(&mut report, "dispatched_tasks");
+                }
+                Ok(false) => {}
+                Err(error) => record_failure(&mut report, "missing_run_failures", "run_id", &run_id, error.safe_reason()),
+            }
+        }
         let deadlines = self.deadline_expired_run_ids(request, now()).await?;
         report.insert("deadline_expired_candidates".into(), json!(deadlines.len()));
         for run_id in &deadlines {
@@ -743,7 +753,7 @@ store_methods! {
     }
 
     /// `TaskDispatcher::markDispatched` in poll mode.
-    async fn mark_dispatched(tx: &mut Transaction<'_, DB>, task_id: &str) -> Result<()> {
+    pub(super) async fn mark_dispatched(tx: &mut Transaction<'_, DB>, task_id: &str) -> Result<()> {
         let at = now();
         Self::query("UPDATE workflow_tasks SET last_dispatch_attempt_at=$1,last_dispatched_at=$2,last_dispatch_error=NULL,repair_available_at=NULL WHERE id=$3 AND status='ready'")
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id).execute(&mut **tx).await?;

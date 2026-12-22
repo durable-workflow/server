@@ -199,7 +199,12 @@ where
         let task = match (recovered_turn, &summary) {
             (Some(task), _) => Some(task),
             (None, Some(summary)) if liveness.as_deref() == Some("repair_needed") => Self::recover_task(&mut tx, &run, summary).await?,
-            (None, _) => None,
+            // Without a summary, or with one that sees nothing wrong, the
+            // run's own tasks and history decide (Server #2063).
+            (None, _) => match Self::recover_lost_wake(&mut tx, &run, summary.is_none()).await? {
+                Some(task_id) => Some(Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?),
+                None => None,
+            },
         };
         let task_type = task.as_ref().map(|task| DB::string(task, "task_type")).transpose()?;
         let identity = task.as_ref().map(|task| DB::string(task, "id")).transpose()?.zip(task_type);

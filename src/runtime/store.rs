@@ -295,6 +295,9 @@ pub(super) struct Store<DB: Backend> {
     /// Server #1683 (D): open runs' cached summary folds, shared by the
     /// store's namespaces because they share its database.
     pub(super) summary_folds: Arc<super::terminal_summary::SummaryFolds>,
+    /// Server #2063: the maintenance loop's walk over runs that may have
+    /// lost a wake-up, shared by the store's namespaces.
+    pub(super) lost_wakes: Arc<std::sync::Mutex<super::lost_wakes::Sweep>>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -679,6 +682,7 @@ where
             wake: Arc::new(Notify::new()),
             history_wakes: Arc::default(),
             summary_folds: Arc::default(),
+            lost_wakes: Arc::default(),
             run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
                 DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested(),
             )),
@@ -747,6 +751,7 @@ where
             history_wakes: self.history_wakes.clone(),
             run_summaries: self.run_summaries.clone(),
             summary_folds: self.summary_folds.clone(),
+            lost_wakes: self.lost_wakes.clone(),
             namespace: namespace.into(),
             memo_codec: self.memo_codec.clone(),
             memo_size_limit: self.memo_size_limit,

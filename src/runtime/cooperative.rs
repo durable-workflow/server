@@ -794,9 +794,7 @@ where
         {
             return Ok(false);
         }
-        if Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-            .bind(run_id).fetch_one(&mut **tx).await? > 0
-        {
+        if Self::turn_open(tx, run_id).await? {
             return Ok(false);
         }
         // The latest held delivery for this request names what it waits on.
