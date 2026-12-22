@@ -1409,10 +1409,10 @@ async fn a_heartbeat_takes_the_protocol_of_a_negotiated_turn_claim() {
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn the_published_task_routes_take_the_turn_protocol() {
-    const SPEC: &str = include_str!("../../resources/platform-protocol-specs/worker-protocol-api.openapi.yaml");
-    let published: Vec<&str> = SPEC.split_once("  versioned_posts:\n").unwrap().1
+    let spec = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml")).unwrap();
+    let published: Vec<&str> = spec.split_once("  versioned_posts:\n").unwrap().1
         .lines().map_while(|line| line.strip_prefix("    - ")).collect();
-    let routes: Vec<&str> = SPEC.lines()
+    let routes: Vec<&str> = spec.lines()
         .filter_map(|line| line.strip_prefix("  /worker/")?.strip_suffix(':'))
         .filter(|route| route.starts_with("workflow-tasks/") || route.starts_with("activity-tasks/"))
         .collect();

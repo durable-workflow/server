@@ -36,6 +36,8 @@ on:
       - resources/platform-protocol-specs/worker-command-declaration-vectors.json
       # A lib test reads the history event schema (docs issue 890).
       - resources/platform-protocol-specs/history-event-payloads.schema.json
+      # An execution test compares its versioned routes with the Server's.
+      - resources/platform-protocol-specs/worker-protocol-api.openapi.yaml
       - regression-corpus-policy.json
       # The config audit's tests check the reference's environment tables.
       - docs/server-reference.md
