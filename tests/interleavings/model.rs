@@ -602,6 +602,11 @@ impl World {
 
     /// The earliest pending timer's `fire_at`.
     fn next_timer(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.pending_timers().map(|(_, at)| at).min()
+    }
+
+    /// Each pending timer's id and `fire_at`.
+    fn pending_timers(&self) -> impl Iterator<Item = (&str, chrono::DateTime<chrono::Utc>)> {
         let closed: BTreeSet<&str> = self
             .history
             .iter()
@@ -611,11 +616,12 @@ impl World {
         self.history
             .iter()
             .filter(|event| event["event_type"] == "TimerScheduled")
-            .filter(|event| event["payload"]["timer_id"].as_str().is_some_and(|id| !closed.contains(id)))
-            .filter_map(|event| event["payload"]["fire_at"].as_str())
-            .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.with_timezone(&chrono::Utc))
-            .min()
+            .filter_map(|event| {
+                let id = event["payload"]["timer_id"].as_str()?;
+                let at = chrono::DateTime::parse_from_rfc3339(event["payload"]["fire_at"].as_str()?).ok()?;
+                Some((id, at.with_timezone(&chrono::Utc)))
+            })
+            .filter(move |(id, _)| !closed.contains(id))
     }
 
     // ------------------------------------------------------------ fingerprint
@@ -1487,7 +1493,20 @@ impl World {
         if (to - aimed).num_milliseconds() > 1000 {
             STRETCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.server.advance(((to - from).num_milliseconds() + 999) / 1000).await;
+        // The Server's own maintenance loop runs beside the steps. A tick that
+        // is under way when the clock jumps has looked for ended activities
+        // at the old time and looks for due timers at the new one, so a timer
+        // could fire before an activity limit that ended long before it. The
+        // timers wait until a whole tick has run at the new time.
+        let seconds = ((to - from).num_milliseconds() + 999) / 1000;
+        let end = from + chrono::Duration::seconds(seconds + 1);
+        let due: Vec<_> = self.pending_timers().filter(|(_, at)| *at <= end)
+            .map(|(id, _)| durable_workflow_server::runtime::timer_holds::hold_timer(id)).collect();
+        self.server.advance(seconds).await;
+        if !due.is_empty() {
+            drop(due);
+            self.server.tick().await;
+        }
     }
 
     async fn expire_lease(&mut self) -> Check {
