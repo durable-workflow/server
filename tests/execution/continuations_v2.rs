@@ -103,9 +103,12 @@ fn v2_body(seed: &Seed, commands: Value, poll: &str) -> Value {
             "sticky_cache":sticky(activity, through),"commands":commands}})
 }
 
+/// Runs in a task of its own, on an empty stack: the longest path through the
+/// Server needs almost all of a test thread's 2 MiB in a debug build (#2075).
 async fn continue_v2(app: &Router, seed: &Seed, body: Value) -> (StatusCode, Value) {
     heartbeat(app, &seed.activity["lease_owner"]).await;
-    request(app, "POST", &format!("/api/worker/activity-tasks/{}/continuation/complete", seed.activity["task_id"].as_str().unwrap()), body).await
+    let (app, path) = (app.clone(), format!("/api/worker/activity-tasks/{}/continuation/complete", seed.activity["task_id"].as_str().unwrap()));
+    tokio::spawn(async move { request(&app, "POST", &path, body).await }).await.unwrap()
 }
 
 async fn history(app: &Router, seed: &Seed) -> Vec<Value> {
