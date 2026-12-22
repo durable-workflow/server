@@ -356,7 +356,7 @@ struct Receipt {
 }
 
 /// The registration of a worker with every capability the scenarios need.
-fn registration(worker: &str, queue: &str, workflow_type: &str, activity_types: &[&str]) -> Value {
+pub(crate) fn registration(worker: &str, queue: &str, workflow_type: &str, activity_types: &[&str]) -> Value {
     json!({
         "worker_id": worker,
         "task_queue": queue,

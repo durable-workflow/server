@@ -3330,6 +3330,16 @@ how many request workers are busy.
   transition's turn is still `pool_timeout`. A producer or registration can
   therefore take about 35 seconds before it answers during a stall: give
   clients an HTTP timeout above that.
+- A transition that holds its turn for a second or longer is logged as
+  `{"event":"runtime_transition_held",...}`. `held_ms` is the whole time,
+  `begin_ms` the time its transaction took to begin, and `operation` the place
+  in the Server's source that asked for the turn. On SQLite, `commit_ms` is the
+  part spent in the commit, which waits for the disk. MySQL, MariaDB and
+  PostgreSQL pass the turn on before the commit, so it isn't counted there.
+- With SQLite, the running Server keeps SQLite's temporary data in memory and
+  creates no files for it in `/var/tmp` or `/tmp`. Schema upgrades sort more
+  data and may still use such files
+  ([#2102](https://github.com/durable-workflow/server/issues/2102)).
 - A connection idle for a second or more is pinged before checkout for at
   most one second. One the database has not answered by then is handed out,
   so the request waits on its own statements instead of the stall counting

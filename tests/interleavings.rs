@@ -42,6 +42,8 @@ mod harness;
 mod model;
 #[path = "interleavings/scenarios.rs"]
 mod scenarios;
+#[path = "interleavings/temporary_files.rs"]
+mod temporary_files;
 
 /// Worker liveness is not what the explorer explores: the clock jumps by
 /// minutes, which a real worker spans with heartbeats every ten seconds, so
