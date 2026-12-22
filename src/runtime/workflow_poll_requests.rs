@@ -544,14 +544,17 @@ store_methods! {
     /// Remember an answer that leased nothing (`empty` or
     /// `task_queue_changed`), in its own transaction. A duplicate may have
     /// leased under this ID after this poll's last probe; its deliverable
-    /// lease is returned for the caller to replay, and stays recorded.
+    /// lease is returned for the caller to replay, and stays recorded. A
+    /// stale answer to a poll that carries the active registration's token is
+    /// not remembered, because that poll may go on (`poll_liveness`).
     pub(super) async fn remember_empty_workflow_poll(
         &self,
         request: &WorkflowPollRequest,
-        worker_id: &str,
-        queue: &str,
+        body: &Value,
         poll_status: &str,
     ) -> Result<Option<Value>> {
+        let (worker_id, queue) = (super::text(body, "worker_id")?, super::text(body, "task_queue")?);
+        let remembered = poll_status != super::worker_poll_fence::STALE || !self.polls_as_active_registration(body).await?;
         #[cfg(debug_assertions)]
         super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Terminal).await;
         let mut tx = self.begin().await?;
@@ -561,7 +564,7 @@ store_methods! {
         }
         let cached = Self::bind_workflow_poll(&mut tx, request).await?;
         let lease = self.deliverable_workflow_lease(&mut tx, request, worker_id, queue, cached).await?;
-        if lease.is_none() {
+        if lease.is_none() && remembered {
             Self::remember_workflow_poll(&mut tx, request, &json!({"task": null, "poll_status": poll_status})).await?;
         }
         tx.commit().await?;

@@ -1447,6 +1447,15 @@ pub(super) enum Leased {
     Validation(String, i64),
 }
 
+impl super::poll_liveness::PollAnswer for Leased {
+    fn status(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Workflow(answer) => answer.get_mut("poll_status"),
+            Self::Validation(..) => None,
+        }
+    }
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -1626,10 +1635,10 @@ where
     /// The answer of a poll that reached its deadline without a task: under
     /// a request ID, a duplicate's lease committed meanwhile replays instead.
     async fn empty_task_kinds_answer(
-        &self, request: Option<&WorkflowPollRequest>, worker_id: &str, task_queue: &str, encoding: Option<&'static str>,
+        &self, request: Option<&WorkflowPollRequest>, body: &Value, encoding: Option<&'static str>,
     ) -> Result<Leased> {
         if let Some(request) = request
-            && let Some(lease) = self.remember_empty_workflow_poll(request, worker_id, task_queue, "empty").await?
+            && let Some(lease) = self.remember_empty_workflow_poll(request, body, "empty").await?
         {
             return Self::replayed(lease, encoding);
         }
@@ -1686,7 +1695,7 @@ where
                     // A later probe that cannot get a read slot by the poll's
                     // deadline answers as at its deadline (Server #1355).
                     let Some(mut reads) = self.probe_reads(first_probe, deadline).await? else {
-                        return self.empty_task_kinds_answer(request.as_ref(), &worker_id, &task_queue, encoding).await;
+                        return self.empty_task_kinds_answer(request.as_ref(), body, encoding).await;
                     };
                     let holds = self.worker_poll_fence_holds(reads.get(), fence, &worker_id).await;
                     reads.finish().await;
@@ -1703,7 +1712,7 @@ where
             match probed {
                 Some(Probe::Stale) => {
                     if let Some(request) = &request
-                        && let Some(lease) = self.remember_empty_workflow_poll(request, &worker_id, &task_queue, super::worker_poll_fence::STALE).await?
+                        && let Some(lease) = self.remember_empty_workflow_poll(request, body, super::worker_poll_fence::STALE).await?
                     {
                         return Self::replayed(lease, encoding);
                     }
@@ -1718,7 +1727,7 @@ where
                 None => {}
             }
             if tokio::time::Instant::now() >= deadline {
-                return self.empty_task_kinds_answer(request.as_ref(), &worker_id, &task_queue, encoding).await;
+                return self.empty_task_kinds_answer(request.as_ref(), body, encoding).await;
             }
             // A workflow poll that also takes validation tasks waits in the
             // worker pool, as a workflow poll does.

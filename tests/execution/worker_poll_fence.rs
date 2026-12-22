@@ -602,3 +602,172 @@ async fn recovery_finds_abandoned_leases_anywhere_and_honors_the_scan_limit() {
     // Five recovered (one of them leased by this poll), two left for the next probe.
     assert_eq!(still_abandoned, 2, "{rows:?}");
 }
+
+// Server #2033: a poll that carries the active registration's token.
+const AGED: &str = "UPDATE workflow_worker_registrations SET last_heartbeat_at='2000-01-01 00:00:00'";
+
+async fn token_of(app: &Router, worker: &str) -> Value {
+    let mut definition = registration(worker, None);
+    definition["capabilities"] = json!(["update_validation_tasks"]);
+    let (status, body) = request(app, "POST", "/api/worker/register", definition).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["registration_token"].clone()
+}
+
+/// Whether the worker counts as heard from again.
+async fn is_fresh(database: &TestDatabase, worker: &str) -> bool {
+    let sql = format!("SELECT worker_id,status FROM workflow_worker_registrations WHERE worker_id='{worker}' AND last_heartbeat_at>'2001-01-01 00:00:00'");
+    text_rows(database, &sql, &sql, &sql).await.len() == 1
+}
+
+// The first request after an outage is often a poll. Its token shows that the
+// same process is still there, so it renews the registration and leases work.
+// The activity the worker was running stays its own.
+#[tokio::test]
+async fn a_poll_with_the_current_token_renews_an_aged_registration() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for kinds in [json!(["workflow"]), json!(["workflow", "update_validation"])] {
+        let worker = format!("aged-{}", kinds.as_array().unwrap().len());
+        let token = token_of(&app, &worker).await;
+        schedule_activity(&app, &worker).await;
+        let running = poll_now(&app, &worker, "activity").await["task"].clone();
+        assert!(running.is_object(), "{running}");
+        let (status, body) = request(&app, "POST", "/api/workflows", json!({"workflow_id":format!("{worker}-second"),"workflow_type":"echo",
+            "task_queue":worker,"input":envelope(Payload::Array(vec![]))})).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        database.execute(AGED).await;
+
+        // Without the token, or with another one, nothing shows who polls.
+        for unproven in [Value::Null, json!("0123456789abcdef0123456789abcdef")] {
+            let (status, body) = request(&app, "POST", "/api/worker/activity-tasks/poll",
+                json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":0,"registration_token":unproven})).await;
+            assert_eq!((status, outcome(&body, &worker)), (StatusCode::OK, stale()), "{unproven}: {body}");
+            assert!(!is_fresh(&database, &worker).await, "{unproven}");
+        }
+
+        let mut poll = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":0,"registration_token":token});
+        if kinds.as_array().unwrap().len() > 1 {
+            poll["task_kinds"] = kinds.clone();
+        }
+        let (status, body) = request(&app, "POST", "/api/worker/workflow-tasks/poll", poll).await;
+        assert_eq!((status, body["poll_status"].clone(), body["task"]["workflow_id"].clone()),
+            (StatusCode::OK, json!("leased"), json!(format!("{worker}-second"))), "{kinds}: {body}");
+        assert!(is_fresh(&database, &worker).await, "{kinds}");
+
+        let (status, done) = request(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", running["task_id"].as_str().unwrap()),
+            json!({"activity_attempt_id":running["activity_attempt_id"],"lease_owner":worker,"registration_token":token,
+                "result":envelope(Payload::Long(1))})).await;
+        assert_eq!((status, done["recorded"].clone()), (StatusCode::OK, json!(true)), "{done}");
+    }
+
+    let token = token_of(&app, "aged-activity").await;
+    schedule_activity(&app, "aged-activity").await;
+    database.execute(AGED).await;
+    let (status, body) = request(&app, "POST", "/api/worker/activity-tasks/poll",
+        json!({"worker_id":"aged-activity","task_queue":"aged-activity","timeout_seconds":0,"registration_token":token})).await;
+    assert_eq!((status, outcome(&body, "aged-activity")), (StatusCode::OK, leased()), "{body}");
+}
+
+#[tokio::test]
+async fn a_query_poll_with_the_current_token_renews_an_aged_registration() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register_query_worker(&app, "aged-query", None).await;
+    let sql = "SELECT token,status FROM dw_worker_registration_incarnations WHERE worker_id='aged-query'";
+    let token = text_rows(&database, sql, sql, sql).await.pop().unwrap().0;
+    for id in [json!(null), json!("aged-query-poll")] {
+        database.execute(AGED).await;
+        let poll = |token: Option<&str>| {
+            let mut body = json!({"worker_id":"aged-query","task_queue":"test","timeout_seconds":0});
+            if !id.is_null() { body["poll_request_id"] = id.clone(); }
+            if let Some(token) = token { body["registration_token"] = json!(token); }
+            request(&app, "POST", "/api/worker/query-tasks/poll", body)
+        };
+        let (status, body) = poll(None).await;
+        assert_eq!((status, body["poll_status"].clone()), (StatusCode::OK, json!("stale_worker_registration")), "{id}: {body}");
+        let (status, body) = poll(Some(&token)).await;
+        assert_eq!((status, body["poll_status"].clone()), (StatusCode::OK, json!("empty")), "{id}: {body}");
+        assert!(is_fresh(&database, "aged-query").await, "{id}");
+    }
+}
+
+// The heartbeat ages while the poll is held: the poll goes on for the rest of
+// its wait, with or without a request ID.
+#[tokio::test]
+async fn a_registration_that_ages_during_a_held_poll_keeps_it() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for kind in ["workflow", "activity"] {
+        for id in [None, Some("held-request")] {
+            let worker = format!("ages-{kind}-{}", id.is_some());
+            let token = token_of(&app, &worker).await;
+            let held = {
+                let (app, mut body) = (app.clone(), json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":6,"registration_token":token}));
+                if let Some(id) = id { body["poll_request_id"] = json!(id); }
+                let path = format!("/api/worker/{kind}-tasks/poll");
+                tokio::spawn(async move { request(&app, "POST", &path, body).await })
+            };
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            database.execute(sqlx::AssertSqlSafe(format!("{AGED} WHERE worker_id='{worker}'"))).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            start_on(&app, &worker).await;
+            if kind == "activity" {
+                let task = {
+                    let (status, body) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
+                        json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":0,"registration_token":token})).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    body["task"].clone()
+                };
+                let done = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))}])).await;
+                assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+            }
+            assert_eq!(outcome(&answer(held).await, &worker), leased(), "{worker}");
+        }
+    }
+}
+
+// A registration whose leases were recovered, or that was replaced or
+// deregistered, is over: the token can't bring it back.
+#[tokio::test]
+async fn a_poll_never_renews_a_superseded_replaced_or_deregistered_registration() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let poll = |worker: &'static str, token: Value| {
+        request(&app, "POST", "/api/worker/activity-tasks/poll",
+            json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":0,"registration_token":token}))
+    };
+
+    // Another worker recovers the aged worker's workflow lease.
+    let token = token_of(&app, "recovered").await;
+    start_on(&app, "recovered").await;
+    assert!(poll_now(&app, "recovered", "workflow").await["task"].is_object());
+    database.execute(AGED).await;
+    let mut other = registration("recoverer", None);
+    other["task_queue"] = json!("recovered");
+    assert_eq!(request(&app, "POST", "/api/worker/register", other).await.0, StatusCode::CREATED);
+    let (_, taken) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"recoverer","task_queue":"recovered","timeout_seconds":0})).await;
+    assert_eq!(taken["task"]["workflow_task_attempt"], 2, "{taken}");
+    let (status, body) = poll("recovered", token).await;
+    assert_eq!((status, outcome(&body, "recovered")), (StatusCode::OK, stale()), "{body}");
+    assert_eq!(registration_status(&database, "recovered").await, "superseded");
+    assert!(!is_fresh(&database, "recovered").await);
+
+    // The same worker ID registered again: only the new token renews.
+    let old = token_of(&app, "replaced").await;
+    let new = token_of(&app, "replaced").await;
+    database.execute(AGED).await;
+    let (status, body) = poll("replaced", old).await;
+    assert_eq!((status, outcome(&body, "replaced")), (StatusCode::OK, stale()), "{body}");
+    assert!(!is_fresh(&database, "replaced").await);
+    let (status, body) = poll("replaced", new).await;
+    assert_eq!((status, body["poll_status"].clone()), (StatusCode::OK, json!("empty")), "{body}");
+
+    let token = token_of(&app, "gone").await;
+    let (status, body) = request(&app, "POST", "/api/worker/registrations/gone/deregister", json!({"registration_token":token})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = poll("gone", token).await;
+    assert_ne!((status, body["poll_status"].clone()), (StatusCode::OK, json!("empty")), "{body}");
+    assert_eq!(registration_status(&database, "gone").await, "", "{body}");
+}

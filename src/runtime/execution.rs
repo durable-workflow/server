@@ -21,7 +21,7 @@ enum DatabaseOptions<'a> {
     MySql(MySqlConnectOptions),
 }
 
-enum Storage {
+pub(super) enum Storage {
     Sqlite(Store<Sqlite>),
     Postgres(Store<Postgres>),
     MySql(Store<MySql>),
@@ -764,6 +764,10 @@ impl Runtime {
     /// (DW_WORKER_POLL_TIMEOUT).
     pub(super) fn worker_poll_wait(&self) -> u64 {
         u64::try_from(self.queries.worker_poll_timeout_seconds).unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub(super) fn storage_for_tests(&self) -> &Storage {
+        &self.storage
     }
     /// A query-task poll's default wait (`queryPollTimeoutSeconds`).
     pub(super) fn query_poll_wait(&self) -> u64 {
@@ -2459,11 +2463,16 @@ impl Runtime {
                 .and_then(|seconds| u64::try_from(seconds).ok())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_poll_timeout"))?,
         };
-        let leased = match &*self.storage {
-            Storage::Sqlite(store) => store.multiplexed_poll(&body, &kinds, protocol_version, pages, timeout, wait).await?,
-            Storage::Postgres(store) => store.multiplexed_poll(&body, &kinds, protocol_version, pages, timeout, wait).await?,
-            Storage::MySql(store) => store.multiplexed_poll(&body, &kinds, protocol_version, pages, timeout, wait).await?,
-        };
+        let kinds = &kinds;
+        let leased = super::poll_liveness::poll(&self.storage, body, timeout, |body| async move {
+            // A repeat waits only for the rest of the poll's time.
+            let timeout = body["timeout_seconds"].as_u64().map_or(timeout, |left| left.min(timeout));
+            match &*self.storage {
+                Storage::Sqlite(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout, wait).await,
+                Storage::Postgres(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout, wait).await,
+                Storage::MySql(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout, wait).await,
+            }
+        }).await?;
         match leased {
             super::update_validation::Leased::Workflow(answer) => mark(answer),
             super::update_validation::Leased::Validation(task_id, attempt) => {
@@ -2539,14 +2548,27 @@ impl Runtime {
         let page = if endpoint == "workflow" {
             self.history_pages().poll(super::history_pages::requested_size(body)?, encoding)
         } else { None };
-        let request = IncomingOffer {
+        let mut request = IncomingOffer {
             scope: OfferScope { worker_id, queue, endpoint, request_id: &request_id, kinds: &kinds },
             body, protocol, page, timeout, packet,
         };
-        let outcome = match &*self.storage {
-            Storage::Sqlite(store) => store.dispatch_task_offer(&request, keys, &self.offer_window, &self.queries).await,
-            Storage::Postgres(store) => store.dispatch_task_offer(&request, keys, &self.offer_window, &self.queries).await,
-            Storage::MySql(store) => store.dispatch_task_offer(&request, keys, &self.offer_window, &self.queries).await,
+        let mut liveness = super::poll_liveness::Liveness::of(&self.storage, body, timeout);
+        let outcome = loop {
+            let outcome = match &*self.storage {
+                Storage::Sqlite(store) => store.dispatch_task_offer(&request, keys, &self.offer_window, &self.queries).await,
+                Storage::Postgres(store) => store.dispatch_task_offer(&request, keys, &self.offer_window, &self.queries).await,
+                Storage::MySql(store) => store.dispatch_task_offer(&request, keys, &self.offer_window, &self.queries).await,
+            };
+            // As for the ordinary polls (`poll_liveness`): the token names
+            // the registration, however old its last heartbeat is.
+            if !matches!(outcome, Err(super::RuntimeError::Refused { reason: "worker_registration_lost_authority", .. })) {
+                break outcome;
+            }
+            match liveness.renew().await? {
+                super::poll_liveness::Renewal::Fresh => request.timeout = liveness.left(),
+                super::poll_liveness::Renewal::Aged if packet.is_none() => break Ok(Delivery::Offer(None)),
+                _ => break outcome,
+            }
         };
         let refusal = |status, reason| Ok((StatusCode::CONFLICT, json!({"task":null,"poll_status":status,"reason":reason})));
         let outcome = match outcome {
@@ -2584,11 +2606,13 @@ impl Runtime {
     }
 
     pub(crate) async fn poll_query(&self, body: Value, protocol: &str) -> Result<Value> {
-        match &*self.storage {
-            Storage::Sqlite(store) => store.poll_query(body, &self.queries, protocol).await,
-            Storage::Postgres(store) => store.poll_query(body, &self.queries, protocol).await,
-            Storage::MySql(store) => store.poll_query(body, &self.queries, protocol).await,
-        }
+        super::poll_liveness::poll(&self.storage, body, self.query_poll_wait(), |body| async move {
+            match &*self.storage {
+                Storage::Sqlite(store) => store.poll_query(body, &self.queries, protocol).await,
+                Storage::Postgres(store) => store.poll_query(body, &self.queries, protocol).await,
+                Storage::MySql(store) => store.poll_query(body, &self.queries, protocol).await,
+            }
+        }).await
     }
 
     pub(crate) async fn release_unsupported_query_patch(&self, task_id: &str, body: Value) -> Result<Value> {
@@ -2957,7 +2981,18 @@ impl Runtime {
     }
     #[cfg(test)]
     delegate!(poll(body: Value, kind: &'static str, protocol_version: &str) -> Result<Value>);
-    delegate!(poll_with_trace_registration(body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages, default_wait: u64, grants: super::avro_json_strict::PollGrants<'_>) -> Result<Value>);
+    pub(crate) async fn poll_with_trace_registration(
+        &self, body: Value, kind: &'static str, protocol_version: &str, pages: super::history_pages::HistoryPages,
+        default_wait: u64, grants: super::avro_json_strict::PollGrants<'_>,
+    ) -> Result<Value> {
+        super::poll_liveness::poll(&self.storage, body, default_wait, |body| async move {
+            match &*self.storage {
+                Storage::Sqlite(store) => store.poll_with_trace_registration(body, kind, protocol_version, pages, default_wait, grants).await,
+                Storage::Postgres(store) => store.poll_with_trace_registration(body, kind, protocol_version, pages, default_wait, grants).await,
+                Storage::MySql(store) => store.poll_with_trace_registration(body, kind, protocol_version, pages, default_wait, grants).await,
+            }
+        }).await
+    }
     delegate!(decline_strict_activity_delivery(task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<Value>) -> Result<()>);
     delegate!(strict_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
     delegate!(strict_registration(worker_id: &str) -> Result<bool>);
