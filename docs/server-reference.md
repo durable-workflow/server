@@ -2594,42 +2594,27 @@ resumed the queue and when. It is not a concurrency cap: a cap setting of `0`
 never pauses a queue. See
 [the contract](contracts/task-queue-activity-dispatch-pause.md).
 
-Task queue responses include an `admission` object so operators can separate
-worker-local capacity from server-side queue and query-task admission limits. Workflow
-and activity entries report active worker count, configured slots from worker
-registrations, leased and ready counts, available slots, optional server-side
-queue and namespace active lease caps, optional queue and namespace per-minute
-dispatch caps, optional downstream budget-group dispatch caps, and a status such as
-`accepting`, `throttled`, `saturated`, `no_slots`, or `no_active_workers`. Set
-`DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_QUEUE` and
-`DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_QUEUE` to cap active leases per
-namespace/task queue. Set `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE`
-and `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE` to cap active leases
-across all task queues in a namespace. Set `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE` and
-`DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE` to smooth downstream dispatch per
-namespace/task queue. Set `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE`
-and `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE` to smooth
-tenant-wide dispatch across all queues in a namespace, or use
-`DW_TASK_QUEUE_ADMISSION_OVERRIDES` for exact queue and namespace overrides
-keyed by `namespace:task_queue`, `namespace:*`, `task_queue`, or `*`. Override
-entries may set `workflow_tasks.max_active_leases`,
-`workflow_tasks.max_active_leases_per_namespace`,
-`workflow_tasks.max_dispatches_per_minute`,
-`workflow_tasks.max_dispatches_per_minute_per_namespace`,
-`workflow_tasks.dispatch_budget_group`,
-`workflow_tasks.max_dispatches_per_minute_per_budget_group`,
-`activity_tasks.max_active_leases`,
-`activity_tasks.max_active_leases_per_namespace`,
-`activity_tasks.max_dispatches_per_minute`, or
-`activity_tasks.max_dispatches_per_minute_per_namespace`,
-`activity_tasks.dispatch_budget_group`, or
-`activity_tasks.max_dispatches_per_minute_per_budget_group`. Give several
-queues the same `dispatch_budget_group` when they share a rate-limited
-downstream dependency and should consume one namespace-scoped per-minute
-budget without throttling every queue in the namespace. Query-task
-entries report `server.query_tasks.max_pending_per_queue`, approximate pending
-count, remaining capacity, cache-lock support, and whether the queue is
-`accepting`, `full`, or `unavailable`.
+Task queue responses include an `admission` object that shows whether the
+workers of a queue can take more work. The workflow and activity entries
+report the number of active workers, the slots that these workers registered,
+the leased and ready tasks, the available slots and a `status`:
+
+| `status` | Meaning |
+| --- | --- |
+| `accepting` | At least one slot is free. |
+| `saturated` | Every slot is taken. |
+| `no_slots` | The active workers registered no slots for this kind of task. |
+| `no_active_workers` | No worker with a fresh heartbeat polls the queue. |
+
+The Server itself doesn't limit leases or dispatches, so the `server_max_…` and
+`server_remaining_…` fields are `null`. It
+[refuses to start](#settings-native-refuses) with a setting that asks for
+such a limit. To run fewer tasks at a time, lower the slots of the workers. To
+hold a queue, pause its activity dispatch.
+
+The query-task entry reports the approximate number of pending queries on the
+queue, the limit, the capacity that is left in the namespace, and whether it is
+`accepting` or `full`.
 
 ### Search Attributes
 - `GET /api/search-attributes` — List search attributes
