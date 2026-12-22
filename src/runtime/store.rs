@@ -8576,6 +8576,7 @@ where
         for event in events.iter_mut() {
             event["namespace"] = json!(namespace);
         }
+        Self::without_workflow_condition_hashes(connection, run_id, super::workflow_import_conditions::Reader::TaskHolder, events).await?;
         Self::with_signal_sequences_at(connection, run_id, events, snapshot).await
     }
 

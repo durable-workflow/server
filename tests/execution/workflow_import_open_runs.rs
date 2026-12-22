@@ -20,12 +20,11 @@ macro_rules! exports {
     };
 }
 exports!("activity", "activity-backoff", "activity-done", "activity-failed", "activity-retry", "activity-timeouts",
-    "cancel-requested", "compatibility", "compensating", "condition",
-    "condition-timeout", "continued", "local-activity", "long-history", "markers", "nested-parallel",
+    "cancel-requested", "compatibility", "compensating", "continued", "local-activity", "long-history", "markers", "nested-parallel",
     "parallel-activities", "parallel-half", "parallel-mixed", "select", "signal",
     "signal-consumed", "signal-early", "signal-received", "signal-timed-out", "signal-timeout", "signal-timeout-fired",
     "signals-two", "timed-signal-applied", "timer", "timer-fired", "updatable", "update-applied", "update-pending",
-    "update-submitted", "validated-update", "workflow-task");
+    "update-submitted", "workflow-task");
 
 /// The export with every time moved by one offset: the export happened 46
 /// seconds ago, so its 45 second timers are due.
@@ -378,9 +377,6 @@ async fn every_other_open_state_is_refused_by_the_dry_run_and_the_import() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     for (name, rule, names) in [
-        ("condition", "open_run.condition_wait", "on a condition"),
-        ("condition-timeout", "open_run.condition_wait", "on a condition"),
-        ("validated-update", "open_run.condition_wait", "on a condition"),
         ("update-submitted", "open_run.update_not_applied", "hasn't applied"),
         ("update-pending", "open_run.update_not_applied", "hasn't applied"),
         ("signal-timeout", "open_run.signal_timeout", "a signal with a timeout"),

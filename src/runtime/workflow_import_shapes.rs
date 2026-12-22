@@ -22,6 +22,7 @@ const EVENT_TYPES: &[&str] = &[
     "SignalWaitOpened", "SignalReceived", "SignalApplied", "UpdateAccepted", "UpdateApplied", "UpdateCompleted",
     "MessageCursorAdvanced", "SideEffectRecorded", "VersionMarkerRecorded", "MemoUpserted", "SearchAttributesUpserted",
     "CooperativeCancellationRequested", "ChildWorkflowScheduled", "ChildRunStarted", "ChildRunCompleted", "ChildRunFailed",
+    "ConditionWaitOpened", "ConditionWaitSatisfied", "ConditionWaitTimedOut",
 ];
 
 /// What to do with a run this Server doesn't accept.
@@ -37,9 +38,7 @@ fn named(kind: &str) -> Option<(&'static str, &'static str)> {
         "ChildRunCancelled" | "ChildRunTerminated" => {
             ("open_run.child_workflow", "The open run has a child workflow that was cancelled or terminated")
         }
-        "ConditionWaitOpened" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "ConditionWaitCancelled" => {
-            ("open_run.condition_wait", "The open run waits, or has waited, on a condition")
-        }
+        "ConditionWaitCancelled" => ("open_run.condition_wait", "The open run has a condition wait that was cancelled"),
         "SelectionResolved" | "SelectionOperationCancelled" | "SelectionCandidateReady" => {
             ("open_run.selection", "The open run uses select()")
         }
@@ -105,8 +104,8 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
                     warnings.push(finding(rule, &format!("The open run starts a child workflow with a cancellation policy. Use a worker with cooperative cancellation. Any other worker can't start another child with such a policy, and the run waits until one that can takes it over. {COOPERATIVE}")));
                 }
             }
-            // Proven only for a signal that arrived before its timeout.
-            "TimerCancelled" if text(field("timer_kind")) != Some("signal_timeout") => {
+            // Proven only for a wait that ended before its timeout.
+            "TimerCancelled" if !matches!(text(field("timer_kind")), Some("signal_timeout" | "condition_timeout")) => {
                 refuse(errors, "open_run.timer_cancelled", "The open run has a cancelled timer");
             }
             "MessageCursorAdvanced" if !text(field("stream_key")).is_some_and(|key| key.starts_with("instance:")) => {
@@ -126,6 +125,9 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
     }) {
         refuse(errors, "open_run.signal_timeout", "The open run waits, or has waited in vain, for a signal with a timeout");
     }
+    if super::workflow_import_conditions::repeated(bundle) {
+        refuse(errors, "open_run.condition_repeated", "The open run has two condition waits in a row that a worker can't tell apart");
+    }
     if !unproven.is_empty() {
         refuse(errors, "open_run.history_unproven", &format!("The open run's history holds {}", unproven.join(", ")));
     }
@@ -141,19 +143,23 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
     if compatibility.is_some() {
         refuse(errors, "open_run.compatibility", "The open run is pinned to a worker compatibility marker");
     }
-    // Something must be able to wake the run: a ready task, a signal wait
-    // that nothing has resolved, or an open child. A run that waits on
-    // something refused above already has its reason.
-    let open_signal_wait = events.iter().any(|event| {
-        let wait = text(event.at(&["payload", "signal_wait_id"]));
-        text(event.get("type")) == Some("SignalWaitOpened") && !events.iter().any(|other| {
-            matches!(text(other.get("type")), Some("SignalApplied"))
-                && text(other.at(&["payload", "signal_wait_id"])) == wait
+    // Something must be able to wake the run: a ready task, a signal or
+    // condition wait that nothing has resolved, or an open child. A run that
+    // waits on something refused above already has its reason.
+    let open_wait = events.iter().any(|event| {
+        let (id, ends): (_, &[&str]) = match text(event.get("type")) {
+            Some("SignalWaitOpened") => ("signal_wait_id", &["SignalApplied"]),
+            Some("ConditionWaitOpened") => ("condition_wait_id", &["ConditionWaitSatisfied", "ConditionWaitTimedOut"]),
+            _ => return false,
+        };
+        !events.iter().any(|other| {
+            text(other.get("type")).is_some_and(|kind| ends.contains(&kind))
+                && text(other.at(&["payload", id])) == text(event.at(&["payload", id]))
         })
     });
     let explained = errors.iter().any(|error| error["rule"].as_str().is_some_and(|rule| rule.starts_with("open_run.")));
-    if !explained && !open_signal_wait && super::workflow_import_children::open_children(bundle).is_empty()
+    if !explained && !open_wait && super::workflow_import_children::open_children(bundle).is_empty()
         && !tasks.iter().any(|task| text(task.get("status")) == Some("ready")) {
-        refuse(errors, "open_run.nothing_pending", "The open run has no ready task and waits for no signal or child workflow");
+        refuse(errors, "open_run.nothing_pending", "The open run has no ready task and waits for no signal, condition or child workflow");
     }
 }

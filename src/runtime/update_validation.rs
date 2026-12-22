@@ -1157,6 +1157,9 @@ where
             // A consumed signal's late `workflow_sequence`, once this history
             // holds its application, as a query's (Server #1922).
             Self::with_applied_signal_sequences(connection, &run_id, &mut history).await?;
+            if let Some(owner) = DB::optional_string(&task, "lease_owner")? {
+                Self::without_workflow_condition_hashes(connection, &run_id, super::workflow_import_conditions::Reader::Worker(&owner), &mut history).await?;
+            }
             payload = json!({"workflow_class":DB::optional_string(&run, "workflow_class")?,
                 "workflow_arguments":DB::optional_string(&run, "arguments")?.as_deref().map(wire),
                 "run_status":DB::string(&run, "status")?,

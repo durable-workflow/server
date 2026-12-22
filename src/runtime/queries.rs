@@ -1405,7 +1405,7 @@ where
                 let Some(projection) = self.query_replay_projection(&mut read, &task, &worker, reader).await? else {
                     continue;
                 };
-                if !matches!(Self::query_delivery_history(&mut *read, &mut task, projection).await?, QueryHistory::Ready) {
+                if !matches!(Self::query_delivery_history(&mut *read, &mut task, &DB::string(&worker, "worker_id")?, projection).await?, QueryHistory::Ready) {
                     continue;
                 }
                 let eligibility_digest = Some(Self::query_offer_digest(&task)?);
@@ -1587,7 +1587,7 @@ where
                 }
                 continue;
             }
-            match Self::query_delivery_history(tx, &mut task, projection).await? {
+            match Self::query_delivery_history(tx, &mut task, owner, projection).await? {
                 QueryHistory::Ready => {}
                 QueryHistory::Incompatible => continue,
                 QueryHistory::Failed => {
@@ -1730,7 +1730,7 @@ where
         Ok(Some(QueryProjection { turns: project_turns, flags }))
     }
 
-    async fn query_delivery_history(conn: &mut DB::Connection, task: &mut Value, eligibility: QueryProjection) -> Result<QueryHistory> {
+    async fn query_delivery_history(conn: &mut DB::Connection, task: &mut Value, worker_id: &str, eligibility: QueryProjection) -> Result<QueryHistory> {
         let run_id = task["run_id"].as_str().unwrap_or_default().to_owned();
         let run = Self::query("SELECT id,workflow_instance_id,started_at,status,last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(&run_id)
@@ -1754,6 +1754,7 @@ where
         // A consumed signal's late `workflow_sequence`, once the history
         // through the cut holds its application (Server #1922).
         Self::with_applied_signal_sequences(conn, &run_id, &mut history).await?;
+        Self::without_workflow_condition_hashes(conn, &run_id, super::workflow_import_conditions::Reader::Worker(worker_id), &mut history).await?;
         let activated = super::sdk_behavior_flags::events_contain_activation(&history);
         if activated && !eligibility.flags {
             return Ok(QueryHistory::Incompatible);

@@ -367,6 +367,7 @@ store_methods! {
         let (mut events, next) = Self::task_history_page_through(
             &mut tx, &run_id, 0, MAX_HISTORY_EVENTS, last, Some(self.namespace.as_ref()),
         ).await?;
+        Self::without_workflow_condition_hashes(&mut tx, &run_id, super::workflow_import_conditions::Reader::Worker(owner), &mut events).await?;
         Self::with_signal_sequences(&mut tx, &run_id, &mut events).await?;
         tx.commit().await?;
         // The prefix proof relies on an append-only, gap-free, timed history.

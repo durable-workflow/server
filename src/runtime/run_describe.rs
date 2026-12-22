@@ -376,6 +376,7 @@ where
         }
         fields.extend(compatibility);
         fields.extend(super::workflow_import::provenance::<DB>(run)?);
+        fields.extend(Self::relaxed_replay_checks(&mut **tx, run, &run_id).await?);
         // `ServerWorkflowControlPlane::withDefinitionRouting`.
         // A Waterline v1 projection has no standalone routing, and may have
         // no task queue at all.

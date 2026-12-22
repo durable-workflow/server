@@ -59,14 +59,36 @@ Accepted states:
   once a worker registers their handlers.
 - The run has received signals its workflow hasn't consumed. The next waits take
   them, in the order they arrived.
+- The run waits on a condition, with or without a timeout. A timeout keeps
+  counting from the time in the export.
 - A child workflow is running, or has completed or failed. An open child is a
   run of its own, and it has to be imported before its parent
   ([Child workflows](#child-workflows)).
 - An `all()` of activities, timers and child workflows is running, with any
   number of them done.
 - The history before that point holds only the events above, applied signals
-  (with or without a timeout) and updates, activity heartbeats, local activities, side effects, version
-  markers, memo and search attribute changes, or a continue-as-new.
+  (with or without a timeout) and updates, conditions that were met or timed
+  out, child workflows that completed or failed, activity heartbeats, local
+  activities, side effects, version markers, memo and search attribute changes,
+  or a continue-as-new.
+
+Children are imported before their parent. The import of a parent whose open
+child isn't here is refused with `open_run.child_not_imported`, and the message
+names the child's run. Import that run, then repeat the import. An open child is
+accepted with the warning `open_run.child_of_parent`, which names the parent's
+run. The child can go on before its parent arrives. The parent's import then
+records the runs the child continued into and its result. A child that has
+closed in the source application doesn't need to be imported.
+
+Condition waits: Workflow records a hash of the condition's source code with
+each wait, as `condition_definition_fingerprint`. The PHP SDK's worker checks
+that hash on replay, and the same condition written for the SDK never has the
+hash Workflow recorded. So a PHP worker gets an imported run's history without
+the hashes Workflow recorded. It still checks each wait's key and timeout, and
+it checks the hashes of waits opened here. The stored history, the history
+route and every export keep Workflow's hashes. The run's detail view lists the
+check that is left out:
+`"relaxed_replay_checks": ["condition_definition_fingerprint"]`.
 
 Refused states, each with its rule. Let the run finish in the source
 application, then import it.
@@ -76,19 +98,20 @@ application, then import it.
 | `open_run.child_workflow` | has a child workflow that was cancelled or terminated |
 | `open_run.child_continued` | is a child that continued as new or was retried, or has such a child |
 | `open_run.child_not_imported` | waits for a child whose run isn't in the namespace yet |
-| `open_run.condition_wait` | waits, or has waited, on a condition |
+| `open_run.condition_wait` | has a condition wait that was cancelled |
+| `open_run.condition_repeated` | has two condition waits in a row with the same key, or both without one. The first was met, and the second has the same or a shorter timeout. Without Workflow's hashes a PHP worker can't tell them apart |
 | `open_run.selection` | uses `select()` |
 | `open_run.nested_group` | has a group inside another group |
 | `open_run.group_member` | has a group with members other than activities, timers and child workflows |
 | `open_run.signal_timeout` | waits for a signal with a timeout, or such a wait timed out |
 | `open_run.update_not_applied` | has accepted an update its workflow hasn't applied |
-| `open_run.timer_cancelled` | has a cancelled timer, other than the timeout of a signal that arrived |
+| `open_run.timer_cancelled` | has a cancelled timer, other than the timeout of a signal that arrived or a condition that was met |
 | `open_run.cancellation_delivered` | is cleaning up after a cancellation |
 | `open_run.workflow_timeout` | has an execution or run timeout |
 | `open_run.message_stream` | reads a message stream |
 | `open_run.compatibility` | is pinned to a worker compatibility marker |
 | `open_run.task_failed` | has a failed task |
-| `open_run.nothing_pending` | has no ready task and waits for no signal |
+| `open_run.nothing_pending` | has no ready task and waits for no signal, condition or child workflow |
 | `open_run.history_unproven` | has an event of any other type; the message lists the types |
 
 The import accepts a run with a cancellation it hasn't seen yet and returns the
