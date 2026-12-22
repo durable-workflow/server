@@ -15,6 +15,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/shared-server-fixtures.yml
+      - .github/workflows/interleavings-nightly.yml
       - .gitattributes
       - .cargo/**
       - Cargo.toml

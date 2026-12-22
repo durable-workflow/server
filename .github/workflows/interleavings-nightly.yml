@@ -166,12 +166,10 @@ jobs:
       - name: Report what was explored
         if: always()
         run: |
-          {
-            echo "### $DATABASE: $DW_EXPLORER_SHARD"
-            echo '```'
-            grep -E '^(interleavings |coverage |  [^ ]+: took effect)' evidence/interleavings-deep.txt || echo "no report"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(interleavings |coverage |  [^ ]+: took effect)' evidence/interleavings-deep.txt > evidence/coverage.txt || echo "no report" > evidence/coverage.txt
+          printf '### %s: %s\n```\n' "$DATABASE" "$DW_EXPLORER_SHARD" >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/coverage.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the exploration log
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
