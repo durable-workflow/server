@@ -52,6 +52,8 @@ async fn system_metrics_count_a_failed_workflow_task_and_the_namespace_state_lik
     register(&app, "metrics-worker", json!(["echo", "other"]), json!([])).await;
     start_type(&app, "metrics-a", "echo").await;
     start_type(&app, "metrics-b", "other").await;
+    // With `DW_ASYNC_RUN_SUMMARY` the runs' summaries are still queued now.
+    assert_eq!(system_metrics(&app, "GET").await["dw_projection_drift_total"]["total"], 0);
     let task = poll(&app, "metrics-worker", "workflow").await;
     assert_eq!(task["workflow_type"], "echo", "{task}");
     let (status, body) = request(&app, "POST",

@@ -66,6 +66,24 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.21.0 / Server 3.74.0 (native)
+
+Chart 6.21.0 selects [native Server 3.74.0](../../../../docs/releases/3.74.0.md).
+It uses the same database schema as 3.73.0, so an upgrade from chart 6.20.0
+needs no schema step, and the chart's values are unchanged.
+
+- A worker's own heartbeat no longer ends its open polls. TypeScript workers
+  on SDK 0.1.1 to 0.4.0 started their running activities again at every
+  heartbeat (#2034). A poll after an outage now counts as a heartbeat (#2036).
+- More open runs imported from the embedded package continue, and the import
+  refuses the ones the Server can't continue. If you already imported open
+  runs, check them as the release notes describe (#2037, #2041).
+- Upgrade PHP workers to SDK 3.63.2 first. The release notes say what to
+  change if you can't.
+- Redrive accepts runs with more kinds of completed steps (#2012, #2032).
+- A worker that isn't built on an SDK can register with `runtime: "other"`
+  (#1984, #2031).
+
 ### Chart 6.20.0 / Server 3.73.0 (native)
 
 Chart 6.20.0 selects [native Server 3.73.0](../../../../docs/releases/3.73.0.md).
