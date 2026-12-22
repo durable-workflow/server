@@ -2,7 +2,7 @@
 //! finish here. The bundles are unmodified exports of Workflow 2.52.0. Each
 //! test runs on the selected execution backend.
 use super::workflow_import_fences::{import, with_integrity};
-use super::workflow_import_open_runs::{accept, approve, complete, moved_to_now, next, pay, refuses, run_activity, ROUTE};
+use super::workflow_import_open_runs::{accept, approve, complete, finish_after_updates, moved_to_now, next, pay, refuses, run_activity, ROUTE};
 use super::*;
 
 macro_rules! exports {
@@ -19,7 +19,8 @@ exports!("child", "child-of-parent", "child-closed", "child-continued", "child-c
     "child-failed.child-1.failed-1",
     "child-policies", "child-policies.child-1", "grandparent", "grandparent.child-1", "grandparent.child-2",
     "parallel-child-half", "parallel-child-half.child-2", "parallel-child-mixed", "parallel-child-mixed.child-1",
-    "parallel-children", "parallel-children.child-1", "parallel-children.child-2");
+    "parallel-children", "parallel-children.child-1", "parallel-children.child-2",
+    "updatable-parent", "updatable-parent.child-1", "updatable-parent.child-2");
 
 struct Lab {
     database: TestDatabase,
@@ -98,6 +99,43 @@ async fn an_imported_parent_gets_the_result_of_its_imported_child() {
     let [result] = lab.events(&parent, "ChildRunCompleted").await.try_into().unwrap();
     assert_eq!(result["child_workflow_run_id"], child["workflow"]["run_id"], "{result}");
     lab.turn(&parent, complete()).await;
+    lab.closed(&parent, "completed").await;
+    lab.close().await;
+}
+
+/// The child closes while an update's task on the parent waits for a worker.
+#[tokio::test]
+async fn an_update_waiting_for_a_worker_does_not_hold_an_imported_parent() {
+    let lab = Lab::new().await;
+    // One worker per type, so the update's task can wait while the children run.
+    let mut token = Value::Null;
+    for (id, kind) in [("kid", "orders.shape.child-shape"), ("worker", "orders.shape.updatable-parent")] {
+        let contract = json!({"signals":["approve"],"queries":["isReleased"],"query_contracts":[{"name":"isReleased","parameters":[]}],
+            "updates":["release"],"update_contracts":[{"name":"release","parameters":[]}],"update_validators":[]});
+        let body = json!({"worker_id":id,"task_queue":"orders","runtime":"php","supported_workflow_types":[kind],"workflow_command_contracts":{kind:contract},
+            "capabilities":["workflow_updates","update_validation_tasks","activity_delivery_release_v1"]});
+        let (status, reply) = request_protocol(&lab.app, "POST", "/api/worker/register", body, "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        token = reply["registration_token"].clone();
+    }
+    let [parent, first, second] = ["updatable-parent", "updatable-parent.child-1", "updatable-parent.child-2"].map(export);
+    for document in [&first, &second, &parent] {
+        accept(&lab.app, "family", document).await;
+    }
+    for (index, child) in [&first, &second].into_iter().enumerate() {
+        if index == 1 {
+            let (status, reply) = request(&lab.app, "POST", "/api/workflows/updatable-parent/update/release",
+                json!({"input":envelope(Payload::Array(vec![])),"wait_for":"accepted"})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        }
+        approve(&lab.app, child["workflow"]["instance_id"].as_str().unwrap()).await;
+        let (status, reply) = request_protocol(&lab.app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":"kid","task_queue":"orders","timeout_seconds":0}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let (status, reply) = finish_task(&lab.app, &reply["task"], complete()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    finish_after_updates(&lab.app, "updatable-parent", &token).await;
     lab.closed(&parent, "completed").await;
     lab.close().await;
 }
@@ -275,7 +313,8 @@ async fn a_failed_child_and_its_parent_import_in_either_order() {
 async fn the_import_names_the_worker_a_child_policy_needs() {
     let lab = Lab::new().await;
     let warned = |report: &Value| report["eligibility"]["warnings"].as_array().unwrap().iter()
-        .any(|warning| warning["rule"] == "open_run.child_cancellation_policy" && warning["message"].as_str().unwrap().contains("cooperative cancellation"));
+        .any(|warning| warning["rule"] == "open_run.child_cancellation_policy" && ["enableCooperativeCancellation: true", "Laravel"].iter()
+            .all(|text| warning["message"].as_str().unwrap().contains(text)));
     for (child, parent, expected) in [("child-policies.child-1", "child-policies", true), ("child-of-parent", "child", false)] {
         accept(&lab.app, "child", &export(child)).await;
         let (status, report) = import(&lab.app, "default", &export(parent)).await;

@@ -59,7 +59,11 @@ Accepted states:
   once a worker registers their handlers.
 - The run has received signals its workflow hasn't consumed. The next waits take
   them, in the order they arrived.
-- An `all()` of activities and timers is running, with any number of them done.
+- A child workflow is running, or has completed or failed. An open child is a
+  run of its own, and it has to be imported before its parent
+  ([Child workflows](#child-workflows)).
+- An `all()` of activities, timers and child workflows is running, with any
+  number of them done.
 - The history before that point holds only the events above, applied signals
   (with or without a timeout) and updates, activity heartbeats, local activities, side effects, version
   markers, memo and search attribute changes, or a continue-as-new.
@@ -69,12 +73,13 @@ application, then import it.
 
 | Rule | The open run |
 | --- | --- |
-| `open_run.child_workflow` | has started a child workflow, open or closed |
-| `open_run.child_of_parent` | is a child workflow |
+| `open_run.child_workflow` | has a child workflow that was cancelled or terminated |
+| `open_run.child_continued` | is a child that continued as new or was retried, or has such a child |
+| `open_run.child_not_imported` | waits for a child whose run isn't in the namespace yet |
 | `open_run.condition_wait` | waits, or has waited, on a condition |
 | `open_run.selection` | uses `select()` |
 | `open_run.nested_group` | has a group inside another group |
-| `open_run.group_member` | has a group with members other than activities and timers |
+| `open_run.group_member` | has a group with members other than activities, timers and child workflows |
 | `open_run.signal_timeout` | waits for a signal with a timeout, or such a wait timed out |
 | `open_run.update_not_applied` | has accepted an update its workflow hasn't applied |
 | `open_run.timer_cancelled` | has a cancelled timer, other than the timeout of a signal that arrived |
@@ -87,12 +92,47 @@ application, then import it.
 | `open_run.history_unproven` | has an event of any other type; the message lists the types |
 
 The import accepts a run with a cancellation it hasn't seen yet and returns the
-warning `open_run.cancellation_requested`. Only a worker that registers the
-`cooperative_cancellation` capability can continue it.
+warning `open_run.cancellation_requested`. Only a worker with
+[cooperative cancellation](#cooperative-cancellation) can continue it.
 
 An update on an imported run runs the worker's validator when it has one. If an
 active worker doesn't say which validators it has, the update is refused with
 `update_validator_contract_missing`.
+
+### Child workflows
+
+Every child is a run with its own export. Import the open children first, from
+the bottom of the tree up, and their parent last. The parent's import checks
+that each open child is in the namespace. A child that closes on the server
+before its parent arrives still gives the parent its result. A closed child
+can be imported in any order, or not at all, because the parent's history
+already holds its result.
+
+Importing an open child returns the warning `open_run.child_of_parent`, which
+names the parent. Until the parent is imported, nothing receives the child's
+result.
+
+The parent and close policies of a child apply after the import as they did
+before it.
+
+### Cooperative cancellation
+
+A worker needs cooperative cancellation to start a child workflow with the
+parent close policy `request_cancellation`, or with a cancellation policy other
+than `abandon`. If the run has started such a child, the import returns the
+warning `open_run.child_cancellation_policy`. Any worker can finish a child that
+is already open. A worker without cooperative cancellation can't start another
+one, and the run then waits until a worker that can takes it over.
+
+| SDK | How to turn it on |
+| --- | --- |
+| Go | Always on |
+| PHP | `new Worker(enableCooperativeCancellation: true)`. The Laravel and Symfony workers of 3.64.0 and earlier have no setting for it. |
+| Python | `Worker(capabilities=["cooperative_cancellation"])` |
+| Rust | `Worker::cooperative_cancellation(true)` |
+| TypeScript | Always on |
+
+The import is tested with PHP workers.
 
 Signing keys:
 
