@@ -3587,7 +3587,7 @@ where
         encoding: Option<&'static str>,
     ) -> Result<Value> {
         if let Some(request) = poll_request
-            && let Some(lease) = self.remember_empty_workflow_poll(request, text(body, "worker_id")?, text(body, "task_queue")?, poll_status).await?
+            && let Some(lease) = self.remember_empty_workflow_poll(request, body, poll_status).await?
         {
             return replayed_poll(lease, encoding);
         }

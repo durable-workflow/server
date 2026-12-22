@@ -168,6 +168,7 @@ mod probe_connections;
 mod test_reply_gate;
 mod poll_sweeps;
 mod plain_input;
+mod poll_liveness;
 mod poll_readiness;
 pub mod postgres;
 mod previews;

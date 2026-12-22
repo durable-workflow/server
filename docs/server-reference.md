@@ -464,7 +464,10 @@ curl -X POST $SERVER/api/worker/heartbeat \
 
 Without heartbeats the registration goes stale after a few missed intervals.
 Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
-until the worker registers again.
+until the worker sends a heartbeat or registers again. A poll that carries the
+current `registration_token` counts as a heartbeat, so a worker that polls with
+its token goes on after an outage. A registration that was superseded or
+deregistered stays over: its worker has to register again.
 
 A heartbeat doesn't end the worker's own held polls. Registering the same
 `worker_id` again does: the earlier registration's polls return
