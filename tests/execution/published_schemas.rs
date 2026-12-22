@@ -75,6 +75,20 @@ pub(crate) async fn refusing<F: std::future::Future>(why: &'static str, call: F)
     REFUSING.scope(why, call).await
 }
 
+/// Awaits `call` in a task of its own, on an empty stack. A plain
+/// `tokio::spawn` would lose the surrounding [`refusing`].
+pub(crate) async fn in_own_task<F>(call: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match REFUSING.try_with(|why| *why) {
+        Ok(why) => tokio::spawn(REFUSING.scope(why, call)).await,
+        Err(_) => tokio::spawn(call).await,
+    }
+    .expect("the call's own task ended without a panic")
+}
+
 /// The keywords the validator implements. A schema that uses any other
 /// keyword fails, so a constraint is never ignored silently.
 const KEYWORDS: [&str; 33] = [

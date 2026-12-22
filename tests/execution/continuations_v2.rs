@@ -108,7 +108,7 @@ fn v2_body(seed: &Seed, commands: Value, poll: &str) -> Value {
 async fn continue_v2(app: &Router, seed: &Seed, body: Value) -> (StatusCode, Value) {
     heartbeat(app, &seed.activity["lease_owner"]).await;
     let (app, path) = (app.clone(), format!("/api/worker/activity-tasks/{}/continuation/complete", seed.activity["task_id"].as_str().unwrap()));
-    tokio::spawn(async move { request(&app, "POST", &path, body).await }).await.unwrap()
+    published_schemas::in_own_task(async move { request(&app, "POST", &path, body).await }).await
 }
 
 async fn history(app: &Router, seed: &Seed) -> Vec<Value> {
