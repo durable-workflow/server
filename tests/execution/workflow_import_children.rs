@@ -16,6 +16,7 @@ macro_rules! exports {
     };
 }
 exports!("child", "child-of-parent", "child-closed", "child-continued", "child-continued.child-2", "child-failed",
+    "child-failed.child-1.failed-1",
     "child-policies", "child-policies.child-1", "grandparent", "grandparent.child-1", "grandparent.child-2",
     "parallel-child-half", "parallel-child-half.child-2", "parallel-child-mixed", "parallel-child-mixed.child-1",
     "parallel-children", "parallel-children.child-1", "parallel-children.child-2");
@@ -228,6 +229,60 @@ async fn an_imported_parent_whose_child_had_closed_goes_on_after_it() {
         lab.closed(&parent, "completed").await;
         lab.close().await;
     }
+}
+
+/// Workflow gives a child's failure one ID, and both exports name it.
+#[tokio::test]
+async fn a_failed_child_and_its_parent_import_in_either_order() {
+    let (parent, child) = (export("child-failed"), export("child-failed.child-1.failed-1"));
+    let failure = child["failures"][0]["id"].as_str().unwrap();
+    assert_eq!(parent["failures"][0]["id"], failure);
+    let owner: &'static str = format!("SELECT COUNT(*) FROM workflow_failures WHERE id='{failure}' AND workflow_run_id='{}'", child["workflow"]["run_id"].as_str().unwrap()).leak();
+    for order in [[&child, &parent], [&parent, &child]] {
+        let lab = Lab::new().await;
+        for document in order {
+            let (status, report) = import(&lab.app, "default", document).await;
+            assert_eq!(status, StatusCode::CREATED, "{ROUTE}: {report}");
+        }
+        assert_eq!(task_retry::rows(&lab.database, "SELECT COUNT(*) FROM workflow_failures").await, 1);
+        assert_eq!(task_retry::rows(&lab.database, owner).await, 1);
+        // The parent's code reads the failure from its history.
+        approve(&lab.app, "child-failed").await;
+        let task = next(&lab.app, "workflow", &lab.token).await;
+        let failed = task["history_events"].as_array().unwrap().iter().find(|event| event["event_type"] == "ChildRunFailed").unwrap();
+        assert_eq!(failed["payload"]["failure_id"], failure);
+        assert_eq!([&failed["payload"]["exception"]["class"], &failed["payload"]["exception"]["message"]], [&json!("RuntimeException"), &json!("broken")]);
+        // A parent that fails too shows its child's failure once.
+        let (status, reply) = finish_task(&lab.app, &task, json!([{"type":"fail_workflow","message":"stopped"}])).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let (_, run) = request(&lab.app, "GET", "/api/workflows/child-failed", json!({})).await;
+        let failures: Vec<&Value> = run["failures"].as_array().unwrap().iter().map(|failure| &failure["message"]).collect();
+        assert_eq!(failures, [&json!("broken"), &json!("stopped")], "{run}");
+        lab.close().await;
+    }
+    // A parent that an earlier Server imported holds the child's ID.
+    let lab = Lab::new().await;
+    accept(&lab.app, "parent", &parent).await;
+    lab.database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,exception_class,message,file,created_at,updated_at) VALUES ('{failure}','{}','child_workflow_run','{}','child','RuntimeException','broken','','2026-12-22 00:00:00','2026-12-22 00:00:00')",
+        parent["workflow"]["run_id"].as_str().unwrap(), child["workflow"]["run_id"].as_str().unwrap()))).await;
+    let (status, report) = import(&lab.app, "default", &child).await;
+    assert_eq!(status, StatusCode::CREATED, "{ROUTE}: {report}");
+    assert_eq!(task_retry::rows(&lab.database, owner).await, 1);
+    lab.close().await;
+}
+
+#[tokio::test]
+async fn the_import_names_the_worker_a_child_policy_needs() {
+    let lab = Lab::new().await;
+    let warned = |report: &Value| report["eligibility"]["warnings"].as_array().unwrap().iter()
+        .any(|warning| warning["rule"] == "open_run.child_cancellation_policy" && warning["message"].as_str().unwrap().contains("cooperative cancellation"));
+    for (child, parent, expected) in [("child-policies.child-1", "child-policies", true), ("child-of-parent", "child", false)] {
+        accept(&lab.app, "child", &export(child)).await;
+        let (status, report) = import(&lab.app, "default", &export(parent)).await;
+        assert_eq!(status, StatusCode::CREATED, "{ROUTE}: {report}");
+        assert_eq!(warned(&report), expected, "{report}");
+    }
+    lab.close().await;
 }
 
 #[tokio::test]

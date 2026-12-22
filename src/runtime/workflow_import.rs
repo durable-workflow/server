@@ -242,6 +242,13 @@ pub(super) fn list(value: Option<&Php>) -> Vec<&Php> {
     value.and_then(Php::array).map(|array| array.values().filter(|row| row.is_array()).collect()).unwrap_or_default()
 }
 
+/// The bundle's failures, without a parent's copies of its children's. Both
+/// exports name a child's failure under one ID. The row belongs to the child,
+/// and a parent has the failure in its history, as for a run started here.
+fn own_failures(bundle: &Php) -> impl Iterator<Item = &Php> {
+    list(bundle.get("failures")).into_iter().filter(|failure| text(failure.get("source_kind")) != Some("child_workflow_run"))
+}
+
 fn array(value: Option<&Php>) -> Option<&PhpArray> {
     value.and_then(Php::array)
 }
@@ -967,7 +974,7 @@ fn estimated_rows(bundle: &Php) -> Rows {
     rows[row("activity_executions")] = count("activities");
     rows[row("activity_attempts")] = list(bundle.get("activities")).iter().map(|activity| list(activity.get("attempts")).len() as i64).sum();
     rows[row("workflow_run_timers")] = count("timers");
-    rows[row("workflow_failures")] = count("failures");
+    rows[row("workflow_failures")] = own_failures(bundle).count() as i64;
     let links = bundle.get("links").filter(|value| value.is_array());
     rows[row("workflow_links")] = links.map_or(0, |links| (list(links.get("parents")).len() + list(links.get("children")).len()) as i64);
     rows[row("workflow_run_summaries")] = 1;
@@ -2321,7 +2328,9 @@ store_methods! {
             rows[row("workflow_run_timers")] += 1;
         }
 
-        for failure in list(bundle.get("failures")) {
+        // An earlier Server stored a parent's copy of this run's failure.
+        Self::query("DELETE FROM workflow_failures WHERE source_kind='child_workflow_run' AND source_id=$1").bind(run_id).execute(&mut **tx).await.map_err(db)?;
+        for failure in own_failures(bundle) {
             let created = time(failure.get("created_at"))?.unwrap_or_else(stamp_now);
             let category = cast_enum(FAILURE_CATEGORIES, "FailureCategory", text(failure.get("failure_category")))?;
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $7=1 THEN TRUE ELSE FALSE END,CASE WHEN $8=1 THEN TRUE ELSE FALSE END,$9,$10,$11,$12,$13,$14,$15)")

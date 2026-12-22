@@ -27,6 +27,9 @@ const EVENT_TYPES: &[&str] = &[
 /// What to do with a run this Server doesn't accept.
 const REMEDY: &str = "Let the run finish in the source application, then import it.";
 
+/// Where a worker turns cooperative cancellation on.
+const COOPERATIVE: &str = "To turn it on: PHP, new Worker(enableCooperativeCancellation: true); Python, Worker(capabilities=[\"cooperative_cancellation\"]); Rust, Worker::cooperative_cancellation(true). Go and TypeScript workers always have it. The Laravel and Symfony workers of PHP SDK 3.63.3 and earlier have no setting for it.";
+
 /// A state with its own rule, because a reader should learn what the run is
 /// doing rather than which event says so.
 fn named(kind: &str) -> Option<(&'static str, &'static str)> {
@@ -95,6 +98,13 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
             "ChildRunStarted" if int(field("child_run_number")).is_some_and(|number| number > 1) => {
                 refuse(errors, "open_run.child_continued", "The open run has a child workflow that continued as new or was retried");
             }
+            "ChildWorkflowScheduled" if text(field("parent_close_policy")) == Some("request_cancellation")
+                || text(field("cancellation_policy")).is_some_and(|policy| policy != "abandon") => {
+                let rule = "open_run.child_cancellation_policy";
+                if !warnings.iter().any(|warning| warning["rule"] == rule) {
+                    warnings.push(finding(rule, &format!("The open run starts a child workflow with a cancellation policy. Use a worker with cooperative cancellation. Any other worker can't start another child with such a policy, and the run waits until one that can takes it over. {COOPERATIVE}")));
+                }
+            }
             // Proven only for a signal that arrived before its timeout.
             "TimerCancelled" if text(field("timer_kind")) != Some("signal_timeout") => {
                 refuse(errors, "open_run.timer_cancelled", "The open run has a cancelled timer");
@@ -103,7 +113,7 @@ pub(super) fn check(bundle: &Php, compatibility: Option<&str>, errors: &mut Vec<
                 refuse(errors, "open_run.message_stream", "The open run reads a message stream");
             }
             "CooperativeCancellationRequested" => warnings.push(finding("open_run.cancellation_requested",
-                "The open run has a cancellation it hasn't seen yet. Only a worker that registers cooperative cancellation can continue it.")),
+                &format!("The open run has a cancellation it hasn't seen yet. Only a worker with cooperative cancellation can continue it. {COOPERATIVE}"))),
             _ => {}
         }
     }
