@@ -3,7 +3,7 @@
 //! that Workflow recorded; the stored history and the export keep them. The
 //! bundles are unmodified exports of Workflow 2.52.0. Each test runs on the
 //! selected execution backend.
-use super::workflow_import_open_runs::{accept, approve, complete, moved_to_now, next, pay, refuses, run_activity};
+use super::workflow_import_open_runs::{accept, approve, complete, finish_after_updates, moved_to_now, next, pay, refuses, run_activity};
 use super::*;
 
 const HASH: &str = "condition_definition_fingerprint";
@@ -161,6 +161,21 @@ async fn an_imported_run_that_had_waited_on_a_condition_goes_on() {
     lab.answer(&task, complete()).await;
     assert_eq!(lab.describe().await["status"], "completed");
     lab.close().await;
+}
+
+/// What ends the wait arrives while the update's own task waits for a worker.
+#[tokio::test]
+async fn an_update_waiting_for_a_worker_does_not_hold_an_imported_run() {
+    for name in ["condition-then-signal", "condition-due"] {
+        let lab = Lab::import(name).await;
+        lab.update().await;
+        if name == "condition-then-signal" {
+            approve(&lab.app, name).await;
+        }
+        finish_after_updates(&lab.app, name, &lab.token).await;
+        assert_eq!(lab.describe().await["status"], "completed", "{name}");
+        lab.close().await;
+    }
 }
 
 #[tokio::test]

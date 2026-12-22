@@ -72,14 +72,6 @@ Accepted states:
   activities, side effects, version markers, memo and search attribute changes,
   or a continue-as-new.
 
-Children are imported before their parent. The import of a parent whose open
-child isn't here is refused with `open_run.child_not_imported`, and the message
-names the child's run. Import that run, then repeat the import. An open child is
-accepted with the warning `open_run.child_of_parent`, which names the parent's
-run. The child can go on before its parent arrives. The parent's import then
-records the runs the child continued into and its result. A child that has
-closed in the source application doesn't need to be imported.
-
 Condition waits: Workflow records a hash of the condition's source code with
 each wait, as `condition_definition_fingerprint`. The PHP SDK's worker checks
 that hash on replay, and the same condition written for the SDK never has the
