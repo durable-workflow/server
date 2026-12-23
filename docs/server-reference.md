@@ -2513,7 +2513,7 @@ run for an occurrence already exists, a repeated fire of it records the skip
 occurrence, so its run gets a generated ULID. Runs started before this change
 keep their generated IDs.
 
-The native development [scalar summary draft](schedule-list-scalar-summary.md) adds
+Each item of the schedule list also has
 counters, latest-instance identity, a nullable current-run summary and the stored
 `last_skip_reason` / `last_skipped_at` pair. The reason is nullable complete text
 with at most 64 Unicode scalars / 256 UTF-8 bytes. The nullable UTC timestamp
@@ -3639,7 +3639,7 @@ backend `pg_stat_ssl` result does not prove the client-to-pooler leg.
 
 Each PostgreSQL pool connection keeps up to
 `DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` server-side prepared statements (see
-the [prepared-statement cache](native-crate.md#prepared-statement-cache)).
+the [prepared-statement cache](database.md#prepared-statements)).
 Direct connections and session pooling keep those statements on one database
 session. Transaction and statement pooling are not qualified for the native
 Server. Qualify the exact published image, pooler version, authentication,
@@ -3708,9 +3708,9 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` | `false` | Serve workflow workers registered with `avro_json_strict_v1` and `avro_json_workflow_task_responses_v2` (or `_v1`) without ever sending them binary Avro; tasks they cannot read are marked and left to binary-capable workers. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` and `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON workflow workers](#strict-avro-json-workflow-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |
-| `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](native-crate.md#staged-workflow-patches). |
+| `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](workflow-tasks.md#staged-patches). |
 | `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING` | `false` | Let tracked claims author grouped workflow-turn inputs. Requires `DW_WORKFLOW_TURN_ENROLLMENT`. Accepts `true`, `false`, `1` or `0`; other values, or the setting on without enrollment, refuse startup. |
-| `DW_ORDERED_CONDITION_WAIT_AUTHORING` | (unset) | `1` or `true` lets new workflow leases open timed waits with durable input ordering. Enable only after every Server that can process the database understands ordered waits. See [rolling out durable input ordering](native-crate.md#rolling-out-durable-input-ordering-for-timed-waits). |
+| `DW_ORDERED_CONDITION_WAIT_AUTHORING` | (unset) | `1` or `true` lets new workflow leases open timed waits with durable input ordering. Enable only after every Server that can process the database understands ordered waits. See [rolling out durable input ordering](workflow-tasks.md#ordered-waits). |
 | `DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` | `3` | Lost leases after which an open workflow task is flagged for attention in task diagnostics and the workflow list. A value that is not a positive integer uses the default. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
 | `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |
