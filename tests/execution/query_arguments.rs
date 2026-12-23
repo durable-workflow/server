@@ -88,8 +88,8 @@ async fn omitted_query_input_uses_official_empty_arguments_without_mutating_the_
             StatusCode::UNPROCESSABLE_ENTITY,
             "validation_failed",
         ),
-        // As in PHP, an object that is not exactly an envelope is plain
-        // values, here one argument the query does not take.
+        // An object that is not an envelope is one argument, and this query
+        // takes none.
         (
             instance_query.clone(),
             json!({"input":{"codec":"avro"}}),
@@ -141,6 +141,13 @@ async fn omitted_query_input_uses_official_empty_arguments_without_mutating_the_
         (
             instance_query.replace("/query/state", "/query/required"),
             json!({"input":empty.clone()}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_query_arguments",
+        ),
+        // An object is one argument, and this query's parameter is a number.
+        (
+            instance_query.replace("/query/state", "/query/required"),
+            json!({"input":{"request":7}}),
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_query_arguments",
         ),
@@ -228,25 +235,22 @@ async fn omitted_query_input_uses_official_empty_arguments_without_mutating_the_
     }
     assert_ne!(task_ids[0], task_ids[1]);
 
-    // A plain list holds the query's arguments, and an object is the only one.
-    let named = Payload::Map([("request".to_owned(), Payload::Long(7))].into());
-    for (input, argument) in [(json!([7]), Payload::Long(7)), (json!({"request":7}), named)] {
-        let waiting = {
-            let (app, path) = (app.clone(), required.clone());
-            tokio::spawn(async move { request(&app, "POST", &path, json!({"input":input})).await })
-        };
-        let claim = await_query(&app, worker).await;
-        let arguments = ValueCodec::new().unwrap().decode(claim["query_arguments"]["blob"].as_str().unwrap()).unwrap();
-        assert_eq!(arguments, Payload::Array(vec![argument]));
-        let receipt = request(
-            &app, "POST",
-            &format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap()),
-            json!({"lease_owner":claim["lease_owner"],"query_task_attempt":claim["query_task_attempt"],"result_envelope":result}),
-        ).await;
-        assert_eq!(receipt.0, StatusCode::OK, "{}", receipt.1);
-        let response = waiting.await.unwrap();
-        assert_eq!((response.0, &response.1["result_envelope"]), (StatusCode::OK, &result), "{}", response.1);
-    }
+    // A plain list holds the query's arguments.
+    let waiting = {
+        let (app, path) = (app.clone(), required.clone());
+        tokio::spawn(async move { request(&app, "POST", &path, json!({"input":[7]})).await })
+    };
+    let claim = await_query(&app, worker).await;
+    let arguments = ValueCodec::new().unwrap().decode(claim["query_arguments"]["blob"].as_str().unwrap()).unwrap();
+    assert_eq!(arguments, Payload::Array(vec![Payload::Long(7)]));
+    let receipt = request(
+        &app, "POST",
+        &format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap()),
+        json!({"lease_owner":claim["lease_owner"],"query_task_attempt":claim["query_task_attempt"],"result_envelope":result}),
+    ).await;
+    assert_eq!(receipt.0, StatusCode::OK, "{}", receipt.1);
+    let response = waiting.await.unwrap();
+    assert_eq!((response.0, &response.1["result_envelope"]), (StatusCode::OK, &result), "{}", response.1);
     runtime.close().await;
     database.remove().await;
 }
