@@ -276,9 +276,10 @@ async fn worker_terminal(failed: bool) {
     let opened = finish_task(
         &app,
         &initial,
-        json!([{"type":"open_condition_wait","condition_key":"finish",
+        json!([{"type":"start_timer","delay_seconds":10},
+        {"type":"open_condition_wait","condition_key":"finish",
         "condition_definition_fingerprint":format!("sha256:{}","a".repeat(64)),
-        "condition_wait_occurrence_id":"terminal-condition","timeout_seconds":10}]),
+        "condition_wait_occurrence_id":"terminal-condition"}]),
     )
     .await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);

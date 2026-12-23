@@ -409,7 +409,7 @@ jobs:
             if [ "$DW_NATIVE_PART" = native-tests ]; then
               /target/debug/postgres-qualification runtime::mysql:: --ignored \
                 --skip runtime::mysql::tests::bootstrap_child \
-                --skip runtime::mysql::tests::binlogged_checkpoint_upgrade_resumes_with_scoped_trigger_definer \
+                --skip runtime::mysql::tests::a_binlogged_database_runs_without_triggers_until_an_administrator_adds_them \
                 --nocapture --test-threads=2 > /evidence/mysql-tests.txt || exit 1
             fi
             selection=/evidence/execution-shard$suffix.txt

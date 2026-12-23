@@ -730,17 +730,26 @@ async fn a_reopen_after_the_anchor_is_due_immediately_at_the_anchor() {
     database.remove().await;
 }
 
-/// Real latency past A: the chain's timeout fires at A while the wake turn is
-/// still running, and that worker's reopen is refused with nothing written.
+/// Real latency past A: the signal arrived in time, so the timeout waits for
+/// its turn (Server #2109). That worker's reopen is accepted after A, and the
+/// reopened wait is over at once. A reopen after that is refused with nothing
+/// written.
 #[tokio::test]
-async fn a_wake_turn_finishing_after_its_fired_deadline_is_refused() {
+async fn a_wake_turn_finishing_after_the_deadline_ends_the_wait_there() {
     let (database, runtime, app) = setup("default").await;
     let (run, anchor) = open(&app, "default", "deadline-late", "php:condition-wait:0", 1).await;
     signal(&app, "default", &run).await;
     let task = claim(&app, "default").await;
-    let before = wait_for_fire(&app, "default", &run, 1).await;
-    assert!(instant(&before[0]["fired_at"]) >= instant(&anchor), "the deadline held at A");
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+    assert!(payloads(&history(&app, "default", &run).await, "TimerFired").is_empty(), "the timeout waits for this turn");
+    let done = finish(&app, "default", &task, json!([anchored("php:condition-wait:0", 0, 1)])).await;
+    assert_eq!(done.0, StatusCode::OK, "{}", done.1);
     let events = history(&app, "default", &run).await;
+    let fired = payloads(&events, "TimerFired");
+    assert_eq!(fired.len(), 1, "in the same completion: {events:?}");
+    assert_eq!((&fired[0]["timer_id"], &fired[0]["fire_at"]), (&payloads(&events, "TimerScheduled")[1]["timer_id"], &anchor));
+    let task = claim(&app, "default").await;
+    assert_eq!(task["resume_source_kind"], "timer", "{task}");
     let done = finish(&app, "default", &task, json!([anchored("php:condition-wait:0", 0, 1)])).await;
     assert_eq!((done.0, done.1["reason"].clone()), (StatusCode::CONFLICT, json!("condition_wait_occurrence_timed_out")), "{}", done.1);
     assert_eq!(history(&app, "default", &run).await, events, "nothing written");

@@ -14,9 +14,10 @@ provider-failover promises. On Kubernetes, use the
 - Each replica runs the API and the maintenance loop in one process. There is
   no Redis, queue worker, scheduler or separate maintenance runner.
 - The schema is prepared once, before any replica starts, with the image's
-  `schema-bootstrap` command. On MySQL, a scoped Server account that cannot
-  create the checkpoint triggers gets the staged DDL from
-  `schema-checkpoint-ddl`, which a database administrator applies first, as in
+  `schema-bootstrap` command. On MySQL, a scoped Server account may not be
+  allowed to create the triggers for large groups of children. The Server works
+  without them. A database administrator can add them from the output of
+  `schema-checkpoint-ddl`, as in
   [`docker-compose.published.yml`](../docker-compose.published.yml).
 - External SDK workers scale independently of the replicas.
 

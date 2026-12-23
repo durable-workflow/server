@@ -13,6 +13,8 @@
 #   page for a client-side route, its base rewritten, the strict policy and
 #   no caching, the script it names as an immutable asset, and a 404 for a
 #   missing asset;
+# - the first start on MySQL 8.4 and PostgreSQL 17 and 18 with the commands of
+#   docs/server-reference.md (native-image-first-start.sh);
 # - that the takeover commands answer, refusing a missing source rather
 #   than creating one.
 set -euo pipefail
@@ -196,6 +198,10 @@ missing=$(docker run --rm --platform "$platform" -v "$state:/app/database" "${op
 grep -qx 'upgrade_inspection_unavailable' <<<"$missing"
 [[ ! -e "$state/missing.sqlite" ]]
 [[ -e "$state/database.sqlite" ]]
+
+# The documented first start on the official database images, as their
+# ordinary user (Server #2105).
+bash "$(dirname "$0")/native-image-first-start.sh" "$image" "$platform" >&2
 
 digest=$(docker image inspect --format '{{.Id}}' "$image")
 printf '%s\n' "${results[@]}" | jq -s --arg image "$image" --arg platform "$platform" --arg id "$digest" \
