@@ -52,28 +52,6 @@ The chart will refuse to render until you point it at an external database
 — that is intentional, not a bug. It also refuses to render without a shared
 `DW_AUTH_TOKEN`, as the native Server refuses to start without one.
 
-### MySQL or MariaDB with binary logging
-
-On a binlogged MySQL or MariaDB writer, a database-scoped account may not be
-allowed to create triggers. The Server works without them and logs one line
-about it, but large groups of child workflows are slower. With a Server up to
-3.75.0 you need the triggers, because it refuses to start without them. To add
-them:
-
-1. Run the chart's selected native Server image as a one-off process with
-   the chart's application `DB_*` settings and the `schema-bootstrap` command.
-2. If its report has `"child_summary_triggers":"missing"`, or a Server up to
-   3.75.0 returns `native_child_checkpoint_trigger_privilege_required`, run
-   `schema-checkpoint-ddl` with that same image and account. Have a database
-   administrator apply the resulting SQL to the writer.
-3. Run `schema-bootstrap` again with the application account. It must succeed
-   and no longer report missing triggers. Then install the chart, or restart the
-   Server if it is already running. Keep the administrator credentials in the
-   database administration process.
-
-See the [Server checkpoint setup guide](../../../docs/database.md#triggers-on-mysql-and-mariadb)
-for the original account and stored-code requirements.
-
 ### From the OCI registry (recommended for production)
 
 ```bash
@@ -98,7 +76,7 @@ helm install durable-workflow ./k8s/helm/durable-workflow \
 
 ```yaml
 image:
-  tag: "3.75.1"
+  tag: "3.76.0"
   # Pin a digest in production:
   # digest: "sha256:abc123..."
 
@@ -332,9 +310,10 @@ override-with-care in `values.yaml`:
   an object, such as Argo CD sync waves or the standard
   `app.kubernetes.io/*` labels, are dropped in favor of the chart's value, so
   no rendered map carries a key twice.
-* **Native never upgrades its schema on start.** A pod on an older schema
-  refuses with `native_schema_upgrade_required` and stays unready. Schema
-  upgrades run only through the explicit hook below.
+* **The first new pod upgrades the schema** when a release changes it, and the
+  others wait. Pods of the old version are then unready. To make the backup
+  first, stop the Server and use the steps in
+  [Native schema upgrades](#native-schema-upgrades).
 * **Readiness probe is `/api/ready`, not `/api/health`.** `/api/ready`
   checks the schema and the in-process maintenance loop. Load-balancer routing
   decisions on `/api/health` would route traffic to a node whose database had
@@ -352,16 +331,16 @@ override-with-care in `values.yaml`:
 ## Native schema upgrades
 
 Patch releases within a native minor line keep the schema, so changing
-`image.tag` is enough. A release whose notes announce a schema change needs
-the image's `schema-upgrade` command, which requires every native Server
-stopped and a database backup first. Use the in-cluster hook with
-`helm upgrade`, or the manual path with GitOps or any other client that
-renders without the cluster.
+`image.tag` is enough. A release whose notes announce a schema change upgrades
+the database when its first pod starts, and only a backup leads back. The steps
+below stop the Server for the backup and upgrade the database before the new pods
+start. You also need them if the Server's own database account may not change
+tables. Use the in-cluster hook with `helm upgrade`, or the manual path with
+GitOps or any other client that renders without the cluster.
 
-If the MySQL or MariaDB writer requires separate administrator DDL, use the
-manual path so you can apply the staged checkpoint SQL while every Server is
-stopped. Use `schema-upgrade` for the existing database in place of the
-`schema-bootstrap` command in the fresh-install procedure above.
+**From a Server older than 3.59.0,** first upgrade to chart 6.23.0 (Server
+3.75.1) with these steps, and then to the current chart with the same steps.
+[Upgrading the Server](../../../docs/upgrading.md) has the way from the PHP Server.
 
 ### With helm upgrade
 
@@ -384,6 +363,13 @@ stopped. Use `schema-upgrade` for the existing database in place of the
 
    The `pre-upgrade` hook runs `schema-upgrade` before the new pods start.
    On a database that is already current it only verifies the schema.
+
+   If the hook fails, Helm reports only that, and the database is as the Job's log says:
+
+   ```bash
+   kubectl -n durable-workflow logs \
+     -l app.kubernetes.io/component=schema-upgrade --tail=-1
+   ```
 4. Turn `native.schemaUpgrade.enabled` off again, and autoscaling back on if
    you use it, in your next upgrade.
 
@@ -492,8 +478,7 @@ helm test durable-workflow --namespace durable-workflow
 
 The test pod hits `/api/health` and `/api/ready` through the in-cluster
 Service. A failure usually means the Server could not reach, create or accept
-its schema (check the server pod log, for example for
-`native_schema_upgrade_required`).
+its schema (check the server pod log).
 
 For the human verification path, see `templates/NOTES.txt`.
 
