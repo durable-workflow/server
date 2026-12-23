@@ -24,6 +24,9 @@ use std::collections::VecDeque;
 pub(super) const CANDIDATES: &str = "SELECT r.id FROM workflow_runs r WHERE r.status='waiting' \
     AND EXISTS (SELECT 1 FROM workflow_updates u WHERE u.workflow_run_id=r.id) \
     AND NOT EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=r.id AND t.task_type='workflow' AND t.status IN ('ready','leased'))";
+/// Without `ORDER BY`: with it, SQLite walks every ready task of the database
+/// in order of `available_at` instead of reading the run's own few.
+const READY_TASKS: &str = "SELECT id,payload,available_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready'";
 const WORKFLOW_TASKS: &str = "SELECT id,status,payload,leased_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' ORDER BY available_at,id";
 pub(super) const OUTCOMES: &str = "SELECT id,event_type,payload,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
     AND event_type IN ('TimerFired','ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCompleted','ChildRunFailed',\
@@ -65,14 +68,16 @@ store_methods! {
     /// The run's first ready workflow task that runs workflow code, which a
     /// wake-up may share.
     pub(super) async fn ready_turn(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<String>> {
-        for row in Self::query("SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY available_at,id")
-            .bind(run_id).fetch_all(&mut **tx).await?
-        {
+        let mut first = None;
+        for row in Self::query(READY_TASKS).bind(run_id).fetch_all(&mut **tx).await? {
             if !super::updates::carries_update(&DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null)) {
-                return DB::string(&row, "id").map(Some);
+                let task = (DB::optional_instant(&row, "available_at")?, DB::string(&row, "id")?);
+                if first.as_ref().is_none_or(|first| task < *first) {
+                    first = Some(task);
+                }
             }
         }
-        Ok(None)
+        Ok(first.map(|(_, id)| id))
     }
 
     /// Whether a ready or leased workflow task runs workflow code.
@@ -302,5 +307,34 @@ store_methods! {
         }
         tx.commit().await?;
         Ok(woken)
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::super::store::Store;
+    use super::*;
+
+    #[tokio::test]
+    async fn the_ready_turn_of_a_run_is_read_through_the_runs_own_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(directory.path().join("ready.sqlite").to_str().unwrap()).await.unwrap());
+        let mut tx = store.begin().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {READY_TASKS}")))
+            .bind("run").fetch_all(&mut *tx).await.unwrap();
+        assert!(plan.iter().any(|step| step.3.contains("dw_workflow_tasks_run_fence (workflow_run_id=? AND task_type=? AND status=?)")), "{plan:?}");
+        sqlx::query("PRAGMA defer_foreign_keys=ON").execute(&mut *tx).await.unwrap();
+        for (id, status, payload, at) in [
+            ("a", "ready", "{}", "2026-12-22 10:00:02"),
+            ("c", "ready", "{}", "2026-12-22 10:00:01"),
+            ("b", "ready", "{}", "2026-12-22 10:00:01"),
+            ("d", "completed", "{}", "2026-12-22 10:00:00"),
+        ] {
+            sqlx::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,payload,connection,queue,available_at) VALUES (?,'run','default','workflow',?,?,'database','q',?)")
+                .bind(id).bind(status).bind(payload).bind(at).execute(&mut *tx).await.unwrap();
+        }
+        assert_eq!(Store::ready_turn(&mut tx, "run").await.unwrap().as_deref(), Some("b"));
+        tx.rollback().await.unwrap();
+        store.close().await;
     }
 }

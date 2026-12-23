@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createMemoryHistory } from 'vue-router';
 import App from '@/App.vue';
-import { APP_CONTEXT } from '@/lib/context';
+import { APP_CONTEXT, type AppContext } from '@/lib/context';
 import { createAppRouter } from '@/router';
 import { axeViolations, createTestContext, json, sessionDocument } from './helpers';
 
@@ -77,5 +77,43 @@ describe('app shell', () => {
     await router.push('/failed');
     expect(router.currentRoute.value.name).toBe('sign-in');
     expect(router.currentRoute.value.query.redirect).toBe('/failed');
+  });
+
+  describe('says that a session ended only to someone who had one', () => {
+    const notice = 'Your session ended';
+    const signedOut = () => json(401, { reason: 'session_required' });
+
+    async function openSignIn(context: AppContext) {
+      const router = createAppRouter('/waterline/', context.session, createMemoryHistory('/waterline/'));
+      await router.push('/failed');
+      const wrapper = mount(App, { global: { plugins: [router], provide: { [APP_CONTEXT as symbol]: context } } });
+      await flushPromises();
+      const text = wrapper.text();
+      wrapper.unmount();
+      expect(text).toContain('Sign in to Waterline');
+      return text;
+    }
+
+    it('not on a first visit', async () => {
+      expect(await openSignIn(createTestContext(signedOut).context)).not.toContain(notice);
+    });
+
+    it('while the page is open, also when several requests are refused', async () => {
+      let open = true;
+      const { context } = createTestContext((request) => (open ? respond()(request) : signedOut()));
+      await context.session.load();
+      open = false;
+      await Promise.allSettled([context.api.namespaces(), context.api.clusterInfo()]);
+      expect(await openSignIn(context)).toContain(notice);
+    });
+
+    it('not after signing out', async () => {
+      let open = true;
+      const { context } = createTestContext((request) => (open ? respond()(request) : signedOut()));
+      await context.session.load();
+      open = false;
+      await context.session.signOut().catch(() => undefined);
+      expect(await openSignIn(context)).not.toContain(notice);
+    });
   });
 });

@@ -248,19 +248,6 @@
       ]
     },
     {
-      "path": "scripts/conformance/skew-published-artifacts.sh",
-      "line": "&& \"$run_root/.venv/bin/python\" -I -m pip install \"durable-workflow==${DW_PYTHON_SDK_VERSION}\" >>\"$result_dir/python-install.log\" 2>&1; then",
-      "count": 1,
-      "confinement": "Runs only after scripts/ci/bootstrap-patched-pip.sh succeeded on the same venv interpreter (&& chain). Runs as python -I, so a checked-out pip cannot shadow the client.",
-      "guards": [
-        {
-          "type": "bootstrap",
-          "line": "&& sh \"$script_dir/../ci/bootstrap-patched-pip.sh\" \"$run_root/.venv/bin/python\" >>\"$result_dir/python-install.log\" 2>&1 \\",
-          "distance": 1
-        }
-      ]
-    },
-    {
       "path": "scripts/conformance/timeout-cleanup/run.sh",
       "line": "&& /opt/venv/bin/python -I -m pip install --no-cache-dir --quiet \"$requirement\" \\\\",
       "count": 1,
@@ -295,19 +282,6 @@
         {
           "type": "bootstrap",
           "line": "&& sh /opt/dw-ci/bootstrap-patched-pip.sh /opt/python/venv/bin/python \\",
-          "distance": 1
-        }
-      ]
-    },
-    {
-      "path": "tests/Fixtures/UpdateRequestKeyConsumer/compose.yml",
-      "line": "/opt/venv/bin/pip install --index-url https://pypi.org/simple --no-cache-dir --quiet durable-workflow==2.6.1",
-      "count": 1,
-      "confinement": "Runs only after scripts/ci/bootstrap-patched-pip.sh succeeded on the same venv interpreter /opt/venv (sh -e).",
-      "guards": [
-        {
-          "type": "bootstrap",
-          "line": "sh /dw-ci/bootstrap-patched-pip.sh /opt/venv/bin/python",
           "distance": 1
         }
       ]

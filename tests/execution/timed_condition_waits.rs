@@ -648,6 +648,9 @@ async fn claimed_input_after_timeout_fire_does_not_satisfy_or_cancel_that_wait()
         receive(&app, namespace, &run).await;
         let task = claim(&app, namespace, "condition-worker", 0).await;
         assert_eq!(task["resume_source_kind"], "workflow_signal");
+        // Servers before 3.75.1 fired the timer although the signal came first
+        // (Server #2109), and runs with such a history go on.
+        database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
         wait_for_fire(&app, namespace, &run).await;
         observed(&database, &app, namespace, &run).await;
         let done = finish(&app, namespace, &task, close(false)).await;

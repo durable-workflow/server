@@ -46,7 +46,6 @@ runner retired with the PHP stack; see
 | `heartbeat_runtime_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/heartbeat-runtime-scenarios.json`, which define the host-runner handoff for SDK heartbeat loops, stale-worker transitions, stale routing exclusion, API/CLI/Waterline operator visibility, adversarial heartbeat refusal, and cross-namespace isolation | stable |
 | `principal_attribution_contract` (server side) | `GET /api/cluster/info`'s `principal_attribution_contract` manifest, the public scenario manifest at `static/platform-conformance/principal-attribution-scenarios.json`, and `scripts/conformance/principal-attribution-published-artifacts.sh`, which is the host-runner handoff for source-free principal attribution evidence | stable |
 | `python_sdk_published_artifact_parity` (host-runner handoff) | `scripts/conformance/python-published-artifacts.sh`, which was the source-free host-runner handoff for the official CLI install/start/result path, cold first-user setup, Python worker restart evidence, protocol traces, no-PHP audit, and the complete Python capability table accepted by `durable_workflow.python_conformance` | stable |
-| `skew_refusal_matrix_contract` (server side) | the public scenario manifest at `static/platform-conformance/skew-refusal-matrix-scenarios.json`, and `scripts/conformance/skew-published-artifacts.sh`, which is the host-runner handoff for the CLI/Python/PHP worker/Waterline skew matrix, worker registration skew classifications, Waterline render classifications, and request/response evidence requirements | stable |
 | `worker_versioning_runtime_contract` (server side) | the public scenario manifest at `static/platform-conformance/worker-versioning-runtime-scenarios.json`, `scripts/conformance/worker-versioning-published-artifacts.sh`, worker registration/build-id rollout APIs, workflow start pinning, compatible polling, history/visibility pin surfaces, and CLI/Waterline operator visibility | stable |
 | `workflow_lifecycle_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/workflow-lifecycle-scenarios.json`, which require published-artifact provenance, lifecycle cell outcomes, findings, explicit source policy, and explicit refusal of local product source checkout pass evidence | stable |
 | `workflow_update_runtime_contract` (server side handoff) | the public scenario manifest at `static/platform-conformance/workflow-update-runtime-scenarios.json`, and `scripts/conformance/workflow-updates-published-artifacts.sh`, which executes focused published-server workflow update cells, PHP and Python SDK shards, and the official CLI plus Waterline operator diagnostics shard | stable |
@@ -96,11 +95,7 @@ The .github runners live in `durable-workflow/.github` under
 `conformance/polyglot/scripts/`. The paragraphs below describe the retired
 handoffs as they were. Native published-artifact evidence comes
 from `replay-published-artifacts.sh`, the `worker-versioning-rust-*` Rust and
-mixed-cohort runner, `skew-published-artifacts.sh` (which now requires
-`DW_SKEW_SERVER_URL` pointing at a running native Server, and proves each
-fixture worker's heartbeat and leases with the registration token its
-registration returned),
-`single-region-failover-published-artifacts.sh`,
+mixed-cohort runner, `single-region-failover-published-artifacts.sh`,
 `timeout-cleanup/`, `native-sdk-published-artifacts.sh` (below) and the PHP SDK
 runners against a native Server.
 
@@ -617,28 +612,6 @@ category emits a warning and does not block.
   subset, missing Waterline selected-run/list visibility evidence, or any non-pass scenario
   without a root-cause finding is non-passing and cannot be counted as
   saga product evidence.
-- Skew-refusal matrix contract: PHP Server 2.x published
-  `skew_refusal_matrix_contract`, schema
-  `durable-workflow.v2.skew-refusal-matrix.contract`, from `GET /api/cluster/info`;
-  the native Server doesn't. It names the
-  published-artifact install policy, required CLI, Python SDK, PHP worker,
-  and Waterline surfaces, compatible/backward-skew/forward-skew/outside-window
-  pairing classes, workflow, worker, schedule, cluster-info, and Waterline
-  operation groups, and the wire evidence required for every skewed operation.
-  Worker skew is classified as `register_refused`, `register_and_serve`, or
-  `register_and_drop`; `register_and_drop` is blocking. Waterline skew is
-  classified as `banner`, `render_refused`, or `stale_render`; `stale_render`
-  is blocking. Its result gate rejects cluster-info smoke as passing evidence
-  and requires current published artifact versions, every required surface,
-  every pairing class, every operation group, request/response evidence, and
-  focused linked findings for any non-pass cell before rollup can count the
-  result. Its `host_runner_contract` names
-  `scripts/conformance/skew-published-artifacts.sh` as the executable handoff
-  and lists the CLI, Python SDK, PHP worker, Waterline, future-version
-  boundary, and request/response evidence shards a runner must execute against
-  published artifacts; uncovered cells must be recorded as `not_covered` with
-  `conformance_runner_coverage_gap` findings owned by the conformance harness,
-  while `register_and_drop` and `stale_render` route as blocking product gaps.
 - Worker-versioning runtime contract: PHP Server 2.x published
   `worker_versioning_runtime_contract`, schema
   `durable-workflow.v2.worker-versioning-runtime.contract`, from `GET /api/cluster/info`;

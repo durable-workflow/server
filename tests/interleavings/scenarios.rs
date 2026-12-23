@@ -171,6 +171,51 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "time-limit",
+            summary: "a signal and a wait's time limit come due in either order, with and without a worker",
+            workflow_type: "explore.limit",
+            activity_types: &["cleanup"],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
+            script: time_limit,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: true,
+            replay_blocks: 1,
+            opening: "",
+            states: (50, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "time-limit-update",
+            summary: "an update and a wait's time limit come due in either order, with and without a worker",
+            workflow_type: "explore.limit",
+            activity_types: &["cleanup"],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Update { name: "bump", value: 2 }],
+            script: time_limit,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: true,
+            replay_blocks: 1,
+            opening: "",
+            states: (50, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "time-limit-cancel",
+            summary: "a run is cancelled while a time limit is due and an earlier signal waits for a worker",
+            workflow_type: "explore.limit",
+            activity_types: &["cleanup"],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::RequestCancellation],
+            script: time_limit,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            replay_blocks: 1,
+            opening: "",
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "scope-policy",
             summary: "a run is cancelled around a cancel_remaining group in a scope whose failing member cancels the other",
             workflow_type: "explore.policy",
@@ -656,6 +701,52 @@ fn cancelled_wait(turn: &Turn) -> Step {
         vec![json!({"type": "open_signal_wait", "signal_name": "stop"})]
     } else {
         vec![]
+    })
+}
+
+fn limit_declaration() -> Vec<(String, Value)> {
+    vec![(
+        "l".into(),
+        json!({"signals": ["stop"], "updates": ["bump"], "update_validators": [],
+            "update_contracts": [{"name": "bump", "parameters": [{"name": "n", "type": "int"}]}]}),
+    )]
+}
+
+/// A condition with a time limit that any signal or update ends. An update's
+/// task runs only its handler, unless the limit has ended the wait before. The model checks that an input in time comes first
+/// (Server #2109).
+fn time_limit(turn: &Turn) -> Step {
+    if let Some((id, value)) = turn.update() {
+        let mut commands = vec![json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))})];
+        if turn.has("TimerFired") && turn.open_updates() == 0 {
+            commands.push(complete_workflow("timed out"));
+        }
+        return Step::Complete(commands);
+    }
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    let ended = if turn.has("TimerFired") {
+        Some("timed out")
+    } else if !turn.delivered("stop").is_empty() {
+        Some("signalled")
+    } else if turn.has("UpdateApplied") {
+        Some("updated")
+    } else {
+        None
+    };
+    if let Some(ended) = ended {
+        // An update that came after the limit completes the run with its own task.
+        return Step::Complete(if turn.open_updates() == 0 { vec![complete_workflow(ended)] } else { vec![] });
+    }
+    if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str().filter(|_| turn.calls.is_empty()) {
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 1, "call_kind": "condition"}));
+    }
+    Step::Complete(if turn.has("ConditionWaitOpened") {
+        vec![]
+    } else {
+        vec![json!({"type": "open_condition_wait", "condition_key": super::model::ANY_INPUT, "timeout_seconds": 600,
+            "condition_wait_occurrence_id": "limit:0", "condition_definition_fingerprint": format!("sha256:{}", "a".repeat(64))})]
     })
 }
 
