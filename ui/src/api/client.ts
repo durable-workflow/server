@@ -12,6 +12,8 @@ import type { SessionDocument, SignInRequest } from './session-types';
  */
 
 export const CSRF_HEADER = 'X-DW-CSRF-Token';
+/** This page's origin, by which the Server knows a page on http://localhost. */
+export const PAGE_ORIGIN_HEADER = 'X-DW-Page-Origin';
 export const CONTROL_PLANE_HEADER = 'X-Durable-Workflow-Control-Plane-Version';
 export const CONTROL_PLANE_VERSION = '2';
 export const NAMESPACE_HEADER = 'X-Namespace';
@@ -243,7 +245,7 @@ export class ApiClient {
     flags: { sessionRequest?: boolean; signIn?: boolean; retried?: boolean } = {},
   ): Promise<T> {
     const path = url.startsWith(this.root) ? url.slice(this.root.length) || '/' : url;
-    const headers: Record<string, string> = { Accept: 'application/json' };
+    const headers: Record<string, string> = { Accept: 'application/json', [PAGE_ORIGIN_HEADER]: globalThis.location.origin };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (!flags.sessionRequest) {
       headers[CONTROL_PLANE_HEADER] = CONTROL_PLANE_VERSION;

@@ -1784,7 +1784,7 @@ where
             match probed {
                 Some(Probe::Stale) => {
                     if let Some(request) = &request
-                        && let Some(lease) = self.remember_empty_workflow_poll(request, body, super::worker_poll_fence::STALE).await?
+                        && let Some(lease) = self.remember_empty_workflow_poll(request, body, super::worker_refusals::STALE).await?
                     {
                         return Self::replayed(lease, encoding);
                     }

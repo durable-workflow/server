@@ -20,6 +20,7 @@ export SERVER_IMAGE=$1
 results=$(realpath -m "$2")
 mkdir -p "$results"
 export WATERLINE_E2E_RESULTS=$results
+export WATERLINE_E2E_TLS=$(mktemp -d)
 export WATERLINE_E2E_USER="$(id -u):$(id -g)"
 export WATERLINE_E2E_PROXY_PORT=${WATERLINE_E2E_PROXY_PORT:-0}
 compose=(docker compose -p "$RESOURCE_SCOPE" -f "$root/tests/Integration/WaterlineE2E/compose.yml" --profile run)
@@ -27,7 +28,9 @@ compose=(docker compose -p "$RESOURCE_SCOPE" -f "$root/tests/Integration/Waterli
 keep_logs() {
   "${compose[@]}" logs --no-color --timestamps > "$results/compose.log" 2>&1 || true
 }
-trap keep_logs EXIT
+trap 'keep_logs; rm -rf -- "$WATERLINE_E2E_TLS"' EXIT
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=waterline.test -addext subjectAltName=DNS:waterline.test \
+  -keyout "$WATERLINE_E2E_TLS/tls.key" -out "$WATERLINE_E2E_TLS/tls.crt" 2>/dev/null
 
 started=$(date +%s)
 "${compose[@]}" build --quiet

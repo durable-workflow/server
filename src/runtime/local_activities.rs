@@ -52,7 +52,6 @@ const PARALLEL_FIELDS: [&str; 13] = ["parallel_group_id", "parallel_group_kind",
     "parallel_group_base_sequence", "parallel_group_size", "parallel_group_index", "selection_member_key",
     "selection_member_index", "selection_member_base_sequence", "selection_member_size", "selection_member_kind",
     "parallel_group_path", "parallel_group_policy"];
-const TIMEOUT_EXCEPTION: &str = "Workflow\\V2\\Exceptions\\ActivityTimeoutException";
 
 /// `server_capabilities.local_activities`: `LocalActivityContract::manifest`
 /// with `supported` from the configured protocol, which native fixes at 1.20.
@@ -1303,20 +1302,18 @@ store_methods! {
                 let timed_out = outcome == "timed_out";
                 let failure_id = id();
                 let message = record.message.clone().unwrap_or_default();
-                let class = record.exception_type.clone()
-                    .unwrap_or_else(|| if timed_out { TIMEOUT_EXCEPTION } else { "RuntimeException" }.to_owned());
                 let non_retryable = record.non_retryable.unwrap_or(false);
                 tx.charge_rows(1)?;
-                Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,CASE WHEN $6='true' THEN TRUE ELSE FALSE END,FALSE,$7,$8,'',0,'',$9,$10)")
+                Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,CASE WHEN $6='true' THEN TRUE ELSE FALSE END,FALSE,'',$7,'',0,'',$8,$9)")
                     .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(if timed_out { "timeout" } else { "activity" })
                     .bind(if timed_out { "timeout" } else { "activity" }).bind(if non_retryable { "true" } else { "false" })
-                    .bind(&class).bind(super::workflow_failures::stored_message(&message).as_ref()).bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
+                    .bind(super::workflow_failures::stored_message(&message).as_ref()).bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
                 terminal["failure_id"] = json!(failure_id);
                 if timed_out {
                     terminal["failure_category"] = json!("timeout");
                     terminal["timeout_kind"] = json!(record.timeout_kind.as_deref().unwrap_or("start_to_close"));
                     terminal["message"] = json!(record.message.as_deref().unwrap_or("Local activity timed out."));
-                    terminal["exception_class"] = json!(record.exception_type);
+                    terminal["exception_type"] = json!(record.exception_type.as_deref().unwrap_or(super::failure_commands::ACTIVITY_TIMED_OUT));
                 } else {
                     terminal["failure_category"] = json!("application");
                     terminal["message"] = json!(record.message.as_deref().unwrap_or("Local activity failed."));

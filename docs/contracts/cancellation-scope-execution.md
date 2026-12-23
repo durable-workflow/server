@@ -22,6 +22,7 @@ Cluster info also sets the flag `capabilities.cancellation_scopes: true`.
   "worker_capability": "cooperative_cancellation",
   "request_command": "request_scope_cancellation",
   "routes": ["open", "checkpoint", "prepare", "deliver"],
+  "checkpoint_local_activities": true,
   "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
   "refused_member_kinds": [],
   "delivery_call_kinds": ["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"],
@@ -64,6 +65,12 @@ needs worker protocol 1.20 and a claim from a worker that registered
   steps a completion accepts then (Server #2085). Other steps, and after the
   delivery everything that isn't cleanup, are refused with
   `cancellation_requested`.
+- With `checkpoint_local_activities: true`, the scope checkpoint also takes
+  `record_local_activity`, whatever the local activity's outcome (Server
+  #2101). A worker sends the report there when workflow code opens a scope
+  right after a local activity. An identical retry records it once. Without
+  the member, the checkpoint refuses the report with
+  `invalid_cancellation_scope_checkpoint_commands`.
 - `schedule_activity`, `start_timer`, `start_child_workflow`,
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the

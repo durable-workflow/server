@@ -111,13 +111,17 @@ fn refused(task_id: &str, reason: &str) -> Value {
 
 
 /// Commands that cannot be part of a retained-claim prefix: a terminal
-/// command, a wait (it closes a turn) and a local report (it reconstructs an
-/// executed callback). Selection cancellation and a scope cancellation request
-/// (Server #1800) also belong to completion.
-fn excluded(command: &Value) -> bool {
+/// command and a wait (it closes a turn). Selection cancellation and a scope
+/// cancellation request (Server #1800) also belong to completion. A local
+/// report is finished work, so a scope can open right after it (Server
+/// #2101); before a prepared local activity it stays with the completion.
+fn excluded(command: &Value, kind: Kind) -> bool {
+    if command["type"] == super::local_activities::COMMAND {
+        return kind != Kind::Scope;
+    }
     matches!(
         command["type"].as_str(),
-        Some("record_local_activity" | "open_condition_wait" | "open_signal_wait" | "complete_workflow" | "fail_workflow"
+        Some("open_condition_wait" | "open_signal_wait" | "complete_workflow" | "fail_workflow"
             | "continue_as_new" | super::selection_cancellation::COMMAND | super::cancellation_scopes::REQUEST_COMMAND)
     )
 }
@@ -248,7 +252,7 @@ store_methods! {
             tx.rollback().await?;
             return refusal(&format!("invalid_{name}_checkpoint"));
         }
-        if commands.iter().any(excluded) {
+        if commands.iter().any(|command| excluded(command, checkpoint.kind)) {
             tx.rollback().await?;
             return refusal(&invalid_commands);
         }

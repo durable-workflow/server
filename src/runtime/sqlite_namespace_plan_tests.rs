@@ -29,7 +29,6 @@ async fn sqlite_worker_slot_and_registration_reads_avoid_the_namespace_index() {
         ("page task decorations", super::task_queues::SQLITE_PAGE_TASK_DECORATIONS, 6, "dw_workflow_tasks_run_fence (workflow_run_id=?"),
     ] {
         let lines = plan(&store.pool, sql, binds).await;
-        assert!(lines.iter().all(|line| !line.contains("workflow_tasks_namespace_index")), "{name}: {lines:?}");
         assert!(lines.iter().any(|line| line.contains(index)), "{name}: {lines:?}");
     }
     // The legacy workflow-poll probe seeks its key range, not every

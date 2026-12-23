@@ -137,9 +137,13 @@ where
             .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.lease_expires_at)))
             .bind(run_id).execute(&mut **tx).await?;
         if DB::affected(written) == 0 {
-            // The joined instance disappeared or is missing. Do not
-            // retain an older snapshot when INSERT ... SELECT is empty.
-            Self::delete_run_summary(tx, run_id).await?;
+            // Retention can delete the run after it was read above.
+            if Self::scalar("SELECT COUNT(*) FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await? == 0 {
+                return Self::delete_run_summary(tx, run_id).await;
+            }
+            // Its instance is missing, or the database answered wrongly. The
+            // former summary stays, and the projector tries again.
+            return Err(sqlx::Error::RowNotFound.into());
         }
         if let Some(engine) = import_engine {
             Self::query("UPDATE workflow_run_summaries SET engine_source=$1 WHERE id=$2")
@@ -202,7 +206,7 @@ where
             assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL),0);
             tx.rollback().await.unwrap();
         }
-        for missing in ["history","instance","run"] {
+        for missing in ["history","run"] {
             let mut tx = self.begin().await.unwrap();
             let before = Self::projection_snapshot(&mut tx,run_id).await.unwrap();
             assert!(before.is_some(),"seed a real stored row before {missing} removal");
@@ -210,12 +214,6 @@ where
                 "history" => {
                     Self::query("DELETE FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=1")
                         .bind(run_id).execute(&mut *tx).await.unwrap();
-                }
-                "instance" => {
-                    Self::query("DELETE FROM workflow_instances WHERE id=$1")
-                        .bind(workflow_id).execute(&mut *tx).await.unwrap();
-                    assert_eq!(Self::scalar("SELECT COUNT(*) FROM workflow_runs WHERE id=$1")
-                        .bind(run_id).fetch_one(&mut *tx).await.unwrap(),1);
                 }
                 "run" => {
                     Self::query("DELETE FROM workflow_runs WHERE id=$1")
@@ -229,13 +227,20 @@ where
             result.unwrap();
             assert!(Self::projection_snapshot(&mut tx,run_id).await.unwrap().is_none(),"{missing}");
             assert_eq!(counts.count(delete),1,"{missing}");
-            assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL),usize::from(missing=="instance"),"{missing}");
+            assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL),0,"{missing}");
             tx.rollback().await.unwrap();
             let mut restored = self.begin().await.unwrap();
             assert_eq!(Self::projection_snapshot(&mut restored,run_id).await.unwrap(),before,
                 "rolling back {missing} cleanup must restore the entire previous row");
             restored.rollback().await.unwrap();
         }
+        // A summary that can't be written is an error, never a lost summary.
+        let mut tx = self.begin().await.unwrap();
+        let before = Self::projection_snapshot(&mut tx,run_id).await.unwrap();
+        Self::query("DELETE FROM workflow_instances WHERE id=$1").bind(workflow_id).execute(&mut *tx).await.unwrap();
+        assert!(Self::project_run_summary(&mut tx,run_id).await.is_err());
+        assert_eq!(Self::projection_snapshot(&mut tx,run_id).await.unwrap(),before);
+        tx.rollback().await.unwrap();
     }
 
     #[cfg(test)]

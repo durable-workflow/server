@@ -17,9 +17,9 @@ use chrono::{DateTime, Utc};
 const CENSUS: &str = "SELECT waits.*,tasks.*,(SELECT COUNT(*) FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received') AS received_signals,(SELECT COUNT(*) FROM workflow_failures WHERE workflow_run_id=$2) AS failures FROM \
     (SELECT COUNT(CASE WHEN status='open' OR source_status='timed_out' THEN 1 END) AS waits,COUNT(CASE WHEN kind='update' AND status='open' THEN 1 END) AS updates,\
         MAX(CASE WHEN kind IN ('activity','child') AND source_status IN ('failed','cancelled','terminated') THEN resolved_at END) AS last_failed_step FROM workflow_run_waits WHERE workflow_run_id=$3) waits CROSS JOIN \
-    (SELECT COUNT(CASE WHEN repair_count>0 THEN 1 END) AS repairs,COUNT(CASE WHEN status='failed' THEN 1 END) AS failed_tasks,MAX(CASE WHEN status='completed' THEN leased_at END) AS last_turn,MAX(CASE WHEN status='completed' AND repair_count>0 THEN leased_at END) AS last_repair FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow') tasks";
+    (SELECT COUNT(CASE WHEN repair_count>0 THEN 1 END) AS repairs,COUNT(CASE WHEN status IN ('ready','leased') AND blocked_since IS NOT NULL THEN 1 END) AS blocked_tasks,MAX(CASE WHEN status='completed' THEN leased_at END) AS last_turn,MAX(CASE WHEN status='completed' AND repair_count>0 THEN leased_at END) AS last_repair FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow') tasks";
 const TASK: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased') ORDER BY CASE WHEN status='leased' AND lease_expires_at<=$2 THEN 0 ELSE 1 END,CASE WHEN status='leased' THEN 0 ELSE 1 END,CASE WHEN available_at IS NULL THEN 1 ELSE 0 END,available_at,CASE WHEN created_at IS NULL THEN 1 ELSE 0 END,created_at,id LIMIT 1";
-const BLOCKED_TASKS: &str = "SELECT payload,last_error FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='failed' ORDER BY id DESC";
+const BLOCKED_TASK: &str = "SELECT last_error FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND blocked_since IS NOT NULL ORDER BY id DESC LIMIT 1";
 /// The wait that describes the run: of several conditions or signals the
 /// latest, of other kinds the first. A signal wait whose timeout fired is
 /// resolved at once, but the run waits until a turn has applied it.
@@ -51,7 +51,8 @@ pub(super) struct Census {
     updates: i64,
     /// Workflow tasks that a repair created or offered again.
     repairs: i64,
-    failed_tasks: i64,
+    /// Open workflow tasks that no worker could replay.
+    blocked_tasks: i64,
     received_signals: i64,
     pub(super) failures: i64,
     /// When the latest completed workflow task was leased.
@@ -103,7 +104,7 @@ store_methods! {
             waits: count("waits")?,
             updates: count("updates")?,
             repairs: count("repairs")?,
-            failed_tasks: count("failed_tasks")?,
+            blocked_tasks: count("blocked_tasks")?,
             received_signals: count("received_signals")?,
             failures: count("failures")?,
             last_turn: DB::optional_instant(&row, "last_turn")?,
@@ -131,7 +132,7 @@ store_methods! {
         if let Some(task) = &task {
             Self::apply_summary_task(&mut summary, task, at, None)?;
         }
-        let blocked = if census.failed_tasks > 0 { Self::replay_blocked_reason(tx, run_id).await? } else { None };
+        let blocked = if census.blocked_tasks > 0 { Self::replay_blocked_reason(tx, run_id).await? } else { None };
         if let Some(reason) = &blocked {
             summary.state = "workflow_replay_blocked".into();
             summary.reason.clone_from(reason);
@@ -253,13 +254,9 @@ store_methods! {
     }
 
     async fn replay_blocked_reason(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<String>> {
-        for task in Self::query(BLOCKED_TASKS).bind(run_id).fetch_all(&mut **tx).await? {
-            if DB::document_row(&task, "payload")?["replay_blocked"] == true {
-                let error = DB::optional_string(&task, "last_error")?.unwrap_or_else(|| "Workflow replay is blocked.".into());
-                return Ok(Some(error.trim().to_owned()));
-            }
-        }
-        Ok(None)
+        let Some(task) = Self::query(BLOCKED_TASK).bind(run_id).fetch_optional(&mut **tx).await? else { return Ok(None) };
+        let error = DB::optional_string(&task, "last_error")?.unwrap_or_else(|| "Workflow replay is blocked.".into());
+        Ok(Some(error.trim().to_owned()))
     }
 
     /// Describes the run by its first wait. An open task keeps the state it

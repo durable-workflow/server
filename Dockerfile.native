@@ -3,11 +3,8 @@
 # version passed as DW_SERVER_VERSION) starts as is; a development build
 # without a release version refuses to start without DW_RUST_EXPERIMENTAL=1.
 #
-# The same image runs the takeover commands an operator uses to move a
-# stopped, backed-up PHP database to native: upgrade-inspect,
-# upgrade-queue-inspect, upgrade-payload-inspect, upgrade-fingerprint,
-# upgrade-prepare-sqlite and upgrade-takeover
-# (docs/rust-server-upgrade-takeover.md).
+# To upgrade a database of an earlier release, run its command schema-upgrade
+# (docs/upgrading.md).
 
 # Rust 1.99.0 on Debian 12 (glibc 2.36, matching the runtime below), pinned
 # as its multi-architecture index so each architecture builds natively:

@@ -356,8 +356,6 @@ async function openUpdate(updateId: string): Promise<void> {
                     <dt>Worker build</dt>
                 <dd>{{ describe.compatibility ?? 'Any' }}
                   <span v-if="describe.compatibility_status && describe.compatibility_status !== 'compatible'" class="muted">{{ humanize(describe.compatibility_status) }}</span></dd>
-                <dt v-if="describe.task_attention">Task attention</dt>
-                <dd v-if="describe.task_attention"><span class="badge badge--warn">Needs attention</span> <JsonTree :value="describe.task_attention" :expand-depth="0" /></dd>
                 <dt v-if="describe.archived_at">Archived</dt>
                 <dd v-if="describe.archived_at"><TimeText :value="describe.archived_at" /></dd>
                 <dt v-if="typeof observation?.history_event_count === 'number'">History</dt>

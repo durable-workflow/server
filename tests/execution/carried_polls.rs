@@ -458,8 +458,7 @@ async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
     let (status, replacement) = request_protocol(&app, "POST", poll_path, poll.clone(), "1.24").await;
     assert_eq!(status, StatusCode::OK, "{replacement}");
     let replacement = &replacement["task"];
-    assert_ne!(replacement["task_id"], task["task_id"]);
-    assert_eq!(replacement["task_id"], response["next_task_id"]);
+    assert_eq!((&replacement["task_id"], &response["next_task_id"]), (&task["task_id"], &task["task_id"]));
     assert_eq!(replacement[patch_field], task[patch_field]);
 
     register(&app, "late-worker", json!(["echo"]), json!([])).await;

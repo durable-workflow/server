@@ -20,9 +20,7 @@ dump alone is incomplete when any namespace stores external payloads.
 
 ## Take a recovery point
 
-Native's logical-backup procedure dumps a stopped database
-([Native MySQL logical backups](database.md#back-up-mysql-with-mysqldump)).
-No Server process runs while you copy, so nothing reclaims external payload
+The procedure dumps a stopped database. No Server process runs while you copy, so nothing reclaims external payload
 objects between the dump and the object copy.
 
 1. Create a protected backup directory. Record the Server image digest, Compose
@@ -42,14 +40,14 @@ objects between the dump and the object copy.
      -f docker-compose.published.yml stop server
    ```
 
-3. Dump the database, including stored routines. `--routines` carries the
-   checkpoint catalog function; without it a restore stops at the
-   `dw_child_summary_catalog` view.
+3. Dump the database. (Before an upgrade from 3.75.1 or older, use the command in
+   [Upgrading the Server](upgrading.md#backups), which includes the stored
+   function of those versions.)
 
    ```bash
    docker compose --env-file durable-workflow.prod.env \
      -f docker-compose.published.yml exec -T mysql \
-     sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --quick --hex-blob --no-tablespaces --routines --set-gtid-purged=OFF "$MYSQL_DATABASE"' \
+     sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --quick --hex-blob --no-tablespaces --set-gtid-purged=OFF "$MYSQL_DATABASE"' \
      > "$BACKUP_DIR/database.sql" 2> "$BACKUP_DIR/database.stderr"
    ```
 
@@ -97,15 +95,11 @@ and release the hold afterwards.
      < "$BACKUP_DIR/database.sql"
    ```
 
-   Import as the application account, as above, or as an account that may keep
-   the dump's definers. The checkpoint triggers, function and view must be
-   defined by the account the Server connects as.
-
 3. Restore the external payloads to the replacement store. Read each target
    body back and compare its length and SHA-256 to the manifest **before**
    starting the Server. A successful upload response alone is insufficient.
 4. Check the restored schema with the image you will start. `schema-check` is
-   read-only; it verifies the catalog, triggers, function, view and definers.
+   read-only; it compares every table with the schema of its version.
    If the recovery point carries a backup hold, release it by its recorded
    owner before any Server starts (`backup-hold inspect` reads it without
    changing anything).
@@ -136,6 +130,6 @@ and release the hold afterwards.
 PostgreSQL deployments follow the same order with `pg_dump` and `pg_restore`
 (or `psql`) into an empty database, then `schema-check`.
 
-To move a PHP 2.x Server database onto native, use the
-[Native takeover runbook](rust-server-upgrade-takeover.md); a PHP backup is
-restored and taken over there, not started by the native image directly.
+To move the database of a PHP Server, see
+[From the PHP Server](upgrading.md#from-the-php-server). A Server doesn't start
+on a backup of the PHP Server directly.

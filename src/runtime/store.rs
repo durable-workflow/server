@@ -3348,7 +3348,7 @@ where
             .transpose()?;
         let token = super::worker_incarnations::token().await?;
         let mut tx = self.begin().await?;
-        let previous = Self::query("SELECT worker_id,status,workflow_command_contracts,workflow_definition_fingerprints FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+        let previous = Self::query("SELECT worker_id,status,workflow_command_contracts,workflow_definition_fingerprints,process_metrics FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
             .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut *tx).await?;
         // Only an active registration guards its workflow definitions.
         let current = match &previous {
@@ -3426,6 +3426,12 @@ where
         )
         .await?;
         self.rotate_incarnation(&mut tx, worker_id, &token).await?;
+        // A process that says it's the one from before brings no other code.
+        let process = super::worker_poll_fence::process_identity(body.get("process_metrics").cloned());
+        let replaced = previous.as_ref().map(|worker| DB::optional_document_row(worker, "process_metrics")).transpose()?.flatten();
+        if !supported_types.is_empty() && (process.is_empty() || process != super::worker_poll_fence::process_identity(replaced)) {
+            Self::try_blocked_runs_sooner(&mut tx, self.namespace.as_ref(), queue).await?;
+        }
         tx.commit().await?;
         self.wake.notify_waiters();
         // Each registration also removes a few registrations past their
@@ -3465,7 +3471,7 @@ where
             &mut tx,
             self.namespace.as_ref(),
             worker_id,
-            super::lease_credentials::LeaseCredentialPolicy::configured(),
+            super::lease_policy::LeaseCredentialPolicy::configured(),
         )
         .await?
         {
@@ -3723,7 +3729,7 @@ where
                 // other no-task answer: a live lease a duplicate committed
                 // under the same request ID replays instead.
                 Err(error) if super::worker_poll_fence::is_stale_claim(&error) => {
-                    return self.no_task_answer(&body, poll_request.as_ref(), super::worker_poll_fence::STALE, encoding).await;
+                    return self.no_task_answer(&body, poll_request.as_ref(), super::worker_refusals::STALE, encoding).await;
                 }
                 other => other?,
             };
@@ -5561,8 +5567,8 @@ where
         transition_codec: Arc<Semaphore>,
         signal: Option<&super::signal_payloads::ResolvedSignal>,
     ) -> Result<Value> {
-        // Waiting acknowledgement, ordinary retry and a persisted range block
-        // are distinct transitions. Other replay blockers remain explicit gates.
+        // A waiting acknowledgement ends the task. After any other failure the
+        // same task is offered again, after a pause that grows with each try.
         let failure = workflow_task_failure_shape(&body)?;
         let message = failure["message"].as_str().unwrap_or_default();
         let promoted_refusal = failure.get("reason").and_then(Value::as_str)
@@ -5577,7 +5583,8 @@ where
         if selection_handle.is_some() && !waiting {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_child_selection_await"));
         }
-        let range_blocked = !waiting
+        let blocked = !promoted_refusal
+            && !waiting
             && (failure
                 .get("reason")
                 .and_then(Value::as_str)
@@ -5585,13 +5592,7 @@ where
                 .is_some_and(|reason| matches!(reason, "version_marker_incompatible_range" | "activity_retry_policy_mismatch"))
                 // Published Rust Workers report their replay error in the
                 // message, without synthesizing PHP reason/sequence fields.
-                || (kind == "RustWorkflowTaskFailure"
-                    && super::task_failures::blocks_replay(&body["failure"])));
-        // Published PHP records every replay-blocking failure the same way
-        // (`workflowTaskFailureBlocksReplay`): the task stays failed with its
-        // replay block, without a retry, until an operator repairs the run.
-        let range_blocked = !promoted_refusal
-            && (range_blocked || (!waiting && super::task_failures::blocks_replay(&body["failure"])));
+                || super::task_failures::blocks_replay(&body["failure"]));
         // The task is read within the request's namespace, and its retry
         // copies the run's namespace.
         let mut tx = self.begin().await?;
@@ -5638,126 +5639,97 @@ where
         }
         if !waiting {
             tx.summary_changed(&run_id);
-            // Do not append history or create a new run. A failed lease and
-            // its optional fresh retry commit together under the backend lock.
-            for (field, target) in [("type", "failure_type"), ("reason", "failure_reason")] {
-                if let Some(value) = failure
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .map(super::task_failures::php_trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    payload[target] = json!(value);
-                }
-            }
-            if let Some(sequence) = failure.get("sequence").and_then(Value::as_i64) {
-                payload["failure_sequence"] = json!(sequence);
+            // A failed try writes no history, so trying for weeks doesn't bring
+            // a run closer to its event limit.
+            let failed_at = now();
+            let faults = super::task_failures::next_fault_count(&payload);
+            let fields = payload
+                .as_object_mut()
+                .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_task_payload"))?;
+            fields.insert(super::task_failures::CONSECUTIVE_FAULTS.into(), json!(faults));
+            for (field, target) in [("type", "failure_type"), ("reason", "failure_reason"), ("sequence", "failure_sequence")] {
+                let value = match failure.get(field) {
+                    Some(Value::String(value)) => Some(super::task_failures::php_trim(value)).filter(|value| !value.is_empty()).map(Value::from),
+                    value => value.filter(|value| value.is_i64()).cloned(),
+                };
+                match value {
+                    Some(value) => fields.insert(target.into(), value),
+                    None => fields.remove(target),
+                };
             }
             if promoted_refusal {
                 payload[super::continuations::REFUSAL_FIELD] = json!({
                     "reason": super::continuations::PROMOTED_BUILD_UNAVAILABLE,
                     "workflow_task_attempt": DB::number(&task, "attempt_count")?,
-                    "recorded_at": super::cooperative::timestamp(now()),
+                    "recorded_at": super::cooperative::timestamp(failed_at),
                 });
             }
-            if range_blocked {
-                payload["replay_blocked"] = json!(true);
-                payload["replay_blocked_reason"] = json!("worker_reported_replay_failure");
-                if let Some(kind) = payload.get("failure_type").cloned() {
-                    payload["replay_blocked_failure_type"] = kind;
-                }
-            }
-            Self::query("UPDATE workflow_tasks SET status='failed',lease_expires_at=NULL,last_error=$1,payload=$2 WHERE id=$3")
-                .bind(message).bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
-            if range_blocked {
-                // Keep the original run/history and logical task. Only explicit
-                // repair may make this lease runnable again; ordinary poll or
-                // worker deregistration must not turn the block into a retry.
-                Self::query("UPDATE workflow_tasks SET updated_at=$1 WHERE id=$2")
-                    .bind(DB::bind_time(now()))
-                    .bind(task_id)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                self.wake.notify_waiters();
-                return Ok(
-                    json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],
-                    "outcome":"failed","recorded":true,"reason":null,"next_task_id":null}),
-                );
-            }
+            // Since when no worker could replay the run, until a try gets past it.
+            let blocked_since = match DB::optional_instant(&task, "blocked_since")? {
+                since if blocked => since.or(Some(failed_at)),
+                _ => None,
+            };
+            Self::query("UPDATE workflow_tasks SET status='failed',lease_expires_at=NULL,last_error=$1,payload=$2,blocked_since=$3,updated_at=$4 WHERE id=$5")
+                .bind(message).bind(DB::document(&payload)).bind(DB::optional_time(blocked_since)).bind(DB::bind_time(failed_at))
+                .bind(task_id).execute(&mut *tx).await?;
             // Another turn takes the place of this one's retry. An update's
             // task doesn't, because it doesn't run the workflow (Server #2063).
-            let open = if update_task(&payload) {
-                Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-                    .bind(&run_id).fetch_one(&mut *tx).await? != 0
+            let other = if update_task(&payload) {
+                Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id LIMIT 1")
+                    .bind(&run_id).fetch_optional(&mut *tx).await?.map(|row| DB::string(&row, "id")).transpose()?
             } else {
-                Self::turn_open(&mut tx, &run_id).await?
+                Self::ready_turn(&mut tx, &run_id).await?
             };
             let mut next_task_id = None;
-            if !open || turn.is_some() {
-                for field in [
-                    "failure_reason",
-                    "failure_sequence",
-                    "failure_type",
-                    "replay_blocked",
-                    "replay_blocked_reason",
-                    "replay_blocked_failure_type",
-                ] {
-                    payload
-                        .as_object_mut()
-                        .ok_or_else(|| {
-                            refuse(
-                                StatusCode::UNPROCESSABLE_ENTITY,
-                                "invalid_workflow_task_payload",
-                            )
-                        })?
-                        .remove(field);
-                }
-                payload["workflow_task_retry_of"] = json!(task_id);
-                payload["workflow_task_retry_after_error"] = json!(message);
+            if other.is_none() || turn.is_some() {
                 // Server #1811: a failed update task that waits behind the
                 // run's pending workflow task closes its turn, which recorded
                 // nothing, instead of handing it to its retry. Otherwise the
                 // pending task could never claim, and the retry would fail on
                 // the same unconsumed resolution every time.
-                let close_turn = turn.is_some() && update_task(&payload)
-                    && Self::update_waits_behind_wake(&mut *tx, &run_id, task_id).await?;
-                if close_turn && let Some(map) = payload.as_object_mut() {
+                if let Some(ordinal) = turn
+                    && update_task(&payload)
+                    && Self::update_waits_behind_wake(&mut *tx, &run_id, task_id).await?
+                {
                     use super::workflow_turns::{CLAIM_CURSOR_KEY, CLAIM_ORDINAL, CLAIM_SNAPSHOT};
-                    for key in [CLAIM_ORDINAL, CLAIM_SNAPSHOT, CLAIM_CURSOR_KEY] {
-                        map.remove(key);
+                    if let Some(map) = payload.as_object_mut() {
+                        for key in [CLAIM_ORDINAL, CLAIM_SNAPSHOT, CLAIM_CURSOR_KEY] {
+                            map.remove(key);
+                        }
                     }
+                    Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
                 }
-                let next = id();
-                // As PHP in poll mode, a task is dispatched to pollers when it is created.
-                let created = now();
                 // Server #2016: a promoted-build refusal backs off like any
                 // other fault. Retrying it at once only replays the same
                 // refusal until an operator promotes a build, and a promotion
                 // makes the parked retry available at once
                 // (`wake_promoted_build_refusals`).
-                let faults = super::task_failures::next_fault_count(&payload);
-                payload[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults);
-                let available_at =
-                    created + chrono::Duration::milliseconds(super::task_failures::fault_delay_ms(&run_id, faults));
-                // Copy routing in SQL so JSON/null representations remain
-                // native to each backend. A new lease increments this carried
-                // attempt count rather than restarting it at one.
-                Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,attempt_count,available_at,created_at,updated_at,last_dispatched_at,last_dispatch_attempt_at,payload,connection,queue,compatibility,priority,fairness_key,fairness_weight,ready_origin_at) SELECT $1,r.id,r.namespace,'workflow','ready',t.attempt_count,$2,$3,$4,$5,$6,$7,COALESCE(t.connection,r.connection),COALESCE(t.queue,r.queue),COALESCE(t.compatibility,r.compatibility),COALESCE(t.priority,r.priority,5),COALESCE(t.fairness_key,r.fairness_key),COALESCE(t.fairness_weight,r.fairness_weight,1),$8 FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$9")
-                    .bind(&next).bind(DB::bind_time(available_at)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::bind_time(created))
-                    .bind(DB::document(&payload)).bind(DB::bind_time(created)).bind(task_id).execute(&mut *tx).await?;
-                if let Some(ordinal) = turn {
-                    if close_turn {
-                        Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
-                    } else {
-                        Self::transfer_workflow_turn(&mut tx, &run_id, ordinal, task_id, &next).await?;
-                    }
-                }
-                next_task_id = Some(next);
+                let pause = super::task_failures::fault_delay_ms(&run_id, faults, blocked);
+                // As PHP in poll mode, a task is dispatched to pollers when it is offered.
+                Self::query("UPDATE workflow_tasks SET status='ready',available_at=$1,leased_at=NULL,lease_owner=NULL,\
+                    sticky_worker_id=NULL,sticky_until=NULL,sticky_replay_mode=NULL,sticky_claimed_at=NULL,\
+                    lost_lease_count=0,last_lease_lost_at=NULL,last_dispatched_at=$2,last_dispatch_attempt_at=$3,ready_origin_at=$4,payload=$5 WHERE id=$6")
+                    .bind(DB::bind_time(failed_at + chrono::Duration::milliseconds(pause)))
+                    .bind(DB::bind_time(failed_at)).bind(DB::bind_time(failed_at)).bind(DB::bind_time(failed_at))
+                    .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
+                next_task_id = Some(task_id);
                 if update_task(&payload) && Self::updates_held(&mut tx, &run_id).await? {
                     Self::retire_held_updates(&mut tx, &run_id).await?;
                     next_task_id = None;
                 }
+            } else if let Some(other) = other.filter(|_| !update_task(&payload)) {
+                // The run has another turn: one that something woke while this
+                // try ran, or one that waits for its own next try. It takes
+                // over what is known about the failing run.
+                let row = Self::query("SELECT payload,blocked_since FROM workflow_tasks WHERE id=$1").bind(&other).fetch_one(&mut *tx).await?;
+                let mut carried = DB::document_row(&row, "payload")?;
+                let blocked_since = blocked_since.map(|since| DB::optional_instant(&row, "blocked_since").map(|first| first.map_or(since, |first| first.min(since)))).transpose()?;
+                carried[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults.max(super::task_failures::next_fault_count(&carried)));
+                for field in ["failure_type", "failure_reason", "failure_sequence"] {
+                    carried[field] = payload[field].clone();
+                }
+                Self::query("UPDATE workflow_tasks SET payload=$1,last_error=$2,blocked_since=$3 WHERE id=$4")
+                    .bind(DB::document(&carried)).bind(message).bind(DB::optional_time(blocked_since)).bind(&other).execute(&mut *tx).await?;
             }
             tx.commit().await?;
             self.wake.notify_waiters();
@@ -7825,8 +7797,9 @@ where
     /// PHP's workflow task ownership guard, in PHP's order: a task that is
     /// no longer leased first (run_closed when its run has closed), then the
     /// lease's expiry, owner and attempt, and finally the owner's
-    /// registration: a claim whose owner is missing or no longer fresh
-    /// (`WorkerPollFence::isFresh`) is refused `stale_worker_registration`.
+    /// registration: a claim whose owner is no longer fresh
+    /// (`WorkerPollFence::isFresh`) is refused `stale_worker_registration`, and
+    /// one whose owner has no record `worker_not_registered`.
     pub(super) async fn workflow_task_guard(
         tx: &mut Transaction<'_, DB>,
         task: &DB::Row,
@@ -7906,11 +7879,11 @@ where
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
-            && !Self::lease_owner_fresh(tx, &DB::string(task, "namespace")?, lease_owner, stale_after_seconds).await?
+            && let Some(reason) = Self::lease_owner_refusal(tx, &DB::string(task, "namespace")?, lease_owner, stale_after_seconds).await?
         {
             return Err(refused(
                 "Workflow task lease owner is no longer an active worker.",
-                "stale_worker_registration",
+                reason,
                 json!({"task_status":"leased","lease_owner":lease_owner,"lease_expires_at":wire(expires)}),
             ));
         }

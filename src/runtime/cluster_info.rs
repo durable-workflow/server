@@ -1,9 +1,7 @@
 //! The parts of `/api/cluster/info` that describe the server itself
 //! (`HealthController::clusterInfo`): its version, capabilities and discovery
-//! paths. Each answer describes what native does. Where published PHP
-//! advertises something native does not serve, native says so instead of
-//! copying PHP's value, and `native_unqualified` names every member it leaves
-//! out (Server #325).
+//! paths. It names what this Server serves and nothing else: a capability it
+//! doesn't have is absent.
 use serde_json::{Value, json};
 
 /// The release version the image was built from (`native-X.Y.Z` without the
@@ -44,16 +42,7 @@ mod build_identity_tests {
 /// since before native ran the whole Nexus surface (Server #1746).
 pub(super) const NEXUS_CALLER_HISTORY: &str = "nexus_caller_history";
 
-/// The PHP Server's `NexusContract::manifest` (Server #1746), published at
-/// `nexus_contract` beside `capabilities.nexus`. Its `host_runner_contract`
-/// names the native runner; the PHP-stack runner was retired in Server #1727.
-pub(super) fn nexus_contract() -> Value {
-    serde_json::from_str(include_str!("nexus-contract.v2.json")).expect("valid bundled Nexus contract")
-}
-
-/// PHP's capability map, answered for native. `true` where native serves the
-/// feature; `false` where it does not, including each `*_contract` member
-/// whose manifest document native does not publish.
+/// The features this Server serves. A client reads an absent name as `false`.
 pub(super) fn capabilities() -> Value {
     let served = [
         "workflow_tasks",
@@ -89,9 +78,8 @@ pub(super) fn capabilities() -> Value {
         "workflow_activity_result_inspection",
         "service_catalog",
         "service_execution",
-        // Server #1746: the whole Nexus surface, as PHP's `nexus` meant it:
-        // authored calls from workflow code (`start_service_operation`), the
-        // client service-call routes and the `nexus_contract` manifest.
+        // Server #1746: calls from workflow code (`start_service_operation`)
+        // and the client service-call routes.
         "nexus",
         // Server #1746: GET /api/workflows/{id}/nexus-operations, the caller
         // history of a workflow's outbound service calls.
@@ -102,7 +90,6 @@ pub(super) fn capabilities() -> Value {
         // SDK emits from workflow code only where this is true.
         super::workflow_streams::DIRECTIVES_CAPABILITY,
         "message_streams",
-        "principal_attribution_contract",
         "embedded_v2_import",
         "waterline_v1_projection",
         super::task_attention::VISIBILITY_FILTER_CAPABILITY,
@@ -120,36 +107,9 @@ pub(super) fn capabilities() -> Value {
         // server_capabilities carries the version 1 contract.
         super::cancellation_scopes::CAPABILITY,
     ];
-    // Manifests PHP publishes beside these flags; native publishes none of them.
-    let unpublished = [
-        "namespace_runtime_contract",
-        "activity_runtime_contract",
-        "bridge_adapter_outcome_contract",
-        "external_executor_config_contract",
-        "invocable_carrier_contract",
-        "replay_verification_contract",
-        "search_attribute_runtime_contract",
-        "schedules_runtime_contract",
-        "single_region_failover_contract",
-        "timer_runtime_contract",
-        "child_workflow_runtime_contract",
-        "saga_runtime_contract",
-        "heartbeat_runtime_contract",
-        "php_sdk_conformance_contract",
-        "python_sdk_parity_contract",
-        "prerelease_readiness_contract",
-        "skew_refusal_matrix_contract",
-        "worker_versioning_runtime_contract",
-        "migration_runtime_contract",
-        "workflow_lifecycle_contract",
-        "workflow_update_runtime_contract",
-    ];
     let mut map = serde_json::Map::new();
     for name in served {
         map.insert(name.into(), Value::Bool(true));
-    }
-    for name in unpublished {
-        map.insert(name.into(), Value::Bool(false));
     }
     // Server #1201: deadline-triggered timeout cleanup, version 1.
     if let Some(advertised) = super::timeout_cleanup::advertisement() {
@@ -172,18 +132,16 @@ pub(super) fn discovery() -> Value {
         "task_repair_path": "/api/system/repair"})
 }
 
-/// Native-qualified client ranges: the single source of both
-/// `supported_sdk_versions` and `client_compatibility.clients`, so the two can
-/// never disagree (server#1005). Each lower bound is the oldest release that
-/// passed installed acceptance against native; the cluster-capabilities
-/// fixture records the source of each. The upper bound is the next major.
-// sdk-rust 5.0.0 and 6.0.0 changed only Rust APIs, not the wire protocol, so
-// 4.10.3 (the first release declaring native 3.x) through 6.x is qualified.
+/// The versions whose workers can run tasks here: the source of both
+/// `supported_sdk_versions` and `client_compatibility.clients`, so the two
+/// never disagree (server#1005). The lower bounds of PHP, Python and Rust are
+/// the ones registration enforces (`worker_admission::LEASE_PROOF_SDKS`).
+/// Programs without a worker may use older versions.
 const CLIENT_RANGES: [(&str, &str, &str); 6] = [
     ("go", "sdk-go", ">=1.0.0,<2.0.0"),
-    ("php", "sdk-php", ">=3.8.1,<4.0.0"),
-    ("python", "sdk-python", ">=2.13.0,<3.0.0"),
-    ("rust", "sdk-rust", ">=4.10.3,<7.0.0"),
+    ("php", "sdk-php", ">=3.49.0,<4.0.0"),
+    ("python", "sdk-python", ">=2.42.0,<3.0.0"),
+    ("rust", "sdk-rust", ">=5.11.1,<7.0.0"),
     ("typescript", "sdk-typescript", ">=0.1.1,<1.0.0"),
     ("cli", "cli", ">=2.0.0,<3.0.0"),
 ];
@@ -248,18 +206,6 @@ pub(super) fn worker_protocol_negotiation() -> Value {
     })
 }
 
-/// Members published PHP's cluster info carries that native leaves out, each
-/// with the reason.
-pub(super) fn unqualified() -> Value {
-    json!({
-        "topology": "Native runs as one process role and publishes no topology manifest.",
-        "discovery.diagnostics_query": "Native serves no include=diagnostics view.",
-        "discovery.diagnostics_path": "Native serves no include=diagnostics view.",
-        "structural_limits.external_payload_transaction_bytes": "Native reads no DW_V2_LIMIT_EXTERNAL_PAYLOAD_TRANSACTION_BYTES.",
-        "conformance_manifests": "Native publishes none of PHP's *_contract, platform_conformance_suite, platform_protocol_specs or migration manifests beyond those listed in this document.",
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,25 +213,16 @@ mod tests {
     #[test]
     fn every_published_capability_is_answered() {
         let caps = capabilities();
-        // Published PHP 2.11.7's capability names.
         for name in ["workflow_tasks", "nexus", "response_compression", "avro_value_protocol", "payload_codecs",
-            "workflow_update_runtime_contract", "waterline_v1_projection", "embedded_v2_import"] {
+            "waterline_v1_projection", "embedded_v2_import"] {
             assert!(caps.get(name).is_some(), "{name}");
         }
-        // PHP's names plus native's child turn, explicit child ID, occurrence-id reopen,
-        // occurrence deadline, update outcome reads, task queue pauses and
-        // command request keys, open-run version usage, guarded build
-        // retirement, the Prometheus text scrape, signal-with-start,
-        // signal-external, the task-attention workflow list filter, timeout
-        // cleanup, the Nexus caller history, cancellation scopes and
-        // workflow stream directives (Server #1870).
-        assert_eq!(caps.as_object().unwrap().len(), 74);
+        assert_eq!(caps.as_object().unwrap().len(), 52);
         assert_eq!(caps[super::super::cancellation_scopes::CAPABILITY], json!(true));
         assert_eq!(caps[super::super::workflow_streams::DIRECTIVES_CAPABILITY], json!(true));
-        // Server #1746: authored Nexus calls and the nexus_contract manifest;
-        // the caller-history route also has its own name.
+        // Server #1746: authored Nexus calls; the caller-history route also
+        // has its own name.
         assert_eq!(caps["nexus"], json!(true));
-        assert!(unqualified().get("capabilities.nexus").is_none());
         assert_eq!(caps[NEXUS_CALLER_HISTORY], json!(true));
         assert_eq!(caps[super::super::timeout_cleanup::CAPABILITY], json!({"supported": true, "version": 1}));
         assert_eq!(caps[super::super::task_attention::VISIBILITY_FILTER_CAPABILITY], json!(true));
@@ -303,23 +240,8 @@ mod tests {
         assert_eq!(caps["condition_wait_idempotent_reopen"], json!(true));
         assert_eq!(caps["condition_wait_occurrence_deadline"], json!(true));
         assert_eq!(caps["response_compression"], json!(["gzip", "deflate"]));
-        assert_eq!(caps["timer_runtime_contract"], json!(false));
-        assert_eq!(caps["principal_attribution_contract"], json!(true));
-    }
-
-    #[test]
-    fn the_nexus_contract_is_the_php_servers_with_the_native_runner() {
-        let contract = nexus_contract();
-        assert_eq!((contract["schema"].clone(), contract["version"].clone(), contract["capability_flag"].clone(),
-            contract["cluster_info_key"].clone()),
-            (json!("durable-workflow.v2.nexus.contract"), json!(2), json!("nexus"), json!("nexus_contract")));
-        let runner = &contract["host_runner_contract"];
-        assert_eq!(runner["runner_path"], "scripts/conformance/native-sdk-published-artifacts.sh");
-        assert_eq!(runner["retired_runner"]["runner_path"], "scripts/conformance/nexus-published-artifacts.sh");
-        // PHP's members, in PHP's order.
-        let keys: Vec<&str> = contract.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys.first(), Some(&"schema"));
-        assert_eq!(keys.len(), 31, "{keys:?}");
+        // Every flag names something this Server serves.
+        assert!(caps.as_object().unwrap().values().all(|value| *value != json!(false)), "{caps}");
     }
 
     #[test]
@@ -340,10 +262,13 @@ mod tests {
         for (key, client) in [("go", "sdk-go"), ("php", "sdk-php"), ("python", "sdk-python"), ("rust", "sdk-rust"), ("typescript", "sdk-typescript"), ("cli", "cli")] {
             assert_eq!(compatibility["clients"][client]["supported_versions"], ranges[key], "{client}");
         }
+        for (runtime, _, minimum) in super::super::worker_admission::LEASE_PROOF_SDKS {
+            assert!(ranges[runtime].as_str().unwrap().starts_with(&format!(">={minimum},")), "{runtime}");
+        }
         assert_eq!(ranges.as_object().unwrap().len(), 6);
         assert_eq!(compatibility["clients"].as_object().unwrap().len(), 6);
-        assert_eq!(ranges, json!({"go": ">=1.0.0,<2.0.0", "php": ">=3.8.1,<4.0.0", "python": ">=2.13.0,<3.0.0",
-            "rust": ">=4.10.3,<7.0.0", "typescript": ">=0.1.1,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
+        assert_eq!(ranges, json!({"go": ">=1.0.0,<2.0.0", "php": ">=3.49.0,<4.0.0", "python": ">=2.42.0,<3.0.0",
+            "rust": ">=5.11.1,<7.0.0", "typescript": ">=0.1.1,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
     }
 
     #[test]

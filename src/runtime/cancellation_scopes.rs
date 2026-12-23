@@ -58,6 +58,7 @@ pub(super) const CAPABILITY: &str = "cancellation_scopes";
 pub(super) fn capability() -> Value {
     json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20", "worker_capability": "cooperative_cancellation",
         "request_command": REQUEST_COMMAND, "routes": ["open", "checkpoint", "prepare", "deliver"],
+        "checkpoint_local_activities": true,
         "member_kinds": member_kinds(), "refused_member_kinds": refused_member_kinds(), "delivery_call_kinds": DELIVERY_CALL_KINDS,
         "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
         "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
@@ -1995,8 +1996,8 @@ store_methods! {
         if !Self::claim_supports_cancellation(&task)? {
             return Ok(Err((StatusCode::CONFLICT, "active_claim_cancellation_not_supported")));
         }
-        if !Self::lease_owner_fresh(tx, &self.namespace, owner, self.worker_stale_after_seconds).await? {
-            return Ok(Err((StatusCode::CONFLICT, "stale_worker_registration")));
+        if let Some(reason) = Self::lease_owner_refusal(tx, &self.namespace, owner, self.worker_stale_after_seconds).await? {
+            return Ok(Err((StatusCode::CONFLICT, reason)));
         }
         Ok(Ok((task, run)))
     }

@@ -15,7 +15,8 @@ use jiff::{
 use super::schedule_zones::PhpZone;
 use std::cmp::Ordering;
 
-/// The PHP exception a cron evaluation ends with, by class name.
+/// Why a cron expression has no next time. Each reason matches one exception
+/// of the PHP library whose results the test fixtures record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CronError {
     /// An invalid expression or field value (`InvalidArgumentException`).
@@ -34,6 +35,19 @@ pub(crate) enum CronError {
 }
 
 impl CronError {
+    /// The reason in words, for the answer to the request.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "a cron expression or one of its fields is invalid",
+            Self::OutOfRange => "a step in a cron expression is outside its field's range",
+            Self::Runtime => "a cron expression has no next time",
+            Self::Type => "a cron expression's days of the month and days of the week have no next time",
+            Self::Value => "a step in a cron expression is negative",
+            Self::UnknownTimezone => "the time zone is unknown",
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn php_class(self) -> &'static str {
         match self {
             Self::InvalidArgument => "InvalidArgumentException",

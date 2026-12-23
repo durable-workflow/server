@@ -159,7 +159,7 @@ let redriveRequestId = '';
 const copy: Record<Confirmed, { title: string; message: string; label: string; tone: 'primary' | 'danger' | 'warning'; reason: boolean }> = {
   repair: {
     title: 'Repair run?',
-    message: 'This recreates the durable next task for the current active run when liveness shows repair is needed. It does not restart an activity that is already running.',
+    message: 'The Server offers the run\'s next task to a worker now, and creates it again if it\'s missing. It does not restart an activity that is already running.',
     label: 'Repair run',
     tone: 'primary',
     reason: false,
@@ -228,7 +228,7 @@ async function confirmedDone(): Promise<void> {
   confirmed.value = null;
   const response = lastResponse.value;
   const messages: Record<Confirmed, string> = {
-    repair: response?.outcome === 'repair_dispatched' ? 'Repair recreated and dispatched the task.' : 'Repair recorded. No new task was needed.',
+    repair: response?.outcome === 'repair_dispatched' ? 'The run\'s next task is offered now.' : 'Repair recorded. No new task was needed.',
     cancel: 'Cancel recorded.',
     terminate: 'Terminate recorded.',
     archive: response?.outcome === 'archive_not_needed' ? 'The run was already archived.' : 'Run archived.',

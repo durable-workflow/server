@@ -192,7 +192,7 @@ test('the fixture jobs run only through the classifier and the result waits for 
   for (const id of fixtureJobs.filter(id => !roots.includes(id))) {
     // Database jobs wait for this run's verified executables; a failed
     // producer fails them at their preflight instead of skipping them.
-    const expected = id === 'mysql-logical-backup' ? '[changes, native-debug-build]' : '[changes, native-postgres-test-build]';
+    const expected = id === 'schema-upgrade' ? '[changes, native-debug-build]' : '[changes, native-postgres-test-build]';
     assert.ok(blocks[id].split('\n').includes(`    needs: ${expected}`), `${id} needs ${expected}`);
     assert.ok(blocks[id].split('\n').includes(
       "    if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}"), id);
@@ -207,7 +207,7 @@ test('the fixture jobs run only through the classifier and the result waits for 
   assert.equal(workflowText.match(/actions: read/g).length, 1);
   // Every job other than the classifier and the result is a gated fixture job.
   assert.deepEqual(fixtureJobs.sort(), ['native-debug-build', 'native-postgres-test-build', 'native-tests',
-    'mysql-native-execution', 'mysql-logical-backup', 'postgres-native-execution'].sort());
+    'mysql-native-execution', 'schema-upgrade', 'postgres-native-execution'].sort());
   // Server #1721: no job starts the published PHP Server or reads its baselines.
   assert.doesNotMatch(workflowText, /ServerParity|server-parity|durableworkflow\/server@|artisan/);
   const result = blocks.result;
@@ -232,7 +232,7 @@ const fixture = (result, run) => ({
   'native-debug-build': {result, outputs: {}},
   'native-postgres-test-build': {result, outputs: {}},
   'mysql-native-execution': {result, outputs: {}},
-  'mysql-logical-backup': {result, outputs: {}},
+  'schema-upgrade': {result, outputs: {}},
   'postgres-native-execution': {result, outputs: {}},
   'native-tests': {result, outputs: {}},
 });
@@ -288,7 +288,7 @@ for (const [label, needs, reason] of [
   ['a failed fixture job', {...fixture('success', 'true'), 'mysql-native-execution': {result: 'failure', outputs: {}}}, /must be success when run=true: mysql-native-execution=failure\./],
   ['a cancelled fixture job', {...fixture('success', 'true'), 'native-tests': {result: 'cancelled', outputs: {}}}, /must be success when run=true: native-tests=cancelled\./],
   ['a skipped fixture job when inputs changed', {...fixture('success', 'true'), 'postgres-native-execution': {result: 'skipped', outputs: {}}}, /must be success when run=true: postgres-native-execution=skipped\./],
-  ['a fixture job that ran when no input changed', {...fixture('skipped', 'false'), 'mysql-logical-backup': {result: 'success', outputs: {}}}, /must be skipped when run=false: mysql-logical-backup=success\./],
+  ['a fixture job that ran when no input changed', {...fixture('skipped', 'false'), 'schema-upgrade': {result: 'success', outputs: {}}}, /must be skipped when run=false: schema-upgrade=success\./],
   ['a failed classifier', {...fixture('skipped', 'false'), changes: {result: 'failure', outputs: {}}}, /classifier did not succeed \(failure\)/],
   ['a cancelled classifier', {...fixture('skipped'), changes: {result: 'cancelled', outputs: {}}}, /classifier did not succeed \(cancelled\)/],
   ['a missing classifier', (({changes, ...rest}) => rest)(fixture('success', 'true')), /classifier did not succeed \(undefined\)/],
@@ -535,7 +535,6 @@ for (const [label, change, expected] of [
   ['shared contract test changes run the fixtures', ({write}) => write('tests/Unit/SharedServerFixturesResultTest.mjs', 'export {};\n'), 'run=true'],
   ['the shared environment contract runs the fixtures', ({write}) => write('resources/server-environment-contract.json', '{"prefix":"DW_"}\n'), 'run=true'],
   ['codec fixtures run the fixtures', ({write}) => write('tests/Fixtures/CodecRegression/value.json', '{}\n'), 'run=true'],
-  ['upgrade fixtures run the fixtures', ({write}) => write('tests/Fixtures/ServerUpgrade/run.json', '{}\n'), 'run=true'],
   ['activity metadata fixtures run the fixtures', ({write}) => write('tests/Fixtures/ActivityMetadataProjection/v1.json', '{}\n'), 'run=true'],
   ['history budget fixtures run the fixtures', ({write}) => write('tests/Fixtures/HistoryBudget/pressure.json', '{}\n'), 'run=true'],
   ['shared fixtures run the fixtures', ({write}) => write('tests/Fixtures/Execution/new.json', '{}\n'), 'run=true'],

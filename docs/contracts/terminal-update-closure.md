@@ -19,7 +19,7 @@ its application time. Advance the original message cursor only forward, once
 per applicable update, with the published MessageCursorAdvanced shape.
 
 The message is `Workflow run closed as REASON before accepted update NAME could
-be applied.` The exception class is RuntimeException. Keep the published event
+be applied.` It has no exception class, because no program raised it. Keep the published event
 fields, zero code and empty trace/properties exactly. Retain the originating
 terminal task snapshot when one exists. Closure shares the terminal transition's
 transaction: a failure while recording any update must roll back the terminal

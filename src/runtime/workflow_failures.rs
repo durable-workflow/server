@@ -56,7 +56,7 @@ mod stored_message_tests {
 
 pub(super) struct WorkflowFailure {
     message: String,
-    class: String,
+    class: Option<String>,
     exception_type: Option<String>,
     exception: Value,
     category: &'static str,
@@ -98,8 +98,7 @@ pub(super) fn validate(command: &Value) -> Result<WorkflowFailure> {
         .or_else(|| string(&command["message"]))
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_failure"))?;
     let class = string(&exception["class"])
-        .or_else(|| string(&command["exception_class"]))
-        .unwrap_or("RuntimeException");
+        .or_else(|| string(&command["exception_class"]));
     let exception_type = string(&exception["type"]).or_else(|| string(&command["exception_type"]));
     if command
         .get("non_retryable")
@@ -143,13 +142,13 @@ pub(super) fn validate(command: &Value) -> Result<WorkflowFailure> {
     }
     Ok(WorkflowFailure {
         message: message.into(),
-        class: class.into(),
+        class: class.map(str::to_owned),
         exception_type: exception_type.map(str::to_owned),
         exception: structured,
-        category: super::failure_commands::category(class, message),
+        category: super::failure_commands::category(class.unwrap_or_default(), message),
         non_retryable: command["non_retryable"]
             .as_bool()
-            .unwrap_or_else(|| super::failure_commands::default_non_retryable(class)),
+            .unwrap_or_else(|| super::failure_commands::default_non_retryable(class.unwrap_or_default())),
         activity_boundary,
     })
 }
@@ -207,7 +206,7 @@ where
         // open work is settled only after it (Server #1193).
         Self::settle_closing_open_work(tx, &run_id, &task_id, at).await?;
         Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,'terminal',$4,$5,$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,'',$8,$9)")
-            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(failure.category).bind(&failure.class).bind(stored_message(&failure.message).as_ref())
+            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(failure.category).bind(failure.class.as_deref().unwrap_or_default()).bind(stored_message(&failure.message).as_ref())
             .bind(if failure.non_retryable {"true"} else {"false"}).bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         let mut payload = json!({"failure_id":failure_id,"source_kind":"workflow_run","source_id":run_id,
             "failure_category":failure.category,"non_retryable":failure.non_retryable,"exception_type":failure.exception_type,
@@ -258,7 +257,7 @@ where
             let run_id = DB::string(run, "id")?;
             let failure_id = id();
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,'timeout_cleanup',$4,$5,$6,TRUE,FALSE,'',0,'',$7,$8)")
-                .bind(&failure_id).bind(&run_id).bind(&run_id).bind(failure.category).bind(&failure.class).bind(stored_message(&failure.message).as_ref())
+                .bind(&failure_id).bind(&run_id).bind(&run_id).bind(failure.category).bind(failure.class.as_deref().unwrap_or_default()).bind(stored_message(&failure.message).as_ref())
                 .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
             Self::timeout_cleanup_outcome(tx, run, "failed", Some(&failure_id), at).await?
         };

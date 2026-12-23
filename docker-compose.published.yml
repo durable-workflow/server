@@ -5,10 +5,9 @@ name: durable-workflow-server
 #   curl -fsSLO https://raw.githubusercontent.com/durable-workflow/server/main/docker-compose.published.yml
 #   docker compose -f docker-compose.published.yml up -d --wait
 #
-# The Server runs the API and maintenance in one long-lived process.
-# Two one-shot services prepare the native schema and apply any staged
-# checkpoint DDL for the scoped Server account. To move a PHP 2.x
-# installation onto this file, follow docs/rust-server-upgrade-takeover.md.
+# The Server runs the API and maintenance in one long-lived process, and
+# creates its tables on the first start. To upgrade an existing database or to
+# move a PHP 2.x installation onto this file, follow docs/upgrading.md.
 #
 # The default image is the native release this commit is tagged as: a final
 # release's commit moves it (verify-native-release-dispatch.sh refuses a
@@ -51,8 +50,8 @@ services:
       DW_ADMIN_TOKEN: ${DW_ADMIN_TOKEN:-}
       DW_VIEWER_TOKEN: ${DW_VIEWER_TOKEN:-}
       # The operator UI, off by default. Empty settings keep the Server's
-      # defaults. Its session cookie is Secure, so serve it over HTTPS; set
-      # DW_WATERLINE_COOKIE_SECURE=false only for plain HTTP in development.
+      # defaults. Open it at http://localhost on this machine, and over HTTPS
+      # from any other.
       DW_WATERLINE_ENABLED: ${DW_WATERLINE_ENABLED:-false}
       DW_WATERLINE_PATH: ${DW_WATERLINE_PATH:-/waterline}
       DW_WATERLINE_COOKIE_SECURE: ${DW_WATERLINE_COOKIE_SECURE:-}
@@ -67,8 +66,6 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
-      schema-install:
-        condition: service_completed_successfully
     # The image has no curl; bash's /dev/tcp reads /api/ready.
     healthcheck:
       test:
@@ -84,55 +81,6 @@ services:
       retries: 3
       start_period: 20s
     stop_grace_period: 30s
-
-  schema-plan:
-    image: *server-image
-    platform: ${DW_SERVER_PLATFORM:-}
-    environment: *server-database
-    depends_on:
-      mysql:
-        condition: service_healthy
-    volumes:
-      - schema_plan:/app/storage
-    entrypoint: [bash, -ec]
-    command:
-      - |
-        umask 077
-        plan=/app/storage/checkpoint.sql
-        report=/app/storage/bootstrap.json
-        errors=/app/storage/bootstrap.stderr
-        : > "$$plan"
-        # MySQL's ordinary user may not create triggers. The Server reports
-        # them as missing; up to 3.75.0 it refused instead. The next service
-        # adds them as the administrator.
-        if durable-workflow-server schema-bootstrap >"$$report" 2>"$$errors"; then
-          if grep -Fq '"child_summary_triggers":"missing"' "$$report"; then
-            durable-workflow-server schema-checkpoint-ddl >"$$plan"
-          fi
-        elif grep -Fxq native_child_checkpoint_trigger_privilege_required "$$errors"; then
-          durable-workflow-server schema-checkpoint-ddl >"$$plan"
-        else
-          cat "$$errors" >&2
-          exit 1
-        fi
-
-  schema-install:
-    image: *mysql-image
-    user: "1000:1000"
-    network_mode: service:mysql
-    depends_on:
-      schema-plan:
-        condition: service_completed_successfully
-    environment:
-      MYSQL_PWD: ${DB_ROOT_PASSWORD:-root}
-    volumes:
-      - schema_plan:/plan:ro
-    entrypoint: [sh, -ec]
-    command:
-      - |
-        if [ -s /plan/checkpoint.sql ]; then
-          mysql --protocol=TCP --host=127.0.0.1 --user=root --batch < /plan/checkpoint.sql
-        fi
 
   mysql:
     image: *mysql-image
@@ -152,4 +100,3 @@ services:
 volumes:
   mysql_data:
   server_storage:
-  schema_plan:

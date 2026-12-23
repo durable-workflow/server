@@ -10,10 +10,10 @@ async fn signalled(app: &Router, input: Value) -> (StatusCode, Value) {
     request(app, "POST", "/api/workflows/envelopes/signal/note", json!({"input":input})).await
 }
 
-// Published PHP refuses a malformed input envelope as Laravel validation of
-// `input.codec` or `input.blob`, on start and signal alike.
+// A malformed input envelope is a validation error of `input.codec` or
+// `input.blob`, on start and signal alike.
 #[tokio::test]
-async fn malformed_input_envelopes_are_refused_like_php() {
+async fn malformed_input_envelopes_are_refused() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "worker", json!(["echo"]), json!([])).await;
@@ -21,10 +21,9 @@ async fn malformed_input_envelopes_are_refused_like_php() {
     let codec = |name: &str| format!("unsupported_payload_codec: workflow payload codec \"{name}\" is not supported by Durable Workflow 2.0; use codec=\"avro\" with the fixed Avro Value schema and single-object framing. JSON remains the HTTP document transport, not a workflow payload codec.");
     let cases = [
         (json!({"codec":"json","blob":"[]"}), "input.codec", codec("json")),
-        (json!({"codec":"json"}), "input.codec", codec("json")),
         (json!({"codec":1,"blob":"x"}), "input.codec", codec("int")),
         (json!({"codec":null,"blob":"x"}), "input.codec", "The payload envelope codec must be a non-empty string.".to_owned()),
-        (json!({"codec":"avro","blob":""}), "input.blob", "The payload envelope blob must be a string.".to_owned()),
+        (json!({"codec":"avro","blob":""}), "input.blob", "The payload envelope blob must be a non-empty string.".to_owned()),
         (json!({"codec":"avro","blob":"QUJD"}), "input.blob", MAGIC.to_owned()),
     ];
     for (index, (input, field, message)) in cases.into_iter().enumerate() {

@@ -382,7 +382,7 @@ async fn coalesced_activity_groups_keep_both_applications_in_one_turn() {
     assert!(claim_tracked_group(&app, older_reader, "after-group-application", 0).await.is_null());
     let replacement = claim_tracked_group(&app, worker, "replacement", 2).await;
     assert_eq!(replacement["task_id"], failed["next_task_id"]);
-    assert_ne!(replacement["task_id"], successor["task_id"]);
+    assert_eq!(replacement["task_id"], successor["task_id"]);
     assert_eq!(replacement["workflow_task_turn"], successor["workflow_task_turn"]);
     assert_eq!(replacement["workflow_task_turn_inputs"], json!(outcomes));
     assert!(replacement.get("workflow_task_pending_group_inputs").is_none());
@@ -976,7 +976,7 @@ async fn coalesced_child_cancellation_survives_carried_claim_retry_and_import() 
     assert_eq!(status, StatusCode::OK, "{failed}");
     let retry = claim_tracked_group(&app, worker, "retry-group-cancellation", 5).await;
     assert_eq!(retry["task_id"], failed["next_task_id"]);
-    assert_ne!(retry["task_id"], carried["task_id"]);
+    assert_eq!(retry["task_id"], carried["task_id"]);
     assert_eq!(retry["workflow_task_turn"], carried["workflow_task_turn"]);
     assert_eq!(retry["workflow_task_pending_group_inputs"], applications);
     assert_eq!(retry["workflow_task_turn_inputs"], json!([]));

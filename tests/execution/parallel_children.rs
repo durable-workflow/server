@@ -590,12 +590,11 @@ async fn child_group_projection_failure_rolls_back_all_starts_and_original_lease
     database.remove().await;
 }
 
-const MYSQL_TRIGGERS: &str = "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()";
 
-/// Server #2105: the Server starts as a database user that may create tables
-/// but no triggers or functions, even when another user has added them.
+/// Server #2105: the Server runs as a database user that may use and create
+/// tables, but no triggers, functions or views.
 #[tokio::test]
-async fn the_server_starts_without_the_right_to_create_triggers() {
+async fn the_server_needs_no_rights_beyond_tables() {
     let database = TestDatabase::new().await;
     let TestDatabase::MySql { options, .. } = &database else {
         database.remove().await;
@@ -607,29 +606,20 @@ async fn the_server_starts_without_the_right_to_create_triggers() {
     database.execute(sqlx::AssertSqlSafe(format!("CREATE USER '{account}'@'%' IDENTIFIED BY '{password}'"))).await;
     database.execute(sqlx::AssertSqlSafe(format!("GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES,LOCK TABLES ON `{schema}`.* TO '{account}'@'%'"))).await;
     let limited = options.as_ref().clone().username(&account).password(&password);
-    for triggers in [0, 27] {
-        let runtime = Runtime::open_mysql_with_worker_lease_credential(limited.clone(), "test-token".into(), WorkerLeaseCredential::Declared).await.unwrap();
-        let app = router(runtime.clone());
-        workers(&app).await;
-        let run = start(&app, &format!("limited-{}", ulid::Ulid::new())).await;
-        let initial = poll(&app, "parent-worker", "workflow").await;
-        assert_eq!(finish_task(&app, &initial, children(2)).await.0, StatusCode::OK);
-        for index in 0..2 {
-            let task = child_poll(&app).await;
-            assert_eq!(finish_task(&app, &task, done(index)).await.0, StatusCode::OK);
-        }
-        assert_eq!(parent_tasks(&database, &run, "ready").await, 1);
-        let last = poll(&app, "parent-worker", "workflow").await;
-        assert_eq!(finish_task(&app, &last, done(2)).await.0, StatusCode::OK);
-        runtime.close().await;
-        if triggers == 0 {
-            assert_eq!(task_retry::rows(&database, MYSQL_TRIGGERS).await, 0);
-            // This user may create them: its Server adds them.
-            database.open().await.unwrap().close().await;
-        }
-        assert_eq!(task_retry::rows(&database, MYSQL_TRIGGERS).await, 27);
-        assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM dw_child_summary_checkpoints").await, 0);
+    let runtime = Runtime::open_mysql_with_worker_lease_credential(limited.clone(), "test-token".into(), WorkerLeaseCredential::Declared).await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    let run = start(&app, &format!("limited-{}", ulid::Ulid::new())).await;
+    let initial = poll(&app, "parent-worker", "workflow").await;
+    assert_eq!(finish_task(&app, &initial, children(2)).await.0, StatusCode::OK);
+    for index in 0..2 {
+        let task = child_poll(&app).await;
+        assert_eq!(finish_task(&app, &task, done(index)).await.0, StatusCode::OK);
     }
+    assert_eq!(parent_tasks(&database, &run, "ready").await, 1);
+    let last = poll(&app, "parent-worker", "workflow").await;
+    assert_eq!(finish_task(&app, &last, done(2)).await.0, StatusCode::OK);
+    runtime.close().await;
     database.execute(sqlx::AssertSqlSafe(format!("DROP USER '{account}'@'%'"))).await;
     database.remove().await;
 }

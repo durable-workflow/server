@@ -58,13 +58,14 @@ async fn configured_roles_precede_protocol_namespace_and_preserve_original_peer(
         );
         assert_eq!(manifest["version"], 1);
         assert_eq!(manifest["scope"], "external_execution_carriers");
+        assert_eq!(manifest["precedence"]["connection_values"],
+            json!(["flag", "named_profile", "environment", "selected_profile", "default"]));
         assert_eq!(manifest["auth_material"]["token"]["status"], "supported");
         assert_eq!(
             manifest["auth_material"]["token"]["effective_config_value"],
             "redacted"
         );
         assert!(!cluster.to_string().contains(token));
-        assert_eq!(cluster["qualified_for_php_takeover"], false);
     }
     for (token, role, worker) in [
         ("worker-token", "worker", false),

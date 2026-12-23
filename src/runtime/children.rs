@@ -710,19 +710,21 @@ where
                 for field in [
                     "failure_id",
                     "failure_category",
-                    "exception_class",
                     "message",
                 ] {
                     payload[field] = failure[field].clone();
+                }
+                for field in ["exception_type", "exception_class"] {
+                    if !failure[field].is_null() {
+                        payload[field] = failure[field].clone();
+                    }
                 }
                 if matches!(resolution, ChildResolution::Failed(_)) {
                     if failure["non_retryable"] == true {
                         payload["non_retryable"] = json!(true);
                     }
-                    for field in ["exception_type", "exception"] {
-                        if !failure[field].is_null() {
-                            payload[field] = failure[field].clone();
-                        }
+                    if !failure["exception"].is_null() {
+                        payload["exception"] = failure["exception"].clone();
                     }
                 }
             }
@@ -849,7 +851,7 @@ where
         let failure = match failure {
             Some(row) => Some((
                 DB::number(&row, "non_retryable_flag")? != 0,
-                DB::optional_string(&row, "exception_class")?,
+                super::failure_commands::recorded_class(DB::optional_string(&row, "exception_class")?),
             )),
             None => None,
         };

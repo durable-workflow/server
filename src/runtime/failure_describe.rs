@@ -412,7 +412,7 @@ store_methods! {
                 failure_category: DB::optional_string(&row, "failure_category")?,
                 non_retryable: DB::number(&row, "non_retryable")? != 0,
                 handled: DB::number(&row, "handled")? != 0,
-                exception_class: DB::optional_string(&row, "exception_class")?,
+                exception_class: super::failure_commands::recorded_class(DB::optional_string(&row, "exception_class")?),
                 message: DB::optional_string(&row, "message")?,
                 created_millis: millis(DB::optional_instant(&row, "created_at")?),
             });

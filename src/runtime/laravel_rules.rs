@@ -54,28 +54,9 @@ pub(crate) enum Rule {
 
 pub(crate) type Rules = [(&'static str, &'static [Rule])];
 
-/// Laravel's TrimStrings and ConvertEmptyStringsToNull, applied throughout.
+/// [`super::laravel_validation::request_fields`] of a borrowed request.
 pub(crate) fn normalize(value: &Value) -> Value {
-    match value {
-        Value::String(text) => {
-            let trimmed = text.trim_matches(|character: char| {
-                character.is_whitespace() || matches!(character, '\u{feff}' | '\u{200b}' | '\u{200e}')
-            });
-            if trimmed.is_empty() {
-                Value::Null
-            } else {
-                json!(trimmed)
-            }
-        }
-        Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), normalize(value)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
+    super::laravel_validation::request_fields(value.clone())
 }
 
 /// The value at a dotted path, as `data_get`/`Arr::has` see it.
