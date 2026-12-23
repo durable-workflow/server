@@ -27,13 +27,13 @@ async fn catalog_administration_follows_the_published_controller() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
 
-    // Endpoints: lowercased names, PHP's array documents, 409 with the id.
+    // Endpoints: lowercased names, 409 with the id.
     let (status, first_endpoint) = request(&app, "POST", "/api/service-endpoints",
         json!({"endpoint_name": " Billing ", "description": "Payments", "metadata": {"team": "core", "empty": {}}})).await;
     assert_eq!(status, StatusCode::CREATED, "{first_endpoint}");
     assert!(is_ulid(&first_endpoint["id"]), "{first_endpoint}");
     assert_eq!((first_endpoint["namespace"].clone(), first_endpoint["endpoint_name"].clone(), first_endpoint["metadata"].clone()),
-        (json!("default"), json!("billing"), json!({"team": "core", "empty": []})));
+        (json!("default"), json!("billing"), json!({"team": "core", "empty": {}})));
     assert_eq!(first_endpoint["created_at"], first_endpoint["updated_at"]);
     let (status, duplicate) = request(&app, "POST", "/api/service-endpoints", json!({"endpoint_name": "BILLING"})).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -42,7 +42,7 @@ async fn catalog_administration_follows_the_published_controller() {
     let (status, invalid) = request(&app, "POST", "/api/service-endpoints", json!({"endpoint_name": "bad name!", "metadata": "x"})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(invalid["errors"], json!({"endpoint_name": ["The endpoint name field format is invalid."],
-        "metadata": ["The metadata field must be an array."]}));
+        "metadata": ["The metadata field must be an object."]}));
     let (status, alpha) = request(&app, "POST", "/api/service-endpoints", json!({"endpoint_name": "alpha"})).await;
     assert_eq!((status, alpha["metadata"].clone(), alpha["description"].clone()), (StatusCode::CREATED, Value::Null, Value::Null));
     let (_, listed) = request(&app, "GET", "/api/service-endpoints", Value::Null).await;
@@ -63,7 +63,7 @@ async fn catalog_administration_follows_the_published_controller() {
     assert_eq!(stored_updated_at(&database, "workflow_service_endpoints").await, before, "an unchanged update keeps updated_at");
     let (status, cleared) = request(&app, "PUT", "/api/service-endpoints/billing", json!({"description": "  "})).await;
     assert_eq!((status, cleared["description"].clone(), cleared["metadata"].clone()),
-        (StatusCode::OK, Value::Null, json!({"team": "core", "empty": []})));
+        (StatusCode::OK, Value::Null, json!({"team": "core", "empty": {}})));
     assert_ne!(stored_updated_at(&database, "workflow_service_endpoints").await, before, "a change moves updated_at");
 
     // Services list in creation order, not by name.
@@ -161,7 +161,7 @@ async fn catalog_reads_render_the_namespace_rows() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!((page["total"].clone(), page["last_page"].clone(), page["current_page"].clone()), (json!(2), json!(2), json!(2)));
     assert_eq!(page["data"], json!([{"id": first_endpoint["id"], "namespace": "default", "endpoint_name": "billing", "description": null,
-        "metadata": [], "created_at": first_endpoint["created_at"], "updated_at": first_endpoint["updated_at"]}]), "the read view defaults metadata to []");
+        "metadata": {}, "created_at": first_endpoint["created_at"], "updated_at": first_endpoint["updated_at"]}]));
     let (_, first) = request(&app, "GET", "/api/service-catalog/endpoints?per_page=1", Value::Null).await;
     assert_eq!(first["data"][0]["metadata"], alpha["metadata"]);
     let (_, services) = request(&app, "GET", &format!("/api/service-catalog/services?endpoint_id={}", first_endpoint["id"].as_str().unwrap()), Value::Null).await;
@@ -169,7 +169,7 @@ async fn catalog_reads_render_the_namespace_rows() {
     let (_, none) = request(&app, "GET", &format!("/api/service-catalog/services?endpoint_id={}", alpha["id"].as_str().unwrap()), Value::Null).await;
     assert_eq!(none["total"], 0);
     let (_, operations) = request(&app, "GET", &format!("/api/service-catalog/operations?service_id={}", invoices["id"].as_str().unwrap()), Value::Null).await;
-    assert_eq!((operations["total"].clone(), operations["data"][0]["handler_binding"].clone()), (json!(1), json!([])));
+    assert_eq!((operations["total"].clone(), operations["data"][0]["handler_binding"].clone()), (json!(1), json!({})));
 
     let (status, endpoint) = request(&app, "GET", &format!("/api/service-catalog/endpoints/{}", first_endpoint["id"].as_str().unwrap()), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{endpoint}");

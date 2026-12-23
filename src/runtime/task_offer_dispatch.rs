@@ -108,8 +108,8 @@ impl OfferClaim<'_> {
                 self.fence.offer_routing_digest()?,
                 self.protocol,
                 self.history_page,
-                super::laravel_rules::normalize(&self.body["build_id"]),
-                super::laravel_rules::normalize(&self.body["accept_history_encoding"]),
+                &self.body["build_id"],
+                &self.body["accept_history_encoding"],
             ),
         )?;
         Ok((token, route))
@@ -222,7 +222,6 @@ store_methods! {
             pace.wait(wake, deadline).await;
         }
     }
-
 
     pub(super) async fn issue_task_offer(
         &self, claim: &OfferClaim<'_>, keys: &KeyRing, window: &IssuanceWindow,

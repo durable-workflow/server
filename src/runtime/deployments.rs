@@ -7,7 +7,7 @@
 //! operator asked for. A promoted build is where new starts on the queue are
 //! pinned. A draining build's workers are refused polls, and a queue whose
 //! live workers all drain refuses new starts.
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, backend::Backend, start_definition::Cohort, store::{Store, now}};
 use axum::http::StatusCode;
@@ -319,9 +319,9 @@ fn parse_name(name: &str) -> std::result::Result<(String, String, Option<String>
 /// `TaskQueueController`'s `build_id` rule: present, nullable, a string of
 /// at most 255 characters. Returns the trimmed build id, none when blank.
 fn build_id(body: &Value) -> Result<Option<String>> {
-    const RULES: &laravel_rules::Rules = &[("build_id", &[Rule::Present, Rule::Nullable, Rule::String, Rule::Max(255)])];
-    let body = laravel_rules::normalize(body);
-    laravel_rules::validate(&body, RULES)?;
+    const RULES: &validation::Rules = &[("build_id", &[Rule::Present, Rule::Nullable, Rule::String, Rule::Max(255)])];
+    let body = validation::request_fields(body.clone());
+    validation::validate(&body, RULES)?;
     Ok(body["build_id"].as_str().map(str::trim).filter(|build| !build.is_empty()).map(str::to_owned))
 }
 

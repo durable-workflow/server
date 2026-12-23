@@ -3,7 +3,7 @@
 //! `redrive_plan`): a failed run continues in a new run whose history reuses
 //! the steps recorded before the failed step. The workflow resumes at that
 //! step.
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::redrive_plan::{self, Event, Plan, SourceRun};
 use super::workflow_turn_import::{Application, Projection, StagedMarker, Turn};
 use super::workflow_turns::PortableOpenTurn;
@@ -15,11 +15,11 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `WorkflowController::redriveRun`'s rules.
-const RULES: &laravel_rules::Rules = &[("request_id", &[Rule::Nullable, Rule::String, Rule::Max(191)])];
+const RULES: &validation::Rules = &[("request_id", &[Rule::Nullable, Rule::String, Rule::Max(191)])];
 
 pub(super) fn request_id(body: &Value) -> Result<Option<String>> {
-    let body = laravel_rules::normalize(body);
-    laravel_rules::validate(&body, RULES)?;
+    let body = validation::request_fields(body.clone());
+    validation::validate(&body, RULES)?;
     Ok(body["request_id"].as_str().map(str::to_owned))
 }
 

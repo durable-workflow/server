@@ -12,8 +12,8 @@ original records remain intact; closed runs cannot claim or acknowledge new work
 The native implementation retains its existing explicit limits on other command
 shapes and does not reinterpret unsupported shapes.
 
-The required message uses PHP string trimming. Optional structured exception
-message/class/type take precedence at the HTTP boundary. Preserve the complete
+The message is required, must not be blank, and is recorded as sent. Optional
+structured exception message/class/type take precedence at the HTTP boundary. Preserve the complete
 structured exception, filling only missing defaults. Failure category and default
 non-retryable behavior follow the portable published FailureFactory rules;
 unknown external classes do not declare PHP inheritance. An explicit boolean

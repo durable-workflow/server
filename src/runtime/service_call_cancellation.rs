@@ -128,9 +128,9 @@ impl Admissions {
 /// `validateTargetCreation`: the call started the target as a new run, under a
 /// policy that allows cancel and propagates it, and the caller waits for it.
 fn ownership_failure(call: &Call, caller: (&str, &str, &str), target: (&str, &str, &str), admissions: &Admissions) -> Option<&'static str> {
-    let policy = array_value(&call.cancellation_policy);
-    if call.binding_kind.as_deref() != Some("workflow_run") || at(&policy, "allow_cancel") != &Value::Bool(true)
-        || at(&policy, "propagate_to_linked_workflow") != &Value::Bool(true)
+    let policy = &call.cancellation_policy;
+    if call.binding_kind.as_deref() != Some("workflow_run") || at(policy, "allow_cancel") != &Value::Bool(true)
+        || at(policy, "propagate_to_linked_workflow") != &Value::Bool(true)
     {
         return Some("nexus_cancellation_binding_or_policy_not_supported");
     }
@@ -150,7 +150,7 @@ fn ownership_failure(call: &Call, caller: (&str, &str, &str), target: (&str, &st
         return Some("nexus_cancellation_original_admission_missing");
     }
     let start = at(&call.metadata, "control_plane");
-    if !is_array(start) || at(start, "started") != &Value::Bool(true) || at(start, "outcome") != "started_new"
+    if at(start, "started") != &Value::Bool(true) || at(start, "outcome") != "started_new"
         || at(start, "workflow_instance_id").as_str() != call.linked_instance.as_deref()
         || at(start, "workflow_run_id").as_str() != call.linked_run.as_deref()
     {
@@ -661,12 +661,12 @@ store_methods! {
                 Self::deliver_service_call(tx, &call).await?;
                 continue;
             }
-            let mut metadata = array_value(&call.metadata);
+            let mut metadata = call.metadata.clone();
             if at(&metadata, "linked_initial_workflow_run_id").is_null() {
-                metadata = merge_policy(&[&metadata, &json!({"linked_initial_workflow_run_id": run_id})]);
+                metadata = merged(&[&metadata, &json!({"linked_initial_workflow_run_id": run_id})]);
             }
-            metadata = merge_policy(&[&metadata, &json!({"linked_continuation_event_id": event_id})]);
-            call.metadata = php_document(metadata);
+            metadata = merged(&[&metadata, &json!({"linked_continuation_event_id": event_id})]);
+            call.metadata = metadata;
             call.linked_run = Some(next.to_owned());
             call.target_reference = Some(next.to_owned());
             Self::save_service_call(&mut **tx, &mut call).await?;

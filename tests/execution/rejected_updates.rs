@@ -34,7 +34,7 @@ async fn refused_updates_are_recorded_like_php() {
         ("outcome", json!("rejected_unknown_update")),
         ("reason", json!("unknown_update")),
         ("rejection_reason", json!("unknown_update")),
-        ("validation_errors", json!([])),
+        ("validation_errors", json!({})),
         ("update_name", json!("missing")),
         ("run_id", started["run_id"].clone()),
         ("accepted_at", Value::Null),

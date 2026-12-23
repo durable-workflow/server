@@ -54,8 +54,8 @@ const TIMEOUTS: &[&str] = &["start_to_close_timeout_seconds", "schedule_to_start
 
 /// Whether the operation's binding is an activity native runs.
 pub(crate) fn runs(kind: Option<&str>, operation: &Operation) -> bool {
-    let binding = array_value(operation.document("handler_binding"));
-    kind == Some("activity_execution") && binding_string(&binding, ISSUED).is_none()
+    let binding = operation.document("handler_binding");
+    kind == Some("activity_execution") && binding_string(binding, ISSUED).is_none()
 }
 
 /// Whether `run_id` is the host run of the activity `call` scheduled.
@@ -75,19 +75,19 @@ fn start_body(call: &Call, binding: &Value, operation: &Operation, kind: &str, c
         body["business_key"] = json!(key);
     }
     let policy = match at(binding, "retry_policy") {
-        Value::Null => array_or_null(operation.document("retry_policy")),
-        policy => policy.clone(),
+        Value::Null => operation.document("retry_policy"),
+        policy => policy,
     };
-    if is_array(&policy) {
+    if policy.is_object() {
         let attempts = ["max_attempts", "maximum_attempts", "maximumAttempts"].iter()
-            .map(|key| at(&policy, key)).find(|value| !value.is_null()).cloned().unwrap_or(Value::Null);
-        let backoff = match ["backoff_seconds", "backoffSeconds"].iter().map(|key| at(&policy, key)).find(|value| !value.is_null()) {
+            .map(|key| at(policy, key)).find(|value| !value.is_null()).cloned().unwrap_or(Value::Null);
+        let backoff = match ["backoff_seconds", "backoffSeconds"].iter().map(|key| at(policy, key)).find(|value| !value.is_null()) {
             Some(Value::Array(values)) => json!(values),
             Some(value) => json!([value]),
             None => Value::Null,
         };
         let mut retry = json!({"max_attempts": attempts, "backoff_seconds": backoff});
-        let types = non_retryable(&policy);
+        let types = non_retryable(policy);
         if !types.is_empty() {
             retry["non_retryable_error_types"] = json!(types);
         }
@@ -114,7 +114,7 @@ store_methods! {
         input: &super::handlers::HandlerInput<'_>,
     ) -> Result<Value> {
         let (attempt, max) = (input.attempt, input.max);
-        let binding = array_value(operation.document("handler_binding"));
+        let binding = operation.document("handler_binding").clone();
         let class = binding_string(&binding, &["activity_class", "class"])
             .or_else(|| operation.target().and_then(|target| string_from(&json!(target))));
         let Some(kind) = binding_string(&binding, &["activity_type", "type"]).or_else(|| class.clone()) else {
@@ -124,7 +124,7 @@ store_methods! {
         let queue = binding_string(&binding, &["task_queue", "queue"]).or_else(|| input.queue.map(str::to_owned))
             .unwrap_or_else(|| "default".into());
         let business_key = binding_string(&binding, &["business_key"]).or_else(|| input.business_key.map(str::to_owned));
-        let body = crate::runtime::laravel_rules::normalize(&start_body(call, &binding, operation, &kind, &class, &queue, business_key));
+        let body = start_body(call, &binding, operation, &kind, &class, &queue, business_key);
         let request = match crate::runtime::standalone_activities::start_request(&body) {
             Ok(request) => request,
             Err(error) => {

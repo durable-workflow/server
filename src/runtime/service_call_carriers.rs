@@ -74,7 +74,7 @@ pub(crate) struct CarrierDispatch {
 /// The carrier a binding names and the endpoint string it gives, as
 /// `dispatchInvocableCarrierRequest` reads them.
 fn binding_names(operation: &Operation) -> (Option<String>, Option<String>) {
-    let binding = array_value(operation.document("handler_binding"));
+    let binding = operation.document("handler_binding").clone();
     let named = binding_string(&binding, &["carrier", "carrier_name"]);
     let endpoint = binding_string(&binding, &["carrier_endpoint", "endpoint", "url"])
         .or_else(|| operation.target().and_then(|target| string_from(&json!(target))));
@@ -168,7 +168,7 @@ store_methods! {
         carrier: &Carrier,
         input: &handlers::HandlerInput<'_>,
     ) -> Result<Value> {
-        let binding = array_value(operation.document("handler_binding"));
+        let binding = operation.document("handler_binding").clone();
         let (_, endpoint) = binding_names(operation);
         let endpoint = endpoint.unwrap_or_else(|| carrier.name.clone());
         let handler = binding_string(&binding, &["carrier_handler", "handler", "handler_name"])

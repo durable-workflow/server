@@ -87,9 +87,8 @@ fn string_list(value: Option<Value>) -> Value {
     json!(strings)
 }
 
-/// `arrayValue`: an array or object as stored (object keys compare
-/// unordered, as PHP's `ksort` makes them); anything else, or an empty
-/// object, is an empty array, as PHP decodes both.
+/// A stored map or list. An empty map equals an empty list, which a PHP
+/// worker sends for it.
 fn array_value(value: Option<Value>) -> Value {
     match value {
         Some(Value::Object(map)) if map.is_empty() => json!([]),

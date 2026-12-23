@@ -72,7 +72,7 @@ async fn python_sdk_failures_are_recorded_like_php() {
         ),
         (
             1,
-            json!({"message":" no type ","code":"12","retryable":true,"cancelled":false,"diagnostics":{"k":"v"}}),
+            json!({"message":"no type","retryable":true,"cancelled":false,"diagnostics":{"k":"v"}}),
             json!({"event_type":"ActivityFailed","exception":{"type":null,"message":"no type","code":0,"diagnostics":{"k":"v"}},
                 "exception_class":null,"exception_type":null,"message":"no type","code":0,
                 "non_retryable":false,"activity_exception":{"type":null,"message":"no type","code":0,"diagnostics":{"k":"v"}}}),
@@ -80,9 +80,9 @@ async fn python_sdk_failures_are_recorded_like_php() {
         (
             1,
             json!({"message":"php sdk","type":"RuntimeException","non_retryable":true,"details":{}}),
-            json!({"event_type":"ActivityFailed","exception":{"type":"RuntimeException","message":"php sdk","code":0,"details":[],"non_retryable":true},
+            json!({"event_type":"ActivityFailed","exception":{"type":"RuntimeException","message":"php sdk","code":0,"details":{},"non_retryable":true},
                 "exception_class":null,"exception_type":"RuntimeException","message":"php sdk","code":0,
-                "non_retryable":true,"activity_exception":{"type":"RuntimeException","message":"php sdk","code":0,"details":[],"non_retryable":true}}),
+                "non_retryable":true,"activity_exception":{"type":"RuntimeException","message":"php sdk","code":0,"details":{},"non_retryable":true}}),
         ),
         (
             1,
@@ -145,7 +145,7 @@ async fn a_policy_names_the_reported_class_or_type_as_non_retryable() {
 }
 
 #[tokio::test]
-async fn invalid_failure_reports_get_phps_validation_messages() {
+async fn invalid_failure_reports_name_each_field() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -159,11 +159,11 @@ async fn invalid_failure_reports_get_phps_validation_messages() {
             "failure.timeout_type":["The selected failure.timeout type is invalid."]})),
         (json!({"message":"m","type":5,"class":[],"stack_trace":7}), json!({"failure.type":["The failure.type field must be a string."],
             "failure.class":["The failure.class field must be a string."],"failure.stack_trace":["The failure.stack trace field must be a string."]})),
-        (json!({"message":"m","non_retryable":"yes","retryable":2,"cancelled":"1"}), json!({
+        (json!({"message":"m","non_retryable":"yes","retryable":2,"cancelled":true}), json!({
             "failure.non_retryable":["The failure.non retryable field must be true or false."],
             "failure.retryable":["The failure.retryable field must be true or false."]})),
-        (json!({"message":"m","diagnostics":"x"}), json!({"failure.diagnostics":["The failure.diagnostics field must be an array."]})),
-        (json!("oops"), json!({"failure":["The failure field must be an array."],"failure.message":["The failure.message field is required."]})),
+        (json!({"message":"m","diagnostics":"x"}), json!({"failure.diagnostics":["The failure.diagnostics field must be a list or an object."]})),
+        (json!("oops"), json!({"failure":["The failure field must be an object."],"failure.message":["The failure.message field is required."]})),
         (json!({"message":"m","details":{"codec":"json","blob":"e30="}}), json!({"failure.details.codec":[
             "unsupported_payload_codec: workflow payload codec \"json\" is not supported by Durable Workflow 2.0; use codec=\"avro\" with the fixed Avro Value schema and single-object framing. JSON remains the HTTP document transport, not a workflow payload codec."]})),
         (json!({"message":"m","details":{"codec":"avro","blob":"!!!"}}), json!({"failure.details.blob":[

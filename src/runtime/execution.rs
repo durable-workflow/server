@@ -1585,7 +1585,7 @@ impl Runtime {
         bridge: bool,
     ) -> Result<(Value, super::memos::PreparedMemo, Option<super::external_resolution::PreparedExternal>)> {
         // PHP validates the request before it reads the memo or the input.
-        let mut body = super::laravel_validation::request_fields(body);
+        let mut body = super::validation::request_fields(body);
         super::input_envelope::transport(&body)?;
         super::start_request::validate(&body)?;
         match self.plain_arguments(&body).await? {
@@ -1606,7 +1606,7 @@ impl Runtime {
     /// `ActivityController::start`: validates like PHP, then starts the
     /// activity in its own host run.
     pub(crate) async fn start_standalone_activity(&self, body: Value, context: Value) -> Result<Value> {
-        let mut body = super::laravel_rules::normalize(&body);
+        let mut body = super::validation::request_fields(body.clone());
         let request = super::standalone_activities::start_request(&body)?;
         // `AvroPayloadEnvelopeResolver::resolve`: no input stores none; plain
         // values are encoded; an external reference is retained.
@@ -1701,7 +1701,7 @@ impl Runtime {
                 response: super::waterline_import::read_only_append(workflow_id, &run_id, stream),
             });
         }
-        let body = super::laravel_rules::normalize(&body);
+        let body = super::validation::request_fields(body.clone());
         let blob = match self.message_payload(&body).await {
             Ok(blob) => blob,
             Err(error) => {
@@ -1783,7 +1783,7 @@ impl Runtime {
     }
 
     /// `ActivityController::index`.
-    pub(crate) async fn standalone_activities(&self, query: Value) -> Result<Value> {
+    pub(crate) async fn standalone_activities(&self, query: std::collections::BTreeMap<String, String>) -> Result<Value> {
         let request = super::standalone_activities::list_request(&query)?;
         let (page, more) = match &*self.storage {
             Storage::Sqlite(store) => store.standalone_hosts(&request).await?,
@@ -1829,13 +1829,24 @@ impl Runtime {
             "current_attempt_status":attempts["current_attempt_status"],"attempts":attempts["attempts"]});
     }
 
+    /// A schedule's plain `action.input`, encoded as a start's is.
+    pub(crate) async fn encode_schedule_input(&self, body: &mut Value) -> Result<()> {
+        if body["action"].get("input").is_some_and(|input| !input.is_null())
+            && let Some(blob) = self.plain_arguments(&body["action"]).await?
+        {
+            body["action"]["input"] = json!({"codec":"avro","blob":blob});
+        }
+        Ok(())
+    }
+
     pub(crate) async fn create_schedule(
         &self,
-        body: Value,
+        mut body: Value,
         schedule_id: String,
         created: Value,
         paused: Value,
     ) -> Result<Value> {
+        self.encode_schedule_input(&mut body).await?;
         let mut definition = super::schedules::definition(&body)?;
         definition.schedule_id = Some(schedule_id);
         if definition.action.get("input").is_some_and(|input| !input.is_null()) {
@@ -1983,9 +1994,9 @@ impl Runtime {
         allow_protected: bool,
     ) -> Result<(Value, super::signal_payloads::PreparedSignal, Option<super::external_resolution::PreparedExternal>)> {
         use super::signal_payloads::PreparedSignal;
-        let body = super::laravel_validation::request_fields(body);
+        let body = super::validation::request_fields(body);
         super::input_envelope::transport(&body)?;
-        super::laravel_validation::operation_name(name, "signal")?;
+        super::validation::operation_name(name, "signal")?;
         super::command_requests::signal(&body)?;
         // `AvroPayloadEnvelopeResolver::resolve` with the namespace's storage:
         // a runtime external reference is checked, then kept by reference.
@@ -2036,7 +2047,7 @@ impl Runtime {
         body: Value,
         context: Value,
     ) -> Result<(StatusCode, Value)> {
-        let body = super::laravel_validation::request_fields(body);
+        let body = super::validation::request_fields(body);
         let intake = super::signal_with_start::Intake::split(workflow_id, &body)?;
         let (start, memo, mut start_external) = self.prepare_start(intake.start, false).await?;
         if let Some(payload) = &mut start_external {
@@ -2156,7 +2167,8 @@ impl Runtime {
         self.update_command(workflow_id, run_id, name, body, context, None, trace_parent).await
     }
     /// A retained update's receipt by id; it never admits an update (#1131).
-    pub(crate) async fn read_update(&self, workflow_id: &str, run_id: Option<&str>, update_id: &str, query: &Value) -> Result<(StatusCode, Value)> {
+    pub(crate) async fn read_update(&self, workflow_id: &str, run_id: Option<&str>, update_id: &str,
+        query: &std::collections::HashMap<String, String>) -> Result<(StatusCode, Value)> {
         let codec = self.signal_codec.clone();
         match &*self.storage {
             Storage::Sqlite(store) => store.read_update(workflow_id, run_id, update_id, query, codec).await,
@@ -2181,9 +2193,9 @@ impl Runtime {
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
         trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
-        let body = super::laravel_validation::request_fields(body);
+        let body = super::validation::request_fields(body);
         super::input_envelope::transport(&body)?;
-        super::laravel_validation::operation_name(name, "update")?;
+        super::validation::operation_name(name, "update")?;
         super::command_requests::update(&body)?;
         let mut external = if bridge.is_none() {
             self.prepare_protected_boundary_external(&body["input"]).await?
@@ -2235,23 +2247,20 @@ impl Runtime {
         body: Value,
         command: Option<Value>,
     ) -> Result<(StatusCode, Value)> {
-        // `validateOperationName`, `workflowBound`, then `input` =>
-        // nullable|array; other request fields are ignored, as in PHP.
-        // Laravel trims strings and turns empty ones into null first.
-        let body = super::laravel_validation::request_fields(body);
+        let body = super::validation::request_fields(body);
         super::input_envelope::transport(&body)?;
         let invalid = |field: &'static str, message: &'static str| {
-            let mut error = super::laravel_validation::failure(vec![(field, vec![message])]).expect("one message");
+            let mut error = super::validation::invalid(field, message);
             if let super::RuntimeError::Protocol { response, .. } = &mut error {
                 response["workflow_id"] = json!(workflow_id);
             }
             error
         };
-        super::laravel_validation::operation_name(name, "query")?;
+        super::validation::operation_name(name, "query")?;
         self.query_target(workflow_id, run_id).await?;
-        let input = super::laravel_validation::normalized(body.get("input")).filter(|value| !value.is_null());
-        if input.as_ref().is_some_and(|value| !value.is_object() && !value.is_array()) {
-            return Err(invalid("input", "The input field must be an array."));
+        let input = body.get("input").filter(|value| !value.is_null());
+        if input.is_some_and(|value| !value.is_object() && !value.is_array()) {
+            return Err(invalid("input", "The input field must be a list or an object."));
         }
         // Like PHP's AvroPayloadEnvelopeResolver, plain values are encoded
         // as the query's arguments. A runtime external reference is claimed
@@ -2314,7 +2323,7 @@ impl Runtime {
         super::update_validation::poll_rules(&body)?;
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => self.worker_poll_wait(),
-            Some(value) => super::laravel_validation::integer(value).and_then(|value| u64::try_from(value).ok()).unwrap_or(0),
+            Some(value) => value.as_i64().and_then(|value| u64::try_from(value).ok()).unwrap_or(0),
         };
         let worker_id = super::text(&body, "worker_id")?;
         let task_queue = super::text(&body, "task_queue")?;
@@ -2407,7 +2416,7 @@ impl Runtime {
     pub(crate) async fn poll_workflow_tasks(
         &self, body: Value, protocol_version: &str, trace_registration: Option<&str>,
     ) -> Result<Value> {
-        let kinds = super::update_validation::task_kinds(&body)?;
+        let kinds = super::update_validation::task_kinds(&body);
         let pages = self.history_pages();
         let wait = self.worker_poll_wait();
         let mark = |answer: Value| -> Result<Value> {
@@ -2430,7 +2439,7 @@ impl Runtime {
         }
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => wait,
-            Some(value) => super::laravel_validation::integer(value)
+            Some(value) => value.as_i64()
                 .filter(|seconds| (0..=60).contains(seconds))
                 .and_then(|seconds| u64::try_from(seconds).ok())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_poll_timeout"))?,
@@ -2495,7 +2504,7 @@ impl Runtime {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_task_offer_registration_token"));
         }
         let kinds = if endpoint == "workflow" {
-            super::update_validation::task_kinds(body)?
+            super::update_validation::task_kinds(body)
         } else {
             if body.get("task_kinds").is_some_and(|kinds| !kinds.is_null() && *kinds != json!([endpoint])) {
                 return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_task_offer_kinds"));
@@ -2507,7 +2516,7 @@ impl Runtime {
         })).transpose()?;
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) if packet.is_none() => self.worker_poll_wait(),
-            Some(value) => super::laravel_validation::integer(value)
+            Some(value) => value.as_i64()
                 .filter(|seconds| (0..=60).contains(seconds))
                 .map(|seconds| seconds as u64)
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_poll_timeout"))?,

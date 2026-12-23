@@ -67,8 +67,13 @@ pub(super) struct WorkflowFailure {
 fn string(value: &Value) -> Option<&str> {
     value
         .as_str()
-        .map(super::task_failures::php_trim)
+        .map(str::trim)
         .filter(|v| !v.is_empty())
+}
+
+/// A failure's message as the worker sent it, when it says something.
+fn message(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
 }
 
 pub(super) fn validate_batch(commands: &[Value]) -> Result<std::collections::BTreeSet<String>> {
@@ -94,8 +99,8 @@ pub(super) fn validate_batch(commands: &[Value]) -> Result<std::collections::BTr
 
 pub(super) fn validate(command: &Value) -> Result<WorkflowFailure> {
     let exception = &command["exception"];
-    let message = string(&exception["message"])
-        .or_else(|| string(&command["message"]))
+    let text = message(&exception["message"])
+        .or_else(|| message(&command["message"]))
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_failure"))?;
     let class = string(&exception["class"])
         .or_else(|| string(&command["exception_class"]));
@@ -103,7 +108,7 @@ pub(super) fn validate(command: &Value) -> Result<WorkflowFailure> {
     if command
         .get("non_retryable")
         .is_some_and(|v| !v.is_null() && !v.is_boolean())
-        || (!exception.is_null() && !exception.is_object() && !exception.is_array())
+        || (!exception.is_null() && !super::validation::object(exception.clone()).is_object())
     {
         return Err(refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -129,23 +134,16 @@ pub(super) fn validate(command: &Value) -> Result<WorkflowFailure> {
         }
     };
     let mut structured = json!({"class":class,"type":exception_type,
-        "message":string(&exception["message"]).unwrap_or(message),"code":0,"file":"","line":0,"trace":[],"properties":[]});
+        "message":text,"code":0,"file":"","line":0,"trace":[],"properties":[]});
     if let Some(fields) = exception.as_object() {
         structured.as_object_mut().unwrap().extend(fields.clone());
-    } else if let Some(fields) = exception.as_array() {
-        structured.as_object_mut().unwrap().extend(
-            fields
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (i.to_string(), v.clone())),
-        );
     }
     Ok(WorkflowFailure {
-        message: message.into(),
+        message: text.into(),
         class: class.map(str::to_owned),
         exception_type: exception_type.map(str::to_owned),
         exception: structured,
-        category: super::failure_commands::category(class.unwrap_or_default(), message),
+        category: super::failure_commands::category(class.unwrap_or_default(), text),
         non_retryable: command["non_retryable"]
             .as_bool()
             .unwrap_or_else(|| super::failure_commands::default_non_retryable(class.unwrap_or_default())),

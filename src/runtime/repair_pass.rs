@@ -19,7 +19,7 @@
 //! reported as a failure, so the pass answers 207 rather than claiming a
 //! repair.
 use super::Result;
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{self, Rule, Rules};
 use super::operator_metrics::{REDISPATCH_AFTER_SECONDS, scope_rows, whole_second};
 use super::repair_candidates::{ScopeRow, normalized};
 use super::store::now;
@@ -33,7 +33,7 @@ use std::time::Instant;
 /// `TaskRepairPolicy::scanLimit()`.
 const SCAN_LIMIT: usize = 25;
 
-/// The pass's request, after PHP's validation and trimming.
+/// The pass's request.
 #[derive(Default)]
 pub(crate) struct PassRequest {
     pub(crate) run_ids: Vec<String>,
@@ -43,46 +43,25 @@ pub(crate) struct PassRequest {
     pub(crate) respect_throttle: bool,
 }
 
-/// `repairPass`'s rules, in PHP's order. Laravel trims strings and reads
-/// empty ones as null before validating.
+const RULES: &Rules = &[
+    ("run_ids", &[Rule::Nullable, Rule::List, Rule::Max(100)]),
+    ("run_ids.*", &[Rule::String, Rule::Min(1), Rule::Max(128)]),
+    ("instance_id", &[Rule::Nullable, Rule::String, Rule::Min(1), Rule::Max(128)]),
+    ("connection", &[Rule::Nullable, Rule::String, Rule::Max(128)]),
+    ("queue", &[Rule::Nullable, Rule::String, Rule::Max(128)]),
+    ("respect_throttle", &[Rule::Nullable, Rule::Boolean]),
+];
+
 pub(super) fn pass_request(body: &Value) -> Result<PassRequest> {
-    let body = &super::laravel_validation::request_fields(body.clone());
-    let mut errors = rule_errors(body, &[("run_ids", &[Rule::Nullable, Rule::Array, Rule::Max(100)])], |_, _| None);
-    let items: Vec<(String, Value)> = match &body["run_ids"] {
-        Value::Array(items) => items.iter().enumerate().map(|(index, item)| (index.to_string(), item.clone())).collect(),
-        Value::Object(fields) => fields.iter().map(|(key, item)| (key.clone(), item.clone())).collect(),
-        _ => Vec::new(),
-    };
-    for (key, item) in &items {
-        let name = format!("run_ids.{key}");
-        let mut value = Map::new();
-        value.insert(name.clone(), item.clone());
-        let rules: &[Rule] = &[Rule::String, Rule::Min(1), Rule::Max(128)];
-        errors.extend(rule_errors(&Value::Object(value), &[(name.as_str(), rules)], |_, _| None));
-    }
-    errors.extend(rule_errors(
-        body,
-        &[
-            ("instance_id", &[Rule::Nullable, Rule::String, Rule::Min(1), Rule::Max(128)]),
-            ("connection", &[Rule::Nullable, Rule::String, Rule::Max(128)]),
-            ("queue", &[Rule::Nullable, Rule::String, Rule::Max(128)]),
-            ("respect_throttle", &[Rule::Nullable, Rule::Boolean]),
-        ],
-        |_, _| None,
-    ));
-    if let Some(error) = failure_messages(errors) {
-        return Err(error);
-    }
+    let body = validation::request_fields(body.clone());
+    validation::validate(&body, RULES)?;
     let text = |field: &str| body[field].as_str().map(str::to_owned);
     Ok(PassRequest {
-        run_ids: items.iter().filter_map(|(_, id)| id.as_str().map(str::to_owned)).collect(),
+        run_ids: body["run_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
         instance_id: text("instance_id"),
         connection: text("connection"),
         queue: text("queue"),
-        // `$request->boolean()`: true, 1 and "1" are true.
-        respect_throttle: matches!(&body["respect_throttle"], Value::Bool(true))
-            || body["respect_throttle"].as_i64() == Some(1)
-            || body["respect_throttle"].as_str() == Some("1"),
+        respect_throttle: body["respect_throttle"] == true,
     })
 }
 
@@ -912,7 +891,7 @@ mod tests {
 
     #[test]
     fn request_rules_and_trimming() {
-        let request = pass_request(&json!({"run_ids": [" r "], "queue": "", "respect_throttle": "1"})).unwrap();
+        let request = pass_request(&json!({"run_ids": [" r "], "queue": "", "respect_throttle": true})).unwrap();
         assert_eq!((request.run_ids, request.queue, request.respect_throttle), (vec!["r".to_owned()], None, true));
         assert!(pass_request(&json!({"run_ids": "x"})).is_err());
         assert!(pass_request(&json!({"run_ids": [""]})).is_err());

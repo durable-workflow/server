@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "118"
+  version: "119"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -3198,7 +3198,7 @@ components:
                 name:
                   description: A nonblank string, trimmed before use.
                 position:
-                  description: Numeric values and numeric strings are converted to integers. Otherwise the position is the zero-based order of retained parameters.
+                  description: An integer. Otherwise the position is the zero-based order of retained parameters.
                 type:
                   description: A string or null. Blank and non-string values are treated as null.
                 required:
@@ -4295,8 +4295,8 @@ components:
               additionalProperties: false
               properties:
                 message: { type: string, minLength: 1, maxLength: 280 }
-                current: { type: [number, string], description: Nonnegative finite number or numeric string. }
-                total: { type: [number, string], description: Nonnegative finite number or numeric string. }
+                current: { type: number }
+                total: { type: number }
                 unit: { type: string, minLength: 1, maxLength: 64 }
                 details: { type: object, maxProperties: 20 }
     PreparedLocalCleanupProof:
@@ -5124,7 +5124,7 @@ components:
         progress snapshot, each at the top level of the body. Native refuses
         any other member, including worker_id and a nested progress object,
         with 422 unsupported_request_field, and a snapshot field of the wrong
-        type with 422 invalid_heartbeat_progress. PHP validated the same fields.
+        type with 422 invalid_heartbeat_progress.
       properties:
         registration_token:
           $ref: "#/components/schemas/LeaseRegistrationToken"
@@ -5132,11 +5132,9 @@ components:
         lease_owner: { type: string, minLength: 1 }
         message: { type: [string, "null"] }
         current:
-          type: [number, string, "null"]
-          description: A finite number or numeric string.
+          type: [number, "null"]
         total:
-          type: [number, string, "null"]
-          description: A finite number or numeric string.
+          type: [number, "null"]
         unit: { type: [string, "null"] }
         details:
           type: [object, array, "null"]

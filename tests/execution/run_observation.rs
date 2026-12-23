@@ -455,7 +455,7 @@ async fn run_observation_reads_current_and_selected_metadata_without_hydration_o
             }
             assert_eq!(body["history"]["has_more"], false);
             assert!(body["history"]["next_page_token"].is_null());
-            assert_eq!(body["search_attributes"], json!([]));
+            assert_eq!(body["search_attributes"], json!({}));
             for field in [
                 "arguments",
                 "input",
@@ -614,7 +614,7 @@ async fn run_observation_selects_typed_context_without_decoding_application_payl
     assert_eq!(selected.1["liveness_reason"], "retained reason");
     assert_eq!(
         observe(&app, "default", &path).await.1["search_attributes"],
-        json!([])
+        json!({})
     );
     for query in [
         "search_attribute_keys=a",

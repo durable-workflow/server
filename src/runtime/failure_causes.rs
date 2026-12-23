@@ -138,7 +138,7 @@ pub(super) fn admit(value: &Value, path: &str) -> Result<Causes, Refusal> {
         for (field, limit, too_long) in [("type", MAX_TYPE_BYTES, "type_too_long"), ("message", MAX_MESSAGE_BYTES, "message_too_long")] {
             let at = format!("{at}.{field}");
             let text = fields[field].as_str().ok_or_else(|| Refusal::at("not_a_string", at.as_str()))?;
-            if super::laravel_validation::laravel_trim(text).is_empty() {
+            if super::validation::trimmed(text).is_empty() {
                 return Err(Refusal::at("blank", at));
             }
             if text.contains('\0') {

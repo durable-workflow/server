@@ -180,7 +180,7 @@ async fn selected_run_guards_and_durable_rejections_preserve_original_execution(
             Payload::Array(vec![Payload::Long(9007199254740993)]),
             StatusCode::NOT_FOUND,
             "unknown_signal",
-            Payload::Array(vec![]),
+            Payload::Map(Default::default()),
         ),
         (
             "data",
@@ -273,7 +273,7 @@ async fn selected_run_guards_and_durable_rejections_preserve_original_execution(
         .rejected_signal(
             inactive.1["command_id"].as_str().unwrap(),
             Payload::Array(vec![Payload::Long(9007199254740993)]),
-            Payload::Array(vec![]),
+            Payload::Map(Default::default()),
         )
         .await;
     runtime.close().await;

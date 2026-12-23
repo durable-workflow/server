@@ -39,18 +39,12 @@ async fn polls_without_a_wait_use_the_configured_worker_poll_wait() {
         assert!(waited >= Duration::from_millis(900) && waited < Duration::from_secs(4), "{path} {body} waited {waited:?}");
     }
 
-    // A zero setting answers at once, as does a requested zero given as a
-    // string.
+    // A zero setting answers at once, as does a requested zero.
     for (app, body) in [
         (&zero, json!({"worker_id":"worker","task_queue":"test"})),
-        (&one, json!({"worker_id":"worker","task_queue":"test","timeout_seconds":"0"})),
+        (&one, json!({"worker_id":"worker","task_queue":"test","timeout_seconds":0})),
     ] {
-        let poll = timed_poll(app, WORKFLOW, body.clone());
-        let (status, response, waited) = if body["timeout_seconds"].is_string() {
-            published_schemas::refusing("timeout_seconds as a string, which Laravel coerces", poll).await
-        } else {
-            poll.await
-        };
+        let (status, response, waited) = timed_poll(app, WORKFLOW, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{body}: {response}");
         assert!(waited < Duration::from_millis(800), "{body} waited {waited:?}");
     }
