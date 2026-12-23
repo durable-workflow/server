@@ -1,45 +1,25 @@
-//! Nexus service catalog administration, as published Server 2.11.1 serves it
-//! (`ServiceCatalogController`'s endpoint, service and operation routes), and
-//! the catalog rows the read surface (`service_catalog`) renders.
+//! Nexus service catalog administration, and the catalog rows the read
+//! surface (`service_catalog`) renders.
 //!
 //! An admin registers a namespace's service endpoints, the services under an
 //! endpoint and the operations under a service. Each is addressed by name,
-//! lowercased as PHP's `strtolower` does (ASCII only), in the path and in the
-//! body. The database's own comparison then finds it, as PHP's query does.
+//! lowercased (ASCII only), in the path and in the body.
 //!
 //! - A create looks for the name first and answers 409 with the existing id.
-//!   Otherwise it stores a lowercase ULID (`HasUlids`) and answers 201.
-//! - An update writes only when a validated field changes, as Eloquent's
-//!   dirty check does, so an unchanged request keeps `updated_at`.
+//!   Otherwise it stores a lowercase ULID and answers 201.
+//! - An update writes only when a field changes, so an unchanged request
+//!   keeps `updated_at`.
 //! - A delete refuses an endpoint that still has services, operations or
 //!   service calls, a service with operations or calls, and an operation with
 //!   calls, checked in that order.
-//! - Service and operation lists come in creation order: PHP's relations
-//!   order by `created_at` and `id` before the controller's name order.
-//!   Endpoint lists are by name.
-//! - Answers render JSON columns as PHP's array cast reads them: an empty
-//!   object is `[]` and an object keyed 0..n is a list.
-//!
-//! Every write takes native's serialized write transaction. PHP checks a name
-//! and then inserts without a lock, so two concurrent creates of one name can
-//! end in its unique-index error (500), and a delete can race a child's
-//! create. Native answers the second create 409 and orders the delete.
-//!
-//! Differences:
-//! - Native compares JSON documents without regard to key order. An update
-//!   that only reorders a document's keys changes nothing in native, where
-//!   PHP's strict comparison writes it and moves `updated_at`.
-//! - Laravel also reads input from the query string. Native reads a ruled
-//!   field from it when the body lacks that field, by exact name only
-//!   (`metadata[a]=1` style keys are not read).
-use super::laravel_rules::{self, Rule};
+//! - Service and operation lists come in creation order. Endpoint lists are
+//!   by name.
+use super::validation::{self, Rule, object};
 use super::{Result, RuntimeError};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
-/// `ServiceCatalogController::NAME_PATTERN`: `/^[a-zA-Z0-9._-]+$/`. Laravel's
-/// TrimStrings has removed the trailing newline PHP's `$` would allow.
 fn catalog_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
@@ -48,18 +28,15 @@ const OPERATION_MODES: &[&str] = &["sync", "async"];
 const HANDLER_BINDING_KINDS: &[&str] =
     &["start_workflow", "signal_workflow", "update_workflow", "query_workflow", "activity_execution", "invocable_http"];
 
-/// `catalogNameRules(191)`. Operation names use the same 191: PHP takes the
-/// smaller of it and DW_MAX_OPERATION_NAME_LENGTH, which native runs only at
-/// its default of 256.
-const NAME: &[Rule] = &[Rule::Required, Rule::String, Rule::Max(191), Rule::Regex(catalog_name)];
+const NAME: &[Rule] = &[Rule::Required, Rule::String, Rule::Max(191), Rule::Pattern(catalog_name)];
 const DESCRIPTION: &[Rule] = &[Rule::Nullable, Rule::String, Rule::Max(1000)];
-const DOCUMENT: &[Rule] = &[Rule::Nullable, Rule::Array];
+const DOCUMENT: &[Rule] = &[Rule::Nullable, Rule::Object];
 
-const ENDPOINT_STORE: &laravel_rules::Rules = &[("endpoint_name", NAME), ("description", DESCRIPTION), ("metadata", DOCUMENT)];
-const SERVICE_STORE: &laravel_rules::Rules = &[("service_name", NAME), ("description", DESCRIPTION), ("metadata", DOCUMENT)];
-const DESCRIBE: &laravel_rules::Rules = &[("description", DESCRIPTION), ("metadata", DOCUMENT)];
+const ENDPOINT_STORE: &validation::Rules = &[("endpoint_name", NAME), ("description", DESCRIPTION), ("metadata", DOCUMENT)];
+const SERVICE_STORE: &validation::Rules = &[("service_name", NAME), ("description", DESCRIPTION), ("metadata", DOCUMENT)];
+const DESCRIBE: &validation::Rules = &[("description", DESCRIPTION), ("metadata", DOCUMENT)];
 
-/// The operation's JSON documents, in PHP's rule order.
+/// The operation's JSON documents.
 const DOCUMENTS: [&str; 7] =
     ["handler_binding", "deadline_policy", "idempotency_policy", "cancellation_policy", "retry_policy", "boundary_policy", "metadata"];
 
@@ -84,34 +61,14 @@ fn operation_rules(partial: bool) -> Vec<(&'static str, &'static [Rule])> {
     rules
 }
 
-/// `normalizeCatalogName`: PHP 8's `strtolower`.
 fn lower(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// The request input `$request->validate` reads: the JSON body (a body that
-/// is not an object holds no named field), then each ruled field the body
-/// lacks from the query string, normalized by TrimStrings and
-/// ConvertEmptyStringsToNull.
-pub(crate) fn input(body: Value, query: &[(String, String)], rules: &laravel_rules::Rules) -> Value {
-    let mut fields = match body {
-        Value::Object(fields) => fields,
-        _ => Map::new(),
-    };
-    for (field, _) in rules {
-        if !fields.contains_key(*field)
-            // A repeated parameter's last value wins.
-            && let Some((_, value)) = query.iter().rev().find(|(key, _)| key == field)
-        {
-            fields.insert((*field).to_owned(), json!(value));
-        }
-    }
-    laravel_rules::normalize(&Value::Object(fields))
-}
-
-fn validated(input: &Value, rules: &laravel_rules::Rules) -> Result<Map<String, Value>> {
-    laravel_rules::validate(input, rules)?;
-    match laravel_rules::validated(input, rules) {
+fn validated(body: Value, rules: &validation::Rules) -> Result<Map<String, Value>> {
+    let body = validation::request_fields(body);
+    validation::validate(&body, rules)?;
+    match validation::validated(&body, rules) {
         Value::Object(fields) => Ok(fields),
         _ => Ok(Map::new()),
     }
@@ -119,7 +76,7 @@ fn validated(input: &Value, rules: &laravel_rules::Rules) -> Result<Map<String, 
 
 /// One `ValidationException::withMessages` failure.
 fn invalid(field: &str, message: &str) -> RuntimeError {
-    laravel_rules::failure(vec![(field.to_owned(), vec![message.to_owned()])]).expect("a message")
+    validation::invalid(field, message)
 }
 
 /// `ServiceCallDeadlinePolicy::resolve`'s refusal of a stored policy, if any.
@@ -216,14 +173,8 @@ fn rfc3339_instant(text: &str) -> std::result::Result<chrono::NaiveDateTime, &'s
     Ok(date.and_time(time) - chrono::Duration::minutes(offset_minutes))
 }
 
-/// PHP's `trim`, as `assertOperationBindingTargetOrPayload` applies it.
-fn php_trim(text: &str) -> &str {
-    text.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b'])
-}
-
-/// `assertOperationBindingTargetOrPayload`.
 fn binding_error(target: &Value, binding: &Value) -> Option<RuntimeError> {
-    let has_target = target.as_str().is_some_and(|text| !php_trim(text).is_empty());
+    let has_target = target.as_str().is_some_and(|text| !text.trim().is_empty());
     let has_binding = match binding {
         Value::Object(fields) => !fields.is_empty(),
         Value::Array(items) => !items.is_empty(),
@@ -236,7 +187,7 @@ fn binding_error(target: &Value, binding: &Value) -> Option<RuntimeError> {
 /// `validateOperationPayload`: the rules, then the deadline policy when one
 /// is given, then the binding check for a create or an update that names
 /// either binding field.
-fn operation_payload(input: &Value, partial: bool) -> Result<Map<String, Value>> {
+fn operation_payload(input: Value, partial: bool) -> Result<Map<String, Value>> {
     let rules = operation_rules(partial);
     let validated = validated(input, &rules)?;
     if let Some(policy) = validated.get("deadline_policy")
@@ -255,22 +206,14 @@ fn operation_payload(input: &Value, partial: bool) -> Result<Map<String, Value>>
     Ok(validated)
 }
 
-/// A JSON column as PHP's array cast reads it: `json_decode($text, true)`,
-/// encoded again as the response does.
-pub(crate) fn php_document(value: Value) -> Value {
-    match value {
-        Value::Null => Value::Null,
-        value => super::php_value::decode(value.to_string().as_bytes()).map_or(Value::Null, |decoded| decoded.to_json()),
-    }
-}
-
 /// Carbon's `toIso8601String` and `format('c')`: whole seconds with an offset.
 fn iso(at: Option<DateTime<Utc>>) -> Value {
     at.map_or(Value::Null, |at| json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)))
 }
 
+/// A document in a list item, empty when the row has none.
 fn or_empty(value: &Value) -> Value {
-    if value.is_array() || value.is_object() { value.clone() } else { json!([]) }
+    if value.is_null() { json!({}) } else { value.clone() }
 }
 
 fn not_found(response: Value) -> RuntimeError {
@@ -317,12 +260,12 @@ pub(crate) struct Operation {
     mode: String,
     kind: String,
     target: Option<String>,
-    /// `DOCUMENTS`, in order, as PHP reads them.
+    /// `DOCUMENTS`, in order.
     documents: [Value; 7],
 }
 
 impl Operation {
-    /// A JSON document column as PHP's array cast reads it, or null.
+    /// A JSON document column, or null.
     pub(crate) fn document(&self, field: &str) -> &Value {
         DOCUMENTS.iter().position(|name| *name == field).map_or(&Value::Null, |index| &self.documents[index])
     }
@@ -427,12 +370,6 @@ fn new_id() -> String {
     super::store::id().to_ascii_lowercase()
 }
 
-/// The validated fields an update changes, as Eloquent's dirty check sees
-/// them: a document compares as PHP reads it back.
-fn changed(current: &Value, next: &Value) -> bool {
-    current != next
-}
-
 store_methods! {
     fn catalog_row(row: &DB::Row, name: &str) -> Result<Row> {
         Ok(Row {
@@ -446,7 +383,7 @@ store_methods! {
     }
 
     fn catalog_document(row: &DB::Row, field: &str) -> Result<Value> {
-        Ok(DB::optional_document_row(row, field)?.map_or(Value::Null, php_document))
+        Ok(DB::optional_document_row(row, field)?.map_or(Value::Null, object))
     }
 
     pub(crate) fn endpoint_row(row: &DB::Row) -> Result<Endpoint> {
@@ -503,7 +440,7 @@ store_methods! {
             .map(|row| Self::operation_row(&row)).transpose()
     }
 
-    /// The endpoint, or PHP's 404 for it.
+    /// The endpoint, or the 404 for it.
     async fn required_endpoint(&self, connection: &mut DB::Connection, name: &str) -> Result<Endpoint> {
         let name = lower(name);
         match self.catalog_endpoint(connection, &name).await? {
@@ -512,7 +449,7 @@ store_methods! {
         }
     }
 
-    /// The endpoint and service, or PHP's 404 for the first one missing.
+    /// The endpoint and service, or the 404 for the first one missing.
     async fn required_service(&self, connection: &mut DB::Connection, endpoint: &str, service: &str) -> Result<(Endpoint, Service)> {
         let endpoint = self.required_endpoint(connection, endpoint).await?;
         let name = lower(service);
@@ -522,7 +459,7 @@ store_methods! {
         }
     }
 
-    /// The endpoint, service and operation, or PHP's 404 for the first one missing.
+    /// The endpoint, service and operation, or the 404 for the first one missing.
     pub(crate) async fn required_operation(&self, connection: &mut DB::Connection, names: [&str; 3]) -> Result<(Endpoint, Service, Operation)> {
         let (endpoint, service) = self.required_service(connection, names[0], names[1]).await?;
         let name = lower(names[2]);
@@ -548,7 +485,7 @@ store_methods! {
 
     /// `endpointStore`.
     pub(crate) async fn create_service_endpoint(&self, input: Value) -> Result<Value> {
-        let fields = validated(&input, ENDPOINT_STORE)?;
+        let fields = validated(input, ENDPOINT_STORE)?;
         let name = lower(fields.get("endpoint_name").and_then(Value::as_str).unwrap_or_default());
         let mut tx = self.begin().await?;
         if let Some(existing) = self.catalog_endpoint(&mut tx, &name).await? {
@@ -562,7 +499,7 @@ store_methods! {
             row: Row { id: new_id(), namespace: Some(self.namespace.to_string()), name,
                 description: fields.get("description").and_then(Value::as_str).map(str::to_owned),
                 created_at: Some(at), updated_at: Some(at) },
-            metadata: php_document(fields.get("metadata").cloned().unwrap_or(Value::Null)),
+            metadata: object(fields.get("metadata").cloned().unwrap_or(Value::Null)),
             boundary_policy: Value::Null,
         };
         Self::query("INSERT INTO workflow_service_endpoints(id,namespace,endpoint_name,description,metadata,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
@@ -585,7 +522,7 @@ store_methods! {
     pub(crate) async fn update_service_endpoint(&self, name: &str, input: Value) -> Result<Value> {
         let mut tx = self.begin().await?;
         let mut endpoint = self.required_endpoint(&mut tx, name).await?;
-        let fields = validated(&input, DESCRIBE)?;
+        let fields = validated(input, DESCRIBE)?;
         let mut dirty = false;
         if let Some(description) = fields.get("description") {
             let description = description.as_str().map(str::to_owned);
@@ -593,8 +530,8 @@ store_methods! {
             endpoint.row.description = description;
         }
         if let Some(metadata) = fields.get("metadata") {
-            let metadata = php_document(metadata.clone());
-            dirty |= changed(&endpoint.metadata, &metadata);
+            let metadata = object(metadata.clone());
+            dirty |= endpoint.metadata != metadata;
             endpoint.metadata = metadata;
         }
         if dirty {
@@ -645,7 +582,7 @@ store_methods! {
     pub(crate) async fn create_service(&self, endpoint: &str, input: Value) -> Result<Value> {
         let mut tx = self.begin().await?;
         let endpoint = self.required_endpoint(&mut tx, endpoint).await?;
-        let fields = validated(&input, SERVICE_STORE)?;
+        let fields = validated(input, SERVICE_STORE)?;
         let name = lower(fields.get("service_name").and_then(Value::as_str).unwrap_or_default());
         let namespace = endpoint.row.namespace.clone();
         if let Some(existing) = self.catalog_service(&mut tx, &endpoint, &name).await? {
@@ -661,7 +598,7 @@ store_methods! {
                 description: fields.get("description").and_then(Value::as_str).map(str::to_owned),
                 created_at: Some(at), updated_at: Some(at) },
             endpoint_id: endpoint.row.id.clone(),
-            metadata: php_document(fields.get("metadata").cloned().unwrap_or(Value::Null)),
+            metadata: object(fields.get("metadata").cloned().unwrap_or(Value::Null)),
             boundary_policy: Value::Null,
         };
         Self::query("INSERT INTO workflow_services(id,workflow_service_endpoint_id,namespace,service_name,description,metadata,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
@@ -684,7 +621,7 @@ store_methods! {
     pub(crate) async fn update_service(&self, endpoint: &str, service: &str, input: Value) -> Result<Value> {
         let mut tx = self.begin().await?;
         let (endpoint, mut service) = self.required_service(&mut tx, endpoint, service).await?;
-        let fields = validated(&input, DESCRIBE)?;
+        let fields = validated(input, DESCRIBE)?;
         let mut dirty = false;
         if let Some(description) = fields.get("description") {
             let description = description.as_str().map(str::to_owned);
@@ -692,8 +629,8 @@ store_methods! {
             service.row.description = description;
         }
         if let Some(metadata) = fields.get("metadata") {
-            let metadata = php_document(metadata.clone());
-            dirty |= changed(&service.metadata, &metadata);
+            let metadata = object(metadata.clone());
+            dirty |= service.metadata != metadata;
             service.metadata = metadata;
         }
         if dirty {
@@ -747,7 +684,7 @@ store_methods! {
     pub(crate) async fn create_operation(&self, endpoint: &str, service: &str, input: Value) -> Result<Value> {
         let mut tx = self.begin().await?;
         let (endpoint, service) = self.required_service(&mut tx, endpoint, service).await?;
-        let fields = operation_payload(&input, false)?;
+        let fields = operation_payload(input, false)?;
         let name = lower(fields.get("operation_name").and_then(Value::as_str).unwrap_or_default());
         let namespace = service.row.namespace.clone();
         if let Some(existing) = self.catalog_operation(&mut tx, &service, &name).await? {
@@ -766,7 +703,7 @@ store_methods! {
             mode: text("operation_mode").unwrap_or_default(),
             kind: text("handler_binding_kind").unwrap_or_default(),
             target: text("handler_target_reference"),
-            documents: DOCUMENTS.map(|field| php_document(fields.get(field).cloned().unwrap_or(Value::Null))),
+            documents: DOCUMENTS.map(|field| object(fields.get(field).cloned().unwrap_or(Value::Null))),
         };
         Self::query("INSERT INTO workflow_service_operations(id,workflow_service_endpoint_id,workflow_service_id,namespace,operation_name,description,operation_mode,handler_binding_kind,handler_target_reference,handler_binding,deadline_policy,idempotency_policy,cancellation_policy,retry_policy,boundary_policy,metadata,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)")
             .bind(operation.row.id.as_str()).bind(operation.endpoint_id.as_str()).bind(operation.service_id.as_str())
@@ -794,7 +731,7 @@ store_methods! {
     pub(crate) async fn update_operation(&self, names: [&str; 3], input: Value) -> Result<Value> {
         let mut tx = self.begin().await?;
         let (endpoint, service, mut operation) = self.required_operation(&mut tx, names).await?;
-        let fields = operation_payload(&input, true)?;
+        let fields = operation_payload(input, true)?;
         if fields.contains_key("handler_target_reference") || fields.contains_key("handler_binding") {
             let target = fields.get("handler_target_reference").cloned().unwrap_or_else(|| json!(operation.target));
             let binding = fields.get("handler_binding").cloned().unwrap_or_else(|| operation.document("handler_binding").clone());
@@ -808,8 +745,6 @@ store_methods! {
             dirty |= description != operation.row.description;
             operation.row.description = description;
         }
-        // A required string column: PHP would fail to write null, which the
-        // rules never let through (`sometimes|string`).
         if let Some(Some(mode)) = text("operation_mode") {
             dirty |= mode != operation.mode;
             operation.mode = mode;
@@ -824,8 +759,8 @@ store_methods! {
         }
         for (index, field) in DOCUMENTS.iter().enumerate() {
             if let Some(value) = fields.get(*field) {
-                let value = php_document(value.clone());
-                dirty |= changed(&operation.documents[index], &value);
+                let value = object(value.clone());
+                dirty |= operation.documents[index] != value;
                 operation.documents[index] = value;
             }
         }
@@ -863,24 +798,6 @@ store_methods! {
     }
 }
 
-/// The ruled fields each write reads, for `input`.
-pub(crate) fn rules_for(level: Level, create: bool) -> Vec<(&'static str, &'static [Rule])> {
-    match (level, create) {
-        (Level::Endpoint, true) => ENDPOINT_STORE.to_vec(),
-        (Level::Service, true) => SERVICE_STORE.to_vec(),
-        (Level::Endpoint | Level::Service, false) => DESCRIBE.to_vec(),
-        (Level::Operation, create) => operation_rules(!create),
-    }
-}
-
-/// The catalog level a route writes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Level {
-    Endpoint,
-    Service,
-    Operation,
-}
-
 /// Catalog rows as published PHP writes them, for the test of a database that was taken over: lowercase
 /// ULIDs, microsecond UTC times and `json_encode` documents, with escaped
 /// slashes and `[]` for an empty map.
@@ -902,10 +819,10 @@ pub(crate) async fn assert_php_catalog_served(runtime: &super::Runtime) {
     let operations = runtime.list_operations("billing", "invoices").await.unwrap();
     let charge = &operations["operations"][0];
     assert_eq!((charge["deadline_policy"].clone(), charge["retry_policy"].clone(), charge["metadata"].clone(), charge["created_at"].clone()),
-        (json!({"timeout_seconds": 30}), json!({"max_attempts": 3}), json!([]), json!("2026-10-26T19:45:34+00:00")));
-    // PHP's documents compare as PHP reads them: an unchanged update keeps updated_at.
+        (json!({"timeout_seconds": 30}), json!({"max_attempts": 3}), json!({}), json!("2026-10-26T19:45:34+00:00")));
+    // An unchanged update keeps updated_at.
     let same = runtime.update_service_endpoint("billing",
-        json!({"metadata": {"team": "core", "docs": "https://example.test/billing", "empty": {}}})).await.unwrap();
+        json!({"metadata": {"team": "core", "docs": "https://example.test/billing", "empty": []}})).await.unwrap();
     assert_eq!(same["updated_at"], "2026-10-26T19:45:32+00:00");
     // A native service follows PHP's in creation order.
     runtime.create_service("billing", json!({"service_name": "accounts"})).await.unwrap();
@@ -934,26 +851,25 @@ mod tests {
     }
 
     #[test]
-    fn names_follow_laravel_rules() {
-        let check = |body: Value| validated(&laravel_rules::normalize(&body), ENDPOINT_STORE);
+    fn names_are_checked() {
+        let check = |body: Value| validated(body, ENDPOINT_STORE);
         assert!(check(json!({"endpoint_name": "Billing.v2_x-1"})).is_ok());
         assert_eq!(refusal(check(json!({}))), json!([422, {"endpoint_name": ["The endpoint name field is required."]}]));
         assert_eq!(refusal(check(json!({"endpoint_name": "bad name!"}))),
             json!([422, {"endpoint_name": ["The endpoint name field format is invalid."]}]));
-        // A number is not a string, but its digits fit the pattern and the length.
         assert_eq!(refusal(check(json!({"endpoint_name": 500}))),
             json!([422, {"endpoint_name": ["The endpoint name field must be a string."]}]));
         assert_eq!(refusal(check(json!({"endpoint_name": ["a"]}))),
-            json!([422, {"endpoint_name": ["The endpoint name field must be a string.", "The endpoint name field format is invalid."]}]));
+            json!([422, {"endpoint_name": ["The endpoint name field must be a string."]}]));
         assert_eq!(refusal(check(json!({"endpoint_name": "a".repeat(192)}))),
             json!([422, {"endpoint_name": ["The endpoint name field must not be greater than 191 characters."]}]));
         assert_eq!(refusal(check(json!({"endpoint_name": "a", "metadata": "x", "description": 5}))),
-            json!([422, {"description": ["The description field must be a string."], "metadata": ["The metadata field must be an array."]}]));
+            json!([422, {"description": ["The description field must be a string."], "metadata": ["The metadata field must be an object."]}]));
     }
 
     #[test]
     fn operation_payloads_follow_validate_operation_payload() {
-        let check = |body: Value, partial: bool| operation_payload(&laravel_rules::normalize(&body), partial);
+        let check = |body: Value, partial: bool| operation_payload(body, partial);
         let create = json!({"operation_name": "charge", "operation_mode": "sync", "handler_binding_kind": "start_workflow",
             "handler_target_reference": "billing.charge"});
         assert!(check(create.clone(), false).is_ok());
@@ -1014,22 +930,5 @@ mod tests {
         ] {
             assert_eq!(deadline_policy_error(&policy), expected, "{policy}");
         }
-    }
-
-    #[test]
-    fn documents_read_back_as_php_arrays() {
-        assert_eq!(php_document(json!({})), json!([]));
-        assert_eq!(php_document(json!({"0": "a", "1": {"x": {}}})), json!(["a", {"x": []}]));
-        assert_eq!(php_document(json!({"a": 1.0, "b": [1, 2]})), json!({"a": 1, "b": [1, 2]}));
-        assert_eq!(php_document(Value::Null), Value::Null);
-    }
-
-    #[test]
-    fn input_reads_missing_ruled_fields_from_the_query() {
-        let query = vec![("description".to_owned(), " from query ".to_owned()), ("endpoint_name".to_owned(), "q".to_owned()),
-            ("other".to_owned(), "x".to_owned())];
-        assert_eq!(input(json!({"endpoint_name": " body "}), &query, ENDPOINT_STORE),
-            json!({"endpoint_name": "body", "description": "from query"}));
-        assert_eq!(input(json!(["x"]), &[], ENDPOINT_STORE), json!({}));
     }
 }

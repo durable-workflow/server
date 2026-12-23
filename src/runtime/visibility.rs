@@ -626,10 +626,9 @@ where
             let status = DB::string(row, "status")?;
             let bucket = status_bucket(&status)?;
             let task_attention = attention.remove(&run_id).unwrap_or(Value::Null);
-            // `getTypedSearchAttributes`; PHP renders an empty set as `[]`.
             let typed = search_attributes.remove(&run_id)
                 .map(|rows| Value::Object(rows.into_iter().map(|(key, value)| (key, value.json())).collect()))
-                .unwrap_or_else(|| json!([]));
+                .unwrap_or_else(|| json!({}));
             let queue = DB::optional_string(row, "queue")?;
             let compatibility = DB::optional_string(row, "compatibility")?;
             let (supported, fleet_reason) = list_compatibility(&fleet, compatibility.as_deref(), queue.as_deref());
@@ -801,7 +800,7 @@ mod tests {
         assert_eq!(listed["workflow_count"], 2);
         let workflows: BTreeMap<_, _> = listed["workflows"].as_array().unwrap().iter()
             .map(|row| (row["workflow_id"].as_str().unwrap(), &row["search_attributes"])).collect();
-        assert_eq!(workflows["page-empty"], &json!([]));
+        assert_eq!(workflows["page-empty"], &json!({}));
         let attributes = workflows["page-populated"].as_object().unwrap();
         assert_eq!(attributes.len(), 1001);
         assert_eq!(attributes["Legacy0001"], 1);

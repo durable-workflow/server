@@ -7,13 +7,13 @@ use chrono::{DateTime, Utc};
 
 use super::search_attribute_upserts::{Typed, parse_datetime};
 
-/// A parsed literal, as PHP's `parseLiteral` returns it.
+/// A parsed literal.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Literal {
     Text(String),
     Bool(bool),
-    Int(i64),
-    Float(f64),
+    /// A number as the query writes it.
+    Number(String),
     List(Vec<Literal>),
 }
 
@@ -196,7 +196,7 @@ fn strip_c_slashes(text: &str) -> String {
     out
 }
 
-/// PHP's `parseLiteral`; `None` is its invalid literal.
+/// `None` is an invalid literal.
 fn parse_literal(raw: &str) -> Option<Literal> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -214,15 +214,10 @@ fn parse_literal(raw: &str) -> Option<Literal> {
     }
     let unsigned = raw.strip_prefix(['+', '-']).unwrap_or(raw);
     if !unsigned.is_empty() && unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
-        // PHP's (int) saturates an out-of-range decimal string.
-        return Some(Literal::Int(raw.parse::<i64>().unwrap_or(if raw.starts_with('-') {
-            i64::MIN
-        } else {
-            i64::MAX
-        })));
+        return Some(Literal::Number(raw.to_owned()));
     }
     if float_literal(unsigned) {
-        return raw.parse::<f64>().ok().map(Literal::Float);
+        return Some(Literal::Number(raw.to_owned()));
     }
     if raw.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte)) {
         return Some(Literal::Text(raw.to_owned()));
@@ -474,18 +469,15 @@ fn coerce(literal: &Literal, kind: &str, field: &str) -> Result<Coerced, String>
     Ok(match kind {
         "keyword" | "keyword_list" | "text" => Coerced::Text(match literal {
             Literal::Bool(flag) => if *flag { "true" } else { "false" }.to_owned(),
-            Literal::Text(text) => text.clone(),
-            Literal::Int(number) => number.to_string(),
-            Literal::Float(number) => php_float_string(*number),
+            Literal::Text(text) | Literal::Number(text) => text.clone(),
             Literal::List(_) => return Err(value_error(field, "a string literal")),
         }),
         "int" => match literal {
-            Literal::Int(number) => Coerced::Int(*number),
+            Literal::Number(text) => Coerced::Int(text.parse().map_err(|_| value_error(field, "an integer literal"))?),
             _ => return Err(value_error(field, "an integer literal")),
         },
         "double" => match literal {
-            Literal::Int(number) => Coerced::Float(*number as f64),
-            Literal::Float(number) => Coerced::Float(*number),
+            Literal::Number(text) => Coerced::Float(text.parse().map_err(|_| value_error(field, "a numeric literal"))?),
             _ => return Err(value_error(field, "a numeric literal")),
         },
         "bool" => match literal {
@@ -498,16 +490,6 @@ fn coerce(literal: &Literal, kind: &str, field: &str) -> Result<Coerced, String>
         },
         other => return Err(format!("Search attribute type [{other}] is not supported in visibility queries.")),
     })
-}
-
-/// PHP's `(string)` of a float: up to 14 significant digits.
-fn php_float_string(number: f64) -> String {
-    if number.fract() == 0.0 && number.abs() < 1e15 {
-        return format!("{}", number as i64);
-    }
-    let text = format!("{:.*e}", 13, number);
-    let parsed: f64 = text.parse().unwrap_or(number);
-    format!("{parsed}")
 }
 
 fn coerce_list(literal: &Literal, kind: &str, field: &str) -> Result<Vec<Coerced>, String> {

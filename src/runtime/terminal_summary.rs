@@ -552,7 +552,7 @@ impl SummaryHistory {
 
     fn record(&mut self, kind: &str, raw: &str) -> Result<()> {
         let payload: Value = serde_json::from_str(raw)?;
-        self.bytes += history_budget::parsed_event_size(kind, raw, &payload)? as i64;
+        self.bytes += (kind.len() + super::history_meter::json_len(&payload)) as i64;
         if kind == "WorkflowStarted" && self.started.is_none() {
             self.started = Some(payload.clone());
         }

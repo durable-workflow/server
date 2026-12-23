@@ -17,7 +17,7 @@ pub(super) async fn request(request: Request, workflow_id: &str) -> Result<(Valu
     };
     let metadata = payload["request_id"]
         .as_str()
-        .map_or(json!([]), |value| json!({"request_id":value}));
+        .map_or(json!({}), |value| json!({"request_id":value}));
     let context = CommandRequest::from_parts(&parts)?.context(&payload, workflow_id, "repair", metadata);
     Ok((payload, context))
 }

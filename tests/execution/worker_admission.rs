@@ -53,13 +53,16 @@ async fn the_manifest_is_required_from_protocol_1_18() {
         "{body}"
     );
 
-    // A scalar entry is not an array and has no fields to require.
     let mut manifest = affinity(false, false, false);
     manifest["worker_sessions"] = json!("no");
     let (status, body) = published_schemas::refusing("scalar capability manifest entry",
         register_at(&app, "1.19", json!({"capability_manifest": manifest}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["errors"], json!({"capability_manifest.worker_sessions": ["The capability_manifest.worker_sessions field must be an array."]}), "{body}");
+    assert_eq!(body["errors"], json!({
+        "capability_manifest.worker_sessions": ["The capability_manifest.worker_sessions field must be an object."],
+        "capability_manifest.worker_sessions.supported": ["The capability_manifest.worker_sessions.supported field is required."],
+        "capability_manifest.worker_sessions.minimum_protocol_version": ["The capability_manifest.worker_sessions.minimum_protocol_version field is required."],
+    }), "{body}");
 }
 
 #[tokio::test]
@@ -176,7 +179,7 @@ async fn unadvertised_affinity_accepts_older_workers_and_replaces_prior_support(
     let (_database, app) = app().await;
     let mut unsupported = affinity(false, false, false);
     unsupported["local_activities"]["minimum_protocol_version"] = json!("1.13");
-    unsupported["worker_sessions"] = json!({"supported": 0});
+    unsupported["worker_sessions"] = json!({"supported": false});
     unsupported["sticky_execution"] = json!({"supported": false});
     let (status, body) = published_schemas::refusing("integer supported flag, which PHP reads as false",
         register_at(&app, "1.13", json!({"capability_manifest": unsupported}))).await;

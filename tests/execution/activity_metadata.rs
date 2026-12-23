@@ -87,7 +87,7 @@ async fn activity_metadata_tracks_retry_attempts_and_closed_history_without_payl
         beat[0]["last_heartbeat_progress"]["current"],
         9007199254740993_i64
     );
-    assert_eq!(beat[0]["last_heartbeat_progress"]["message"], "日本語λ");
+    assert_eq!(beat[0]["last_heartbeat_progress"]["message"], " 日本語λ ");
     let failed = request(&app,"POST",
         &format!("/api/worker/activity-tasks/{}/fail",first["task_id"].as_str().unwrap()),
         json!({"lease_owner":first["lease_owner"],"activity_attempt_id":first["activity_attempt_id"],

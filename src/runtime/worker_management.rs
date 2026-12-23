@@ -4,7 +4,7 @@ use super::transaction::Transaction;
 use super::{
     QueryTaskConfig, Result, RuntimeError,
     backend::Backend,
-    refuse,
+    refuse, validation::object,
     store::{Store, now},
 };
 use axum::http::StatusCode;
@@ -70,37 +70,20 @@ fn invalid() -> RuntimeError {
     )
 }
 
-/// Laravel's `integer` rule: a JSON integer or a string of digits.
-fn integer(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| {
-        let text = value.as_str()?;
-        let digits = text.strip_prefix('-').unwrap_or(text);
-        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| text.parse().ok())
-            .flatten()
-    })
-}
-
 /// A nullable integer field with inclusive bounds; absent and null are None.
 fn bounded(body: &Value, field: &str, min: i64, max: i64) -> Result<Option<i64>> {
     match body.get(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => integer(value)
+        Some(value) => value.as_i64()
             .filter(|n| (min..=max).contains(n))
             .map(Some)
             .ok_or_else(invalid),
     }
 }
 
-/// PHP's boundedSlotCount: only an integer counts, clamped to the capacity.
+/// A free slot count, at most the capacity.
 fn slot(value: &Value, capacity: i64) -> Option<i64> {
-    let count = value.as_i64().or_else(|| {
-        let text = value.as_str()?;
-        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| text.parse().ok())
-            .flatten()
-    })?;
-    Some(count.max(0).min(capacity.max(0)))
+    Some(value.as_i64()?.max(0).min(capacity.max(0)))
 }
 
 /// The key under which PHP records a worker's protocol version.
@@ -147,7 +130,7 @@ fn update_query_slots(body: &Value, slots: Option<&mut QuerySlots>) -> Result<()
     slots.available = if available.is_null() {
         None
     } else {
-        if integer(available).is_none_or(|count| count < 0) {
+        if available.as_i64().is_none_or(|count| count < 0) {
             return Err(invalid());
         }
         slot(available, slots.capacity)
@@ -205,13 +188,8 @@ fn process_metrics(body: &Value) -> Result<Option<Option<Value>>> {
     if value.is_null() {
         return Ok(Some(None));
     }
-    // A JSON list is a PHP array too; it holds none of the named metrics.
-    let empty = Map::new();
-    let metrics = match value {
-        Value::Object(metrics) => metrics,
-        Value::Array(_) => &empty,
-        _ => return Err(invalid()),
-    };
+    let metrics = object(value.clone());
+    let metrics = metrics.as_object().ok_or_else(invalid)?;
     let mut normalized = Map::new();
     for key in PROCESS_METRICS {
         let Some(entry) = metrics.get(key).filter(|v| !v.is_null()) else {
@@ -233,18 +211,11 @@ fn process_metrics(body: &Value) -> Result<Option<Option<Value>>> {
                 }
             }
             "cpu_percent" => {
-                // PHP validates a numeric string but stores only a number.
-                let number = entry
-                    .as_f64()
-                    .or_else(|| entry.as_str()?.trim().parse::<f64>().ok())
-                    .filter(|n| n.is_finite() && *n >= 0.0)
-                    .ok_or_else(invalid)?;
-                if entry.is_number() {
-                    normalized.insert(key.into(), json!(number));
-                }
+                let number = entry.as_f64().filter(|number| *number >= 0.0).ok_or_else(invalid)?;
+                normalized.insert(key.into(), json!(number));
             }
             _ => {
-                let number = integer(entry).filter(|n| *n >= 0).ok_or_else(invalid)?;
+                let number = entry.as_i64().filter(|n| *n >= 0).ok_or_else(invalid)?;
                 normalized.insert(key.into(), json!(number));
             }
         }
@@ -254,19 +225,9 @@ fn process_metrics(body: &Value) -> Result<Option<Option<Value>>> {
     ))
 }
 
-/// PHP's workflowDefinitionFingerprints: trimmed non-empty string pairs.
+/// The trimmed, non-empty workflow types and fingerprints of a map.
 fn fingerprints(value: &Value) -> BTreeMap<String, String> {
-    let pairs: Vec<(String, &Value)> = match value {
-        Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
-        Value::Array(list) => list
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i.to_string(), v))
-            .collect(),
-        _ => Vec::new(),
-    };
-    pairs
-        .into_iter()
+    value.as_object().into_iter().flatten()
         .filter_map(|(workflow_type, fingerprint)| {
             let workflow_type = workflow_type.trim();
             let fingerprint = fingerprint.as_str()?.trim();
@@ -274,15 +235,6 @@ fn fingerprints(value: &Value) -> BTreeMap<String, String> {
                 .then(|| (workflow_type.to_owned(), fingerprint.to_owned()))
         })
         .collect()
-}
-
-/// Published PHP stores and renders an empty map as a JSON list.
-fn php_map(map: &BTreeMap<String, String>) -> Value {
-    if map.is_empty() {
-        json!([])
-    } else {
-        json!(map)
-    }
 }
 
 fn definition_refusal(reason: &str, workflow_type: &str) -> RuntimeError {
@@ -327,21 +279,14 @@ impl Registration {
         let fingerprints = match body.get("workflow_definition_fingerprints") {
             None => None,
             Some(Value::Null) => Some(BTreeMap::new()),
-            Some(value @ (Value::Object(_) | Value::Array(_))) => {
-                let entries: Vec<&Value> = match value {
-                    Value::Object(map) => map.values().collect(),
-                    Value::Array(list) => list.iter().collect(),
-                    _ => unreachable!(),
-                };
-                if entries
-                    .iter()
-                    .any(|v| v.as_str().is_none_or(|s| s.chars().count() > 255))
-                {
+            Some(value) => {
+                let value = object(value.clone());
+                let entries = value.as_object().ok_or_else(invalid)?;
+                if entries.values().any(|v| v.as_str().is_none_or(|s| s.chars().count() > 255)) {
                     return Err(invalid());
                 }
-                Some(fingerprints(value))
+                Some(fingerprints(&value))
             }
-            Some(_) => return Err(invalid()),
         };
         let capacity = [
             bounded(
@@ -418,17 +363,17 @@ impl Registration {
                 }
             }
         }
-        Ok(php_map(&incoming))
+        Ok(json!(incoming))
     }
 }
 
-/// task_slots as PHP validates it, each count bounded by its capacity.
+/// The reported free slots, each count bounded by its capacity.
 fn task_slots(body: &Value, capacity: [i64; 3]) -> Result<Option<[Option<i64>; 3]>> {
     let slots = match body.get("task_slots") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(slots)) => slots,
-        // A JSON list is a PHP array without the named slots.
-        Some(Value::Array(_)) => return Ok(Some([None; 3])),
+        // A PHP worker's empty map.
+        Some(Value::Array(slots)) if slots.is_empty() => return Ok(Some([None; 3])),
         Some(_) => return Err(invalid()),
     };
     let mut bounded = [None; 3];
@@ -436,7 +381,7 @@ fn task_slots(body: &Value, capacity: [i64; 3]) -> Result<Option<[Option<i64>; 3
         match slots.get(count.field) {
             None | Some(Value::Null) => {}
             Some(value) => {
-                if integer(value).is_none_or(|n| n < 0) {
+                if value.as_i64().is_none_or(|n| n < 0) {
                     return Err(invalid());
                 }
                 bounded[index] = slot(value, capacity[index]);
@@ -689,10 +634,6 @@ where
                 .filter(|v| !v.is_null())
                 .unwrap_or_else(|| json!([])))
         };
-        let empty_map_as_list = |value: Value| match value {
-            Value::Object(map) if map.is_empty() => json!([]),
-            other => other,
-        };
         let capabilities: Vec<String> = document("capabilities")?
             .as_array()
             .map(|flags| {
@@ -731,8 +672,8 @@ where
             "sdk_version": DB::optional_string(row, "sdk_version")?,
             "build_id": DB::optional_string(row, "build_id")?,
             "supported_workflow_types": document("supported_workflow_types")?,
-            "workflow_definition_fingerprints": empty_map_as_list(document("workflow_definition_fingerprints")?),
-            "workflow_command_contracts": empty_map_as_list(document("workflow_command_contracts")?),
+            "workflow_definition_fingerprints": object(document("workflow_definition_fingerprints")?),
+            "workflow_command_contracts": object(document("workflow_command_contracts")?),
             "supported_activity_types": document("supported_activity_types")?,
             "capabilities": capabilities,
             "capability_manifest": document("capability_manifest")?,
@@ -773,8 +714,7 @@ where
         let stale_after = config.worker_stale_after_seconds.max(1);
         let at = now();
         let cutoff = at - chrono::Duration::seconds(stale_after);
-        // PHP filters only on a truthy queue, and "0" is not truthy.
-        let queue = filter.task_queue.filter(|q| !q.is_empty() && *q != "0");
+        let queue = filter.task_queue.filter(|queue| !queue.is_empty());
         let wanted = status_filter(filter.status);
         // A registration without a heartbeat is stale, as worker_summary has it.
         let sql = match (queue.is_some(), wanted.as_deref()) {
@@ -929,11 +869,11 @@ mod tests {
     }
 
     #[test]
-    fn registration_keeps_php_facts_and_bounds_slots() {
+    fn registration_keeps_the_reported_facts_and_bounds_slots() {
         let parsed = Registration::parse(&json!({"max_concurrent_workflow_tasks": 3,
-            "max_concurrent_activity_tasks": "5", "task_slots": {"workflow_available": 2,
-            "activity_available": 9, "session_available": "1"}, "process_metrics": {"process_id": 7,
-            "process_uptime_seconds": "0", "cpu_percent": 1.5, "host": "  h  ", "invented": 1},
+            "max_concurrent_activity_tasks": 5, "task_slots": {"workflow_available": 2,
+            "activity_available": 9, "session_available": 1}, "process_metrics": {"process_id": 7,
+            "process_uptime_seconds": 0, "cpu_percent": 1.5, "host": "  h  ", "invented": 1},
             "heartbeat_interval_seconds": 15, "workflow_definition_fingerprints": {" a ": " f ", "b": " "}}))
         .unwrap();
         assert_eq!(parsed.capacity, [3, 5, 10]);
@@ -954,6 +894,8 @@ mod tests {
             json!({"max_concurrent_worker_sessions": 0}),
             json!({"task_slots": {"workflow_available": -1}}),
             json!({"heartbeat_interval_seconds": 3601}),
+            json!({"heartbeat_interval_seconds": "15"}),
+            json!({"task_slots": {"workflow_available": "1"}}),
             json!({"process_metrics": {"memory_bytes": -1}}),
             json!({"workflow_definition_fingerprints": {"a": 1}}),
         ] {
@@ -1005,10 +947,10 @@ mod tests {
             omitted.reconcile(Some(&current), &types).unwrap(),
             json!({"a": "1", "b": "2"})
         );
-        assert_eq!(omitted.reconcile(None, &types).unwrap(), json!([]));
+        assert_eq!(omitted.reconcile(None, &types).unwrap(), json!({}));
         assert_eq!(
             omitted.reconcile(Some(&json!([])), &types).unwrap(),
-            json!([])
+            json!({})
         );
     }
 }

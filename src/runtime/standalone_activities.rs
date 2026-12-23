@@ -4,30 +4,31 @@
 //! The server records each one inside a host run of type
 //! `dw.standalone_activity`. The run has no workflow task: its one activity
 //! is the work, and the activity's terminal outcome closes the run.
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, backend::Backend, store::{Store, id, now}, wire};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
+use std::collections::BTreeMap;
 
 /// `StandaloneActivityHostType::WORKFLOW_TYPE`.
 pub(super) const HOST_TYPE: &str = "dw.standalone_activity";
 
 /// `ActivityController::start`'s rules.
-const START_RULES: &laravel_rules::Rules = &[
+const START_RULES: &validation::Rules = &[
     // The activity ID also identifies its host workflow instance.
     ("activity_id", &[Rule::Nullable, Rule::String, Rule::Max(128), Rule::Pattern(super::start_request::workflow_id_pattern)]),
     ("activity_type", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("activity_class", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
     ("task_queue", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
-    ("input", &[Rule::Nullable, Rule::Array]),
+    ("input", &[Rule::Nullable, Rule::ListOrObject]),
     ("business_key", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
-    ("retry_policy", &[Rule::Nullable, Rule::Array]),
+    ("retry_policy", &[Rule::Nullable, Rule::Object]),
     ("retry_policy.max_attempts", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("retry_policy.backoff_seconds", &[Rule::Nullable, Rule::Array]),
+    ("retry_policy.backoff_seconds", &[Rule::Nullable, Rule::List]),
     ("retry_policy.backoff_seconds.*", &[Rule::Integer, Rule::Min(0)]),
-    ("retry_policy.non_retryable_error_types", &[Rule::Nullable, Rule::Array]),
+    ("retry_policy.non_retryable_error_types", &[Rule::Nullable, Rule::List]),
     ("retry_policy.non_retryable_error_types.*", &[Rule::String]),
     ("start_to_close_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("schedule_to_start_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
@@ -41,7 +42,7 @@ const START_RULES: &laravel_rules::Rules = &[
 const DUPLICATE_POLICY_MESSAGE: &str = "The duplicate_policy field only supports fail or use-existing.";
 
 /// `ActivityController::index`'s rules.
-const LIST_RULES: &laravel_rules::Rules = &[
+const LIST_RULES: &validation::Rules = &[
     ("status", &[Rule::Nullable, Rule::String, Rule::In(&["running", "completed", "failed"])]),
     ("page_size", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(200)]),
     ("next_page_token", &[Rule::Nullable, Rule::String]),
@@ -61,32 +62,21 @@ pub(super) struct StartRequest {
     pub(super) use_existing: bool,
 }
 
-/// A JSON integer, as PHP's `is_int` sees a decoded request value.
-fn int(value: &Value) -> Option<i64> {
-    value.as_i64().filter(|_| value.is_i64() || value.is_u64())
-}
-
-/// Validates a start request (already normalized) like PHP.
+/// Validates a start request.
 pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
-    let mut errors = laravel_rules::errors(body, START_RULES);
+    let mut errors = validation::errors(body, START_RULES);
     for (field, messages) in &mut errors {
         if field == "duplicate_policy" && body["duplicate_policy"].is_string() {
             *messages = vec![DUPLICATE_POLICY_MESSAGE.to_owned()];
         }
     }
-    if let Some(error) = laravel_rules::failure(errors) {
+    if let Some(error) = validation::failure(errors) {
         return Err(error);
     }
     let text = |field: &str| body[field].as_str().map(str::to_owned);
     let activity_type = text("activity_type").expect("validated activity type");
     let policy = &body["retry_policy"];
-    // `StandaloneActivityStartService`: only integers and non-empty strings
-    // reach the snapshot; anything else falls back to its default.
-    let backoff: Vec<Value> = policy["backoff_seconds"]
-        .as_array()
-        .map(|values| values.iter().filter_map(int).map(Value::from).collect())
-        .or_else(|| int(&policy["backoff_seconds"]).map(|value| vec![json!(value)]))
-        .unwrap_or_default();
+    let backoff = policy["backoff_seconds"].as_array().cloned().unwrap_or_default();
     let types: Vec<Value> = policy["non_retryable_error_types"]
         .as_array()
         .map(|values| {
@@ -99,12 +89,12 @@ pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
         })
         .unwrap_or_default();
     let command = json!({
-        "retry_policy": {"max_attempts": int(&policy["max_attempts"]).unwrap_or(1),
+        "retry_policy": {"max_attempts": policy["max_attempts"].as_i64().unwrap_or(1),
             "backoff_seconds": backoff, "non_retryable_error_types": types},
-        "start_to_close_timeout": int(&body["start_to_close_timeout_seconds"]),
-        "schedule_to_start_timeout": int(&body["schedule_to_start_timeout_seconds"]),
-        "schedule_to_close_timeout": int(&body["schedule_to_close_timeout_seconds"]),
-        "heartbeat_timeout": int(&body["heartbeat_timeout_seconds"]),
+        "start_to_close_timeout": body["start_to_close_timeout_seconds"].as_i64(),
+        "schedule_to_start_timeout": body["schedule_to_start_timeout_seconds"].as_i64(),
+        "schedule_to_close_timeout": body["schedule_to_close_timeout_seconds"].as_i64(),
+        "heartbeat_timeout": body["heartbeat_timeout_seconds"].as_i64(),
     });
     let policy = super::activity_failures::retry_policy(&command)?
         .expect("an explicit policy always has a snapshot");
@@ -112,7 +102,6 @@ pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
         activity_id: text("activity_id"),
         activity_class: text("activity_class").unwrap_or_else(|| activity_type.clone()),
         activity_type,
-        // PHP's default queue is the database connection's queue.
         task_queue: text("task_queue").unwrap_or_else(|| "default".into()),
         business_key: text("business_key"),
         policy,
@@ -127,9 +116,9 @@ pub(super) struct ListRequest {
     pub(super) offset: i64,
 }
 
-pub(super) fn list_request(query: &Value) -> Result<ListRequest> {
-    let query = laravel_rules::normalize(query);
-    laravel_rules::validate(&query, LIST_RULES)?;
+pub(super) fn list_request(query: &BTreeMap<String, String>) -> Result<ListRequest> {
+    let query = validation::query_fields(query.iter().map(|(name, text)| (name.as_str(), text.as_str())), LIST_RULES);
+    validation::validate(&query, LIST_RULES)?;
     // `decodePageToken`: base64 of a decimal offset, else the first page.
     let offset = query["next_page_token"]
         .as_str()
@@ -143,7 +132,7 @@ pub(super) fn list_request(query: &Value) -> Result<ListRequest> {
         .unwrap_or(0);
     Ok(ListRequest {
         status: query["status"].as_str().map(str::to_owned),
-        page_size: super::laravel_validation::integer(&query["page_size"]).unwrap_or(50),
+        page_size: query["page_size"].as_i64().unwrap_or(50),
         offset,
     })
 }
@@ -175,8 +164,7 @@ fn already_started(activity_id: &str, run_id: &str, status: &str, request: &Star
 }
 
 fn invalid_id(message: String) -> RuntimeError {
-    super::laravel_validation::failure_messages(vec![("activity_id".into(), vec![message])])
-        .expect("one message")
+    validation::invalid("activity_id", message)
 }
 
 /// How a host run closes with its activity.

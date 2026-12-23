@@ -121,7 +121,7 @@ where
         )?;
         result["class"] = json!(DB::string(&row, "workflow_class")?);
         result["visibility_labels"] =
-            DB::optional_document_row(&row, "visibility_labels")?.unwrap_or(json!([]));
+            DB::optional_document_row(&row, "visibility_labels")?.map_or_else(|| json!({}), super::validation::object);
         result["instance_id"] = json!(workflow);
         result["workflow_id"] = json!(workflow);
         result["run_id"] = json!(run_id);
@@ -497,7 +497,7 @@ where
         keys: &[String],
     ) -> Result<Value> {
         if keys.is_empty() {
-            return Ok(json!([]));
+            return Ok(json!({}));
         }
         let mut query = Self::query(DB::OBSERVATION_ATTRIBUTES)
             .bind(run)
@@ -529,11 +529,7 @@ where
             };
             values.insert(name, value);
         }
-        Ok(if values.is_empty() {
-            json!([])
-        } else {
-            Value::Object(values)
-        })
+        Ok(Value::Object(values))
     }
 }
 

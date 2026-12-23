@@ -419,7 +419,7 @@ where
             let mut payload = json!({"child_instance_id": boundary.child_instance, "child_run_id": boundary.child_run,
                 "policy": "request_cancellation", "reason": reason, "error": failure});
             if failure == "cancellation_parent_context_unavailable" {
-                payload["request_diagnostics"] = json!([]);
+                payload["request_diagnostics"] = json!({});
                 payload["request_id"] = Value::Null;
                 payload["cancellation"] = Value::Null;
             }
@@ -446,7 +446,7 @@ where
             // The rejected command's id, and its payload values as the
             // request's diagnostics (`CommandResult::payloadValues`).
             payload["error"] = json!(requested.rejection.unwrap_or("cancellation_request_rejected"));
-            payload["request_diagnostics"] = requested.diagnostics.unwrap_or_else(|| json!([]));
+            payload["request_diagnostics"] = requested.diagnostics.unwrap_or_else(|| json!({}));
             payload["request_id"] = json!(requested.command_id);
             payload["cancellation"] = Value::Null;
             "ParentClosePolicyFailed"

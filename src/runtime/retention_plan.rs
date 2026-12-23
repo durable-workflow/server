@@ -26,7 +26,7 @@
 //! Every count is bounded. A count that reaches its bound is reported with
 //! `count: null`, its `lower_bound` and `complete: false`, never as exact.
 use super::backend::Backend;
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{self, Rule, Rules};
 use super::namespaces::{requested_retention, resolved_retention};
 use super::operator_metrics::{ABANDONED_ACTIVITY_EVENTS, abandoned_activity_held, time};
 use super::retention::{self, Policy};
@@ -203,10 +203,6 @@ fn retroactive(current: &Policy, proposed: &Policy) -> bool {
     changes(current.cutoff, proposed.cutoff)[0] != Window::Empty
 }
 
-fn no_messages(_: &str, _: Rule) -> Option<&'static str> {
-    None
-}
-
 /// The plan's request: the proposed policy, validated as a namespace update
 /// validates it over the stored one, and the scan bounds.
 pub(crate) struct PlanRequest {
@@ -218,15 +214,13 @@ pub(crate) struct PlanRequest {
 
 pub(super) fn plan_request(body: &Value) -> Result<PlanRequest> {
     let (mode, days) = requested_retention(body)?;
-    let normalized = super::laravel_validation::request_fields(body.clone());
-    let rules: &[(&str, &[Rule])] = &[
+    let normalized = validation::request_fields(body.clone());
+    let rules: &Rules = &[
         ("scan_limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_SCAN_LIMIT)]),
         ("hold_scan_limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_HOLD_SCAN_LIMIT)]),
     ];
-    if let Some(error) = failure_messages(rule_errors(&normalized, rules, no_messages)) {
-        return Err(error);
-    }
-    let limit = |field: &str, default: i64| super::laravel_validation::integer(&normalized[field]).unwrap_or(default);
+    validation::validate(&normalized, rules)?;
+    let limit = |field: &str, default: i64| normalized[field].as_i64().unwrap_or(default);
     Ok(PlanRequest {
         retention_mode: mode.map(str::to_owned),
         retention_days: days,
@@ -248,23 +242,20 @@ pub(crate) struct ApplyRequest {
 
 pub(super) fn apply_request(body: &Value) -> Result<ApplyRequest> {
     let (mode, days) = requested_retention(body)?;
-    let normalized = super::laravel_validation::request_fields(body.clone());
-    let rules: &[(&str, &[Rule])] = &[
+    let normalized = validation::request_fields(body.clone());
+    let rules: &Rules = &[
         ("policy_revision", &[Rule::Required, Rule::String, Rule::Max(100)]),
         ("plan_revision", &[Rule::Required, Rule::String, Rule::Max(100)]),
         ("confirm_retroactive_pruning", &[Rule::Nullable, Rule::Boolean]),
     ];
-    if let Some(error) = failure_messages(rule_errors(&normalized, rules, no_messages)) {
-        return Err(error);
-    }
+    validation::validate(&normalized, rules)?;
     let text = |field: &str| normalized[field].as_str().unwrap_or_default().to_owned();
-    let confirmed = &normalized["confirm_retroactive_pruning"];
     Ok(ApplyRequest {
         retention_mode: mode.map(str::to_owned),
         retention_days: days,
         policy_revision: text("policy_revision"),
         plan_revision: text("plan_revision"),
-        confirm_retroactive_pruning: *confirmed == json!(true) || *confirmed == json!(1) || *confirmed == json!("1"),
+        confirm_retroactive_pruning: normalized["confirm_retroactive_pruning"] == true,
     })
 }
 

@@ -20,8 +20,7 @@
 //! - A runtime external payload reference object in `payload_reference` is
 //!   refused with 501; PHP resolves and claims it. Other values are refused
 //!   as PHP's transport refuses them.
-use super::laravel_rules::{self, Rule};
-use super::laravel_validation::{failure, integer, normalized};
+use super::validation::{self, Rule};
 use super::{
     Result, Runtime, RuntimeError,
     backend::Backend,
@@ -75,11 +74,9 @@ const STREAM_BY_NAME: &str =
     "SELECT * FROM workflow_durable_streams WHERE namespace=$1 AND workflow_run_id=$2 AND stream_name=$3";
 const STREAM_BY_ID: &str = "SELECT * FROM workflow_durable_streams WHERE id=$1";
 
-/// `append()`'s Laravel rules.
-const APPEND_RULES: &laravel_rules::Rules = &[
-    ("items", &[Rule::Required, Rule::Array, Rule::Min(1), Rule::Max(500)]),
-    ("items.*", &[Rule::Array]),
-    ("items.*.payload", &[Rule::Nullable]),
+const APPEND_RULES: &validation::Rules = &[
+    ("items", &[Rule::Required, Rule::List, Rule::Min(1), Rule::Max(500)]),
+    ("items.*", &[Rule::Object]),
     ("items.*.payload_reference", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
     ("items.*.payload_codec", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
     ("items.*.idempotency_key", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
@@ -90,8 +87,7 @@ const APPEND_RULES: &laravel_rules::Rules = &[
     ("max_pending_items", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_PENDING_ITEMS_MAX)]),
 ];
 
-/// `close()`'s Laravel rules.
-const CLOSE_RULES: &laravel_rules::Rules = &[
+const CLOSE_RULES: &validation::Rules = &[
     ("error_reason", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
     ("retention_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(RETENTION_SECONDS_MAX)]),
 ];
@@ -168,7 +164,7 @@ pub(crate) struct Directive {
 pub(super) fn directive(command: &Value) -> Result<Option<Directive>> {
     let raw = match command.get("workflow_stream") {
         None | Some(Value::Null) => return Ok(None),
-        Some(raw) => super::laravel_validation::request_fields(raw.clone()),
+        Some(raw) => validation::request_fields(raw.clone()),
     };
     let invalid = |message: &str| {
         protocol(StatusCode::UNPROCESSABLE_ENTITY,
@@ -179,7 +175,7 @@ pub(super) fn directive(command: &Value) -> Result<Option<Directive>> {
     }
     let text = |field: &str| raw.get(field).and_then(Value::as_str).filter(|value| !value.is_empty()).map(str::to_owned);
     let name = text("stream_name").filter(|name| valid_name(name)).ok_or_else(|| invalid("workflow_stream.stream_name is not a valid stream name."))?;
-    if text("command_identity").is_none() || !raw.get("command_ordinal").and_then(integer).is_some_and(|ordinal| ordinal >= 0) {
+    if text("command_identity").is_none() || !raw.get("command_ordinal").and_then(Value::as_i64).is_some_and(|ordinal| ordinal >= 0) {
         return Err(invalid("workflow_stream needs its command_identity and command_ordinal."));
     }
     let operation = match raw.get("operation").and_then(Value::as_str) {
@@ -218,9 +214,9 @@ pub(super) fn directive(command: &Value) -> Result<Option<Directive>> {
         operation,
         name,
         items,
-        max_pending: raw.get("max_pending_items").and_then(integer).unwrap_or(DEFAULT_MAX_PENDING_ITEMS),
+        max_pending: raw.get("max_pending_items").and_then(Value::as_i64).unwrap_or(DEFAULT_MAX_PENDING_ITEMS),
         error_reason,
-        retention_seconds: raw.get("retention_seconds").and_then(integer),
+        retention_seconds: raw.get("retention_seconds").and_then(Value::as_i64),
     }))
 }
 
@@ -818,21 +814,11 @@ fn projected_read_only(workflow_id: &str, run_id: &str) -> RuntimeError {
     }))
 }
 
-/// The items of a normalized append body, in data order, whether `items`
-/// is a list or keyed.
-fn body_items(body: &Value) -> Vec<&Value> {
-    match &body["items"] {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(items) => items.values().collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// `RuntimeExternalPayloadTransport::incoming` on `items.*.payload_reference`,
 /// which runs before the controller: a value other than null or a reference
 /// object is refused. Native does not resolve reference objects yet.
 fn references(body: &Value) -> Result<()> {
-    for item in body_items(body) {
+    for item in body["items"].as_array().into_iter().flatten() {
         match item.get("payload_reference") {
             None | Some(Value::Null) => {}
             Some(Value::Array(_) | Value::Object(_)) => {
@@ -850,46 +836,29 @@ fn references(body: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The validated items `append()` passes on: Laravel's validated data keeps
-/// only the item fields, so an item with none of them is left out. A
+/// The items to append. An item with none of the known fields is left out. A
 /// present codec is canonicalized, and the first one refused fails the
 /// request as `items.{index}.payload_codec`.
 fn validated_items(body: &Value) -> Result<Vec<StreamItem>> {
-    let keyed: Vec<(String, &Value)> = match &body["items"] {
-        Value::Array(items) => items.iter().enumerate().map(|(index, item)| (index.to_string(), item)).collect(),
-        Value::Object(items) => items.iter().map(|(key, item)| (key.clone(), item)).collect(),
-        _ => Vec::new(),
-    };
-    let mut items = Vec::with_capacity(keyed.len());
-    for (key, item) in keyed {
-        let Some(fields) = item.as_object() else {
+    let mut items = Vec::new();
+    for (index, item) in body["items"].as_array().into_iter().flatten().enumerate() {
+        let Some(fields) = item.as_object().filter(|fields| ITEM_FIELDS.iter().any(|field| fields.contains_key(*field))) else {
             continue;
         };
-        if !ITEM_FIELDS.iter().any(|field| fields.contains_key(*field)) {
-            continue;
-        }
         let text = |field: &str| fields.get(field).and_then(Value::as_str).map(str::to_owned);
         let payload_codec = match fields.get("payload_codec") {
             None => None,
             Some(codec) => match super::input_envelope::codec_refusal(codec) {
                 None => Some("avro".to_owned()),
                 Some(message) => {
-                    return Err(super::laravel_validation::failure_messages(vec![(
-                        format!("items.{key}.payload_codec"),
-                        vec![message],
-                    )])
-                    .expect("one message"));
+                    return Err(validation::invalid(format!("items.{index}.payload_codec"), message));
                 }
             },
         };
         items.push(StreamItem {
-            // The array cast stores a PHP array, so an empty object reads back
-            // as a list, as PHP's other array round trips do.
-            payload: super::activity_failures::php_array(fields.get("payload").cloned().unwrap_or(Value::Null)),
+            payload: fields.get("payload").cloned().unwrap_or(Value::Null),
             payload_reference: text("payload_reference"),
             payload_codec,
-            // The service treats an empty key as none; normalization already
-            // turned empty strings into null.
             idempotency_key: text("idempotency_key"),
             origin: text("origin"),
             origin_reference: text("origin_reference"),
@@ -900,43 +869,16 @@ fn validated_items(body: &Value) -> Result<Vec<StreamItem>> {
     Ok(items)
 }
 
-/// `items()`'s Laravel rules for `from`, `max_items` and `wait_seconds`.
-fn items_rules(query: &HashMap<String, String>) -> Result<()> {
-    let mut errors: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
-    let mut from = vec![];
-    match query_integer(query, "from") {
-        Some(Err(())) => from.push("The from field must be an integer."),
-        Some(Ok(value)) if value < 0 => from.push("The from field must be at least 0."),
-        _ => {}
-    }
-    errors.push(("from", from));
-    let mut max_items = vec![];
-    match query_integer(query, "max_items") {
-        Some(Err(())) => max_items.push("The max items field must be an integer."),
-        Some(Ok(value)) if value < 1 => max_items.push("The max items field must be at least 1."),
-        Some(Ok(value)) if value > 500 => max_items.push("The max items field must not be greater than 500."),
-        _ => {}
-    }
-    errors.push(("max_items", max_items));
-    let mut wait = vec![];
-    match query_integer(query, "wait_seconds") {
-        Some(Err(())) => wait.push("The wait seconds field must be an integer."),
-        Some(Ok(value)) if value < 0 => wait.push("The wait seconds field must be at least 0."),
-        Some(Ok(value)) if value > 60 => wait.push("The wait seconds field must not be greater than 60."),
-        _ => {}
-    }
-    errors.push(("wait_seconds", wait));
-    match failure(errors) {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
+const ITEMS_RULES: &validation::Rules = &[
+    ("from", &[Rule::Nullable, Rule::Integer, Rule::Min(0)]),
+    ("max_items", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(500)]),
+    ("wait_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(60)]),
+];
 
-/// A query value as the `integer` rule reads it. Query values are strings;
-/// empty ones become null and pass `nullable`.
-fn query_integer(query: &HashMap<String, String>, field: &str) -> Option<std::result::Result<i64, ()>> {
-    let value = normalized(query.get(field).map(|text| json!(text)).as_ref())?;
-    (!value.is_null()).then(|| integer(&value).ok_or(()))
+fn items_query(query: &HashMap<String, String>) -> Result<Value> {
+    let query = validation::query_fields(query.iter().map(|(name, text)| (name.as_str(), text.as_str())), ITEMS_RULES);
+    validation::validate(&query, ITEMS_RULES)?;
+    Ok(query)
 }
 
 /// `GET /api/workflows/{id}/runs/{run}/streams`.
@@ -970,8 +912,8 @@ pub(super) async fn items(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>> {
     located(&runtime, &workflow_id, &run_id).await?;
-    items_rules(&query)?;
-    let value = |field: &str, default: i64| query_integer(&query, field).and_then(std::result::Result::ok).unwrap_or(default);
+    let query = items_query(&query)?;
+    let value = |field: &str, default: i64| query[field].as_i64().unwrap_or(default);
     let from = value("from", 0);
     let max_items = value("max_items", DEFAULT_MAX_ITEMS_PER_SUBSCRIBE);
     let wait_seconds = value("wait_seconds", 0);
@@ -1003,15 +945,14 @@ pub(super) async fn append(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
-    // Laravel trims every string, payloads included, before anything reads it.
-    let body = super::laravel_validation::request_fields(body);
+    let body = validation::request_fields(body);
     references(&body)?;
     if located(&runtime, &workflow_id, &run_id).await? {
         return Err(projected_read_only(&workflow_id, &run_id));
     }
-    laravel_rules::validate(&body, APPEND_RULES)?;
+    validation::validate(&body, APPEND_RULES)?;
     let items = validated_items(&body)?;
-    let max_pending = body.get("max_pending_items").and_then(integer).unwrap_or(DEFAULT_MAX_PENDING_ITEMS);
+    let max_pending = body.get("max_pending_items").and_then(Value::as_i64).unwrap_or(DEFAULT_MAX_PENDING_ITEMS);
     if !valid_name(&name) {
         return Err(invalid_name("invalid_request"));
     }
@@ -1038,13 +979,13 @@ pub(super) async fn close(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
-    let body = super::laravel_validation::request_fields(body);
+    let body = validation::request_fields(body);
     if located(&runtime, &workflow_id, &run_id).await? {
         return Err(projected_read_only(&workflow_id, &run_id));
     }
-    laravel_rules::validate(&body, CLOSE_RULES)?;
+    validation::validate(&body, CLOSE_RULES)?;
     let error_reason = body.get("error_reason").and_then(Value::as_str).map(str::to_owned);
-    let retention_seconds = body.get("retention_seconds").and_then(integer);
+    let retention_seconds = body.get("retention_seconds").and_then(Value::as_i64);
     if !valid_name(&name) {
         return Err(invalid_name("invalid_stream_name"));
     }
@@ -1059,10 +1000,6 @@ pub(super) async fn close(
 mod tests {
     use super::*;
 
-    fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
-    }
-
     fn refusal(result: Result<impl std::fmt::Debug>) -> (StatusCode, Value) {
         match result {
             Err(RuntimeError::Protocol { status, response }) => (status, response),
@@ -1071,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_names_follow_php_pattern() {
+    fn stream_names_follow_their_pattern() {
         assert!(valid_name("orders.v1:main-2"));
         assert!(!valid_name("-leading"));
         assert!(!valid_name("has space"));
@@ -1080,19 +1017,20 @@ mod tests {
     }
 
     #[test]
-    fn item_rules_report_laravel_messages() {
-        let (_, response) = refusal(items_rules(&query(&[("from", "x"), ("max_items", "501"), ("wait_seconds", "61")])));
+    fn item_rules_name_each_field() {
+        let items_rules = |query: &[(&str, &str)]| validation::validate(&validation::query_fields(query.iter().copied(), ITEMS_RULES), ITEMS_RULES);
+        let (_, response) = refusal(items_rules(&[("from", "x"), ("max_items", "501"), ("wait_seconds", "61")]));
         assert_eq!(response["message"], "The from field must be an integer. (and 2 more errors)");
-        assert!(items_rules(&HashMap::new()).is_ok());
-        let (_, response) = refusal(items_rules(&query(&[("from", "05"), ("max_items", "+5"), ("wait_seconds", " ")])));
+        assert!(items_rules(&[]).is_ok());
+        let (_, response) = refusal(items_rules(&[("from", "0.5"), ("max_items", "5"), ("wait_seconds", " ")]));
         assert_eq!(response["errors"], json!({"from":["The from field must be an integer."]}));
     }
 
     #[test]
-    fn append_rules_report_laravel_messages() {
-        let check = |body: Value| refusal(laravel_rules::validate(&super::super::laravel_validation::request_fields(body), APPEND_RULES)).1;
+    fn append_rules_name_each_field() {
+        let check = |body: Value| refusal(validation::validate(&validation::request_fields(body), APPEND_RULES)).1;
         assert_eq!(check(json!({"items":[]}))["message"], "The items field is required.");
-        assert_eq!(check(json!({"items":["text"]}))["errors"], json!({"items.0":["The items.0 field must be an array."]}));
+        assert_eq!(check(json!({"items":["text"]}))["errors"], json!({"items.0":["The items.0 field must be an object."]}));
         assert_eq!(check(json!({"items":[{"payload":1}],"max_pending_items":0}))["message"],
             "The max pending items field must be at least 1.");
         assert_eq!(check(json!({"items":[{"idempotency_key":"k".repeat(192)}]}))["message"],
@@ -1104,7 +1042,7 @@ mod tests {
 
     #[test]
     fn validated_items_keep_only_item_fields_and_canonicalize_codecs() {
-        let body = super::super::laravel_validation::request_fields(json!({"items":[
+        let body = validation::request_fields(json!({"items":[
             {"payload":{"token":" Hello ","empty":{}},"payload_codec":null,"idempotency_key":"  "},
             {},
             {"unknown":1},
@@ -1112,7 +1050,7 @@ mod tests {
         ]}));
         let items = validated_items(&body).unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].payload, json!({"token":"Hello","empty":[]}));
+        assert_eq!(items[0].payload, json!({"token":" Hello ","empty":{}}));
         assert_eq!(items[0].payload_codec.as_deref(), Some("avro"));
         assert_eq!(items[0].idempotency_key, None);
         assert_eq!(items[1], StreamItem::default());
@@ -1129,7 +1067,7 @@ mod tests {
         let (status, response) = refusal(references(&json!({"items":[{"payload_reference":"dw-ref"}]})));
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(response["reason"], "external_payload_unsupported");
-        assert!(matches!(references(&json!({"items":{"a":{"payload_reference":{"reference_id":"x"}}}})),
+        assert!(matches!(references(&json!({"items":[{"payload_reference":{"reference_id":"x"}}]})),
             Err(RuntimeError::Refused { status: StatusCode::NOT_IMPLEMENTED, reason: "rust_capability_not_implemented" })));
     }
 

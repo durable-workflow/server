@@ -132,7 +132,7 @@ async fn retention_prunes_only_expired_closed_runs_like_php() {
     assert_eq!(messages(&invalid, "run_ids.0"), json!(["The run_ids.0 field must be a string."]));
     let (status, invalid) = request(&app, "POST", PASS, json!({"run_ids":"x"})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
-    assert_eq!(messages(&invalid, "run_ids"), json!(["The run ids field must be an array."]));
+    assert_eq!(messages(&invalid, "run_ids"), json!(["The run ids field must be a list."]));
 
     // Named runs that are missing or still open are skipped with a reason.
     let (status, skipped) = request(&app, "POST", PASS, json!({"run_ids":[" missing ", open]})).await;

@@ -16,7 +16,7 @@ async fn signals_take_plain_input_and_empty_list_bodies() {
     assert_eq!(status, StatusCode::ACCEPTED, "{empty}");
     let (status, refused) = request_refused(&app, "POST", "/api/workflows/commands/signal/note", json!({"input":"x"}), "input not a list").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    assert_eq!(refused["errors"]["input"], json!(["The input field must be an array."]));
+    assert_eq!(refused["errors"]["input"], json!(["The input field must be a list or an object."]));
     let (status, refused) = request(&app, "POST", "/api/workflows/commands/signal/note", json!({"dry_run":true})).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{refused}");
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;

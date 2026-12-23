@@ -24,7 +24,7 @@
 //! request on this server. Core hashes its own normalized arrays; native
 //! hashes its normalized descriptor, so the two values differ. No client
 //! computes or compares them.
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::local_activities::PreparedFields;
 use super::prepared_local::{Capability, refused};
 use super::store::{id, now};
@@ -40,21 +40,21 @@ const CLAIMS_KEY: &str = "_server_prepared_local_activity_claims";
 /// `PreparedLocalActivityPolicy::remember`'s receipt schema.
 const AUTHORITY_SCHEMA: &str = "durable-workflow.server.prepared-local-authority/v1";
 
-const PREPARE_RULES: &laravel_rules::Rules = &[
+const PREPARE_RULES: &validation::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("sequence", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("worker_attempt_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
-    ("descriptor", &[Rule::Required, Rule::Array]),
+    ("descriptor", &[Rule::Required, Rule::Object]),
     ("descriptor.cancellation_scope_id", &[Rule::Sometimes, Rule::Required, Rule::String, Rule::Max(255)]),
 ];
 
-const RECOVER_RULES: &laravel_rules::Rules = &[
+const RECOVER_RULES: &validation::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("sequence", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("worker_attempt_id", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
-    ("descriptor", &[Rule::Required, Rule::Array]),
+    ("descriptor", &[Rule::Required, Rule::Object]),
     ("descriptor.cancellation_scope_id", &[Rule::Sometimes, Rule::Required, Rule::String, Rule::Max(255)]),
 ];
 
@@ -108,14 +108,6 @@ fn sha256(value: &Value) -> String {
     // A `Value` always serializes.
     let encoded = serde_json::to_vec(&super::json_order::sorted_keys(value)).unwrap_or_default();
     super::bundle_verifier::hex(&Sha256::digest(&encoded))
-}
-
-fn integer(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => number.as_i64().or_else(|| number.as_f64().map(|float| float as i64)),
-        Value::String(text) => text.trim().parse().ok(),
-        _ => None,
-    }
 }
 
 /// A descriptor after `normalizeDescriptor` (contract 1).
@@ -413,8 +405,8 @@ fn not_found(reason: &str) -> (StatusCode, Value) {
 }
 
 /// Laravel's 422, in the worker envelope.
-fn validation(body: &Value, rules: &laravel_rules::Rules) -> Option<(StatusCode, Value)> {
-    match laravel_rules::validate(body, rules) {
+fn validation(body: &Value, rules: &validation::Rules) -> Option<(StatusCode, Value)> {
+    match validation::validate(body, rules) {
         Err(RuntimeError::Protocol { status, response }) => Some((status, super::cancellation_scopes::enveloped(response))),
         _ => None,
     }
@@ -568,7 +560,7 @@ store_methods! {
         if let Some(refusal) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
             return Ok(refusal);
         }
-        let body = laravel_rules::normalize(&body);
+        let body = validation::request_fields(body.clone());
         if let Some(invalid) = validation(&body, if recover { RECOVER_RULES } else { PREPARE_RULES }) {
             return Ok(invalid);
         }
@@ -577,8 +569,8 @@ store_methods! {
             return Ok(refused(&body, &["installed_runtime_prepared_local_retry"], Capability::Retry));
         }
         let owner = body["lease_owner"].as_str().unwrap_or_default().to_owned();
-        let task_attempt = integer(&body["workflow_task_attempt"]).unwrap_or_default();
-        let sequence = integer(&body["sequence"]).unwrap_or_default();
+        let task_attempt = body["workflow_task_attempt"].as_i64().unwrap_or_default();
+        let sequence = body["sequence"].as_i64().unwrap_or_default();
         let worker_attempt_id = body["worker_attempt_id"].as_str().unwrap_or_default().to_owned();
         let mut tx = self.begin().await?;
         let Some(task) = Self::query("SELECT * FROM workflow_tasks WHERE id=$1 AND namespace=$2")
@@ -1690,31 +1682,31 @@ store_methods! {
     }
 }
 
-const OPERATION_RULES: &laravel_rules::Rules = &[
+const OPERATION_RULES: &validation::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("renew_lease", &[Rule::Nullable, Rule::Boolean]),
-    ("report", &[Rule::Nullable, Rule::Array]),
+    ("report", &[Rule::Nullable, Rule::Object]),
     ("request_id", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
-    ("progress", &[Rule::Nullable, Rule::Array]),
+    ("progress", &[Rule::Nullable, Rule::Object]),
 ];
 
-const ACKNOWLEDGE_RULES: &laravel_rules::Rules = &[
+const ACKNOWLEDGE_RULES: &validation::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("renew_lease", &[Rule::Nullable, Rule::Boolean]),
-    ("report", &[Rule::Nullable, Rule::Array]),
+    ("report", &[Rule::Nullable, Rule::Object]),
     ("request_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
-    ("progress", &[Rule::Nullable, Rule::Array]),
+    ("progress", &[Rule::Nullable, Rule::Object]),
 ];
 
-const OUTCOME_RULES: &laravel_rules::Rules = &[
+const OUTCOME_RULES: &validation::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("renew_lease", &[Rule::Nullable, Rule::Boolean]),
-    ("report", &[Rule::Required, Rule::Array]),
+    ("report", &[Rule::Required, Rule::Object]),
     ("request_id", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
-    ("progress", &[Rule::Nullable, Rule::Array]),
+    ("progress", &[Rule::Nullable, Rule::Object]),
 ];
 
 /// `HeartbeatProgress::normalizeForWrite`: the progress fields a heartbeat
@@ -1819,7 +1811,7 @@ store_methods! {
         if let Some(refusal) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
             return Ok(refusal);
         }
-        let body = laravel_rules::normalize(&body);
+        let body = validation::request_fields(body.clone());
         let rules = match operation {
             Operation::Outcome => OUTCOME_RULES,
             Operation::Acknowledge => ACKNOWLEDGE_RULES,
@@ -1832,7 +1824,7 @@ store_methods! {
             return Ok(refused(&body, &["installed_runtime_prepared_local_retry"], Capability::Retry));
         }
         let owner = body["lease_owner"].as_str().unwrap_or_default().to_owned();
-        let task_attempt = integer(&body["workflow_task_attempt"]).unwrap_or_default();
+        let task_attempt = body["workflow_task_attempt"].as_i64().unwrap_or_default();
         // A failure's exception is the run codec's string of its message,
         // as a recorded local failure stores it.
         let report = (operation == Operation::Outcome).then(|| report(&body["report"])).flatten();

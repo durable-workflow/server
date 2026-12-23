@@ -8,10 +8,10 @@ use super::{
     store::{PreparedControlArguments, Store, id, now, validate_arguments},
     text, wire,
 };
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -165,10 +165,6 @@ pub(super) struct ValidationNeeded {
 }
 
 /// The request's own `wait_timeout_seconds`, as PHP echoes it.
-fn request_body_timeout(body: &Value) -> Value {
-    body.get("wait_timeout_seconds").cloned().unwrap_or(Value::Null)
-}
-
 /// A validation answer as the control plane sends it: the requester and the
 /// update contract, with the wait the request asked for.
 fn validation_response(mut body: Value, wait_for: &str, context: Option<&Value>, name: &str) -> Value {
@@ -313,13 +309,8 @@ fn at_update_lookup(error: RuntimeError, lookup: UpdateLookup) -> RuntimeError {
     error
 }
 
-// Match PHP trim(), including NUL and vertical tab, without stripping Unicode
-// whitespace from an exception's identity or message.
-fn php_string(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .map(|value| value.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b']))
-        .filter(|value| !value.is_empty())
+fn named(value: &Value) -> Option<&str> {
+    value.as_str().map(super::validation::trimmed).filter(|value| !value.is_empty())
 }
 
 pub(super) struct UpdateFailure<'a> {
@@ -332,14 +323,14 @@ pub(super) struct UpdateFailure<'a> {
 }
 
 pub(super) fn update_failure(command: &Value) -> Result<UpdateFailure<'_>> {
-    // PHP normalizes the recognized failure fields and ignores extra fields.
-    // In particular, an unrelated result cannot turn a failure into success.
-    let update_id = php_string(&command["update_id"])
+    // Extra fields are ignored: an unrelated result cannot turn a failure
+    // into success.
+    let update_id = named(&command["update_id"])
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
-    let message = php_string(&command["message"])
+    let message = command["message"].as_str().filter(|text| !super::validation::trimmed(text).is_empty())
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
-    let exception_class = php_string(&command["exception_class"]);
-    let exception_type = php_string(&command["exception_type"]);
+    let exception_class = named(&command["exception_class"]);
+    let exception_type = named(&command["exception_type"]);
     // Unknown external class names are not PHP inheritance declarations. Keep
     // the original name while applying the published portable message rules.
     let category = super::failure_commands::category(exception_class.unwrap_or_default(), message);
@@ -426,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_commands_keep_php_normalization_and_classification() {
+    fn failure_commands_keep_their_message_and_classification() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../../tests/Fixtures/Normalization/update-failure-commands.json"
         ))
@@ -503,18 +494,7 @@ where
                 "invalid_update_name",
             ));
         }
-        // `WorkflowController::update`'s rules, on the trimmed request.
-        let request = super::laravel_validation::request_fields(body.clone());
-        let rules: &[(&str, &[Rule])] = &[
-            ("request_id", &[Rule::Nullable, Rule::String, Rule::Max(255),
-                Rule::Pattern(super::command_requests::unreserved_request_id)]),
-            ("wait_for", &[Rule::Nullable, Rule::String, Rule::In(&["accepted", "completed"])]),
-            ("wait_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1),
-                Rule::Max(super::command_requests::UPDATE_WAIT_TIMEOUT_SECONDS_MAX)]),
-        ];
-        if let Some(error) = failure_messages(rule_errors(&request, rules, |_, _| None)) {
-            return Err(error);
-        }
+        let request = body.clone();
         // A bridge update's request id is its bridge identity, which no
         // caller may send.
         let request_id = bridge.map(|key| key.identity.as_str()).or_else(|| request["request_id"].as_str());
@@ -526,7 +506,7 @@ where
         }
         // PHP waits for acceptance unless the request asks for completion.
         let wait_for = request["wait_for"].as_str().unwrap_or("accepted");
-        let timeout = super::laravel_validation::integer(&request["wait_timeout_seconds"]);
+        let timeout = request["wait_timeout_seconds"].as_i64();
         let mut tx = self
             .begin()
             .await
@@ -589,7 +569,7 @@ where
                             .await
                     }
                     super::update_validation::Validation::Rejected { failure, validation_errors } => {
-                        let timeout = super::laravel_validation::integer(&request_body_timeout(&body));
+                        let timeout = body["wait_timeout_seconds"].as_i64();
                         self.record_validator_rejection(workflow_id, &run_id, name, &prepared, request_id,
                             context.clone(), codec, failure, validation_errors, wait_for, timeout,
                             if protected { digest.as_deref() } else { None }, if protected { external } else { None })
@@ -843,9 +823,9 @@ where
             // `WorkflowStub::submitUpdate`'s order: a closed run, an unknown
             // update, then invalid arguments. Each records a rejection.
             let mut rejection = if !active {
-                Some(("run_not_active", Some("rejected_not_active"), json!([])))
+                Some(("run_not_active", Some("rejected_not_active"), json!({})))
             } else if !declared {
-                Some(("unknown_update", Some("rejected_unknown_update"), json!([])))
+                Some(("unknown_update", Some("rejected_unknown_update"), json!({})))
             } else if let Some(values) = prepared.plain_values() {
                 match validate_arguments(
                     &contract,
@@ -985,10 +965,10 @@ where
         workflow_id: &str,
         run_id: Option<&str>,
         update_id: &str,
-        query: &Value,
+        query: &HashMap<String, String>,
         codec: Arc<Semaphore>,
     ) -> Result<(StatusCode, Value)> {
-        super::command_requests::update_read(query)?;
+        let query = super::command_requests::update_read(query)?;
         let found = Self::query(SCOPED_UPDATE_ROW)
             .bind(update_id)
             .bind(workflow_id)
@@ -1010,7 +990,7 @@ where
             return Err(RuntimeError::Protocol { status: StatusCode::NOT_FOUND, response });
         }
         let wait_for = query["wait_for"].as_str().unwrap_or("accepted");
-        let timeout = super::laravel_validation::integer(&query["wait_timeout_seconds"]);
+        let timeout = query["wait_timeout_seconds"].as_i64();
         self.wait_update(update_id, wait_for, timeout, codec).await
     }
 
@@ -1335,7 +1315,7 @@ where
         let rejection_reason = DB::optional_string(update, "rejection_reason")?;
         let validation_errors = DB::optional_document_row(update, "validation_errors")?
             .filter(|errors| !errors.is_null())
-            .unwrap_or_else(|| json!([]));
+            .map_or_else(|| json!({}), super::validation::object);
         let mut response = json!({
             "workflow_id":DB::string(update,"workflow_instance_id")?,"run_id":DB::string(update,"workflow_run_id")?,
             "resolved_run_id":DB::string(update,"resolved_workflow_run_id")?,"requested_run_id":null,"target_scope":"instance",

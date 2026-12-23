@@ -49,7 +49,7 @@ impl Meter {
     /// One history event about to be stored.
     pub(super) fn charge_event(&mut self, event_type: &str, payload: &Value) -> Result<(), RuntimeError> {
         self.charge(0, 1)?;
-        self.charge(1, event_type.len().saturating_add(php_json_len(payload)))?;
+        self.charge(1, event_type.len().saturating_add(json_len(payload)))?;
         self.charge(2, 2)
     }
 
@@ -102,13 +102,9 @@ impl Meter {
     }
 }
 
-/// The length of `json_encode($payload, JSON_UNESCAPED_SLASHES |
-/// JSON_UNESCAPED_UNICODE)`: serde's output, plus the escapes PHP still
-/// writes for U+2028 and U+2029 under JSON_UNESCAPED_UNICODE.
-pub(super) fn php_json_len(payload: &Value) -> usize {
-    let encoded = serde_json::to_string(payload).unwrap_or_default();
-    let separators = encoded.matches(['\u{2028}', '\u{2029}']).count();
-    encoded.len().saturating_add(separators.saturating_mul(3))
+/// The bytes a value takes as JSON.
+pub(super) fn json_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(0, |encoded| encoded.len())
 }
 
 /// The exact history events and rows a normalized `record_local_activity`
@@ -136,8 +132,7 @@ mod tests {
 
     #[test]
     fn events_bytes_and_rows_follow_php_s_measure_and_limits() {
-        assert_eq!(php_json_len(&json!({"a": "b/é"})), r#"{"a":"b/é"}"#.len());
-        assert_eq!(php_json_len(&json!({"a": "\u{2028}"})), r#"{"a":"\u2028"}"#.len());
+        assert_eq!(json_len(&json!({"a": "b/é"})), r#"{"a":"b/é"}"#.len());
         let mut meter = Meter::new(&limits(2, 1_000, 5), "task", &json!(1));
         meter.charge_event("E", &json!({})).unwrap();
         meter.charge_rows(1).unwrap();
