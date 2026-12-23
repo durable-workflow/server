@@ -74,7 +74,7 @@ pub(super) async fn root_request(app: &Router, budget: i64) -> Value {
     let response = request(
         app,
         "POST",
-        "/api/workflows/abandon-parent/request-cancellation",
+        "/api/workflows/abandon-parent/cancel",
         json!({"reason":"original parent λ","cleanup_timeout_seconds":budget}),
     )
     .await;
@@ -147,7 +147,7 @@ pub(super) async fn closed(
     let duplicate = request(
         app,
         "POST",
-        "/api/workflows/abandon-parent/request-cancellation",
+        "/api/workflows/abandon-parent/cancel",
         json!({"reason":"replacement","cleanup_timeout_seconds":3600}),
     )
     .await;
@@ -442,7 +442,7 @@ async fn cooperative_children_unsupported_stored_policy_refuses_without_request_
     let response = request(
         &app,
         "POST",
-        "/api/workflows/abandon-parent/request-cancellation",
+        "/api/workflows/abandon-parent/cancel",
         json!({}),
     )
     .await;

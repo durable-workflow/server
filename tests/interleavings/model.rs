@@ -116,9 +116,8 @@ pub(crate) enum Event {
     Signal { name: &'static str, value: &'static str },
     Update { name: &'static str, value: i64 },
     Query { name: &'static str },
+    /// A cancellation with an hour to clean up.
     Cancel,
-    /// A cooperative cancellation with an hour to clean up.
-    RequestCancellation,
     Terminate,
 }
 
@@ -130,7 +129,6 @@ impl Event {
             Self::Update { name, value } => format!("update:{name}={value}"),
             Self::Query { name } => format!("query:{name}"),
             Self::Cancel => "cancel".into(),
-            Self::RequestCancellation => "request-cancellation".into(),
             Self::Terminate => "terminate".into(),
         }
     }
@@ -1006,12 +1004,11 @@ impl World {
                 &["update_id", "command_id", "update_name", "run_id"],
             ),
             Event::Query { name } => return self.query(index, name).await,
-            Event::Cancel => (format!("{control}/cancel"), json!({"reason": "explorer cancel"}), &["run_id"]),
-            Event::RequestCancellation => {
+            Event::Cancel => {
                 let body = json!({"reason": "explorer cancel", "cleanup_timeout_seconds": 3600});
-                let (status, answer) = self.server.call("POST", &format!("{control}/request-cancellation"), body).await;
+                let (status, answer) = self.server.call("POST", &format!("{control}/cancel"), body).await;
                 if status.is_server_error() {
-                    return Err(fail("cancellation-requested", format!("request-cancellation -> {status}: {}", short(&answer, 400))));
+                    return Err(fail("cancellation-requested", format!("cancel -> {status}: {}", short(&answer, 400))));
                 }
                 self.answers.insert(index, (status, answer));
                 return Ok(());
@@ -1042,18 +1039,16 @@ impl World {
             keys.push(("reason", answer["reason"].clone()));
         }
         let (status_again, or) = match &event {
-            // Cancel and terminate carry no idempotency key: a repeat
-            // finds the run closed and is refused without a new event
-            // (the Laravel contract; the control-plane spec has no
-            // `request_id` for them).
-            Event::Cancel | Event::Terminate => {
+            // Terminate carries no idempotency key: a repeat finds the run
+            // closed and is refused without a new event.
+            Event::Terminate => {
                 keys.push(("outcome", json!("rejected_not_active")));
                 (StatusCode::CONFLICT, &[][..])
             }
             Event::Update { .. } if status == StatusCode::ACCEPTED => (status, &[StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY][..]),
             _ => (status, &[][..]),
         };
-        let closes = matches!(event, Event::Cancel | Event::Terminate) && status.is_success();
+        let closes = matches!(event, Event::Terminate) && status.is_success();
         self.answers.insert(index, (status, answer));
         let receipt = Receipt { path, body, status: status_again, or, keys };
         if closes && !self.closed_now().await {
@@ -2134,27 +2129,19 @@ impl World {
         result
     }
 
-    /// The statuses the events allow: the first accepted cancel or
-    /// terminate decides, otherwise the script completes the run.
+    /// The statuses the events allow. No scenario has a cancel and a terminate.
     fn expected_status(&self) -> Vec<&'static str> {
-        let mut closing: Vec<(&str, i64)> = Vec::new();
-        for (index, (status, answer)) in &self.answers {
+        for (index, (status, _)) in &self.answers {
             let accepted = *status == StatusCode::OK || *status == StatusCode::ACCEPTED;
-            let sequence = answer["command_sequence"].as_i64().unwrap_or(i64::MAX);
             match self.scenario.events[*index as usize] {
                 // A turn leased before the request arrived may still
                 // complete the run.
-                Event::RequestCancellation if accepted => return vec!["cancelled", "completed"],
-                Event::Cancel if accepted => closing.push(("cancelled", sequence)),
-                Event::Terminate if accepted => closing.push(("terminated", sequence)),
+                Event::Cancel if accepted => return vec!["cancelled", "completed"],
+                Event::Terminate if accepted => return vec!["terminated"],
                 _ => {}
             }
         }
-        closing.sort_by_key(|(_, sequence)| *sequence);
-        match closing.first() {
-            Some((status, _)) => vec![if *status == "cancelled" { "cancelled" } else { "terminated" }],
-            None => vec!["completed"],
-        }
+        vec!["completed"]
     }
 
     /// The last exchanges and the run's state, for a failure report.

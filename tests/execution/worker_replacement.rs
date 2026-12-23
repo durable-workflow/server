@@ -603,7 +603,7 @@ async fn either_token_acknowledges_a_cancellation() {
             json!({"start_to_close_timeout":300,"cancellation_policy":"wait_cancellation_completed"})).await;
         old.admit(&task).await;
         let new = Process::register(&app, "worker", true, cooperative).await;
-        let (status, requested) = request(&app, "POST", "/api/workflows/stopped/request-cancellation",
+        let (status, requested) = request(&app, "POST", "/api/workflows/stopped/cancel",
             json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
         let request_id = requested["cancellation_request"]["request_id"].clone();

@@ -348,7 +348,7 @@ impl<'a> HistoryReplay<'a> {
         let (status, req) = request(
             &self.app,
             "POST",
-            &format!("/api/workflows/{}/request-cancellation", self.wf_id),
+            &format!("/api/workflows/{}/cancel", self.wf_id),
             json!({"reason":"formal history","cleanup_timeout_seconds":60}),
         )
         .await;

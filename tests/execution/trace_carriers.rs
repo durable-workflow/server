@@ -147,8 +147,8 @@ async fn caller_trace_context_is_ignored_where_php_admits_it_and_nowhere_else() 
     )
     .await;
     for path in [
-        "/api/workflows/{workflow}/request-cancellation",
-        "/api/workflows/{workflow}/runs/{run}/request-cancellation",
+        "/api/workflows/{workflow}/cancel",
+        "/api/workflows/{workflow}/runs/{run}/cancel",
     ] {
         both(&app, "POST", path, json!({"reason":"trace λ"})).await;
     }
@@ -466,10 +466,10 @@ async fn a_pending_cancellation_gets_its_own_link_on_a_new_lease() {
     assert_eq!(status, StatusCode::OK, "{prior}");
     assert_command_links(&prior, &started["run_id"], &[(&signal["command_id"], SIGNAL_PARENT)]);
 
-    let (status, cancellation) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/request-cancellation"),
+    let (status, cancellation) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/cancel"),
         traced(json!({"reason":"caller requested cleanup","cleanup_timeout_seconds":120}))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{cancellation}");
-    let (status, duplicate) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/runs/{run}/request-cancellation"),
+    let (status, duplicate) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/runs/{run}/cancel"),
         command_carrier(json!({"cleanup_timeout_seconds":60}), "unused", OTHER_PARENT)).await;
     assert_eq!(status, StatusCode::OK, "{duplicate}");
     assert_eq!(duplicate["duplicate"], true);

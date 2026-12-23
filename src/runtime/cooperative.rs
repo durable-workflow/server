@@ -27,6 +27,12 @@ pub(super) const CLAIM_STARTED_AT: &str = "started_at";
 /// deadline (server#1256), so runs cancelled long ago are not read.
 pub(super) const COOPERATIVE_DEADLINES_EXPIRED: &str = "SELECT * FROM workflow_runs WHERE status IN ('pending','running','waiting') AND cancellation_request_command_id IS NOT NULL AND cancellation_deadline_at<=$1 ORDER BY cancellation_deadline_at,id LIMIT 50";
 
+/// `closed_reason` of a cancelled run whose cleanup wasn't finished in time.
+pub(super) const CLEANUP_TIMED_OUT: &str = "cleanup_timed_out";
+
+/// How long a cancelled workflow has for its cleanup when the request doesn't say.
+pub(super) const DEFAULT_CLEANUP_SECONDS: i64 = 600;
+
 pub(super) fn validate_request(body: &Value) -> Result<(Option<String>, i64)> {
     // Fields outside the controller's rules are ignored, as Laravel does.
     let reason = match body.get("reason").filter(|value| !value.is_null()) {
@@ -49,7 +55,7 @@ pub(super) fn validate_request(body: &Value) -> Result<(Option<String>, i64)> {
     let budget = body
         .get("cleanup_timeout_seconds")
         .filter(|value| !value.is_null())
-        .map_or(Some(600), Value::as_i64)
+        .map_or(Some(DEFAULT_CLEANUP_SECONDS), Value::as_i64)
         .filter(|value| (1..=3600).contains(value))
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cleanup_timeout"))?;
     Ok((reason, budget))
@@ -1092,10 +1098,10 @@ where
         } else {
             "unavailable"
         };
-        let reason = if expired {
-            "Cooperative cancellation cleanup deadline expired."
+        let (closed_reason, reason) = if expired {
+            (CLEANUP_TIMED_OUT, "The time for the cleanup was over.")
         } else {
-            "Cooperative cancellation completed."
+            ("cancelled", "Cooperative cancellation completed.")
         };
         if abandoned_tasks.is_empty() {
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE workflow_run_id=$1 AND status IN ('ready','leased')")
@@ -1124,11 +1130,11 @@ where
         Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,'cancelled','cancelled',FALSE,'',$4,'',0,'',$5,$6)")
             .bind(&failure_id).bind(&run_id).bind(&run_id).bind(super::workflow_failures::stored_message(&message).as_ref())
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
-        Self::query("UPDATE workflow_runs SET status='cancelled',closed_reason='cancelled',output=NULL,closed_at=$1,last_progress_at=$2 WHERE id=$3")
-            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
+        Self::query("UPDATE workflow_runs SET status='cancelled',closed_reason=$1,output=NULL,closed_at=$2,last_progress_at=$3 WHERE id=$4")
+            .bind(closed_reason).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
         let terminal = json!({"workflow_command_id":request_id,
             "workflow_instance_id":DB::string(run,"workflow_instance_id")?,"workflow_run_id":run_id,"failure_id":failure_id,
-            "failure_category":"cancelled","closed_reason":"cancelled","exception_type":super::failure_commands::WORKFLOW_CANCELLED,"message":message,"reason":reason,
+            "failure_category":"cancelled","closed_reason":closed_reason,"exception_type":super::failure_commands::WORKFLOW_CANCELLED,"message":message,"reason":reason,
             "cancellation_cleanup":{"request_id":request_id,"outcome":outcome,"cleanup_deadline_at":timestamp(deadline),
                 "delivery_history_event_id":delivery_id,"delivery_sequence":delivery_sequence,"finished_at":timestamp(at)}});
         Self::append_by_command_id(tx, &run_id, "WorkflowCancelled", terminal.clone(), task_id, &request_id).await?;
@@ -1171,18 +1177,19 @@ where
     }
 
     /// `CooperativeCancellationPolicy::resumeUndeliveredRequest`: after a
-    /// cooperative claim completes, an undelivered request gets a workflow
+    /// claim completes, an undelivered request gets a workflow
     /// task when none is open. The new task is reported with the tasks the
-    /// completion created.
+    /// completion created. `run` is the row this transaction read before the
+    /// commands. A run without a request needs no further read.
     pub(super) async fn resume_undelivered_cancellation(
         tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        task: &DB::Row,
+        run: &DB::Row,
         queue: &str,
     ) -> Result<Option<String>> {
-        if !Self::claim_supports_cancellation(task)? {
+        if DB::optional_string(run, "cancellation_request_command_id")?.is_none() {
             return Ok(None);
         }
+        let run_id = &DB::string(run, "id")?;
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
             .bind(run_id)
             .fetch_one(&mut **tx)
@@ -1231,18 +1238,55 @@ where
         trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         let mut tx = self.begin().await?;
+        let answer = self.request_cancellation_in(&mut tx, workflow_id, selected_run, reason, budget, codec, context, trace_parent).await?;
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(answer)
+    }
+
+    /// Whether the run has nothing to clean up: a standalone activity has no
+    /// workflow code, and a run that no worker has ever picked up hasn't done
+    /// anything. A run that continues another one, or was redriven from it,
+    /// can hold what the earlier run did, and an imported run what it did
+    /// elsewhere.
+    pub(super) async fn nothing_to_clean_up(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<bool> {
+        if DB::string(run, "workflow_type")? == super::standalone_activities::HOST_TYPE {
+            return Ok(true);
+        }
+        let run_id = DB::string(run, "id")?;
+        Ok(DB::optional_string(run, "import_source")?.is_none()
+            && !Self::turn_since(tx, &run_id, None).await?
+            && Self::query("SELECT id FROM workflow_links WHERE child_workflow_run_id=$1 AND link_type IN ('continue_as_new','redrive') LIMIT 1")
+                .bind(&run_id).fetch_optional(&mut **tx).await?.is_none())
+    }
+
+    /// [`request_cancellation`](Self::request_cancellation) in the caller's
+    /// transaction, in this store's namespace: also for a schedule's
+    /// `cancel_other` and a cancelled service call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn request_cancellation_in(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        workflow_id: &str,
+        selected_run: Option<&str>,
+        reason: Option<String>,
+        budget: i64,
+        codec: Arc<Semaphore>,
+        context: Option<Value>,
+        trace_parent: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
         let instance = Self::query(
             "SELECT current_run_id FROM workflow_instances WHERE id=$1 AND namespace=$2",
         )
         .bind(workflow_id)
         .bind(self.namespace.as_ref())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, "instance_not_found", "No workflow has this ID."))?;
         let current = DB::string(&instance, "current_run_id")?;
         let run_id = selected_run.unwrap_or(&current);
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
-            .bind(run_id).bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?
+            .bind(run_id).bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
             .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, "run_not_found", "The workflow has no run with this ID."))?;
         if run_id != current {
             return Err(not_requested(StatusCode::CONFLICT, "selected_run_not_current", "The workflow goes on in a later run."));
@@ -1256,7 +1300,7 @@ where
         let run_status = DB::string(&run, "status")?;
         let response = |duplicate: bool, pending: Value| {
             json!({"workflow_id":workflow_id,"run_id":run_id,
-            "accepted":true,"duplicate":duplicate,"run_status":run_status,
+            "accepted":true,"duplicate":duplicate,"outcome":"cancellation_requested","run_status":run_status,
             "cancellation_request":pending})
         };
         // Read the original durable receipt before checking terminal state or
@@ -1266,10 +1310,9 @@ where
             // audited beside the engine's, which it neither replaces nor
             // renews.
             if matches!(run_status.as_str(), "pending" | "running" | "waiting")
-                && Self::active_timeout_cleanup(&mut tx, &run).await?.is_some()
+                && Self::active_timeout_cleanup(tx, &run).await?.is_some()
             {
-                self.audit_timeout_cleanup_request(&mut tx, &run, reason, codec, context, if selected_run.is_some() { "run" } else { "instance" }).await?;
-                tx.commit().await?;
+                self.audit_timeout_cleanup_request(tx, &run, reason, codec, context, if selected_run.is_some() { "run" } else { "instance" }).await?;
             }
             return Ok((StatusCode::OK, response(true, pending)));
         }
@@ -1279,10 +1322,16 @@ where
         ) {
             return Err(not_requested(StatusCode::CONFLICT, "run_not_active", "The workflow is already closed."));
         }
+        if Self::nothing_to_clean_up(tx, &run).await? {
+            let blob = reason.as_ref().map(|reason| encode_command_now(json!({"reason": reason}))).transpose()?;
+            self.close_workflow_in(tx, super::cancellation::TerminalCommand::Cancel, workflow_id, selected_run, reason, blob, context).await?;
+            return Ok((StatusCode::OK, json!({"workflow_id":workflow_id,"run_id":run_id,
+                "accepted":true,"duplicate":false,"outcome":"cancelled","run_status":"cancelled","cancellation_request":null})));
+        }
         // The Server's `NexusCooperativeCancellationPolicy::requestUnavailable`
         // (Server #1746): an open sync service call must be able to carry the
         // request to the target it started.
-        if let Some((status, mut response)) = self.nexus_request_unavailable(&mut tx, &run).await? {
+        if let Some((status, mut response)) = self.nexus_request_unavailable(tx, &run).await? {
             response["message"] = json!(if status == StatusCode::SERVICE_UNAVAILABLE {
                 "The original Nexus target has no eligible live workflow Worker. Retry after its Worker becomes available. No cancellation was accepted."
             } else {
@@ -1290,29 +1339,11 @@ where
             });
             return Err(RuntimeError::Protocol { status, response });
         }
-        let claims = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' AND lease_expires_at>$2 ORDER BY id LIMIT 1001")
-            .bind(run_id).bind(DB::bind_time(now())).fetch_all(&mut *tx).await?;
-        if claims.len() > 1000 {
-            return Err(refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cancellation_inventory_exceeds_budget",
-            ));
-        }
-        for claim in claims {
-            if !Self::claim_supports_cancellation(&claim)? {
-                return Err(RuntimeError::Protocol {
-                    status: StatusCode::CONFLICT,
-                    response: json!({
-                    "reason":"active_claim_cancellation_not_supported","task_id":DB::string(&claim,"id")?,
-                    "workflow_task_attempt":DB::number(&claim,"attempt_count")?}),
-                });
-            }
-        }
         // Parent-child links only: the link between a run and the run it
         // continued as, or was redriven into, propagates no cancellation
         // (Server #2088).
         let links = Self::query("SELECT * FROM workflow_links WHERE link_type='child_workflow' AND (parent_workflow_run_id=$1 OR child_workflow_run_id=$2) ORDER BY id LIMIT 10001")
-            .bind(run_id).bind(run_id).fetch_all(&mut *tx).await?;
+            .bind(run_id).bind(run_id).fetch_all(&mut **tx).await?;
         if links.len() > 10000 {
             return Err(refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1329,7 +1360,7 @@ where
         let mut unsupported_child = false;
         for link in calls.values() {
             if DB::string(link, "parent_workflow_run_id")? == DB::string(link, "child_workflow_run_id")?
-                || Self::child_link_policies(&mut tx, link).await?.is_none()
+                || Self::child_link_policies(tx, link).await?.is_none()
             {
                 unsupported_child = true;
                 break;
@@ -1346,7 +1377,7 @@ where
         let request_id = id();
         let at = now();
         // An opted-in run's hard deadline caps every cleanup budget.
-        let deadline = Self::timeout_cleanup_capped_deadline(&mut tx, &run, at + chrono::Duration::seconds(budget)).await?;
+        let deadline = Self::timeout_cleanup_capped_deadline(tx, &run, at + chrono::Duration::seconds(budget)).await?;
         // The authenticated request's context; a direct call records the
         // legacy administrator.
         let command_context = context.unwrap_or_else(|| json!({"caller":{"type":"server","label":"Standalone Server"},
@@ -1379,19 +1410,19 @@ where
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,requested_workflow_run_id,resolved_workflow_run_id,command_type,target_scope,source,context,status,outcome,workflow_type,workflow_class,payload_codec,payload,command_sequence,accepted_at,applied_at) VALUES ($1,$2,$3,$4,$5,'request_cancellation',$6,'control_plane',$7,'accepted','cancellation_requested',$8,$9,'avro',$10,$11,$12,$13)")
             .bind(&request_id).bind(workflow_id).bind(run_id).bind(selected_run).bind(run_id).bind(target_scope).bind(DB::document(&command_context))
             .bind(DB::string(&run,"workflow_type")?).bind(DB::string(&run,"workflow_class")?).bind(&blob).bind(sequence)
-            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut *tx).await?;
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         if let Some(parent) = trace_parent {
-            Self::retain_command_trace(&mut tx, &request_id, parent).await?;
+            Self::retain_command_trace(tx, &request_id, parent).await?;
         }
         Self::query("UPDATE workflow_runs SET cancellation_request_command_id=$1,cancellation_requested_at=$2,cancellation_deadline_at=$3,last_progress_at=$4,last_command_sequence=$5 WHERE id=$6")
-            .bind(&request_id).bind(DB::bind_time(at)).bind(DB::bind_time(deadline)).bind(DB::bind_time(at)).bind(sequence).bind(run_id).execute(&mut *tx).await?;
+            .bind(&request_id).bind(DB::bind_time(at)).bind(DB::bind_time(deadline)).bind(DB::bind_time(at)).bind(sequence).bind(run_id).execute(&mut **tx).await?;
         let mut payload = json!({"workflow_command_id":request_id,"workflow_instance_id":workflow_id,"workflow_run_id":run_id,
             "command_type":"request_cancellation","cleanup_deadline_at":timestamp(deadline),"cancellation":context});
         if let Some(reason) = reason {
             payload["reason"] = json!(reason);
         }
         Self::append(
-            &mut tx,
+            tx,
             run_id,
             "CooperativeCancellationRequested",
             payload,
@@ -1401,23 +1432,21 @@ where
         .await?;
         // The unshielded scope subtree is requested in the same transaction;
         // the first request leaves a scope-request task when none is open.
-        self.request_scope_descendants(&mut tx, run_id, super::cancellation_scopes::ROOT).await?;
+        self.request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT).await?;
         // An update's task doesn't deliver the request (Server #2063).
-        if !Self::turn_open(&mut tx, run_id).await? {
-            Self::create_task(&mut tx,run_id,&DB::string(&run,"queue")?,"workflow",json!({
+        if !Self::turn_open(tx, run_id).await? {
+            Self::create_task(tx,run_id,&DB::string(&run,"queue")?,"workflow",json!({
                 "resume_source_kind":"cancellation_request","resume_source_id":request_id,"workflow_command_id":request_id})).await?;
         }
         let refreshed = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
             .bind(run_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let mut receipt = response(
             false,
             Self::cancellation_request(&refreshed)?.expect("authored request"),
         );
         receipt["reason"] = Value::Null;
-        tx.commit().await?;
-        self.wake.notify_waiters();
         Ok((StatusCode::ACCEPTED, receipt))
     }
 }

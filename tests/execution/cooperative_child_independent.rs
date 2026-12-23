@@ -29,7 +29,7 @@ async fn request_child(app: &Router, child: &Value, seconds: i64) -> (StatusCode
         app,
         "POST",
         &format!(
-            "/api/workflows/{}/runs/{}/request-cancellation",
+            "/api/workflows/{}/runs/{}/cancel",
             child["workflow_id"].as_str().unwrap(),
             child["run_id"].as_str().unwrap()
         ),
@@ -277,7 +277,7 @@ async fn independent(parent_state: &str, terminal: &str, missing: bool, rollback
         let receipt = request(
             &app,
             "POST",
-            "/api/workflows/abandon-parent/request-cancellation",
+            "/api/workflows/abandon-parent/cancel",
             json!({"reason":"must not replace the parent root","cleanup_timeout_seconds":3600}),
         )
         .await;

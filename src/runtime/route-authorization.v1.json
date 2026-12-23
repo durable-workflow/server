@@ -1438,15 +1438,6 @@
       "lease_proof": "none"
     },
     {
-      "method": "POST",
-      "path": "/api/workflows/{workflow_id}/request-cancellation",
-      "roles": [
-        "operator",
-        "admin"
-      ],
-      "lease_proof": "none"
-    },
-    {
       "method": "GET",
       "path": "/api/workflows/{workflow_id}/runs",
       "roles": [
@@ -1576,15 +1567,6 @@
     {
       "method": "POST",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/repair",
-      "roles": [
-        "operator",
-        "admin"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
-      "path": "/api/workflows/{workflow_id}/runs/{run_id}/request-cancellation",
       "roles": [
         "operator",
         "admin"

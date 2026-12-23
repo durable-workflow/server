@@ -167,14 +167,6 @@ pub fn router(runtime: Runtime) -> Router {
             post(super::workflow_streams::close),
         )
         .route(
-            "/api/workflows/{workflow_id}/request-cancellation",
-            post(request_cancellation_current),
-        )
-        .route(
-            "/api/workflows/{workflow_id}/runs/{run_id}/request-cancellation",
-            post(request_cancellation_run),
-        )
-        .route(
             "/api/workflows/{workflow_id}/runs/{run_id}/cancel",
             post(cancel_run),
         )
@@ -1199,8 +1191,8 @@ fn workflow_route(rest: &str) -> Option<Allowed> {
         [_, "runs", _, "streams", _, "close"] | [_, "message-streams", _, "messages"] => Some(WRITE),
         [_, "signal" | "signal-with-start" | "query" | "update", _]
         | [_, "runs", _, "signal" | "query" | "update", _]
-        | [_, "repair" | "request-cancellation"]
-        | [_, "runs", _, "repair" | "request-cancellation" | "redrive"] => Some(WRITE),
+        | [_, "repair"]
+        | [_, "runs", _, "repair" | "redrive"] => Some(WRITE),
         [_]
         | [_, "cancel" | "terminate" | "archive"]
         | [_, "runs", _]
@@ -1896,31 +1888,44 @@ async fn list_runs(
     Ok(Json(operation().response(runs)))
 }
 
-async fn close(
+/// `POST /api/workflows/{id}/cancel` and its run-targeted route: the workflow
+/// gets the time to clean up (Server #2183).
+async fn cancel(
     runtime: Runtime,
     request: CommandRequest,
-    command: TerminalCommand,
     workflow_id: &str,
     run_id: Option<&str>,
     mut body: Value,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let operation = || match command {
-        TerminalCommand::Cancel => super::control_plane::Operation::Cancel,
-        TerminalCommand::Terminate => super::control_plane::Operation::Terminate,
-    };
-    let name = match command {
-        TerminalCommand::Cancel => {
-            super::observability_context::take(&mut body);
-            "cancel"
-        }
-        TerminalCommand::Terminate => "terminate",
-    };
-    let context = request.context(&body, workflow_id, name, metadata(&[
+    let operation = || super::control_plane::Operation::Cancel;
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
+    let context = request.context(&body, workflow_id, "cancel", metadata(&[
         ("request_id", present(&body, "request_id")),
         ("reason", present(&body, "reason")),
     ]));
     let (status, response) = runtime
-        .close_workflow(command, workflow_id, run_id, body, Some(context))
+        .request_cancellation(workflow_id, run_id, body, Some(context), trace_parent.as_deref())
+        .await
+        .map_err(|error| operation().refusal(error, workflow_id, run_id))?;
+    Ok((status, Json(operation().response(response))))
+}
+
+/// `POST /api/workflows/{id}/terminate` and its run-targeted route: the run
+/// closes at once.
+async fn terminate(
+    runtime: Runtime,
+    request: CommandRequest,
+    workflow_id: &str,
+    run_id: Option<&str>,
+    body: Value,
+) -> Result<(StatusCode, Json<Value>)> {
+    let operation = || super::control_plane::Operation::Terminate;
+    let context = request.context(&body, workflow_id, "terminate", metadata(&[
+        ("request_id", present(&body, "request_id")),
+        ("reason", present(&body, "reason")),
+    ]));
+    let (status, response) = runtime
+        .close_workflow(TerminalCommand::Terminate, workflow_id, run_id, body, Some(context))
         .await
         .map_err(|error| operation().refusal(error, workflow_id, run_id))?;
     Ok((status, Json(operation().response(response))))
@@ -1989,7 +1994,7 @@ async fn cancel_current(
     Path(workflow_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(runtime, request, TerminalCommand::Cancel, &workflow_id, None, body).await
+    cancel(runtime, request, &workflow_id, None, body).await
 }
 
 async fn terminate_current(
@@ -1998,15 +2003,7 @@ async fn terminate_current(
     Path(workflow_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(
-        runtime,
-        request,
-        TerminalCommand::Terminate,
-        &workflow_id,
-        None,
-        body,
-    )
-    .await
+    terminate(runtime, request, &workflow_id, None, body).await
 }
 
 async fn repair_current(
@@ -2084,15 +2081,7 @@ async fn cancel_run(
     Path((workflow_id, run_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(
-        runtime,
-        request,
-        TerminalCommand::Cancel,
-        &workflow_id,
-        Some(&run_id),
-        body,
-    )
-    .await
+    cancel(runtime, request, &workflow_id, Some(&run_id), body).await
 }
 
 async fn terminate_run(
@@ -2101,43 +2090,7 @@ async fn terminate_run(
     Path((workflow_id, run_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(
-        runtime,
-        request,
-        TerminalCommand::Terminate,
-        &workflow_id,
-        Some(&run_id),
-        body,
-    )
-    .await
-}
-
-async fn request_cancellation_current(
-    Extension(runtime): Extension<Runtime>,
-    request: CommandRequest,
-    Path(workflow_id): Path<String>,
-    Json(mut body): Json<Value>,
-) -> Result<(StatusCode, Json<Value>)> {
-    let trace_parent = runtime.take_command_trace_parent(&mut body);
-    let context = request.context(&body, &workflow_id, "request_cancellation", json!({}));
-    let (status, response) = runtime
-        .request_cancellation(&workflow_id, None, body, Some(context), trace_parent.as_deref())
-        .await?;
-    Ok((status, Json(response)))
-}
-
-async fn request_cancellation_run(
-    Extension(runtime): Extension<Runtime>,
-    request: CommandRequest,
-    Path((workflow_id, run_id)): Path<(String, String)>,
-    Json(mut body): Json<Value>,
-) -> Result<(StatusCode, Json<Value>)> {
-    let trace_parent = runtime.take_command_trace_parent(&mut body);
-    let context = request.context(&body, &workflow_id, "request_cancellation", json!({}));
-    let (status, response) = runtime
-        .request_cancellation(&workflow_id, Some(&run_id), body, Some(context), trace_parent.as_deref())
-        .await?;
-    Ok((status, Json(response)))
+    terminate(runtime, request, &workflow_id, Some(&run_id), body).await
 }
 
 async fn signal_current(

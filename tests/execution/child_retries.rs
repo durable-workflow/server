@@ -231,7 +231,7 @@ async fn a_parents_cooperative_cancellation_reaches_a_retried_child() {
         let first = poll(&app, "child-worker", "workflow").await;
         let (status, body) = finish_task(&app, &first, fail(false)).await;
         assert_eq!(status, StatusCode::OK, "{policy}: {body}");
-        let requested = request(&app, "POST", "/api/workflows/cooperative-retried/request-cancellation",
+        let requested = request(&app, "POST", "/api/workflows/cooperative-retried/cancel",
             json!({"reason":"stop the retried child","cleanup_timeout_seconds":30})).await;
         assert_eq!(requested.0, StatusCode::ACCEPTED, "{policy}: {}", requested.1);
         let pending = requested.1["cancellation_request"].clone();

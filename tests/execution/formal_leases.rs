@@ -154,7 +154,7 @@ impl Replay<'_> {
     /// task, deliver the request to the scheduled activity and close the run
     /// cancelled, as a cooperative workflow does.
     async fn cancel_cooperatively(&self) {
-        let (status, requested) = request(&self.app, "POST", "/api/workflows/formal-lease/request-cancellation",
+        let (status, requested) = request(&self.app, "POST", "/api/workflows/formal-lease/cancel",
             json!({"reason":"formal lease scenario","cleanup_timeout_seconds":60})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
         let request_id = requested["cancellation_request"]["request_id"].clone();

@@ -25,7 +25,7 @@ x-durable-workflow-cooperative-cancellation-contract:
   minimum_protocol_version: "1.20"
   worker_capability: cooperative_cancellation
   request:
-    path: /workflows/{workflowId}/request-cancellation
+    path: /workflows/{workflowId}/cancel
     run_remains_active: true
     duplicates: return_original_request_and_deadline
     incompatible_active_claim: reject_without_history_or_command

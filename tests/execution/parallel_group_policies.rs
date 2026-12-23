@@ -976,7 +976,7 @@ async fn cancel_remaining_records_child_request_outcomes_and_suppresses_late_wak
         assert_eq!(started[1]["payload"]["child_workflow_run_id"], abandoned["run_id"]);
         assert_eq!(started[2]["payload"]["child_workflow_run_id"], initiator["run_id"]);
         if existing_root {
-            let response = request(&app, "POST", &format!("/api/workflows/{}/runs/{}/request-cancellation",
+            let response = request(&app, "POST", &format!("/api/workflows/{}/runs/{}/cancel",
                 requested["workflow_id"].as_str().unwrap(), requested["run_id"].as_str().unwrap()),
                 json!({"reason":"independent request","cleanup_timeout_seconds":300})).await;
             assert_eq!(response.0, StatusCode::ACCEPTED, "{}", response.1);
@@ -1266,7 +1266,7 @@ async fn cancel_scope_after_group(member: &str, how: ScopeRequest) {
     let kid = if member == "child" { cooperative_group_poll(&app, "scope-kid", "children", "workflow").await } else { Value::Null };
 
     let cancel_run = async || {
-        let (status, body) = request(&app, "POST", "/api/workflows/scope-after-group/request-cancellation", json!({"cleanup_timeout_seconds": 300})).await;
+        let (status, body) = request(&app, "POST", "/api/workflows/scope-after-group/cancel", json!({"cleanup_timeout_seconds": 300})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{case}: {body}");
     };
     let scope_request = async || {

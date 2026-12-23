@@ -72,7 +72,7 @@ async fn send(app: &Router, workflow: &str, message: &str) {
 }
 
 async fn cancel(app: &Router, workflow: &str) -> Value {
-    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"), json!({"cleanup_timeout_seconds":300})).await;
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"), json!({"cleanup_timeout_seconds":300})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     body["cancellation_request"]["request_id"].clone()
 }
@@ -183,7 +183,7 @@ async fn case(app: &Router, workflow: &str, kind: &'static str, scoped: bool, be
         assert!(!wait.deliver(app, &task).await, "{workflow}: the delivery still waits");
     }
     let (status, body) = match end {
-        "cancelled" => request(app, "POST", &format!("/api/workflows/{}/runs/{}/cancel", started["workflow_id"].as_str().unwrap(),
+        "terminated" => request(app, "POST", &format!("/api/workflows/{}/runs/{}/terminate", started["workflow_id"].as_str().unwrap(),
             started["run_id"].as_str().unwrap()), json!({"reason":"stopped"})).await,
         "completed" => call(app, &started, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await,
         "failed" => call(app, &started, "complete", json!({"commands":[{"type":"fail_workflow","message":"failed"}]})).await,
@@ -229,7 +229,7 @@ async fn a_cancelled_run_cleans_up_when_a_message_arrives_before_its_child_or_ac
         ("update-before", &["update"], &[]), ("signal", &[], &["signal"]), ("update-signal", &[], &["update", "signal"]),
         ("signal-update", &[], &["signal", "update"])];
     let mut lost = Vec::new();
-    for (kind, ends) in [("child", &["completed", "failed", "cancelled"][..]), ("activity", &["stopped"][..])] {
+    for (kind, ends) in [("child", &["completed", "failed", "terminated"][..]), ("activity", &["stopped"][..])] {
         for scoped in [false, true] {
             for (name, before, after) in messages {
                 for end in ends {

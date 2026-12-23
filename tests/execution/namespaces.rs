@@ -906,7 +906,7 @@ async fn named_namespace_commands_like_php() {
 
     let (status, body) = scoped(&app, "gamma", "POST", "/api/workflows/named-commands/repair", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = scoped(&app, "gamma", "POST", "/api/workflows/named-commands/request-cancellation",
+    let (status, body) = scoped(&app, "gamma", "POST", "/api/workflows/named-commands/cancel",
         json!({"reason":"stop"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let history_path = format!("/api/workflows/named-commands/runs/{}/history", started["run_id"].as_str().unwrap());
