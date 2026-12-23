@@ -138,7 +138,7 @@ async fn repair_settles_an_expired_activity_lease_by_its_retry_policy_like_php()
         let started = start(&app, id).await;
         let task = poll(&app, "worker", "workflow").await;
         let command = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![])),
-            "retry_policy":{"max_attempts":attempts}});
+            "retry_policy":{"max_attempts":attempts,"backoff_seconds":[]}});
         assert_eq!(finish_task(&app, &task, json!([command])).await.0, StatusCode::OK, "{id}");
         let leased = poll(&app, "worker", "activity").await;
         assert_eq!(leased["workflow_id"], id, "{leased}");

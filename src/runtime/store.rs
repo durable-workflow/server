@@ -4542,6 +4542,7 @@ where
         let run_id = DB::string(task, "workflow_run_id")?;
         let activity_id = DB::string(activity, "id")?;
         let policy = DB::optional_document_row(activity, "retry_policy")?.unwrap_or(Value::Null);
+        Self::drop_old_attempt(tx, activity, attempt).await?;
         Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=$1 WHERE activity_execution_id=$2 AND status='running'")
             .bind(DB::bind_time(started_at)).bind(&activity_id).execute(&mut **tx).await?;
         Self::query("INSERT INTO activity_attempts(id,activity_execution_id,workflow_run_id,workflow_task_id,attempt_number,status,lease_owner,lease_expires_at,started_at) VALUES ($1,$2,$3,$4,$5,'running',$6,$7,$8)")
@@ -6012,12 +6013,12 @@ where
             let policy = super::activity_failures::retry_policy(command)?;
             let scheduled_at = now();
             let schedule_deadline = super::activity_deadlines::deadline(
-                policy.as_ref().unwrap_or(&Value::Null),
+                &policy,
                 "schedule_to_start_timeout",
                 scheduled_at,
             )?;
             let lifecycle_deadline = super::activity_deadlines::deadline(
-                policy.as_ref().unwrap_or(&Value::Null),
+                &policy,
                 "schedule_to_close_timeout",
                 scheduled_at,
             )?;
@@ -6025,7 +6026,7 @@ where
             // worker session; its snapshot and the scope's members read it
             // from there.
             let mut activity_options = activity_options;
-            self.capture_activity_timeout_fallback(tx, policy.as_ref().unwrap_or(&Value::Null), &mut activity_options).await?;
+            self.capture_activity_timeout_fallback(tx, &policy, &mut activity_options).await?;
             if let Some(policy) = command.get("cancellation_policy").filter(|policy| !policy.is_null()) {
                 activity_options.get_or_insert_with(|| json!({}))["cancellation_policy"] = policy.clone();
             }
@@ -6037,7 +6038,7 @@ where
             // only the original worker claim consumes its first attempt.
             Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_type,activity_class,status,attempt_count,payload_codec,arguments,queue,retry_policy,parallel_group_path,schedule_deadline_at,schedule_to_close_deadline_at,connection,activity_options) VALUES ($1,$2,$3,$4,$5,'pending',0,'avro',$6,$7,$8,$9,$10,$11,$12,$13)")
                 .bind(&activity_id).bind(&run_id).bind(sequence).bind(activity_type).bind(activity_type)
-                .bind(&arguments).bind(&queue).bind(policy.as_ref().map(DB::document))
+                .bind(&arguments).bind(&queue).bind(DB::document(&policy))
                 .bind(DB::optional_document(&metadata["parallel_group_path"]))
                 .bind(DB::optional_time(schedule_deadline)).bind(DB::optional_time(lifecycle_deadline))
                 .bind(connection.as_deref()).bind(activity_options.as_ref().map(DB::document)).execute(&mut **tx).await?;
@@ -7143,6 +7144,12 @@ where
         run_id: &str,
         activity_id: &str,
     ) -> Result<(Value, Value)> {
+        let options = Self::query("SELECT activity_options FROM activity_executions WHERE id=$1")
+            .bind(activity_id).fetch_optional(&mut **tx).await?
+            .map(|row| DB::optional_document_row(&row, "activity_options")).transpose()?.flatten();
+        if let Some(late) = super::activity_attempts::late_heartbeat(options.as_ref()) {
+            return Ok(late);
+        }
         let event = Self::query(DB::ACTIVITY_HEARTBEAT_CHECKPOINT_SQL)
             .bind(run_id)
             .bind(activity_id)
@@ -7340,18 +7347,21 @@ where
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         event_type: &str,
-        payload: Value,
+        mut payload: Value,
         task_id: Option<&str>,
         command_id: Option<&str>,
         recorded_at: Option<DateTime<Utc>>,
         command_snapshot: bool,
     ) -> Result<String> {
+        if Self::record_activity_step(tx, run_id, event_type, &mut payload, task_id, recorded_at.unwrap_or_else(now)).await? {
+            return Ok(id());
+        }
         let sequence = Self::allocate_history_sequence(tx, run_id).await?;
         Self::record_allocated(tx, run_id, sequence, event_type, payload, task_id, command_id, recorded_at, command_snapshot).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn record_allocated(
+    pub(super) async fn record_allocated(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         sequence: i64,

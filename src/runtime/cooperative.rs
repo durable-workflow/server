@@ -62,8 +62,8 @@ pub(super) fn validate_request(body: &Value) -> Result<(Option<String>, i64)> {
 }
 
 /// Why a run can't be cancelled, for a person as well.
-fn not_requested(workflow_id: &str, run_id: &str, reason: &str, message: &str) -> RuntimeError {
-    RuntimeError::Protocol { status: StatusCode::CONFLICT,
+fn not_requested(status: StatusCode, workflow_id: &str, run_id: Option<&str>, reason: &str, message: &str) -> RuntimeError {
+    RuntimeError::Protocol { status,
         response: json!({"workflow_id": workflow_id, "run_id": run_id, "reason": reason, "message": message}) }
 }
 
@@ -1283,14 +1283,14 @@ where
         .bind(self.namespace.as_ref())
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "instance_not_found"))?;
+        .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, workflow_id, None, "instance_not_found", "No workflow has this ID."))?;
         let current = DB::string(&instance, "current_run_id")?;
         let run_id = selected_run.unwrap_or(&current);
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
             .bind(run_id).bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
-            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "run_not_found"))?;
+            .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, workflow_id, Some(run_id), "run_not_found", "The workflow has no run with this ID."))?;
         if run_id != current {
-            return Err(not_requested(workflow_id, run_id, "selected_run_not_current", "The workflow goes on in a later run."));
+            return Err(not_requested(StatusCode::CONFLICT, workflow_id, Some(run_id), "selected_run_not_current", "The workflow goes on in a later run."));
         }
         // A Waterline v1 projection is read-only; its v1 runtime owns execution.
         if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
@@ -1321,7 +1321,7 @@ where
             DB::string(&run, "status")?.as_str(),
             "pending" | "running" | "waiting"
         ) {
-            return Err(not_requested(workflow_id, run_id, "run_not_active", "The workflow is already closed."));
+            return Err(not_requested(StatusCode::CONFLICT, workflow_id, Some(run_id), "run_not_active", "The workflow is already closed."));
         }
         if Self::nothing_to_clean_up(tx, &run).await? {
             let blob = reason.as_ref().map(|reason| encode_command_now(json!({"reason": reason}))).transpose()?;

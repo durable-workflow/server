@@ -4812,7 +4812,10 @@ components:
                 lease_expires_at: { type: string, format: date-time }
                 payload_codec: { type: string, const: avro }
                 arguments: true
-                retry_policy: { type: [object, "null"], additionalProperties: true }
+                retry_policy:
+                  type: [object, "null"]
+                  additionalProperties: true
+                  description: The policy that applies. max_attempts is null for an activity without a limit.
                 deadlines: { type: object, additionalProperties: true }
                 worker_session:
                   $ref: "./worker-sessions-runtime.schema.json#/$defs/workerSessionTaskAffinity"

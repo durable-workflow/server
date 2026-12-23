@@ -390,6 +390,10 @@ where
             if !findings.is_empty() {
                 fields.insert("findings".into(), json!(findings));
             }
+            let retrying = self.failing_activities(tx, &run_id).await?;
+            if !retrying.is_empty() {
+                fields.insert("retrying_activities".into(), json!(retrying));
+            }
         }
         fields.insert("search_attributes".into(), Self::typed_search_attributes(&mut **tx, &run_id).await?);
         let updatable = current && !terminal && {
