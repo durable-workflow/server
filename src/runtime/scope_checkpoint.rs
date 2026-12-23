@@ -347,11 +347,11 @@ store_methods! {
                 return refusal(reason);
             }
         } else if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
-            // Until the delivery, the steps before the wait at which the
-            // workflow sees the cancellation are recorded as a completion
-            // records them (Server #2085). Afterwards only cleanup is.
+            // Until the delivery, a prefix records what a completion does
+            // (Server #2085). Afterwards only cleanup is.
             let admitted = if DB::optional_number(&run, "cancellation_delivery_sequence")?.is_none() {
-                super::store::refused_under_request(commands, false, checkpoint.start_sequence - 1).is_none()
+                Self::carried_cancellation(&task)?
+                    || super::store::refused_under_request(commands, false, checkpoint.start_sequence - 1).is_none()
             } else {
                 Self::root_cleanup_proved(&mut tx, &run, checkpoint.start_sequence).await?
             };

@@ -219,6 +219,16 @@ async fn after_a_root_cancellation_is_delivered_only_cleanup_is_checkpointed() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
+
+    // Requested while the worker runs the task: a checkpoint refuses what a
+    // completion refuses.
+    start(&app, "scope-behind").await;
+    let behind = claim(&app, "scope-worker").await;
+    assert_eq!(request(&app, "POST", "/api/workflows/scope-behind/cancel", json!({})).await.0, StatusCode::ACCEPTED);
+    let child = json!([{"type":"start_child_workflow","workflow_type":"echo","arguments":envelope(Payload::Array(vec![]))}]);
+    let (status, refused) = checkpoint(&app, &behind, json!({"checkpoint_id":"c","start_sequence":1,"commands":child}), "1.20").await;
+    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_requested")), "{refused}");
+
     start(&app, "scope-cancelled").await;
     picked_up(&database).await;
     let response = request(&app, "POST", "/api/workflows/scope-cancelled/cancel",
@@ -226,11 +236,6 @@ async fn after_a_root_cancellation_is_delivered_only_cleanup_is_checkpointed() {
     assert_eq!(response.0, StatusCode::ACCEPTED, "{}", response.1);
     let pending = response.1["cancellation_request"].clone();
     let task = claim(&app, "scope-worker").await;
-
-    // Before the delivery, a checkpoint refuses what a completion refuses.
-    let child = json!([{"type":"start_child_workflow","workflow_type":"echo","arguments":envelope(Payload::Array(vec![]))}]);
-    let (status, refused) = checkpoint(&app, &task, json!({"checkpoint_id":"c","start_sequence":1,"commands":child}), "1.20").await;
-    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_requested")), "{refused}");
 
     // Delivered at sequence 1, a prefix after the boundary is cleanup.
     let delivered = super::cooperative_children::deliver(&app, &task, &pending, 1, "timer").await;

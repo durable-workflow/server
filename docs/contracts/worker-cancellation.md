@@ -33,6 +33,22 @@ the commands up to the last local activity. So the next task has the outcome,
 and the activity doesn't run again. A worker that knows of the request can also
 end the task right behind the activity.
 
+## What a cleanup can do
+
+Everything a workflow can do otherwise: parallel groups, races, child
+workflows, waits for a signal or a condition, scopes. The time for the cleanup
+is the only limit, and the cancellation that started it reaches nothing that it
+starts.
+
+- **When the time is over**, the Server cancels the activities and timers that
+  are still open and closes the run with `cleanup_timed_out`. Every child
+  workflow follows its `parent_close_policy`. Without one it goes on.
+- **`continue_as_new` ends the cleanup.** The run closes as `cancelled` and no
+  new run starts.
+- **An update that arrives during the cleanup isn't handled.** It closes with
+  the run. To let somebody decide something during the cleanup, wait for a
+  signal.
+
 ## Activities
 
 Cancellation changes nothing about where and how an activity runs.

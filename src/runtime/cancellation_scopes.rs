@@ -1939,13 +1939,8 @@ store_methods! {
             }
             return Ok(opened(&scope.event_id, &scope.id, &scope.parent, scope.shield, scope.sequence));
         }
-        // Server #2056: a scope can be the workflow's next step when the run's
-        // cancellation is requested, so it opens until the cancellation is
-        // delivered. Cleanup after the delivery opens none.
         let requested = facts.request_id.is_some();
-        let undeliverable = DB::optional_number(&run, "cancellation_delivery_sequence")?.is_some()
-            || run_context(&events, &facts).and_then(|context| instant(&context["cleanup_deadline_at"])).is_none_or(|deadline| now() >= deadline);
-        if requested && undeliverable
+        if requested && run_context(&events, &facts).and_then(|context| instant(&context["cleanup_deadline_at"])).is_none_or(|deadline| now() >= deadline)
             || [facts.execution_deadline, facts.run_deadline].into_iter().flatten().any(|deadline| now() >= deadline)
         {
             return Err(no("cancellation_scope_run_not_active"));
@@ -1975,8 +1970,10 @@ store_methods! {
         let event_id = Self::append_returning(tx, run_id, "CancellationScopeOpened", payload, Some(task_id), None).await?;
         Self::scope_progress(tx, run_id).await?;
         // The run's request reached every unshielded scope open at the time.
-        // This one takes it now, through a parent that holds it.
-        if requested && !shield && (parent == ROOT || accepted(&events, parent)?.is_some()) {
+        // Until its delivery, this one takes it now, through a parent that
+        // holds it. A scope that the cleanup opens is new work.
+        let undelivered = DB::optional_number(&run, "cancellation_delivery_sequence")?.is_none();
+        if requested && undelivered && !shield && (parent == ROOT || accepted(&events, parent)?.is_some()) {
             Box::pin(self.request_scope(tx, run_id, &scope_id, Some(parent), None)).await?;
         }
         Ok(opened(&event_id, &scope_id, parent, shield, sequence))

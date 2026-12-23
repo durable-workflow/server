@@ -5071,15 +5071,15 @@ where
             let run_id = DB::string(run, "id")?;
             let refused = |reason| if deferred { Err(refuse(StatusCode::CONFLICT, reason)) } else { Ok(()) };
             // The cancellation was requested while the worker ran this task,
-            // and a command of it can't follow the request. The worker has
-            // nothing left to do with the task, so it is delivered again at
-            // once, with the request. A claim that carried the request keeps
-            // its lease: its cleanup would write the same command again.
-            if !deferred
-                && Self::cancellation_request(run)?.is_some()
-                && DB::document_row(task, "payload")?[super::cooperative::CLAIM_KEY]["carried_cancellation"].is_null()
+            // and it starts a step that the cancellation should reach first.
+            // The task is delivered again at once, with the request. A claim
+            // that carried the request may write every step: its cleanup, or
+            // what a shield holds the cancellation back from.
+            if Self::cancellation_request(run)?.is_some()
+                && !Self::carried_cancellation(task)?
                 && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?, Self::authored_sequence(tx, &run_id).await?)
             {
+                refused(reason)?;
                 let kept = self.record_finished_local_activities(tx, run, task, attempt, commands, recorded).await?;
                 return Self::release_behind_request(tx, &run_id, kept.as_ref().unwrap_or(task), attempt, reason).await.map(Some);
             }
@@ -5592,22 +5592,11 @@ where
             }
             Some(turn.ok_or_else(unavailable)?)
         };
-        // The commands a worker may write once the run holds a cancellation
-        // request: cleanup, and the steps that can precede the wait at which
-        // the workflow sees the cancellation (Server #2056). A local activity
-        // ran inside this claim, so its report is fenced like the rest of the
-        // batch: the claim's lease, and `active_run`'s refusal once the
-        // cleanup deadline has passed
-        // (Server #1821). Local activities cannot join a cancellation scope,
-        // so a scope's cleanup records them at the root, as the engine does.
         // A request that wasn't delivered moves along when the run continues
-        // as new (Server #2088).
+        // as new (Server #2088). After that the run is cancelled, so a
+        // continuation ends its cleanup and starts no run.
         let request_moves = Self::request_movable(&mut tx, &run).await?;
-        if Self::cancellation_request(&run)?.is_some()
-            && let Some(reason) = refused_under_request(commands, request_moves, Self::authored_sequence(&mut tx, &run_id).await?)
-        {
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, reason));
-        }
+        let continues = request_moves || Self::cancellation_request(&run)?.is_none();
         // `validateCancellationScopeMembership` in the bridge's completion: a
         // prepared scope admits no new member, and an undelivered preparation
         // reserves its boundary for every command.
@@ -5624,8 +5613,8 @@ where
         Self::validate_update_commands(&mut tx, &run_id, commands).await?;
         Self::every_update_answered(&mut tx, &run_id, commands).await?;
         let continued_build = match commands.iter().find(|command| command["type"] == "continue_as_new") {
-            Some(command) => Some(self.continued_build(&mut tx, &run, command, protocol).await?),
-            None => None,
+            Some(command) if continues => Some(self.continued_build(&mut tx, &run, command, protocol).await?),
+            _ => None,
         };
         // Server #962: a run that captured no update contract at start binds
         // the completing worker's, once, with this accepted completion.
@@ -5680,9 +5669,9 @@ where
                 continue;
             } else if command["type"] == "continue_as_new" {
                 sequence += 1;
-                if (request_moves || Self::cancellation_request(&run)?.is_none())
-                    && Self::waiting_signal(&mut tx, &run_id).await?.is_some()
-                {
+                if !continues {
+                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), Some("A cancelled workflow can't continue as new.")).await?;
+                } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
                     Self::mark_run_waiting(&mut tx, &run_id).await?;
                 } else {
                     let build = continued_build.as_ref().expect("resolved continue-as-new build");
@@ -5704,7 +5693,7 @@ where
                 }
             } else {
                 if Self::cancellation_request(&run)?.is_some() {
-                    Self::finish_root_cancellation(&mut tx, &run, Some(&task)).await?;
+                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), None).await?;
                 } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
                     // A signal arrived after the worker read history: give it
                     // a turn before the close (Server 2.10.0).
@@ -8229,9 +8218,10 @@ fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
     }
 }
 
-/// Why a batch holds a command no worker may write once the run holds a
-/// cancellation request (Server #2056). A completion and a checkpoint before
-/// the delivery accept the same commands (Server #2085).
+/// Why a batch that doesn't know of the run's cancellation can't follow its
+/// request: it starts a step that the cancellation should reach first (Server
+/// #2056). Of a completion and a checkpoint, the same commands follow it
+/// (Server #2085).
 ///
 /// `resolve_condition_wait` is accepted because it starts nothing: it says that
 /// an input ended a wait before the request reached it. A condition that is
@@ -8253,13 +8243,8 @@ pub(super) fn refused_under_request(commands: &[Value], movable: bool, authored:
             )
         )
     };
-    if !commands.iter().enumerate().all(accepted) {
-        Some("cancellation_cleanup_command_not_available")
-    } else if commands.iter().any(|command| command.get("parallel_group_path").is_some()) {
-        Some("development_selection_cancellation_unqualified")
-    } else {
-        None
-    }
+    (!commands.iter().enumerate().all(accepted) || commands.iter().any(|command| command.get("parallel_group_path").is_some()))
+        .then_some("cancellation_requested")
 }
 
 /// PHP's `TERMINAL_TYPES`: the commands that close the run.

@@ -56,9 +56,11 @@ needs worker protocol 1.20 and a claim from a worker that registered
   not yet delivered (Server #2056). Unless it is shielded, or a parent does
   not hold the request, it takes the request at once: `CancellationScopeRequested`
   follows its `CancellationScopeOpened`, and the first wait inside the scope is
-  where the workflow sees the cancellation. After the delivery, or once the
-  cleanup time is over, opening is refused with
-  `cancellation_scope_run_not_active`.
+  where the workflow sees the cancellation. The cleanup can open scopes too
+  (Server #2073). The run's request doesn't reach them, shielded or not: they
+  start open, and the workflow can cancel them with
+  `request_scope_cancellation`. Once the cleanup time is over, opening is
+  refused with `cancellation_scope_run_not_active`.
 - `cancellation-scopes/checkpoint` and `local-activities/checkpoint` record a
   task's earlier steps before a scope opens or a local activity starts. While
   the run's cancellation is requested and not yet delivered, they accept the
@@ -332,9 +334,10 @@ in `continue_as_new`, what counts is whether the workflow has seen the request
 - **Not delivered yet:** the run continues, and the new run takes the request
   along. Its first task already carries `cancellation_request`. This is also so
   when the task that continues the run carried the request itself.
-- **Delivered:** only cleanup is left, so `continue_as_new` is refused with
-  `422 cancellation_cleanup_command_not_available`. The cleanup belongs to the
-  run that received the cancellation.
+- **Delivered:** only cleanup is left, so `continue_as_new` ends it. The run
+  closes as `cancelled`, no new run starts, and the message in
+  `WorkflowCancelled` says that a cancelled workflow can't continue as new
+  (Server #2073).
 
 The new run has a request of its own with a new `request_id`. It keeps the
 `root_request_id` and the `cleanup_deadline_at` of the first request, and its

@@ -839,27 +839,25 @@ workflow keeps running. Recorded local activities stay refused. A child
 receives a `cancellation-context/v1`; Native does not send v2. See the
 [cancellation scope execution contract](contracts/cancellation-scope-execution.md).
 
-While a run holds a cooperative cancellation request, a workflow task
-completion may carry only these commands: `schedule_activity`,
-`start_timer`, `record_local_activity`, `record_side_effect`,
-`record_version_marker`, `upsert_memo`, `upsert_search_attributes`,
-`signal_external_workflow`, `resolve_condition_wait`, `complete_workflow` and
-`fail_workflow`. They are accepted both before the cancellation is delivered
-and during cleanup, because a workflow can take such a step before the wait at
-which it sees the cancellation. `open_condition_wait` is accepted if the next
-command resolves that wait: the condition was already true, so nothing waits.
-Any other command is refused with
-`422 cancellation_cleanup_command_not_available`, and nothing is recorded.
-If the cancellation was requested while the worker ran the task, the refusal
-also ends that claim: the answer is `409 task_not_leased` with the reason in
-`refused_reason`, and the task is offered again at once with the cancellation.
-The worker drops the task and reports no failure for it.
+Once a run's cancellation is delivered, its cleanup may write every command.
+The time for the cleanup is the only limit. `continue_as_new` closes the run as
+`cancelled` and starts no new run. See
+[cancellation in a worker](contracts/worker-cancellation.md).
+
+The cancellation can also be requested while a worker runs a task without
+knowing of it. If the task then ends in a step that the cancellation should
+reach first, such as a parallel group, a child workflow or a wait that stays
+open, that claim ends. The answer is `409 task_not_leased` with
+`refused_reason: "cancellation_requested"`, and the task is offered again at
+once with the cancellation. The worker drops the task and reports no failure
+for it. A worker whose task carried the request can write such a step also
+before the delivery, for example inside a shielded scope.
 `complete_update` and `fail_update` stay allowed: a task answers every update it
 applied, also beside a cancellation. An update that arrives after the workflow
 was given its cancellation isn't delivered any more and closes with the run.
-A workflow can also open a cancellation scope until the cancellation is
-delivered. The scope takes the run's request at once unless it is shielded,
-so the workflow sees the cancellation at the first wait inside the scope.
+A scope that opens before the delivery takes the run's request at once unless
+it is shielded, so the workflow sees the cancellation at the first wait inside
+the scope. A scope that the cleanup opens starts open.
 Once the request's cleanup deadline has passed, every completion is refused.
 A local activity cannot join a scope, so a scope's shielded cleanup records it
 outside the scope, at the run's next authored sequence.

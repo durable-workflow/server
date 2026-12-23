@@ -817,7 +817,7 @@ store_methods! {
                     Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?
                 }
             };
-            Self::finish_root_cancellation(&mut tx, &run, Some(&control)).await?;
+            Self::finish_root_cancellation(&mut tx, &run, Some(&control), None).await?;
             tx.summary_changed(run_id);
             tx.commit().await?;
             return Ok((false, true));

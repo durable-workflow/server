@@ -1,0 +1,233 @@
+//! Server #2073: once a run's cancellation is delivered, its cleanup may take
+//! every step. The time for the cleanup is the only limit.
+use super::steps_before_cancellation::{call, cancel, clean, closes_cancelled, completes, condition, delivers, finish_clean, in_group_at, opens, payloads, worker};
+use super::*;
+
+const PROTOCOL: &str = "1.20";
+
+async fn other_worker(app: &Router) {
+    let registered = request_protocol(app, "POST", "/api/worker/register",
+        json!({"worker_id":"other-worker","task_queue":"test","runtime":"go","supported_workflow_types":["echo"],"supported_activity_types":[],
+            "capabilities":["cooperative_cancellation"],
+            "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}}), PROTOCOL).await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+}
+
+/// The next workflow task, for the worker that has cleaned up so far or for
+/// one that replaces it.
+#[track_caller]
+fn next(app: &Router, replaced: bool) -> impl Future<Output = Value> {
+    let from = std::panic::Location::caller();
+    async move {
+        for _ in 0..200 {
+            let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
+                json!({"worker_id":if replaced { "other-worker" } else { "cleanup-worker" },"task_queue":"test","timeout_seconds":0}), PROTOCOL).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if body["task"].is_object() {
+                return body["task"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("no workflow task is ready at {from}");
+    }
+}
+
+async fn closed(app: &Router, workflow: &str) -> Value {
+    let mut seen = Value::Null;
+    for _ in 0..200 {
+        seen = request(app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await.1;
+        if seen["status"] == "cancelled" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    seen
+}
+
+/// A cancelled run whose cleanup starts at sequence 2, with its claimed task.
+async fn cleaning(app: &Router, database: &TestDatabase, workflow: &str) -> (Value, Value) {
+    let run = start(app, workflow).await["run_id"].clone();
+    completes(app, &next(app, false).await, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+    let request_id = cancel(app, database, workflow).await;
+    let task = next(app, false).await;
+    delivers(app, &task, &request_id, 1).await;
+    (run, task)
+}
+
+fn child(policy: Option<&str>) -> Value {
+    let mut command = json!({"type":"start_child_workflow","workflow_type":"echo","queue":"test","arguments":envelope(Payload::Array(vec![]))});
+    if let Some(policy) = policy {
+        command["parent_close_policy"] = json!(policy);
+    }
+    command
+}
+
+async fn signals(app: &Router, workflow: &str) {
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/signal/go"), json!({"input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn a_cleanup_can_take_every_step_also_with_another_worker() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    other_worker(&app).await;
+    let timer = json!({"type":"start_timer","delay_seconds":3600});
+    let limited = |mut wait: Value| {
+        wait["timeout_seconds"] = json!(1);
+        wait
+    };
+    let steps = [
+        ("group", json!([in_group_at(2, clean(), 0, false), in_group_at(2, clean(), 1, false)]), "ActivityCompleted"),
+        ("selection", json!([in_group_at(2, clean(), 0, true), in_group_at(2, timer, 1, true)]), "ActivityCompleted"),
+        ("child", json!([child(Some("request_cancellation"))]), "ChildRunCompleted"),
+        ("signal", json!([{"type":"open_signal_wait","signal_name":"go"}]), "SignalApplied"),
+        ("condition", json!([condition()]), "SignalApplied"),
+        ("limited-condition", json!([limited(condition())]), "TimerFired"),
+        ("limited-signal", json!([limited(json!({"type":"open_signal_wait","signal_name":"go"}))]), "TimerFired"),
+    ];
+    for (name, commands, outcome) in steps {
+        for replaced in [false, true] {
+            let workflow = format!("cleanup-{name}-{replaced}");
+            let (run, task) = cleaning(&app, &database, &workflow).await;
+            completes(&app, &task, commands.clone()).await;
+            match name {
+                "group" => {
+                    finish_clean(&app).await;
+                    finish_clean(&app).await;
+                }
+                "selection" => finish_clean(&app).await,
+                "child" => {
+                    let task = next(&app, false).await;
+                    assert_ne!(task["run_id"], run, "{workflow}: {task}");
+                    assert_eq!(task["cancellation_request"], Value::Null, "{workflow}: the child is new work: {task}");
+                    completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
+                }
+                "signal" | "condition" => signals(&app, &workflow).await,
+                _ => {}
+            }
+            println!("{workflow}");
+            let task = next(&app, replaced).await;
+            assert_eq!(task["run_id"], run, "{workflow}: {task}");
+            assert!(task["cancellation_request"]["delivered_at"].is_string(), "{workflow}: {task}");
+            let history = run_history(&app, &json!(workflow), &run).await;
+            assert!(!payloads(&history, outcome).is_empty(), "{workflow}: {history}");
+            if name == "condition" {
+                completes(&app, &task, json!([{"type":"resolve_condition_wait","sequence":2}, clean()])).await;
+                finish_clean(&app).await;
+                closes_cancelled(&app, &next(&app, replaced).await).await;
+            } else {
+                closes_cancelled(&app, &task).await;
+            }
+            let history = run_history(&app, &json!(workflow), &run).await;
+            let closed = payloads(&history, "WorkflowCancelled");
+            assert_eq!(closed[0]["cancellation_cleanup"]["outcome"], "completed", "{workflow}: {history}");
+            assert_eq!(payloads(&history, "CooperativeCancellationDelivered").len(), 1, "{workflow}: {history}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// The run's cancellation is delivered already, so it doesn't reach a scope
+// that the cleanup opens. The workflow can cancel that scope and so give up on
+// a slow step.
+#[tokio::test]
+async fn a_cleanup_can_open_a_scope_and_cancel_it() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    other_worker(&app).await;
+    for shield in [false, true] {
+        for replaced in [false, true] {
+            let workflow = format!("scope-{shield}-{replaced}");
+            let (run, task) = cleaning(&app, &database, &workflow).await;
+            let scope = opens(&app, &task, 2, "root", shield).await;
+            let mut slow = clean();
+            slow["cancellation_scope_id"] = json!(scope);
+            completes(&app, &task, json!([slow])).await;
+            assert!(payloads(&run_history(&app, &json!(workflow), &run).await, "CancellationScopeRequested").is_empty(), "{workflow}: the scope starts open");
+            finish_clean(&app).await;
+            let task = next(&app, replaced).await;
+            slow["queue"] = json!("unpolled");
+            completes(&app, &task, json!([slow, {"type":"request_scope_cancellation","scope_id":scope,"reason":"too slow"}])).await;
+            let task = next(&app, replaced).await;
+            let history = run_history(&app, &json!(workflow), &run).await;
+            let request_id = payloads(&history, "CancellationScopeRequested")[0]["request_id"].clone();
+            for route in ["prepare", "deliver"] {
+                let (status, body) = call(&app, &task, &format!("cancellation-scopes/{route}"),
+                    json!({"scope_id":scope,"request_id":request_id,"sequence":4,"call_kind":"activity"})).await;
+                assert_eq!(status, StatusCode::OK, "{workflow}, {route}: {body}");
+            }
+            completes(&app, &task, json!([clean()])).await;
+            finish_clean(&app).await;
+            closes_cancelled(&app, &next(&app, replaced).await).await;
+            let history = run_history(&app, &json!(workflow), &run).await;
+            assert_eq!(payloads(&history, "CancellationScopeDelivered").len(), 1, "{workflow}: {history}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn the_deadline_ends_whatever_a_cleanup_left_open() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let timer = json!({"type":"start_timer","delay_seconds":3600});
+    let steps = [
+        ("group", json!([in_group_at(2, clean(), 0, false), in_group_at(2, timer.clone(), 1, false)])),
+        ("selection", json!([in_group_at(2, clean(), 0, true), in_group_at(2, timer, 1, true)])),
+        ("child-terminate", json!([child(Some("terminate"))])),
+        ("child-request_cancellation", json!([child(Some("request_cancellation"))])),
+        ("child-default", json!([child(None)])),
+        ("child-abandon", json!([child(Some("abandon"))])),
+        ("condition", json!([condition()])),
+        ("signal", json!([{"type":"open_signal_wait","signal_name":"go"}])),
+        ("scope", Value::Null),
+    ];
+    for (name, commands) in steps {
+        let workflow = format!("over-{name}");
+        let (run, task) = cleaning(&app, &database, &workflow).await;
+        if name == "scope" {
+            let scope = opens(&app, &task, 2, "root", false).await;
+            let mut step = clean();
+            step["cancellation_scope_id"] = json!(scope);
+            completes(&app, &task, json!([step])).await;
+        } else {
+            completes(&app, &task, commands).await;
+        }
+        database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET cancellation_deadline_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+            run.as_str().unwrap()))).await;
+        let closed = closed(&app, &workflow).await;
+        assert_eq!((&closed["status"], &closed["closed_reason"]), (&json!("cancelled"), &json!("cleanup_timed_out")), "{workflow}: {closed}");
+        let history = run_history(&app, &json!(workflow), &run).await;
+        assert_eq!(payloads(&history, "WorkflowCancelled")[0]["cancellation_cleanup"]["outcome"], "deadline_expired", "{workflow}: {history}");
+        if let Some(policy) = name.strip_prefix("child-") {
+            let started = payloads(&history, "ChildRunStarted");
+            let id = started[0]["child_workflow_instance_id"].as_str().unwrap();
+            let (_, child) = request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null).await;
+            // No worker had the child yet, so its cancellation ends it at once.
+            // Without a policy, it goes on.
+            let expected: &[&str] = match policy {
+                "terminate" => &["terminated"],
+                "request_cancellation" => &["cancelled"],
+                _ => &["pending", "running", "waiting"],
+            };
+            assert!(expected.contains(&child["status"].as_str().unwrap()), "{workflow}: {child}");
+            if matches!(policy, "abandon" | "default") {
+                request(&app, "POST", &format!("/api/workflows/{id}/terminate"), json!({})).await;
+            }
+        }
+        assert_eq!(cooperative_poll(&app, "activity").await, Value::Null, "{workflow}: no step is left");
+        let (status, late) = call(&app, &task, "complete", json!({"commands":[clean()]})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{workflow}: {late}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
