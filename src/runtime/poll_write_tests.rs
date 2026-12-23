@@ -540,6 +540,10 @@ store_methods! {
         let run = self.start(json!({"workflow_id":"projection-bytes","workflow_type":"projection",
             "task_queue":"projection","input":{"codec":"avro","blob":input}}), BTreeMap::new(), None, None).await.unwrap();
         let run_id = run["run_id"].as_str().unwrap();
+        // A plain read on MySQL and MariaDB doesn't see a row that the projector
+        // commits after this test's transaction began, when the test then writes
+        // the same values (Server #2146). So let the projector finish first.
+        self.run_summary_settled(run_id).await;
         // Keep the task's transport state far from a live clock boundary.
         Self::query("UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00' WHERE workflow_run_id=$1")
             .bind(run_id).execute(&self.pool).await.unwrap();
