@@ -97,6 +97,8 @@ mod external_storage_binding;
 mod external_resolution;
 mod follow_up_census;
 mod arrivals;
+#[cfg(test)]
+mod arrivals_tests;
 mod external_signals;
 mod signal_payloads;
 mod signal_with_start;

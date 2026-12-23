@@ -21,14 +21,14 @@ use serde_json::{Value, json};
 
 /// The most messages that one task applies. The rest waits for the next task,
 /// so that a flood doesn't hold the transition lock for long.
-const MESSAGES_PER_TASK: usize = 1000;
+const MESSAGES_PER_TASK: usize = if cfg!(test) { 5 } else { 1000 };
 const SIGNALS: &str = "SELECT s.id,s.workflow_command_id,s.signal_name,s.signal_wait_id,s.command_sequence,s.received_at,c.message_sequence FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.workflow_run_id=$1 AND s.status='received' AND s.closed_at IS NULL ORDER BY CASE WHEN s.command_sequence IS NULL THEN 1 ELSE 0 END,s.command_sequence,s.received_at,s.id";
-const UPDATES: &str = "SELECT u.id,u.workflow_command_id,u.update_name,u.arguments,u.command_sequence,u.accepted_at,u.applied_at,c.message_sequence FROM workflow_updates u JOIN workflow_commands c ON c.id=u.workflow_command_id AND c.workflow_instance_id=u.workflow_instance_id WHERE u.workflow_run_id=$1 AND u.status='accepted' ORDER BY CASE WHEN u.command_sequence IS NULL THEN 1 ELSE 0 END,u.command_sequence,u.accepted_at,u.id";
+const UPDATES: &str = "SELECT u.id,u.workflow_command_id,u.update_name,u.command_sequence,u.accepted_at,u.applied_at,c.message_sequence FROM workflow_updates u JOIN workflow_commands c ON c.id=u.workflow_command_id AND c.workflow_instance_id=u.workflow_instance_id WHERE u.workflow_run_id=$1 AND u.status='accepted' ORDER BY CASE WHEN u.command_sequence IS NULL THEN 1 ELSE 0 END,u.command_sequence,u.accepted_at,u.id";
 
 enum Kind {
     Signal { wait_id: Option<String> },
     /// `applied`: a task applied it, and its answer is still to come.
-    Update { arguments: String, applied: bool },
+    Update { applied: bool },
 }
 
 pub(super) struct Message {
@@ -37,8 +37,8 @@ pub(super) struct Message {
     pub(super) arrived_at: Option<DateTime<Utc>>,
     command_id: String,
     command_sequence: Option<i64>,
-    /// Its place in the instance's message stream.
-    position: i64,
+    /// Its place in the instance's message stream. An import may lack it.
+    position: Option<i64>,
     kind: Kind,
 }
 
@@ -67,7 +67,7 @@ store_methods! {
             messages.push(Self::message(&row, "signal_name", "received_at", kind)?);
         }
         for row in Self::query(UPDATES).bind(run_id).fetch_all(&mut **tx).await? {
-            let kind = Kind::Update { arguments: DB::string(&row, "arguments")?, applied: DB::optional_instant(&row, "applied_at")?.is_some() };
+            let kind = Kind::Update { applied: DB::optional_instant(&row, "applied_at")?.is_some() };
             messages.push(Self::message(&row, "update_name", "accepted_at", kind)?);
         }
         messages.sort_by(|a, b| {
@@ -84,7 +84,7 @@ store_methods! {
             arrived_at: DB::optional_instant(row, arrived_at)?,
             command_id: DB::string(row, "workflow_command_id")?,
             command_sequence: DB::optional_number(row, "command_sequence")?,
-            position: DB::number(row, "message_sequence")?,
+            position: DB::optional_number(row, "message_sequence")?,
             kind,
         })
     }
@@ -202,7 +202,7 @@ store_methods! {
         let held = messages.iter().any(|message| matches!(message.kind, Kind::Update { applied: false, .. }))
             && Self::updates_held(tx, &run_id).await?;
         let task_id = DB::string(task, "id")?;
-        let (mut takes, mut step) = (None, None);
+        let (mut takes, mut limit, mut step) = (None, None, None);
         let (mut events, mut position) = (Vec::new(), None);
         for message in messages {
             match &message.kind {
@@ -210,17 +210,20 @@ store_methods! {
                 Kind::Update { .. } if held => continue,
                 _ => {}
             }
-            if let Some(arrived_at) = message.arrived_at
-                && !Self::due_timers(tx, &run_id, arrived_at).await?.is_empty()
-            {
+            if limit.is_none() {
+                limit = Some(Self::due_timers(tx, &run_id, now()).await?.first().map(|timer| DB::instant(timer, "fire_at")).transpose()?);
+            }
+            // The earliest time limit that something still has to decide.
+            if limit.flatten().is_some_and(|limit| message.arrived_at.is_some_and(|arrived_at| limit <= arrived_at)) {
                 break;
             }
             if events.len() == MESSAGES_PER_TASK {
                 break;
             }
             let event = match &message.kind {
-                Kind::Update { arguments, .. } => {
-                    if !Self::update_worker_supported(worker, &workflow_type, &message.name, super::updates::protected_update_arguments(arguments))? {
+                Kind::Update { .. } => {
+                    let arguments = Self::update_arguments(&mut **tx, &message.id).await?;
+                    if !Self::update_worker_supported(worker, &workflow_type, &message.name, super::updates::protected_update_arguments(&arguments))? {
                         break;
                     }
                     let sequence = match step {
@@ -228,7 +231,7 @@ store_methods! {
                         None => Self::authored_sequence(tx, &run_id).await? + 1,
                     };
                     step = Some(sequence);
-                    Self::apply_update(tx, run, &task_id, &message, arguments, sequence).await?
+                    Self::apply_update(tx, run, &task_id, &message, &arguments, sequence).await?
                 }
                 Kind::Signal { wait_id } => {
                     if takes.is_none() {
@@ -244,12 +247,13 @@ store_methods! {
                     if wait.is_some() {
                         // That wait has ended, and maybe others of its race.
                         takes = None;
+                        limit = None;
                     }
                     event
                 }
             };
             events.push(event);
-            position = position.max(Some(message.position));
+            position = position.max(message.position);
         }
         if let Some(position) = position {
             Self::advance_message_cursor(tx, run, &task_id, position).await?;
@@ -338,18 +342,26 @@ store_methods! {
         Ok(closed)
     }
 
+    /// They can be large, so only what applies or delivers an update reads them.
+    async fn update_arguments(connection: &mut DB::Connection, update_id: &str) -> Result<String> {
+        let row = Self::query("SELECT arguments FROM workflow_updates WHERE id=$1").bind(update_id).fetch_one(connection).await?;
+        DB::string(&row, "arguments")
+    }
+
     /// Whether the worker has a handler for every update that the run has
     /// applied and not answered, and for `own`, the one the task was made for.
     pub(super) async fn answers_updates(
         connection: &mut DB::Connection, worker: &DB::Row, run_id: &str, workflow_type: &str, own: Option<&str>,
     ) -> Result<bool> {
-        for row in Self::query("SELECT id,update_name,arguments,applied_at FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'")
-            .bind(run_id).fetch_all(connection).await?
+        for row in Self::query("SELECT id,update_name,applied_at FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted'")
+            .bind(run_id).fetch_all(&mut *connection).await?
         {
-            if (own == Some(DB::string(&row, "id")?.as_str()) || DB::optional_instant(&row, "applied_at")?.is_some())
-                && !Self::update_worker_supported(worker, workflow_type, &DB::string(&row, "update_name")?,
-                    super::updates::protected_update_arguments(&DB::string(&row, "arguments")?))?
-            {
+            let id = DB::string(&row, "id")?;
+            if own != Some(id.as_str()) && DB::optional_instant(&row, "applied_at")?.is_none() {
+                continue;
+            }
+            let protected = super::updates::protected_update_arguments(&Self::update_arguments(&mut *connection, &id).await?);
+            if !Self::update_worker_supported(worker, workflow_type, &DB::string(&row, "update_name")?, protected)? {
                 return Ok(false);
             }
         }

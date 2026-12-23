@@ -419,8 +419,11 @@ where
         // The run has consumed the messages that its copied steps took.
         let mut position = 0;
         for event in reused.iter().flat_map(|step| &step.lifecycle).filter(|event| event.kind == "SignalApplied") {
-            position = position.max(Self::scalar("SELECT COALESCE(MAX(message_sequence),0) FROM workflow_commands WHERE id=$1")
-                .bind(event.payload["workflow_command_id"].as_str()).fetch_one(&mut **tx).await?);
+            if let Some(command) = Self::query("SELECT message_sequence FROM workflow_commands WHERE id=$1")
+                .bind(event.payload["workflow_command_id"].as_str()).fetch_optional(&mut **tx).await?
+            {
+                position = position.max(DB::optional_number(&command, "message_sequence")?.unwrap_or(0));
+            }
         }
         if position > 0 {
             Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
