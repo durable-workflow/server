@@ -46,7 +46,8 @@ reports the task as failed with the type `WorkflowTaskWaitingForHistory`. The
 Server then closes the task, and the run waits.
 
 A condition that is true when the workflow reaches it is opened and named in the
-same completion. Its wait gets no timer.
+same completion, directly after each other. Its wait gets no timer. It waits for
+nothing, so the Server also records it while the run holds a cancellation request.
 
 If a member of a race is decided when the race begins, it wins at once and
 nothing else starts: the worker opens and names only that condition, without the
