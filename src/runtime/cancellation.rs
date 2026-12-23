@@ -76,6 +76,18 @@ impl TerminalCommand {
     }
 }
 
+/// What a closed run says: how it ended, and the reason the caller gave.
+pub(super) fn closed_message(closed_as: &str, reason: Option<&str>) -> Result<String> {
+    let message = match reason {
+        Some(reason) => format!("Workflow {closed_as}: {reason}"),
+        None => format!("Workflow {closed_as}."),
+    };
+    // Corrected PHP stores the entire diagnostic as one JSON string
+    // literal when NUL would truncate or invalidate a SQL text value.
+    // Keep the original reason in history and ordinary messages unchanged.
+    Ok(if message.contains('\0') { serde_json::to_string(&message)? } else { message })
+}
+
 pub(super) async fn prepare_reason(
     body: &Value,
     semaphore: Arc<Semaphore>,
@@ -352,18 +364,7 @@ where
         }
         let failure_id = id();
         let closed_as = command.closed();
-        let message = reason.as_ref().map_or_else(
-            || format!("Workflow {closed_as}."),
-            |reason| format!("Workflow {closed_as}: {reason}"),
-        );
-        // Corrected PHP stores the entire diagnostic as one JSON string
-        // literal when NUL would truncate or invalidate a SQL text value.
-        // Keep the original reason in history and ordinary messages unchanged.
-        let message = if message.contains('\0') {
-            serde_json::to_string(&message)?
-        } else {
-            message
-        };
+        let message = closed_message(closed_as, reason)?;
         Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,$4,$5,FALSE,'',$6,'',0,'',$7,$8)")
             .bind(&failure_id).bind(&run_id).bind(&run_id).bind(closed_as).bind(closed_as).bind(super::workflow_failures::stored_message(&message).as_ref())
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;

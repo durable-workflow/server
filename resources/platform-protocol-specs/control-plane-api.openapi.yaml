@@ -493,6 +493,8 @@ paths:
         next_step.
         An open run that was asked to stop has cancellation_request, whose
         cleanup_deadline_at is the time at which it closes at the latest.
+        A cancelled or terminated run has the reason given for that in
+        stop_reason.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -777,6 +779,8 @@ paths:
         next_step.
         An open run that was asked to stop has cancellation_request, whose
         cleanup_deadline_at is the time at which it closes at the latest.
+        A cancelled or terminated run has the reason given for that in
+        stop_reason.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"

@@ -2530,7 +2530,7 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
             if terminate {
                 "Workflow terminated: direct child termination λ"
             } else if asked {
-                "Workflow cancelled: The time for the cleanup was over."
+                "Workflow cancelled: direct child cancellation λ (The time for the cleanup was over.)"
             } else {
                 "Workflow cancelled: direct child cancellation λ"
             }
