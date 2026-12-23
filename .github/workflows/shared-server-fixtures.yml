@@ -49,7 +49,6 @@ on:
       - tests/*.rs
       - tests/execution/**
       - tests/Fixtures/ActivityMetadataProjection/**
-      - tests/Fixtures/AuthConfiguration/static-credentials-v1.json
       - tests/Fixtures/Codec/**
       - tests/Fixtures/CodecRegression/**
       - tests/Fixtures/CommandIntent/**

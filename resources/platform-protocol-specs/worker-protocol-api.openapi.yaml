@@ -2809,12 +2809,11 @@ components:
           uniqueItems: true
           items: { type: string }
           description: >-
-            Worker capability names. A workflow task that delivers an accepted
-            update (workflow_update_id set) is leased only to a registration
-            that lists workflow_updates and declares the update name under
-            workflow_command_contracts[workflow_type].updates, as PHP's
-            WorkflowUpdateDeliveryEligibility required. Without it the update
-            stays accepted and its task waits for an eligible worker.
+            Worker capability names. A task applies an accepted update only if
+            the registration that claims it lists workflow_updates and declares
+            the update name under
+            workflow_command_contracts[workflow_type].updates. Without it the
+            update stays accepted and waits for an eligible worker.
         capability_manifest:
           $ref: "#/components/schemas/WorkerRegistrationCapabilityManifest"
     WorkerWorkflowCommandDeclaration:
@@ -3300,8 +3299,7 @@ components:
         workflow_wait_kind to workflow_sequence, tell the worker what woke the
         task.
         A leased task carries every resume context field, null when it does
-        not apply, as PHP's workflowTaskResumeContext did; a worker should
-        still treat a missing field as null. Native adds timer_kind when it
+        not apply; a worker should still treat a missing field as null. Native adds timer_kind when it
         applies.
       properties:
         observability_context:
@@ -3342,9 +3340,7 @@ components:
           enum: [cold_replay, sticky_hit_expected, forced_cold_replay, null]
           description: >-
             Authoritative mode for the current lease. A warm hint requires a valid
-            local prefix. PHP SDKs before 2.2.0 receive null to preserve full replay
-            because their sticky fallback rejects a valid StartAccepted prefix.
-            History, pagination, affinity routing and lease identity are unchanged.
+            local prefix. History, pagination, affinity routing and lease identity are unchanged.
           x-durable-workflow-minimum-protocol-version: "1.18"
         history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
         workflow_wait_kind:
@@ -4806,7 +4802,7 @@ components:
           description: Original scope, request and committed delivery references for a shielded scoped start_timer or prepared local cleanup operation. The installed runtime derives immutable deadline authority from canonical history. A timer at or beyond the remaining authority ceiling is refused. This unfrozen candidate field never grants a new cleanup budget.
         parent_close_policy:
           type: [string, "null"]
-          description: Child parent-close policy. request_cancel retains legacy terminal cancellation. request_cancellation requests cooperative cleanup under protocol 1.20 and the original shared budget.
+          description: Child parent-close policy. request_cancel cancels the child at once. request_cancellation requests cooperative cleanup within the original shared budget.
         cancellation_policy:
           type: [string, "null"]
           enum: [try_cancel, wait_cancellation_completed, abandon, null]
