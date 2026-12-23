@@ -306,11 +306,11 @@ async fn a_result_that_comes_too_late_is_the_stop_the_run_waits_for() {
         assert!(resumed.is_object(), "the refused result wakes the run");
         let (status, delivered) = deliver(&app, &resumed, &request_id).await;
         assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
-        // The workflow cleans up, and then the run ends.
+        // The workflow cleans up, and then the run ends as cancelled.
         assert_eq!(finish_task(&app, &resumed, json!([{"type":"start_timer","delay_seconds":0}])).await.0, StatusCode::OK);
         let cleaned = cooperative_poll(&app, "workflow").await;
         let (status, body) = finish_task(&app, &cleaned, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
-        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("cancelled")), "{body}");
         assert_eq!(cooperative_poll(&app, "workflow").await, Value::Null, "one task per stop");
     }
     runtime.close().await;

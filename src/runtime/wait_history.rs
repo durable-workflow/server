@@ -683,7 +683,7 @@ mod tests {
             ("ConditionWaitOpened", json!({"condition_wait_id":"c","sequence":4,"condition_key":"first"})),
             ("ConditionWaitOpened", json!({"condition_wait_id":"c","sequence":5,"condition_key":"second"})),
         ]);
-        let opening = waits.signal_opening("go", "a").unwrap();
+        assert!(waits.signal_opening("go", "a").is_some());
         assert_eq!(waits.signal("a").unwrap().sequence, Some(2), "the fold keeps the latest opening's state");
         assert!(waits.condition_opening("k").is_none());
         assert_eq!(waits.condition_opening("c").unwrap().payload["condition_key"], "first");
