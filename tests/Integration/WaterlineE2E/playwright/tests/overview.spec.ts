@@ -10,7 +10,7 @@ test.describe('dashboard, workers and queues', () => {
     await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
     await expect(page.getByText('Namespace default')).toBeVisible();
     await expect(page.getByRole('region', { name: 'Summary' }).locator('.tile').first()).toBeVisible();
-    const health = tableRegion(page, 'Workflow type health');
+    const health = tableRegion(page, 'Workflow types');
     for (const type of ['e2e.greeting', 'e2e.payment', 'e2e.go-order']) {
       await expect(health.getByRole('link', { name: type, exact: true })).toBeVisible();
     }
