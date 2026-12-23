@@ -340,9 +340,9 @@ store_methods! {
             return Ok(response);
         }
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && checkpoint.kind == Kind::Group {
-            // An atomic group can prove cleanup on every member; anything
-            // else still needs the root delivery.
-            if let Some(reason) = Self::group_cleanup_refusal(&mut tx, &run, commands.len(), &checkpoint.members, checkpoint.start_sequence).await? {
+            // Its local activities belong to the cleanup, so the request is
+            // delivered, and then its other members may start too.
+            if let Some(reason) = Self::group_cleanup_refusal(&mut tx, &run, &checkpoint.members, checkpoint.start_sequence).await? {
                 tx.rollback().await?;
                 return refusal(reason);
             }

@@ -660,11 +660,12 @@ store_methods! {
         // A scoped local activity is a member of its recorded scope, or
         // cleanup proving that scope's delivery (Server #1808).
         let operation_scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
-        let scoped_proof = descriptor.cancellation_cleanup.as_ref().is_some_and(|proof| proof.get("scope_id").is_some());
+        let proof = Self::cleanup_proof(tx, &run, &descriptor, sequence).await?;
+        let scoped_proof = proof.as_ref().is_some_and(|proof| proof.get("scope_id").is_some());
         if !Self::scope_recorded_before(tx, &run_id, operation_scope, sequence).await? {
             return Ok(refused_preparation("local_activity_scope_not_recorded"));
         }
-        let cleanup = match &descriptor.cancellation_cleanup {
+        let cleanup = match &proof {
             None => None,
             Some(proof) => {
                 let snapshot = if scoped_proof {
@@ -679,7 +680,7 @@ store_methods! {
             }
         };
         if operation_scope != super::cancellation_scopes::ROOT
-            && let Some(refusal) = Self::operation_admission_refusal(tx, &run_id, operation_scope, sequence, descriptor.cancellation_cleanup.as_ref()).await?
+            && let Some(refusal) = Self::operation_admission_refusal(tx, &run_id, operation_scope, sequence, proof.as_ref()).await?
         {
             return Ok(refused_preparation(refusal));
         }
@@ -777,7 +778,7 @@ store_methods! {
         if !Self::scope_recorded_before(tx, &run_id, scope, at).await? {
             return Ok(Err("local_activity_scope_not_recorded"));
         }
-        let cleanup = match &descriptor.cancellation_cleanup {
+        let cleanup = match &Self::cleanup_proof(tx, run, &descriptor, at).await? {
             None => None,
             Some(proof) => match Self::member_cleanup(tx, run, proof, at, scope).await? {
                 Some(snapshot) => Some(snapshot),
@@ -809,25 +810,41 @@ store_methods! {
         }
     }
 
-    /// Core's exception for a group after a cancellation request: every
-    /// command is a prepared member whose cleanup belongs to the run's
-    /// request and whose cleanup deadline has not passed. None admits it.
-    pub(super) async fn group_cleanup_refusal(tx: &mut Transaction<'_, DB>, run: &DB::Row, commands: usize,
+    /// The proof that a local activity belongs to the cleanup of its cancelled
+    /// run: the worker's own, or once the request is delivered the delivery
+    /// itself, because a cleanup may use every step (Server #2073).
+    async fn cleanup_proof(tx: &mut Transaction<'_, DB>, run: &DB::Row, descriptor: &Descriptor, sequence: i64) -> Result<Option<Value>> {
+        if descriptor.cancellation_cleanup.is_some() {
+            return Ok(descriptor.cancellation_cleanup.clone());
+        }
+        let Some(request_id) = DB::optional_string(run, "cancellation_request_command_id")? else {
+            return Ok(None);
+        };
+        let Some(delivery) = Self::query("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationDelivered' AND workflow_command_id=$2 ORDER BY sequence LIMIT 1")
+            .bind(DB::string(run, "id")?).bind(&request_id).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(None);
+        };
+        let proof = json!({"request_id": request_id, "delivery_history_event_id": DB::string(&delivery, "id")?});
+        Ok(Self::cleanup_snapshot(tx, run, &proof, sequence).await?.map(|_| proof))
+    }
+
+    /// Why a group can't start after the run's cancellation was requested:
+    /// before the delivery, or once the time for the cleanup is over. None
+    /// admits it.
+    pub(super) async fn group_cleanup_refusal(tx: &mut Transaction<'_, DB>, run: &DB::Row,
         members: &std::collections::BTreeMap<usize, Value>, start_sequence: i64) -> Result<Option<&'static str>>
     {
-        if members.is_empty() || members.len() != commands {
-            return Ok(Some("cancellation_requested"));
-        }
         for (index, raw) in members {
             let sequence = start_sequence + i64::try_from(*index).unwrap_or(i64::MAX - start_sequence);
             let Some(descriptor) = group_descriptor(raw) else {
                 return Ok(Some("cancellation_requested"));
             };
-            let Some(proof) = &descriptor.cancellation_cleanup else {
+            let Some(proof) = Self::cleanup_proof(tx, run, &descriptor, sequence).await? else {
                 return Ok(Some("cancellation_requested"));
             };
             let scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
-            let Some(snapshot) = Self::member_cleanup(tx, run, proof, sequence, scope).await? else {
+            let Some(snapshot) = Self::member_cleanup(tx, run, &proof, sequence, scope).await? else {
                 return Ok(Some("cancellation_requested"));
             };
             if !Self::cleanup_belongs(tx, run, &snapshot).await? {
@@ -837,7 +854,7 @@ store_methods! {
                 return Ok(Some(if proof.get("scope_id").is_some() { "local_activity_cleanup_authority_expired" } else { "cancellation_deadline_expired" }));
             }
         }
-        Ok(None)
+        Ok(members.is_empty().then_some("cancellation_requested"))
     }
 
     /// `prepareAdmittedMember`: the first attempt of a member its group

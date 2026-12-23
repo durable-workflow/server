@@ -3781,6 +3781,7 @@ components:
         heartbeat_timeout: { type: [integer, "null"], minimum: 1 }
         cancellation_cleanup:
           $ref: "#/components/schemas/PreparedLocalCleanupProof"
+          description: Names the delivered cancellation whose cleanup this local activity belongs to. A worker may leave it out in the cleanup of a cancelled run. The Server then uses the delivery that history records.
         parallel_group_id: { type: string, minLength: 1 }
         parallel_group_kind: { type: string, enum: [activity, mixed] }
         parallel_group_mode: { type: string, const: all }

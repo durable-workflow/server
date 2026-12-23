@@ -151,6 +151,10 @@ needs worker protocol 1.20 and a claim from a worker that registered
   activity) proves that delivery with `cancellation_cleanup` `{scope_id,
   request_id, delivery_history_event_id}` and is not a member
   (Server #1808).
+- In the cleanup of a cancelled run, a prepared local activity may leave
+  `cancellation_cleanup` out, alone or in a group. The Server then takes the
+  delivery from history, so that the run's cancellation doesn't stop it. The
+  other members of its group can be of any kind (Server #2073).
 
 ## The `request_scope_cancellation` command
 
