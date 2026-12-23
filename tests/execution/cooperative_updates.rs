@@ -7,7 +7,7 @@ async fn claim(app: &Router, timeout: i64) -> Value {
     response.1["task"].clone()
 }
 
-pub(super) async fn pending(_database: &TestDatabase, app: &Router) -> (Value, Value, Value, Value) {
+async fn pending(app: &Router) -> (Value, Value, Value) {
     let registered = request_protocol(app, "POST", "/api/worker/register",
         json!({"worker_id":"cooperative-update-worker","task_queue":"test","runtime":"php",
             "supported_workflow_types":["echo"],"supported_activity_types":[],
@@ -25,17 +25,6 @@ pub(super) async fn pending(_database: &TestDatabase, app: &Router) -> (Value, V
     )
     .await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
-    let accepted = request(
-        app,
-        "POST",
-        "/api/workflows/cooperative-update/update/set",
-        input("original"),
-    )
-    .await;
-    assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
-    let update_task = claim(app, 0).await;
-    assert_eq!(update_task["workflow_update_id"], accepted.1["update_id"]);
-
     let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
     let timer = history
         .as_array()
@@ -53,8 +42,16 @@ pub(super) async fn pending(_database: &TestDatabase, app: &Router) -> (Value, V
     tokio::time::sleep(remaining + std::time::Duration::from_millis(25)).await;
     let root = claim(app, 2).await;
     assert!(root["task_id"].is_string(), "{root}");
-    assert!(root["workflow_update_id"].is_null(), "{root}");
-    (run, accepted.1, update_task, root)
+    // It arrives while the worker has the task, so nothing has applied it.
+    let accepted = request(
+        app,
+        "POST",
+        "/api/workflows/cooperative-update/update/set",
+        input("original"),
+    )
+    .await;
+    assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
+    (run, accepted.1, root)
 }
 
 async fn request_root(app: &Router, budget: i64) -> Value {
@@ -146,17 +143,6 @@ async fn verify_closed(
     receipt
 }
 
-async fn fenced_update(app: &Router, task: &Value, update: &Value) {
-    let stale = finish_task(
-        app,
-        task,
-        json!([{"type":"complete_update","update_id":update["update_id"],
-        "result":envelope(Payload::Long(42))}]),
-    )
-    .await;
-    assert_eq!(stale.0, StatusCode::CONFLICT, "{}", stale.1);
-}
-
 async fn worker_terminal(failed: bool, rollback: bool) {
     let database = if rollback {
         TestDatabase::Sqlite(tempfile::tempdir().unwrap())
@@ -165,7 +151,7 @@ async fn worker_terminal(failed: bool, rollback: bool) {
     };
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let (run, update, owned, root) = pending(&database, &app).await;
+    let (run, update, root) = pending(&app).await;
     let before = reference_before(&database, &app, &run, &update).await;
     let request = request_root(&app, 30).await;
     deliver(&app, &root, &request).await;
@@ -190,7 +176,7 @@ async fn worker_terminal(failed: bool, rollback: bool) {
             0
         );
         assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_updates WHERE status='accepted' AND closed_at IS NULL").await, 1);
-        assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='leased' AND lease_expires_at IS NOT NULL").await, 2);
+        assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='leased' AND lease_expires_at IS NOT NULL").await, 1);
         assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs WHERE closed_at IS NULL AND message_cursor_position=0").await, 1);
         let unchanged = run_observation_active_summaries::observe(&app, "default", &run).await;
         for field in [
@@ -227,7 +213,6 @@ async fn worker_terminal(failed: bool, rollback: bool) {
         finish_task(&app, &root, commands).await.1["recorded"],
         false
     );
-    fenced_update(&app, &owned, &update).await;
     assert_eq!(
         run_history(&app, &run["workflow_id"], &run["run_id"]).await,
         history
@@ -239,7 +224,6 @@ async fn worker_terminal(failed: bool, rollback: bool) {
         verify_closed(&app, &run, &update, &request, "completed").await,
         receipt
     );
-    fenced_update(&app, &owned, &update).await;
     assert!(claim(&app, 0).await.is_null());
     assert_eq!(
         run_history(&app, &run["workflow_id"], &run["run_id"]).await,
@@ -269,7 +253,7 @@ async fn cooperative_updates_original_deadline_closes_update_after_cold_reopen()
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let (run, update, owned, root) = pending(&database, &app).await;
+    let (run, update, root) = pending(&app).await;
     let before = reference_before(&database, &app, &run, &update).await;
     let pending = request_root(&app, 2).await;
     deliver(&app, &root, &pending).await;
@@ -316,7 +300,6 @@ async fn cooperative_updates_original_deadline_closes_update_after_cold_reopen()
         .find(|event| event["event_type"] == "UpdateCompleted")
         .unwrap();
     assert!(update_event["payload"].get("task").is_none());
-    fenced_update(&app, &owned, &update).await;
     assert_eq!(
         finish_task(
             &app,
@@ -359,7 +342,7 @@ async fn cooperative_delivery_uses_the_configured_stale_window() {
     }
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
-    let (_run, _update, _update_task, root) = pending(&database, &app).await;
+    let (_, _, root) = pending(&app).await;
     let pending_request = request_root(&app, 30).await;
     let heard = (chrono::Utc::now() - chrono::Duration::seconds(45)).format("%Y-%m-%d %H:%M:%S");
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET last_heartbeat_at='{heard}' WHERE worker_id='cooperative-update-worker'"))).await;

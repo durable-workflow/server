@@ -40,7 +40,7 @@ store_methods! {
             "commands":[{"type":"complete_workflow","result":input()}]}),
             Arc::new(Semaphore::new(1)), Default::default(), None,
             crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
-            Default::default(), None, None).await.unwrap();
+            Default::default(), None).await.unwrap();
         // One locked poll finishes the cutover, starts the receipt sweep's
         // mark and reserves the poll-row sweep.
         let warm = self.poll_query(body("warm"), &config(), "1.20").await.unwrap();

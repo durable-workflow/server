@@ -315,7 +315,7 @@ async fn scenario(app: &Router, mode: Mode) -> (Vec<Stored>, Value) {
         json!({"input":envelope(Payload::Array(vec![Payload::Array(vec![Payload::Long(3)])])),"wait_for":"accepted"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{update}");
     let task = claim_workflow(app, &worker, &main).await;
-    assert_eq!(task["resume_source_kind"], "workflow_update", "{task}");
+    assert_eq!(applied_update(&task), update["update_id"], "{task}");
     complete(app, &task, json!([{"type":"complete_update","update_id":update["update_id"],
         "result":payload(mode, &value("update-result"))}])).await;
 
@@ -622,7 +622,7 @@ async fn avro_json_workflow_worker_input_stores_what_a_binary_worker_stores_and_
     let rolled = targets(&app, "rollback").await;
     assert_refused_when_off(&app, &database, &rolled, "after rollback").await;
     let (status, body) = post(&app, &task_path(&refused.workflow, "complete"), completion(&refused.workflow,
-        json!([{"type":"complete_workflow","result":envelope(Payload::Long(5))}]))).await;
+        answering(&refused.workflow, json!([{"type":"complete_workflow","result":envelope(Payload::Long(5))}])))).await;
     assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "binary completion after rollback: {body}");
     drop(app);
     runtime.close().await;

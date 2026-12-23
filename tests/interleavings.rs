@@ -137,17 +137,44 @@ fn every_scenario_keeps_its_invariants_in_every_explored_ordering() {
     assert!(reports.is_empty(), "{} invariant(s) broken:\n\n{}", reports.len(), reports.join("\n\n"));
 }
 
-#[test]
-fn replay() {
-    let Ok(spec) = std::env::var("DW_EXPLORER_REPLAY") else { return };
-    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (name, steps) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
-    let scenario = scenarios::SCENARIOS.iter().find(|scenario| scenario.name == name).expect("DW_EXPLORER_REPLAY names a scenario");
-    let actions: Vec<model::Action> = steps
+/// `<scenario>:<step>,<step>,...`
+fn ordering(spec: &str) -> (&'static model::Scenario, Vec<model::Action>) {
+    let (name, steps) = spec.split_once(':').unwrap_or((spec, ""));
+    let scenario = scenarios::SCENARIOS.iter().find(|scenario| scenario.name == name).expect("the name of a scenario");
+    let actions = steps
         .split(',')
         .filter(|step| !step.is_empty())
         .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
         .collect();
+    (scenario, actions)
+}
+
+/// Orderings that broke an invariant once and that the fast tier's search
+/// doesn't reach.
+const FOUND: [(&str, &str); 1] = [
+    ("Server #2165", "cancel-child-update:start,register[u],poll-workflow,turn-step,fail-child,poll-workflow,request-cancellation,\
+        turn-step,poll-workflow,poll-activity,turn-step,complete-activity"),
+];
+
+#[test]
+fn orderings_that_once_failed_stay_right() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (issue, spec) in FOUND {
+        let (scenario, actions) = ordering(spec);
+        let steps = actions.len();
+        let (taken, result) = explore::block_on(move || explore::replay(scenario, actions, false));
+        assert_eq!(taken.len(), steps, "{issue}: a step can't be taken any more: {}", scenario.trace(&taken));
+        if let Err((failure, diagnosis)) = result {
+            panic!("{issue}: [{}] {}\n{diagnosis}", failure.invariant, failure.message);
+        }
+    }
+}
+
+#[test]
+fn replay() {
+    let Ok(spec) = std::env::var("DW_EXPLORER_REPLAY") else { return };
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (scenario, actions) = ordering(&spec);
     // `DW_EXPLORER_REPEAT=<n>`: do these steps always reach the same state?
     if let Some(times) = number("DW_EXPLORER_REPEAT") {
         let mut reached: Vec<(Vec<String>, usize)> = Vec::new();

@@ -38,7 +38,7 @@ async fn accepted_updates_reach_only_workers_that_declare_them() {
     // that declares it is.
     assert_eq!(poll(&app, "old-worker", "workflow").await, Value::Null);
     let task = poll(&app, "new-worker", "workflow").await;
-    assert_eq!(task["workflow_update_id"], update["update_id"], "{task}");
+    assert_eq!(applied_update(&task), update["update_id"], "{task}");
     runtime.close().await;
     database.remove().await;
 }

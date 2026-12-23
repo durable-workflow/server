@@ -193,10 +193,8 @@ fn validate_metadata(value: &Value, kind: &str, selected_children: bool) -> Resu
     Ok(result)
 }
 
-/// A new group must have all its leaves in this atomic batch. A partial
-/// group may contain only condition occurrences from a previously admitted
-/// group; the completion verifies those occurrences against locked history.
-pub(super) fn validate_batch(commands: &[Value]) -> Result<BTreeSet<String>> {
+/// A group must have all its leaves in one atomic batch.
+pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
     let mut groups = BTreeMap::<String, (Value, BTreeMap<i64, usize>)>::new();
     for (offset, command) in commands.iter().enumerate() {
         if command.get("parallel_group_path").is_none()
@@ -235,20 +233,12 @@ pub(super) fn validate_batch(commands: &[Value]) -> Result<BTreeSet<String>> {
             }
         }
     }
-    let mut partial_occurrences = BTreeSet::new();
     for (descriptor, members) in groups.values() {
         if members.len() != descriptor["parallel_group_size"].as_u64().unwrap() as usize {
-            for offset in members.values() {
-                let command = &commands[*offset];
-                let occurrence = command["condition_wait_occurrence_id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && command["type"] == "open_condition_wait")
-                    .ok_or_else(invalid)?;
-                partial_occurrences.insert(occurrence.to_owned());
-            }
+            return Err(invalid());
         }
     }
-    Ok(partial_occurrences)
+    Ok(())
 }
 
 impl<DB: Backend> Store<DB>
@@ -487,9 +477,7 @@ impl AllHistory {
             return true;
         }
         let condition_timer = event.starts_with("Timer") && payload["timer_kind"] == "condition_timeout";
-        if condition_timer
-            && (event != "TimerFired" || super::wait_timeouts::uses_condition_input_order(payload))
-        {
+        if condition_timer && event != "TimerFired" {
             return true;
         }
         let (kind, key) = if condition_timer || event.starts_with("ConditionWait") {
@@ -543,8 +531,7 @@ impl AllHistory {
             "ActivityScheduled" | "TimerScheduled" | "ChildWorkflowScheduled" | "ConditionWaitOpened"
         ) {
             let position = entry["parallel_group_base_sequence"].as_i64().unwrap() + index as i64;
-            let occurrence = payload["condition_wait_occurrence_id"].as_str()
-                .filter(|id| kind == "condition" && !id.is_empty());
+            let occurrence = super::previous_release::occurrence(payload).filter(|_| kind == "condition");
             if sequence != position {
                 let Some(occurrence) = occurrence.filter(|_| sequence > position) else { return false };
                 let Some(group) = self.groups.get_mut(&group_id) else { return false };

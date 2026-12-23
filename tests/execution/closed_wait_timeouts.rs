@@ -2,8 +2,7 @@ use super::*;
 
 fn waits() -> Vec<Value> {
     vec![
-        json!({"type":"open_condition_wait","condition_key":"ready",
-            "condition_wait_occurrence_id":"closed-wait:0","timeout_seconds":600}),
+        json!({"type":"open_condition_wait","condition_key":"ready","timeout_seconds":600}),
         json!({"type":"open_signal_wait","signal_name":"wake","timeout_seconds":600}),
     ]
 }

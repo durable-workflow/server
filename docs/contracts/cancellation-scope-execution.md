@@ -84,12 +84,7 @@ needs worker protocol 1.20 and a claim from a worker that registered
   what the scope's cancellation does to it.
 - A scoped wait records `cancellation_scope_id` on `SignalWaitOpened` or
   `ConditionWaitOpened`, and its timeout records it on `TimerScheduled` and
-  on the timer task. Every opening of a condition wait occurrence names the
-  same scope (409 `condition_wait_occurrence_mismatch`), and an occurrence
-  its scope cancelled cannot be reopened (409
-  `condition_wait_occurrence_cancelled`). A scoped condition wait cannot use
-  the task-start resolution clock
-  (`invalid_condition_wait_resolution_clock_policy`).
+  on the timer task.
 - A recorded local activity
   (`record_local_activity`) cannot name one
   (`invalid_cancellation_scope_command`). A scope's shielded cleanup may
@@ -133,9 +128,10 @@ needs worker protocol 1.20 and a claim from a worker that registered
   recorded once per fence. A repeated result records nothing, and a later
   `acknowledge-cancellation` returns the existing receipt with
   `duplicate: true`. A worker that cannot acknowledge, or never saw the
-  cancellation, therefore still releases its scope (Server #1991). Published
-  PHP refused such a result as stale and recorded nothing, so its delivery
-  waited for an acknowledgement that never came.
+  cancellation, therefore still releases its scope (Server #1991). The same
+  holds for the cancellation of a whole run (Server #2165).
+  An activity that waits for its next attempt has no worker that could report
+  a stop, so its cancellation is final at once.
 - A delivery still held when its `authority_deadline_at` passes can no
   longer be delivered: `prepare` and `deliver` answer 409
   `cancellation_scope_authority_expired`. If the run is then waiting with no

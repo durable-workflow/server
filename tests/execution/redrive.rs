@@ -718,7 +718,7 @@ async fn redrive_reports_reused_updates_as_not_service_qualified() {
         json!({"input":envelope(Payload::Array(vec![])),"wait_for":"accepted"})).await;
     assert!(status.is_success(), "{update}");
     let task = poll(&app, "worker", "workflow").await;
-    assert_eq!(task["workflow_update_id"], update["update_id"], "{task}");
+    assert_eq!(applied_update(&task), update["update_id"], "{task}");
     let applied = finish_task(&app, &task, json!([{"type":"complete_update","update_id":update["update_id"],
         "result":envelope(Payload::String("noted".into()))}])).await;
     assert_eq!(applied.0, StatusCode::OK, "{}", applied.1);

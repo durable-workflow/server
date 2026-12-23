@@ -275,11 +275,10 @@ impl Projection {
             }
             let (kind, earlier) = match event["type"].as_str() {
                 Some(kind @ ("TimerFired" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ChildRunCancelled")) => (kind, true),
-                Some(kind @ ("SignalApplied" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "UpdateCompleted" | "UpdateApplied")) => (kind, false),
+                Some(kind @ ("SignalApplied" | "UpdateCompleted" | "UpdateApplied")) => (kind, false),
                 _ => return Err(bad_input()),
             };
             if (input.history_sequence <= turn.history_start_sequence) != earlier
-                || kind == "TimerFired" && super::wait_timeouts::uses_condition_input_order(&event["payload"])
                 || matches!(kind, "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ChildRunCancelled")
                     && grouped(event) && !anchors.remove(&input.history_sequence)
             {

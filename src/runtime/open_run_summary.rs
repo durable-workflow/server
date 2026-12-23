@@ -8,15 +8,13 @@ use super::{
     backend::Backend,
     store::now,
     transaction::Transaction,
-    wait_history::HeldWaits,
 };
 use chrono::{DateTime, Utc};
 
 /// What the summary needs to know about all of the run's rows, read with one
 /// scan of each table.
 const CENSUS: &str = "SELECT waits.*,tasks.*,(SELECT COUNT(*) FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received') AS received_signals,(SELECT COUNT(*) FROM workflow_failures WHERE workflow_run_id=$2) AS failures FROM \
-    (SELECT COUNT(CASE WHEN status='open' OR source_status='timed_out' THEN 1 END) AS waits,COUNT(CASE WHEN kind='update' AND status='open' THEN 1 END) AS updates,\
-        MAX(CASE WHEN kind IN ('activity','child') AND source_status IN ('failed','cancelled','terminated') THEN resolved_at END) AS last_failed_step FROM workflow_run_waits WHERE workflow_run_id=$3) waits CROSS JOIN \
+    (SELECT COUNT(CASE WHEN status='open' OR source_status='timed_out' THEN 1 END) AS waits,COUNT(CASE WHEN kind='update' AND status='open' THEN 1 END) AS updates FROM workflow_run_waits WHERE workflow_run_id=$3) waits CROSS JOIN \
     (SELECT COUNT(CASE WHEN repair_count>0 THEN 1 END) AS repairs,COUNT(CASE WHEN status IN ('ready','leased') AND blocked_since IS NOT NULL THEN 1 END) AS blocked_tasks,MAX(CASE WHEN status='completed' THEN leased_at END) AS last_turn,MAX(CASE WHEN status='completed' AND repair_count>0 THEN leased_at END) AS last_repair FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow') tasks";
 const TASK: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased') ORDER BY CASE WHEN status='leased' AND lease_expires_at<=$2 THEN 0 ELSE 1 END,CASE WHEN status='leased' THEN 0 ELSE 1 END,CASE WHEN available_at IS NULL THEN 1 ELSE 0 END,available_at,CASE WHEN created_at IS NULL THEN 1 ELSE 0 END,created_at,id LIMIT 1";
 const BLOCKED_TASK: &str = "SELECT last_error FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND blocked_since IS NOT NULL ORDER BY id DESC LIMIT 1";
@@ -59,8 +57,6 @@ pub(super) struct Census {
     last_turn: Option<DateTime<Utc>>,
     /// The same for tasks that a repair created or offered again.
     last_repair: Option<DateTime<Utc>>,
-    /// When an activity or child last failed or was cancelled.
-    last_failed_step: Option<DateTime<Utc>>,
 }
 
 pub(super) struct SummaryWait {
@@ -109,7 +105,6 @@ store_methods! {
             failures: count("failures")?,
             last_turn: DB::optional_instant(&row, "last_turn")?,
             last_repair: DB::optional_instant(&row, "last_repair")?,
-            last_failed_step: DB::optional_instant(&row, "last_failed_step")?,
         })
     }
 
@@ -146,20 +141,18 @@ store_methods! {
         let stopping = idle && DB::optional_instant(run, "cancellation_requested_at")?.is_some()
             && DB::optional_instant(run, "cancellation_delivered_at")?.is_none();
         if idle && !stopping && census.received_signals > 0
-            && let Some(signal) = Self::unseen_signal(tx, run_id, census.last_turn).await?
+            && let Some(signal) = Self::waiting_signal(tx, run_id).await?
         {
-            let id = DB::string(&signal, "id")?;
-            let name = DB::optional_string(&signal, "signal_name")?.filter(|name| !name.is_empty()).unwrap_or_else(|| "signal".into());
-            summary.needs_repair(format!("Accepted signal {name} is received without an open workflow task."));
+            summary.needs_repair(format!("Accepted signal {} is received without an open workflow task.", signal.name));
             summary.problem = true;
             summary.wait = Some(SummaryWait {
                 kind: "signal",
-                id: format!("signal-application:{id}"),
-                reason: format!("Waiting to apply signal {name}"),
-                started_at: DB::optional_instant(&signal, "received_at")?,
+                id: format!("signal-application:{}", signal.id),
+                reason: format!("Waiting to apply signal {}", signal.name),
+                started_at: signal.arrived_at,
                 deadline_at: None,
                 source_kind: "workflow_signal",
-                source_id: Some(id),
+                source_id: Some(signal.id),
             });
             return Ok(summary);
         }
@@ -205,12 +198,9 @@ store_methods! {
             });
             return Ok(summary);
         }
-        // Without an open turn, a step that failed since the last one should
-        // have started the next, even while other members of its group go on.
-        // One that completed needs that only if nothing else is open.
-        if idle
+        // Nothing is open that could start the next turn.
+        if idle && wait.is_none()
             && let Some(since) = census.last_turn
-            && (wait.is_none() || census.last_failed_step.is_some_and(|failed| failed >= since) && Self::wake_was_lost(tx, run_id).await?)
         {
             if let Some(child) = Self::query(CLOSED_CHILD).bind(run_id).bind(DB::bind_time(since)).fetch_optional(&mut **tx).await? {
                 let label = DB::optional_string(&child, "target_type")?.unwrap_or_default();
@@ -224,7 +214,7 @@ store_methods! {
                     source_kind: "child_workflow_run",
                     source_id: DB::optional_string(&child, "resume_source_id")?,
                 });
-            } else if wait.is_none() && census.last_repair == census.last_turn {
+            } else if census.last_repair == census.last_turn {
                 // Another turn would end the same way, so the repair pass
                 // leaves the run to its operator.
                 summary.reason = "The run waits for nothing the Server knows of, and a repair didn't change that.".into();
@@ -238,19 +228,6 @@ store_methods! {
             None => summary.problem |= task.is_none(),
         }
         Ok(summary)
-    }
-
-    /// The first signal that can advance the run and that no turn has seen.
-    async fn unseen_signal(tx: &mut Transaction<'_, DB>, run_id: &str, last_turn: Option<DateTime<Utc>>) -> Result<Option<DB::Row>> {
-        let mut seen = None;
-        while let Some(signal) = Self::next_eligible_signal(tx, run_id, seen.as_deref(), HeldWaits::Included).await? {
-            let received = DB::optional_instant(&signal, "received_at")?;
-            if last_turn.is_none_or(|turn| received.is_none_or(|received| received >= turn)) {
-                return Ok(Some(signal));
-            }
-            seen = Some(DB::string(&signal, "id")?);
-        }
-        Ok(None)
     }
 
     async fn replay_blocked_reason(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<String>> {

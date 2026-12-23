@@ -246,7 +246,7 @@ async fn an_authored_update_call_closes_with_the_update_outcome() {
 
     // The target applies the update; its result completes the call.
     let applied = target_task(&app, "workflow").await;
-    assert_eq!(applied["workflow_update_id"], update, "{applied}");
+    assert_eq!(applied_update(&applied), update, "{applied}");
     finish_target(&app, &applied, json!([{"type": "complete_update", "update_id": update, "result": envelope(Payload::Long(6))}])).await;
     resumed(&app, &caller_run["run_id"]).await;
     let history = run_history(&app, &caller_run["workflow_id"], &caller_run["run_id"]).await;
@@ -367,7 +367,7 @@ async fn a_failed_update_fails_its_call_and_a_query_failure_reaches_the_caller()
     let (status, body) = finish_task(&app, &task, json!([call_command("set", "ledger-fail", arguments(vec![Payload::Long(5)]))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let applied = target_task(&app, "workflow").await;
-    finish_target(&app, &applied, json!([{"type": "fail_update", "update_id": applied["workflow_update_id"],
+    finish_target(&app, &applied, json!([{"type": "fail_update", "update_id": applied_update(&applied),
         "message": "The ledger is locked.", "exception_type": "ledger_locked", "exception_class": "App\\LedgerLocked"}])).await;
     let task = resumed(&app, &caller_run["run_id"]).await;
     let history = run_history(&app, &caller_run["workflow_id"], &caller_run["run_id"]).await;
@@ -464,18 +464,18 @@ async fn the_client_path_runs_each_workflow_bound_handler() {
         })
     };
     let applied = target_task(&app, "workflow").await;
-    finish_target(&app, &applied, json!([{"type": "complete_update", "update_id": applied["workflow_update_id"],
+    finish_target(&app, &applied, json!([{"type": "complete_update", "update_id": applied_update(&applied),
         "result": envelope(Payload::Long(6))}])).await;
     let (status, updated) = waiting.await.unwrap();
     assert_eq!((status, updated["status"].clone(), updated["result_envelope"].clone(), updated["linked_workflow_update_id"].clone(),
         updated["handler"]["update_status"].clone()),
-        (StatusCode::OK, json!("completed"), envelope(Payload::Long(6)), applied["workflow_update_id"].clone(), json!("accepted")), "{updated}");
+        (StatusCode::OK, json!("completed"), envelope(Payload::Long(6)), applied_update(&applied).clone(), json!("accepted")), "{updated}");
     // An async update answers at acceptance; its outcome closes it later.
     let (status, pending) = execute(&app, "set", json!({"target_workflow_instance_id": "ledger-client", "mode_override": "async",
         "arguments": arguments(vec![Payload::Long(7)])})).await;
     assert_eq!((status, pending["status"].clone()), (StatusCode::OK, json!("started")), "{pending}");
     let applied = target_task(&app, "workflow").await;
-    finish_target(&app, &applied, json!([{"type": "complete_update", "update_id": applied["workflow_update_id"],
+    finish_target(&app, &applied, json!([{"type": "complete_update", "update_id": applied_update(&applied),
         "result": envelope(Payload::Long(8))}])).await;
     let shown = show(&app, "set", pending["id"].as_str().unwrap()).await;
     assert_eq!((shown["status"].clone(), shown["result_envelope"].clone()), (json!("completed"), envelope(Payload::Long(8))), "{shown}");
@@ -583,8 +583,8 @@ async fn an_update_with_a_validator_is_validated_after_the_callers_turn() {
         "update_validation_attempt": validation["update_validation_attempt"]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let applied = target_task(&app, "workflow").await;
-    assert!(applied["workflow_update_id"].is_string(), "{applied}");
-    finish_target(&app, &applied, json!([{"type": "complete_update", "update_id": applied["workflow_update_id"],
+    assert!(applied_update(&applied).is_string(), "{applied}");
+    finish_target(&app, &applied, json!([{"type": "complete_update", "update_id": applied_update(&applied),
         "result": envelope(Payload::Long(6))}])).await;
     let task = resumed(&app, &caller_run["run_id"]).await;
     let history = run_history(&app, &caller_run["workflow_id"], &caller_run["run_id"]).await;
@@ -592,7 +592,7 @@ async fn an_update_with_a_validator_is_validated_after_the_callers_turn() {
     assert_eq!(kinds(&events), [json!("ServiceCallStarted"), json!("ServiceCallStarted"), json!("ServiceCallCompleted"),
         json!("ServiceCallCompleted")], "{history}");
     assert_eq!((events[2]["payload"]["response_payload"].clone(), events[2]["payload"]["service_call"]["linked_workflow_update_id"].clone()),
-        (envelope(Payload::Long(6)), applied["workflow_update_id"].clone()), "{history}");
+        (envelope(Payload::Long(6)), applied_update(&applied).clone()), "{history}");
     assert_eq!(rows(&database, "SELECT id,status FROM workflow_updates").await.len(), 1);
 
     // A validator's rejection fails the call with the validator's reason.

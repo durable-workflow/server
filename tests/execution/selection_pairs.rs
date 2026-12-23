@@ -83,17 +83,8 @@ fn group_and_timer(delay: i64) -> Value {
     json!(commands)
 }
 
-fn condition_command(ordered: bool) -> Value {
-    let mut condition = json!({"type": "open_condition_wait", "condition_wait_occurrence_id": "approval:0",
-        "condition_key": "approval", "condition_definition_fingerprint": "approval-v1"});
-    if ordered {
-        // Receipt order needs an occurrence deadline; this one never fires.
-        condition["condition_wait_input_order"] = json!("durable_receipt_order");
-        condition["timeout_seconds"] = json!(240);
-        condition["deadline_policy"] = json!("occurrence");
-        condition["condition_wait_timeout_budget_seconds"] = json!(240);
-    }
-    condition
+fn condition_command() -> Value {
+    json!({"type": "open_condition_wait", "condition_key": "approval", "condition_definition_fingerprint": "approval-v1"})
 }
 
 #[tokio::test]
@@ -117,7 +108,7 @@ async fn the_new_pairs_are_advertised_and_other_pairs_stay_refused() {
     let prefix = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let activity = json!({"type": "schedule_activity", "activity_type": "echo_activity", "arguments": envelope(Payload::Array(vec![]))});
     for pair in [
-        selection_pair(1, "mixed", [(activity.clone(), "work", "activity"), (condition_command(false), "approval", "condition")]),
+        selection_pair(1, "mixed", [(activity.clone(), "work", "activity"), (condition_command(), "approval", "condition")]),
         selection_pair(1, "mixed", [(timer_command(5), "short", "timer"), (timer_command(9), "long", "timer")]),
         selection_pair(1, "mixed", [(activity, "work", "activity"), (child_command(), "child", "child")]),
     ] {
@@ -223,7 +214,7 @@ async fn a_timer_can_win_a_selection_against_a_condition_wait() {
     let started = start(&app, "timer-beats-condition").await;
     let task = poll(&app, PARENT, "workflow").await;
     let (status, body) = finish_task(&app, &task,
-        selection_pair(1, "mixed", [(timer_command(1), "delay", "timer"), (condition_command(false), "approval", "condition")])).await;
+        selection_pair(1, "mixed", [(timer_command(1), "delay", "timer"), (condition_command(), "approval", "condition")])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = wait_for(&app, &started, "SelectionResolved").await;
     let winner = &events_of(&history, "SelectionResolved")[0]["payload"];
@@ -234,63 +225,6 @@ async fn a_timer_can_win_a_selection_against_a_condition_wait() {
     assert_eq!(status, StatusCode::OK, "{body}");
     runtime.close().await;
     database.remove().await;
-}
-
-/// A receipt-ordered condition decides first: a timer that fires after an
-/// input is only a candidate, and the condition wins if that input
-/// satisfied it, or the timer wins if not.
-#[tokio::test]
-async fn an_ordered_condition_decides_before_a_racing_timer_wins() {
-    for satisfied in [true, false] {
-        let database = TestDatabase::new().await;
-        let runtime = database.open().await.unwrap().with_ordered_condition_wait_authoring(true);
-        let app = router(runtime.clone());
-        let worker = "ordered-pair-worker";
-        let (status, registered) = request(&app, "POST", "/api/worker/register", json!({"worker_id": worker, "task_queue": "test",
-            "runtime": "rust", "supported_workflow_types": ["echo"], "supported_activity_types": [],
-            "capabilities": ["condition_wait_input_order"],
-            "workflow_command_contracts": {"echo": {"signals": ["approve"], "queries": [], "updates": []}}})).await;
-        assert_eq!(status, StatusCode::CREATED, "{registered}");
-        let workflow = if satisfied { "ordered-condition-beats-timer" } else { "timer-beats-ordered-condition" };
-        let started = start(&app, workflow).await;
-        let task = poll(&app, worker, "workflow").await;
-        let (status, body) = finish_task(&app, &task,
-            selection_pair(1, "mixed", [(timer_command(1), "delay", "timer"), (condition_command(true), "approval", "condition")])).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (status, signal) = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/approve"), json!([])).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
-        let history = wait_for(&app, &started, "TimerFired").await;
-        assert!(events_of(&history, "SelectionResolved").is_empty(), "the timer is only a candidate: {history}");
-        let fired = &events_of(&history, "TimerFired")[0];
-        let candidate = &events_of(&history, "SelectionCandidateReady")[0]["payload"];
-        assert_eq!((candidate["operation_kind"].clone(), candidate["resolution_event_sequence"].clone()),
-            (json!("timer"), fired["sequence"].clone()), "{candidate}");
-        let opened = &events_of(&history, "ConditionWaitOpened")[0]["payload"];
-
-        // Workers may see the signal and the timer on one task or two.
-        let mut resumed = poll(&app, worker, "workflow").await;
-        let decision = if satisfied {
-            json!({"type": "resolve_condition_wait", "condition_wait_id": opened["condition_wait_id"], "satisfied": true,
-                "input_receipt_sequence": events_of(&history, "SignalReceived")[0]["sequence"]})
-        } else {
-            json!({"type": "resolve_condition_wait", "condition_wait_id": opened["condition_wait_id"], "satisfied": false,
-                "competing_resolution_event_id": candidate["resolution_event_id"]})
-        };
-        let (mut status, mut body) = finish_task(&app, &resumed, json!([decision.clone()])).await;
-        if status == StatusCode::CONFLICT && body["reason"] == "condition_wait_input_pending" {
-            resumed = poll(&app, worker, "workflow").await;
-            (status, body) = finish_task(&app, &resumed, json!([decision])).await;
-        }
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-        let winner = &events_of(&history, "SelectionResolved");
-        assert_eq!(winner.len(), 1, "{history}");
-        let expected = if satisfied { ("condition", "ConditionWaitSatisfied") } else { ("timer", "TimerFired") };
-        assert_eq!((winner[0]["payload"]["operation_kind"].clone(), winner[0]["payload"]["resolution_event_type"].clone()),
-            (json!(expected.0), json!(expected.1)), "{history}");
-        runtime.close().await;
-        database.remove().await;
-    }
 }
 
 /// The case #1808 names: a child in a cancellation scope races a timer in

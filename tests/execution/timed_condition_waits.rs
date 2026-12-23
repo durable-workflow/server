@@ -1,9 +1,9 @@
 use super::*;
 
-fn condition(seconds: Value, occurrence: &str) -> Value {
+fn condition(seconds: Value) -> Value {
     json!({"type":"open_condition_wait","condition_key":"ready",
         "condition_definition_fingerprint":format!("sha256:{}","a".repeat(64)),
-        "condition_wait_occurrence_id":occurrence,"timeout_seconds":seconds})
+        "timeout_seconds":seconds})
 }
 
 async fn author(app: &Router, namespace: &str, worker: &str) {
@@ -79,7 +79,7 @@ async fn expiry(seconds: i64, track_turns: bool) {
             namespaces::start_scoped(&app, namespace, &format!("condition-{namespace}-{seconds}"))
                 .await;
         let original = claim(&app, namespace, "condition-author", 0).await;
-        let commands = json!([condition(json!(seconds), "condition:logical:0")]);
+        let commands = json!([condition(json!(seconds))]);
         let result = finish(&app, namespace, &original, commands.clone()).await;
         assert_eq!(result.0, StatusCode::OK, "{}", result.1);
         let prefix = read(&app, namespace, &run, "history").await;
@@ -121,8 +121,7 @@ async fn expiry(seconds: i64, track_turns: bool) {
         for value in [scheduled, fired] {
             for key in [
                 "condition_wait_id",
-                "condition_wait_occurrence_id",
-                "condition_key",
+                    "condition_key",
                 "condition_definition_fingerprint",
                 "sequence",
             ] {
@@ -158,7 +157,6 @@ async fn expiry(seconds: i64, track_turns: bool) {
         };
         for key in [
             "condition_wait_id",
-            "condition_wait_occurrence_id",
             "condition_key",
             "condition_definition_fingerprint",
         ] {
@@ -170,16 +168,11 @@ async fn expiry(seconds: i64, track_turns: bool) {
         assert_eq!(
             observed["liveness_reason"],
             format!(
-                "Condition timeout task {} is leased to a worker.",
+                "Workflow task {} is leased to a worker.",
                 resumed["task_id"].as_str().unwrap()
             )
         );
-        assert_eq!(observed["current_waits"]["returned_count"], 1);
-        let wait = &observed["current_waits"]["waits"][0];
-        assert_eq!(wait["kind"], "condition");
-        assert_eq!(wait["id"], opened["condition_wait_id"]);
-        assert_eq!(wait["reason"], "Waiting to apply condition timeout.");
-        assert_eq!(wait["state"], "deadline_elapsed");
+        assert_eq!(observed["current_waits"]["returned_count"], 0, "the time limit ended the wait: {observed}");
         let commands = json!([{"type":"complete_workflow","result":envelope(Payload::Boolean(false))}]);
         let done = finish(&app, namespace, &resumed, commands.clone()).await;
         assert_eq!(done.0, StatusCode::OK, "{}", done.1);
@@ -211,7 +204,7 @@ async fn expiry(seconds: i64, track_turns: bool) {
 }
 
 #[tokio::test]
-async fn immediate_condition_timeout_keeps_open_wait_until_worker_completion() {
+async fn an_immediate_condition_timeout_ends_the_wait_across_reopen() {
     expiry(0, false).await;
 }
 
@@ -244,7 +237,7 @@ async fn open(app: &Router, namespace: &str, name: &str, seconds: i64) -> Value 
         app,
         namespace,
         &task,
-        json!([condition(json!(seconds), "logical:0")]),
+        json!([condition(json!(seconds))]),
     )
     .await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
@@ -268,6 +261,11 @@ async fn receive(app: &Router, namespace: &str, run: &Value) {
 
 fn close(value: bool) -> Value {
     json!([{"type":"complete_workflow","result":envelope(Payload::Boolean(value))}])
+}
+
+/// The condition of the wait at `sequence` is true, and the workflow returns.
+fn met(sequence: i64) -> Value {
+    json!([{"type":"resolve_condition_wait","sequence":sequence}, close(true)[0]])
 }
 
 async fn observed(database: &TestDatabase, app: &Router, namespace: &str, run: &Value) -> Value {
@@ -338,7 +336,7 @@ async fn signal_application_satisfies_then_cancels_the_original_physical_timeout
         );
         let task = claim(&app, namespace, "condition-worker", 0).await;
         observed(&database, &app, namespace, &run).await;
-        let mut stale = completion(&task, close(true));
+        let mut stale = completion(&task, met(1));
         stale["lease_owner"] = json!("stale-condition-worker");
         let path = format!(
             "/api/worker/workflow-tasks/{}/complete",
@@ -350,10 +348,10 @@ async fn signal_application_satisfies_then_cancels_the_original_physical_timeout
                 .0,
             StatusCode::CONFLICT
         );
-        let done = finish(&app, namespace, &task, close(true)).await;
+        let done = finish(&app, namespace, &task, met(1)).await;
         assert_eq!(done.0, StatusCode::OK, "{}", done.1);
         assert_eq!(
-            finish(&app, namespace, &task, close(true)).await.1["recorded"],
+            finish(&app, namespace, &task, met(1)).await.1["recorded"],
             false
         );
         let history = read(&app, namespace, &run, "history").await;
@@ -370,8 +368,8 @@ async fn signal_application_satisfies_then_cancels_the_original_physical_timeout
                 "ConditionWaitOpened",
                 "TimerScheduled",
                 "SignalReceived",
-                "MessageCursorAdvanced",
                 "SignalApplied",
+                "MessageCursorAdvanced",
                 "ConditionWaitSatisfied",
                 "TimerCancelled",
                 "WorkflowCompleted"
@@ -379,7 +377,6 @@ async fn signal_application_satisfies_then_cancels_the_original_physical_timeout
         );
         for key in [
             "condition_wait_id",
-            "condition_wait_occurrence_id",
             "condition_key",
             "condition_definition_fingerprint",
             "sequence",
@@ -390,7 +387,6 @@ async fn signal_application_satisfies_then_cancels_the_original_physical_timeout
         assert_eq!(events[7]["payload"]["timer_id"], timer["timer_id"]);
         for key in [
             "condition_wait_id",
-            "condition_wait_occurrence_id",
             "condition_key",
             "condition_definition_fingerprint",
             "sequence",
@@ -431,7 +427,7 @@ async fn buffered_condition_input_keeps_zero_and_positive_timer_semantics_distin
                     &app,
                     namespace,
                     &task,
-                    json!([condition(json!(seconds), "logical:0")])
+                    json!([condition(json!(seconds))])
                 )
                 .await
                 .0,
@@ -449,27 +445,12 @@ async fn buffered_condition_input_keeps_zero_and_positive_timer_semantics_distin
             );
             observed(&database, &app, namespace, &run).await;
             let task = claim(&app, namespace, "condition-worker", 0).await;
+            assert_eq!(task["resume_source_kind"], if seconds == 0 { json!("timer") } else { Value::Null }, "{task}");
+            assert_eq!(applied(&task).len(), 1, "{task}");
             assert_eq!(
-                task["resume_source_kind"],
-                if seconds == 0 {
-                    "timer"
-                } else {
-                    "workflow_signal"
-                }
-            );
-            assert_eq!(
-                finish(&app, namespace, &task, close(seconds > 0)).await.0,
+                finish(&app, namespace, &task, if seconds > 0 { met(1) } else { close(false) }).await.0,
                 StatusCode::OK
             );
-            // The zero timeout fired before the condition took the buffered
-            // signal. That signal is declared, so it can still advance the
-            // run without a wait: Server 2.10.0 holds the close and delivers
-            // it first (`PendingMessageTask`), and nothing is rejected.
-            if seconds == 0 {
-                let delivery = claim(&app, namespace, "condition-worker", 0).await;
-                assert_eq!(delivery["resume_source_kind"], "workflow_signal", "{delivery}");
-                assert_eq!(finish(&app, namespace, &delivery, close(false)).await.0, StatusCode::OK);
-            }
             assert_eq!(
                 task_retry::rows(
                     &database,
@@ -493,92 +474,6 @@ async fn buffered_condition_input_keeps_zero_and_positive_timer_semantics_distin
 }
 
 #[tokio::test]
-async fn signal_reopen_keeps_occurrence_but_authors_new_physical_timer_and_deadline() {
-    for namespace in ["default", "condition-reopen"] {
-        let (database, runtime, app) = setup(namespace).await;
-        let run = open(
-            &app,
-            namespace,
-            &format!("condition-reopen-{namespace}"),
-            60,
-        )
-        .await;
-        let prefix = read(&app, namespace, &run, "history").await;
-        receive(&app, namespace, &run).await;
-        let task = claim(&app, namespace, "condition-worker", 0).await;
-        let done = finish(
-            &app,
-            namespace,
-            &task,
-            json!([condition(json!(60), "logical:0")]),
-        )
-        .await;
-        assert_eq!(done.0, StatusCode::OK, "{}", done.1);
-        let reopened = read(&app, namespace, &run, "history").await;
-        let events = reopened["events"].as_array().unwrap();
-        assert_eq!(&events[..4], prefix["events"].as_array().unwrap());
-        assert_eq!(events.len(), 11);
-        assert_eq!(events[7]["event_type"], "ConditionWaitSatisfied");
-        assert_eq!(events[8]["event_type"], "TimerCancelled");
-        let opens: Vec<_> = events
-            .iter()
-            .filter(|e| e["event_type"] == "ConditionWaitOpened")
-            .collect();
-        let timers: Vec<_> = events
-            .iter()
-            .filter(|e| e["event_type"] == "TimerScheduled")
-            .collect();
-        assert_ne!(
-            opens[0]["payload"]["condition_wait_id"],
-            opens[1]["payload"]["condition_wait_id"]
-        );
-        assert_eq!(
-            opens[0]["payload"]["condition_wait_occurrence_id"],
-            opens[1]["payload"]["condition_wait_occurrence_id"]
-        );
-        assert_eq!(opens[1]["payload"]["sequence"], 2);
-        assert_ne!(
-            timers[0]["payload"]["timer_id"],
-            timers[1]["payload"]["timer_id"]
-        );
-        assert_eq!(
-            events[8]["payload"]["fire_at"],
-            timers[0]["payload"]["fire_at"]
-        );
-        assert_eq!(
-            task_retry::rows(
-                &database,
-                "SELECT COUNT(*) FROM workflow_run_timers WHERE sequence=1 AND status='cancelled'"
-            )
-            .await,
-            1
-        );
-        assert_eq!(
-            task_retry::rows(
-                &database,
-                "SELECT COUNT(*) FROM workflow_run_timers WHERE sequence=2 AND status='pending'"
-            )
-            .await,
-            1
-        );
-        let current = observed(&database, &app, namespace, &run).await;
-        assert_eq!(current["current_waits"]["returned_count"], 1);
-        assert_eq!(
-            current["current_waits"]["waits"][0]["id"],
-            opens[1]["payload"]["condition_wait_id"]
-        );
-        receive(&app, namespace, &run).await;
-        let task = claim(&app, namespace, "condition-worker", 0).await;
-        assert_eq!(
-            finish(&app, namespace, &task, close(true)).await.0,
-            StatusCode::OK
-        );
-        runtime.close().await;
-        database.remove().await;
-    }
-}
-
-#[tokio::test]
 async fn input_after_fire_advances_a_later_wait_and_preserves_the_expired_occurrence() {
     for namespace in ["default", "condition-late"] {
         let (database, runtime, app) = setup(namespace).await;
@@ -587,13 +482,9 @@ async fn input_after_fire_advances_a_later_wait_and_preserves_the_expired_occurr
         receive(&app, namespace, &run).await;
         let task = claim(&app, namespace, "condition-worker", 0).await;
         assert_eq!(task["resume_source_kind"], "timer");
-        let done = finish(
-            &app,
-            namespace,
-            &task,
-            json!([condition(json!(60), "logical:1")]),
-        )
-        .await;
+        // The same task holds the input, and it satisfies the later wait.
+        assert_eq!(applied(&task).len(), 1, "{task}");
+        let done = finish(&app, namespace, &task, json!([condition(json!(60)), {"type": "resolve_condition_wait", "sequence": 2}])).await;
         assert_eq!(done.0, StatusCode::OK, "{}", done.1);
         let history = read(&app, namespace, &run, "history").await;
         let events = history["events"].as_array().unwrap();
@@ -607,20 +498,7 @@ async fn input_after_fire_advances_a_later_wait_and_preserves_the_expired_occurr
             opens[0]["payload"]["condition_wait_id"],
             opens[1]["payload"]["condition_wait_id"]
         );
-        assert_eq!(
-            observed(&database, &app, namespace, &run).await["current_waits"]["returned_count"],
-            2
-        );
-        let task = claim(&app, namespace, "condition-worker", 0).await;
-        assert_eq!(task["resume_source_kind"], "workflow_signal");
-        assert_eq!(
-            finish(&app, namespace, &task, close(true)).await.0,
-            StatusCode::OK
-        );
-        let final_history = read(&app, namespace, &run, "history").await;
-        let satisfied: Vec<_> = final_history["events"]
-            .as_array()
-            .unwrap()
+        let satisfied: Vec<_> = events
             .iter()
             .filter(|e| e["event_type"] == "ConditionWaitSatisfied")
             .collect();
@@ -647,7 +525,7 @@ async fn claimed_input_after_timeout_fire_does_not_satisfy_or_cancel_that_wait()
         .await;
         receive(&app, namespace, &run).await;
         let task = claim(&app, namespace, "condition-worker", 0).await;
-        assert_eq!(task["resume_source_kind"], "workflow_signal");
+        assert_eq!(applied(&task).len(), 1, "{task}");
         // Servers before 3.75.1 fired the timer although the signal came first
         // (Server #2109), and runs with such a history go on.
         database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
@@ -723,12 +601,12 @@ async fn invalid_condition_timeouts_preserve_the_original_batch_and_lease() {
         (json!([]), "validation_failed"),
         (json!(i64::MAX), "invalid_condition_timeout"),
     ] {
-        let result=finish(&app,"default",&task,json!([{"type":"record_version_marker","change_id":"condition-atomic","version":1,"min_supported":1,"max_supported":1},condition(seconds,"logical:0")])).await;
+        let result=published_schemas::refusing("a time limit out of range",finish(&app,"default",&task,json!([{"type":"record_version_marker","change_id":"condition-atomic","version":1,"min_supported":1,"max_supported":1},condition(seconds)]))).await;
         assert_eq!(result.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", result.1);
         assert_eq!(result.1["reason"], reason, "{}", result.1);
         assert_eq!(read(&app, "default", &run, "history").await, prefix);
     }
-    let mut untimed = condition(Value::Null, "logical:0");
+    let mut untimed = condition(Value::Null);
     untimed.as_object_mut().unwrap().remove("timeout_seconds");
     assert_eq!(
         finish(&app, "default", &task, json!([untimed])).await.0,
@@ -741,7 +619,7 @@ async fn invalid_condition_timeouts_preserve_the_original_batch_and_lease() {
     receive(&app, "default", &run).await;
     let task = claim(&app, "default", "condition-worker", 0).await;
     assert_eq!(
-        finish(&app, "default", &task, close(true)).await.0,
+        finish(&app, "default", &task, met(1)).await.0,
         StatusCode::OK
     );
     runtime.close().await;
@@ -798,7 +676,6 @@ async fn root_cancellation_keeps_the_original_condition_identity_and_deadline() 
         assert_eq!(cancelled.len(), 1);
         for key in [
             "condition_wait_id",
-            "condition_wait_occurrence_id",
             "condition_key",
             "condition_definition_fingerprint",
             "sequence",
@@ -854,7 +731,7 @@ async fn sqlite_condition_summary_failure_rolls_back_zero_and_positive_schedulin
         let task = claim(&app, "default", "condition-worker", 0).await;
         let prefix = read(&app, "default", &run, "history").await;
         database.execute("CREATE TRIGGER reject_condition_summary BEFORE INSERT ON workflow_run_summaries BEGIN SELECT RAISE(ABORT, 'condition summary rejected'); END").await;
-        let commands = json!([condition(json!(seconds), "logical:0")]);
+        let commands = json!([condition(json!(seconds))]);
         assert_eq!(
             finish(&app, "default", &task, commands.clone()).await.0,
             StatusCode::SERVICE_UNAVAILABLE
@@ -899,7 +776,7 @@ async fn sqlite_condition_application_failure_keeps_signal_and_pending_timer_ori
     let prefix = read(&app, "default", &run, "history").await;
     database.execute("CREATE TRIGGER reject_condition_resolution BEFORE UPDATE ON workflow_run_waits WHEN NEW.source_status='satisfied' BEGIN SELECT RAISE(ABORT, 'condition projection rejected'); END").await;
     assert_eq!(
-        finish(&app, "default", &task, close(true)).await.0,
+        finish(&app, "default", &task, met(1)).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(read(&app, "default", &run, "history").await, prefix);
@@ -914,7 +791,7 @@ async fn sqlite_condition_application_failure_keeps_signal_and_pending_timer_ori
     assert_eq!(
         task_retry::rows(
             &database,
-            "SELECT COUNT(*) FROM workflow_signal_records WHERE status='received'"
+            "SELECT COUNT(*) FROM workflow_signal_records WHERE status='applied'"
         )
         .await,
         1
@@ -923,7 +800,7 @@ async fn sqlite_condition_application_failure_keeps_signal_and_pending_timer_ori
         .execute("DROP TRIGGER reject_condition_resolution")
         .await;
     assert_eq!(
-        finish(&app, "default", &task, close(true)).await.0,
+        finish(&app, "default", &task, met(1)).await.0,
         StatusCode::OK
     );
     runtime.close().await;
