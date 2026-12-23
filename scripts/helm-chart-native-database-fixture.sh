@@ -39,16 +39,18 @@ mysql_admin() {
 # Apply required DDL through the database fixture, then verify as the scoped
 # account. Keep the database's original binary-logging settings.
 binlog_flags="$(mysql_admin <<< 'SELECT @@log_bin, @@log_bin_trust_function_creators')"
-if ! run_schema_command schema-bootstrap >"${work_dir}/bootstrap.out" 2>"${work_dir}/bootstrap.err"; then
-  if ! grep -Fxq native_child_checkpoint_trigger_privilege_required \
-    "${work_dir}/bootstrap.out" "${work_dir}/bootstrap.err"; then
-    cat "${work_dir}/bootstrap.out" "${work_dir}/bootstrap.err" >&2
-    exit 1
-  fi
+# A Server after 3.75.0 reports missing triggers, an earlier one refuses.
+bootstrapped=yes
+run_schema_command schema-bootstrap >"${work_dir}/bootstrap.out" 2>"${work_dir}/bootstrap.err" || bootstrapped=no
+if grep -Fq -e native_child_checkpoint_trigger_privilege_required -e '"child_summary_triggers":"missing"' \
+  "${work_dir}/bootstrap.out" "${work_dir}/bootstrap.err"; then
   run_schema_command schema-checkpoint-ddl >"${work_dir}/checkpoint.sql"
   [[ -s "${work_dir}/checkpoint.sql" ]]
   mysql_admin <"${work_dir}/checkpoint.sql"
   run_schema_command schema-bootstrap
   echo "PASS native checkpoint DDL applied by the database administrator and verified by the scoped account"
+elif [[ "${bootstrapped}" == no ]]; then
+  cat "${work_dir}/bootstrap.out" "${work_dir}/bootstrap.err" >&2
+  exit 1
 fi
 [[ "$(mysql_admin <<< 'SELECT @@log_bin, @@log_bin_trust_function_creators')" == "${binlog_flags}" ]]
