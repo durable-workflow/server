@@ -1902,6 +1902,7 @@ heartbeat and close carry it too; a session request without it is refused with
 workflow task with the token the activity request carried. An administrator
 can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
 no worker's token.
+
 Workers need the Go SDK 1.27.0, the PHP SDK 3.70.0, the Python SDK 2.64.0, the
 Rust SDK 6.17.0 or the TypeScript SDK 0.7.0, or later. An older one is refused
 when it registers, with `409 worker_sdk_too_old` and the version it needs. One

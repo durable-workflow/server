@@ -334,8 +334,7 @@ store_methods! {
             .bind(DB::bind_time(super::store::now() - chrono::Duration::seconds(10)))
             .bind(&first_id).execute(&self.pool).await.unwrap();
         let body = json!({"worker_id":"count-worker","task_queue":"counted","poll_request_id":"targeted-claim","timeout_seconds":0});
-        let request = self.workflow_poll_request("count-worker", "counted", "targeted-claim".into(),
-            Some("targeted-claim"), 0, &["workflow"]).await.unwrap();
+        let request = self.workflow_poll_request("count-worker", "counted", "targeted-claim".into(), 0, &["workflow"]).await.unwrap();
         let target = |id: &str, observed_attempt: i64| super::transaction::ClaimTarget {
             task_id: id.to_owned(),
             kind: "workflow",
@@ -550,7 +549,7 @@ store_methods! {
         self.count_start(name).await;
         let claimed = self.count_poll(name, false).await;
         assert!(claimed["task"].is_object(), "{claimed}");
-        let request = self.workflow_poll_request("count-worker", "counted", name.into(), Some(name), 30, &["workflow"]).await.unwrap();
+        let request = self.workflow_poll_request("count-worker", "counted", name.into(), 30, &["workflow"]).await.unwrap();
         self.expire_workflow_poll_binding_for_test(&request).await;
         // The periodic expired-row sweep would delete the binding itself;
         // keep it out of the measured poll.

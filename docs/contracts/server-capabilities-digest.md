@@ -164,7 +164,7 @@ registration or `GET /api/cluster/info`:
 | SDK | Reads `server_capabilities` from | Sends the header since |
 | --- | --- | --- |
 | Go | `GET /api/cluster/info` and the registration answer only | not yet |
-| PHP | every answer; it requires the object in a carried poll's `answer` and in the `workflow_poll_normalization_pending` refusal, and reads `activity_heartbeat_resume` from each activity poll | 3.23.0 |
+| PHP | every answer; it requires the object in a carried poll's `answer`, and reads `activity_heartbeat_resume` from each activity poll | 3.23.0 |
 | Python | every answer; it reads `activity_heartbeat_resume` from each activity poll | 2.21.0 |
 | Rust | every answer; it reads `claimed_task_ready_age`, activity lease and workflow memo capabilities from each poll | 4.22.0 |
 

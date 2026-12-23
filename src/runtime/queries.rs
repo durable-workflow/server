@@ -24,8 +24,6 @@ const OPEN_PREFIX: &str = "dw-native-query-open:";
 /// Receipts filed by the minute their rows expire, and the sweep's watermark.
 const EXPIRY_PREFIX: &str = "dw-native-query-expiry:";
 const EXPIRY_MARK: &str = "dw-native-query-expiry-mark";
-/// The one-time cutover of 3.0.1 query rows.
-const CUTOVER_MARK: &str = "dw-native-query-cutover";
 const PAGE_KEYS: usize = 128;
 const SWEEP_MINUTES: usize = 30;
 const SWEEP_PAGES: usize = 2;
@@ -394,7 +392,6 @@ where
         &self,
         tx: &mut Transaction<'_, DB>,
     ) -> Result<Vec<(String, Value)>> {
-        Self::cut_over_query_rows(tx).await?;
         Self::sweep_query_receipts(tx).await?;
         let namespace = self.namespace.as_ref();
         let listed = Self::open_set(tx, namespace).await?;
@@ -439,19 +436,13 @@ where
 
     /// Whether, read in `tx`, a locked claim in this namespace would find no
     /// open query task and write no query bookkeeping (Server #1057): the
-    /// 3.0.1 cutover is done, the receipt sweep has no minute to retire, and
+    /// receipt sweep has no minute to retire, and
     /// the namespace's open set is absent or exactly empty. A task joins the
     /// open set in the transaction that writes it, so a snapshot that cannot
     /// see the membership cannot see the task either. A row this reader does
     /// not recognize exactly is not evidence of an empty namespace; the
     /// caller then takes the locked path, which keeps its own handling.
     pub(super) async fn query_bookkeeping_idle(tx: &mut Transaction<'_, DB>, namespace: &str) -> Result<bool> {
-        let Some(Some(cutover)) = Self::cache_row(tx, CUTOVER_MARK).await? else {
-            return Ok(false);
-        };
-        if cutover["done"] != true {
-            return Ok(false);
-        }
         // `sweep_query_receipts` writes when its mark is missing or a whole
         // minute after the mark has passed.
         let Some(Some(mark)) = Self::cache_row(tx, EXPIRY_MARK).await? else {
@@ -644,55 +635,6 @@ where
             Self::put_cache_document(tx, EXPIRY_MARK, &json!({"minute": minute})).await?;
         }
         Ok(())
-    }
-
-    /// 3.0.1 kept query rows without open sets or expiry files. Until the
-    /// cutover marker says it is done, each call reads one primary-key page
-    /// of the cache table (at most 64 rows, whatever their keys), lists those
-    /// rows' open tasks in their namespaces' sets and files every one for
-    /// expiry. It runs once for the whole server, never per namespace.
-    async fn cut_over_query_rows(tx: &mut Transaction<'_, DB>) -> Result<()> {
-        let marker = Self::cache_document(tx, CUTOVER_MARK).await?.unwrap_or_else(|| json!({"after": "", "done": false}));
-        if marker["done"] == true {
-            return Ok(());
-        }
-        let after = marker["after"].as_str().unwrap_or_default().to_owned();
-        let rows = Self::query(DB::QUERY_CACHE_PAGE).bind(&after).fetch_all(&mut **tx).await?;
-        let mut last = after;
-        for row in &rows {
-            let key = DB::string(row, "key")?;
-            last.clone_from(&key);
-            let Some(id) = key.strip_prefix("dw-native-query:") else {
-                continue;
-            };
-            let expiration = DB::number(row, "expiration")?;
-            // An expired row is deleted here and never listed.
-            Self::file_expiry(tx, &key, expiration).await?;
-            if expiration <= now() {
-                continue;
-            }
-            let Ok(mut task) = serde_json::from_str::<Value>(&DB::string(row, "value")?) else {
-                continue;
-            };
-            // A task past its deadline closes before it could take a slot.
-            if authority::expire(&mut task, authority::now())? {
-                Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
-            }
-            if task["query_task_id"] == id
-                && canonical_id(id)
-                && matches!(task["status"].as_str(), Some("pending" | "leased"))
-                && let Some(namespace) = task["namespace"].as_str()
-            {
-                match Self::list_open(tx, namespace, id).await {
-                    // A full set leaves this task to its deadline; nothing
-                    // else may pass silently, so the page rolls back.
-                    Err(super::RuntimeError::Refused { reason: "query_task_queue_full", .. }) => {}
-                    other => other?,
-                }
-            }
-        }
-        let done = rows.len() < 64;
-        Self::put_cache_document(tx, CUTOVER_MARK, &json!({"after": last, "done": done})).await
     }
 
     async fn put_query(

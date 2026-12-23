@@ -3000,8 +3000,7 @@ where
                 if DB::string(row, "task_queue")? != queue {
                     return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
                 }
-                Some(self.workflow_poll_request_for(Some(row), worker_id, queue, id,
-                    body.get("poll_request_id").and_then(Value::as_str), default_wait, &["workflow"])?)
+                Some(self.workflow_poll_request_for(Some(row), worker_id, queue, id, default_wait, &["workflow"])?)
             }
             _ => None,
         };

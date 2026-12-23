@@ -2,7 +2,7 @@
 //! read snapshot, without the transition lock, only while every fact of that
 //! answer holds at once. Each other state takes the maintained locked path.
 // `now` is the query cache's clock: epoch seconds, as the bookkeeping rows use.
-use super::{CUTOVER_MARK, EXPIRY_MARK, key, now, read_arguments};
+use super::{EXPIRY_MARK, key, now, read_arguments};
 use crate::codec::{Value as Payload, ValueCodec};
 use crate::runtime::{QueryTaskConfig, RuntimeError, store::Store, transaction::ClaimTarget, worker_poll_fence::PollAdmission};
 use serde_json::{Value, json};
@@ -41,8 +41,7 @@ store_methods! {
             Arc::new(Semaphore::new(1)), Default::default(), None,
             crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
             Default::default(), None).await.unwrap();
-        // One locked poll finishes the cutover, starts the receipt sweep's
-        // mark and reserves the poll-row sweep.
+        // One locked poll starts the receipt sweep's mark and reserves the poll-row sweep.
         let warm = self.poll_query(body("warm"), &config(), "1.20").await.unwrap();
         assert!(warm["task"].is_null(), "{warm}");
         self.pin_expiry_mark().await;
@@ -179,13 +178,6 @@ store_methods! {
         self.assert_forced_lock("mark-missing", "receipt sweep never started").await;
         assert!(self.raw(EXPIRY_MARK).await.is_some(), "the locked path started the mark");
         self.pin_expiry_mark().await;
-        // An unfinished cutover: locked, and the locked path finishes it.
-        self.put_raw(CUTOVER_MARK, &json!({"after":"~","done":false}).to_string()).await;
-        self.assert_forced_lock("cutover", "cutover not done").await;
-        assert_eq!(self.raw(CUTOVER_MARK).await.unwrap()["done"], true);
-        self.put_raw(CUTOVER_MARK, "not json").await;
-        assert!(!self.peek("cutover-malformed", None).await, "an unreadable cutover marker proves nothing");
-        self.put_raw(CUTOVER_MARK, &json!({"after":"~","done":true}).to_string()).await;
         // Open-set rows this reader does not recognize exactly. The locked
         // path keeps its own reading of each.
         for (raw, why) in [

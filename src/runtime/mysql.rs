@@ -872,7 +872,7 @@ mod tests {
         Box::pin(store.qualify_carried_activity_polls()).await;
         Box::pin(store.qualify_carried_workflow_polls()).await;
         Box::pin(store.qualify_workflow_completion_carriers()).await;
-        Box::pin(store.qualify_retained_workflow_poll_keys()).await;
+        Box::pin(store.qualify_malformed_workflow_poll_receipts()).await;
         store.close().await;
         db.remove().await;
     }

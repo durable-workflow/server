@@ -23,7 +23,6 @@ use sha2::{Digest, Sha256};
 
 // Distinct from the query poll prefix, so each sweep sees only its own rows.
 const PREFIX: &str = "dw-native-workflow-poll-v2:";
-const LEGACY_PREFIX: &str = "dw-native-workflow-poll:";
 
 #[derive(Clone)]
 pub(super) struct WorkflowPollKeys {
@@ -39,21 +38,9 @@ pub(super) struct WorkflowPollRequest {
     pub(super) keys: WorkflowPollKeys,
     pub(super) pending_ttl: i64,
     pub(super) kinds: Vec<&'static str>,
-    legacy_keys: Vec<WorkflowPollKeys>,
-    expiration_cap: Option<i64>,
 }
 
 impl WorkflowPollRequest {
-    fn legacy(&self, keys: &WorkflowPollKeys) -> Self {
-        Self { keys: keys.clone(), id: self.id.clone(),
-            pending_ttl: self.pending_ttl, kinds: self.kinds.clone(), legacy_keys: vec![], expiration_cap: None }
-    }
-
-    #[cfg(test)]
-    pub(super) fn predecessor(&self) -> Self {
-        self.legacy(self.legacy_keys.last().expect("the former normalized key is always present"))
-    }
-
     pub(super) fn replayed_in<DB: crate::runtime::backend::Backend>(&self, tx: &Transaction<'_, DB>) -> bool {
         tx.workflow_poll_replayed.as_deref() == Some(self.keys.binding.as_str())
     }
@@ -135,9 +122,7 @@ fn validate_cached_answer(answer: &Value) -> Result<()> {
 }
 
 store_methods! {
-    /// A live workflow receipt replays in one snapshot. For the exact raw
-    /// spelling supplied by a legacy caller, also retain its former key;
-    /// normalization never rewrites or renews that committed receipt.
+    /// A live workflow lease replays in one snapshot.
     pub(super) async fn replay_workflow_poll_read_only(
         &self, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
         fence: &super::worker_poll_fence::WorkerPollFence,
@@ -154,15 +139,7 @@ store_methods! {
     ) -> Result<Option<Value>> {
         let mut read = self.begin_read_on(connection).await?;
         if !self.worker_poll_fence_holds_in(&mut read, fence, worker_id).await? { return Ok(None); }
-        let mut legacy = None;
-        for keys in &request.legacy_keys {
-            legacy = self.cached_workflow_poll_read_only_in(&mut read, request, keys, worker_id, queue, false).await?;
-            if legacy.is_some() { break; }
-        }
-        let answer = match legacy {
-            Some(answer) => Some(answer),
-            None => self.cached_workflow_poll_read_only_in(&mut read, request, &request.keys, worker_id, queue, true).await?,
-        };
+        let answer = self.cached_workflow_poll_read_only_in(&mut read, request, worker_id, queue).await?;
         read.commit().await?;
         Ok(answer)
     }
@@ -184,11 +161,10 @@ store_methods! {
     }
 
     async fn cached_workflow_poll_read_only_in(
-        &self, read: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, keys: &WorkflowPollKeys,
-        worker_id: &str, queue: &str, leases_only: bool,
+        &self, read: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
     ) -> Result<Option<Value>> {
         let at = epoch();
-        let (binding, result) = Self::workflow_poll_pair_rows(read, keys).await?;
+        let (binding, result) = Self::workflow_poll_pair_rows(read, &request.keys).await?;
         let Some(binding) = binding else { return Ok(None); };
         if DB::number(&binding, "expiration")? <= at { return Ok(None); }
         let bound: Value = serde_json::from_str(&DB::string(&binding, "value")?)?;
@@ -197,7 +173,7 @@ store_methods! {
         if DB::number(&row, "expiration")? <= at { return Ok(None); }
         let mut result: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
         validate_cached_answer(&result)?;
-        if !result["task"].is_object() { return Ok((!leases_only).then_some(result)); }
+        if !result["task"].is_object() { return Ok(None); }
         let kind = task_kind(&result);
         if !request.kinds.contains(&kind) { return Ok(None); }
         let deliverable = if kind == "update_validation" {
@@ -216,12 +192,11 @@ store_methods! {
         worker_id: &str,
         queue: &str,
         id: String,
-        raw_id: Option<&str>,
         default_wait: u64,
         kinds: &[&'static str],
     ) -> Result<WorkflowPollRequest> {
         let mut connection = self.pool.acquire().await?;
-        self.workflow_poll_request_on(&mut connection, worker_id, queue, id, raw_id, default_wait, kinds).await
+        self.workflow_poll_request_on(&mut connection, worker_id, queue, id, default_wait, kinds).await
     }
 
     /// [`workflow_poll_request`](Self::workflow_poll_request) on a connection
@@ -233,7 +208,6 @@ store_methods! {
         worker_id: &str,
         queue: &str,
         id: String,
-        raw_id: Option<&str>,
         default_wait: u64,
         kinds: &[&'static str],
     ) -> Result<WorkflowPollRequest> {
@@ -242,7 +216,7 @@ store_methods! {
             .bind(worker_id)
             .fetch_optional(connection)
             .await?;
-        self.workflow_poll_request_for(registration.as_ref(), worker_id, queue, id, raw_id, default_wait, kinds)
+        self.workflow_poll_request_for(registration.as_ref(), worker_id, queue, id, default_wait, kinds)
     }
 
     /// [`workflow_poll_request_on`](Self::workflow_poll_request_on) from a
@@ -255,7 +229,6 @@ store_methods! {
         worker_id: &str,
         queue: &str,
         id: String,
-        raw_id: Option<&str>,
         default_wait: u64,
         kinds: &[&'static str],
     ) -> Result<WorkflowPollRequest> {
@@ -265,73 +238,16 @@ store_methods! {
             .flatten()
             .filter(|build| !build.is_empty());
         // MySQL and MariaDB keys are varchar(64): keep 128 bits of the digest.
-        let key = |prefix: &str, kind: &str, request_id: &str| {
-            let material = json!([kind, self.namespace.as_ref(), queue, build, worker_id, request_id]);
+        let key = |kind: &str| {
+            let material = json!([kind, self.namespace.as_ref(), queue, build, worker_id, id]);
             let digest: String = Sha256::digest(material.to_string().as_bytes())[..16]
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            format!("{prefix}{digest}")
+            format!("{PREFIX}{digest}")
         };
-        let keys = WorkflowPollKeys { binding: key(PREFIX, "binding", &id), result: key(PREFIX, "result", &id) };
-        let mut legacy_keys = vec![];
-        if let Some(raw) = raw_id.map(str::trim).filter(|raw| !raw.is_empty() && *raw != id) {
-            legacy_keys.push(WorkflowPollKeys { binding: key(LEGACY_PREFIX, "binding", raw), result: key(LEGACY_PREFIX, "result", raw) });
-        }
-        legacy_keys.push(WorkflowPollKeys { binding: key(LEGACY_PREFIX, "binding", &id), result: key(LEGACY_PREFIX, "result", &id) });
-        Ok(WorkflowPollRequest { keys, legacy_keys, expiration_cap: None, pending_ttl: pending_ttl(default_wait), kinds: normalized(kinds), id })
-    }
-
-    /// Only an existing answer can select the old exact-spelling key. When
-    /// its binding needs renewal, do the original bind/replay under the
-    /// transition lock; never create legacy aliases for new requests.
-    async fn replay_legacy_workflow_poll_in(
-        &self, tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
-    ) -> Result<Option<Value>> {
-        // With no former-spelling row live, none of this request's can be
-        // (Server #1683): the one probe replaces a read per legacy key.
-        if !Self::legacy_workflow_polls_live(tx).await? {
-            return Ok(None);
-        }
-        for keys in &request.legacy_keys {
-            let mut legacy = request.legacy(keys);
-            let Some(row) = Self::query(DB::QUERY_CACHE_GET).bind(&legacy.keys.result).fetch_optional(&mut **tx).await? else { continue; };
-            let expiration = DB::number(&row, "expiration")?;
-            if expiration <= epoch() { continue; }
-            // Recovering an expired binding cannot start a new drain window
-            // beyond the retained answer's original absolute expiry.
-            legacy.expiration_cap = Some(expiration);
-            let cached = Self::bind_workflow_poll(tx, &legacy).await?;
-            if let Some(answer) = self.deliverable_workflow_poll(tx, &legacy, worker_id, queue, cached).await? { return Ok(Some(answer)); }
-        }
-        Ok(None)
-    }
-
-    /// Former keys are irreversible digests. An unknown padded predecessor
-    /// cannot be enumerated from a normalized ID. Until all former rows have
-    /// expired, decline a new canonical claim instead of splitting its lease.
-    /// Exact known predecessor answers still replay, without renewing them.
-    async fn workflow_poll_normalization_ready(
-        tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest,
-    ) -> Result<()> {
-        if request.keys.binding.starts_with(PREFIX) && Self::legacy_workflow_polls_live(tx).await? {
-            return Err(normalization_pending(&request.id));
-        }
-        Ok(())
-    }
-
-    /// Whether any former-spelling workflow poll row is still live. Only a
-    /// legacy replay writes such a row, and only after finding a live one,
-    /// so once none is live none can become live: a `false` answers the
-    /// rest of the transaction without another read (Server #1683). A
-    /// `true` is read again, because rows expire while the transaction runs.
-    async fn legacy_workflow_polls_live(tx: &mut Transaction<'_, DB>) -> Result<bool> {
-        if tx.legacy_workflow_polls_live == Some(false) {
-            return Ok(false);
-        }
-        let live = Self::query(DB::WORKFLOW_POLL_LEGACY_ACTIVE).bind(epoch()).fetch_optional(&mut **tx).await?.is_some();
-        tx.legacy_workflow_polls_live = Some(live);
-        Ok(live)
+        let keys = WorkflowPollKeys { binding: key("binding"), result: key("result") };
+        Ok(WorkflowPollRequest { keys, pending_ttl: pending_ttl(default_wait), kinds: normalized(kinds), id })
     }
 
     /// At the start of a poll: bind the request ID to its kind set, then
@@ -344,14 +260,9 @@ store_methods! {
         worker_id: &str,
         queue: &str,
     ) -> Result<Option<Value>> {
-        if let Some(answer) = self.replay_legacy_workflow_poll_in(tx, request, worker_id, queue).await? {
-            tx.workflow_poll_replayed = Some(request.keys.binding.clone());
-            return Ok(Some(answer));
-        }
         self.sweep_workflow_poll_rows(tx).await?;
         let cached = Self::bind_workflow_poll(tx, request).await?;
         let replay = self.deliverable_workflow_poll(tx, request, worker_id, queue, cached).await?;
-        if replay.is_none() { Self::workflow_poll_normalization_ready(tx, request).await?; }
         tx.workflow_poll_replayed = Some(request.keys.binding.clone());
         Ok(replay)
     }
@@ -362,7 +273,7 @@ store_methods! {
     /// claim waits and then sees this one's answer.
     pub(super) async fn bind_workflow_poll(tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest) -> Result<Option<DB::Row>> {
         let binding = json!({"task_kinds": request.kinds});
-        let expiration = (epoch() + request.pending_ttl).min(request.expiration_cap.unwrap_or(i64::MAX));
+        let expiration = epoch() + request.pending_ttl;
         Self::query(DB::QUERY_CACHE_LOCK)
             .bind(&request.keys.binding)
             .bind(binding.to_string())
@@ -436,9 +347,7 @@ store_methods! {
         queue: &str,
         cached: Option<DB::Row>,
     ) -> Result<Option<Value>> {
-        let answer = self.deliverable_workflow_poll(tx, request, worker_id, queue, cached).await?.filter(|answer| answer["task"].is_object());
-        if answer.is_none() { Self::workflow_poll_normalization_ready(tx, request).await?; }
-        Ok(answer)
+        Ok(self.deliverable_workflow_poll(tx, request, worker_id, queue, cached).await?.filter(|answer| answer["task"].is_object()))
     }
 
     /// `cachedTaskStillDeliverable` for a workflow task: leased on this
@@ -558,10 +467,6 @@ store_methods! {
         #[cfg(debug_assertions)]
         super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Terminal).await;
         let mut tx = self.begin().await?;
-        if let Some(answer) = self.replay_legacy_workflow_poll_in(&mut tx, request, worker_id, queue).await? {
-            tx.commit().await?;
-            return Ok(Some(answer));
-        }
         let cached = Self::bind_workflow_poll(&mut tx, request).await?;
         let lease = self.deliverable_workflow_lease(&mut tx, request, worker_id, queue, cached).await?;
         if lease.is_none() && remembered {
@@ -621,26 +526,9 @@ store_methods! {
     }
 
     #[cfg(test)]
-    pub(super) async fn assert_workflow_poll_binding_expiry_for_test(&self, request: &WorkflowPollRequest) {
-        let binding = Self::query(DB::QUERY_CACHE_GET).bind(&request.keys.binding).fetch_one(&self.pool).await.unwrap();
-        let result = Self::query(DB::QUERY_CACHE_GET).bind(&request.keys.result).fetch_one(&self.pool).await.unwrap();
-        assert!(DB::number(&binding, "expiration").unwrap() <= DB::number(&result, "expiration").unwrap(),
-            "binding recovery cannot extend the original predecessor answer's drain window");
-    }
-
-    #[cfg(test)]
-    pub(super) async fn expire_workflow_poll_for_test(&self, request: &WorkflowPollRequest) {
-        for key in [&request.keys.binding, &request.keys.result] {
-            let row = Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_one(&self.pool).await.unwrap();
-            Self::query(DB::QUERY_CACHE_UPDATE).bind(DB::string(&row, "value").unwrap())
-                .bind(epoch() - 1).bind(key).execute(&self.pool).await.unwrap();
-        }
-    }
-
-    #[cfg(test)]
     pub(super) async fn qualify_workflow_poll_cache_writes(&self) {
         let mut tx = self.begin().await.unwrap();
-        let key = "dw-native-workflow-poll:upsert-control";
+        let key = "dw-native-workflow-poll-v2:upsert-control";
         for (index, value) in [json!({"first":true}), json!({"replacement":null}), json!({"expired":"replaced"})].into_iter().enumerate() {
             let (result, count) = super::sql_counts::measure(Self::put_workflow_poll_row(&mut tx, key, &value, 60)).await;
             result.unwrap();
@@ -657,40 +545,12 @@ store_methods! {
         assert!(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_optional(&self.pool).await.unwrap().is_none());
         self.qualify_workflow_poll_pair_writes().await;
         self.qualify_workflow_poll_pair_reads().await;
-        self.qualify_legacy_workflow_poll_probe().await;
-    }
-
-    /// Server #1683: with no former-spelling row live, a poll reads no
-    /// legacy key and probes once per transaction; with one live, every
-    /// legacy key is read and the normalization fence still refuses.
-    #[cfg(test)]
-    async fn qualify_legacy_workflow_poll_probe(&self) {
-        let request = self.workflow_poll_request_for(None, "probe-worker", "probe-queue", "probe-id".into(), Some(" probe-id"), 30, &["workflow"]).unwrap();
-        assert_eq!(request.legacy_keys.len(), 1);
-        let mut tx = self.begin().await.unwrap();
-        let (replayed, counts) = super::sql_counts::measure(self.replay_workflow_poll_in(&mut tx, &request, "probe-worker", "probe-queue")).await;
-        assert_eq!(replayed.unwrap(), None);
-        assert_eq!(counts.count(DB::QUERY_CACHE_GET), 0, "no legacy key is read while none is live");
-        assert_eq!(counts.count(DB::WORKFLOW_POLL_LEGACY_ACTIVE), 1, "one probe answers the replay and the fence");
-        let (lease, counts) = super::sql_counts::measure(self.deliverable_workflow_lease(&mut tx, &request, "probe-worker", "probe-queue", None)).await;
-        assert_eq!(lease.unwrap(), None);
-        assert_eq!(counts.count(DB::WORKFLOW_POLL_LEGACY_ACTIVE), 0, "the transaction keeps the answer");
-        tx.rollback().await.unwrap();
-
-        // Another request's live former-spelling row keeps the fence.
-        let mut tx = self.begin().await.unwrap();
-        Self::put_workflow_poll_row(&mut tx, &format!("{LEGACY_PREFIX}other-request"), &json!({"task":null}), 60).await.unwrap();
-        let (replayed, counts) = super::sql_counts::measure(self.replay_workflow_poll_in(&mut tx, &request, "probe-worker", "probe-queue")).await;
-        assert!(matches!(replayed, Err(RuntimeError::Protocol { ref response, .. }) if response["reason"] == "workflow_poll_normalization_pending"));
-        assert_eq!(counts.count(DB::QUERY_CACHE_GET), 1, "each legacy key is read while one is live");
-        assert_eq!(counts.count(DB::WORKFLOW_POLL_LEGACY_ACTIVE), 2, "a live answer is read again");
-        tx.rollback().await.unwrap();
     }
 
     #[cfg(test)]
     async fn qualify_workflow_poll_pair_writes(&self) {
-        let keys = WorkflowPollKeys {binding:"dw-native-workflow-poll:pair-binding".into(),
-            result:"dw-native-workflow-poll:pair-result".into()};
+        let keys = WorkflowPollKeys {binding:"dw-native-workflow-poll-v2:pair-binding".into(),
+            result:"dw-native-workflow-poll-v2:pair-result".into()};
         let binding = json!({"task_kinds":["workflow","update_validation"]});
         let stored = |row: DB::Row| (DB::string(&row,"value").unwrap(),DB::number(&row,"expiration").unwrap());
         // The pair statement stores exactly the rows the two sequential
@@ -698,7 +558,7 @@ store_methods! {
         // the two rows already exists, and touches no other key.
         for existing in [0,1,2,3] {
             let mut tx = self.begin().await.unwrap();
-            Self::put_workflow_poll_row_until(&mut tx,"dw-native-workflow-poll:pair-neighbour",&json!({"kept":true}),7).await.unwrap();
+            Self::put_workflow_poll_row_until(&mut tx,"dw-native-workflow-poll-v2:pair-neighbour",&json!({"kept":true}),7).await.unwrap();
             for (bit,key) in [(1,&keys.binding),(2,&keys.result)] {
                 if existing & bit != 0 {
                     Self::put_workflow_poll_row_until(&mut tx,key,&json!({"old":bit}),1).await.unwrap();
@@ -729,7 +589,7 @@ store_methods! {
                     assert_eq!(stored(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_one(&mut *tx).await.unwrap()),expected);
                 }
             }
-            let neighbour = Self::query(DB::QUERY_CACHE_GET).bind("dw-native-workflow-poll:pair-neighbour").fetch_one(&mut *tx).await.unwrap();
+            let neighbour = Self::query(DB::QUERY_CACHE_GET).bind("dw-native-workflow-poll-v2:pair-neighbour").fetch_one(&mut *tx).await.unwrap();
             assert_eq!(stored(neighbour),(json!({"kept":true}).to_string(),7));
             tx.rollback().await.unwrap();
         }
@@ -765,7 +625,7 @@ store_methods! {
         // as its binding. These are cache-writer vectors, not admitted
         // protocol deliveries.
         let request = WorkflowPollRequest {id:"pair-writer".into(),keys:keys.clone(),pending_ttl:35,
-            kinds:normalized(&["workflow","update_validation"]),legacy_keys:vec![],expiration_cap:None};
+            kinds:normalized(&["workflow","update_validation"])};
         for (response,ttl,kept) in [
             (json!({"task":null,"poll_status":"empty"}),35,35),
             (json!({"task":{"task_id":"workflow","lease_expires_at":"2000-01-01T00:00:00Z"},"poll_status":"leased"}),35,3600),
@@ -792,8 +652,8 @@ store_methods! {
 
     #[cfg(test)]
     async fn qualify_workflow_poll_pair_reads(&self) {
-        let keys = WorkflowPollKeys {binding:"dw-native-workflow-poll:read-binding".into(),
-            result:"dw-native-workflow-poll:read-result".into()};
+        let keys = WorkflowPollKeys {binding:"dw-native-workflow-poll-v2:read-binding".into(),
+            result:"dw-native-workflow-poll-v2:read-result".into()};
         for existing in [0,1,2,3] {
             let mut tx = self.begin().await.unwrap();
             for (bit,key,value,expiration) in [
@@ -830,7 +690,7 @@ store_methods! {
     #[cfg(test)]
     async fn qualify_workflow_poll_pair_decoding(&self, keys: &WorkflowPollKeys) {
         let request = WorkflowPollRequest {id:"paired-reader".into(),keys:keys.clone(),pending_ttl:35,
-            kinds:vec!["workflow"],legacy_keys:vec![],expiration_cap:None};
+            kinds:vec!["workflow"]};
         let response = json!({"task":null,"poll_status":"empty"});
         for (conflict,expired) in [(false,false),(true,false),(false,true),(true,true)] {
             let mut tx = self.begin().await.unwrap();
@@ -840,7 +700,7 @@ store_methods! {
                 .bind(if conflict {"malformed JSON must not hide the kind conflict".into()} else {response.to_string()})
                 .bind(if expired {1_i64} else {2_000_000_000_i64}).execute(&mut *tx).await.unwrap();
             let (read,counts) = super::sql_counts::measure(
-                self.cached_workflow_poll_read_only_in(&mut tx,&request,keys,"reader","queue",false),
+                self.cached_workflow_poll_read_only_in(&mut tx,&request,"reader","queue"),
             ).await;
             assert_eq!(counts.total(),1);
             assert_eq!(counts.count(DB::QUERY_CACHE_GET_PAIR),1);
@@ -852,7 +712,7 @@ store_methods! {
                 let error = Self::bind_workflow_poll(&mut tx,&request).await.err().expect("kind binding must refuse before result parsing");
                 assert!(matches!(error,super::RuntimeError::Protocol {..}));
             } else {
-                assert_eq!(read.unwrap(),(!expired).then_some(response.clone()));
+                assert_eq!(read.unwrap(),None,"a snapshot replays only a lease");
                 // Snapshot reads leave expired rows alone, as before. The
                 // locked transition deletes them when interpreting its row.
                 assert!(Self::query(DB::QUERY_CACHE_GET).bind(&keys.result).fetch_optional(&mut *tx).await.unwrap().is_some());
@@ -879,7 +739,7 @@ store_methods! {
             }
             Self::query(DB::QUERY_CACHE_PUT).bind(&keys.result).bind("malformed result")
                 .bind(2_000_000_000_i64).execute(&mut *tx).await.unwrap();
-            let read = self.cached_workflow_poll_read_only_in(&mut tx,&request,keys,"reader","queue",false).await;
+            let read = self.cached_workflow_poll_read_only_in(&mut tx,&request,"reader","queue").await;
             if state == 2 { assert!(read.is_err()); } else { assert_eq!(read.unwrap(),None); }
             tx.rollback().await.unwrap();
         }
@@ -910,27 +770,6 @@ store_methods! {
         }
         Ok(())
     }
-}
-
-pub(super) fn normalization_pending(request_id: &str) -> RuntimeError {
-    RuntimeError::Protocol {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        response: normalization_pending_body(request_id),
-    }
-}
-
-fn normalization_pending_body(request_id: &str) -> Value {
-    json!({"task":null,"poll_status":"workflow_poll_normalization_pending",
-        "reason":"workflow_poll_normalization_pending","message":"workflow_poll_normalization_pending",
-        "retryable":true,"retry_after_seconds":1,"poll_request_id":request_id,
-        "retry_same_poll_request_id":true,"claim_admitted":false})
-}
-
-pub(super) fn is_normalization_pending_response(response: &Value) -> bool {
-    let Some(id) = response["poll_request_id"].as_str() else { return false; };
-    !id.is_empty() && id.chars().count() <= 255
-        && request_id(&json!({"poll_request_id":id})).as_deref() == Some(id)
-        && *response == normalization_pending_body(id)
 }
 
 #[cfg(test)]

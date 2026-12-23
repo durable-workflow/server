@@ -66,7 +66,7 @@ store_methods! {
     }
 
     async fn poll_work_family_count(&self, workflow: bool) -> usize {
-        let prefix = if workflow { "dw-native-workflow-poll:" } else { "dw-native-query-poll:" };
+        let prefix = if workflow { "dw-native-workflow-poll-v2:" } else { "dw-native-query-poll:" };
         let rows = Self::query(DB::QUERY_CACHE_PAGE).bind("").fetch_all(&self.pool).await.unwrap();
         rows.iter().filter(|row| DB::string(row, "key").unwrap().starts_with(prefix)).count()
     }
@@ -91,7 +91,7 @@ store_methods! {
         let task = self.poll_work_seed().await;
         Self::query("UPDATE workflow_tasks SET status='completed' WHERE id=$1").bind(&task).execute(&self.pool).await.unwrap();
         for index in 0..20 {
-            for prefix in ["dw-native-workflow-poll:", "dw-native-query-poll:"] {
+            for prefix in ["dw-native-workflow-poll-v2:", "dw-native-query-poll:"] {
                 Self::query(DB::QUERY_CACHE_INSERT).bind(format!("{prefix}{index:03}"))
                     .bind("{\"expired\":true}").bind(1_i64).execute(&self.pool).await.unwrap();
             }
@@ -116,7 +116,7 @@ store_methods! {
         self.sweep_poll_rows(&mut tx).await.unwrap();
         self.sweep_poll_receipts(&mut tx).await.unwrap();
         // Expired point reads remain absent while the sweep is throttled.
-        assert!(Self::workflow_poll_row(&mut tx, "dw-native-workflow-poll:019").await.unwrap().is_none());
+        assert!(Self::workflow_poll_row(&mut tx, "dw-native-workflow-poll-v2:019").await.unwrap().is_none());
         assert!(Self::poll_row(&mut tx, "dw-native-query-poll:019").await.unwrap().is_none());
         tx.commit().await.unwrap();
         assert_eq!(self.poll_work_family_count(true).await, 12);
