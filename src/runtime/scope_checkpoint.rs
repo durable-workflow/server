@@ -308,7 +308,7 @@ store_methods! {
             // workflow sees the cancellation are recorded as a completion
             // records them (Server #2085). Afterwards only cleanup is.
             let admitted = if DB::optional_number(&run, "cancellation_delivery_sequence")?.is_none() {
-                super::store::refused_under_request(commands, false).is_none()
+                super::store::refused_under_request(commands, false, checkpoint.start_sequence - 1).is_none()
             } else {
                 Self::root_cleanup_proved(&mut tx, &run, checkpoint.start_sequence).await?
             };

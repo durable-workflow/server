@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "121"
+  version: "122"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -5287,8 +5287,8 @@ components:
               type: { const: cancel_selection_operation }
             required: [type]
           then:
-            description: Cancels the exact losing activity or timer of a recorded two-member Native selection. A timer loses to an activity, a child, a group of children or a condition wait; an activity loses to a timer. Member 0 is at the selection's first sequence and member 1 at its last. A terminal loser keeps its existing outcome. A successful cancellation records SelectionOperationCancelled on the applying workflow task.
-            required: [selection_group_id, member_key, member_index, member_base_sequence, member_size, operation_kind, operation_identity]
+            description: Cancels the exact losing activity or timer of a recorded two-member Native selection. A timer loses to an activity, a child, a group of children or a condition wait; an activity loses to a timer. Member 0 is at the selection's first sequence and member 1 at its last. A terminal loser keeps its existing outcome. A successful cancellation records SelectionOperationCancelled, with the loser's ID, on the applying workflow task.
+            required: [selection_group_id, member_key, member_index, member_base_sequence, member_size, operation_kind]
             properties:
               selection_group_id: { type: string, pattern: "^select-calls:[1-9][0-9]*:[1-9][0-9]*$" }
               member_key:
@@ -5299,7 +5299,7 @@ components:
               member_base_sequence: { type: integer, minimum: 1 }
               member_size: { type: integer, const: 1 }
               operation_kind: { type: string, enum: [activity, timer] }
-              operation_identity: { type: string, minLength: 1 }
+              operation_identity: { type: string, minLength: 1, description: The loser's activity execution or timer ID. It may be left out; the Server then finds the loser by its group and sequence. }
     LocalActivityAttemptReport:
       type: object
       additionalProperties: false

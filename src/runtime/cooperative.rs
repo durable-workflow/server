@@ -162,83 +162,19 @@ fn validation_refusal(task_id: &str, run_id: &str, error: RuntimeError) -> Runti
     }
 }
 
-/// `WorkflowStepHistory::WORKFLOW_STEP_EVENT_TYPES` without activity starts
-/// and heartbeats: each follows its own `ActivityScheduled` at the same
-/// sequence, so neither changes a boundary's shape, and heartbeats are
-/// unbounded.
-const STEP_EVENTS: [&str; 30] = [
-    "CancellationScopeOpened", "ActivityScheduled", "ActivityRetryScheduled", "ActivityCompleted", "ActivityFailed",
-    "ActivityCancelled", "ActivityTimedOut", "ChildWorkflowScheduled", "ChildRunStarted", "ChildRunCompleted",
-    "ChildRunFailed", "ChildRunCancelled", "ChildRunTerminated", "ServiceCallStarted", "ServiceCallCompleted",
-    "ServiceCallFailed", "ServiceCallCancelled", "WorkflowContinuedAsNew", "ConditionWaitOpened",
-    "ConditionWaitSatisfied", "ConditionWaitTimedOut", "SignalWaitOpened", "SignalApplied", "MemoUpserted",
-    "SearchAttributesUpserted", "SideEffectRecorded", "VersionMarkerRecorded", "TimerScheduled", "TimerFired",
-    "TimerCancelled",
-];
+/// What a delivery's boundary check reads: every step with its outcome, and
+/// what decides a selection. Activity starts and heartbeats are left out:
+/// they stand at their activity's sequence, and heartbeats are unbounded.
+const BOUNDARY_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001";
 
-/// The typed history a group or selection-handle member check reads: each
-/// member's opening event and its resolutions, a service call's admission
-/// (`callKindAt` names it), and selection outcomes.
-const MEMBER_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('TimerScheduled','TimerFired','TimerCancelled','ActivityScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001";
-
-/// `CooperativeCancellationDelivery::callKindAt` for one event at a
-/// selection handle's lone operation: the call kind a delivery there
-/// prepares, the refusal for a kind Native does not prepare at a handle, or
-/// `None` for an event that names no kind. A service call's admission is
-/// `service_operation` (Server #1746, slice 8).
-fn handle_member_kind(event_type: &str, payload: &Value) -> Option<std::result::Result<&'static str, &'static str>> {
-    match event_type {
-        "ActivityScheduled" => Some(Ok("activity")),
-        "TimerScheduled" if payload["timer_kind"].is_null() || payload["timer_kind"] == "timer" => Some(Ok("timer")),
-        "ServiceOperationScheduled" | "ServiceCallStarted" => Some(Ok("service_operation")),
-        "TimerScheduled" | "ChildWorkflowScheduled" | "ConditionWaitOpened" | "SignalWaitOpened" => {
-            Some(Err("cancellation_delivery_boundary_not_available"))
-        }
-        _ => None,
-    }
-}
-
-/// `resolvedBeforeRequest`: a resolution at the member's sequence, or a
-/// cancelled selection operation covering it, recorded before the request.
-fn resolved_in(events: &[(i64, String, Value)], sequence: i64, request_sequence: i64) -> bool {
-    events.iter().any(|(at, event_type, payload)| {
-        *at < request_sequence
-            && super::step_outcomes::resolves_call(event_type)
-            && (payload["sequence"].as_i64() == Some(sequence)
-                || (event_type == "SelectionOperationCancelled"
-                    && payload["member_base_sequence"].as_i64().zip(payload["member_size"].as_i64())
-                        .is_some_and(|(base, size)| base >= 1 && base <= sequence && size > sequence - base)))
-    })
-}
-
-/// `WorkflowStepHistory::eventMatchesShape` for an activity or timer call.
-fn matches_call_shape(call_kind: &str, event_type: &str, payload: &Value) -> bool {
-    match call_kind {
-        "activity" => {
-            matches!(event_type, "ActivityScheduled" | "ActivityRetryScheduled" | "ActivityCompleted"
-                | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut")
-                // `isLocalActivityEvent`
-                && payload["execution_mode"] != "local"
-                && payload["local_activity"] != true
-        }
-        // `WorkflowStepHistory::LOCAL_ACTIVITY`: the same events, marked local.
-        "local_activity" => {
-            matches!(event_type, "ActivityScheduled" | "ActivityRetryScheduled" | "ActivityCompleted"
-                | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut")
-                && (payload["execution_mode"] == "local" || payload["local_activity"] == true)
-        }
-        // `WorkflowStepHistory::SERVICE_OPERATION`.
-        "service_operation" => {
-            matches!(event_type, "ServiceOperationScheduled" | "ServiceCallStarted" | "ServiceCallCompleted"
-                | "ServiceCallFailed" | "ServiceCallCancelled")
-        }
-        "timer" => {
-            matches!(event_type, "TimerScheduled" | "TimerFired" | "TimerCancelled")
-                // `isPureTimerEvent`: a wait's timeout timer belongs to the wait.
-                && !matches!(payload["timer_kind"].as_str(), Some("condition_timeout" | "signal_timeout"))
-        }
-        _ => false,
-    }
+/// What a delivery still waits for at its boundary.
+#[derive(Default)]
+struct Held {
+    /// Activities whose `wait_cancellation_completed` policy holds the
+    /// delivery until their workers acknowledge the stop (Server #958).
+    activities: Vec<String>,
+    /// A child workflow under the same policy is still open.
+    child: bool,
 }
 
 impl<DB: Backend> Store<DB>
@@ -515,138 +451,40 @@ where
                 "cancellation_delivery_sequence_mismatch",
             )));
         }
-        // Activities whose `wait_cancellation_completed` policy holds this
-        // delivery until their workers acknowledge the stop (Server #958).
-        let mut waits: Vec<String> = Vec::new();
-        let mut waiting_for_child = false;
+        // The same check as for a scope (`CooperativeCancellationDelivery::
+        // validateCallBoundary`), whatever stands at the boundary.
+        let events = Self::boundary_events(&mut tx, &run_id).await?;
+        let boundary = super::cancellation_scopes::Boundary::new(sequence, call_kind, span, operation_sequence, operation_span);
+        if let Some(reason) = super::cancellation_scopes::call_boundary(&events, next, request_sequence, &boundary) {
+            return Err(refusal(refuse(StatusCode::CONFLICT, reason)));
+        }
+        let mut held = Held::default();
         let mut waiting_for_service: Option<Value> = None;
-        if call_kind == "parallel" {
-            // `parallelEligibility`; a boundary at the next sequence has no
-            // authored member yet.
-            if sequence < next {
-                let members = Self::parallel_members(&mut tx, &run_id, sequence, span, request_sequence).await.map_err(refusal)?;
-                waits.extend(Self::cancel_members(&mut tx, &run, request_id, task_id, &members).await.map_err(refusal)?);
-            }
-        } else if call_kind == "selection_handle" {
-            // `validateCallBoundary` for a handle: it is awaited at the next
-            // sequence, over an operation range already authored. A range of
-            // one is eligible unless it resolved before the request; a wider
-            // range is a parallel group.
-            let start = operation_sequence.expect("a selection handle names its operation");
-            if sequence != next || start >= next || operation_span > next - start {
-                return Err(refusal(refuse(StatusCode::CONFLICT, "cancellation_delivery_sequence_mismatch")));
-            }
-            let members = if operation_span > 1 {
-                Self::parallel_members(&mut tx, &run_id, start, operation_span, request_sequence).await.map_err(refusal)?
-            } else {
-                let Some(kind) = Self::member_kind(&mut tx, &run_id, start).await? else {
-                    return Err(refusal(refuse(StatusCode::CONFLICT, "cancellation_delivery_sequence_mismatch")));
-                };
-                if Self::resolved_before(&mut tx, &run_id, start, request_sequence).await? {
-                    return Err(refusal(refuse(StatusCode::CONFLICT, "cancellation_delivery_not_eligible")));
-                }
-                vec![(start, kind)]
-            };
-            if let [(member, "service_operation")] = members[..] {
-                // `cancelOpenWaitAtSequence` for a lone service call, which
-                // `callKindAt` names: prepared as a delivery at the call, and
-                // a held wait binds this handle so the handle resumes it
-                // (Server #1746, slice 8).
-                match Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], member, codec).await? {
-                    Ok(wait) => waiting_for_service = wait.map(|mut wait| {
+        let lone_service = range_span == 1 && events.iter().any(|event| event.payload["sequence"] == range_start
+            && matches!(event.kind.as_str(), "ServiceOperationScheduled" | "ServiceCallStarted"));
+        if lone_service {
+            // The target the call started is asked to cancel, and the
+            // delivery waits for the call to close (Server #1746). A selection
+            // handle that holds the wait is the one that resumes it.
+            match Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], range_start, codec).await? {
+                Ok(wait) => waiting_for_service = wait.map(|mut wait| {
+                    if operation_sequence.is_some() {
                         wait["boundary"] = super::service_calls::cancellation::held_boundary(sequence, call_kind, operation_sequence, operation_span);
-                        wait
-                    }),
-                    Err(reason) => return Err(delivery_refusal(task_id, &run_id, reason)),
-                }
-            } else {
-                waits.extend(Self::cancel_members(&mut tx, &run, request_id, task_id, &members).await.map_err(refusal)?);
+                    }
+                    wait
+                }),
+                Err(reason) => return Err(delivery_refusal(task_id, &run_id, reason)),
             }
-        } else if call_kind == "child" {
-            if sequence < next {
-                let boundary = Self::validate_child_cancellation_boundary(
-                    &mut tx,
-                    &run_id,
-                    sequence,
-                    request_sequence,
-                )
-                .await
-                .map_err(refusal)?;
-                // `ChildCancellation::prepare`: a waiting policy holds the
-                // delivery and releases the claim until the child closes.
-                waiting_for_child = boundary.policy != "abandon"
-                    && Self::prepare_child_cancellation(&mut tx, &task, request_id, &requested["cancellation"], sequence, &boundary, codec).await?;
-            }
-        } else if call_kind == "service_operation" {
-            // `validateCallBoundary`, then `ServiceOperationCancellation::prepare`:
-            // the target the call started is asked to cancel, and the
-            // delivery waits for the call to close (Server #1746).
-            Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
-                .await
-                .map_err(refusal)?;
-            if sequence < next {
-                match Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], sequence, codec).await? {
-                    Ok(wait) => waiting_for_service = wait,
-                    Err(reason) => return Err(delivery_refusal(task_id, &run_id, reason)),
-                }
-            }
-        } else if call_kind == "activity" {
-            // `validateCallBoundary`, then `cancelOpenWaitAtSequence` under
-            // the activity's own cancellation policy: an open activity at the
-            // sequence is cancelled under the request (or left running when
-            // abandoned), and one that resolved after the request takes the
-            // delivery as it is.
-            Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
-                .await
-                .map_err(refusal)?;
-            if sequence < next {
-                waits.extend(Self::cancel_activity_member(&mut tx, &run_id, request_id, sequence).await.map_err(refusal)?);
-            }
-        } else if call_kind == "local_activity" {
-            // A local activity runs inside the worker's own claim, and Native
-            // records it only when that claim completes (`record_local_activity`).
-            // So the boundary is the next sequence, which the call has not yet
-            // authored, or a recorded local activity that resolved after the
-            // request. Native holds no attempt to stop: the worker stops its
-            // own callback, as PHP's `validateCallBoundary` expects.
-            Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
-                .await
-                .map_err(refusal)?;
-            // A prepared local attempt is open work under its own policy, as
-            // `cancelOpenWaitAtSequence` treats an activity.
-            if sequence < next {
-                waits.extend(Self::cancel_activity_member(&mut tx, &run_id, request_id, sequence).await.map_err(refusal)?);
-            }
-        } else if matches!(call_kind, "condition" | "signal") {
-            if sequence < next {
-                Self::validate_wait_cancellation_boundary(&mut tx, &run_id, sequence, call_kind, request_sequence)
+        } else {
+            // Everything still open at the boundary ends, whatever its kind.
+            // A step that isn't scheduled yet has nothing to end.
+            for step in range_start..range_start + range_span {
+                Self::cancel_step(&mut tx, &run, &task, request_id, &requested["cancellation"], step, &events, request_sequence, &codec, &mut held)
                     .await
                     .map_err(refusal)?;
             }
-            // `cancelOpenWaitAtSequence`: a timed wait's pending timeout timer is
-            // cancelled, as at a timer boundary.
-            if let Some(timer) = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence=$2")
-                .bind(&run_id).bind(sequence).fetch_optional(&mut *tx).await?
-                && DB::string(&timer, "status")? == "pending"
-            {
-                Self::cancel_root_timer(&mut tx, &run, request_id, &timer, Some(task_id), now()).await?;
-            }
-        } else {
-            // A timer: `validateCallBoundary`, then `cancelOpenWaitAtSequence`
-            // cancels it while pending. A wait's timeout timer is not a timer
-            // boundary, and a timer that fired after the request takes the
-            // delivery as it is.
-            Self::validate_call_boundary(&mut tx, &run_id, sequence, call_kind, sequence < next, request_sequence)
-                .await
-                .map_err(refusal)?;
-            if let Some(timer) = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence=$2")
-                .bind(&run_id).bind(sequence).fetch_optional(&mut *tx).await?
-                && DB::string(&timer, "status")? == "pending"
-            {
-                Self::cancel_root_timer(&mut tx, &run, request_id, &timer, Some(task_id), now()).await?;
-            }
         }
-        if waiting_for_child || waiting_for_service.is_some() || !waits.is_empty() {
+        if held.child || waiting_for_service.is_some() || !held.activities.is_empty() {
             let task_payload = DB::optional_document_row(&task, "payload")?;
             let turn = task_payload.as_ref().and_then(|payload| payload[super::workflow_turns::CLAIM_ORDINAL].as_i64());
             let at = now();
@@ -654,24 +492,24 @@ where
                 .bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
             let reason = if let Some(wait) = waiting_for_service {
                 // The released task holds the call it waits on.
-                let mut held = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
-                held[super::service_calls::cancellation::SERVICE_WAIT] = wait;
+                let mut payload = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
+                payload[super::service_calls::cancellation::SERVICE_WAIT] = wait;
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
-                    .bind(DB::document(&held)).bind(task_id).execute(&mut *tx).await?;
+                    .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
                 "cancellation_waiting_for_service_operation"
-            } else if waiting_for_child {
+            } else if held.activities.is_empty() {
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
                     .bind(task_id).execute(&mut *tx).await?;
                 "cancellation_waiting_for_child"
             } else {
                 // The released workflow task retains the activity stop wait
                 // so the final receipt can resume the run.
-                let mut held = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
-                held["cancellation_activity_wait"] = json!({"request_id":request_id,
+                let mut payload = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
+                payload["cancellation_activity_wait"] = json!({"request_id":request_id,
                     "root_request_id":requested["cancellation"]["root_request_id"],
-                    "cleanup_deadline_at":requested["cancellation"]["cleanup_deadline_at"],"execution_ids":waits});
+                    "cleanup_deadline_at":requested["cancellation"]["cleanup_deadline_at"],"execution_ids":held.activities});
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
-                    .bind(DB::document(&held)).bind(task_id).execute(&mut *tx).await?;
+                    .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
                 "cancellation_waiting_for_activity"
             };
             // The prerequisite wakes a different task. Close this writer's
@@ -937,230 +775,39 @@ where
         Ok(())
     }
 
-    /// The members of the parallel group a delivery names, with their call
-    /// kinds, under PHP's `parallelEligibility`. Every member must belong to
-    /// the group at its index, or the boundary is a shape mismatch. The group
-    /// is not eligible when a member failed, was cancelled or timed out
-    /// before the request, when its selection resolved before the request,
-    /// or when every member resolved before the request. Native authors
-    /// timer and activity members only; any other member kind keeps the
-    /// earlier refusal. A service call carries no group path, as in the
-    /// engine, so a span that covers one is a shape mismatch.
-    async fn parallel_members(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        sequence: i64,
-        span: i64,
-        request_sequence: i64,
-    ) -> Result<Vec<(i64, &'static str)>> {
-        let mismatch = || refuse(StatusCode::CONFLICT, "cancellation_delivery_shape_mismatch");
-        let not_eligible = || refuse(StatusCode::CONFLICT, "cancellation_delivery_not_eligible");
-        let unavailable = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "cancellation_delivery_boundary_not_available");
-        let events = Self::member_events(tx, run_id).await?;
-        let mut members = Vec::new();
-        let mut group_id = None;
-        let mut all_resolved = true;
-        for offset in 0..span {
-            let member = sequence + offset;
-            let mut scheduled = None;
-            for (_, event_type, payload) in &events {
-                if payload["sequence"].as_i64() != Some(member) {
-                    continue;
-                }
-                match event_type.as_str() {
-                    "TimerScheduled" | "ActivityScheduled" if scheduled.is_none() => {
-                        let kind = if event_type == "TimerScheduled" { "timer" } else { "activity" };
-                        scheduled = Some((kind, payload.clone()));
-                    }
-                    "ChildWorkflowScheduled" | "ConditionWaitOpened" | "SignalWaitOpened" => return Err(unavailable()),
-                    _ => {}
-                }
-            }
-            let (kind, scheduled) = scheduled.ok_or_else(mismatch)?;
-            let path = scheduled["parallel_group_path"].as_array().ok_or_else(mismatch)?;
-            let group = path
-                .iter()
-                .find(|group| {
-                    group["parallel_group_base_sequence"].as_i64() == Some(sequence)
-                        && group["parallel_group_size"].as_i64() == Some(span)
-                })
-                .ok_or_else(mismatch)?;
-            if group["parallel_group_index"].as_i64() != Some(offset)
-                || group_id.get_or_insert_with(|| group["parallel_group_id"].clone()) != &group["parallel_group_id"]
-            {
-                return Err(mismatch());
-            }
-            all_resolved &= resolved_in(&events, member, request_sequence);
-            if events.iter().any(|(at, event_type, payload)| {
-                *at < request_sequence
-                    && payload["sequence"].as_i64() == Some(member)
-                    && matches!(event_type.as_str(), "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut"
-                        | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated")
-            }) {
-                return Err(not_eligible());
-            }
-            members.push((member, kind));
-        }
-        if events.iter().any(|(at, event_type, payload)| {
-            *at < request_sequence && event_type == "SelectionResolved" && payload["selection_group_id"] == group_id.clone().unwrap_or(Value::Null)
-        }) || all_resolved
-        {
-            return Err(not_eligible());
-        }
-        Ok(members)
-    }
-
-    /// The typed history a member check reads: each event's history
-    /// sequence, type and payload.
-    async fn member_events(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<(i64, String, Value)>> {
-        let rows = Self::query(MEMBER_EVENTS_SQL)
-            .bind(run_id)
-            .fetch_all(&mut **tx)
-            .await?;
+    async fn boundary_events(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<super::cancellation_scopes::Event>> {
+        let rows = Self::query(BOUNDARY_EVENTS_SQL).bind(run_id).fetch_all(&mut **tx).await?;
         if rows.len() > 10000 {
             return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
         }
-        rows.iter()
-            .map(|row| Ok((DB::number(row, "sequence")?, DB::string(row, "event_type")?, DB::document_row(row, "payload")?)))
-            .collect()
+        rows.iter().map(Self::scope_event).collect()
     }
 
-    /// `callKindAt` for a selection handle's lone operation, the first typed
-    /// step at the sequence (`handle_member_kind`).
-    async fn member_kind(tx: &mut Transaction<'_, DB>, run_id: &str, sequence: i64) -> Result<Option<&'static str>> {
-        for (_, event_type, payload) in Self::member_events(tx, run_id).await? {
-            if payload["sequence"].as_i64() != Some(sequence) {
-                continue;
-            }
-            match handle_member_kind(&event_type, &payload) {
-                Some(Ok(kind)) => return Ok(Some(kind)),
-                Some(Err(reason)) => return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, reason)),
-                None => {}
-            }
-        }
-        Ok(None)
-    }
-
-    /// `resolvedBeforeRequest` for one member.
-    async fn resolved_before(tx: &mut Transaction<'_, DB>, run_id: &str, sequence: i64, request_sequence: i64) -> Result<bool> {
-        Ok(resolved_in(&Self::member_events(tx, run_id).await?, sequence, request_sequence))
-    }
-
-    /// `cancelOpenWaitAtSequence` for each member, in sequence order: a
-    /// pending timer is cancelled, and an open activity is handled under its
-    /// own cancellation policy. Returns the activities the delivery waits on.
-    async fn cancel_members(
-        tx: &mut Transaction<'_, DB>,
-        run: &DB::Row,
-        request_id: &str,
-        task_id: &str,
-        members: &[(i64, &'static str)],
-    ) -> Result<Vec<String>> {
-        let run_id = DB::string(run, "id")?;
-        let mut waits = Vec::new();
-        for (member, kind) in members {
-            if *kind == "activity" {
-                waits.extend(Self::cancel_activity_member(tx, &run_id, request_id, *member).await?);
-            } else if let Some(timer) = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence=$2")
-                .bind(&run_id).bind(*member).fetch_optional(&mut **tx).await?
-                && DB::string(&timer, "status")? == "pending"
-            {
-                Self::cancel_root_timer(tx, run, request_id, &timer, Some(task_id), now()).await?;
-            }
-        }
-        Ok(waits)
-    }
-
-    /// `validateCallBoundary` for an activity or timer call. Every typed step
-    /// at the sequence must have the call's shape
-    /// (`WorkflowStepHistory::assertCompatible`), and an authored sequence
-    /// must have typed history (`assertTypedHistoryRecorded`); either fault is
-    /// a shape mismatch. Then a call that resolved before the request is not
-    /// eligible (`resolvedBeforeRequest`). The next sequence may be a call not
-    /// yet authored.
-    async fn validate_call_boundary(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        sequence: i64,
-        call_kind: &str,
-        authored: bool,
-        request_sequence: i64,
+    /// `cancelOpenWaitAtSequence` for the step at `sequence`: an activity or a
+    /// child workflow under its own cancellation policy, and a pending timer,
+    /// which is also a wait's time limit. The delivery itself ends a wait
+    /// (`Waits::cancellation_delivered`). What had ended stays as it is.
+    #[allow(clippy::too_many_arguments)]
+    async fn cancel_step(
+        tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, request_id: &str, context: &Value, sequence: i64,
+        events: &[super::cancellation_scopes::Event], request_sequence: i64, codec: &Arc<Semaphore>, held: &mut Held,
     ) -> Result<()> {
-        let events = Self::query("SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001")
-            .bind(run_id)
-            .fetch_all(&mut **tx)
-            .await?;
-        if events.len() > 10000 {
-            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
-        }
-        let (mut typed, mut conflicting, mut resolved) = (false, false, false);
-        for event in &events {
-            let kind = DB::string(event, "event_type")?;
-            let payload = DB::document_row(event, "payload")?;
-            let at = payload["sequence"].as_i64() == Some(sequence);
-            if at && STEP_EVENTS.contains(&kind.as_str()) {
-                typed = true;
-                conflicting |= !matches_call_shape(call_kind, &kind, &payload);
+        let run_id = DB::string(run, "id")?;
+        if events.iter().any(|event| event.kind == "ChildWorkflowScheduled" && event.payload["sequence"] == sequence) {
+            if !super::cancellation_scopes::resolved_before(events, sequence, request_sequence) {
+                let boundary = Self::validate_child_cancellation_boundary(tx, &run_id, sequence, request_sequence).await?;
+                held.child |= boundary.policy != "abandon"
+                    && Self::prepare_child_cancellation(tx, task, request_id, context, sequence, &boundary, codec.clone()).await?;
             }
-            // A cancelled selection operation resolves each member it spans.
-            let covered = at
-                || (kind == "SelectionOperationCancelled"
-                    && payload["member_base_sequence"].as_i64().zip(payload["member_size"].as_i64())
-                        .is_some_and(|(base, size)| base >= 1 && base <= sequence && size > sequence - base));
-            resolved |= covered
-                && super::step_outcomes::resolves_call(&kind)
-                && DB::number(event, "sequence")? < request_sequence;
+            return Ok(());
         }
-        if conflicting || (authored && !typed) {
-            return Err(refuse(StatusCode::CONFLICT, "cancellation_delivery_shape_mismatch"));
-        }
-        if resolved {
-            return Err(refuse(StatusCode::CONFLICT, "cancellation_delivery_not_eligible"));
+        held.activities.extend(Self::cancel_activity_member(tx, &run_id, request_id, sequence).await?);
+        if let Some(timer) = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence=$2 AND status='pending'")
+            .bind(&run_id).bind(super::cancellation_scopes::stands_at(events, sequence)).fetch_optional(&mut **tx).await?
+        {
+            Self::cancel_root_timer(tx, run, request_id, &timer, Some(&DB::string(task, "id")?), now()).await?;
         }
         Ok(())
-    }
-
-    /// `validateCallBoundary` for a condition or signal wait: the authored
-    /// step at the sequence must be that wait (a timed wait's timeout timer
-    /// belongs to it), and it must not have resolved before the request.
-    async fn validate_wait_cancellation_boundary(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        sequence: i64,
-        call_kind: &str,
-        request_sequence: i64,
-    ) -> Result<()> {
-        let (opened, timeout_kind) = if call_kind == "condition" {
-            ("ConditionWaitOpened", "condition_timeout")
-        } else {
-            ("SignalWaitOpened", "signal_timeout")
-        };
-        let mismatch = || refuse(StatusCode::CONFLICT, "cancellation_delivery_shape_mismatch");
-        let events = Self::query("SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('TimerScheduled','ActivityScheduled','ChildWorkflowScheduled','ConditionWaitOpened','SignalWaitOpened','VersionMarkerRecorded','SideEffectRecorded','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','TimerFired','TimerCancelled') ORDER BY sequence LIMIT 10001")
-            .bind(run_id)
-            .fetch_all(&mut **tx)
-            .await?;
-        if events.len() > 10000 {
-            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
-        }
-        let mut found = false;
-        for event in &events {
-            let payload = DB::document_row(event, "payload")?;
-            if payload["sequence"].as_i64() != Some(sequence) {
-                continue;
-            }
-            match DB::string(event, "event_type")?.as_str() {
-                kind if kind == opened => found = true,
-                "TimerScheduled" if payload["timer_kind"] == timeout_kind => {}
-                "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "SignalApplied" | "TimerFired" | "TimerCancelled" => {
-                    if DB::number(event, "sequence")? < request_sequence {
-                        return Err(refuse(StatusCode::CONFLICT, "cancellation_delivery_not_eligible"));
-                    }
-                }
-                _ => return Err(mismatch()),
-            }
-        }
-        if found { Ok(()) } else { Err(mismatch()) }
     }
 
     async fn validate_child_cancellation_boundary(
@@ -1555,6 +1202,18 @@ where
         Ok(None)
     }
 
+    /// Whether the run's cancellation was requested after the task with
+    /// `payload` was handed out, so that its worker doesn't know of it.
+    pub(super) async fn cancellation_requested_since_claim(tx: &mut Transaction<'_, DB>, run: &DB::Row, payload: &Value) -> Result<bool> {
+        let (Some(request_id), Some(cut)) =
+            (DB::optional_string(run, "cancellation_request_command_id")?, payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64()) else {
+            return Ok(false);
+        };
+        Ok(Self::query("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2
+            AND event_type='CooperativeCancellationRequested' AND workflow_command_id=$3")
+            .bind(DB::string(run, "id")?).bind(cut).bind(request_id).fetch_optional(&mut **tx).await?.is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn request_cancellation(
         &self,
@@ -1763,28 +1422,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mysql_converts_the_member_events_statement() {
-        assert_eq!(sqlx::MySql::statement(MEMBER_EVENTS_SQL).matches('?').count(), 1);
-    }
-
-    #[test]
-    fn a_selection_handle_names_a_service_call_as_call_kind_at_does() {
-        // `callKindAt` maps a service call's admission to `service_operation`
-        // (Server #1746, slice 8).
-        assert_eq!(handle_member_kind("ServiceCallStarted", &json!({"sequence": 1})), Some(Ok("service_operation")));
-        assert_eq!(handle_member_kind("ServiceOperationScheduled", &json!({"sequence": 1})), Some(Ok("service_operation")));
-        assert_eq!(handle_member_kind("ActivityScheduled", &json!({})), Some(Ok("activity")));
-        assert_eq!(handle_member_kind("TimerScheduled", &json!({})), Some(Ok("timer")));
-        assert_eq!(handle_member_kind("TimerScheduled", &json!({"timer_kind": "timer"})), Some(Ok("timer")));
-        // A wait's timeout timer, and kinds Native does not prepare at a handle.
-        for (event, payload) in [("TimerScheduled", json!({"timer_kind": "signal_timeout"})), ("ChildWorkflowScheduled", json!({})),
-            ("ConditionWaitOpened", json!({})), ("SignalWaitOpened", json!({}))]
-        {
-            assert_eq!(handle_member_kind(event, &payload), Some(Err("cancellation_delivery_boundary_not_available")), "{event}");
-        }
-        // A terminal event names no kind.
-        assert_eq!(handle_member_kind("ServiceCallCompleted", &json!({})), None);
-        // The member check reads a service call's admission.
-        assert!(MEMBER_EVENTS_SQL.contains("'ServiceCallStarted'") && MEMBER_EVENTS_SQL.contains("'ServiceOperationScheduled'"));
+    fn mysql_converts_the_boundary_events_statement() {
+        assert_eq!(sqlx::MySql::statement(BOUNDARY_EVENTS_SQL).matches('?').count(), 1);
     }
 }

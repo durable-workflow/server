@@ -4863,10 +4863,10 @@ where
         // Server #1807: a pending run cancellation does not refuse the
         // acknowledgement, as PHP accepts it. A worker whose only open waits
         // are inside a shielded scope cannot deliver the request there. The
-        // acknowledgement below leaves the request undelivered and creates no
-        // task for it (only `resume_undelivered_cancellation`, after a
-        // completion, would), so a shielded member's resolution wakes the
-        // run and the request is delivered at its next wait outside the scope.
+        // acknowledgement below leaves a request that the worker was handed
+        // undelivered and creates no task for it, so a shielded member's
+        // resolution wakes the run and the request is delivered at its next
+        // wait outside the scope.
         if waiting {
             Self::every_update_answered(&mut tx, &run_id, &[]).await?;
         }
@@ -4965,8 +4965,14 @@ where
         // completes a task. A run that started before its worker registered
         // learns here which signals it takes, and gets the next one's task.
         Self::bind_update_contract(&mut tx, &task).await?;
+        let queue = DB::string(&run, "queue")?;
+        // A worker that saw the request and waits is inside a shielded scope.
+        // One that was handed its task before the request gets another task.
+        if Self::cancellation_requested_since_claim(&mut tx, &run, &payload).await? {
+            Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &queue).await?;
+        }
         // PHP releases the run and schedules its next message together.
-        Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, None, true).await?;
+        Self::enqueue_next_message(&mut tx, &run_id, &queue, None, true).await?;
         // A stop receipt that arrived during this claim wakes the scope
         // delivery the claim held.
         Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?;
@@ -5066,7 +5072,7 @@ where
             if !deferred
                 && Self::cancellation_request(run)?.is_some()
                 && DB::document_row(task, "payload")?[super::cooperative::CLAIM_KEY]["carried_cancellation"].is_null()
-                && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?)
+                && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?, Self::authored_sequence(tx, &run_id).await?)
             {
                 return Self::release_behind_request(tx, &run_id, task, attempt, reason).await.map(Some);
             }
@@ -5590,7 +5596,7 @@ where
         // as new (Server #2088).
         let request_moves = Self::request_movable(&mut tx, &run).await?;
         if Self::cancellation_request(&run)?.is_some()
-            && let Some(reason) = refused_under_request(commands, request_moves)
+            && let Some(reason) = refused_under_request(commands, request_moves, Self::authored_sequence(&mut tx, &run_id).await?)
         {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, reason));
         }
@@ -8202,13 +8208,16 @@ fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
 /// the delivery accept the same commands (Server #2085).
 ///
 /// `resolve_condition_wait` is accepted because it starts nothing: it says that
-/// an input ended a wait before the request reached it.
+/// an input ended a wait before the request reached it. A condition that is
+/// already true is opened and ended at once, so it is accepted too.
 ///
 /// `movable`: the request wasn't delivered yet, so the run may still continue
 /// as new and take the request along (Server #2088).
-pub(super) fn refused_under_request(commands: &[Value], movable: bool) -> Option<&'static str> {
-    let accepted = |command: &Value| {
-        movable && command["type"] == "continue_as_new" || matches!(
+///
+/// `authored`: the run's last sequence before these commands.
+pub(super) fn refused_under_request(commands: &[Value], movable: bool, authored: i64) -> Option<&'static str> {
+    let accepted = |(index, command): (usize, &Value)| {
+        super::condition_waits::opens_already_true(commands, index, authored) || movable && command["type"] == "continue_as_new" || matches!(
             command["type"].as_str(),
             Some(
                 "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
@@ -8218,7 +8227,7 @@ pub(super) fn refused_under_request(commands: &[Value], movable: bool) -> Option
             )
         )
     };
-    if !commands.iter().all(accepted) {
+    if !commands.iter().enumerate().all(accepted) {
         Some("cancellation_cleanup_command_not_available")
     } else if commands.iter().any(|command| command.get("parallel_group_path").is_some()) {
         Some("development_selection_cancellation_unqualified")

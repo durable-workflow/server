@@ -63,10 +63,12 @@ pub(super) const MINIMUM_SDKS: [(&str, &str, &str); 5] = [
 
 /// The refusal of a worker whose SDK can't complete a task here. A version
 /// that doesn't come from one of these SDKs, or isn't a release number, passes.
+/// So does 0.0.0, with or without a suffix: an SDK used from its source.
 fn sdk_too_old(sdk_version: Option<&str>) -> Option<Value> {
     let (name, version) = sdk_version?.trim().strip_prefix("durable-workflow-")?.split_once('/')?;
     let (_, language, minimum) = MINIMUM_SDKS.iter().find(|(runtime, ..)| *runtime == name)?;
-    let release = version.split('.').take(2).filter(|part| part.parse::<u64>().is_ok()).count() == 2;
+    let release = version.split('.').take(2).filter(|part| part.parse::<u64>().is_ok()).count() == 2
+        && version.split(['-', '+']).next() != Some("0.0.0");
     (release && !at_least(Some(version), minimum)).then(|| json!({
         "reason": "worker_sdk_too_old",
         "message": format!("{language} SDK {version} can't complete tasks on this Server. Upgrade to {minimum} or later."),
@@ -379,11 +381,13 @@ mod tests {
             ("durable-workflow-go/1.26.0", "Go SDK 1.26.0 can't complete tasks on this Server. Upgrade to 1.27.0 or later."),
             ("durable-workflow-php/3.69.1", "PHP SDK 3.69.1 can't complete tasks on this Server. Upgrade to 3.70.0 or later."),
             ("durable-workflow-typescript/0.6.2", "TypeScript SDK 0.6.2 can't complete tasks on this Server. Upgrade to 0.7.0 or later."),
+            ("durable-workflow-typescript/0.0.1", "TypeScript SDK 0.0.1 can't complete tasks on this Server. Upgrade to 0.7.0 or later."),
         ] {
             assert_eq!(sdk_too_old(Some(version)).unwrap()["message"], message);
         }
         for version in [None, Some(""), Some("durable-workflow-php/3.70.0"), Some("durable-workflow-python/2.64.0rc1"),
             Some("durable-workflow-rust/6.18.0"), Some("durable-workflow-php/source-development"), Some("durable-workflow-python/unknown"),
+            Some("durable-workflow-go/0.0.0+unknown"), Some("durable-workflow-typescript/0.0.0"), Some("durable-workflow-rust/0.0.0-dev"),
             Some("durable-workflow-php"), Some("2.0.0"), Some("my-worker/1.0.0")] {
             assert!(sdk_too_old(version).is_none(), "{version:?}");
         }
