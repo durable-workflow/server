@@ -778,7 +778,7 @@ fn drifted_replay(task: &Value, reason: &str) -> Value {
 
 /// Admits the message that wakes the run's open condition wait and returns
 /// its update id, if any.
-async fn send_message(app: &Router, workflow: &str, consumer: &str) -> Value {
+pub(super) async fn send_message(app: &Router, workflow: &str, consumer: &str) -> Value {
     let (path, wait_for) = if consumer == "update" {
         (format!("/api/workflows/{workflow}/update/set"), json!("accepted"))
     } else {
@@ -790,7 +790,7 @@ async fn send_message(app: &Router, workflow: &str, consumer: &str) -> Value {
     receipt["update_id"].clone()
 }
 
-fn event_count(history: &Value, kind: &str) -> usize {
+pub(super) fn event_count(history: &Value, kind: &str) -> usize {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).count()
 }
 
@@ -878,7 +878,7 @@ async fn replay_blocked_message_task_repairs_on_the_same_run_and_delivers_its_me
     }
 }
 
-async fn unsafe_poll(app: &Router, kind: &str) -> Value {
+pub(super) async fn unsafe_poll(app: &Router, kind: &str) -> Value {
     let (status, body) = request_protocol(app, "POST", &format!("/api/worker/{kind}-tasks/poll"),
         json!({"worker_id":"unsafe-worker","task_queue":"test","timeout_seconds":0}), "1.20").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -886,7 +886,7 @@ async fn unsafe_poll(app: &Router, kind: &str) -> Value {
 }
 
 /// A worker with the run's cancellation, `finish` and the activity type.
-async fn repair_worker(app: &Router) {
+pub(super) async fn repair_worker(app: &Router) {
     let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({
         "worker_id":"unsafe-worker","task_queue":"test","runtime":"php","capabilities":["cooperative_cancellation","workflow_updates"],
         "supported_workflow_types":["echo"],"supported_activity_types":["activity-echo"],
@@ -897,32 +897,32 @@ async fn repair_worker(app: &Router) {
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
-async fn repair(app: &Router, workflow: &str) -> (StatusCode, Value) {
+pub(super) async fn repair(app: &Router, workflow: &str) -> (StatusCode, Value) {
     request(app, "POST", &format!("/api/workflows/{workflow}/repair"), json!({})).await
 }
 
 /// Reports the run's leased task as replay blocked.
-async fn block(app: &Router, task: &Value) {
+pub(super) async fn block(app: &Router, task: &Value) {
     let blocked = report(app, task, drifted_replay(task, "condition_wait_key_mismatch")).await;
     assert_eq!((blocked.0, blocked.1["recorded"].clone()), (StatusCode::OK, json!(true)), "{}", blocked.1);
 }
 
 /// The workflow's ready and leased workflow tasks.
-async fn open_tasks(app: &Router, workflow: &str) -> usize {
+pub(super) async fn open_tasks(app: &Router, workflow: &str) -> usize {
     let (status, debug) = request(app, "GET", &format!("/api/workflows/{workflow}/debug"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{debug}");
     debug["pending_workflow_tasks"].as_array().unwrap().iter()
         .filter(|task| matches!(task["status"].as_str(), Some("ready" | "leased"))).count()
 }
 
-async fn blocked_tasks(database: &TestDatabase, app: &Router, workflow: &str) -> bool {
+pub(super) async fn blocked_tasks(database: &TestDatabase, app: &Router, workflow: &str) -> bool {
     summaries_settled(database).await;
     let (status, debug) = request(app, "GET", &format!("/api/workflows/{workflow}/debug"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{debug}");
     debug["execution"]["liveness_state"] == "workflow_replay_blocked"
 }
 
-async fn wait_for_event(app: &Router, started: &Value, kind: &str) {
+pub(super) async fn wait_for_event(app: &Router, started: &Value, kind: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while event_count(&run_history(app, &started["workflow_id"], &started["run_id"]).await, kind) == 0 {
         assert!(tokio::time::Instant::now() < deadline, "no {kind}");
@@ -930,13 +930,19 @@ async fn wait_for_event(app: &Router, started: &Value, kind: &str) {
     }
 }
 
-fn timed_wait(seconds: i64) -> Value {
+pub(super) fn timed_wait(seconds: i64) -> Value {
     let mut wait = condition_wait();
     wait["timeout_seconds"] = json!(seconds);
     wait
 }
 
-fn completes_run() -> Value {
+/// A timer beside the wait. A wait's own time limit would wait for the message
+/// that arrived before it (Server #2109).
+fn timer(seconds: i64) -> Value {
+    json!({"type":"start_timer","delay_seconds":seconds})
+}
+
+pub(super) fn completes_run() -> Value {
     json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])
 }
 
@@ -951,7 +957,7 @@ async fn a_blocked_run_is_repaired_beside_its_pending_timer_and_running_activity
     let started = start(&app, "beside-open-work").await;
     let opener = unsafe_poll(&app, "workflow").await;
     let opened = finish_task(&app, &opener,
-        json!([{"type":"schedule_activity","activity_type":"activity-echo","arguments":envelope(Payload::Array(vec![]))}, timed_wait(4)])).await;
+        json!([{"type":"schedule_activity","activity_type":"activity-echo","arguments":envelope(Payload::Array(vec![]))}, timer(4), condition_wait()])).await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
     let activity = unsafe_poll(&app, "activity").await;
     assert!(activity["task_id"].is_string(), "{activity}");
@@ -986,7 +992,7 @@ async fn a_repair_names_the_open_workflow_task_that_continues_the_run() {
     repair_worker(&app).await;
     let started = start(&app, "woken-by-timer").await;
     let opener = unsafe_poll(&app, "workflow").await;
-    assert_eq!(finish_task(&app, &opener, json!([timed_wait(2)])).await.0, StatusCode::OK);
+    assert_eq!(finish_task(&app, &opener, json!([timer(2), condition_wait()])).await.0, StatusCode::OK);
     send_message(&app, "woken-by-timer", "signal").await;
     let first = unsafe_poll(&app, "workflow").await;
     block(&app, &first).await;
@@ -1026,7 +1032,7 @@ async fn an_update_does_not_stop_the_repair_of_a_blocked_run_and_is_not_lost_in_
         repair_worker(&app).await;
         let started = start(&app, "blocked-with-update").await;
         let opener = unsafe_poll(&app, "workflow").await;
-        assert_eq!(finish_task(&app, &opener, json!([timed_wait(2)])).await.0, StatusCode::OK);
+        assert_eq!(finish_task(&app, &opener, json!([timer(2), condition_wait()])).await.0, StatusCode::OK);
         let update = send_message(&app, "blocked-with-update", "update").await;
         if update_blocked {
             let handler = unsafe_poll(&app, "workflow").await;
@@ -1179,7 +1185,7 @@ async fn a_timer_that_fires_during_a_repair_leaves_one_turn_at_a_time() {
         let workflow = format!("race-{round}");
         let started = start(&a, &workflow).await;
         let opener = unsafe_poll(&a, "workflow").await;
-        let opened = finish_task(&a, &opener, json!([timed_wait(1)])).await;
+        let opened = finish_task(&a, &opener, json!([timer(1), condition_wait()])).await;
         assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
         let due = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         send_message(&a, &workflow, "signal").await;
