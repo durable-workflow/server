@@ -1,7 +1,7 @@
 //! Server 2.10.0 `WorkerController::register` admission: Laravel's request
 //! rules, then the capability guards, in PHP's order. A passing request
 //! continues to the store with the normalized capability manifest.
-use super::laravel_rules::{self, Rule, Rule::*};
+use super::validation::{self, Rule, Rule::*};
 use super::{Result, RuntimeError};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
@@ -81,8 +81,8 @@ pub(super) fn outdated<DB: super::backend::Backend>(registration: &DB::Row) -> R
     Ok(sdk_too_old(DB::optional_string(registration, "sdk_version")?.as_deref()).is_some())
 }
 
-const MANIFEST_REQUIRED: &[Rule] = &[Required, Array, RequiredArrayKeys(AFFINITY)];
-const MANIFEST_NULLABLE: &[Rule] = &[Nullable, Array, RequiredArrayKeys(AFFINITY)];
+const MANIFEST_REQUIRED: &[Rule] = &[Required, Object, RequiredMembers(AFFINITY)];
+const MANIFEST_NULLABLE: &[Rule] = &[Nullable, Object, RequiredMembers(AFFINITY)];
 
 /// The request rules, with the manifest required from protocol 1.18
 /// (`WorkerProtocol::portableWorkerAffinitySupported`).
@@ -94,17 +94,17 @@ fn rules(manifest: &'static [Rule]) -> Vec<(&'static str, &'static [Rule])> {
         ("runtime_detail", &[Nullable, String, Max(RUNTIME_DETAIL_CHARS), Pattern(displayable)]),
         ("sdk_version", &[Nullable, String, Max(64)]),
         ("build_id", &[Nullable, String, Max(255)]),
-        ("supported_workflow_types", &[Nullable, Array]),
+        ("supported_workflow_types", &[Nullable, List]),
         ("supported_workflow_types.*", &[String]),
-        ("workflow_definition_fingerprints", &[Nullable, Array]),
+        ("workflow_definition_fingerprints", &[Nullable, Object]),
         ("workflow_definition_fingerprints.*", &[String, Max(255)]),
-        ("workflow_command_contracts", &[Nullable, Array]),
-        ("supported_activity_types", &[Nullable, Array]),
+        ("workflow_command_contracts", &[Nullable, Object]),
+        ("supported_activity_types", &[Nullable, List]),
         ("supported_activity_types.*", &[String]),
-        ("capabilities", &[Nullable, Array]),
+        ("capabilities", &[Nullable, List]),
         ("capabilities.*", &[String, Max(255)]),
         ("capability_manifest", manifest),
-        ("capability_manifest.*", &[Array]),
+        ("capability_manifest.*", &[Object]),
         ("capability_manifest.*.supported", &[Required, Boolean]),
         ("capability_manifest.*.minimum_protocol_version", &[Required, String, Max(32)]),
         ("capability_manifest.*.implementation", &[Nullable, String, Max(255)]),
@@ -113,13 +113,13 @@ fn rules(manifest: &'static [Rule]) -> Vec<(&'static str, &'static [Rule])> {
         ("max_concurrent_activity_tasks", &[Nullable, Integer, Min(0)]),
         ("max_concurrent_query_tasks", &[Nullable, Integer, Min(0)]),
         ("max_concurrent_worker_sessions", &[Nullable, Integer, Min(1)]),
-        ("task_slots", &[Nullable, Array]),
+        ("task_slots", &[Nullable, Object]),
         ("task_slots.workflow_available", &[Nullable, Integer, Min(0)]),
         ("task_slots.activity_available", &[Nullable, Integer, Min(0)]),
         ("task_slots.query_available", &[Nullable, Integer, Min(0)]),
         ("task_slots.session_available", &[Nullable, Integer, Min(0)]),
-        ("process_metrics", &[Nullable, Array]),
-        ("process_metrics.cpu_percent", &[Nullable, Numeric, Min(0)]),
+        ("process_metrics", &[Nullable, Object]),
+        ("process_metrics.cpu_percent", &[Nullable, Number, Min(0)]),
         ("process_metrics.memory_bytes", &[Nullable, Integer, Min(0)]),
         ("process_metrics.process_uptime_seconds", &[Nullable, Integer, Min(0)]),
         ("process_metrics.process_id", &[Nullable, Integer, Min(0)]),
@@ -129,8 +129,8 @@ fn rules(manifest: &'static [Rule]) -> Vec<(&'static str, &'static [Rule])> {
     ]
 }
 
-/// PHP's `version_compare($version, $minimum, '>=')` on dotted numbers;
-/// a missing version meets nothing (`WorkerProtocol::versionMeetsMinimum`).
+/// Whether a dotted version number is at least `minimum`. A missing one
+/// isn't.
 pub(super) fn at_least(version: Option<&str>, minimum: &str) -> bool {
     let parts = |text: &str| -> Vec<u64> { text.trim().split('.').map(|part| part.parse().unwrap_or(0)).collect() };
     let Some(version) = version.filter(|version| !version.trim().is_empty()) else {
@@ -147,7 +147,7 @@ fn refused(mut response: Value) -> RuntimeError {
     RuntimeError::Protocol { status: StatusCode::CONFLICT, response }
 }
 
-/// The registration's flat capabilities, as PHP's `nonEmptyStringArray`.
+/// The registration's flat capabilities.
 fn capabilities(body: &Value) -> Vec<&str> {
     body["capabilities"]
         .as_array()
@@ -200,7 +200,7 @@ fn group_policy_descriptor(body: &Value) -> Result<Option<Value>> {
 
 pub(super) fn normalize_registration(raw: &Value, version: &str) -> Result<Value> {
     let group_policies = group_policy_descriptor(raw)?;
-    let mut body = laravel_rules::normalize(raw);
+    let mut body = validation::request_fields(raw.clone());
     if group_policies.is_none() && capabilities(&body).contains(&PARALLEL_GROUP_POLICIES) {
         return Err(invalid_group_capability());
     }
@@ -238,38 +238,22 @@ fn default_unsupported_affinity_floors(body: &mut Value) {
         let Some(entry) = entries.get_mut(*capability).and_then(Value::as_object_mut) else {
             continue;
         };
-        let unsupported = match entry.get("supported") {
-            Some(Value::Bool(false)) => true,
-            Some(Value::Number(number)) => number.as_i64() == Some(0),
-            Some(Value::String(text)) => text == "0",
-            _ => false,
-        };
-        if unsupported {
+        if entry.get("supported") == Some(&Value::Bool(false)) {
             entry.entry("minimum_protocol_version").or_insert_with(|| json!(AFFINITY_FLOOR));
         }
     }
 }
 
-/// `portableWorkerCapabilityManifest`: the three affinity entries that are
-/// arrays, with `supported` and a trimmed floor, plus non-empty
-/// `implementation` and `reason`.
+/// The three affinity entries that are objects, with `supported` and a
+/// trimmed floor, plus non-empty `implementation` and `reason`.
 fn manifest(body: &Value) -> Value {
     let mut normalized = Map::new();
     for capability in AFFINITY {
         let Some(entry) = body["capability_manifest"].get(*capability).filter(|entry| entry.is_object()) else {
             continue;
         };
-        let supported = match &entry["supported"] {
-            Value::Bool(flag) => *flag,
-            Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
-            Value::String(text) => !text.is_empty() && text != "0",
-            _ => false,
-        };
-        let floor = match &entry["minimum_protocol_version"] {
-            Value::String(text) => text.trim().to_owned(),
-            Value::Number(number) => number.to_string(),
-            _ => std::string::String::new(),
-        };
+        let supported = entry["supported"] == true;
+        let floor = entry["minimum_protocol_version"].as_str().unwrap_or_default().trim();
         let mut item = json!({"supported": supported, "minimum_protocol_version": floor});
         for field in ["implementation", "reason"] {
             if let Some(text) = entry[field].as_str().map(str::trim).filter(|text| !text.is_empty()) {
@@ -294,7 +278,7 @@ fn manifest(body: &Value) -> Value {
 }
 
 /// The admission checks before any registration state is read. `body` is
-/// the request after Laravel's trimming; `version` is the request's
+/// the request after trimming; `version` is the request's
 /// worker protocol header.
 fn admit(body: &Value, version: Option<&str>) -> Result<()> {
     let manifest_rule = if at_least(Some(version.unwrap_or(super::WORKER_PROTOCOL_VERSION)), AFFINITY_FLOOR) {
@@ -302,7 +286,7 @@ fn admit(body: &Value, version: Option<&str>) -> Result<()> {
     } else {
         MANIFEST_NULLABLE
     };
-    laravel_rules::validate(body, &rules(manifest_rule))?;
+    validation::validate(body, &rules(manifest_rule))?;
     if let Some(refusal) = sdk_too_old(body["sdk_version"].as_str())
     {
         return Err(refused(refusal));
@@ -416,9 +400,9 @@ mod tests {
     }
 
     #[test]
-    fn the_manifest_keeps_the_affinity_entries_that_are_arrays() {
+    fn the_manifest_keeps_the_known_entries() {
         let body = json!({"capability_manifest": {
-            "local_activities": {"supported": 1, "minimum_protocol_version": " 1.18 ", "implementation": " sdk ", "reason": ""},
+            "local_activities": {"supported": true, "minimum_protocol_version": " 1.18 ", "implementation": " sdk ", "reason": ""},
             "worker_sessions": "unsupported",
             "sticky_execution": {"supported": false, "minimum_protocol_version": "1.18"},
             "other": {"supported": true, "minimum_protocol_version": "1.18"}}});

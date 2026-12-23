@@ -391,15 +391,20 @@
                     "queue": "fixture-queue",
                     "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                     "last_heartbeat_progress": {
-                        "message": "進捗 λ",
-                        "current": 9007199254740993,
-                        "total": 9007199254740994,
-                        "unit": "items",
+                        "message": "  進捗 λ \t",
+                        "current": "9007199254740993",
+                        "total": "9007199254740994",
+                        "unit": " items ",
+                        "unknown": true,
                         "details": {
-                            "boolean": false,
+                            "z": null,
                             "int64": 9007199254740993,
-                            "text": "日本語λ",
-                            "z": null
+                            "boolean": false,
+                            "text": " 日本語λ ",
+                            "bad key": "drop",
+                            "nested": [
+                                "drop"
+                            ]
                         }
                     },
                     "created_at": "2026-10-15T10:00:01.123456Z",
@@ -417,15 +422,20 @@
                             "started_at": "2026-10-15T10:00:02.123456Z",
                             "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                             "last_heartbeat_progress": {
-                                "message": "進捗 λ",
-                                "current": 9007199254740993,
-                                "total": 9007199254740994,
-                                "unit": "items",
+                                "message": "  進捗 λ \t",
+                                "current": "9007199254740993",
+                                "total": "9007199254740994",
+                                "unit": " items ",
+                                "unknown": true,
                                 "details": {
-                                    "boolean": false,
+                                    "z": null,
                                     "int64": 9007199254740993,
-                                    "text": "日本語λ",
-                                    "z": null
+                                    "boolean": false,
+                                    "text": " 日本語λ ",
+                                    "bad key": "drop",
+                                    "nested": [
+                                        "drop"
+                                    ]
                                 }
                             },
                             "closed_at": null,
@@ -1164,15 +1174,20 @@
                     "queue": "fixture-queue",
                     "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                     "last_heartbeat_progress": {
-                        "message": "進捗 λ",
-                        "current": 9007199254740993,
-                        "total": 9007199254740994,
-                        "unit": "items",
+                        "message": "  進捗 λ \t",
+                        "current": "9007199254740993",
+                        "total": "9007199254740994",
+                        "unit": " items ",
+                        "unknown": true,
                         "details": {
-                            "boolean": false,
+                            "z": null,
                             "int64": 9007199254740993,
-                            "text": "日本語λ",
-                            "z": null
+                            "boolean": false,
+                            "text": " 日本語λ ",
+                            "bad key": "drop",
+                            "nested": [
+                                "drop"
+                            ]
                         }
                     },
                     "created_at": "2026-10-15T10:00:01.123456Z",
@@ -1190,15 +1205,20 @@
                             "started_at": "2026-10-15T10:00:02.123456Z",
                             "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                             "last_heartbeat_progress": {
-                                "message": "進捗 λ",
-                                "current": 9007199254740993,
-                                "total": 9007199254740994,
-                                "unit": "items",
+                                "message": "  進捗 λ \t",
+                                "current": "9007199254740993",
+                                "total": "9007199254740994",
+                                "unit": " items ",
+                                "unknown": true,
                                 "details": {
-                                    "boolean": false,
+                                    "z": null,
                                     "int64": 9007199254740993,
-                                    "text": "日本語λ",
-                                    "z": null
+                                    "boolean": false,
+                                    "text": " 日本語λ ",
+                                    "bad key": "drop",
+                                    "nested": [
+                                        "drop"
+                                    ]
                                 }
                             },
                             "closed_at": "2026-10-15T10:00:04.123456Z",
@@ -1371,15 +1391,20 @@
                     "queue": "fixture-queue",
                     "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                     "last_heartbeat_progress": {
-                        "message": "進捗 λ",
-                        "current": 9007199254740993,
-                        "total": 9007199254740994,
-                        "unit": "items",
+                        "message": "  進捗 λ \t",
+                        "current": "9007199254740993",
+                        "total": "9007199254740994",
+                        "unit": " items ",
+                        "unknown": true,
                         "details": {
-                            "boolean": false,
+                            "z": null,
                             "int64": 9007199254740993,
-                            "text": "日本語λ",
-                            "z": null
+                            "boolean": false,
+                            "text": " 日本語λ ",
+                            "bad key": "drop",
+                            "nested": [
+                                "drop"
+                            ]
                         }
                     },
                     "created_at": "2026-10-15T10:00:01.123456Z",
@@ -1397,15 +1422,20 @@
                             "started_at": "2026-10-15T10:00:02.123456Z",
                             "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                             "last_heartbeat_progress": {
-                                "message": "進捗 λ",
-                                "current": 9007199254740993,
-                                "total": 9007199254740994,
-                                "unit": "items",
+                                "message": "  進捗 λ \t",
+                                "current": "9007199254740993",
+                                "total": "9007199254740994",
+                                "unit": " items ",
+                                "unknown": true,
                                 "details": {
-                                    "boolean": false,
+                                    "z": null,
                                     "int64": 9007199254740993,
-                                    "text": "日本語λ",
-                                    "z": null
+                                    "boolean": false,
+                                    "text": " 日本語λ ",
+                                    "bad key": "drop",
+                                    "nested": [
+                                        "drop"
+                                    ]
                                 }
                             },
                             "closed_at": "2026-10-15T10:00:04.123456Z",
@@ -1578,15 +1608,20 @@
                     "queue": "fixture-queue",
                     "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                     "last_heartbeat_progress": {
-                        "message": "進捗 λ",
-                        "current": 9007199254740993,
-                        "total": 9007199254740994,
-                        "unit": "items",
+                        "message": "  進捗 λ \t",
+                        "current": "9007199254740993",
+                        "total": "9007199254740994",
+                        "unit": " items ",
+                        "unknown": true,
                         "details": {
-                            "boolean": false,
+                            "z": null,
                             "int64": 9007199254740993,
-                            "text": "日本語λ",
-                            "z": null
+                            "boolean": false,
+                            "text": " 日本語λ ",
+                            "bad key": "drop",
+                            "nested": [
+                                "drop"
+                            ]
                         }
                     },
                     "created_at": "2026-10-15T10:00:01.123456Z",
@@ -1604,15 +1639,20 @@
                             "started_at": "2026-10-15T10:00:02.123456Z",
                             "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                             "last_heartbeat_progress": {
-                                "message": "進捗 λ",
-                                "current": 9007199254740993,
-                                "total": 9007199254740994,
-                                "unit": "items",
+                                "message": "  進捗 λ \t",
+                                "current": "9007199254740993",
+                                "total": "9007199254740994",
+                                "unit": " items ",
+                                "unknown": true,
                                 "details": {
-                                    "boolean": false,
+                                    "z": null,
                                     "int64": 9007199254740993,
-                                    "text": "日本語λ",
-                                    "z": null
+                                    "boolean": false,
+                                    "text": " 日本語λ ",
+                                    "bad key": "drop",
+                                    "nested": [
+                                        "drop"
+                                    ]
                                 }
                             },
                             "closed_at": "2026-10-15T10:00:04.123456Z",
@@ -1785,15 +1825,20 @@
                     "queue": "fixture-queue",
                     "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                     "last_heartbeat_progress": {
-                        "message": "進捗 λ",
-                        "current": 9007199254740993,
-                        "total": 9007199254740994,
-                        "unit": "items",
+                        "message": "  進捗 λ \t",
+                        "current": "9007199254740993",
+                        "total": "9007199254740994",
+                        "unit": " items ",
+                        "unknown": true,
                         "details": {
-                            "boolean": false,
+                            "z": null,
                             "int64": 9007199254740993,
-                            "text": "日本語λ",
-                            "z": null
+                            "boolean": false,
+                            "text": " 日本語λ ",
+                            "bad key": "drop",
+                            "nested": [
+                                "drop"
+                            ]
                         }
                     },
                     "created_at": "2026-10-15T10:00:01.123456Z",
@@ -1811,15 +1856,20 @@
                             "started_at": "2026-10-15T10:00:02.123456Z",
                             "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                             "last_heartbeat_progress": {
-                                "message": "進捗 λ",
-                                "current": 9007199254740993,
-                                "total": 9007199254740994,
-                                "unit": "items",
+                                "message": "  進捗 λ \t",
+                                "current": "9007199254740993",
+                                "total": "9007199254740994",
+                                "unit": " items ",
+                                "unknown": true,
                                 "details": {
-                                    "boolean": false,
+                                    "z": null,
                                     "int64": 9007199254740993,
-                                    "text": "日本語λ",
-                                    "z": null
+                                    "boolean": false,
+                                    "text": " 日本語λ ",
+                                    "bad key": "drop",
+                                    "nested": [
+                                        "drop"
+                                    ]
                                 }
                             },
                             "closed_at": "2026-10-15T10:00:04.123456Z",
@@ -2324,15 +2374,20 @@
                     "queue": "fixture-queue",
                     "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                     "last_heartbeat_progress": {
-                        "message": "進捗 λ",
-                        "current": 9007199254740993,
-                        "total": 9007199254740994,
-                        "unit": "items",
+                        "message": "  進捗 λ \t",
+                        "current": "9007199254740993",
+                        "total": "9007199254740994",
+                        "unit": " items ",
+                        "unknown": true,
                         "details": {
-                            "boolean": false,
+                            "z": null,
                             "int64": 9007199254740993,
-                            "text": "日本語λ",
-                            "z": null
+                            "boolean": false,
+                            "text": " 日本語λ ",
+                            "bad key": "drop",
+                            "nested": [
+                                "drop"
+                            ]
                         }
                     },
                     "created_at": "2026-10-15T10:00:01.123456Z",
@@ -2350,15 +2405,20 @@
                             "started_at": "2026-10-15T10:00:02.123456Z",
                             "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                             "last_heartbeat_progress": {
-                                "message": "進捗 λ",
-                                "current": 9007199254740993,
-                                "total": 9007199254740994,
-                                "unit": "items",
+                                "message": "  進捗 λ \t",
+                                "current": "9007199254740993",
+                                "total": "9007199254740994",
+                                "unit": " items ",
+                                "unknown": true,
                                 "details": {
-                                    "boolean": false,
+                                    "z": null,
                                     "int64": 9007199254740993,
-                                    "text": "日本語λ",
-                                    "z": null
+                                    "boolean": false,
+                                    "text": " 日本語λ ",
+                                    "bad key": "drop",
+                                    "nested": [
+                                        "drop"
+                                    ]
                                 }
                             },
                             "closed_at": "2026-10-15T10:00:04.123456Z",
@@ -2579,15 +2639,20 @@
                     "queue": "fixture-queue",
                     "last_heartbeat_at": null,
                     "last_heartbeat_progress": {
-                        "message": "進捗 λ",
-                        "current": 9007199254740993,
-                        "total": 9007199254740994,
-                        "unit": "items",
+                        "message": "  進捗 λ \t",
+                        "current": "9007199254740993",
+                        "total": "9007199254740994",
+                        "unit": " items ",
+                        "unknown": true,
                         "details": {
-                            "boolean": false,
+                            "z": null,
                             "int64": 9007199254740993,
-                            "text": "日本語λ",
-                            "z": null
+                            "boolean": false,
+                            "text": " 日本語λ ",
+                            "bad key": "drop",
+                            "nested": [
+                                "drop"
+                            ]
                         }
                     },
                     "created_at": "2026-10-15T10:00:01.123456Z",
@@ -2605,15 +2670,20 @@
                             "started_at": "2026-10-15T10:00:02.123456Z",
                             "last_heartbeat_at": "2026-10-15T10:00:03.123456Z",
                             "last_heartbeat_progress": {
-                                "message": "進捗 λ",
-                                "current": 9007199254740993,
-                                "total": 9007199254740994,
-                                "unit": "items",
+                                "message": "  進捗 λ \t",
+                                "current": "9007199254740993",
+                                "total": "9007199254740994",
+                                "unit": " items ",
+                                "unknown": true,
                                 "details": {
-                                    "boolean": false,
+                                    "z": null,
                                     "int64": 9007199254740993,
-                                    "text": "日本語λ",
-                                    "z": null
+                                    "boolean": false,
+                                    "text": " 日本語λ ",
+                                    "bad key": "drop",
+                                    "nested": [
+                                        "drop"
+                                    ]
                                 }
                             },
                             "closed_at": "2026-10-15T10:00:04.123456Z",
@@ -4034,7 +4104,7 @@
                             },
                             "activity_attempt": {
                                 "id": "attempt-1",
-                                "attempt_number": "2"
+                                "attempt_number": 2
                             }
                         }
                     }
@@ -4075,12 +4145,21 @@
                     "queue": null,
                     "last_heartbeat_at": null,
                     "last_heartbeat_progress": {
-                        "current": 1000,
-                        "total": 12.5,
-                        "unit": "batches",
+                        "message": " ",
+                        "current": "1e3",
+                        "total": "12.50",
+                        "unit": " batches ",
                         "details": {
                             "entry-0": 0,
                             "entry-1": 1,
+                            "entry-2": 2,
+                            "entry-3": 3,
+                            "entry-4": 4,
+                            "entry-5": 5,
+                            "entry-6": 6,
+                            "entry-7": 7,
+                            "entry-8": 8,
+                            "entry-9": 9,
                             "entry-10": 10,
                             "entry-11": 11,
                             "entry-12": 12,
@@ -4091,18 +4170,10 @@
                             "entry-17": 17,
                             "entry-18": 18,
                             "entry-19": 19,
-                            "entry-2": 2,
                             "entry-20": 20,
                             "entry-21": 21,
                             "entry-22": 22,
-                            "entry-23": 23,
-                            "entry-3": 3,
-                            "entry-4": 4,
-                            "entry-5": 5,
-                            "entry-6": 6,
-                            "entry-7": 7,
-                            "entry-8": 8,
-                            "entry-9": 9
+                            "entry-23": 23
                         }
                     },
                     "created_at": null,
@@ -4120,12 +4191,21 @@
                             "started_at": null,
                             "last_heartbeat_at": null,
                             "last_heartbeat_progress": {
-                                "current": 1000,
-                                "total": 12.5,
-                                "unit": "batches",
+                                "message": " ",
+                                "current": "1e3",
+                                "total": "12.50",
+                                "unit": " batches ",
                                 "details": {
                                     "entry-0": 0,
                                     "entry-1": 1,
+                                    "entry-2": 2,
+                                    "entry-3": 3,
+                                    "entry-4": 4,
+                                    "entry-5": 5,
+                                    "entry-6": 6,
+                                    "entry-7": 7,
+                                    "entry-8": 8,
+                                    "entry-9": 9,
                                     "entry-10": 10,
                                     "entry-11": 11,
                                     "entry-12": 12,
@@ -4136,18 +4216,10 @@
                                     "entry-17": 17,
                                     "entry-18": 18,
                                     "entry-19": 19,
-                                    "entry-2": 2,
                                     "entry-20": 20,
                                     "entry-21": 21,
                                     "entry-22": 22,
-                                    "entry-23": 23,
-                                    "entry-3": 3,
-                                    "entry-4": 4,
-                                    "entry-5": 5,
-                                    "entry-6": 6,
-                                    "entry-7": 7,
-                                    "entry-8": 8,
-                                    "entry-9": 9
+                                    "entry-23": 23
                                 }
                             },
                             "closed_at": null,

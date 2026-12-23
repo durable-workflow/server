@@ -19,8 +19,8 @@ must be nonblank and no longer than 255 characters.
 Send parameter metadata as a list of objects in argument order. The Server keeps
 the first parameter with each nonblank name and discards unnamed entries. A
 missing or non-list parameter value produces an empty list. A parameter position
-accepts numeric values and numeric strings. When missing or nonnumeric, it
-defaults to the parameter's position among the retained entries.
+is an integer. Without one, it is the parameter's position among the retained
+entries.
 
 The declaration must match the run's namespace, task queue, workflow type and
 selected build cohort. A later registration applies to new admissions and

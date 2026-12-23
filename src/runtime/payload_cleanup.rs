@@ -17,7 +17,7 @@
 //! for it.
 use super::Result;
 use super::activity_completion_uploads::Context;
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{self, Rule, Rules};
 use super::operator_metrics::whole_second;
 use super::store::now;
 use crate::external_payload::{REFERENCE_SCHEMA, Reference};
@@ -29,14 +29,13 @@ pub(crate) const DEFAULT_BATCH_SIZE: i64 = 100;
 /// `RuntimeExternalPayloadCleanup::MAX_BATCH_SIZE`.
 pub(crate) const MAX_BATCH_SIZE: i64 = 1000;
 
-/// The pass's rule: `limit` is `nullable|integer|min:1|max:1000`, by default 100.
+const RULES: &Rules = &[("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_BATCH_SIZE)])];
+
+/// How many payloads one pass may delete, by default 100.
 pub(super) fn pass_limit(body: &Value) -> Result<i64> {
-    let body = &super::laravel_validation::request_fields(body.clone());
-    let rules: &[(&str, &[Rule])] = &[("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_BATCH_SIZE)])];
-    if let Some(error) = failure_messages(rule_errors(body, rules, |_, _| None)) {
-        return Err(error);
-    }
-    Ok(super::laravel_validation::integer(&body["limit"]).unwrap_or(DEFAULT_BATCH_SIZE))
+    let body = validation::request_fields(body.clone());
+    validation::validate(&body, RULES)?;
+    Ok(body["limit"].as_i64().unwrap_or(DEFAULT_BATCH_SIZE))
 }
 
 enum Outcome {

@@ -96,7 +96,7 @@ fn normalize_with(
         // Validate even an unadvertised declaration before filtering it out.
         // Otherwise malformed metadata could rotate an existing registration.
         let entry = normalize_declaration(entry)?;
-        let workflow_type = workflow_type.trim_matches([' ', '\t', '\n', '\r', '\0', '\u{b}']);
+        let workflow_type = workflow_type.trim();
         if !workflow_type.is_empty()
             && supported.as_array().is_some_and(|types| {
                 types
@@ -110,59 +110,29 @@ fn normalize_with(
     Ok(result)
 }
 
-/// Match the PHP registration boundary for newly supplied parameter metadata.
-/// Existing registrations and durable snapshots retain their stored parameters.
+/// A handler's declared parameters. Existing registrations and durable
+/// snapshots keep the ones they stored.
 fn normalize_parameters(parameters: Option<&Value>) -> Value {
-    use super::php_value::{self, Php};
-
-    let Some(Php::Array(parameters)) = parameters
-        .and_then(|value| php_value::decode(value.to_string().as_bytes()))
-        .filter(|value| value.array().is_some_and(|array| array.is_list()))
-    else {
-        return json!([]);
-    };
-    let text = |value: &Php| {
-        value.str().map(|value| value.trim_matches([' ', '\t', '\n', '\r', '\0', '\u{b}']))
-            .filter(|value| !value.is_empty()).map(str::to_owned)
-    };
+    let text = |value: &Value| value.as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
     let mut names = BTreeSet::new();
     let mut normalized = Vec::new();
-    for parameter in parameters.values() {
-        let Some(name) = parameter.get("name").and_then(text) else {
+    for parameter in parameters.and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = text(&parameter["name"]) else {
             continue;
         };
         if !names.insert(name.clone()) {
             continue;
         }
-        let position = parameter.get("position").and_then(|value| match value {
-            Php::Int(number) => Some(*number),
-            // PHP wraps the truncated magnitude at 2^64 for a JSON double.
-            Php::Float(number) => {
-                const LIMIT: f64 = 9_223_372_036_854_775_808.0;
-                let mut number = *number % (2.0 * LIMIT);
-                if number >= LIMIT {
-                    number -= 2.0 * LIMIT;
-                } else if number < -LIMIT {
-                    number += 2.0 * LIMIT;
-                }
-                Some(number as i64)
-            }
-            Php::Str(value) => php_value::int_cast(value),
-            _ => None,
-        }).unwrap_or(normalized.len() as i64);
         let default = parameter.get("default");
-        let flag = |field, fallback| {
-            parameter.get(field).filter(|value| !matches!(value, Php::Null))
-                .map_or(fallback, Php::truthy)
-        };
+        let flag = |field: &str, fallback| parameter[field].as_bool().unwrap_or(fallback);
         normalized.push(json!({
             "name": name,
-            "position": position,
+            "position": parameter["position"].as_i64().unwrap_or(normalized.len() as i64),
             "required": flag("required", default.is_none()),
             "variadic": flag("variadic", false),
             "default_available": flag("default_available", default.is_some()),
-            "default": default.map(Php::to_json),
-            "type": parameter.get("type").and_then(text),
+            "default": default,
+            "type": text(&parameter["type"]),
             "allows_null": flag("allows_null", true),
         }));
     }

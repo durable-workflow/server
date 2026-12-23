@@ -25,11 +25,11 @@ const OPAQUE_REMEDIATION: &str =
 
 /// A PHP array literal with string keys, in order.
 fn object(entries: Vec<(&str, Php)>) -> Php {
-    Php::Array(PhpArray(entries.into_iter().map(|(key, value)| (Key::of(key), value)).collect()))
+    Php::Array(PhpArray::object(entries.into_iter().map(|(key, value)| (Key::of(key), value)).collect()))
 }
 
 fn list(items: Vec<Php>) -> Php {
-    Php::Array(PhpArray(items.into_iter().enumerate().map(|(index, value)| (Key::Int(index as i64), value)).collect()))
+    Php::Array(PhpArray::list(items))
 }
 
 fn text(value: impl Into<String>) -> Php {
@@ -721,7 +721,7 @@ fn validate(body: &PhpArray) -> std::result::Result<(String, PhpArray, bool), Va
         _ => None,
     };
     errors.push(("dry_run".into(), if boolean.is_none() { vec!["The dry run field must be true or false.".to_owned()] } else { Vec::new() }));
-    if let Some(super::RuntimeError::Protocol { response, .. }) = super::laravel_validation::failure_messages(errors) {
+    if let Some(super::RuntimeError::Protocol { response, .. }) = super::validation::failure(errors) {
         return Err(response);
     }
     let (Some(Php::Str(source_id)), Some(Php::Array(workflow)), Some(dry_run)) = (source, workflow, boolean) else {

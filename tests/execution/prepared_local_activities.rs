@@ -169,7 +169,8 @@ async fn a_prepared_attempt_runs_under_the_claim_and_records_its_result_once() {
     let (status, beat) = operate(&app, &task, &attempt, "heartbeat", json!({"progress":{"message":"half","current":1,"total":2}})).await;
     assert_eq!((status, beat["heartbeat_recorded"].clone()), (StatusCode::OK, json!(true)), "{beat}");
     assert!(beat["heartbeat_history_event_id"].is_string(), "{beat}");
-    let (status, bad) = operate(&app, &task, &attempt, "heartbeat", json!({"progress":{"current":"many"}})).await;
+    let (status, bad) = published_schemas::refusing("progress that isn't a number",
+        operate(&app, &task, &attempt, "heartbeat", json!({"progress":{"current":"many"}}))).await;
     assert_eq!((status, bad["reason"].clone()), (StatusCode::CONFLICT, json!("invalid_local_activity_heartbeat")), "{bad}");
 
     let report = json!({"outcome":"completed","result":envelope(Payload::Long(4))});

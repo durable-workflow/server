@@ -21,7 +21,7 @@ async fn contract_worker(app: &Router) {
         "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["query_tasks"],
         "workflow_command_contracts":{"echo":{"signals":[],"updates":[],"queries":["state","greet","plain","listdef","gapdef","orderdef","descdef"],"query_contracts":[
             {"name":"state","parameters":[parameter(true, None)]},{"name":"greet","parameters":[parameter(false, Some("dflt"))]},
-            {"name":"listdef","parameters":[json_default(json!({"0":"x","1":"y"}))]},
+            {"name":"listdef","parameters":[json_default(json!(["x","y"]))]},
             {"name":"gapdef","parameters":[json_default(json!({"1":"x"}))]},
             {"name":"orderdef","parameters":[json_default(registered(r#"{"z":20,"a":10}"#))]},
             {"name":"descdef","parameters":[json_default(registered(r#"{"1":"y","0":"x"}"#))]}]}}})).await;
@@ -109,12 +109,10 @@ async fn query_contract_violations_are_refused_with_phps_messages() {
     database.remove().await;
 }
 
-// A registered JSON default takes PHP's array shape, in its registered key
-// order: a list is an Avro array and a map keeps its order. An integer key
-// outside a list fails PHP's encoder with an uncaught 500; native keeps the
-// status and names the default.
+// A registered JSON default reaches the worker as it was registered: a list as
+// a list, an object as an object with its members in order.
 #[tokio::test]
-async fn a_registered_json_default_takes_phps_array_shape() {
+async fn a_registered_json_default_keeps_its_shape_and_order() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -129,12 +127,10 @@ async fn a_registered_json_default_takes_phps_array_shape() {
     let ordered = OrderedValue::Array(vec![OrderedValue::Map(vec![z, a])]);
     assert_eq!(routed(&app, "orderdef", envelope(Payload::Array(vec![]))).await,
         json!({"codec": "avro", "blob": ValueCodec::new().unwrap().encode_ordered_value(&ordered).unwrap()}));
-    // Keys 0 to n-1 out of order are not a list, so PHP's encoder fails.
-    for query in ["gapdef", "descdef"] {
-        let (status, body) = request(&app, "POST", &format!("/api/workflows/contract-query/query/{query}"),
-            json!({"input": envelope(Payload::Array(vec![]))})).await;
-        assert_eq!((status, body["reason"].clone()), (StatusCode::INTERNAL_SERVER_ERROR, json!("query_default_unencodable")),
-            "{query}: {body}");
+    for (query, members) in [("gapdef", vec![("1", "x")]), ("descdef", vec![("1", "y"), ("0", "x")])] {
+        let members = members.into_iter().map(|(name, value)| (name.to_owned(), OrderedValue::String(value.to_owned()))).collect();
+        let blob = ValueCodec::new().unwrap().encode_ordered_value(&OrderedValue::Array(vec![OrderedValue::Map(members)])).unwrap();
+        assert_eq!(routed(&app, query, envelope(Payload::Array(vec![]))).await, json!({"codec": "avro", "blob": blob}), "{query}");
     }
     runtime.close().await;
     database.remove().await;

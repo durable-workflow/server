@@ -51,7 +51,7 @@ fn requested_id(command: &Value) -> Result<Option<&str>> {
             && super::start_request::workflow_id_pattern(identifier)
     });
     identifier.map(Some).ok_or_else(|| {
-        super::laravel_validation::failure_messages(vec![(
+        super::validation::failure(vec![(
             "commands.workflow_id".to_owned(),
             vec!["The child workflow_id must be a non-empty URL-safe string of at most 128 characters.".to_owned()],
         )])
@@ -108,7 +108,7 @@ pub(super) fn validate_child(command: &Value, protected_arguments: bool) -> Resu
         envelope(command, "arguments")?;
     }
     // A deadline or backoff too far away for a timestamp is refused, as a
-    // timer delay or an activity backoff is (PHP's Carbon wraps it).
+    // timer delay or an activity backoff is.
     let now = now();
     for field in ["execution_timeout_seconds", "run_timeout_seconds"] {
         if let Some(seconds) = super::child_retries::timeout(command, field)
@@ -120,14 +120,9 @@ pub(super) fn validate_child(command: &Value, protected_arguments: bool) -> Resu
             ));
         }
     }
-    // PHP reads a backoff object's values as a list (`array_values`).
-    if let Some(mut backoff) =
-        super::child_retries::list(&command["retry_policy"]["backoff_seconds"])
-        && backoff.any(|entry| {
-            entry
-                .as_i64()
-                .is_some_and(|seconds| super::child_retries::after(now, seconds).is_none())
-        })
+    let backoff = command["retry_policy"]["backoff_seconds"].as_array();
+    if backoff.into_iter().flatten().filter_map(Value::as_i64)
+        .any(|seconds| super::child_retries::after(now, seconds).is_none())
     {
         return Err(refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -188,16 +183,12 @@ pub(super) fn policies(command: &Value) -> Result<ChildPolicies> {
             vec!["The selected commands.0.cancellation_policy is invalid.".into()],
         ));
     }
-    if let Some(error) = super::laravel_validation::failure_messages(errors) {
+    if let Some(error) = super::validation::failure(errors) {
         return Err(error);
     }
     if parent_close.as_deref().is_some_and(|value| !PARENT_CLOSE_POLICIES.contains(&value)) {
         let message = "The parent_close_policy must be one of: abandon, request_cancel, request_cancellation, terminate.";
-        return Err(super::laravel_validation::failure(vec![(
-            "commands.0.parent_close_policy",
-            vec![message],
-        )])
-        .expect("one message"));
+        return Err(super::validation::invalid("commands.0.parent_close_policy", message));
     }
     Ok(ChildPolicies {
         parent_close: parent_close.unwrap_or_else(|| "abandon".into()),

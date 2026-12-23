@@ -7,8 +7,8 @@ const BACKUP: &str = "Restore a backup from before the change, or start with an 
 
 /// Each reason for which opening the storage can refuse a start.
 const TEXTS: [(&str, &str); 15] = [
-    ("database_not_empty",
-     "The database already holds tables or other objects that this Server didn't create. Use an empty database."),
+    ("database_table_exists",
+     "The database already has a table with a name that this Server needs. The line before this one names it. Use another database."),
     ("invalid_development_configuration",
      "DB_DATABASE has to be the path of the SQLite file, without '?' or ':'."),
     ("native_initialization_busy",
@@ -18,8 +18,8 @@ const TEXTS: [(&str, &str); 15] = [
     ("native_migration_history_mismatch",
      "The table _sqlx_migrations doesn't match this Server's version. Somebody changed it, or a backup was restored in part."),
     ("native_schema_catalog_mismatch",
-     "The tables in this database differ from the ones that this Server created. Somebody changed a table, an index or a trigger, \
-      or a backup was restored in part."),
+     "A table, column, constraint or index of the Server is missing or changed. The line before this one names it. \
+      Undo the change, or restore a complete backup."),
     ("native_schema_newer_than_binary",
      "A newer Server has upgraded this database. Start that version or a later one. An older Server can't use it any more."),
     ("native_schema_not_initialized",
@@ -55,7 +55,7 @@ pub fn explain(error: &(dyn Error + 'static)) -> String {
     match error.downcast_ref::<RuntimeError>() {
         Some(RuntimeError::Refused { reason, .. }) => {
             let backup = match *reason {
-                "native_migration_history_mismatch" | "native_schema_catalog_mismatch" | "unsupported_rust_schema" => format!(" {BACKUP}"),
+                "native_migration_history_mismatch" | "unsupported_rust_schema" => format!(" {BACKUP}"),
                 _ => String::new(),
             };
             match advice(reason) {
@@ -81,6 +81,7 @@ mod tests {
     /// Every reason in the code that opens a database has a text.
     #[test]
     fn every_reason_to_refuse_a_start_is_explained() {
+        let mut reasons = 0;
         for (file, source) in [
             ("mysql.rs", include_str!("mysql.rs")),
             ("postgres.rs", include_str!("postgres.rs")),
@@ -89,7 +90,6 @@ mod tests {
             ("sqlite.rs", include_str!("sqlite.rs")),
         ] {
             let production = source.split("#[cfg(test)]\nmod ").next().unwrap();
-            let mut reasons = 0;
             for quoted in production.split('"').skip(1).step_by(2) {
                 let reason = quoted.starts_with("native_") || quoted.starts_with("unsupported_") || quoted.starts_with("database_")
                     || quoted.starts_with("invalid_") || quoted.ends_with("_required");
@@ -98,8 +98,8 @@ mod tests {
                     reasons += 1;
                 }
             }
-            assert!(reasons > 0, "{file}: found no reason");
         }
+        assert!(reasons > 10, "found only {reasons} reasons");
     }
 
     #[test]

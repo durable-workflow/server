@@ -14,7 +14,6 @@
 //! PHP reports `(string) $request->input('lease_owner', '')` as `worker_id`. An
 //! array or object there is an array-to-string conversion, which Laravel turns
 //! into a 500. Native reports an empty `worker_id` instead.
-use super::laravel_rules;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
@@ -49,13 +48,7 @@ pub(crate) fn refused(body: &Value, unavailable: &[&str], capability: Capability
         Capability::Groups => ("prepared_local_activity_groups_not_supported", "prepared_local_activity_groups"),
         Capability::Retry => ("prepared_local_activity_not_supported", "activity_retry_delay_override_v1"),
     };
-    let body = laravel_rules::normalize(body);
-    let worker_id = match &body["lease_owner"] {
-        Value::String(text) => text.clone(),
-        Value::Number(number) => php_number(number),
-        Value::Bool(true) => "1".into(),
-        _ => String::new(),
-    };
+    let worker_id = body["lease_owner"].as_str().map(str::trim).unwrap_or_default();
     let response = json!({
         "reason": reason,
         "required_capability": required,
@@ -98,17 +91,6 @@ pub(super) fn claim_prepared(payload: &Value) -> bool {
         .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == CAPABILITY))
 }
 
-/// PHP's `(string)` of a JSON number.
-fn php_number(number: &serde_json::Number) -> String {
-    match number.as_i64() {
-        Some(whole) => whole.to_string(),
-        None => {
-            let float = number.as_f64().unwrap_or_default();
-            if float.fract() == 0.0 && float.abs() < 1e15 { format!("{float:.0}") } else { float.to_string() }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,13 +118,5 @@ mod tests {
         let (_, body) = protocol_refusal(&json!({}), Some("1.19")).expect("refused");
         assert_eq!(body["unavailable"], json!(["request_protocol"]));
         assert!(protocol_refusal(&json!({}), Some("1.20")).is_none());
-    }
-
-    #[test]
-    fn worker_id_is_php_string_cast_of_lease_owner() {
-        for (owner, expected) in [(json!(7), "7"), (json!(true), "1"), (json!(false), ""), (json!(null), ""), (json!(["x"]), "")] {
-            let (_, body) = refused(&json!({"lease_owner": owner}), &["worker_claim_capability"], Capability::Prepared);
-            assert_eq!(body["worker_id"], expected, "{owner}");
-        }
     }
 }

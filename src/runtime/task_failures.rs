@@ -107,12 +107,8 @@ const REPLAY_REASONS: &[&str] = &[
     "workflow_nondeterministic",
 ];
 
-pub(super) fn php_trim(value: &str) -> &str {
-    value.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\0' | '\x0b'))
-}
-
 pub(super) fn blocks_replay(failure: &Value) -> bool {
-    let reason = php_trim(failure["reason"].as_str().unwrap_or(""));
+    let reason = failure["reason"].as_str().unwrap_or("").trim();
     if !reason.is_empty() {
         return REPLAY_REASONS.iter().any(|known| reason.eq_ignore_ascii_case(known));
     }
@@ -227,12 +223,9 @@ mod tests {
     }
 
     #[test]
-    fn replay_admission_preserves_php_byte_prefixes_and_ascii_trimming() {
+    fn replay_admission_reads_a_bounded_prefix() {
         assert!(blocks_replay(
             &json!({"reason":" \tDUPLICATE_VERSION_MARKER\n","message":"ordinary"})
-        ));
-        assert!(!blocks_replay(
-            &json!({"reason":"\u{2003}duplicate_version_marker\u{2003}","message":"ordinary"})
         ));
         assert!(blocks_replay(&json!({"type":"REPLAY","message":"FAILED"})));
         assert!(blocks_replay(

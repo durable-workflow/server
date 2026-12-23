@@ -148,17 +148,12 @@ async fn open_once(database: &str) -> Result<SqlitePool> {
 }
 
 async fn inspect(connection: &mut SqliteConnection) -> Result<bool> {
-    let objects: Vec<(String, String)> =
-        sqlx::query_as("SELECT type,name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")
-            .fetch_all(&mut *connection)
-            .await?;
-    let initialized = objects
-        .iter()
-        .any(|(kind, name)| kind == "table" && name == "dw_server_schema");
+    let taken = schema::taken(connection).await?;
+    let initialized = taken.iter().any(|name| name == "dw_server_schema");
     if initialized {
         schema::verify(connection).await?;
-    } else if !objects.is_empty() {
-        return Err(super::schema_upgrade::not_ours(objects.iter().any(|(_, name)| name == "workflow_runs")));
+    } else if !taken.is_empty() {
+        return Err(super::schema_upgrade::unowned(&taken));
     }
     Ok(initialized)
 }

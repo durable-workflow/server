@@ -63,12 +63,11 @@ async fn workflow_failure_is_terminal_atomic_and_retains_one_receipt_after_cold_
     );
     assert_eq!(payload["source_kind"], "workflow_run");
     assert_eq!(payload["source_id"], run["run_id"]);
-    assert_eq!(payload["message"], "inner failure λ");
+    assert_eq!(payload["message"], " inner failure λ ");
     assert_eq!(payload["exception_class"], "DomainException");
     assert_eq!(payload["exception_type"], "domain-v1");
     assert_eq!(payload["non_retryable"], true);
-    // Laravel's TrimStrings trims every string in the request.
-    assert_eq!(payload["exception"]["message"], "inner failure λ");
+    assert_eq!(payload["exception"]["message"], " inner failure λ ");
     assert_eq!(payload["exception"]["code"], 9007199254740993_i64);
     assert_eq!(
         payload["exception"]["properties"],
@@ -173,7 +172,7 @@ async fn workflow_failure_resolves_original_child_failure_and_one_parent_wakeup(
         resolved["payload"]["child_workflow_run_id"],
         child["run_id"]
     );
-    assert_eq!(resolved["payload"]["message"], "inner failure λ");
+    assert_eq!(resolved["payload"]["message"], " inner failure λ ");
     snapshot(&database, &app, &parent).await;
     let resumed = poll(&app, "failure-parent", "workflow").await;
     assert_eq!(resumed["run_id"], parent["run_id"]);
@@ -659,14 +658,14 @@ async fn a_failed_runs_describe_carries_its_terminal_failure() {
         &format!("/api/workflows/workflow-failure-describe/runs/{}", run["run_id"].as_str().unwrap()), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{described}");
     let failure = &described["failure"];
-    assert_eq!(described["error"], "inner failure λ");
-    assert_eq!(failure["message"], "inner failure λ");
+    assert_eq!(described["error"], " inner failure λ ");
+    assert_eq!(failure["message"], " inner failure λ ");
     assert_eq!(failure["exception_type"], "domain-v1");
     assert_eq!(failure["exception_class"], "DomainException");
     assert_eq!(failure["non_retryable"], true);
     assert_eq!(failure["source_kind"], "workflow_run");
     assert_eq!(failure["source_id"], run["run_id"]);
-    assert_eq!(described["exception"], json!({"type":"domain-v1","class":"DomainException","message":"inner failure λ"}));
+    assert_eq!(described["exception"], json!({"type":"domain-v1","class":"DomainException","message":" inner failure λ "}));
     assert_eq!(described["exception"], failure["exception"]);
     assert_eq!(described["failures"], failure["failures"]);
     assert_eq!(described["failures"][0]["history_authority"], "typed_history");

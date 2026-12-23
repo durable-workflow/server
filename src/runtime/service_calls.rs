@@ -67,8 +67,8 @@
 //!   sync call returns its lease when the request ends; an async call's stays
 //!   until it expires, as PHP's does. The namespace-wide limits and hard
 //!   ceilings run only at their default of none.
-use super::laravel_rules::{self, Rule};
-use super::service_endpoints::{Endpoint, Operation, Service, deadline_instant, deadline_policy_error, php_document};
+use super::validation::{self, Rule, object};
+use super::service_endpoints::{Endpoint, Operation, Service, deadline_instant, deadline_policy_error};
 use super::{Result, RuntimeError};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -76,8 +76,8 @@ use serde_json::{Map, Value, json};
 
 const MODES: &[&str] = &["sync", "async"];
 
-/// `executeOperation`'s rules, in PHP's order.
-const EXECUTE_RULES: &laravel_rules::Rules = &[
+/// The fields of an execute request.
+const EXECUTE_RULES: &validation::Rules = &[
     ("arguments", &[Rule::Nullable]),
     ("payload_codec", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
     ("mode_override", &[Rule::Nullable, Rule::String, Rule::In(MODES)]),
@@ -93,14 +93,13 @@ const EXECUTE_RULES: &laravel_rules::Rules = &[
     ("connection", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
     ("queue", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
     ("business_key", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
-    ("labels", &[Rule::Nullable, Rule::Array]),
-    ("memo", &[Rule::Nullable, Rule::Array]),
-    ("search_attributes", &[Rule::Nullable, Rule::Array]),
+    ("labels", &[Rule::Nullable, Rule::Object]),
+    ("memo", &[Rule::Nullable, Rule::Object]),
+    ("search_attributes", &[Rule::Nullable, Rule::Object]),
     ("duplicate_start_policy", &[Rule::Nullable, Rule::String, Rule::In(&["reject_duplicate", "return_existing_active"])]),
 ];
 
-/// `serviceCallCancel`'s rule.
-const CANCEL_RULES: &laravel_rules::Rules = &[("reason", &[Rule::Nullable, Rule::String, Rule::Max(1000)])];
+const CANCEL_RULES: &validation::Rules = &[("reason", &[Rule::Nullable, Rule::String, Rule::Max(1000)])];
 
 /// The rules the service boundary reads: the package defaults with the
 /// server's, which native runs only at their defaults (`DW_SERVICE_BOUNDARY_*`
@@ -147,205 +146,65 @@ pub(crate) mod cancellation;
 pub(super) mod requests;
 
 // ---------------------------------------------------------------------------
-// PHP value helpers.
+// Value helpers.
 
-/// `stringFrom`: a trimmed, non-empty string.
+/// A trimmed, non-empty string.
 fn string_from(value: &Value) -> Option<String> {
     value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
-/// `is_array`, as PHP reads a decoded JSON value.
-fn is_array(value: &Value) -> bool {
-    value.is_array() || value.is_object()
+/// A document or an empty one.
+fn fields(value: &Value) -> Value {
+    if value.is_object() { value.clone() } else { json!({}) }
 }
 
-/// `arrayValue`: the value if it is an array, else `[]`.
-fn array_value(value: &Value) -> Value {
-    if is_array(value) { value.clone() } else { json!([]) }
+/// A document, or null when it is empty.
+fn filled(value: Value) -> Value {
+    if value.as_object().is_none_or(Map::is_empty) { Value::Null } else { value }
 }
 
-/// `arrayValueOrNull`.
-fn array_or_null(value: &Value) -> Value {
-    if is_array(value) { value.clone() } else { Value::Null }
-}
-
-/// A PHP array's entries, keyed as PHP keys them.
-fn entries(value: &Value) -> Vec<(String, Value)> {
-    match value {
-        Value::Object(fields) => fields.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
-        Value::Array(items) => items.iter().enumerate().map(|(index, value)| (index.to_string(), value.clone())).collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// A PHP array's values, in order (`array_values`).
-fn values(value: &Value) -> Vec<Value> {
-    entries(value).into_iter().map(|(_, value)| value).collect()
-}
-
-/// `$array[$key] ?? null`.
+/// An object's member, or null.
 fn at<'a>(value: &'a Value, key: &str) -> &'a Value {
-    match value {
-        Value::Object(fields) => fields.get(key).unwrap_or(&Value::Null),
-        Value::Array(items) => key.parse::<usize>().ok().and_then(|index| items.get(index)).unwrap_or(&Value::Null),
-        _ => &Value::Null,
-    }
+    value.get(key).unwrap_or(&Value::Null)
 }
 
-/// `array_is_list` for a non-empty associative array: PHP reads an object
-/// keyed 0..n as a list, which `php_document` has already made one.
-fn is_assoc(value: &Value) -> bool {
-    value.as_object().is_some_and(|fields| !fields.is_empty())
-}
-
-/// `ServiceBoundaryRequest::mergePolicy`: associative arrays merge key by
-/// key, recursively; lists, scalars and nulls replace.
-fn merge_policy(policies: &[&Value]) -> Value {
+/// The documents merged key by key, recursively. A list, a scalar or a null
+/// replaces what it meets.
+fn merged(documents: &[&Value]) -> Value {
     let mut merged = Map::new();
-    for policy in policies {
-        for (key, value) in entries(policy) {
-            let nested = is_assoc(&value) && merged.get(&key).is_some_and(is_assoc);
-            let value = if nested { merge_policy(&[&merged[&key], &value]) } else { value };
-            merged.insert(key, value);
-        }
+    for (key, value) in documents.iter().filter_map(|document| document.as_object()).flatten() {
+        let value = match merged.get(key) {
+            Some(base @ Value::Object(_)) if value.is_object() => self::merged(&[base, value]),
+            _ => value.clone(),
+        };
+        merged.insert(key.clone(), value);
     }
-    php_document(Value::Object(merged))
+    Value::Object(merged)
 }
 
-/// `mergeMetadata`: null when both sides are empty.
+/// The metadata with `extra` merged in, null when both are empty.
 fn merge_metadata(metadata: &Value, extra: &Value) -> Value {
-    let base = array_value(metadata);
-    if values(&base).is_empty() && values(extra).is_empty() {
-        return Value::Null;
-    }
-    merge_policy(&[&base, extra])
+    filled(merged(&[metadata, extra]))
 }
 
-/// PHP's array union `$left + $right`: the left side's keys win.
-fn union(left: &Value, right: Value) -> Value {
-    let mut map = match right {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    for (key, value) in entries(left) {
-        map.insert(key, value);
-    }
-    Value::Object(map)
-}
-
-/// `withoutAdmissionControls`: the rate and concurrency rules removed at
-/// every associative level.
+/// The policy without its rate and concurrency rules, at every level.
 fn without_admission_controls(policy: &Value) -> Value {
-    let mut stripped = Map::new();
-    for (key, value) in entries(policy) {
-        if matches!(key.as_str(), "rate_limit" | "concurrency" | "concurrency_limit") {
-            continue;
-        }
-        let value = if is_assoc(&value) { without_admission_controls(&value) } else { value };
-        stripped.insert(key, value);
+    match policy {
+        Value::Object(fields) => Value::Object(fields.iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "rate_limit" | "concurrency" | "concurrency_limit"))
+            .map(|(key, value)| (key.clone(), without_admission_controls(value))).collect()),
+        other => other.clone(),
     }
-    php_document(Value::Object(stripped))
 }
 
-/// `arrayAt($source, [$key])`.
-fn array_at(source: &Value, key: &str) -> Value {
-    array_value(at(source, key))
-}
-
-/// `listAt`: the non-empty strings of the array at `path`, or none when the
-/// path holds no array.
+/// The non-empty strings of the list at `path`, or none when there is no list.
 fn list_at(source: &Value, path: &[&str]) -> Option<Vec<String>> {
-    let mut value = source;
-    for part in path {
-        if !is_array(value) {
-            return None;
-        }
-        match value {
-            Value::Object(fields) => value = fields.get(*part)?,
-            Value::Array(items) => value = items.get(part.parse::<usize>().ok()?)?,
-            _ => return None,
-        }
-    }
-    is_array(value).then(|| {
-        values(value)
-            .into_iter()
-            .filter_map(|entry| entry.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned))
-            .collect()
-    })
+    let entries = path.iter().try_fold(source, |value, part| value.get(part))?.as_array()?;
+    Some(entries.iter().filter_map(Value::as_str).filter(|text| !text.trim().is_empty()).map(str::to_owned).collect())
 }
 
 fn first_list(source: &Value, paths: &[&[&str]]) -> Option<Vec<String>> {
     paths.iter().find_map(|path| list_at(source, path))
-}
-
-/// PHP's `(int)` of a decoded JSON value.
-fn php_int(value: &Value) -> i64 {
-    match value {
-        Value::Bool(flag) => i64::from(*flag),
-        Value::Number(number) => number.as_i64().unwrap_or_else(|| {
-            let float = number.as_f64().unwrap_or_default();
-            if float.is_finite() { float.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64 } else { 0 }
-        }),
-        Value::String(text) => php_string_int(text),
-        Value::Array(items) => i64::from(!items.is_empty()),
-        Value::Object(fields) => i64::from(!fields.is_empty()),
-        Value::Null => 0,
-    }
-}
-
-/// PHP's `(int)` of a string: its leading numeric prefix, after leading
-/// whitespace, or 0.
-fn php_string_int(text: &str) -> i64 {
-    let text = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    let bytes = text.as_bytes();
-    let mut end = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
-    let digits = |from: usize| from + bytes[from..].iter().take_while(|byte| byte.is_ascii_digit()).count();
-    let whole = digits(end);
-    let mut fraction = whole;
-    if bytes.get(whole) == Some(&b'.') {
-        fraction = digits(whole + 1);
-    }
-    if fraction == end || (fraction == end + 1 && whole == end) {
-        return 0;
-    }
-    end = fraction;
-    if matches!(bytes.get(end), Some(b'e' | b'E')) {
-        let sign = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
-        let exponent = digits(sign);
-        if exponent > sign {
-            end = exponent;
-        }
-    }
-    let prefix = &text[..end];
-    prefix.parse::<i64>().unwrap_or_else(|_| {
-        let float: f64 = prefix.parse().unwrap_or(0.0);
-        if float.is_finite() { float.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64 } else { 0 }
-    })
-}
-
-/// `positiveInt`: an int, or a string of digits, above zero.
-fn positive_int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => number.as_i64().filter(|whole| *whole > 0),
-        Value::String(text) if !text.trim().is_empty() && text.trim().bytes().all(|byte| byte.is_ascii_digit()) => {
-            super::php_value::int_cast(text.trim()).filter(|whole| *whole > 0)
-        }
-        _ => None,
-    }
-}
-
-/// `numericValue`: an int, a float, or a numeric string.
-fn numeric_value(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => super::php_value::numeric(text.trim()),
-        _ => None,
-    }
-}
-
-/// `filter_var($text, FILTER_VALIDATE_INT)` for a string of digits.
-fn validated_digits(text: &str) -> Option<i64> {
-    (text == "0" || !text.starts_with('0')).then(|| text.parse().ok()).flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -368,7 +227,7 @@ impl Caller {
             method: principal.method.to_owned(),
             roles: principal.roles.clone(),
             tenant: principal.tenant.clone(),
-            claims: php_document(principal.claims.clone()),
+            claims: principal.claims.clone(),
         }
     }
 }
@@ -476,16 +335,12 @@ impl BoundaryRequest<'_> {
     }
 
     fn policies(&self) -> [Value; 3] {
-        [
-            array_value(&self.endpoint.boundary_policy),
-            array_value(&self.service.boundary_policy),
-            array_value(self.operation.document("boundary_policy")),
-        ]
+        [&self.endpoint.boundary_policy, &self.service.boundary_policy, self.operation.document("boundary_policy")].map(fields)
     }
 
     fn effective_policy(&self) -> Value {
         let [endpoint, service, operation] = self.policies();
-        merge_policy(&[&endpoint, &service, &operation])
+        merged(&[&endpoint, &service, &operation])
     }
 
     /// `DefaultServiceBoundaryPolicy::evaluate` over the rules and request
@@ -496,8 +351,8 @@ impl BoundaryRequest<'_> {
             return denial;
         }
         let [endpoint, service, operation] = self.policies().map(|policy| without_admission_controls(&policy));
-        let effective = merge_policy(&[&endpoint, &service, &operation]);
-        let circuit = merge_policy(&[&array_at(&rules, "circuit_break"), &array_at(&effective, "circuit_break")]);
+        let effective = merged(&[&endpoint, &service, &operation]);
+        let circuit = merged(&[at(&rules, "circuit_break"), at(&effective, "circuit_break")]);
         let open_targets = list_at(&circuit, &["open_targets"]).unwrap_or_default();
         if at(&circuit, "open") == &Value::Bool(true) || open_targets.contains(&self.target_key()) {
             let retry = at(&circuit, "retry_after_seconds");
@@ -506,7 +361,7 @@ impl BoundaryRequest<'_> {
                 reason: "circuit_open".into(),
                 message: Some(format!("Service-boundary circuit is open for target [{}].", self.target_key())),
                 policy: DEFAULT_POLICY.into(),
-                retry_after: (!retry.is_null()).then(|| php_int(retry).max(0)),
+                retry_after: (!retry.is_null()).then(|| retry.as_i64().unwrap_or(0).max(0)),
                 metadata: json!({"failure_reason": "policy_rejection", "target_key": self.target_key()}),
             };
         }
@@ -515,7 +370,7 @@ impl BoundaryRequest<'_> {
 
     /// `checkAuthorization`.
     fn authorization(&self, rules: &Value) -> Option<Decision> {
-        if let Some(denial) = self.required_roles(&array_at(rules, "authorization"), "operation") {
+        if let Some(denial) = self.required_roles(at(rules, "authorization"), "operation") {
             return Some(denial);
         }
         let [endpoint, service, operation] = self.policies();
@@ -524,11 +379,11 @@ impl BoundaryRequest<'_> {
                 return Some(denial);
             }
         }
-        let namespaces = array_at(rules, "namespaces");
-        if let Some(denial) = self.caller_namespace_policy(&namespaces, "operation") {
+        let namespaces = at(rules, "namespaces");
+        if let Some(denial) = self.caller_namespace_policy(namespaces, "operation") {
             return Some(denial);
         }
-        if at(&namespaces, "cross_namespace_default").as_str().unwrap_or("allow") == "deny"
+        if at(namespaces, "cross_namespace_default").as_str().unwrap_or("allow") == "deny"
             && self.caller_namespace != self.target_namespace
         {
             return Some(Decision::forbidden("cross_namespace_blocked",
@@ -575,8 +430,8 @@ impl BoundaryRequest<'_> {
     fn limits(&self) -> std::result::Result<Limits, ()> {
         let rules = global_rules();
         let effective = self.effective_policy();
-        let rate = merge_policy(&[&array_at(&rules, "rate_limit"), &array_at(&effective, "rate_limit")]);
-        let concurrency = merge_policy(&[&array_at(&rules, "concurrency"), &array_at(&effective, "concurrency_limit")]);
+        let rate = merged(&[at(&rules, "rate_limit"), at(&effective, "rate_limit")]);
+        let concurrency = merged(&[at(&rules, "concurrency"), at(&effective, "concurrency_limit")]);
         let skips = |rules: &Value| at(rules, "sync_only") == &Value::Bool(true) && self.mode != "sync";
         let rate_limit = if skips(&rate) { None } else { limit(at(&rate, "requests_per_minute"))? };
         let concurrency_limit = if skips(&concurrency) { None } else { limit(at(&concurrency, "max_in_flight"))? };
@@ -611,37 +466,26 @@ struct Limits {
 const RATE_TTL_SECONDS: i64 = 120;
 const CONCURRENCY_TTL_SECONDS: i64 = 86_400;
 
-/// `SharedServiceBoundaryPolicy::limit`: null, empty or zero is no limit.
+/// A limit of the policy. Null or zero is no limit.
 fn limit(value: &Value) -> std::result::Result<Option<i64>, ()> {
     match value {
         Value::Null => Ok(None),
-        Value::String(text) if text.is_empty() || text == "0" => Ok(None),
-        Value::Number(number) if number.as_i64() == Some(0) && !number.is_f64() => Ok(None),
-        Value::Number(number) => number.as_i64().filter(|whole| *whole > 0).map(Some).ok_or(()),
-        Value::String(text) if text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0') => {
-            validated_digits(text).filter(|whole| *whole >= 1).map(Some).ok_or(())
-        }
-        _ => Err(()),
+        value => value.as_i64().filter(|whole| *whole >= 0).map(|whole| Some(whole).filter(|whole| *whole > 0)).ok_or(()),
     }
 }
 
-/// `configuredRetryAfterSeconds`: whether the rule's value is valid.
+/// How long a refused caller waits before it tries again.
 fn retry_after_seconds(rules: &Value) -> std::result::Result<i64, ()> {
     match at(rules, "retry_after_seconds") {
         Value::Null => Ok(1),
-        Value::String(text) if text.is_empty() => Ok(1),
-        Value::Number(number) => number.as_i64().filter(|whole| *whole >= 0).map(|whole| whole.min(60)).ok_or(()),
-        Value::String(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => {
-            validated_digits(text).map(|whole| whole.min(60)).ok_or(())
-        }
-        _ => Err(()),
+        value => value.as_i64().filter(|whole| *whole >= 0).map(|whole| whole.min(60)).ok_or(()),
     }
 }
 
 // ---------------------------------------------------------------------------
 // The call row.
 
-/// A `workflow_service_calls` row. JSON columns hold PHP's reading of them.
+/// A `workflow_service_calls` row.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Call {
     id: String,
@@ -721,8 +565,7 @@ impl Call {
         if !self.is_open() || self.accepted_at.is_none() || deadline > instant {
             return false;
         }
-        let mut metadata = array_value(&self.metadata);
-        if let Value::Object(fields) = &mut metadata {
+        if let Value::Object(fields) = &mut self.metadata {
             fields.remove("nexus_result");
         }
         self.status = "failed".into();
@@ -737,19 +580,14 @@ impl Call {
         self.completed_at = None;
         self.output_reference = None;
         self.failure_reference = None;
-        self.metadata = php_document(metadata);
         true
     }
 
     /// `serviceCallAttempts`.
     fn attempts(&self) -> Vec<Value> {
-        for container in [&self.metadata, &self.outcome_metadata] {
-            let attempts = at(container, "service_call_attempts");
-            if is_array(attempts) {
-                return values(attempts).into_iter().filter(is_array).collect();
-            }
-        }
-        Vec::new()
+        [&self.metadata, &self.outcome_metadata].iter()
+            .find_map(|container| at(container, "service_call_attempts").as_array())
+            .cloned().unwrap_or_default()
     }
 }
 
@@ -774,7 +612,7 @@ fn failure_type(source: &Value) -> Option<String> {
     }
     ["control_plane", "handler", "error", "failure"].iter().find_map(|key| {
         let nested = at(source, key);
-        if is_array(nested) { failure_type(nested) } else { None }
+        if nested.is_object() { failure_type(nested) } else { None }
     })
 }
 
@@ -823,7 +661,7 @@ pub(crate) fn catalog_list_item(call: &Call) -> Value {
         ("caller_workflow_run_id", json!(call.caller_run)),
         ("caller_principal_subject", json!(call.principal_subject)),
         ("caller_principal_method", json!(call.principal_method)),
-        ("caller_principal_roles", array_value(&call.principal_roles)),
+        ("caller_principal_roles", if call.principal_roles.is_null() { json!([]) } else { call.principal_roles.clone() }),
         ("caller_principal_tenant", json!(call.principal_tenant)),
         ("target_namespace", json!(call.target_namespace)),
         ("linked_workflow_instance_id", json!(call.linked_instance)),
@@ -839,7 +677,7 @@ pub(crate) fn catalog_list_item(call: &Call) -> Value {
         ("resolved_binding_kind", json!(call.binding_kind)),
         ("resolved_target_reference", json!(call.target_reference)),
         ("idempotency_key", json!(call.idempotency_key)),
-        ("retry_policy", array_value(&call.retry_policy)),
+        ("retry_policy", fields(&call.retry_policy)),
         ("retry_attempt_count", json!(attempts.len())),
         ("service_call_attempts", Value::Array(attempts)),
         ("failure_message", json!(call.failure_message)),
@@ -858,9 +696,6 @@ pub(crate) fn catalog_list_item(call: &Call) -> Value {
 /// `ServiceCallResultEnvelope::fromCall`.
 fn result_envelope(call: &Call) -> Value {
     let result = at(&call.metadata, "nexus_result");
-    if !is_array(result) {
-        return Value::Null;
-    }
     if at(result, "blob").is_string() {
         return result.clone();
     }
@@ -887,7 +722,7 @@ pub(crate) fn catalog_detail(call: &Call, observer: &str) -> Value {
         Value::Object(fields)
     };
     let owned = in_observer(&call.namespace);
-    let mut metadata = array_value(&call.metadata);
+    let mut metadata = fields(&call.metadata);
     if !owned && let Value::Object(fields) = &mut metadata {
         fields.remove("nexus_result");
     }
@@ -897,12 +732,12 @@ pub(crate) fn catalog_detail(call: &Call, observer: &str) -> Value {
         ("input_payload_reference", hidden(&call.input_reference)),
         ("output_payload_reference", hidden(&call.output_reference)),
         ("failure_payload_reference", hidden(&call.failure_reference)),
-        ("deadline_policy", array_value(&call.deadline_policy)),
-        ("idempotency_policy", array_value(&call.idempotency_policy)),
-        ("cancellation_policy", array_value(&call.cancellation_policy)),
-        ("boundary_policy", array_value(&call.boundary_policy)),
+        ("deadline_policy", fields(&call.deadline_policy)),
+        ("idempotency_policy", fields(&call.idempotency_policy)),
+        ("cancellation_policy", fields(&call.cancellation_policy)),
+        ("boundary_policy", fields(&call.boundary_policy)),
         ("metadata", metadata),
-        ("caller_principal_claims", array_value(&call.principal_claims)),
+        ("caller_principal_claims", fields(&call.principal_claims)),
         ("caller_link", if call.caller_instance.is_none() && call.caller_run.is_none() {
             Value::Null
         } else {
@@ -923,7 +758,7 @@ pub(crate) fn catalog_detail(call: &Call, observer: &str) -> Value {
         }),
         ("payloads_in_observer_namespace", json!(owned)),
         ("result_envelope", if owned { result_envelope(call) } else { Value::Null }),
-        ("failure_type", json!(failure_type(&array_value(&call.outcome_metadata)))),
+        ("failure_type", json!(failure_type(&call.outcome_metadata))),
     ];
     let fields = view.as_object_mut().expect("a list item is an object");
     for (key, value) in detail {
@@ -1037,7 +872,7 @@ fn plane_view(call: &Call) -> Map<String, Value> {
     if !result.is_null() {
         view.insert("result_envelope".into(), result);
     }
-    if let Some(kind) = failure_type(&array_value(&call.outcome_metadata)) {
+    if let Some(kind) = failure_type(&call.outcome_metadata) {
         for key in ["error_type", "failure_type", "service_error_type"] {
             view.insert(key.into(), json!(kind));
         }
@@ -1139,7 +974,7 @@ fn replay_owner(call: &Call, execution: &Execution, [endpoint, service, operatio
 
 /// `ServiceCallDeadlinePolicy` failures at execute (`assertDeadlinePolicy`).
 fn invalid(field: &str, message: &str) -> RuntimeError {
-    laravel_rules::failure(vec![(field.to_owned(), vec![message.to_owned()])]).expect("a message")
+    validation::invalid(field, message)
 }
 
 // ---------------------------------------------------------------------------
@@ -1149,7 +984,7 @@ fn invalid(field: &str, message: &str) -> RuntimeError {
 fn max_attempts(policy: &Value) -> i64 {
     ["max_attempts", "maximum_attempts", "maximumAttempts"]
         .iter()
-        .find_map(|key| positive_int(at(policy, key)))
+        .find_map(|key| at(policy, key).as_i64().filter(|attempts| *attempts > 0))
         .map_or(1, |attempts| attempts.min(10))
 }
 
@@ -1157,15 +992,14 @@ fn max_attempts(policy: &Value) -> i64 {
 fn backoff_seconds(policy: &Value, completed_attempt: i64) -> f64 {
     for key in ["backoff_seconds", "backoffSeconds"] {
         if let Some(backoff) = policy.as_object().and_then(|fields| fields.get(key)) {
-            let value = if is_array(backoff) {
-                values(backoff).get(usize::try_from(completed_attempt - 1).unwrap_or(0)).and_then(numeric_value)
-            } else {
-                numeric_value(backoff)
+            let value = match backoff {
+                Value::Array(steps) => steps.get(usize::try_from(completed_attempt - 1).unwrap_or(0)).unwrap_or(&Value::Null),
+                value => value,
             };
-            return value.unwrap_or(0.0).max(0.0);
+            return value.as_f64().unwrap_or(0.0).max(0.0);
         }
     }
-    let first = |keys: &[&str]| keys.iter().find_map(|key| numeric_value(at(policy, key)));
+    let first = |keys: &[&str]| keys.iter().find_map(|key| at(policy, key).as_f64());
     let initial = first(&["initial_interval_seconds", "initialIntervalSeconds", "initial_interval", "initialInterval"]).unwrap_or(0.0);
     let coefficient = first(&["backoff_coefficient", "backoffCoefficient"]).unwrap_or(2.0);
     let maximum = first(&["maximum_interval_seconds", "max_interval_seconds", "maximumIntervalSeconds", "maxIntervalSeconds"]);
@@ -1189,14 +1023,13 @@ fn non_retryable(policy: &Value) -> Vec<String> {
 
 /// `cancellationAllowed`.
 fn cancellation_allowed(policy: &Value) -> bool {
-    let policy = array_value(policy);
     if ["allow_cancel", "cancellable", "allow_external_cancel"]
         .iter()
         .any(|key| policy.as_object().is_some_and(|fields| fields.get(*key) == Some(&Value::Bool(false))))
     {
         return false;
     }
-    at(&policy, "mode").as_str() != Some("none")
+    at(policy, "mode").as_str() != Some("none")
 }
 
 /// A new uppercase ULID, as `(string) Str::ulid()` makes one.
@@ -1264,10 +1097,10 @@ pub(crate) struct FollowUp {
 /// the route runs: the `arguments` envelope stored by reference, if any,
 /// which the route resolves.
 fn transport(body: &Value) -> Result<Option<&Value>> {
-    let Some(arguments) = body.get("arguments").filter(|arguments| is_array(arguments)) else {
+    let Some(arguments) = body.get("arguments").filter(|arguments| arguments.is_object()) else {
         return Ok(None);
     };
-    if !at(arguments, "external_storage").is_null() || arguments.as_object().is_some_and(|fields| fields.contains_key("external_storage")) {
+    if arguments.get("external_storage").is_some() {
         return Err(super::external_transport::provider_reference());
     }
     let Some(fields) = arguments.as_object().filter(|fields| fields.contains_key("external_payload")) else {
@@ -1275,7 +1108,7 @@ fn transport(body: &Value) -> Result<Option<&Value>> {
     };
     let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    if keys != ["codec", "external_payload"] || !is_array(&fields["external_payload"]) {
+    if keys != ["codec", "external_payload"] || !fields["external_payload"].is_object() {
         return Err(super::external_transport::typed_error(StatusCode::UNPROCESSABLE_ENTITY, "external_payload_unsupported",
             "External payload envelopes must contain exactly codec and external_payload."));
     }
@@ -1316,25 +1149,23 @@ impl super::Runtime {
         &self,
         names: [&str; 3],
         body: Value,
-        query: &[(String, String)],
         caller: Caller,
     ) -> Result<(StatusCode, Value)> {
         let body = match body {
             Value::Object(fields) => Value::Object(fields),
             _ => json!({}),
         };
-        let normalized = laravel_rules::normalize(&body);
-        let external = transport(&normalized)?.is_some();
+        let body = validation::request_fields(body);
+        let external = transport(&body)?.is_some();
         self.service_operation_exists(names).await?;
-        let input = super::service_endpoints::input(body, query, EXECUTE_RULES);
-        laravel_rules::validate(&input, EXECUTE_RULES)?;
-        let validated = laravel_rules::validated(&input, EXECUTE_RULES);
+        validation::validate(&body, EXECUTE_RULES)?;
+        let validated = validation::validated(&body, EXECUTE_RULES);
         if let Some(message) = super::input_envelope::codec_refusal(at(&validated, "payload_codec")) {
             return Err(invalid("payload_codec", &message));
         }
         // A reference is read and verified in the request's namespace,
         // which is the operation's (Server #1746).
-        let request = match transport(&normalized)? {
+        let request = match transport(&body)? {
             Some(envelope) => Some(self.prepare_client_request(envelope).await?),
             None => None,
         };
@@ -1349,7 +1180,7 @@ impl super::Runtime {
             self.validate_service_call_search_attributes(attributes.clone()).await?;
         }
         let text = |key: &str| at(&validated, key).as_str().map(str::to_owned);
-        let document = |key: &str| Some(at(&validated, key).clone()).filter(|value| value.is_object() || value.is_array());
+        let document = |key: &str| Some(object(at(&validated, key).clone())).filter(Value::is_object);
         // A workflow-bound handler reads the arguments as one blob: an
         // envelope's, or a list of plain values encoded (Server #1746).
         let arguments = match at(&validated, "arguments") {
@@ -1403,12 +1234,11 @@ impl super::Runtime {
         names: [&str; 3],
         id: &str,
         body: Value,
-        query: &[(String, String)],
     ) -> Result<(StatusCode, Value)> {
         self.service_call_exists(names, id).await?;
-        let input = super::service_endpoints::input(body, query, CANCEL_RULES);
-        laravel_rules::validate(&input, CANCEL_RULES)?;
-        let reason = string_from(at(&laravel_rules::validated(&input, CANCEL_RULES), "reason"));
+        let body = validation::request_fields(body);
+        validation::validate(&body, CANCEL_RULES)?;
+        let reason = string_from(at(&body, "reason"));
         self.cancel_service_call(names, id, reason).await
     }
 }
@@ -1436,7 +1266,7 @@ store_methods! {
 
     pub(crate) fn service_call_row(row: &DB::Row) -> Result<Call> {
         let text = |field: &str| -> Result<Option<String>> { DB::optional_string(row, field) };
-        let document = |field: &str| -> Result<Value> { Ok(DB::optional_document_row(row, field)?.map_or(Value::Null, php_document)) };
+        let document = |field: &str| -> Result<Value> { Ok(DB::optional_document_row(row, field)?.map_or(Value::Null, object)) };
         let time = |field: &str| -> Result<Option<DateTime<Utc>>> { DB::optional_instant(row, field) };
         Ok(Call {
             id: DB::string(row, "id")?,
@@ -1582,19 +1412,18 @@ store_methods! {
     }
 
     /// `SearchAttributeValueValidator::validateForNamespace` on the execute
-    /// request's attributes; PHP keeps only their types, which these
-    /// handlers never read.
+    /// request's attributes.
     pub(crate) async fn validate_service_call_search_attributes(&self, attributes: Value) -> Result<()> {
         let definitions = Self::query("SELECT name,type FROM search_attribute_definitions WHERE namespace=$1")
             .bind(self.namespace.as_ref()).fetch_all(&self.pool).await?
             .iter()
             .map(|row| Ok((DB::string(row, "name")?, DB::string(row, "type")?)))
             .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-        let attributes: Map<String, Value> = entries(&attributes).into_iter().collect();
+        let attributes = attributes.as_object().cloned().unwrap_or_default();
         let limits = super::search_attribute_upserts::Limits::from_env()?;
         super::search_attribute_upserts::validate(&definitions, &attributes, &Map::new(), &limits)
             .map(|_| ())
-            .map_err(|messages| laravel_rules::failure(vec![("search_attributes".to_owned(), messages)]).expect("messages"))
+            .map_err(|messages| validation::failure(vec![("search_attributes".to_owned(), messages)]).expect("messages"))
     }
 
     /// The rest of `executeOperation`: idempotent replay, admission, dispatch.
@@ -1651,7 +1480,7 @@ store_methods! {
                 Value::Object(with(Map::from_iter([("found".to_owned(), json!(true))]), Value::Object(plane_view(&prior)))));
             return Ok(answered(if accepted { StatusCode::OK } else { StatusCode::CONFLICT }, Value::Object(body)));
         }
-        if let Some(message) = deadline_policy_error(&array_or_null(operation.document("deadline_policy"))) {
+        if let Some(message) = deadline_policy_error(operation.document("deadline_policy")) {
             return Err(invalid("deadline_policy", message));
         }
         let workflow_bound = handlers::workflow_bound(kind);
@@ -1796,7 +1625,7 @@ store_methods! {
             message: Some(message.into()),
             policy: SHARED_POLICY.into(),
             retry_after: Some(retry),
-            metadata: union(&json!({"failure_reason": "policy_rejection"}), metadata),
+            metadata: merged(&[&json!({"failure_reason": "policy_rejection"}), &metadata]),
         };
         if let Some(limit) = limits.rate.filter(|limit| rate >= *limit) {
             return Ok((denied("rejected_throttled", "rate_limit_exceeded", "Shared service-call rate capacity is exhausted.",
@@ -1816,8 +1645,8 @@ store_methods! {
         } else {
             None
         };
-        let metadata = union(&base_metadata, json!({"admission_scope": "shared_cache", "boundary_rate_limit": limits.rate,
-            "namespace_rate_limit": null, "boundary_concurrency_limit": limits.concurrency, "namespace_concurrency_limit": null}));
+        let metadata = merged(&[&json!({"admission_scope": "shared_cache", "boundary_rate_limit": limits.rate,
+            "namespace_rate_limit": null, "boundary_concurrency_limit": limits.concurrency, "namespace_concurrency_limit": null}), &base_metadata]);
         Ok((Decision::allow(SHARED_POLICY, metadata), lease))
     }
 
@@ -1837,8 +1666,8 @@ store_methods! {
         let now = super::store::now();
         let operation = request.operation;
         let effective = request.effective_policy();
-        let metadata = if values(&decision.metadata).is_empty() { Value::Null } else { decision.metadata.clone() };
-        let deadline_policy = array_or_null(operation.document("deadline_policy"));
+        let metadata = filled(decision.metadata.clone());
+        let deadline_policy = operation.document("deadline_policy").clone();
         let allowed = decision.allowed();
         Call {
             id: super::store::id().to_ascii_lowercase(),
@@ -1861,10 +1690,10 @@ store_methods! {
             idempotency_key: execution.idempotency_key.clone(),
             call_deadline_at: if allowed { deadline_instant(&deadline_policy, now) } else { None },
             deadline_policy,
-            idempotency_policy: array_or_null(operation.document("idempotency_policy")),
-            cancellation_policy: array_or_null(operation.document("cancellation_policy")),
-            retry_policy: array_or_null(operation.document("retry_policy")),
-            boundary_policy: if values(&effective).is_empty() { Value::Null } else { effective },
+            idempotency_policy: operation.document("idempotency_policy").clone(),
+            cancellation_policy: operation.document("cancellation_policy").clone(),
+            retry_policy: operation.document("retry_policy").clone(),
+            boundary_policy: filled(effective),
             outcome_metadata: metadata.clone(),
             metadata,
             outcome_category: Some(category(decision.outcome).into()),
@@ -1876,7 +1705,7 @@ store_methods! {
             principal_method: Some(request.caller.method.clone()),
             principal_roles: if request.caller.roles.is_empty() { Value::Null } else { json!(request.caller.roles) },
             principal_tenant: request.caller.tenant.clone(),
-            principal_claims: if values(&request.caller.claims).is_empty() { Value::Null } else { request.caller.claims.clone() },
+            principal_claims: filled(request.caller.claims.clone()),
             accepted_at: allowed.then_some(now),
             failed_at: (!allowed).then_some(now),
             failure_message: if allowed { None } else { decision.message.clone() },
@@ -1984,7 +1813,7 @@ store_methods! {
         attempt: i64,
         max: i64,
     ) -> Result<Value> {
-        let binding = array_value(operation.document("handler_binding"));
+        let binding = operation.document("handler_binding").clone();
         let target = operation.target().and_then(|target| string_from(&json!(target)));
         if binding_kind(operation.kind()) == Some("activity_execution") {
             let class = binding_string(&binding, &["activity_class", "class"]).or(target);
@@ -2055,7 +1884,7 @@ store_methods! {
         }
         let typed = json!({"failure_type": reason, "service_error_type": reason, "caller_observed_error_type": reason,
             "typed_error_message": message});
-        let outcome_metadata = merge_policy(&[&json!({"failure_reason": "handler_failure"}), &typed]);
+        let outcome_metadata = merged(&[&json!({"failure_reason": "handler_failure"}), &typed]);
         let retry = attempt < max && !non_retryable(&call.retry_policy).iter().any(|kind| kind == reason);
         if retry {
             call.status = "started".into();
@@ -2087,7 +1916,7 @@ store_methods! {
     /// `serviceCallAttemptEntry`: null fields left out.
     fn attempt_entry(call: &Call, result: &Value, attempt: i64, started: DateTime<Utc>, retry: bool, backoff: Option<f64>) -> Value {
         let mut entry = Map::new();
-        let failure = failure_type(&array_value(&call.outcome_metadata)).or_else(|| failure_type(&array_value(result)));
+        let failure = failure_type(&call.outcome_metadata).or_else(|| failure_type(result));
         for (key, value) in [
             ("attempt", json!(attempt)),
             ("status", json!(call.status)),
@@ -2106,20 +1935,17 @@ store_methods! {
                 entry.insert(key.into(), value);
             }
         }
-        php_document(Value::Object(entry))
+        Value::Object(entry)
     }
 
     /// `recordServiceCallAttempt`.
     async fn record_attempt(connection: &mut DB::Connection, call: &mut Call, entry: Value) -> Result<()> {
-        let mut metadata = array_value(&call.metadata);
-        let existing = at(&metadata, "service_call_attempts");
-        let mut attempts: Vec<Value> = if is_array(existing) { values(existing).into_iter().filter(is_array).collect() } else { Vec::new() };
+        let mut attempts = at(&call.metadata, "service_call_attempts").as_array().cloned().unwrap_or_default();
         attempts.push(entry);
         let count = attempts.len();
-        metadata = merge_policy(&[&metadata, &json!({"service_call_attempts": attempts.clone(), "retry_attempt_count": count})]);
-        call.metadata = metadata;
+        call.metadata = merged(&[&call.metadata, &json!({"service_call_attempts": attempts, "retry_attempt_count": count})]);
         if call.is_failed() {
-            call.outcome_metadata = merge_policy(&[&array_value(&call.outcome_metadata),
+            call.outcome_metadata = merged(&[&call.outcome_metadata,
                 &json!({"service_call_attempts": attempts, "retry_attempt_count": count})]);
         }
         Self::save_service_call(connection, call).await
@@ -2160,7 +1986,7 @@ store_methods! {
         };
         let mut refusal = refusal;
         if refusal.is_none()
-            && at(&array_value(&call.cancellation_policy), "propagate_to_linked_workflow") == &Value::Bool(true)
+            && at(&call.cancellation_policy, "propagate_to_linked_workflow") == &Value::Bool(true)
             && call.linked_instance.as_deref().is_some_and(|instance| !instance.is_empty())
         {
             // Server #1746: the linked workflow is cancelled first, in this
@@ -2169,7 +1995,7 @@ store_methods! {
             let linked = self.cancel_linked_workflow(&mut tx, &call, reason.as_deref()).await?;
             let row = Self::query(handlers::CALL_SQL).bind(call.id.as_str()).fetch_one(&mut *tx).await?;
             call = Self::service_call_row(&row)?;
-            call.metadata = php_document(merge_policy(&[&array_value(&call.metadata), &json!({"linked_cancel": linked})]));
+            call.metadata = merged(&[&call.metadata, &json!({"linked_cancel": linked})]);
             if call.expire(super::store::now()) {
                 Self::save_service_call(&mut tx, &mut call).await?;
                 Self::deliver_service_call(&mut tx, &call).await?;
@@ -2195,7 +2021,7 @@ store_methods! {
             call.outcome_reason = Some("cancelled_by_request".into());
             call.outcome_message = reason.clone();
             call.outcome_metadata = json!({"failure_reason": "cancellation"});
-            call.metadata = if values(&call.metadata).is_empty() { Value::Null } else { call.metadata.clone() };
+            call.metadata = filled(call.metadata.clone());
             call.cancelled_at = call.cancelled_at.or_else(|| Some(super::store::now()));
             call.failure_message = reason.or_else(|| call.failure_message.clone());
             Self::save_service_call(&mut tx, &mut call).await?;
@@ -2216,23 +2042,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policies_merge_as_php_arrays() {
-        let merged = merge_policy(&[&json!({"a": {"x": 1, "y": [1]}, "b": 1}), &json!({"a": {"y": [2], "z": null}, "c": {}})]);
-        assert_eq!(merged, json!({"a": {"x": 1, "y": [2], "z": null}, "b": 1, "c": []}));
-        assert_eq!(merge_metadata(&Value::Null, &json!([])), Value::Null);
+    fn policies_merge_key_by_key() {
+        let merged = merged(&[&json!({"a": {"x": 1, "y": [1]}, "b": 1}), &json!({"a": {"y": [2], "z": null}, "c": {}})]);
+        assert_eq!(merged, json!({"a": {"x": 1, "y": [2], "z": null}, "b": 1, "c": {}}));
+        assert_eq!(merge_metadata(&Value::Null, &json!({})), Value::Null);
         assert_eq!(without_admission_controls(&json!({"rate_limit": 1, "auth": {"concurrency": 2, "k": 3}})), json!({"auth": {"k": 3}}));
     }
 
     #[test]
     fn limits_follow_the_shared_policy() {
-        for (value, expected) in [(json!(null), Ok(None)), (json!(0), Ok(None)), (json!("0"), Ok(None)), (json!(""), Ok(None)),
-            (json!(3), Ok(Some(3))), (json!("12"), Ok(Some(12))), (json!(-1), Err(())), (json!(1.5), Err(())),
-            (json!("lots"), Err(())), (json!("012"), Err(())), (json!(true), Err(()))]
+        for (value, expected) in [(json!(null), Ok(None)), (json!(0), Ok(None)), (json!("0"), Err(())), (json!(""), Err(())),
+            (json!(3), Ok(Some(3))), (json!("12"), Err(())), (json!(-1), Err(())), (json!(1.5), Err(())),
+            (json!(true), Err(()))]
         {
             assert_eq!(limit(&value), expected, "{value}");
         }
         for (value, expected) in [(json!({}), Ok(1)), (json!({"retry_after_seconds": 90}), Ok(60)),
-            (json!({"retry_after_seconds": "0"}), Ok(0)), (json!({"retry_after_seconds": "007"}), Err(())),
+            (json!({"retry_after_seconds": 0}), Ok(0)), (json!({"retry_after_seconds": "7"}), Err(())),
             (json!({"retry_after_seconds": -1}), Err(()))]
         {
             assert_eq!(retry_after_seconds(&value), expected, "{value}");
@@ -2240,9 +2066,9 @@ mod tests {
     }
 
     #[test]
-    fn retries_read_the_policy_as_php() {
+    fn retries_follow_the_policy() {
         assert_eq!(max_attempts(&json!({"max_attempts": 3})), 3);
-        assert_eq!(max_attempts(&json!({"maximumAttempts": "40"})), 10);
+        assert_eq!(max_attempts(&json!({"maximumAttempts": 40})), 10);
         assert_eq!(max_attempts(&json!({"max_attempts": 0})), 1);
         assert_eq!(backoff_seconds(&json!({}), 1), 0.0);
         assert_eq!(backoff_seconds(&json!({"backoff_seconds": [1, 2.5]}), 2), 2.5);
@@ -2269,14 +2095,5 @@ mod tests {
         assert_eq!(message(json!({"codec": null, "blob": "b"})),
             json!({"arguments.codec": ["The payload envelope codec must be a non-empty string."]}));
         assert!(message(json!({"codec": "json", "blob": "b"}))["arguments.codec"][0].as_str().unwrap().starts_with("unsupported_payload_codec"));
-    }
-
-    #[test]
-    fn php_casts_match() {
-        assert_eq!([php_int(&json!("12abc")), php_int(&json!(3.9)), php_int(&json!(true)), php_int(&json!([1]))], [12, 3, 1, 1]);
-        assert_eq!([php_string_int(" 7"), php_string_int("1e3"), php_string_int("-2.9x"), php_string_int("abc"), php_string_int(".5")],
-            [7, 1000, -2, 0, 0]);
-        assert_eq!(positive_int(&json!(" 7 ")), Some(7));
-        assert_eq!(positive_int(&json!(-1)), None);
     }
 }

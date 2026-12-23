@@ -197,15 +197,7 @@ impl Window {
     }
 }
 
-fn php_array(value: &Value) -> Option<Vec<&Value>> {
-    match value {
-        Value::Array(values) => Some(values.iter().collect()),
-        Value::Object(values) => Some(values.values().collect()),
-        _ => None,
-    }
-}
-
-/// Project retained PHP declaration fields. This read cannot backfill PHP classes.
+/// The declaration a start event keeps.
 pub(super) fn command_contract(started: Option<&Value>) -> Value {
     project_command_contract(started).0
 }
@@ -236,7 +228,7 @@ fn project_command_contract(started: Option<&Value>) -> (Value, bool, bool) {
         ("updates", "update_contracts", "update_targets"),
     ] {
         let value = started.and_then(|s| s.get(format!("declared_{names}")));
-        let values = value.and_then(php_array);
+        let values = value.and_then(Value::as_array);
         strict &= values.is_some();
         let names_set: BTreeSet<String> = values
             .into_iter()
@@ -246,38 +238,18 @@ fn project_command_contract(started: Option<&Value>) -> (Value, bool, bool) {
             .map(str::to_owned)
             .collect();
         let value = started.and_then(|s| s.get(format!("declared_{handlers}")));
-        let valid = value.and_then(php_array).is_some_and(|values| {
+        let handlers_declared = value.and_then(Value::as_array).filter(|values| {
             values.iter().all(|v| {
-                v["name"].is_string()
-                    && v.get("parameters")
-                        .is_none_or(|p| p.is_null() || p.is_array() || p.is_object())
+                v["name"].is_string() && v.get("parameters").is_none_or(|p| p.is_null() || p.is_array())
             })
         });
-        strict &= valid;
-        let mut contracts: Vec<Value> = if valid {
-            php_array(value.unwrap())
-                .unwrap()
-                .into_iter()
-                .map(|v| {
-                    let parameters: Vec<Value> = match v.get("parameters") {
-                        Some(Value::Array(values)) => values
-                            .iter()
-                            .filter(|p| p.is_object() || p.is_array())
-                            .cloned()
-                            .collect(),
-                        Some(Value::Object(values)) => values
-                            .values()
-                            .filter(|p| p.is_object() || p.is_array())
-                            .cloned()
-                            .collect(),
-                        _ => vec![],
-                    };
-                    json!({"name":v["name"],"parameters":parameters})
-                })
-                .collect()
-        } else {
-            vec![]
-        };
+        strict &= handlers_declared.is_some();
+        let mut contracts: Vec<Value> = handlers_declared.into_iter().flatten()
+            .map(|v| {
+                let parameters: Vec<&Value> = v["parameters"].as_array().into_iter().flatten().filter(|p| p.is_object()).collect();
+                json!({"name":v["name"],"parameters":parameters})
+            })
+            .collect();
         contracts.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         if names != "signals" {
             covered &= names_set
@@ -329,10 +301,9 @@ mod tests {
 
     #[test]
     fn retained_contract_requires_complete_entry_and_query_update_declarations() {
-        // Retained PHP arrays may serialize as objects when their keys are not
-        // consecutive. Signal names do not require parameter contracts.
-        let mut started = json!({"declared_queries":{"first":"state"},
-            "declared_query_contracts":{"entry":{"name":"state","parameters":null}},
+        // Signal names do not require parameter contracts.
+        let mut started = json!({"declared_queries":["state"],
+            "declared_query_contracts":[{"name":"state","parameters":null}],
             "declared_signals":["wake","wake"],"declared_signal_contracts":[],
             "declared_updates":["set"],"declared_update_contracts":[{"name":"set","parameters":[{"name":"value","required":true}]}],
             "declared_entry_method":"handle","declared_entry_mode":"canonical","declared_entry_declaring_class":"ExampleWorkflow"});

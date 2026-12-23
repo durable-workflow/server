@@ -50,7 +50,7 @@ async fn durable_stream_reads_answer_like_php() {
     assert_eq!((status, body["reason"].clone()), (StatusCode::NOT_FOUND, json!("stream_not_found")));
     let (status, body) = get(&app, "default", &format!("{run}/streams/-bad")).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::BAD_REQUEST, json!("invalid_stream_name")));
-    let (status, body) = get(&app, "default", &format!("{run}/streams/orders.v1/items?from=05&max_items=501")).await;
+    let (status, body) = get(&app, "default", &format!("{run}/streams/orders.v1/items?from=x&max_items=501")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"], json!({"from":["The from field must be an integer."],
         "max_items":["The max items field must not be greater than 500."]}));
@@ -87,7 +87,7 @@ async fn durable_stream_writes_answer_like_php() {
         (json!("stream_full"), json!(3), json!(3)));
     let (status, body) = get(&app, "default", &format!("{items}?from=0")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["items"][0]["payload"], json!({"token":"Hello","empty":[]}));
+    assert_eq!(body["items"][0]["payload"], json!({"token":" Hello ","empty":{}}));
     assert_eq!(body["items"][0]["origin"], "workflow_command");
     assert_eq!(body["items"][1]["payload_codec"], "avro");
     assert_eq!((body["next_offset"].clone(), body["terminal"].clone(), body["stream"]["pending_items"].clone()),

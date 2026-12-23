@@ -95,7 +95,7 @@ async fn cleanup_respects_its_limit_a_backup_hold_and_missing_original_storage()
     assert_eq!(status(&router).await["backlog"]["expired_unclaimed"], 2);
 
     // A one-reference pass reports the rest as backlog under pressure.
-    let (code, body) = pass(&router, json!({"limit": "1"})).await;
+    let (code, body) = pass(&router, json!({"limit": 1})).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["cleanup"], report([1, 1, 1, 0, 0, 0, 0], 1, 1, true));
 

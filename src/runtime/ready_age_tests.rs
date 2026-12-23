@@ -1,4 +1,5 @@
 //! Shared producer controls selected by every existing backend source suite.
+use super::poll_pauses::{PollPoint, pause_workflow_poll};
 use super::store::{Store, now};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
@@ -44,6 +45,43 @@ store_methods! {
     async fn ready_age_retire(&self, task: &str) {
         Self::query("UPDATE workflow_tasks SET status='completed' WHERE id=$1")
             .bind(task).execute(&self.pool).await.unwrap();
+    }
+
+    /// A claim that takes long hands out a whole lease (Server #2160).
+    async fn qualify_lease_after_a_slow_claim(&mut self) {
+        self.register(json!({"worker_id":"slow-claim-worker","task_queue":"ready-age","runtime":"php",
+            "supported_workflow_types":["ready-age-workflow"],"supported_activity_types":[],"capabilities":["cooperative_cancellation"]}),
+            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+        let configured = std::mem::replace(&mut self.workflow_task_lease_seconds, 1);
+        for (cancelled, lease) in [(false, 1), (true, 10)] {
+            let task = self.ready_age_task("workflow").await;
+            if cancelled {
+                let run = Self::query("SELECT r.workflow_instance_id FROM workflow_runs r JOIN workflow_tasks t ON t.workflow_run_id=r.id WHERE t.id=$1")
+                    .bind(&task).fetch_one(&self.pool).await.unwrap();
+                self.request_cancellation(&DB::string(&run, "workflow_instance_id").unwrap(), None, None, 600,
+                    Arc::new(Semaphore::new(1)), None, None).await.unwrap();
+            }
+            let request = format!("slow-claim-{}", ulid::Ulid::new());
+            let pause = pause_workflow_poll(&request, PollPoint::Claimed);
+            let poll = self.poll(json!({"worker_id":"slow-claim-worker","task_queue":"ready-age","timeout_seconds":0,
+                "poll_request_id":request}), "workflow", "1.20");
+            let slow = async {
+                tokio::time::timeout(std::time::Duration::from_secs(20), pause.reached).await.expect("the poll leases the task").unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                let released = now();
+                pause.release.send(()).unwrap();
+                released
+            };
+            let (answer, released) = tokio::join!(poll, slow);
+            let answer = answer.unwrap();
+            assert_eq!(answer["task"]["task_id"], task, "{answer}");
+            assert_eq!(answer["task"].get("cancellation_request").is_some(), cancelled);
+            let expires = DB::optional_instant(&self.ready_age_row(&task).await, "lease_expires_at").unwrap().unwrap();
+            assert!(expires >= released + TimeDelta::seconds(lease) - TimeDelta::milliseconds(1), "{expires} {released}");
+            assert_eq!(answer["task"]["lease_expires_at"], json!(super::cooperative::timestamp(expires)));
+            self.ready_age_retire(&task).await;
+        }
+        self.workflow_task_lease_seconds = configured;
     }
 
     async fn qualify_ready_age_transitions(&mut self) {
@@ -174,6 +212,7 @@ store_methods! {
 
     pub(super) async fn qualify_ready_age(&mut self) {
         self.ready_age_registration().await;
+        self.qualify_lease_after_a_slow_claim().await;
         self.qualify_ready_age_transitions().await;
         assert_eq!(super::store::capabilities()["claimed_task_ready_age"], true);
         for kind in ["workflow", "activity"] {

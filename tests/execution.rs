@@ -316,6 +316,8 @@ mod query_closed_runs;
 mod history_export;
 #[path = "execution/input_envelopes.rs"]
 mod input_envelopes;
+#[path = "execution/values_come_back.rs"]
+mod values_come_back;
 #[path = "execution/workflow_repair.rs"]
 mod workflow_repair;
 #[path = "execution/history_retention.rs"]
@@ -5594,14 +5596,6 @@ async fn terminal_activity_failures_resume_once_and_preserve_original_failure() 
             false,
             true,
         ),
-        // Laravel's TrimStrings removes the padding before PHP reads the
-        // policy, so the padded type still matches.
-        (
-            json!({"max_attempts":2,"backoff_seconds":[0],"non_retryable_error_types":["\u{2003}RuntimeException\u{2003}"]}),
-            1,
-            false,
-            true,
-        ),
         (
             json!({"max_attempts":3,"backoff_seconds":[1],"non_retryable_error_types":[]}),
             1,
@@ -5859,10 +5853,9 @@ async fn activity_commit_wakes_replay_and_stale_activity_attempt_is_refused() {
     for (delay, reason, message) in [
         (json!(-1), "validation_failed", Some("The commands.1.delay_seconds field must be at least 0.")),
         (json!(1.5), "validation_failed", Some("The commands.1.delay_seconds field must be an integer.")),
-        (json!("05"), "validation_failed", Some("The commands.1.delay_seconds field must be an integer.")),
+        (json!("5"), "validation_failed", Some("The commands.1.delay_seconds field must be an integer.")),
+        (json!(true), "validation_failed", Some("The commands.1.delay_seconds field must be an integer.")),
         (Value::Null, "validation_failed", Some(normalizer)),
-        (json!(true), "validation_failed", Some(normalizer)),
-        (json!("+5"), "validation_failed", Some(normalizer)),
         (json!(i64::MAX), "invalid_timer_delay", None),
     ] {
         let outcome = request(
