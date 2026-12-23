@@ -299,8 +299,7 @@ async fn a_timeout_that_fired_first_keeps_its_outcome() {
     assert!(events_of(&history, "ConditionWaitCancelled").is_empty() && events_of(&history, "TimerCancelled").is_empty(), "{history}");
 }
 
-/// Refusals: an older protocol, an unknown or prepared scope, an occurrence
-/// that changes scope, and one its scope cancelled.
+/// Refusals: an older protocol, and an unknown or prepared scope.
 #[tokio::test]
 async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     let database = TestDatabase::new().await;
@@ -319,14 +318,10 @@ async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
         let (status, body) = complete(&app, &first, json!([command])).await;
         assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{command} {body}");
     }
-    // An occurrence stays in the scope of its first opening.
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600)),
-        condition_wait(None, Some(3600))])).await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("condition_wait_occurrence_mismatch")), "{body}");
     assert_eq!(history_of(&app, &run).await.as_array().unwrap().len(), before);
 
-    // A delivered scope admits no new wait, and its cancelled occurrence
-    // cannot be reopened elsewhere.
+    // A delivered scope admits no new wait, and its cancelled wait can't end
+    // again.
     let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600)), cancel(&scope)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let request = request_id(&history_of(&app, &run).await);
@@ -338,7 +333,7 @@ async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     assert_eq!((status, &delivered["wait_cancellations"][0]["cancelled"]), (StatusCode::OK, &json!(true)), "{delivered}");
     for (command, reason) in [
         (signal_wait(Some(&scope), "approve", None), "operation_scope_cancellation_prepared"),
-        (condition_wait(None, Some(3600)), "condition_wait_occurrence_cancelled"),
+        (json!({"type":"resolve_condition_wait","sequence":2}), "condition_wait_not_open"),
     ] {
         let (status, body) = complete(&app, &resume, json!([command])).await;
         assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{command} {body}");

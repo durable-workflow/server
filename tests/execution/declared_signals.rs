@@ -169,7 +169,7 @@ async fn an_undeclared_signal_waits_for_a_wait_that_takes_it() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
-async fn pre_registration_false_wakes_record_only_the_declared_handler() {
+async fn each_signal_an_open_condition_reads_is_recorded_as_applied() {
     for tracked in [false, true] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
@@ -187,29 +187,27 @@ async fn pre_registration_false_wakes_record_only_the_declared_handler() {
         let initial = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         assert!(events(&initial, "WorkflowStarted")[0]["payload"]["declared_signals"].is_null(), "{initial}");
 
-        for (index, (name, handled)) in [("misnamed", false), ("note", true)].into_iter().enumerate() {
+        for (index, name) in ["undeclared", "note"].into_iter().enumerate() {
             signal(&app, workflow, name).await;
             let task = poll(&app, "declaring", "workflow").await;
             assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
             assert_eq!(task["signal_name"], name, "{task}");
             let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-            assert!(events(&before, "SignalApplied").is_empty(), "{before}");
-            let (status, result) = finish_task(&app, &task, json!([])).await;
-            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(events(&before, "SignalApplied").len(), index, "{before}");
+            still_waiting(&app, &task).await;
             let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
             assert!(events(&history, "ConditionWaitSatisfied").is_empty(), "{history}");
             assert_eq!(events(&history, "MessageCursorAdvanced").len(), index + 1, "{history}");
             let applications = events(&history, "SignalApplied");
-            assert_eq!(applications.len(), usize::from(handled), "{history}");
-            if let Some(application) = applications.first() {
-                assert_eq!(application["payload"]["signal_name"], name, "{history}");
-                assert_eq!(application["payload"]["signal_id"], task["workflow_signal_id"], "{history}");
-                assert_eq!(application["payload"]["workflow_command_id"], task["workflow_command_id"], "{history}");
-                assert!(application["payload"].get("sequence").is_none(), "{history}");
-                if tracked {
-                    assert_eq!(turn_inputs(&database).await,
-                        [(application["sequence"].to_string(), task["workflow_task_turn"]["turn_sequence"].to_string())]);
-                }
+            assert_eq!(applications.len(), index + 1, "{history}");
+            let application = applications[index];
+            assert_eq!(application["payload"]["signal_name"], name, "{history}");
+            assert_eq!(application["payload"]["signal_id"], task["workflow_signal_id"], "{history}");
+            assert_eq!(application["payload"]["workflow_command_id"], task["workflow_command_id"], "{history}");
+            assert!(application["payload"].get("sequence").is_none(), "{history}");
+            if tracked {
+                assert_eq!(turn_inputs(&database).await.last(),
+                    Some(&(application["sequence"].to_string(), task["workflow_task_turn"]["turn_sequence"].to_string())));
             }
         }
 
@@ -223,7 +221,7 @@ async fn pre_registration_false_wakes_record_only_the_declared_handler() {
         assert_eq!(events(&history, "WorkflowFailed").len(), 1, "{history}");
         // The bound declaration handles `note`, so the signal is applied
         // before the failure, as on a run that captured its contract.
-        assert_eq!(events(&history, "SignalApplied").len(), 2, "{history}");
+        assert_eq!(events(&history, "SignalApplied").len(), 3, "{history}");
         runtime.close().await;
         database.remove().await;
     }

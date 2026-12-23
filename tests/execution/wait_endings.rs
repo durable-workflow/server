@@ -771,18 +771,6 @@ async fn only_an_open_condition_ends_and_only_once() {
 
     // Nothing followed, so the workflow goes on in another task.
     assert_eq!(case.claim().await.unwrap()["resume_source_kind"], "condition");
-
-    let mut race = Case::new(&app, &database, "one-member", Race, false, Arrives::Signal).await;
-    race.members[0] = Member { name: "b", kind: "condition", need: 1, limited: false };
-    let first = race.claim().await.unwrap();
-    race.complete(&first, vec![race.command(0), race.command(1)]).await.unwrap();
-    race.signal().await;
-    let task = race.claim().await.unwrap();
-    let refused = race.complete(&task, vec![resolve(&json!(1)), resolve(&json!(2))]).await.unwrap_err();
-    assert!(refused.contains("condition_wait_not_open"), "{refused}");
-    race.complete(&task, vec![resolve(&json!(1))]).await.unwrap();
-    let task = race.claim().await.unwrap();
-    assert_eq!(of(&task["history_events"], "SelectionResolved")[0]["payload"]["member_key"], "b");
     runtime.close().await;
     database.remove().await;
 }

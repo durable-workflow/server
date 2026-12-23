@@ -2998,12 +2998,13 @@ where
             .is_some_and(|names| names.contains(&name));
         let scope_cancelled = wait_id.as_deref().is_some_and(|id| waits.scope_cancelled(id));
         let applies = (sequence.is_some() || declared) && !scope_cancelled;
-        // An ordinary run may have started before its worker registered. A
-        // signal task leased to a worker declaring this handler still records
-        // its application on a successful turn, including a false condition
-        // wake. Older workers could send fail_workflow when a handler threw.
-        let records_application = applies || (!scope_cancelled
-            && payload[super::cooperative::CLAIM_KEY]["declared_signal_handler"].as_str() == Some(name.as_str())
+        // An ordinary run may have started before its worker registered. The
+        // history still says when a signal was applied that a handler or an
+        // open condition reads, whether or not the condition became true. A
+        // handler that threw sends fail_workflow.
+        let read = waits.any_open_condition()
+            || payload[super::cooperative::CLAIM_KEY]["declared_signal_handler"].as_str() == Some(name.as_str());
+        let records_application = applies || (!scope_cancelled && read
             && !commands.iter().any(|command| command["type"] == "fail_workflow"));
         if !records_application && !waits.any_open_condition() {
             // Core leaves the signal received and completes the task. Native

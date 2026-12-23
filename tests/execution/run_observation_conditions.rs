@@ -68,9 +68,14 @@ async fn signal(app: &Router, namespace: &str, run: &Value) {
     assert_eq!(result.0, StatusCode::ACCEPTED, "{}", result.1);
 }
 
-fn open(occurrence: &str) -> Value {
+fn open() -> Value {
     json!([{"type":"open_condition_wait","condition_key":"ready 日本語",
         "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))}])
+}
+
+/// The condition of the wait at `sequence` is true, and `next` follows.
+fn met(sequence: i64, next: Value) -> Value {
+    json!([{"type":"resolve_condition_wait","sequence":sequence}, next[0]])
 }
 
 fn complete() -> Value {
@@ -126,20 +131,20 @@ async fn run_observation_conditions_follow_authored_occurrences_across_cold_node
                 .await;
         let task = claim(&app, namespace).await;
         let refused_history = read(&app, namespace, &run, "history").await;
-        let mut timeout = open("occurrence-0");
+        let mut timeout = open();
         timeout[0]["timeout_seconds"] = json!(-1);
         assert_eq!(
-            finish(&app, namespace, &task, timeout).await.0,
+            published_schemas::refusing("a negative time limit", finish(&app, namespace, &task, timeout)).await.0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
             read(&app, namespace, &run, "history").await,
             refused_history
         );
-        let result = finish(&app, namespace, &task, open("occurrence-0")).await;
+        let result = finish(&app, namespace, &task, open()).await;
         assert_eq!(result.0, StatusCode::OK, "{}", result.1);
         assert_eq!(
-            finish(&app, namespace, &task, open("occurrence-0")).await.1["recorded"],
+            finish(&app, namespace, &task, open()).await.1["recorded"],
             false
         );
         let history = read(&app, namespace, &run, "history").await;
@@ -207,10 +212,10 @@ async fn run_observation_conditions_follow_authored_occurrences_across_cold_node
             read(&app_a, namespace, &run, "observation").await["liveness_state"],
             "waiting_for_condition"
         );
-        let result = finish(&app_a, namespace, &task, open("occurrence-1")).await;
+        let result = finish(&app_a, namespace, &task, met(1, open())).await;
         assert_eq!(result.0, StatusCode::OK, "{}", result.1);
         assert_eq!(
-            finish(&app_b, namespace, &task, open("occurrence-1"))
+            finish(&app_b, namespace, &task, met(1, open()))
                 .await
                 .1["recorded"],
             false
@@ -237,7 +242,7 @@ async fn run_observation_conditions_follow_authored_occurrences_across_cold_node
         );
         signal(&app_a, namespace, &run).await;
         let task = claim(&app_b, namespace).await;
-        let result = finish(&app_a, namespace, &task, complete()).await;
+        let result = finish(&app_a, namespace, &task, met(2, complete())).await;
         assert_eq!(result.0, StatusCode::OK, "{}", result.1);
         let history = read(&app_b, namespace, &run, "history").await;
         assert_eq!(
@@ -281,7 +286,7 @@ async fn run_observation_conditions_missing_projection_is_not_recreated() {
     let run = start(&app, "condition-missing").await;
     let task = claim(&app, "default").await;
     assert_eq!(
-        finish(&app, "default", &task, open("first")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::OK
     );
     assert_eq!(stored(&database).await.len(), 1);
@@ -297,7 +302,7 @@ async fn run_observation_conditions_missing_projection_is_not_recreated() {
     assert_eq!(missing["liveness_state"], "workflow_task_ready", "{missing}");
     let task = claim(&app, "default").await;
     assert_eq!(
-        finish(&app, "default", &task, open("next")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::OK
     );
     let rows = stored(&database).await;
@@ -322,7 +327,7 @@ async fn run_observation_conditions_projection_failure_rolls_back_open_and_appli
     let history = read(&app, "default", &run, "history").await;
     database.execute("CREATE TRIGGER reject_condition_insert BEFORE INSERT ON workflow_run_waits BEGIN SELECT RAISE(ABORT, 'condition projection insert failed'); END").await;
     assert_eq!(
-        finish(&app, "default", &task, open("first")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(read(&app, "default", &run, "history").await, history);
@@ -330,7 +335,7 @@ async fn run_observation_conditions_projection_failure_rolls_back_open_and_appli
         .execute("DROP TRIGGER reject_condition_insert")
         .await;
     assert_eq!(
-        finish(&app, "default", &task, open("first")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::OK
     );
     signal(&app, "default", &run).await;
@@ -338,7 +343,7 @@ async fn run_observation_conditions_projection_failure_rolls_back_open_and_appli
     let history = read(&app, "default", &run, "history").await;
     database.execute("CREATE TRIGGER reject_condition_update BEFORE UPDATE ON workflow_run_waits WHEN OLD.kind='condition' BEGIN SELECT RAISE(ABORT, 'condition projection update failed'); END").await;
     assert_eq!(
-        finish(&app, "default", &task, complete()).await.0,
+        finish(&app, "default", &task, met(1, complete())).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(read(&app, "default", &run, "history").await, history);
@@ -347,7 +352,7 @@ async fn run_observation_conditions_projection_failure_rolls_back_open_and_appli
         .execute("DROP TRIGGER reject_condition_update")
         .await;
     assert_eq!(
-        finish(&app, "default", &task, complete()).await.0,
+        finish(&app, "default", &task, met(1, complete())).await.0,
         StatusCode::OK
     );
     assert_eq!(stored(&database).await[0].1, "resolved");
@@ -364,7 +369,7 @@ async fn run_observation_conditions_cancellation_closes_the_persisted_wait() {
     let run = start(&app, "condition-cancel").await;
     let task = claim(&app, "default").await;
     assert_eq!(
-        finish(&app, "default", &task, open("first")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::OK
     );
     let cancelled = request(
@@ -405,7 +410,7 @@ async fn run_observation_conditions_summary_shows_the_stored_wait() {
     let run = start(&app, "condition-summary-mismatch").await;
     let task = claim(&app, "default").await;
     assert_eq!(
-        finish(&app, "default", &task, open("first")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::OK
     );
     assert_eq!(
@@ -436,7 +441,7 @@ async fn run_observation_conditions_summary_failure_rolls_back_wait_and_signal_r
     let before = read(&app, "default", &run, "history").await;
     database.execute("CREATE TRIGGER reject_wait_summary BEFORE INSERT ON workflow_run_summaries BEGIN SELECT RAISE(ABORT, 'wait summary rejected'); END").await;
     assert_eq!(
-        finish(&app, "default", &task, open("first")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(read(&app, "default", &run, "history").await, before);
@@ -447,7 +452,7 @@ async fn run_observation_conditions_summary_failure_rolls_back_wait_and_signal_r
     );
     database.execute("DROP TRIGGER reject_wait_summary").await;
     assert_eq!(
-        finish(&app, "default", &task, open("first")).await.0,
+        finish(&app, "default", &task, open()).await.0,
         StatusCode::OK
     );
     let before = read(&app, "default", &run, "history").await;

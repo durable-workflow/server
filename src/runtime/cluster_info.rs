@@ -235,8 +235,6 @@ mod tests {
         assert_eq!(caps["update_outcome_reads"], json!(true));
         assert_eq!(caps["child_workflow_start_turn"], json!(true));
         assert_eq!(caps[super::super::children::CAPABILITY_EXPLICIT_ID], json!(true));
-        assert_eq!(caps["condition_wait_idempotent_reopen"], json!(true));
-        assert_eq!(caps["condition_wait_occurrence_deadline"], json!(true));
         assert_eq!(caps["response_compression"], json!(["gzip", "deflate"]));
         // Every flag names something this Server serves.
         assert!(caps.as_object().unwrap().values().all(|value| *value != json!(false)), "{caps}");

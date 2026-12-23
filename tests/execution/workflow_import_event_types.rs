@@ -4,7 +4,6 @@
 //! there. Each portable test exports a live run, imports it into a fresh
 //! Server and finishes it on that Server.
 use super::*;
-use super::selections::{child_and_signal_selection, selection_pair};
 use super::workflow_import_fences::{CREATED_AT, bundle, fresh_id, refused};
 
 const IMPORT: &str = "/api/workflows/import/history";

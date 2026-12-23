@@ -25,16 +25,16 @@ async fn a_worker_reads_the_sequence_that_consumed_a_signal() {
         "supported_activity_types":[]});
     assert_eq!(request(&app, "POST", "/api/worker/register", worker).await.0, StatusCode::CREATED);
     let task = poll(&app, "presenter", "workflow").await;
-    assert_eq!(finish_task(&app, &task, wait("first")).await.0, StatusCode::OK);
+    assert_eq!(finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"go"}])).await.0, StatusCode::OK);
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    let opened = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ConditionWaitOpened").unwrap();
+    let opened = history.as_array().unwrap().iter().find(|event| event["event_type"] == "SignalWaitOpened").unwrap();
     let sequence = opened["payload"]["sequence"].clone();
 
     let (status, body) = request(&app, "POST", "/api/workflows/presented-signals/signal/go", json!([])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let task = poll(&app, "presenter", "workflow").await;
     assert!(received(&task["history_events"])[0].get("workflow_sequence").is_none(), "not consumed yet: {task}");
-    assert_eq!(finish_task(&app, &task, wait("second")).await.0, StatusCode::OK);
+    assert_eq!(finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"again"}])).await.0, StatusCode::OK);
 
     let (status, body) = request(&app, "POST", "/api/workflows/presented-signals/signal/again", json!([])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -221,20 +221,6 @@ async fn small_history_pages_hydrate_only_their_own_signals() {
     assert_eq!(seen, 40, "every signal appears on its own page");
 }
 
-// Server #1878: a `SignalReceived` event is recorded once and never changes.
-// The worker's history presents one defined late member on it,
-// `workflow_sequence`: absent until the view holds the signal's application,
-// then the consuming wait's sequence, which equals the `sequence` of the
-// `SignalApplied` or `ConditionWaitSatisfied` that applied it. Once present it
-// never changes. The run's history and its export show the event as recorded.
-async fn exported(app: &Router, started: &Value) -> Value {
-    let path = format!("/api/workflows/{}/runs/{}/history/export",
-        started["workflow_id"].as_str().unwrap(), started["run_id"].as_str().unwrap());
-    let (status, bundle) = request(app, "GET", &path, Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{bundle}");
-    bundle
-}
-
 fn signal_events(history: &Value) -> Vec<Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalReceived").cloned().collect()
 }
@@ -245,75 +231,11 @@ fn only_event(history: &Value, kind: &str) -> Value {
     events[0].clone()
 }
 
-async fn history_page(app: &Router, task: &Value) -> Value {
-    let (status, page) = request(app, "POST", &format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap()),
-        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]})).await;
-    assert_eq!(status, StatusCode::OK, "{page}");
-    page["history_events"].clone()
-}
-
 /// The recorded payload plus the worker's late member, and nothing else.
 fn with_late_sequence(recorded: &Value, sequence: &Value) -> Value {
     let mut payload = recorded.clone();
     payload["workflow_sequence"] = sequence.clone();
     payload
-}
-
-#[tokio::test]
-async fn a_condition_consumed_signal_reads_as_recorded_and_gains_only_the_defined_late_member() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    let started = start(&app, "late-member").await;
-    register(&app, "late-reader", json!(["echo"]), json!([])).await;
-    let task = poll(&app, "late-reader", "workflow").await;
-    assert_eq!(finish_task(&app, &task, wait("first")).await.0, StatusCode::OK);
-    let (status, body) = request(&app, "POST", "/api/workflows/late-member/signal/go", json!([])).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-
-    // Before the application every view shows the event as recorded.
-    let recorded = signal_events(&run_history(&app, &started["workflow_id"], &started["run_id"]).await);
-    assert_eq!(recorded.len(), 1);
-    let export_before = exported(&app, &started).await;
-    let exported_before = signal_events(&export_before["history_events"]);
-    assert_eq!(export_before["signals"][0]["workflow_sequence"], Value::Null, "{export_before}");
-    let delivering = poll(&app, "late-reader", "workflow").await;
-    let before = signal_events(&delivering["history_events"]);
-    assert_eq!(before.len(), 1, "{delivering}");
-    assert_eq!(before[0]["payload"], recorded[0]["payload"], "the worker reads the recorded event");
-    assert_eq!(signal_events(&history_page(&app, &delivering).await), before);
-
-    // The condition wait consumes the signal.
-    assert_eq!(finish_task(&app, &delivering, wait("second")).await.0, StatusCode::OK);
-    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    let sequence = only_event(&history, "ConditionWaitSatisfied")["payload"]["sequence"].clone();
-    assert!(sequence.is_i64(), "{history}");
-
-    // The recorded event and its export do not change. The export's signal
-    // record, which is not a history event, shows the application.
-    assert_eq!(signal_events(&history), recorded, "the run's history keeps the recorded event");
-    let export_after = exported(&app, &started).await;
-    assert_eq!(signal_events(&export_after["history_events"]), exported_before, "the export keeps the recorded event");
-    assert_eq!(export_after["signals"][0]["workflow_sequence"], sequence, "{export_after}");
-
-    // The worker's views add only the late member, from the applying event.
-    let (status, body) = request(&app, "POST", "/api/workflows/late-member/signal/again", json!([])).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let next = poll(&app, "late-reader", "workflow").await;
-    let after = signal_events(&next["history_events"]);
-    assert_eq!(after.len(), 2, "{next}");
-    assert_eq!(after[0]["payload"], with_late_sequence(&before[0]["payload"], &sequence), "{after:?}");
-    assert!(after[1]["payload"].get("workflow_sequence").is_none(), "not applied yet: {after:?}");
-    assert_eq!(signal_events(&history_page(&app, &next).await), after);
-
-    // Once present the member never changes, whatever the run records next.
-    assert_eq!(finish_task(&app, &next, wait("third")).await.0, StatusCode::OK);
-    let (status, body) = request(&app, "POST", "/api/workflows/late-member/signal/last", json!([])).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let later = poll(&app, "late-reader", "workflow").await;
-    let latest = signal_events(&later["history_events"]);
-    assert_eq!(latest.len(), 3, "{later}");
-    assert_eq!(latest[0], after[0], "the presented event is fixed once it has its member");
-    assert_eq!(signal_events(&run_history(&app, &started["workflow_id"], &started["run_id"]).await)[0], recorded[0]);
 }
 
 #[tokio::test]

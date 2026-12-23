@@ -1864,6 +1864,14 @@ fn completion(task: &Value, commands: Value) -> Value {
     json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"commands":commands})
 }
 
+/// The workflow stays where it is, so the worker has nothing to record.
+async fn still_waiting(app: &Router, task: &Value) {
+    let (status, body) = request(app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Workflow task waiting for scheduled history."}})).await;
+    assert_eq!((status, body["outcome"].as_str()), (StatusCode::OK, Some("waiting_for_history")), "{body}");
+}
+
 async fn finish_task(app: &Router, task: &Value, commands: Value) -> (StatusCode, Value) {
     request(
         app,

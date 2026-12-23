@@ -28,7 +28,7 @@ pub(super) const CANDIDATES: &str = "SELECT r.id FROM workflow_runs r WHERE r.st
 /// in order of `available_at` instead of reading the run's own few.
 const READY_TASKS: &str = "SELECT id,payload,available_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready'";
 const WORKFLOW_TASKS: &str = "SELECT id,status,payload,leased_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' ORDER BY available_at,id";
-pub(super) const OUTCOMES: &str = "SELECT id,event_type,payload,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
+pub(super) const OUTCOMES: &str = "SELECT id,sequence,event_type,payload,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
     AND event_type IN ('TimerFired','ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCompleted','ChildRunFailed',\
     'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied') ORDER BY sequence DESC LIMIT 200";
 /// The latest of those, or of the stop receipts a held delivery waits for.
@@ -36,6 +36,10 @@ pub(super) const LATEST_OUTCOME: &str = "SELECT recorded_at FROM workflow_histor
     AND event_type IN ('TimerFired','ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCompleted','ChildRunFailed',\
     'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied','ActivityCancellationAcknowledged') \
     ORDER BY sequence DESC LIMIT 1";
+/// The first step a task recorded after an event of its own.
+const NEXT_STEP: &str = "SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_task_id=$2 AND sequence>$3 \
+    AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened','SignalWaitOpened',\
+    'SideEffectRecorded','VersionMarkerRecorded','MemoUpserted','SearchAttributesUpserted','CancellationScopeOpened') LIMIT 1";
 /// Counts what can still wake the run.
 const PENDING_WORK: &str = "SELECT \
     (SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased'))\
@@ -138,7 +142,10 @@ store_methods! {
             let lost = match kind.as_str() {
                 _ if own => false,
                 "SelectionResolved" => true,
-                "ConditionWaitSatisfied" => Self::all_groups_closed(tx, run_id, &payload).await?,
+                // The worker went on in the same task if it recorded a step.
+                "ConditionWaitSatisfied" => Self::all_groups_closed(tx, run_id, &payload).await?
+                    && Self::query(NEXT_STEP).bind(run_id).bind(DB::optional_string(row, "workflow_task_id")?.unwrap_or_default())
+                        .bind(DB::number(row, "sequence")?).fetch_optional(&mut **tx).await?.is_none(),
                 _ => {
                     let member = if kind.starts_with("Activity") { "activity" } else if kind.starts_with("Child") { "child" } else { "timer" };
                     let successful = matches!(kind.as_str(), "TimerFired" | "ActivityCompleted" | "ChildRunCompleted");

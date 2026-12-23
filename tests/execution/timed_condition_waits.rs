@@ -168,16 +168,11 @@ async fn expiry(seconds: i64, track_turns: bool) {
         assert_eq!(
             observed["liveness_reason"],
             format!(
-                "Condition timeout task {} is leased to a worker.",
+                "Workflow task {} is leased to a worker.",
                 resumed["task_id"].as_str().unwrap()
             )
         );
-        assert_eq!(observed["current_waits"]["returned_count"], 1);
-        let wait = &observed["current_waits"]["waits"][0];
-        assert_eq!(wait["kind"], "condition");
-        assert_eq!(wait["id"], opened["condition_wait_id"]);
-        assert_eq!(wait["reason"], "Waiting to apply condition timeout.");
-        assert_eq!(wait["state"], "deadline_elapsed");
+        assert_eq!(observed["current_waits"]["returned_count"], 0, "the time limit ended the wait: {observed}");
         let commands = json!([{"type":"complete_workflow","result":envelope(Payload::Boolean(false))}]);
         let done = finish(&app, namespace, &resumed, commands.clone()).await;
         assert_eq!(done.0, StatusCode::OK, "{}", done.1);
@@ -209,7 +204,7 @@ async fn expiry(seconds: i64, track_turns: bool) {
 }
 
 #[tokio::test]
-async fn immediate_condition_timeout_keeps_open_wait_until_worker_completion() {
+async fn an_immediate_condition_timeout_ends_the_wait_across_reopen() {
     expiry(0, false).await;
 }
 
@@ -638,7 +633,7 @@ async fn invalid_condition_timeouts_preserve_the_original_batch_and_lease() {
         (json!([]), "validation_failed"),
         (json!(i64::MAX), "invalid_condition_timeout"),
     ] {
-        let result=finish(&app,"default",&task,json!([{"type":"record_version_marker","change_id":"condition-atomic","version":1,"min_supported":1,"max_supported":1},condition(seconds)])).await;
+        let result=published_schemas::refusing("a time limit out of range",finish(&app,"default",&task,json!([{"type":"record_version_marker","change_id":"condition-atomic","version":1,"min_supported":1,"max_supported":1},condition(seconds)]))).await;
         assert_eq!(result.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", result.1);
         assert_eq!(result.1["reason"], reason, "{}", result.1);
         assert_eq!(read(&app, "default", &run, "history").await, prefix);

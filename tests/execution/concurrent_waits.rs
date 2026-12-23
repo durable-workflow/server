@@ -2,77 +2,6 @@
 //! published PHP lets a run hold any number of signal and condition waits,
 //! each resolved by its own signal.
 use super::*;
-use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
-
-/// The fixture drops its database synchronously. Observe it on a separate
-/// thread so the test still exercises exactly the same teardown.
-fn observe_postgres_teardown(
-    database: &TestDatabase,
-) -> Option<(tokio::sync::oneshot::Sender<()>, thread::JoinHandle<Value>)> {
-    let TestDatabase::Postgres { options, .. } = database else {
-        return None;
-    };
-    let name = options.get_database()?.to_owned();
-    let maintenance = options.as_ref().clone().database("postgres");
-    let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let (ready, started) = mpsc::channel();
-    let worker = thread::Builder::new().spawn(move || {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            return json!({"status": "observer_runtime_unavailable"});
-        };
-        runtime.block_on(async {
-            let Ok(Ok(mut connection)) = tokio::time::timeout(
-                Duration::from_secs(2),
-                maintenance.connect(),
-            ).await else {
-                return json!({"status": "observer_connection_unavailable"});
-            };
-            let _ = ready.send(());
-            let mut interval = tokio::time::interval(Duration::from_millis(250));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let limit = tokio::time::sleep(Duration::from_secs(90));
-            tokio::pin!(limit);
-            let mut waits = BTreeMap::new();
-            let mut reads = 0;
-            let mut sqlstate = None;
-            let status = loop {
-                tokio::select! {
-                    _ = &mut stopped => break "finished",
-                    _ = &mut limit => break "observer_deadline",
-                    _ = interval.tick() => {}
-                }
-                let sample = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-                    "SELECT CASE WHEN query LIKE 'DROP DATABASE%' THEN 'drop_database'
-                         ELSE 'terminate_connections' END, wait_event_type, wait_event
-                     FROM pg_stat_activity
-                     WHERE pid <> pg_backend_pid() AND state = 'active'
-                       AND (query LIKE 'DROP DATABASE%' OR query LIKE 'SELECT pg_terminate_backend(%')
-                       AND strpos(query, $1) > 0",
-                ).bind(&name).fetch_all(&mut connection);
-                let rows = match tokio::time::timeout(Duration::from_millis(750), sample).await {
-                    Ok(Ok(rows)) => rows,
-                    Ok(Err(error)) => {
-                        sqlstate = error.as_database_error().and_then(|error| error.code())
-                            .map(|code| code.into_owned());
-                        break "observer_query_failed";
-                    }
-                    Err(_) => break "observer_query_timed_out",
-                };
-                reads += 1;
-                for row in rows {
-                    *waits.entry(row).or_insert(0) += 1;
-                }
-            };
-            let waits: Vec<_> = waits.into_iter().map(|((operation, wait_type, event), count)| {
-                json!({"operation": operation, "wait_type": wait_type, "event": event, "samples": count})
-            }).collect();
-            json!({"status": status, "sqlstate": sqlstate, "reads": reads, "waits": waits})
-        })
-    }).ok()?;
-    // A missing observer does not affect the fixture's assertions or cleanup.
-    let _ = started.recv_timeout(Duration::from_secs(2));
-    Some((stop, worker))
-}
 
 fn kinds(history: &Value) -> Vec<String> {
     history.as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap().to_owned()).collect()
@@ -112,20 +41,19 @@ async fn a_run_holds_several_open_waits_each_resolved_by_its_own_signal() {
     let first_wait = events(&history, "SignalWaitOpened")[0]["payload"]["signal_wait_id"].clone();
     let second_wait = events(&history, "SignalWaitOpened")[1]["payload"]["signal_wait_id"].clone();
 
-    // `second` reserves its own wait; the resumed task applies it there,
-    // cancels its timeout and satisfies the open condition wait.
+    // `second` reserves its own wait. The resumed task applies it there, which
+    // cancels its timeout, and finds the condition true.
     signal(&app, "several-waits", "second").await;
     let resumed = poll(&app, "waits-worker", "workflow").await;
-    assert_eq!((resumed["workflow_wait_kind"].clone(), resumed["signal_wait_id"].clone()), (json!("signal"), second_wait.clone()), "{resumed}");
+    assert_eq!((resumed["workflow_wait_kind"].clone(), resumed["signal_wait_id"].clone()), (json!("signal"), second_wait), "{resumed}");
     assert_eq!(resumed["open_wait_id"], json!(format!("signal-application:{}", resumed["workflow_signal_id"].as_str().unwrap())));
-    let (status, body) = finish_task(&app, &resumed, json!([{"type":"start_timer","delay_seconds":600}])).await;
+    let (status, body) = finish_task(&app, &resumed, json!([{"type":"resolve_condition_wait","sequence":3}, timer()])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let applied = events(&history, "SignalApplied");
     assert_eq!((applied.len(), applied[0]["payload"]["sequence"].clone()), (1, json!(2)));
     let satisfied = events(&history, "ConditionWaitSatisfied");
-    assert_eq!((satisfied.len(), satisfied[0]["payload"]["sequence"].clone(), satisfied[0]["payload"]["signal_wait_id"].clone()),
-        (1, json!(3), second_wait));
+    assert_eq!((satisfied.len(), satisfied[0]["payload"]["sequence"].clone()), (1, json!(3)));
     assert_eq!(events(&history, "TimerCancelled").len(), 2, "both timeouts cancelled: {:?}", kinds(&history));
 
     // `first` then resumes its own wait at its own sequence.
@@ -388,51 +316,6 @@ async fn a_fired_condition_timeout_is_not_satisfied_by_a_later_signal() {
     }
 }
 
-// Published 2.11.5, recorded: an undeclared signal delivered while a
-// condition wait could take it, whose timeout fires before the task
-// applies it, is not consumed by that fired wait. It stays received and
-// satisfies the next condition wait the run opens.
-#[tokio::test]
-async fn a_signal_outlives_a_condition_wait_whose_timeout_fired_first() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    register(&app, "outlive-worker", json!(["echo"]), json!([])).await;
-    let run = start(&app, "outlive").await;
-    let task = poll(&app, "outlive-worker", "workflow").await;
-    let (status, body) = finish_task(&app, &task, json!([
-        {"type":"open_condition_wait","condition_key":"ready","timeout_seconds":1},
-    ])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    signal(&app, "outlive", "x").await;
-    // Servers before 3.75.1 fired the timeout although the signal came first
-    // (Server #2109), and runs with such a history go on.
-    database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while events(&run_history(&app, &run["workflow_id"], &run["run_id"]).await, "TimerFired").is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the condition timeout fires");
-    let delivered = poll(&app, "outlive-worker", "workflow").await;
-    assert_eq!(delivered["resume_source_kind"], "workflow_signal", "{delivered}");
-    let (status, body) = finish_task(&app, &delivered, json!([timer()])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let fired = next_task(&app, "outlive-worker").await;
-    assert_eq!(fired["resume_source_kind"], "timer", "{fired}");
-    let (status, body) = finish_task(&app, &fired, json!([{"type":"open_condition_wait","condition_key":"again"}])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["created_task_ids"].as_array().map(Vec::len), Some(1), "the received signal is delivered again: {body}");
-    let again = poll(&app, "outlive-worker", "workflow").await;
-    assert_eq!(again["signal_name"], "x", "{again}");
-    let (status, body) = finish_task(&app, &again, json!([timer()])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let satisfied = events(&history, "ConditionWaitSatisfied");
-    assert_eq!((satisfied.len(), satisfied[0]["payload"]["sequence"].clone(), satisfied[0]["payload"]["signal_name"].clone()),
-        (1, json!(3), json!("x")), "{:?}", kinds(&history));
-}
-
 /// Appends a cancelled selection over `size` workflow sequences from `base`,
 /// as an imported or PHP-written history records it.
 async fn cancel_selection(database: &TestDatabase, run: &Value, base: i64, size: i64) {
@@ -577,74 +460,6 @@ async fn append_event(database: &TestDatabase, run: &Value, event_type: &str, pa
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE id='{run}'"))).await;
 }
 
-async fn timer_fired(app: &Router, run: &Value) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while events(&run_history(app, &run["workflow_id"], &run["run_id"]).await, "TimerFired").is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the timeout fires");
-}
-
-// Over the worker protocol Core records no `ConditionWaitTimedOut` (only
-// its in-process executor does): a fired condition timeout leaves the wait
-// open and unable to take a signal. Such a stale wait does not excuse a
-// signal task whose signal nothing can take; native still refuses that
-// completion. Only a timeout that fired after the signal arrived does.
-#[tokio::test]
-async fn a_stale_fired_condition_wait_does_not_excuse_an_unapplied_signal() {
-    let started_at = std::time::Instant::now();
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    let database_setup = started_at.elapsed();
-    register(&app, "stale-worker", json!(["echo"]), json!([])).await;
-    let run = start(&app, "stale-condition").await;
-    let task = poll(&app, "stale-worker", "workflow").await;
-    let (status, body) = finish_task(&app, &task, json!([
-        {"type":"open_condition_wait","condition_key":"stale","timeout_seconds":1},
-    ])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let wait_started_at = std::time::Instant::now();
-    timer_fired(&app, &run).await;
-    let condition_timer_wait = wait_started_at.elapsed();
-    let fired = next_task(&app, "stale-worker").await;
-    let (status, body) = finish_task(&app, &fired, json!([{"type":"open_condition_wait","condition_key":"live"}])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert!(kinds(&history).iter().all(|kind| kind != "ConditionWaitTimedOut"), "{:?}", kinds(&history));
-    signal(&app, "stale-condition", "x").await;
-    // The live condition wait that made the signal deliverable goes away
-    // before the task applies it.
-    append_event(&database, &run, "SelectionOperationCancelled", json!({"member_base_sequence":2,"member_size":1})).await;
-    let delivered = poll(&app, "stale-worker", "workflow").await;
-    assert_eq!(delivered["signal_name"], "x", "{delivered}");
-    let (status, body) = finish_task(&app, &delivered, json!([timer()])).await;
-    assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("signal_wait_mismatch")), "{body}");
-    let observer = observe_postgres_teardown(&database);
-    let teardown_started_at = std::time::Instant::now();
-    drop(app);
-    let app_drop = teardown_started_at.elapsed();
-    let database_drop_started_at = std::time::Instant::now();
-    drop(database);
-    let database_drop = database_drop_started_at.elapsed();
-    let teardown = teardown_started_at.elapsed();
-    println!(
-        "execution control timing stale condition wait: database_setup_ms={} condition_timer_wait_ms={} app_drop_ms={} database_drop_ms={} teardown_ms={} total_ms={}",
-        database_setup.as_millis(),
-        condition_timer_wait.as_millis(),
-        app_drop.as_millis(),
-        database_drop.as_millis(),
-        teardown.as_millis(),
-        started_at.elapsed().as_millis(),
-    );
-    if let Some((stop, worker)) = observer {
-        let _ = stop.send(());
-        let report = worker.join().unwrap_or_else(|_| json!({"status": "observer_panicked"}));
-        println!("execution control PostgreSQL teardown waits: {report}");
-    }
-}
-
 // The open-wait view and the "already opened" check read the same
 // history, so a wait opened under an identity stays taken even when its
 // projection row is gone.
@@ -697,10 +512,8 @@ async fn a_wait_cancellation_without_an_id_cancels_nothing() {
     assert_eq!(events(&history, "SignalApplied")[0]["payload"]["sequence"], 1);
 }
 
-// Published 2.11.5, recorded in a lab: `ConditionWaitSatisfied` carries the
-// wait's identity, key, sequence, timeout timer and seconds, the resuming
-// signal task's signal fields and that task's snapshot; nothing of the
-// opening event (its task, or fields only an opening has).
+// `ConditionWaitSatisfied` repeats the wait's identity, key, sequence and time
+// limit, says what the worker had, and carries its task's snapshot.
 #[tokio::test]
 async fn condition_satisfaction_is_built_from_the_wait_and_the_resuming_task() {
     let database = TestDatabase::new().await;
@@ -714,16 +527,17 @@ async fn condition_satisfaction_is_built_from_the_wait_and_the_resuming_task() {
     assert_eq!(status, StatusCode::OK, "{body}");
     signal(&app, "satisfied-shape", "x").await;
     let resumed = poll(&app, "satisfied-worker", "workflow").await;
-    let (status, body) = finish_task(&app, &resumed, json!([timer()])).await;
+    let seen = resumed["history_events"].as_array().unwrap().last().unwrap()["sequence"].clone();
+    let (status, body) = finish_task(&app, &resumed, json!([{"type":"resolve_condition_wait","sequence":1}, timer()])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let satisfied = &events(&history, "ConditionWaitSatisfied")[0]["payload"];
     let mut keys: Vec<_> = satisfied.as_object().unwrap().keys().cloned().collect();
     keys.sort();
-    assert_eq!(keys, ["condition_key", "condition_wait_id", "sequence", "signal_name", "signal_wait_id", "task",
-        "timeout_seconds", "timer_id", "workflow_signal_id"], "{satisfied}");
-    assert_eq!(satisfied["task"]["id"], resumed["task_id"], "{satisfied}");
-    assert_eq!(satisfied["signal_wait_id"], resumed["signal_wait_id"]);
+    assert_eq!(keys, ["condition_key", "condition_wait_id", "history_sequence", "resolved_at", "sequence", "task",
+        "timeout_seconds", "timer_id"], "{satisfied}");
+    assert_eq!((&satisfied["task"]["id"], &satisfied["history_sequence"], &satisfied["resolved_at"]),
+        (&resumed["task_id"], &seen, &resumed["started_at"]), "{satisfied}");
     let scheduled = &events(&history, "TimerScheduled")[0]["payload"];
     assert_eq!(satisfied["timer_id"], scheduled["timer_id"]);
 }
@@ -917,42 +731,3 @@ async fn a_signal_applied_to_a_selection_member_wins_the_selection() {
     database.remove().await;
 }
 
-// `markConditionWaitSignalConsumed` leaves the signal's identity as it
-// was: only an application persists an identity the signal was rebound to.
-#[tokio::test]
-async fn a_condition_consuming_a_signal_keeps_its_recorded_identity() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    register(&app, "consume-worker", json!(["echo"]), json!([])).await;
-    let run = start(&app, "consume-identity").await;
-    let task = poll(&app, "consume-worker", "workflow").await;
-    signal(&app, "consume-identity", "go").await;
-    let (status, body) = finish_task(&app, &task, json!([
-        {"type":"open_signal_wait","signal_name":"go"},
-        {"type":"open_condition_wait","condition_key":"ready"},
-    ])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let buffered = ids(&run_history(&app, &run["workflow_id"], &run["run_id"]).await, "SignalReceived")[0].clone();
-    // The wait reads as an older history wrote it, with no id: Core knows it
-    // as `signal:1:go`, so applying rebinds the buffered signal to that
-    // identity, finds no opening that names it and leaves the condition
-    // wait to consume the signal.
-    let strip = match &database {
-        TestDatabase::Sqlite(_) => "json_remove(payload,'$.signal_wait_id')",
-        TestDatabase::Postgres { .. } => "(payload::jsonb - 'signal_wait_id')::json",
-        TestDatabase::MySql { .. } => "JSON_REMOVE(payload,'$.signal_wait_id')",
-    };
-    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_history_events SET payload={strip} WHERE event_type='SignalWaitOpened'"))).await;
-    let delivered = poll(&app, "consume-worker", "workflow").await;
-    assert_eq!(delivered["signal_wait_id"], buffered, "{delivered}");
-    let (status, body) = finish_task(&app, &delivered, json!([timer()])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert!(events(&history, "SignalApplied").is_empty(), "{:?}", kinds(&history));
-    assert_eq!(events(&history, "ConditionWaitSatisfied")[0]["payload"]["signal_wait_id"], buffered);
-    let stored = stored_text(&database, "SELECT signal_wait_id FROM workflow_signal_records").await;
-    assert_eq!(stored.as_deref(), buffered.as_str());
-    runtime.close().await;
-    database.remove().await;
-}

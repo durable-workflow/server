@@ -41,11 +41,19 @@ the race if the wait stands in one. The completion may carry the workflow's next
 steps as well. If nothing follows the wait's end in the completion, the Server
 creates another workflow task.
 
+A worker whose conditions are all false, and which has nothing else to record,
+reports the task as failed with the type `WorkflowTaskWaitingForHistory`. The
+Server then closes the task, and the run waits.
+
 A condition that is true when the workflow reaches it is opened and named in the
 same completion. Its wait gets no timer.
 
-If several conditions of one race are true, the worker names the first one in
-member order. Any number of conditions outside a race can be named together.
+If a member of a race is decided when the race begins, it wins at once and
+nothing else starts: the worker opens and names only that condition, without the
+fields of the race. A false condition with a time limit of zero seconds is decided
+too. If several conditions of a race become true later, the worker names the first
+one in member order. Any number of conditions outside a race can be named
+together.
 
 ## What ends a wait
 

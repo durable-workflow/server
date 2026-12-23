@@ -479,7 +479,8 @@ async fn every_event_of_a_mixed_group_with_a_condition_member_keeps_the_policy()
     assert!(resumed["task_id"].is_string(), "{resumed}");
     // The worker replays the policy on every delivered group event.
     assert_policy_on_every_group_event(&resumed["history_events"], "propagate");
-    let finished = finish_task(&app, &resumed, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    let finished = finish_task(&app, &resumed, json!([{"type": "resolve_condition_wait", "sequence": 3},
+        {"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let checked = assert_policy_on_every_group_event(&history, "propagate");

@@ -418,9 +418,8 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
         task
     };
 
-    let application_kind = if declared { "SignalApplied" } else { "ConditionWaitSatisfied" };
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert!(events_of(&history, application_kind).is_empty(), "{history}");
+    assert!(events_of(&history, "SignalApplied").is_empty(), "{history}");
     let claim_cut = history.as_array().unwrap().last().unwrap()["sequence"].as_i64().unwrap();
     let mut prefix = json!({"checkpoint_id":"after-signal","start_sequence":2,"commands":[marker("after-signal")]});
     if !declared {
@@ -429,7 +428,7 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
     let (status, receipt) = checkpoint(&app, &task, prefix.clone(), "1.20").await;
     assert_eq!((status, receipt["next_sequence"].clone()), (StatusCode::OK, json!(3)), "{receipt}");
     let checkpointed = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let applications = events_of(&checkpointed, application_kind);
+    let applications = events_of(&checkpointed, "SignalApplied");
     assert_eq!(applications.len(), 1, "{checkpointed}");
     let application = applications[0];
     if declared {
@@ -510,8 +509,7 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
     let finished = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!((finished.0, finished.1["run_status"].clone()), (StatusCode::OK, json!("completed")), "{}", finished.1);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert_eq!(events_of(&history, application_kind), vec![application], "{history}");
-    assert_eq!(events_of(&history, "SignalApplied").len(), usize::from(declared), "{history}");
+    assert_eq!(events_of(&history, "SignalApplied"), vec![application], "{history}");
     let (status, export) = request(&app, "GET", &export_path, Value::Null).await;
     if track_turns {
         assert_eq!(status, StatusCode::CONFLICT, "{export}");
@@ -534,7 +532,7 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
         assert_eq!(tracked["workflow_task_turn_inputs"], json!([
             {"history_sequence":application["sequence"],"turn_sequence":2},
         ]));
-        assert_eq!(tracked["history_events"][(application["sequence"].as_u64().unwrap() - 1) as usize]["type"], application_kind);
+        assert_eq!(tracked["history_events"][(application["sequence"].as_u64().unwrap() - 1) as usize]["type"], "SignalApplied");
         assert_eq!(tracked["integrity"]["checksum"], super::history_export::checksum(&tracked));
         let (_, repeated) = request(&app, "GET", &tracked_export_path, Value::Null).await;
         assert_eq!(repeated["dedupe_key"], tracked["dedupe_key"]);
@@ -542,7 +540,7 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
         assert_eq!(status, StatusCode::OK, "{export}");
         let exported = export["history_events"].as_array().unwrap().iter()
             .find(|event| event["sequence"] == application["sequence"]).unwrap();
-        assert_eq!(exported["type"], application_kind);
+        assert_eq!(exported["type"], "SignalApplied");
         assert_eq!(exported["workflow_task_id"], task["task_id"]);
     }
     runtime.close().await;

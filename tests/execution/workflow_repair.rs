@@ -226,7 +226,7 @@ async fn repair_creates_a_missing_signal_update_child_or_timeout_task_like_php()
         ("missing-signal-timeout", "timer", "signal"),
         ("missing-signal-timeout-fired", "workflow", "signal"),
         ("missing-condition-timeout", "timer", "condition"),
-        ("missing-condition-timeout-fired", "workflow", "condition"),
+        ("missing-condition-timeout-fired", "workflow", "workflow-task"),
     ] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
@@ -287,9 +287,11 @@ async fn repair_creates_a_missing_signal_update_child_or_timeout_task_like_php()
             "missing-child" => "child",
             _ => "condition",
         };
+        // A time limit that passed has ended its wait, so no wait is open.
+        let summary_kind = if id == "missing-condition-timeout-fired" { Value::Null } else { json!(summary_kind) };
         assert_eq!(
             (event["liveness_state"].clone(), event["wait_kind"].clone(), event["task_type"].clone(), event["task"]["repair_count"].clone()),
-            (json!("repair_needed"), json!(summary_kind), json!(kind), json!(1)),
+            (json!("repair_needed"), summary_kind, json!(kind), json!(1)),
             "{id}: {event}"
         );
         let created = open_tasks(&database, run).await;
@@ -307,7 +309,9 @@ async fn repair_creates_a_missing_signal_update_child_or_timeout_task_like_php()
                 expected
             }
             "missing-child" => without(original, &["workflow_history_event_id", "workflow_sequence", "workflow_event_type"]),
-            "missing-signal-timeout-fired" | "missing-condition-timeout-fired" => without(original, &["timer_kind", "workflow_event_type"]),
+            "missing-signal-timeout-fired" => without(original, &["timer_kind", "workflow_event_type"]),
+            // The wait is over: the worker reads that in the history.
+            "missing-condition-timeout-fired" => json!({}),
             _ => original.clone(),
         };
         assert_eq!(created[0], (kind.to_owned(), expected), "{id}: lost {original}");
