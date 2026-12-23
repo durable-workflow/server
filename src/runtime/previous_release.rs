@@ -15,6 +15,15 @@ pub(super) fn occurrence(opening: &Value) -> Option<&str> {
     opening["condition_wait_occurrence_id"].as_str().filter(|id| !id.is_empty())
 }
 
+/// Where the condition wait stands that first opened at `sequence`: at the last
+/// opening of its occurrence. Any other step stays at its sequence.
+pub(super) fn last_opening<'a>(openings: impl Iterator<Item = &'a Value> + Clone, sequence: i64) -> i64 {
+    let Some(wait) = openings.clone().find(|opening| opening["sequence"] == sequence).and_then(occurrence) else {
+        return sequence;
+    };
+    openings.filter(|opening| occurrence(opening) == Some(wait)).filter_map(|opening| opening["sequence"].as_i64()).max().unwrap_or(sequence)
+}
+
 pub(super) fn reopened_condition(payload: &Value) -> bool {
     payload["parallel_group_mode"] == "select"
         && payload["selection_member_kind"] == "condition"

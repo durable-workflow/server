@@ -726,7 +726,10 @@ where
         }
         super::selections::merge(&mut payload, &parallel);
         let event_id = Self::append_returning(tx, &parent_run, event_type, payload, None, None).await?;
-        if Self::cancel_remaining_siblings(
+        // A cancellation that waits for this child goes on now. Its group or
+        // race has ended with it, and gets no outcome of its own.
+        let cancelled = Self::cancellation_awaits_child(tx, &parent_run, sequence).await?;
+        if !cancelled && Self::cancel_remaining_siblings(
             tx, &parent_run, &parallel, matches!(resolution, ChildResolution::Completed(_)),
         ).await? {
             return Ok(());
@@ -735,12 +738,12 @@ where
         // last successful member observes every committed call under the same
         // parent transition lock; any failed member wakes the parent at once,
         // except in a `settle` group, which waits for every outcome.
-        if (matches!(resolution, ChildResolution::Completed(_)) || super::all_groups::settles(&parallel))
+        if !cancelled && (matches!(resolution, ChildResolution::Completed(_)) || super::all_groups::settles(&parallel))
             && !Self::all_groups_closed(tx, &parent_run, &parallel).await?
         {
             return Ok(());
         }
-        if super::selections::is_selection(&parallel) {
+        if !cancelled && super::selections::is_selection(&parallel) {
             let first_child_run = if link_id == call_id {
                 child_run.clone()
             } else {

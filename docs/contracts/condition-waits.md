@@ -63,7 +63,7 @@ together.
 | Its condition is true | `ConditionWaitSatisfied` |
 | Its time limit passes | `TimerFired` with the wait's `condition_wait_id` |
 | Another member wins its race | `SelectionResolved` |
-| A cancellation reaches it | `CooperativeCancellationDelivered` at the wait, or `ConditionWaitCancelled` in a cancelled scope |
+| A cancellation reaches it | `CooperativeCancellationDelivered` at the wait or at its race or group, or `ConditionWaitCancelled` in a cancelled scope |
 
 What is recorded first counts. A signal or an update that arrived before the time
 limit is evaluated first, also when its task comes after the limit

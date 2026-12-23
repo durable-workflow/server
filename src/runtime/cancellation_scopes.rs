@@ -1125,6 +1125,13 @@ pub(super) struct Boundary {
     renew_hosting: bool,
 }
 
+impl Boundary {
+    /// The boundary of a run's own cancellation.
+    pub(super) fn new(sequence: i64, kind: &str, span: i64, operation_sequence: Option<i64>, operation_span: i64) -> Self {
+        Self { sequence, kind: kind.to_owned(), span, operation_sequence, operation_span, renew_hosting: true }
+    }
+}
+
 /// `CooperativeCancellationDelivery::validateBoundarySyntax`.
 fn boundary_syntax(boundary: &Boundary) -> Option<&'static str> {
     let shaped = matches!(
@@ -1173,14 +1180,14 @@ fn matches_shape(event: &Event, kind: &str) -> bool {
 /// `validateCallBoundary`: the boundary is at most the next sequence, its
 /// typed history matches the call, and it did not resolve before the
 /// request.
-fn call_boundary(events: &[Event], next: i64, request: &Event, boundary: &Boundary) -> Option<&'static str> {
+pub(super) fn call_boundary(events: &[Event], next: i64, request_sequence: i64, boundary: &Boundary) -> Option<&'static str> {
     if boundary.sequence > next {
         return Some("cancellation_delivery_sequence_mismatch");
     }
     match boundary.kind.as_str() {
         "parallel" if boundary.sequence == next => return None,
-        "parallel" => return parallel_eligibility(events, boundary.sequence, boundary.span, request.sequence),
-        "selection_handle" => return selection_boundary(events, next, request, boundary),
+        "parallel" => return parallel_eligibility(events, boundary.sequence, boundary.span, request_sequence),
+        "selection_handle" => return selection_boundary(events, next, request_sequence, boundary),
         _ => {}
     }
     let typed: Vec<&Event> = events
@@ -1190,14 +1197,14 @@ fn call_boundary(events: &[Event], next: i64, request: &Event, boundary: &Bounda
     if typed.iter().any(|event| !matches_shape(event, &boundary.kind)) || (boundary.sequence < next && typed.is_empty()) {
         return Some("cancellation_delivery_shape_mismatch");
     }
-    resolved_before(events, boundary.sequence, request.sequence).then_some("cancellation_delivery_not_eligible")
+    resolved_before(events, boundary.sequence, request_sequence).then_some("cancellation_delivery_not_eligible")
 }
 
 /// `validateCallBoundary` for a selection handle (Server #1808): the handle
 /// is awaited at the next sequence over an operation range already authored
 /// below it. A range of one is eligible unless it resolved before the
 /// request; a wider range is one group, checked as a parallel boundary.
-fn selection_boundary(events: &[Event], next: i64, request: &Event, boundary: &Boundary) -> Option<&'static str> {
+fn selection_boundary(events: &[Event], next: i64, request_sequence: i64, boundary: &Boundary) -> Option<&'static str> {
     let start = boundary.operation_sequence?;
     let span = boundary.operation_span;
     if boundary.sequence != next || start >= next || span > next - start {
@@ -1213,9 +1220,9 @@ fn selection_boundary(events: &[Event], next: i64, request: &Event, boundary: &B
         return Some("cancellation_delivery_sequence_mismatch");
     }
     if span > 1 {
-        return parallel_eligibility(events, start, span, request.sequence);
+        return parallel_eligibility(events, start, span, request_sequence);
     }
-    resolved_before(events, start, request.sequence).then_some("cancellation_delivery_not_eligible")
+    resolved_before(events, start, request_sequence).then_some("cancellation_delivery_not_eligible")
 }
 
 /// `ParallelChildGroup::metadataPathForSequence`: the group path recorded
@@ -1266,11 +1273,20 @@ fn parallel_eligibility(events: &[Event], sequence: i64, span: i64, request_sequ
     (selected || all_resolved).then_some("cancellation_delivery_not_eligible")
 }
 
-fn resolved_before(events: &[Event], sequence: i64, request_sequence: i64) -> bool {
+/// Where the step at `sequence` stands now ([`last_opening`](super::previous_release::last_opening)).
+pub(super) fn stands_at(events: &[Event], sequence: i64) -> i64 {
+    let openings = events.iter().filter(|event| event.kind == "ConditionWaitOpened").map(|event| &*event.payload);
+    super::previous_release::last_opening(openings, sequence)
+}
+
+/// `resolvedBeforeRequest`: the step's outcome, or a cancelled selection
+/// operation covering it, was recorded before the request.
+pub(super) fn resolved_before(events: &[Event], sequence: i64, request_sequence: i64) -> bool {
+    let stands_at = stands_at(events, sequence);
     events.iter().any(|event| {
         event.sequence < request_sequence
             && super::step_outcomes::resolves_call(&event.kind)
-            && (event.payload["sequence"] == sequence
+            && (event.payload["sequence"] == stands_at
                 || event.kind == "SelectionOperationCancelled"
                     && event.payload["member_base_sequence"].as_i64().zip(event.payload["member_size"].as_i64())
                         .is_some_and(|(base, size)| base >= 1 && base <= sequence && size > sequence - base))
@@ -1783,15 +1799,7 @@ store_methods! {
             }
             let fetched = rows
                 .iter()
-                .map(|row| {
-                    Ok(Event {
-                        id: DB::string(row, "id")?,
-                        sequence: DB::number(row, "sequence")?,
-                        kind: DB::string(row, "event_type")?,
-                        payload: Arc::new(DB::document_row(row, "payload")?),
-                        command_id: DB::optional_string(row, "workflow_command_id")?,
-                    })
-                })
+                .map(Self::scope_event)
                 .collect::<Result<Vec<_>>>()?;
             // A cached read only grows by the rows appended after it, which
             // continue its sequence without a gap. Anything else is read
@@ -1806,6 +1814,16 @@ store_methods! {
             tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
             return Ok(events);
         }
+    }
+
+    pub(super) fn scope_event(row: &DB::Row) -> Result<Event> {
+        Ok(Event {
+            id: DB::string(row, "id")?,
+            sequence: DB::number(row, "sequence")?,
+            kind: DB::string(row, "event_type")?,
+            payload: Arc::new(DB::document_row(row, "payload")?),
+            command_id: DB::optional_string(row, "workflow_command_id")?,
+        })
     }
 
     pub(super) async fn scope_run(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(DB::Row, RunFacts)> {
@@ -2230,7 +2248,7 @@ store_methods! {
             if preparing && recorded(&events, &scopes, scope_id)?.is_none() {
                 let request = accepted(&events, scope_id)?.ok_or_else(|| no("cancellation_scope_request_history_invalid"))?;
                 let next = Self::authored_sequence(tx, run_id).await? + 1;
-                if let Some(invalid) = call_boundary(&events, next, request, boundary) {
+                if let Some(invalid) = call_boundary(&events, next, request.sequence, boundary) {
                     return Err(no(invalid));
                 }
             }
@@ -2247,7 +2265,7 @@ store_methods! {
             return Err(no("cancellation_scope_parent_shielded"));
         }
         let next = Self::authored_sequence(tx, run_id).await? + 1;
-        if let Some(invalid) = call_boundary(&events, next, request, boundary) {
+        if let Some(invalid) = call_boundary(&events, next, request.sequence, boundary) {
             return Err(no(invalid));
         }
         let operation_start = boundary.operation_sequence.unwrap_or(boundary.sequence);
