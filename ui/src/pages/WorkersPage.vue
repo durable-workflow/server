@@ -9,17 +9,13 @@ import StatusBadge from '@/components/StatusBadge.vue';
 import TableRegion from '@/components/TableRegion.vue';
 import TimeText from '@/components/TimeText.vue';
 import { PAGE_SIZE } from '@/api/endpoints';
-import type { Json, JsonObject, SystemHealth, TaskQueueList, TaskQueueView, WorkerList } from '@/api/types';
+import type { Json, SystemHealth, TaskQueueList, TaskQueueView, WorkerList } from '@/api/types';
 import { useApp } from '@/lib/context';
 import { useCursorPager, usePolling, useResource } from '@/lib/composables';
 import { formatNumber, humanize } from '@/lib/format';
 import { readPref, writePref } from '@/lib/storage';
 
-/**
- * Workers and task queues (parity rows 1 to 5): Server probes, the health
- * snapshot, the paged worker roster, task queue cards and activity dispatch
- * pause and resume.
- */
+/** Who is working, what is waiting, and whether the Server is healthy. */
 const { api, session, announce } = useApp();
 
 const probes = useResource(async (signal) => {
@@ -32,6 +28,9 @@ const probes = useResource(async (signal) => {
 
 const canHealth = computed(() => session.can('read_system_health'));
 const health = useResource<SystemHealth>((signal) => api.systemHealth({ signal }));
+
+const checks = computed(() => health.data.value?.health.checks ?? []);
+const failing = computed(() => checks.value.filter((check) => check.status !== 'ok'));
 
 const view = ref(readPref('workers-view', { workerStatus: '', showStale: true }));
 const workerStatus = ref(view.value.workerStatus);
@@ -100,27 +99,13 @@ function dispatchDone(): void {
   void queues.load({ quiet: true });
 }
 
-function n(value: Json | undefined, ...path: string[]): number | null {
-  let current: Json | undefined = value;
-  for (const key of path) {
-    if (!current || typeof current !== 'object' || Array.isArray(current)) return null;
-    current = (current as JsonObject)[key];
-  }
-  return typeof current === 'number' ? current : null;
-}
-
 function queueStats(queue: TaskQueueView) {
   const stats = queue.stats ?? {};
   return [
-    { label: 'Active pollers', value: stats.pollers?.active_count ?? null },
-    { label: 'Stale pollers', value: stats.pollers?.stale_count ?? null },
-    { label: 'Backlog', value: stats.approximate_backlog_count ?? null },
-    { label: 'Ready workflow tasks', value: n(stats.workflow_tasks, 'ready_count') },
-    { label: 'Ready activity tasks', value: n(stats.activity_tasks, 'ready_count') },
-    { label: 'Added, last 60 s', value: stats.tasks_added_last_minute ?? null },
-    { label: 'Dispatched, last 60 s', value: stats.tasks_dispatched_last_minute ?? null },
-    { label: 'Workflow slots free', value: n(queue.admission, 'workflow_tasks', 'available_slot_count') },
-    { label: 'Activity slots free', value: n(queue.admission, 'activity_tasks', 'available_slot_count') },
+    { label: 'Workers', value: stats.pollers?.active_count ?? null },
+    { label: 'Tasks waiting', value: stats.approximate_backlog_count ?? null },
+    { label: 'Added in the last minute', value: stats.tasks_added_last_minute ?? null },
+    { label: 'Handed out in the last minute', value: stats.tasks_dispatched_last_minute ?? null },
   ];
 }
 
@@ -139,57 +124,6 @@ function typeList(value: Json | undefined): string {
         <button type="button" class="button button--small" @click="loadAll()">Refresh</button>
       </div>
     </header>
-
-    <PanelSection title="Server">
-      <LoadState :loading="probes.loading.value" :error="probes.error.value" :has-data="!!probes.data.value" what="Server probes" @retry="probes.load()">
-        <dl v-if="probes.data.value" class="details-list">
-          <dt>Health probe</dt>
-          <dd><StatusBadge :status="probes.data.value.health" /></dd>
-          <dt>Readiness probe</dt>
-          <dd><StatusBadge :status="probes.data.value.ready === 'serving' || probes.data.value.ready === 'ready' ? 'ok' : probes.data.value.ready" :label="humanize(probes.data.value.ready)" /></dd>
-          <dt>Server version</dt>
-          <dd>{{ session.state.cluster?.version ?? session.state.document?.server.version ?? 'Not reported' }}</dd>
-        </dl>
-      </LoadState>
-    </PanelSection>
-
-    <PanelSection v-if="canHealth" title="Health checks">
-      <LoadState :loading="health.loading.value" :error="health.error.value" :has-data="!!health.data.value" what="health checks" @retry="health.load()">
-        <template v-if="health.data.value">
-          <p>
-            Overall <StatusBadge :status="health.data.value.health.status" />
-            <span class="muted">Generated <TimeText :value="health.data.value.health.generated_at" /></span>
-          </p>
-          <p>
-            <span v-for="(category, name) in health.data.value.health.categories ?? {}" :key="name" class="badge" :class="category.status === 'ok' ? 'badge--ok' : 'badge--warn'">
-              {{ humanize(String(name)) }}: {{ humanize(category.status) }} ({{ category.check_count ?? 0 }} checks)
-            </span>
-          </p>
-          <TableRegion label="Health checks">
-            <table class="table">
-              <thead>
-                <tr><th scope="col">Check</th><th scope="col">Category</th><th scope="col">Status</th><th scope="col">Message</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="check in health.data.value.health.checks ?? []" :key="check.name">
-                  <th scope="row">{{ humanize(check.name) }}</th>
-                  <td>{{ humanize(check.category) }}</td>
-                  <td><StatusBadge :status="check.status" /></td>
-                  <td>
-                    {{ check.message }}
-                    <details v-if="check.data">
-                      <summary>Details</summary>
-                      <JsonTree :value="check.data" />
-                    </details>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </TableRegion>
-        </template>
-      </LoadState>
-    </PanelSection>
-    <p v-else class="notice notice--info">This session's role cannot read the health snapshot. Worker and queue details are below.</p>
 
     <PanelSection title="Workers">
       <template #actions>
@@ -214,7 +148,7 @@ function typeList(value: Json | undefined): string {
         :error="workers.error.value"
         :has-data="!!workers.data.value"
         :empty="(workers.data.value?.workers.length ?? 0) === 0"
-        empty-text="No registered workers match."
+        :empty-text="workerStatus || appliedQueue ? 'No workers match.' : 'No worker is connected to this Server.'"
         what="workers"
         @retry="workers.load()"
       >
@@ -231,8 +165,8 @@ function typeList(value: Json | undefined): string {
                 <th scope="col">Build ID</th>
                 <th scope="col">Status</th>
                 <th scope="col">Last heartbeat</th>
-                <th scope="col" class="numeric">Workflow slots</th>
-                <th scope="col" class="numeric">Activity slots</th>
+                <th scope="col" class="numeric">Workflow slots free</th>
+                <th scope="col" class="numeric">Activity slots free</th>
                 <th scope="col">Supported types</th>
               </tr>
             </thead>
@@ -290,7 +224,8 @@ function typeList(value: Json | undefined): string {
           <section v-for="queue in queueRows" :key="queue.name" class="panel" :aria-label="`Task queue ${queue.name}`">
             <header class="panel__header">
               <h3 class="panel__title mono">{{ queue.name }}</h3>
-              <span v-if="queue.repair?.needs_attention" class="badge badge--warn">Needs repair</span>
+              <span v-if="queue.stats?.pollers?.active_count === 0 && queue.stats.approximate_backlog_count" class="badge badge--bad">No worker</span>
+              <span v-else-if="queue.repair?.needs_attention" class="badge badge--warn">Needs repair</span>
             </header>
             <div class="panel__body">
               <dl class="queue-card__stats details-list">
@@ -300,19 +235,16 @@ function typeList(value: Json | undefined): string {
                 </template>
               </dl>
               <div v-if="queue.activity_dispatch" class="stack">
-                <p>
-                  Activity dispatch
-                  <StatusBadge :status="queue.activity_dispatch.paused ? 'paused' : 'active'" />
-                  <template v-if="queue.activity_dispatch.paused">
-                    <span class="muted">since <TimeText :value="queue.activity_dispatch.paused_at" /></span>
-                  </template>
+                <p v-if="queue.activity_dispatch.paused">
+                  Activity dispatch <StatusBadge status="paused" />
+                  <span class="muted">since <TimeText :value="queue.activity_dispatch.paused_at" /></span>
                 </p>
                 <p v-if="queue.activity_dispatch.reason" class="muted">Reason: {{ queue.activity_dispatch.reason }}</p>
                 <div v-if="canPause">
                   <button
                     v-if="!queue.activity_dispatch.paused"
                     type="button"
-                    class="button button--small button--warning"
+                    class="button button--small"
                     @click="dispatchTarget = { queue: queue.name, action: 'pause' }"
                   >
                     Pause activity dispatch<span class="visually-hidden"> on {{ queue.name }}</span>
@@ -328,7 +260,7 @@ function typeList(value: Json | undefined): string {
                 </div>
               </div>
               <details>
-                <summary>Type coverage and admission</summary>
+                <summary>Details</summary>
                 <JsonTree :value="queue.stats?.type_coverage ?? null" label="type_coverage" />
                 <JsonTree :value="queue.admission ?? null" label="admission" />
               </details>
@@ -347,6 +279,56 @@ function typeList(value: Json | undefined): string {
         @next="queuePage('next')"
       />
     </PanelSection>
+
+    <PanelSection title="Server">
+      <LoadState :loading="probes.loading.value" :error="probes.error.value" :has-data="!!probes.data.value" what="Server probes" @retry="probes.load()">
+        <dl v-if="probes.data.value" class="details-list">
+          <dt>Health probe</dt>
+          <dd><StatusBadge :status="probes.data.value.health" /></dd>
+          <dt>Readiness probe</dt>
+          <dd><StatusBadge :status="probes.data.value.ready === 'serving' || probes.data.value.ready === 'ready' ? 'ok' : probes.data.value.ready" :label="humanize(probes.data.value.ready)" /></dd>
+          <dt>Server version</dt>
+          <dd>{{ session.state.cluster?.version ?? session.state.document?.server.version ?? 'Not reported' }}</dd>
+        </dl>
+      </LoadState>
+    </PanelSection>
+
+    <PanelSection v-if="canHealth" title="Health checks">
+      <LoadState :loading="health.loading.value" :error="health.error.value" :has-data="!!health.data.value" what="health checks" @retry="health.load()">
+        <template v-if="health.data.value">
+          <p v-if="failing.length === 0">All {{ checks.length }} checks passed.</p>
+          <ul v-else class="stack">
+            <li v-for="check in failing" :key="check.name">
+              <StatusBadge :status="check.status" /> <strong>{{ humanize(check.name) }}:</strong> {{ check.message }}
+            </li>
+          </ul>
+          <details>
+            <summary>All {{ checks.length }} checks</summary>
+            <TableRegion label="Health checks">
+              <table class="table">
+                <thead>
+                  <tr><th scope="col">Check</th><th scope="col">Status</th><th scope="col">Message</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="check in checks" :key="check.name">
+                    <th scope="row">{{ humanize(check.name) }}</th>
+                    <td><StatusBadge :status="check.status" /></td>
+                    <td>
+                      {{ check.message }}
+                      <details v-if="check.data">
+                        <summary>Details</summary>
+                        <JsonTree :value="check.data" />
+                      </details>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </TableRegion>
+          </details>
+        </template>
+      </LoadState>
+    </PanelSection>
+    <p v-else class="notice notice--info">This session's role cannot read the health snapshot. Worker and queue details are below.</p>
 
     <ConfirmDialog
       :open="dispatchTarget !== null"

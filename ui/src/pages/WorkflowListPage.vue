@@ -40,6 +40,7 @@ const bucket = computed(() => (typeof route.params.bucket === 'string' ? route.p
 const heading = computed(() => (bucket.value === 'all' ? 'All runs' : `${humanize(bucket.value)} runs`));
 
 const OPTIONAL_COLUMNS = [
+  { key: 'run', label: 'Run ID' },
   { key: 'type', label: 'Workflow type' },
   { key: 'status', label: 'Status' },
   { key: 'queue', label: 'Task queue' },
@@ -48,7 +49,7 @@ const OPTIONAL_COLUMNS = [
   { key: 'closed', label: 'Closed' },
   { key: 'duration', label: 'Duration' },
 ] as const;
-const DEFAULT_COLUMNS = ['type', 'status', 'queue', 'started', 'closed', 'duration'];
+const DEFAULT_COLUMNS = ['type', 'status', 'queue', 'started', 'duration'];
 const columns = ref<string[]>(readPref('list-columns', DEFAULT_COLUMNS));
 watch(columns, (value) => writePref('list-columns', value), { deep: true });
 const show = (key: string) => columns.value.includes(key);
@@ -245,131 +246,121 @@ async function copyLink(): Promise<void> {
       </div>
     </header>
 
-    <section class="panel" aria-labelledby="filters-heading">
-      <header class="panel__header">
-        <h2 id="filters-heading" class="panel__title">
-          Filters <span v-if="activeFilterCount(applied)" class="badge badge--info">{{ activeFilterCount(applied) }} active</span>
-        </h2>
-      </header>
-      <form class="panel__body filters" @submit.prevent="apply">
-        <div class="grid grid--filters">
-          <div class="field">
-            <label for="f-type">Workflow type</label>
-            <input id="f-type" v-model="draft.workflowType" type="text" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="f-id">Workflow ID</label>
-            <input id="f-id" v-model="draft.workflowId" type="text" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="f-run">Run ID</label>
-            <input id="f-run" v-model="draft.runId" type="text" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="f-build">Build ID</label>
-            <input id="f-build" v-model="draft.buildId" type="text" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="f-queue">Task queue</label>
-            <input id="f-queue" v-model="draft.taskQueue" type="text" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="f-within">Started</label>
-            <select id="f-within" v-model="draft.startedWithin">
-              <option value="">Any time</option>
-              <option v-for="(window, key) in STARTED_WITHIN" :key="key" :value="key">{{ window.label }}</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="f-from">Started at or after</label>
-            <input id="f-from" v-model="draft.startedFrom" type="datetime-local" />
-          </div>
-          <div class="field">
-            <label for="f-before">Started before</label>
-            <input id="f-before" v-model="draft.startedBefore" type="datetime-local" />
-          </div>
-        </div>
+    <form class="stack" aria-label="Find runs" @submit.prevent="apply">
+      <div class="search">
         <div class="field">
-          <label for="f-query">Search or visibility query</label>
-          <input id="f-query" v-model="draft.query" type="search" autocomplete="off" aria-describedby="f-query-hint" />
-          <p id="f-query-hint" class="field__hint">
-            A plain term matches workflow IDs and business keys. A query such as
-            <code>WorkflowType = 'orders.approval' AND Status = 'failed'</code> uses the Server's visibility query language.
-          </p>
+          <label for="f-query">Search</label>
+          <input id="f-query" v-model="draft.query" type="search" autocomplete="off" placeholder="Workflow ID or business key" aria-describedby="f-query-hint" />
         </div>
-        <fieldset class="field">
-          <legend>Search attributes</legend>
-          <p v-if="attributeNames.length === 0" class="field__hint">
-            No custom search attributes are registered in this namespace.
-          </p>
-          <div v-for="(attribute, index) in draft.attributes" :key="index" class="inline-fields">
+        <button type="submit" class="button button--primary">Search</button>
+        <button v-if="activeFilterCount(applied)" type="button" class="button" @click="clearFilters">Clear</button>
+      </div>
+      <p v-if="filterError" class="notice notice--bad" role="alert">{{ filterError }}</p>
+      <details class="panel">
+        <summary class="panel__header">
+          Filters and views
+          <span v-if="activeFilterCount(applied)" class="badge badge--info">{{ activeFilterCount(applied) }} active</span>
+        </summary>
+        <div class="panel__body stack">
+          <div class="grid grid--filters">
             <div class="field">
-              <label :for="`f-sa-name-${index}`">Attribute</label>
-              <select :id="`f-sa-name-${index}`" v-model="attribute.name">
-                <option value="" disabled>Choose an attribute</option>
-                <option v-for="name in attributeNames" :key="name" :value="name">{{ name }}</option>
+              <label for="f-type">Workflow type</label>
+              <input id="f-type" v-model="draft.workflowType" type="text" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="f-id">Workflow ID</label>
+              <input id="f-id" v-model="draft.workflowId" type="text" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="f-run">Run ID</label>
+              <input id="f-run" v-model="draft.runId" type="text" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="f-build">Build ID</label>
+              <input id="f-build" v-model="draft.buildId" type="text" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="f-queue">Task queue</label>
+              <input id="f-queue" v-model="draft.taskQueue" type="text" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="f-within">Started</label>
+              <select id="f-within" v-model="draft.startedWithin">
+                <option value="">Any time</option>
+                <option v-for="(window, key) in STARTED_WITHIN" :key="key" :value="key">{{ window.label }}</option>
               </select>
             </div>
             <div class="field">
-              <label :for="`f-sa-value-${index}`">Equals</label>
-              <input :id="`f-sa-value-${index}`" v-model="attribute.value" type="text" autocomplete="off" />
+              <label for="f-from">Started at or after</label>
+              <input id="f-from" v-model="draft.startedFrom" type="datetime-local" />
             </div>
-            <button type="button" class="button button--small" @click="draft.attributes.splice(index, 1)">
-              Remove<span class="visually-hidden"> attribute filter {{ index + 1 }}</span>
-            </button>
+            <div class="field">
+              <label for="f-before">Started before</label>
+              <input id="f-before" v-model="draft.startedBefore" type="datetime-local" />
+            </div>
           </div>
-          <button
-            v-if="attributeNames.length > 0"
-            type="button"
-            class="button button--small"
-            @click="draft.attributes.push({ name: '', value: '' })"
-          >
-            Add attribute filter
-          </button>
-        </fieldset>
-        <label v-if="session.serverHas('task_attention_workflow_list')" class="choice">
-          <input v-model="draft.taskAttention" type="checkbox" /> Only runs whose tasks need attention
-        </label>
-        <p v-if="filterError" class="notice notice--bad" role="alert">{{ filterError }}</p>
-        <div class="button-row">
-          <button type="submit" class="button button--primary">Apply filters</button>
-          <button type="button" class="button" @click="clearFilters">Clear</button>
+          <p id="f-query-hint" class="field__hint">
+            The search field also takes a query, such as <code>WorkflowType = 'orders.approval' AND Status = 'failed'</code>.
+          </p>
+          <fieldset v-if="attributeNames.length > 0" class="field">
+            <legend>Search attributes</legend>
+            <div v-for="(attribute, index) in draft.attributes" :key="index" class="inline-fields">
+              <div class="field">
+                <label :for="`f-sa-name-${index}`">Attribute</label>
+                <select :id="`f-sa-name-${index}`" v-model="attribute.name">
+                  <option value="" disabled>Choose an attribute</option>
+                  <option v-for="name in attributeNames" :key="name" :value="name">{{ name }}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label :for="`f-sa-value-${index}`">Equals</label>
+                <input :id="`f-sa-value-${index}`" v-model="attribute.value" type="text" autocomplete="off" />
+              </div>
+              <button type="button" class="button button--small" @click="draft.attributes.splice(index, 1)">
+                Remove<span class="visually-hidden"> attribute filter {{ index + 1 }}</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              class="button button--small"
+              @click="draft.attributes.push({ name: '', value: '' })"
+            >
+              Add attribute filter
+            </button>
+          </fieldset>
+          <label v-if="session.serverHas('task_attention_workflow_list')" class="choice">
+            <input v-model="draft.taskAttention" type="checkbox" /> Only runs whose tasks need attention
+          </label>
+          <button type="submit" class="button button--primary panel__submit">Apply filters</button>
+          <hr />
+          <div class="button-row">
+            <div class="field field--inline">
+              <label for="saved-view">View</label>
+              <select id="saved-view" v-model="selectedView">
+                <option value="">Choose a saved view</option>
+                <option v-for="view in bucketViews" :key="view.id" :value="view.id">
+                  {{ view.name }}{{ view.isDefault ? ' (default)' : '' }}
+                </option>
+              </select>
+            </div>
+            <button type="button" class="button button--small" :disabled="!selectedView" @click="openView">Open</button>
+            <button type="button" class="button button--small" :disabled="!selectedView" @click="makeDefault">Open by default</button>
+            <button type="button" class="button button--small" :disabled="!selectedView" @click="removeView">Delete</button>
+            <button type="button" class="button button--small" @click="saveName = ''; saveDefault = false; saveOpen = true">Save current filters</button>
+            <button type="button" class="button button--small" @click="copyLink">{{ linkCopied ? 'Link copied' : 'Copy link' }}</button>
+            <p class="field__hint">Saved in this browser. To share a view, copy its link.</p>
+          </div>
+          <hr />
+          <fieldset class="button-row">
+            <legend class="visually-hidden">Visible columns</legend>
+            <span aria-hidden="true">Columns</span>
+            <label v-for="column in OPTIONAL_COLUMNS" :key="column.key" class="choice">
+              <input v-model="columns" type="checkbox" :value="column.key" /> {{ column.label }}
+            </label>
+          </fieldset>
         </div>
-      </form>
-    </section>
-
-    <section class="panel" aria-labelledby="views-heading">
-      <header class="panel__header">
-        <h2 id="views-heading" class="panel__title">Saved views</h2>
-      </header>
-      <div class="panel__body button-row">
-        <div class="field field--inline">
-          <label for="saved-view">View</label>
-          <select id="saved-view" v-model="selectedView">
-            <option value="">Choose a saved view</option>
-            <option v-for="view in bucketViews" :key="view.id" :value="view.id">
-              {{ view.name }}{{ view.isDefault ? ' (default)' : '' }}
-            </option>
-          </select>
-        </div>
-        <button type="button" class="button button--small" :disabled="!selectedView" @click="openView">Open</button>
-        <button type="button" class="button button--small" :disabled="!selectedView" @click="makeDefault">Open by default</button>
-        <button type="button" class="button button--small" :disabled="!selectedView" @click="removeView">Delete</button>
-        <button type="button" class="button button--small" @click="saveName = ''; saveDefault = false; saveOpen = true">Save current filters</button>
-        <button type="button" class="button button--small" @click="copyLink">{{ linkCopied ? 'Link copied' : 'Copy link' }}</button>
-        <p class="field__hint">Saved views stay in this browser. Share a view by copying its link.</p>
-      </div>
-    </section>
-
-    <details class="columns-picker">
-      <summary>Columns</summary>
-      <fieldset class="button-row">
-        <legend class="visually-hidden">Visible columns</legend>
-        <label v-for="column in OPTIONAL_COLUMNS" :key="column.key" class="choice">
-          <input v-model="columns" type="checkbox" :value="column.key" /> {{ column.label }}
-        </label>
-      </fieldset>
-    </details>
+      </details>
+    </form>
 
     <LoadState
       :loading="list.loading.value"
@@ -377,7 +368,7 @@ async function copyLink(): Promise<void> {
       :has-data="!!list.data.value"
       :empty="rows.length === 0"
       what="runs"
-      :empty-text="activeFilterCount(applied) ? 'No runs match these filters.' : 'No runs in this list.'"
+      :empty-text="activeFilterCount(applied) ? 'No runs match these filters.' : bucket === 'all' ? 'No runs yet. Start a workflow from your code or with dw workflow:start.' : 'No runs in this list.'"
       @retry="load"
     >
       <TableRegion :label="heading">
@@ -385,7 +376,8 @@ async function copyLink(): Promise<void> {
           <caption class="visually-hidden">{{ heading }}, page {{ cursorStack.length + 1 }}</caption>
           <thead>
             <tr>
-              <th scope="col">Workflow ID / run</th>
+              <th scope="col">Workflow ID</th>
+              <th v-if="show('run')" scope="col">Run ID</th>
               <th v-if="show('type')" scope="col">Workflow type</th>
               <th v-if="show('status')" scope="col">Status</th>
               <th v-if="show('queue')" scope="col">Task queue</th>
@@ -401,8 +393,8 @@ async function copyLink(): Promise<void> {
                 <RouterLink :to="{ name: 'run-selected', params: { instanceId: row.workflow_id, runId: row.run_id } }" class="mono">
                   {{ row.workflow_id }}
                 </RouterLink>
-                <div class="muted mono small">{{ row.run_id }}</div>
               </th>
+              <td v-if="show('run')" class="mono">{{ row.run_id }}</td>
               <td v-if="show('type')">{{ row.workflow_type }}</td>
               <td v-if="show('status')">
                 <StatusBadge :status="row.status" />

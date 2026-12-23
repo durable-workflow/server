@@ -28,6 +28,6 @@ const emit = defineEmits<{ retry: [] }>();
     </div>
     <p v-if="loading && !hasData" class="muted" role="status">Loading {{ what }}…</p>
     <p v-else-if="!loading && !error && empty" class="muted empty">{{ emptyText }}</p>
-    <slot v-if="hasData || (!loading && !error && !empty)" />
+    <slot v-if="!empty && (hasData || (!loading && !error))" />
   </div>
 </template>
