@@ -852,6 +852,11 @@ async fn ordered_selected_condition_keeps_the_timeout_boundary_without_claiming_
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
+        if !marked {
+            // Without receipt order the time limit waits for the signal's
+            // turn (Server #2109), unless the signal came after it.
+            database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
+        }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let events = loop {
             let observed = history().await;

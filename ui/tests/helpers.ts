@@ -62,7 +62,7 @@ export function sessionDocument(overrides: Partial<SessionDocument> = {}): Sessi
 /** A complete app context over a mocked fetch, for mounting pages and components. */
 export function createTestContext(respond: Responder): { context: AppContext; requests: RecordedRequest[]; client: ApiClient } {
   const { fetch, requests } = mockFetch(respond);
-  const client = new ApiClient({ basePath: '/waterline/', fetch });
+  const client = new ApiClient({ basePath: '/waterline/', fetch, onUnauthorized: () => session.sessionRefused() });
   const api = createApi(client);
   const session = createSessionStore(api);
   return { context: { api, session, ...createUiState() }, requests, client };

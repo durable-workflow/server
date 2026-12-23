@@ -388,6 +388,7 @@ jobs:
             "$MYSQL_IMAGE" -h fixture-mysql -uroot -pfixture-disposable-password \
             -e 'CREATE DATABASE native_ref CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci'
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
+            -e RUST_MIN_STACK=8388608 \
             -e DW_NATIVE_PART -e DW_EXECUTION_SHARDS \
             -e DW_MYSQL_GROUP_COMMIT \
             -e DW_ASYNC_RUN_SUMMARY \
@@ -653,6 +654,7 @@ jobs:
           docker network create "$runtime_network"
           docker network connect --alias fixture-pg-runtime "$runtime_network" "$RESOURCE_SCOPE-db"
           docker run -d --init --name "$rust_runner" --user="$(id -u):$(id -g)" \
+            -e RUST_MIN_STACK=8388608 \
             --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
             -e DW_NATIVE_PART -e DW_EXECUTION_SHARDS \
             -e DW_TEST_POSTGRES_URL=postgres://fixture:fixture-disposable-password@fixture-pg:5432/native_tests \

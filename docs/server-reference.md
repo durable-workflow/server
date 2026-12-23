@@ -16,7 +16,7 @@ restarts.
 Pin an immutable version tag or digest for production change control.
 
 ```bash
-export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.28.0}"
+export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.75.0}"
 export DW_AUTH_TOKEN=dev-token
 docker volume create durable-workflow-sqlite
 
@@ -522,8 +522,8 @@ deregistered stays over: its worker has to register again.
 
 A heartbeat doesn't end the worker's own held polls. Registering the same
 `worker_id` again does: the earlier registration's polls return
-`stale_worker_registration`. So does a heartbeat that reports a different
-process in `process_metrics`.
+`stale_worker_registration`. A heartbeat that reports a different process in
+`process_metrics` ends only the polls that carry no `registration_token`.
 
 **Registering a `worker_id` again** replaces the earlier registration. The
 Server can't tell whether the process behind it has died, is the same process
@@ -3357,6 +3357,16 @@ how many request workers are busy.
   transition's turn is still `pool_timeout`. A producer or registration can
   therefore take about 35 seconds before it answers during a stall: give
   clients an HTTP timeout above that.
+- A transition that holds its turn for a second or longer is logged as
+  `{"event":"runtime_transition_held",...}`. `held_ms` is the whole time,
+  `begin_ms` the time its transaction took to begin, and `operation` the place
+  in the Server's source that asked for the turn. On SQLite, `commit_ms` is the
+  part spent in the commit, which waits for the disk. MySQL, MariaDB and
+  PostgreSQL pass the turn on before the commit, so it isn't counted there.
+- With SQLite, the running Server keeps SQLite's temporary data in memory and
+  creates no files for it in `/var/tmp` or `/tmp`. Schema upgrades sort more
+  data and may still use such files
+  ([#2102](https://github.com/durable-workflow/server/issues/2102)).
 - A connection idle for a second or more is pinged before checkout for at
   most one second. One the database has not answered by then is handed out,
   so the request waits on its own statements instead of the stall counting
