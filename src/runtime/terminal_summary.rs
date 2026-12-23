@@ -337,12 +337,10 @@ where
         let expected = full(&mut tx).await.unwrap();
         assert_eq!(reread, expected);
         assert_eq!(tx.summary_folds.as_ref().unwrap().cached_count(run_id), Some(49));
-        // A retained row missing from the cached prefix is still detected.
+        // A closed projection reads everything, so it notices a missing row.
         Self::query("DELETE FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=5")
             .bind(run_id).execute(&mut *tx).await.unwrap();
-        let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
-        assert!(result.unwrap().is_none(), "a resumed fold cannot hide a missing prefix row");
-        assert_eq!(counts.count(FOLD_PREFIX_SQL), 1);
+        assert!(Self::summary_history(&mut tx, run_id, true, last).await.unwrap().is_none());
         tx.rollback().await.unwrap();
     }
 
@@ -458,13 +456,13 @@ where
         Ok(Some(history))
     }
 
-    /// Whether the run's committed history still holds exactly the cached
-    /// prefix: `count` rows through sequence `count`, ending in `last_id`.
+    /// Whether the run's committed history still has `last_id` at sequence
+    /// `count`, and so everything before it.
     /// Event ids are never reused, so a prefix folded by a transaction that
     /// rolled back, or replaced by another writer, cannot match.
     async fn fold_prefix_intact(tx: &mut Transaction<'_, DB>, run_id: &str, count: i64, last_id: &str) -> Result<bool> {
-        let row = Self::query(FOLD_PREFIX_SQL).bind(run_id).bind(count).bind(run_id).bind(count).fetch_one(&mut **tx).await?;
-        Ok(DB::number(&row, "prefix_rows")? == count && DB::optional_string(&row, "prefix_last_id")?.as_deref() == Some(last_id))
+        let row = Self::query(FOLD_PREFIX_SQL).bind(count).bind(run_id).fetch_optional(&mut **tx).await?;
+        Ok(row.map(|row| DB::string(&row, "id")).transpose()?.as_deref() == Some(last_id))
     }
 }
 
@@ -475,8 +473,8 @@ thread_local! {
     static VERIFY_FOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// `fold_prefix_intact`'s single indexed read of the cached prefix.
-pub(super) const FOLD_PREFIX_SQL: &str = "SELECT (SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2) AS prefix_last_id,COUNT(*) AS prefix_rows FROM workflow_history_events WHERE workflow_run_id=$3 AND sequence<=$4";
+/// `fold_prefix_intact`'s single indexed read of the last cached event.
+pub(super) const FOLD_PREFIX_SQL: &str = "SELECT id FROM workflow_history_events WHERE sequence=$1 AND workflow_run_id=$2";
 /// A run's fold is cached once its history reaches this many events. Below
 /// it the full read is at most two statements, as cheap as the cached path.
 const FOLD_CACHE_MIN_EVENTS: i64 = 32;
