@@ -22,8 +22,10 @@ async fn register_worker(app: &Router, worker: &str, capabilities: Value) -> Str
     body["registration_token"].as_str().unwrap().to_owned()
 }
 
+/// The record goes first: a record without its token looks like a replacement
+/// to a poll that looks between the two.
 async fn forget(database: &TestDatabase, worker: &str) {
-    for table in ["dw_worker_registration_incarnations", "workflow_worker_registrations"] {
+    for table in ["workflow_worker_registrations", "dw_worker_registration_incarnations"] {
         database.execute(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE worker_id='{worker}'"))).await;
     }
 }
