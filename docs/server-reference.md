@@ -1924,9 +1924,10 @@ pending tasks as `no_compatible_worker` after its last worker is removed.
 
 | You want | Do this |
 | --- | --- |
-| One worker to stop | Stop its process, for example with `SIGTERM`. The SDKs then deregister the worker. |
-| All workers of one build to take no new tasks | [Drain the build](https://durable-workflow.com/docs/polyglot/worker-build-id-rollout/): `dw task-queue:drain QUEUE --build-id=BUILD`. Their processes keep running, and `dw task-queue:resume` lets them go on. |
-| A dead worker to leave the list | `DELETE /api/workers/{workerId}` with an admin token, or `dw worker:deregister` |
+| To stop one worker | Stop its process, for example with `SIGTERM`. The SDKs then deregister the worker. |
+| To replace the workers of a build | [Start the new ones, promote them, and retire the old build](https://durable-workflow.com/docs/polyglot/worker-build-id-rollout/) |
+| To stop a bad build at once | `dw task-queue:drain QUEUE --build-id=BUILD`. Its workers get no new tasks. Its open runs wait until `dw task-queue:resume`, and no other build takes them over. |
+| To remove a dead worker from the list | `DELETE /api/workers/{workerId}` with an admin token, or `dw worker:deregister` |
 
 Deleting only removes the Server's record. It doesn't stop the process, and
 the tasks that the worker holds go to other workers. A worker that still runs
