@@ -567,3 +567,41 @@ async fn a_stop_that_a_cancellation_waits_for_arrives_while_an_update_waits() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #2129: an update that waits behind a signal's task has no task of its
+/// own yet. The run needs no repair then, although an activity's task is the
+/// oldest one that is open.
+#[tokio::test]
+async fn an_update_that_waits_behind_a_signals_task_needs_no_repair() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    condition_worker(&app, false).await;
+    start(&app, "behind").await;
+    let first = cooperative_poll(&app, "workflow").await;
+    let (status, body) = request(&app, "POST", "/api/workflows/behind/signal/go", json!([])).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let update = send_update(&app, "behind").await;
+    call(&app, &first, "complete", json!({"commands":[
+        {"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))},
+        {"type":"open_signal_wait","signal_name":"go"}]})).await;
+    let open = async || {
+        let (_, debug) = request(&app, "GET", "/api/workflows/behind/debug", Value::Null).await;
+        assert_eq!(debug["pending_workflow_tasks"].as_array().unwrap().len(), 1, "{debug}");
+        (debug["pending_workflow_tasks"][0]["task_id"].clone(), debug["execution"]["liveness_state"].clone())
+    };
+    let before = open().await;
+    assert_eq!(before.1, "workflow_task_ready");
+    let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+    assert_eq!((status, &report["repaired_missing_tasks"]), (StatusCode::OK, &json!(0)), "{report}");
+    assert_eq!(open().await, before);
+
+    let turn = own_turn(&app).await;
+    assert_eq!(turn["task_id"], before.0);
+    call(&app, &turn, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waits for the activity"}})).await;
+    let task = cooperative_poll(&app, "workflow").await;
+    assert_eq!(task["workflow_update_id"], update, "{task}");
+    call(&app, &task, "complete", json!({"commands":settle_update(&update, false)})).await;
+    runtime.close().await;
+    database.remove().await;
+}

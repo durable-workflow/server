@@ -313,15 +313,16 @@ store_methods! {
         let source = source_id.unwrap_or_default();
         match kind {
             "update" => {
-                let own = match DB::optional_string(wait, "task_id")? {
-                    Some(task) => Self::query("SELECT * FROM workflow_tasks WHERE id=$1 AND workflow_run_id=$2 AND status IN ('ready','leased')")
-                        .bind(task).bind(run_id).fetch_optional(&mut **tx).await?,
-                    None => None,
-                };
+                // Without a task of its own, the update gets its turn after the
+                // workflow task that is open.
+                let own = DB::optional_string(wait, "task_id")?.unwrap_or_default();
+                let turn = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY CASE WHEN id=$2 THEN 0 ELSE 1 END,CASE WHEN status='leased' THEN 0 ELSE 1 END,available_at,id LIMIT 1")
+                    .bind(run_id).bind(own.as_str()).fetch_optional(&mut **tx).await?;
                 let shown = summary.wait.take();
-                if let Some(own) = &own {
-                    Self::apply_summary_task(summary, own, at, Some("Update"))?;
-                } else if summary.task_type.as_deref() != Some("workflow") {
+                if let Some(turn) = &turn {
+                    let label = (DB::string(turn, "id")? == own).then_some("Update");
+                    Self::apply_summary_task(summary, turn, at, label)?;
+                } else {
                     (summary.task_id, summary.task_type, summary.task_status) = (None, None, None);
                     (summary.available_at, summary.lease_expires_at) = (None, None);
                     summary.problem = true;
