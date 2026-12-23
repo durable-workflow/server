@@ -254,7 +254,7 @@ pub(super) fn admit_poll(fence: &WorkerPollFence, body: &Value, strict: Option<L
         });
     };
     if !fence.owns_incarnation(token) {
-        return Err(super::refuse(StatusCode::CONFLICT, super::worker_poll_fence::STALE));
+        return Err(super::refuse(StatusCode::CONFLICT, super::worker_refusals::STALE));
     }
     Ok(())
 }

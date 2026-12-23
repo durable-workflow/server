@@ -28,16 +28,10 @@
 //! replacement registers in the same stored second without process metadata,
 //! or reports the same process metadata (Server #749).
 use super::backend::Backend;
+use super::worker_refusals::{NOT_REGISTERED, STALE};
 use super::{Result, store::now};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-
-pub(super) const STALE: &str = "stale_worker_registration";
-
-/// The reason when the Server has no record of the worker: it was deleted, or
-/// the database is a new one. Nobody else holds the ID then, so the worker can
-/// register again (Server #2144).
-pub(super) const NOT_REGISTERED: &str = "worker_not_registered";
 
 /// The registration a fence reads.
 macro_rules! fence_registration_sql {
