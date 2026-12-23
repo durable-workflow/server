@@ -93,6 +93,7 @@ async fn claim(app: &Router, queue: &str, kind: &str) -> Value {
 
 /// The next task of a kind, waiting up to ten seconds for a deadline.
 async fn next(app: &Router, queue: &str, kind: &str) -> std::result::Result<Value, String> {
+    beat(app).await;
     let mut last = Value::Null;
     for _ in 0..200 {
         last = poll(app, queue, kind).await;
