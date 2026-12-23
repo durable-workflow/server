@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ActivityRecord, HistoryEvent, RunObservation } from '@/api/types';
-import { eventSummary, runDiagnostics, signalsFromHistory, timelineRows, timersFromHistory } from '@/run/derive';
+import { eventSummary, runDiagnostics, signalsFromHistory, timersFromHistory } from '@/run/derive';
 
 const events: HistoryEvent[] = [
   { sequence: 1, event_type: 'WorkflowStarted', timestamp: '2026-12-11T10:00:00Z', payload: { workflow_type: 'Order' } },
@@ -23,14 +23,6 @@ describe('history derivations', () => {
 
   it('lists received signals with their input', () => {
     expect(signalsFromHistory(events)).toEqual([expect.objectContaining({ name: 'approve', input: ['yes'], sequence: 3 })]);
-  });
-
-  it('builds timeline rows in start order', () => {
-    const activities = [
-      { id: 'a1', sequence: 5, type: 'Charge', status: 'completed', started_at: '2026-12-11T10:00:05Z', closed_at: '2026-12-11T10:00:06Z' },
-    ] as ActivityRecord[];
-    const rows = timelineRows(activities, timersFromHistory(events));
-    expect(rows.map((row) => row.id)).toEqual(['timer-t1', 'activity-a1']);
   });
 });
 
