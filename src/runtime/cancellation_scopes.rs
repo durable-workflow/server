@@ -285,9 +285,10 @@ const STOP_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_co
 
 /// The longest history a scope can be opened or cancelled in. Unlike every
 /// other step, that keeps the history's structure in memory while it holds the
-/// transition lock, about 1 KB an event. It is 20 times the length at which a
+/// transition lock, which every other run waits for: up to 0.8 s at 50,000
+/// events on MySQL, and 8 s at 200,000. It is five times the length at which a
 /// run is advised to continue as new.
-const MAX_SCOPE_HISTORY: usize = 200_000;
+const MAX_SCOPE_HISTORY: usize = 50_000;
 
 #[cfg(not(test))]
 fn max_scope_history() -> usize {
