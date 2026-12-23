@@ -203,11 +203,10 @@ async fn an_oversized_activity_result_fails_the_activity_like_php() {
     for (field, expected) in [
         ("failure_category", json!("structural_limit")),
         ("non_retryable", json!(true)),
-        ("exception_type", Value::Null),
-        ("exception_class", json!("Workflow\\V2\\Exceptions\\StructuralLimitExceededException")),
+        ("exception_type", json!("structural_limit_exceeded")),
         ("message", json!(message)),
         ("code", json!(0)),
-        ("exception", json!({"message":message,"code":0})),
+        ("exception", json!({"type":"structural_limit_exceeded","message":message,"code":0})),
         ("structural_limit_kind", json!("payload_size")),
         ("structural_limit_value", json!(blob)),
         ("structural_limit_configured", json!(300)),

@@ -334,7 +334,7 @@ fn php_string(value: &Value) -> Option<&str> {
 pub(super) struct UpdateFailure<'a> {
     pub(super) update_id: &'a str,
     message: &'a str,
-    exception_class: &'a str,
+    exception_class: Option<&'a str>,
     exception_type: Option<&'a str>,
     non_retryable: bool,
     category: &'static str,
@@ -347,14 +347,14 @@ pub(super) fn update_failure(command: &Value) -> Result<UpdateFailure<'_>> {
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
     let message = php_string(&command["message"])
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
-    let exception_class = php_string(&command["exception_class"]).unwrap_or("RuntimeException");
+    let exception_class = php_string(&command["exception_class"]);
     let exception_type = php_string(&command["exception_type"]);
     // Unknown external class names are not PHP inheritance declarations. Keep
     // the original name while applying the published portable message rules.
-    let category = super::failure_commands::category(exception_class, message);
+    let category = super::failure_commands::category(exception_class.unwrap_or_default(), message);
     let non_retryable = command["non_retryable"]
         .as_bool()
-        .unwrap_or_else(|| super::failure_commands::default_non_retryable(exception_class));
+        .unwrap_or_else(|| super::failure_commands::default_non_retryable(exception_class.unwrap_or_default()));
     Ok(UpdateFailure {
         update_id,
         message,
@@ -1536,7 +1536,7 @@ where
         let closed;
         if let Some(failure) = failure {
             let failure = if protected {
-                UpdateFailure { message: "Protected update execution failed.", exception_class: "ProtectedUpdateFailed",
+                UpdateFailure { message: "Protected update execution failed.", exception_class: Some("ProtectedUpdateFailed"),
                     exception_type: protected_update_failure_type(failure.exception_type), ..failure }
             } else {
                 failure
@@ -1545,7 +1545,7 @@ where
             let closed_at = now();
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_command',$3,'update',$4,$5,$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,'',$8,$9)")
                 .bind(&failure_id).bind(&run_id).bind(&command_id).bind(failure.category)
-                .bind(failure.exception_class).bind(super::workflow_failures::stored_message(failure.message).as_ref()).bind(if failure.non_retryable {"true"} else {"false"})
+                .bind(failure.exception_class.unwrap_or_default()).bind(super::workflow_failures::stored_message(failure.message).as_ref()).bind(if failure.non_retryable {"true"} else {"false"})
                 .bind(DB::bind_time(closed_at)).bind(DB::bind_time(closed_at)).execute(&mut **tx).await?;
             let mut completed = payload;
             completed["failure_id"] = json!(failure_id);

@@ -605,10 +605,26 @@ impl Specs {
                 let kind = event.get("event_type").or_else(|| event.get("type")).and_then(Value::as_str).unwrap_or("?").to_owned();
                 self.errors(HISTORY_SCHEMA, schema, event)
                     .into_iter()
+                    .chain(server_class(event))
                     .map(move |error| format!("history event {at} ({kind}): {error}"))
             })
             .collect()
     }
+}
+
+/// Server #2114: a failure the Server creates itself has a type of its own
+/// and no class. The PHP package once named these classes. No program sends
+/// them, so one in an event comes from the Server. An imported history keeps
+/// what the PHP package wrote, so the import tests are left out.
+fn server_class(event: &Value) -> Option<String> {
+    if std::thread::current().name().is_some_and(|test| test.starts_with("workflow_import")) {
+        return None;
+    }
+    [&event["payload"]["exception_class"], &event["payload"]["exception"]["class"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|class| class.trim_start_matches('\\').starts_with("Workflow\\V2\\Exceptions\\"))
+        .map(|class| format!("/payload: {class} is a PHP class, but the Server's own failures have a type and no class"))
 }
 
 /// The history events in `value`, with their JSON pointers: the items of an
@@ -1162,13 +1178,16 @@ fn history_events_are_checked_against_the_published_history_schema() {
     invented["event_type"] = json!("Invented");
     let mut missing = flags.clone();
     missing["payload"].as_object_mut().unwrap().remove("turn_sequence");
+    let classed = json!({"id": "e2", "workflow_run_id": "r", "sequence": 5, "event_type": "ActivityFailed",
+        "payload": {"exception_class": "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"}, "recorded_at": null});
     // An export names the type `type`, beside its sequence and payload.
     let exported = json!({"type": "SelectionResolved", "sequence": 3, "payload": {"selection_group_id": "g"}});
-    let found = specs.history_findings(&json!({"task": {"history_events": [wrong, invented, missing]}, "events": [exported]}));
+    let found = specs.history_findings(&json!({"task": {"history_events": [wrong, invented, missing, classed]}, "events": [exported]}));
     for expected in [
         "history event /task/history_events/0 (SdkBehaviorFlagsActivated): /payload/added_sdk_behavior_flags:",
         "history event /task/history_events/1 (Invented): /event_type:",
         "history event /task/history_events/2 (SdkBehaviorFlagsActivated): /payload/turn_sequence: required, but missing",
+        "history event /task/history_events/3 (ActivityFailed): /payload: Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException is a PHP class",
         "history event /events/0 (SelectionResolved): /payload/outcome: required, but missing",
     ] {
         assert!(found.iter().any(|finding| finding.starts_with(expected)), "{expected}\n{found:#?}");

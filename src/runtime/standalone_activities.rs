@@ -469,11 +469,11 @@ pub(super) fn failed_payload(event: &Value, activity_id: &str) -> Value {
 }
 
 /// `closeStandaloneHostRunAfterTimeout`'s payload.
-pub(super) fn timed_out_payload(failure_id: &str, activity_id: &str, category: &str, non_retryable: bool, class: &str, message: &str) -> Value {
+pub(super) fn timed_out_payload(failure_id: &str, activity_id: &str, category: &str, non_retryable: bool, failure_type: &str, message: &str) -> Value {
     json!({"failure_id":failure_id,"source_kind":"activity_execution","source_id":activity_id,
-        "failure_category":category,"non_retryable":non_retryable,"exception_type":null,
-        "exception_class":class,"message":message,
-        "exception":{"class":class,"message":message,"code":0,"file":"","line":0,"trace":[],"properties":[]}})
+        "failure_category":category,"non_retryable":non_retryable,"exception_type":failure_type,
+        "message":message,
+        "exception":{"type":failure_type,"message":message,"code":0,"file":"","line":0,"trace":[],"properties":[]}})
 }
 
 /// `ActivityController::formatAttempt` over one attempt of the run's

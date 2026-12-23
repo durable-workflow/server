@@ -311,7 +311,7 @@ pub(crate) fn next_fire(spec: &Value, jitter: i64, after: DateTime<Utc>) -> Resu
         .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_schedule_spec"))?;
     let next = schedule_spec::next_fire(spec, at).map_err(|error| RuntimeError::Protocol {
         status: StatusCode::UNPROCESSABLE_ENTITY,
-        response: json!({"message":format!("Schedule spec could not be evaluated ({}).", error.php_class()),
+        response: json!({"message":format!("The schedule can't be evaluated: {}.", error.describe()),
             "reason":"invalid_schedule_spec"}),
     })?;
     Ok(next.map(|next| {
@@ -327,7 +327,7 @@ pub(crate) fn next_occurrence(spec: &Value, after: DateTime<Utc>) -> Result<Opti
         .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_schedule_spec"))?;
     let next = schedule_spec::next_occurrence(spec, at).map_err(|error| RuntimeError::Protocol {
         status: StatusCode::UNPROCESSABLE_ENTITY,
-        response: json!({"message":format!("Schedule spec could not be evaluated ({}).", error.php_class()),
+        response: json!({"message":format!("The schedule can't be evaluated: {}.", error.describe()),
             "reason":"invalid_schedule_spec"}),
     })?;
     Ok(next.and_then(|(next, offset)| {

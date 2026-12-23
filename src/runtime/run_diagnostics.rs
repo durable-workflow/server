@@ -786,7 +786,7 @@ where
             };
             failures.push(compact(json!({"failure_id":failure_id,"source_kind":DB::optional_string(row,"source_kind")?,
                 "source_id":DB::optional_string(row,"source_id")?,"propagation_kind":DB::optional_string(row,"propagation_kind")?,
-                "failure_category":DB::optional_string(row,"failure_category")?,"exception_class":DB::optional_string(row,"exception_class")?,
+                "failure_category":DB::optional_string(row,"failure_category")?,"exception_class":super::failure_commands::recorded_class(DB::optional_string(row,"exception_class")?),
                 "message":DB::optional_string(row,"message")?,"non_retryable":DB::number(row,"non_retryable")? != 0,
                 "handled":DB::number(row,"handled")? != 0,"created_at":json_time(DB::optional_instant(row,"created_at")?),
                 "supporting_event":supporting})));

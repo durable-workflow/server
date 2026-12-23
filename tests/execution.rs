@@ -4863,19 +4863,19 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
         ["before_claim", "pending_timer", "leased_activity"].map(|phase| (command, phase))
     }) {
         // Published PHP runs both commands through one implementation.
-        let (closed, requested_event, terminal_event, exception) = if command == "cancel" {
+        let (closed, requested_event, terminal_event, failure_type) = if command == "cancel" {
             (
                 "cancelled",
                 "CancelRequested",
                 "WorkflowCancelled",
-                "Workflow\\V2\\Exceptions\\WorkflowCancelledException",
+                "workflow_cancelled",
             )
         } else {
             (
                 "terminated",
                 "TerminateRequested",
                 "WorkflowTerminated",
-                "Workflow\\V2\\Exceptions\\WorkflowTerminatedException",
+                "workflow_terminated",
             )
         };
         let database = TestDatabase::new().await;
@@ -4987,7 +4987,7 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
             accepted["command_id"]
         );
         assert_eq!(terminal["payload"]["reason"], "parity cancellation λ");
-        assert_eq!(terminal["payload"]["exception_class"], exception);
+        assert_eq!(terminal["payload"]["exception_type"], failure_type);
         assert_eq!(
             database
                 .terminal_failure_count(

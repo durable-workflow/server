@@ -232,7 +232,7 @@ async fn an_activity_that_fails_after_its_retries_fails_the_call_with_a_typed_fa
     let failed = &events[1]["payload"];
     assert_eq!((failed["sequence"].clone(), failed["status"].clone(), failed["outcome"].clone(), failed["exception_type"].clone(),
         failed["exception_class"].clone(), failed["message"].clone()),
-        (json!(1), json!("failed"), json!("handler_failed"), json!("card_declined"), json!("RuntimeException"),
+        (json!(1), json!("failed"), json!("handler_failed"), json!("card_declined"), Value::Null,
             json!("The card was declined.")), "{failed}");
     let surface = &failed["service_call"];
     assert_eq!((surface["service_error_type"].clone(), surface["caller_observed_error_type"].clone(),
@@ -263,7 +263,7 @@ async fn an_activity_timeout_fails_the_call_with_a_typed_failure() {
     assert_eq!(event_types(&events), [json!("ServiceCallStarted"), json!("ServiceCallFailed")], "{history}");
     let failed = &events[1]["payload"];
     assert_eq!((failed["outcome"].clone(), failed["exception_type"].clone(), failed["service_call"]["status"].clone()),
-        (json!("handler_failed"), json!("Workflow\\V2\\Exceptions\\ActivityTimeoutException"), json!("failed")), "{failed}");
+        (json!("handler_failed"), json!("activity_timed_out"), json!("failed")), "{failed}");
     assert!(failed["message"].as_str().is_some_and(|message| !message.is_empty()), "{failed}");
     assert_eq!(rows(&database, HOST_RUNS).await.iter().map(|(_, status)| status.clone()).collect::<Vec<_>>(), ["failed"]);
     runtime.close().await;
