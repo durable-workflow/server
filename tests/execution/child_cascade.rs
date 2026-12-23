@@ -118,6 +118,12 @@ async fn a_waiting_child_policy_cancels_the_child_before_the_parent_resumes() {
         (json!("cancelled"), json!("WorkflowCancelled")), "{resolution}");
     let cancelled = &events(&parent_history, "WorkflowCancelled")[0]["payload"];
     assert_eq!(cancelled["cancellation_cleanup"]["outcome"], "completed", "{cancelled}");
+    // Both runs, and what the parent hears of its child, say why.
+    for closed in [cancelled, &events(&child_history, "WorkflowCancelled")[0]["payload"]] {
+        assert_eq!((&closed["reason"], &closed["message"]), (&json!("cascade λ"), &json!("Workflow cancelled: cascade λ")), "{closed}");
+    }
+    let heard = &events(&parent_history, "ChildRunCancelled")[0]["payload"];
+    assert_eq!(heard["message"], "Workflow cancelled: cascade λ", "{heard}");
 
     // Published PHP's CancellationCascadeView in run debug: either run shows
     // the same root request, both runs and their relation.

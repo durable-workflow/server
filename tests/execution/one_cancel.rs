@@ -144,6 +144,51 @@ async fn a_run_says_when_its_cleanup_time_was_over() {
     database.remove().await;
 }
 
+// The caller's reason stays, however the cleanup ends.
+#[tokio::test]
+async fn a_cancelled_run_keeps_the_reason_of_the_caller() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app, "cleanup-worker", json!(["cooperative_cancellation"])).await;
+    for (workflow, asked, message) in [
+        ("with-reason", json!({"reason": "The customer changed their mind"}), "Workflow cancelled: The customer changed their mind"),
+        ("without-reason", json!({}), "Workflow cancelled."),
+    ] {
+        let run = waiting(&app, workflow).await;
+        let (status, body) = cancel(&app, workflow, asked.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let task = cooperative_poll(&app, "workflow").await;
+        let (status, delivered) = deliver(&app, &task, &body["cancellation_request"], 1, "timer").await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+        finish(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let last = history.as_array().unwrap().last().unwrap();
+        assert_eq!((&last["event_type"], &last["payload"]["closed_reason"], last["payload"].get("reason"), &last["payload"]["message"]),
+            (&json!("WorkflowCancelled"), &json!("cancelled"), asked.get("reason"), &json!(message)), "{last}");
+        assert_eq!(described(&app, workflow).await.get("stop_reason"), asked.get("reason"));
+    }
+    let run = waiting(&app, "too-slow").await;
+    let (status, body) = cancel(&app, "too-slow", json!({"reason": "Sold out", "cleanup_timeout_seconds": 30})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    end_cleanup_time(&app, &database, &body).await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let last = history.as_array().unwrap().last().unwrap();
+    assert_eq!((&last["payload"]["closed_reason"], &last["payload"]["reason"], &last["payload"]["message"]),
+        (&json!("cleanup_timed_out"), &json!("Sold out"), &json!("Workflow cancelled: Sold out (The time for the cleanup was over.)")), "{last}");
+    let closed = described(&app, "too-slow").await;
+    assert_eq!((&closed["closed_reason"], &closed["stop_reason"]), (&json!("cleanup_timed_out"), &json!("Sold out")), "{closed}");
+    // Terminate says it too, during a cleanup as well.
+    waiting(&app, "stopped").await;
+    assert_eq!(cancel(&app, "stopped", json!({"reason": "Sold out"})).await.0, StatusCode::ACCEPTED);
+    let (status, body) = request(&app, "POST", "/api/workflows/stopped/terminate", json!({"reason": "Takes too long"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let closed = described(&app, "stopped").await;
+    assert_eq!((&closed["status"], &closed["stop_reason"]), (&json!("terminated"), &json!("Takes too long")), "{closed}");
+    runtime.close().await;
+    database.remove().await;
+}
+
 // The request comes while a worker that can't take a cancellation has the
 // task, as one from before an upgrade. The next worker gets it.
 #[tokio::test]

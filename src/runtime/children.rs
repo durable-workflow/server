@@ -574,7 +574,11 @@ where
             return Ok(());
         }
         if links.is_empty() {
-            return Err(refuse(StatusCode::CONFLICT, "child_call_mismatch"));
+            // Retention removed the closed parent's details and its links with
+            // them. The child closes on its own.
+            let retained = Self::scalar("SELECT COUNT(*) FROM workflow_runs WHERE id=$1 AND details_pruned_at IS NULL")
+                .bind(original["parent_workflow_run_id"].as_str()).fetch_one(&mut **tx).await?;
+            return if retained == 0 { Ok(()) } else { Err(refuse(StatusCode::CONFLICT, "child_call_mismatch")) };
         }
         if links.len() != 1 {
             return Err(refuse(

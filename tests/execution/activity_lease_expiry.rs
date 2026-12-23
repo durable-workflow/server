@@ -101,7 +101,7 @@ async fn an_expired_activity_lease_without_retries_fails_the_activity_like_php()
     let app = router(database.open().await.unwrap());
     register(&app, "worker", json!(["echo"]), json!(["act"])).await;
     let non_retryable = json!({"max_attempts":3,"non_retryable_error_types":["activity_lease_expired"]});
-    for (workflow, policy, flag) in [("lease-once", Value::Null, false), ("lease-non-retryable", non_retryable, true)] {
+    for (workflow, policy, flag) in [("lease-once", json!({"max_attempts":1}), false), ("lease-non-retryable", non_retryable, true)] {
         let (started, task) = claimed(&app, workflow, policy).await;
         expire(&database, &task).await;
         let events = history_with(&app, &started, "ActivityFailed").await;
@@ -117,7 +117,7 @@ async fn an_expired_activity_lease_without_retries_fails_the_activity_like_php()
         let message = if flag {
             "The Server lost contact with the worker that ran activity act (attempt 1 of 3)."
         } else {
-            "The Server lost contact with the worker that ran activity act (attempt 1 of 1). Set a retry policy so that another worker can try again."
+            "The Server lost contact with the worker that ran activity act (attempt 1 of 1). The activity has only one attempt. Raise max_attempts in its retry policy so that another worker can try again."
         };
         assert_eq!(payload["message"], message);
         let run = started["run_id"].as_str().unwrap();
@@ -185,7 +185,7 @@ async fn fenced_deregistration_fails_an_activity_without_retries_like_php() {
     let (status, registered) = request(&app, "POST", "/api/worker/register", json!({"worker_id":"worker","task_queue":"test",
         "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":["act"]})).await;
     assert_eq!(status, StatusCode::CREATED, "{registered}");
-    let (started, _) = claimed(&app, "revoke-once", Value::Null).await;
+    let (started, _) = claimed(&app, "revoke-once", json!({"max_attempts":1})).await;
     let (status, body) = request(&app, "POST", "/api/worker/registrations/worker/deregister",
         json!({"registration_token": registered["registration_token"]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -199,6 +199,6 @@ async fn fenced_deregistration_fails_an_activity_without_retries_like_php() {
     );
     assert!(failed["lease_revoked_at"].is_string(), "{failed}");
     assert_eq!(failed["message"],
-        "The worker that ran activity act shut down or was deregistered before the activity finished (attempt 1 of 1). Set a retry policy so that another worker can try again.");
+        "The worker that ran activity act shut down or was deregistered before the activity finished (attempt 1 of 1). The activity has only one attempt. Raise max_attempts in its retry policy so that another worker can try again.");
     assert!(!events.iter().any(|event| event["event_type"] == "ActivityRetryScheduled"));
 }

@@ -1489,7 +1489,7 @@ impl Runtime {
             ("last_progress_at", &host["last_progress_at"]), ("compatibility", &host["compatibility"]),
             ("payload_codec", &host["payload_codec"]), ("schedule_to_start_deadline_at", &execution["schedule_deadline_at"]),
             ("schedule_to_close_deadline_at", &execution["schedule_to_close_deadline_at"]),
-            ("last_heartbeat_at", &execution["last_heartbeat_at"])] {
+            ("last_heartbeat_at", &execution["last_heartbeat_at"]), ("last_failure", &execution["last_failure"])] {
             view[key] = value.clone();
         }
         view["result"] = match execution["result"].as_str() {

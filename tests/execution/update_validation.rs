@@ -498,8 +498,7 @@ async fn closing_a_run_settles_its_open_validations() {
     let pending = send_update(&app, "cancelled-leased", "approve_me", update_body(2, Some("c1")));
     let task = poll_validation(&app, "closer", "q-close").await;
     let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
-    let (status, body) = request(&app, "POST", "/api/workflows/cancelled-leased/cancel", json!({"reason":"stop"})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    cancel_without_cleanup(&app, &database, "/api/workflows/cancelled-leased", "stop").await;
     let (status, closed) = tokio::time::timeout(Duration::from_secs(5), pending).await.expect("the caller wakes").unwrap();
     assert_closed_run_rejection(status, &closed);
     let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"closer","update_validation_attempt":1})).await;

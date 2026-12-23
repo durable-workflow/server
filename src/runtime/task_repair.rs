@@ -376,10 +376,17 @@ where
             let mut available = None;
             // `latestRetryScheduledEvent`: the retry that left this execution
             // pending carries its task's fields and availability.
-            for row in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityRetryScheduled' ORDER BY sequence DESC")
-                .bind(&run_id).fetch_all(&mut **tx).await?
-            {
-                let retry = DB::document_row(&row, "payload")?;
+            // After the tenth attempt the execution holds it, not history.
+            let options = DB::optional_document_row(&execution, "activity_options")?;
+            let mut retries: Vec<Value> = super::activity_attempts::late_retry(options.as_ref()).cloned().into_iter().collect();
+            if retries.is_empty() {
+                for row in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityRetryScheduled' ORDER BY sequence DESC")
+                    .bind(&run_id).fetch_all(&mut **tx).await?
+                {
+                    retries.push(DB::document_row(&row, "payload")?);
+                }
+            }
+            for retry in retries {
                 if retry["activity_execution_id"] != execution_id.as_str() {
                     continue;
                 }

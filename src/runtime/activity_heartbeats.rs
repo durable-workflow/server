@@ -163,8 +163,13 @@ where
             .bind(task_id)
             .fetch_all(&mut **tx)
             .await?;
-            if let [event] = events.as_slice() {
-                let payload = DB::document_row(event, "payload")?;
+            let options = DB::optional_document_row(&activity, "activity_options")?;
+            let payload = match events.as_slice() {
+                [event] => Some(DB::document_row(event, "payload")?),
+                [] => super::activity_attempts::late_retry(options.as_ref()).cloned(),
+                _ => None,
+            };
+            if let Some(payload) = payload {
                 let activity_id = DB::string(&activity, "id")?;
                 if payload["activity_execution_id"].as_str() == Some(activity_id.as_str())
                     && payload["activity_attempt_id"].as_str() == Some(attempt_id)

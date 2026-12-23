@@ -463,6 +463,8 @@ where
                 None => Value::Null,
             };
             let time = |field: &str| -> Result<Value> { Ok(json_time(DB::optional_instant(row, field)?)) };
+            let options = DB::optional_document_row(row, "activity_options")?.unwrap_or_default();
+            let last_failure = super::activity_attempts::last_failure(&options, &DB::string(row, "status")?);
             activities.push(compact(json!({"activity_execution_id":execution_id,
                 "activity_type":DB::optional_string(row,"activity_type")?,"activity_class":DB::optional_string(row,"activity_class")?,
                 "status":DB::optional_string(row,"status")?,"queue":trimmed(DB::optional_string(row,"queue")?).or(run_queue.clone()),
@@ -470,7 +472,28 @@ where
                 "current_attempt_id":DB::optional_string(row,"current_attempt_id")?,"started_at":time("started_at")?,
                 "last_heartbeat_at":time("last_heartbeat_at")?,"schedule_deadline_at":time("schedule_deadline_at")?,
                 "close_deadline_at":time("close_deadline_at")?,"schedule_to_close_deadline_at":time("schedule_to_close_deadline_at")?,
-                "heartbeat_deadline_at":time("heartbeat_deadline_at")?,"current_attempt":current_attempt})));
+                "heartbeat_deadline_at":time("heartbeat_deadline_at")?,"last_failure":last_failure,"current_attempt":current_attempt})));
+        }
+        Ok(activities)
+    }
+
+    /// The open activities whose last attempt failed, longest-running first.
+    pub(super) async fn failing_activities(&self, tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<Value>> {
+        let rows = Self::query("SELECT id,activity_type,status,attempt_count,retry_policy,activity_options FROM activity_executions WHERE workflow_run_id=$1 AND status IN ('pending','running') AND attempt_count>0 ORDER BY attempt_count DESC,sequence,id LIMIT 25")
+            .bind(run_id).fetch_all(&mut **tx).await?;
+        let mut activities = Vec::new();
+        for row in &rows {
+            let status = DB::string(row, "status")?;
+            let options = DB::optional_document_row(row, "activity_options")?.unwrap_or_default();
+            let last_failure = super::activity_attempts::last_failure(&options, &status);
+            if last_failure.is_null() {
+                continue;
+            }
+            let policy = DB::optional_document_row(row, "retry_policy")?.unwrap_or_default();
+            activities.push(json!({"activity_execution_id":DB::string(row,"id")?,
+                "activity_type":DB::optional_string(row,"activity_type")?,"status":status,
+                "attempt_count":DB::optional_number(row,"attempt_count")?.unwrap_or(0),
+                "max_attempts":super::activity_attempts::max_attempts(&policy),"last_failure":last_failure}));
         }
         Ok(activities)
     }

@@ -55,7 +55,7 @@ async fn redrive_preserves_tracked_history_and_its_staged_worker_routing() {
         assert_eq!(receipt["recorded"], true, "{receipt}");
         receipt
     };
-    let schedule = |name: &str| json!([{"type":"schedule_activity","activity_type":name,"arguments":envelope(Payload::Array(vec![]))}]);
+    let schedule = |name: &str| json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":name,"arguments":envelope(Payload::Array(vec![]))}]);
     let fail_activity = async || {
         let task = poll(&app, "worker", "activity").await;
         assert_eq!(task["activity_type"], "b");
@@ -172,7 +172,7 @@ async fn redrive_reuses_fired_timer_identity_and_original_clock_without_timer_wo
     }
     heartbeat(&app).await;
     let task = poll(&app, "worker", "workflow").await;
-    assert_eq!(finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b",
+    assert_eq!(finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b",
         "arguments":envelope(Payload::Array(vec![]))}])).await.0, StatusCode::OK);
     fail_redrive_activity(&app, 3).await;
     // Consumed clocks use full event precision; the initial anchor uses the
@@ -253,7 +253,7 @@ async fn redrive_reuses_fired_timer_identity_and_original_clock_without_timer_wo
         let task = poll(&app, "worker", "workflow").await;
         assert_eq!(task["run_id"], accepted["run_id"]);
         assert_eq!(clock(&task["replay_clock"]["started_at"]), original_start);
-        assert_eq!(finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b",
+        assert_eq!(finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b",
             "arguments":envelope(Payload::Array(vec![]))}])).await.0, StatusCode::OK);
         previous_timer = fired["timer_id"].clone();
         predecessor = run.to_owned();
@@ -335,7 +335,7 @@ async fn redrive_resumes_a_failed_run_at_its_failed_activity_like_php() {
     // The worker replays the reused step and reschedules only the failed one.
     let task = poll(&app, "worker", "workflow").await;
     assert_eq!(task["run_id"], json!(run), "{task}");
-    let resumed = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
+    let resumed = finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
     assert_eq!(resumed.0, StatusCode::OK, "{}", resumed.1);
     let activity = poll(&app, "worker", "activity").await;
     assert_eq!(activity["activity_type"], "b", "{activity}");
@@ -365,10 +365,9 @@ async fn redrive_resumes_a_failed_run_at_its_failed_activity_like_php() {
 }
 
 // A redriven run closes as any other run. Its `redrive` link names the
-// failed run it came from, and PHP's close follows only `child_workflow`
-// links (`WorkflowStub::attemptCancel`, `attemptTerminate`).
+// failed run it came from, and a close follows only `child_workflow` links.
 #[tokio::test]
-async fn a_redriven_run_cancels_and_terminates_like_php() {
+async fn a_redriven_run_cancels_and_terminates_like_any_other() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -381,9 +380,15 @@ async fn a_redriven_run_cancels_and_terminates_like_php() {
         let path = format!("/api/workflows/{workflow}/runs/{}/redrive", source["run_id"].as_str().unwrap());
         let (status, redriven) = request(&app, "POST", &path, json!({})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{redriven}");
-        let (status, closed) = request(&app, "POST", &format!("/api/workflows/{workflow}/{command}"),
-            json!({"reason":"redriven run"})).await;
-        assert_eq!(status, StatusCode::OK, "{command}: {closed}");
+        let path = format!("/api/workflows/{workflow}");
+        if command == "cancel" {
+            // No worker has taken the redriven run, but the run before it did
+            // something that may need cleaning up.
+            cancel_without_cleanup(&app, &database, &path, "redriven run").await;
+        } else {
+            let (status, closed) = request(&app, "POST", &format!("{path}/terminate"), json!({"reason":"redriven run"})).await;
+            assert_eq!(status, StatusCode::OK, "{closed}");
+        }
         let (_, described) = request(&app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await;
         assert_eq!((described["run_id"].clone(), described["status"].clone()),
             (redriven["run_id"].clone(), json!(if command == "cancel" { "cancelled" } else { "terminated" })), "{described}");
@@ -409,7 +414,7 @@ pub(super) async fn failed_with(app: &Router, workflow: &str, start: Value, extr
     assert_eq!(status, StatusCode::OK, "{body}");
     complete_activity(app, &poll(app, "worker", "activity").await).await;
     let task = poll(app, "worker", "workflow").await;
-    finish_task(app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
+    finish_task(app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
     let activity = poll(app, "worker", "activity").await;
     let path = format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap());
     let failed = request(app, "POST", &path, json!({"lease_owner":activity["lease_owner"],
@@ -568,7 +573,7 @@ async fn redrive_reuses_side_effects_and_version_markers_at_their_recorded_time(
     assert_eq!(task["run_id"], json!(run), "{task}");
     let replayed: Vec<&str> = task["history_events"].as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap()).collect();
     assert_eq!(replayed, ["StartAccepted", "WorkflowStarted", "SideEffectRecorded", "VersionMarkerRecorded", "ActivityCompleted"]);
-    let resumed = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
+    let resumed = finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
     assert_eq!(resumed.0, StatusCode::OK, "{}", resumed.1);
     let activity = poll(&app, "worker", "activity").await;
     assert_eq!(activity["activity_type"], "b", "{activity}");
@@ -666,7 +671,7 @@ async fn redrive_reuses_retried_activities_like_core() {
     let first = retried_attempt(&app, &database).await;
     complete_activity(&app, &first).await;
     let task = poll(&app, "worker", "workflow").await;
-    let scheduled = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b",
+    let scheduled = finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b",
         "arguments":envelope(Payload::Array(vec![])),"retry_policy":retry}])).await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     fail_activity(&app, &poll(&app, "worker", "activity").await).await;
@@ -688,7 +693,7 @@ async fn redrive_reuses_retried_activities_like_core() {
         (json!(1), first["activity_execution_id"].clone()), "{history}");
     let task = poll(&app, "worker", "workflow").await;
     assert_eq!(task["run_id"], run, "{task}");
-    let resumed = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
+    let resumed = finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
     assert_eq!(resumed.0, StatusCode::OK, "{}", resumed.1);
     complete_activity(&app, &poll(&app, "worker", "activity").await).await;
     let task = poll(&app, "worker", "workflow").await;
@@ -724,7 +729,7 @@ async fn redrive_reports_reused_updates_as_not_service_qualified() {
     assert_eq!(applied.0, StatusCode::OK, "{}", applied.1);
     complete_activity(&app, &poll(&app, "worker", "activity").await).await;
     let task = poll(&app, "worker", "workflow").await;
-    let scheduled = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
+    let scheduled = finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     let activity = poll(&app, "worker", "activity").await;
     fail_activity(&app, &activity).await;
@@ -764,7 +769,7 @@ async fn redrive_accepts_a_run_that_adopted_a_duplicate_start() {
     assert_eq!((adopted["outcome"].clone(), adopted["run_id"].clone()), (json!("returned_existing_active"), started["run_id"].clone()), "{adopted}");
     complete_activity(&app, &poll(&app, "worker", "activity").await).await;
     let task = poll(&app, "worker", "workflow").await;
-    finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
+    finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
     let activity = poll(&app, "worker", "activity").await;
     fail_activity(&app, &activity).await;
     fail_workflow_at(&app, 2, &activity).await;

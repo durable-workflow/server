@@ -84,7 +84,7 @@ async fn renewal_extends_only_the_live_lease() {
     assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, history_before,
         "renewal adds no history");
 
-    // Like PHP, a 1.19 request and an unruled field are accepted.
+    // A field without a rule is accepted.
     assert_eq!(request(&app, "POST", &path(&activity, "renew-lease"), own(&activity)).await.0, StatusCode::OK);
     let mut extra = own(&activity);
     extra["message"] = json!("progress");

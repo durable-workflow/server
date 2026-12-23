@@ -19,7 +19,8 @@ async fn claim(app: &Router, run: &Value) -> Value {
     task
 }
 
-async fn cancel(app: &Router, workflow: &str) -> Value {
+async fn cancel(app: &Router, database: &TestDatabase, workflow: &str) -> Value {
+    picked_up(database).await;
     let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"stop","cleanup_timeout_seconds":300})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
@@ -93,7 +94,7 @@ async fn a_step_before_the_first_wait_is_recorded_and_the_cancellation_delivered
                 finish_clean(&app).await;
                 next = 2;
             }
-            let request_id = cancel(&app, &workflow).await;
+            let request_id = cancel(&app, &database, &workflow).await;
             completes(&app, &claim(&app, &run).await, json!([step])).await;
             // The next task still carries the request, for the wait.
             let task = claim(&app, &run).await;
@@ -137,7 +138,7 @@ async fn a_scope_opened_after_the_request_takes_it_and_delivers_inside() {
     let app = router(runtime.clone());
     worker(&app).await;
     let run = start(&app, "scope-after-request").await["run_id"].clone();
-    let request_id = cancel(&app, "scope-after-request").await;
+    let request_id = cancel(&app, &database, "scope-after-request").await;
     let task = claim(&app, &run).await;
     let outer = opens(&app, &task, 1, "root", false).await;
     assert_eq!(opens(&app, &task, 1, "root", false).await, outer, "a retry returns the recorded scope");
@@ -211,9 +212,9 @@ async fn a_condition_that_is_already_true_is_recorded_beside_a_cancellation() {
         let run = start(&app, &workflow).await["run_id"].clone();
         let (request_id, mut task) = if way == "during the claim" {
             let task = claim(&app, &run).await;
-            (cancel(&app, &workflow).await, task)
+            (cancel(&app, &database, &workflow).await, task)
         } else {
-            (cancel(&app, &workflow).await, claim(&app, &run).await)
+            (cancel(&app, &database, &workflow).await, claim(&app, &run).await)
         };
         let mut next = 1;
         let mut first = limited.clone();
@@ -304,7 +305,7 @@ async fn a_task_that_ends_in_a_refused_step_is_delivered_again_with_the_cancella
             let workflow = format!("during-{name}-{with_steps}");
             let run = start(&app, &workflow).await["run_id"].clone();
             let stale = claim(&app, &run).await;
-            let request_id = cancel(&app, &workflow).await;
+            let request_id = cancel(&app, &database, &workflow).await;
             let recorded = run_history(&app, &json!(workflow), &run).await;
             let mut commands = if with_steps { before.to_vec() } else { vec![] };
             commands.extend(ending.as_array().unwrap().iter().cloned());
@@ -381,7 +382,7 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
                 before = 1;
             }
             let stale = claim(&app, &run).await;
-            let request_id = cancel(&app, &workflow).await;
+            let request_id = cancel(&app, &database, &workflow).await;
             let mut commands = vec![effect.clone(), local(&format!("{workflow}-1")), failed(&format!("{workflow}-2")),
                 local(&format!("{workflow}-3")), effect.clone()];
             commands.extend(ending.as_array().unwrap().iter().cloned());
@@ -447,7 +448,7 @@ async fn a_worker_that_repeats_a_refused_step_ends_its_claim_once() {
         let workflow = format!("repeats-{name}");
         let run = start(&app, &workflow).await["run_id"].clone();
         let task = claim(&app, &run).await;
-        cancel(&app, &workflow).await;
+        cancel(&app, &database, &workflow).await;
         claim_is_over(&task, &call(&app, &task, "complete", json!({"commands":ending})).await, reason);
         let task = claim(&app, &run).await;
         for _ in 0..20 {
@@ -475,7 +476,7 @@ async fn a_task_that_ends_in_a_wait_inside_a_scope_is_delivered_again_with_the_c
     let run = start(&app, "during-scope").await["run_id"].clone();
     let task = claim(&app, &run).await;
     let scope = opens(&app, &task, 1, "root", false).await;
-    let request_id = cancel(&app, "during-scope").await;
+    let request_id = cancel(&app, &database, "during-scope").await;
     let mut wait = condition();
     wait["cancellation_scope_id"] = json!(scope);
     claim_is_over(&task, &call(&app, &task, "complete", json!({"commands":[wait]})).await, "cancellation_cleanup_command_not_available");
@@ -551,7 +552,7 @@ async fn a_step_checkpointed_before_a_scope_does_not_block_the_cancellation() {
                 finish_clean(&app).await;
                 next = 2;
             }
-            cancel(&app, &workflow).await;
+            cancel(&app, &database, &workflow).await;
             let task = claim(&app, &run).await;
             let first = checkpoints(&app, &task, "c", next, &json!([step])).await;
             assert_eq!((&first["duplicate"], &first["next_sequence"]), (&json!(false), &json!(next + 1)), "{workflow}: {first}");
@@ -582,11 +583,11 @@ async fn a_checkpointed_step_is_applied_once_when_the_completion_is_refused() {
         let run = start(&app, &workflow).await["run_id"].clone();
         let stale = claim(&app, &run).await;
         if requested_first {
-            cancel(&app, &workflow).await;
+            cancel(&app, &database, &workflow).await;
         }
         checkpoints(&app, &stale, "c", 1, &json!([effect()])).await;
         if !requested_first {
-            cancel(&app, &workflow).await;
+            cancel(&app, &database, &workflow).await;
         }
         let scope = opens(&app, &stale, 2, "root", false).await;
         let signal = json!({"type":"open_signal_wait","signal_name":"go","cancellation_scope_id":scope});

@@ -36,7 +36,7 @@ run is cancelled, an activity whose cancellation policy is abandon keeps its
 lease, may still heartbeat and settle, and stays pollable if unclaimed
 (`abandoned_activity_allowed`). The exception needs a cooperative
 cancellation: the Server grants it only when the run's cancellation request
-was recorded and delivered, so a direct cancel spares nothing.
+was recorded and delivered, so a cancel that closes the run before that spares nothing.
 -/
 
 namespace DurableWorkflow.Lease

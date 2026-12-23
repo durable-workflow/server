@@ -2,8 +2,6 @@ use super::*;
 use std::time::Duration;
 
 async fn call(app: &Router, namespace: &str, path: &str, body: Value) -> (StatusCode, Value) {
-    // The default namespace deliberately uses 1.19: this capability has no
-    // protocol floor. Named namespaces independently exercise 1.20.
     let (status, _, response) = admission::admission_http(
         app,
         "POST",
@@ -11,11 +9,7 @@ async fn call(app: &Router, namespace: &str, path: &str, body: Value) -> (Status
         path.starts_with("/api/worker/"),
         Some("test-token"),
         Some(if path.starts_with("/api/worker/") {
-            if namespace == "default" {
-                "1.20"
-            } else {
-                "1.20"
-            }
+            "1.20"
         } else {
             "2"
         }),

@@ -376,8 +376,8 @@ async fn a_refused_result_is_the_stop_that_a_run_cancellation_waits_for() {
 
 // An explicit `abandon` is admitted with a finite schedule_to_close_timeout
 // (Server #971), and refused without one, as Core's normalizer refuses it.
-// An explicit policy on protocol 1.19, or from a claim without the
-// cooperative capability, is refused before anything else.
+// An explicit policy from a claim without the cooperative capability is
+// refused before anything else.
 #[tokio::test]
 async fn an_explicit_abandon_needs_a_deadline_and_a_cooperative_claim() {
     let database = TestDatabase::new().await;

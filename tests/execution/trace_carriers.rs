@@ -166,6 +166,10 @@ async fn caller_trace_context_is_ignored_where_php_admits_it_and_nowhere_else() 
         json!({"reason":"again"}),
     )
     .await;
+    for workflow in ["trace-plain", "trace-carried"] {
+        let (_, run) = request(&app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await;
+        end_cleanup_time(&app, &database, &run).await;
+    }
 
     let plain = visible(&app, "trace-plain").await;
     let carried = visible(&app, "trace-carried").await;

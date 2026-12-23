@@ -262,9 +262,11 @@ async function openUpdate(updateId: string): Promise<void> {
         </p>
 
         <p v-if="describe.error" class="notice notice--bad" role="status"><strong>{{ describe.error }}</strong></p>
+        <p v-if="describe.stop_reason" class="notice notice--info" role="status"><strong>Reason:</strong> {{ describe.stop_reason }}</p>
 
         <StepsPanel
           :events="events"
+          :waits="waits?.waits"
           :loaded="historyLoaded"
           :loading="historyLoading"
           :error="historyError"

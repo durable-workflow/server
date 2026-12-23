@@ -361,7 +361,7 @@ async fn run_observation_conditions_projection_failure_rolls_back_open_and_appli
 }
 
 #[tokio::test]
-async fn run_observation_conditions_cancellation_closes_the_persisted_wait() {
+async fn run_observation_conditions_termination_closes_the_persisted_wait() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -389,8 +389,8 @@ async fn run_observation_conditions_cancellation_closes_the_persisted_wait() {
         (&rows[0].1, &rows[0].2, &rows[0].3),
         (
             &"cancelled".into(),
-            &"cancelled".into(),
-            &"Condition wait ended when the run was cancelled.".into()
+            &"terminated".into(),
+            &"Condition wait ended when the run was terminated.".into()
         )
     );
     assert_eq!(

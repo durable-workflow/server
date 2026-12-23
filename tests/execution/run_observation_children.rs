@@ -108,17 +108,8 @@ async fn run_observation_children_preserve_identity_through_cold_completion_and_
         );
         assert_eq!(observe(&app_b, &run).await["current_waits"]["waits"], wait);
         let resolved = if cancelled {
-            request(
-                &app_a,
-                "POST",
-                &format!(
-                    "/api/workflows/{}/runs/{}/cancel",
-                    child["workflow_id"].as_str().unwrap(),
-                    child["run_id"].as_str().unwrap()
-                ),
-                json!({"reason":"child observation cancellation λ"}),
-            )
-            .await
+            let path = format!("/api/workflows/{}", child["workflow_id"].as_str().unwrap());
+            (StatusCode::OK, cancel_without_cleanup(&app_a, &database, &path, "child observation cancellation λ").await)
         } else {
             finish_task(&app_a, &child, completed()).await
         };
@@ -258,18 +249,8 @@ async fn run_observation_children_sequential_outcomes_keep_published_precedence(
         );
         let child = poll(&app, "child-observer", "workflow").await;
         if cancelled {
-            let result = request(
-                &app,
-                "POST",
-                &format!(
-                    "/api/workflows/{}/runs/{}/cancel",
-                    child["workflow_id"].as_str().unwrap(),
-                    child["run_id"].as_str().unwrap()
-                ),
-                json!({"reason":"first child cancelled"}),
-            )
-            .await;
-            assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+            let path = format!("/api/workflows/{}", child["workflow_id"].as_str().unwrap());
+            cancel_without_cleanup(&app, &database, &path, "first child cancelled").await;
         } else {
             assert_eq!(
                 finish_task(&app, &child, completed()).await.0,

@@ -85,6 +85,8 @@ mod search_attribute_upserts;
 #[path = "execution/storage_test.rs"]
 mod storage_test;
 
+#[path = "execution/default_retries.rs"]
+mod default_retries;
 #[path = "execution/named_timers.rs"]
 mod named_timers;
 
@@ -2420,7 +2422,9 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
         let (verb, requested, closed, resolved, label) = if terminate {
             ("terminate", "TerminateRequested", "WorkflowTerminated", "ChildRunTerminated", "termination")
         } else {
-            ("cancel", "CancelRequested", "WorkflowCancelled", "ChildRunCancelled", "cancellation")
+            // A child that no worker has taken closes at once. The other one is asked.
+            let requested = if pending_timer { "CooperativeCancellationRequested" } else { "CancelRequested" };
+            ("cancel", requested, "WorkflowCancelled", "ChildRunCancelled", "cancellation")
         };
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
@@ -2477,6 +2481,7 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
             child_id.as_str().unwrap(),
             child_run.as_str().unwrap()
         );
+        let asked = pending_timer && !terminate;
         let accepted = request(
             &app,
             "POST",
@@ -2484,7 +2489,10 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
             json!({"reason":format!("direct child {label} λ")}),
         )
         .await;
-        assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
+        assert_eq!(accepted.0, if asked { StatusCode::ACCEPTED } else { StatusCode::OK }, "{}", accepted.1);
+        if asked {
+            end_cleanup_time(&app, &database, &accepted.1).await;
+        }
         let child_history = run_history(&app, &child_id, &child_run).await;
         assert_eq!(
             child_history
@@ -2515,6 +2523,8 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
             database.cancellation_failure_message(failure).await,
             if terminate {
                 "Workflow terminated: direct child termination λ"
+            } else if asked {
+                "Workflow cancelled: direct child cancellation λ (The time for the cleanup was over.)"
             } else {
                 "Workflow cancelled: direct child cancellation λ"
             }
@@ -2556,9 +2566,12 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
             json!({"reason":"replacement reason"}),
         )
         .await;
-        assert_eq!(duplicate.0, StatusCode::CONFLICT);
-        assert_eq!(duplicate.1["rejection_reason"], "run_not_active");
-        assert_eq!(duplicate.1["outcome"], "rejected_not_active");
+        if asked {
+            assert_eq!((duplicate.0, &duplicate.1["duplicate"]), (StatusCode::OK, &json!(true)), "{}", duplicate.1);
+            assert_eq!(duplicate.1["cancellation_request"]["request_id"], accepted.1["cancellation_request"]["request_id"]);
+        } else {
+            assert_eq!((duplicate.0, &duplicate.1["reason"]), (StatusCode::CONFLICT, &json!("run_not_active")), "{}", duplicate.1);
+        }
         assert_eq!(
             run_history(&fresh_app, &child_id, &child_run).await,
             child_history
@@ -2614,7 +2627,7 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
         );
         assert_eq!(
             database.cancellation_failure_message(failure).await,
-            format!("Workflow {closed_as}: direct child {label} λ", closed_as = if terminate { "terminated" } else { "cancelled" })
+            terminal["payload"]["message"]
         );
         fresh.close().await;
         database.remove().await;
@@ -4024,6 +4037,7 @@ async fn cooperative_root_request_preserves_original_context_across_duplicates_a
     let app_a = router(runtime_a.clone());
     let app_b = router(runtime_b.clone());
     let started = start(&app_a, "cooperative-root").await;
+    picked_up(&database).await;
     let workflow = json!("cooperative-root");
     let run = started["run_id"].clone();
     let path = format!(
@@ -4124,51 +4138,18 @@ async fn cooperative_root_request_preserves_original_context_across_duplicates_a
 }
 
 #[tokio::test]
-async fn cooperative_root_request_requires_original_capable_claim_not_later_fleet_registration() {
-    for original_capable in [false, true] {
+async fn a_cancel_is_accepted_whatever_worker_holds_the_run() {
+    for capabilities in [json!([]), json!(["cooperative_cancellation"])] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
-        let registration = json!({"worker_id":"cooperative-owner","task_queue":"test","runtime":"php",
-            "supported_workflow_types":["echo"],"supported_activity_types":[],
-            "capabilities":if original_capable {json!(["cooperative_cancellation"])} else {json!([])}});
-        assert_eq!(
-            request_protocol(&app, "POST", "/api/worker/register", registration.clone(), "1.20")
-                .await
-                .0,
-            StatusCode::CREATED
-        );
+        let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"owner","task_queue":"test","runtime":"php",
+            "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":capabilities}), "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
         let started = start(&app, "immutable-claim").await;
-        let workflow = json!("immutable-claim");
-        let task = request_protocol(
-            &app,
-            "POST",
-            "/api/worker/workflow-tasks/poll",
-            json!({
-            "worker_id":"cooperative-owner","task_queue":"test","timeout_seconds":0}),
-            "1.20",
-        )
-        .await;
-        assert_eq!(task.0, StatusCode::OK, "{}", task.1);
-        let task = &task.1["task"];
-        assert!(!task.is_null());
-        let prefix = run_history(&app, &workflow, &started["run_id"]).await;
-        let mut replacement = registration;
-        // Another worker's capability announcement cannot rewrite the active
-        // original claim's persisted proof. Re-registering the owner itself
-        // releases that lease, which is a different lifecycle boundary.
-        replacement["worker_id"] = json!("cooperative-new-worker");
-        replacement["capabilities"] = if !original_capable {
-            json!(["cooperative_cancellation"])
-        } else {
-            json!([])
-        };
-        assert_eq!(
-            request_protocol(&app, "POST", "/api/worker/register", replacement, "1.20")
-                .await
-                .0,
-            StatusCode::CREATED
-        );
+        let (status, claimed) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":"owner","task_queue":"test","timeout_seconds":0}), "1.20").await;
+        assert_eq!((status, &claimed["task"]["run_id"]), (StatusCode::OK, &started["run_id"]), "{claimed}");
         let requested = request(
             &app,
             "POST",
@@ -4179,25 +4160,8 @@ async fn cooperative_root_request_requires_original_capable_claim_not_later_flee
             json!({"reason":"original","cleanup_timeout_seconds":30}),
         )
         .await;
-        if !original_capable {
-            assert_eq!(requested.0, StatusCode::CONFLICT, "{}", requested.1);
-            assert_eq!(
-                requested.1["reason"],
-                "active_claim_cancellation_not_supported"
-            );
-            assert_eq!(requested.1["task_id"], task["task_id"]);
-            assert_eq!(
-                requested.1["workflow_task_attempt"],
-                task["workflow_task_attempt"]
-            );
-            assert_eq!(
-                run_history(&app, &workflow, &started["run_id"]).await,
-                prefix
-            );
-        } else {
-            assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
-            assert_eq!(requested.1["run_status"], "pending");
-        }
+        assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
+        assert_eq!(requested.1["run_status"], "pending");
         runtime.close().await;
         database.remove().await;
     }
@@ -4209,6 +4173,7 @@ async fn cooperative_requested_root_requires_capable_poll() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     let started = start(&app, "requested-root").await;
+    picked_up(&database).await;
     let path = format!(
         "/api/workflows/requested-root/runs/{}/cancel",
         started["run_id"].as_str().unwrap()
@@ -4287,6 +4252,7 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
     let app_a = router(a.clone());
     let app_b = router(b.clone());
     let started = start(&app_a, "concurrent-root").await;
+    picked_up(&database).await;
     let workflow = json!("concurrent-root");
     let run = &started["run_id"];
     let path = format!(
@@ -4357,6 +4323,35 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
     a.close().await;
     b.close().await;
     database.remove().await;
+}
+
+/// Marks every workflow task as one that a worker had once, so that its run may
+/// have something to clean up.
+async fn picked_up(database: &TestDatabase) {
+    database.execute("UPDATE workflow_tasks SET leased_at=created_at WHERE task_type='workflow' AND leased_at IS NULL").await;
+}
+
+/// Cancels a run that a worker has taken up, and ends its cleanup time before
+/// the workflow hears of it. `path` names the workflow, or one run of it.
+async fn cancel_without_cleanup(app: &Router, database: &TestDatabase, path: &str, reason: &str) -> Value {
+    let (status, accepted) = request(app, "POST", &format!("{path}/cancel"), json!({"reason": reason})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    end_cleanup_time(app, database, &accepted).await;
+    accepted
+}
+
+/// Ends the cleanup time of an accepted cancel and waits until its run is closed.
+async fn end_cleanup_time(app: &Router, database: &TestDatabase, accepted: &Value) {
+    let run = accepted["run_id"].as_str().unwrap();
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET cancellation_deadline_at='2000-01-01 00:00:00' WHERE id='{run}'"))).await;
+    let path = format!("/api/workflows/{}/runs/{run}", accepted["workflow_id"].as_str().unwrap());
+    for _ in 0..400 {
+        if request(app, "GET", &path, Value::Null).await.1["status"] == "cancelled" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the cleanup time is over and {run} is still open");
 }
 
 async fn cooperative_poll(app: &Router, kind: &str) -> Value {
@@ -4484,7 +4479,7 @@ async fn cancellation_received_during_a_claim_resumes_after_the_ordinary_prefix_
 #[tokio::test]
 async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtime_pools() {
     for (phase, expired) in [
-        ("before_claim", false),
+        ("lost_claim", false),
         ("pending_timer", false),
         ("pending_timer", true),
     ] {
@@ -4497,6 +4492,9 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
             "task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
             "supported_activity_types":["echo-activity"],"capabilities":["cooperative_cancellation"]}),"1.20").await.0,StatusCode::CREATED);
         let started = start(&app_a, "cleanup-root").await;
+        if phase == "lost_claim" {
+            picked_up(&database).await;
+        }
         let workflow = json!("cleanup-root");
         let run = started["run_id"].clone();
         if phase == "pending_timer" {
@@ -4778,7 +4776,7 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
             (_, true) => {
                 include_str!("Fixtures/Execution/cooperative-cleanup-deadline.json")
             }
-            ("before_claim", _) => include_str!(
+            ("lost_claim", _) => include_str!(
                 "Fixtures/Execution/cooperative-before-claim-cleanup.json"
             ),
             _ => include_str!(
@@ -4870,10 +4868,8 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
 
 #[tokio::test]
 async fn immediate_cancellation_and_termination_close_original_work_once_and_survive_fresh_pools() {
-    for (command, phase) in ["cancel", "terminate"].into_iter().flat_map(|command| {
-        ["before_claim", "pending_timer", "leased_activity"].map(|phase| (command, phase))
-    }) {
-        // Published PHP runs both commands through one implementation.
+    // Cancel closes only a run that no worker has taken. Terminate closes any.
+    for (command, phase) in [("cancel", "before_claim"), ("terminate", "before_claim"), ("terminate", "pending_timer"), ("terminate", "leased_activity")] {
         let (closed, requested_event, terminal_event, failure_type) = if command == "cancel" {
             (
                 "cancelled",
@@ -4938,10 +4934,18 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
             json!({"reason":"replacement"}),
         )
         .await;
-        assert_eq!(wrong_run.0, StatusCode::CONFLICT);
-        assert_eq!(wrong_run.1["reason"], "historical_run_command_rejected");
-        let invalid_reason =
-            request(&app_b, "POST", &path, json!({"reason":"λ".repeat(1001)})).await;
+        if command == "cancel" {
+            assert_eq!((wrong_run.0, &wrong_run.1["reason"]), (StatusCode::NOT_FOUND, &json!("run_not_found")), "{}", wrong_run.1);
+        } else {
+            assert_eq!(wrong_run.0, StatusCode::CONFLICT);
+            assert_eq!(wrong_run.1["reason"], "historical_run_command_rejected");
+        }
+        let too_long = json!({"reason":"λ".repeat(1001)});
+        let invalid_reason = if command == "cancel" {
+            request_refused(&app_b, "POST", &path, too_long, "reason too long").await
+        } else {
+            request(&app_b, "POST", &path, too_long).await
+        };
         assert_eq!(invalid_reason.0, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(run_history(&app_b, &workflow, &run).await, prefix);
         // Published HTTP normalizes the reason before validation. Embedded
@@ -4991,12 +4995,11 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
         );
         assert_eq!(
             requested["payload"]["workflow_command_id"],
-            accepted["command_id"]
+            terminal["payload"]["workflow_command_id"]
         );
-        assert_eq!(
-            terminal["payload"]["workflow_command_id"],
-            accepted["command_id"]
-        );
+        if command == "terminate" {
+            assert_eq!(terminal["payload"]["workflow_command_id"], accepted["command_id"]);
+        }
         assert_eq!(terminal["payload"]["reason"], "parity cancellation λ");
         assert_eq!(terminal["payload"]["exception_type"], failure_type);
         assert_eq!(
@@ -5063,8 +5066,7 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
         )
         .await;
         assert_eq!(repeated.0, StatusCode::CONFLICT, "{}", repeated.1);
-        assert_eq!(repeated.1["rejection_reason"], "run_not_active");
-        assert_ne!(repeated.1["command_id"], accepted["command_id"]);
+        assert_eq!(repeated.1["reason"], "run_not_active");
         let description = request(
             &app_c,
             "GET",
@@ -5573,7 +5575,7 @@ async fn terminal_activity_failures_resume_once_and_preserve_original_failure() 
             true,
             true,
         ),
-        (Value::Null, 1, false, false),
+        (json!({"max_attempts":1}), 1, false, false),
     ] {
         let database = TestDatabase::new().await;
         let node_a = database.open().await.unwrap();

@@ -251,7 +251,7 @@ async fn concurrent_activity_lease_storm_settles_at_most_once() {
                         "round {round} {label} MUST NOT succeed: {status} {ans}"
                     );
                 }
-                "close_run" if status.is_success() => run_closed = true,
+                "close_run" if status.is_success() && ans["outcome"] != "cancellation_requested" => run_closed = true,
                 _ => {}
             }
         }

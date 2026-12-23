@@ -4027,7 +4027,6 @@ fn catalog_admin_route(path: &str) -> bool {
         )
 }
 
-type CatalogQuery = Query<Vec<(String, String)>>;
 type Created = Result<(StatusCode, Json<Value>)>;
 
 /// `GET /api/service-endpoints`.

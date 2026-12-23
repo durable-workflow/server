@@ -261,16 +261,16 @@ async fn failed_cancelled_and_terminated_members_wake_immediately_without_reopen
         );
         let first = child_poll(&app).await;
         let second = child_poll(&app).await;
-        let closed = if close == "fail" {
+        let path = format!("/api/workflows/{}", first["workflow_id"].as_str().unwrap());
+        let closed = if close == "cancel" {
+            (StatusCode::OK, cancel_without_cleanup(&app, &database, &path, "child closed λ").await)
+        } else if close == "fail" {
             finish_task(&app, &first, json!([{"type":"fail_workflow","message":"child failed λ","exception_type":"Boom","exception_class":"Boom"}])).await
         } else {
             request(
                 &app,
                 "POST",
-                &format!(
-                    "/api/workflows/{}/{close}",
-                    first["workflow_id"].as_str().unwrap()
-                ),
+                &format!("{path}/{close}"),
                 json!({"reason":"child closed λ"}),
             )
             .await

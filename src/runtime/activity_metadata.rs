@@ -301,6 +301,9 @@ fn event_activity(event: &Value) -> Option<Value> {
     if array(&nested["retry_policy"]) {
         snapshot["retry_policy"] = nested["retry_policy"].clone();
     }
+    if payload["last_failure"].is_object() {
+        snapshot["last_failure"] = payload["last_failure"].clone();
+    }
     let nested_path = path(nested);
     if !nested_path.is_empty() {
         snapshot["parallel_group_path"] = json!(nested_path);
@@ -710,9 +713,10 @@ pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
     }
     let null = Value::Null;
     let mut activities = Vec::new();
-    for (id, state) in states {
+    for (id, mut state) in states {
         let execution = executions_by_id.get(id.as_str()).copied();
         let row = execution.unwrap_or(&null);
+        super::activity_attempts::past_history(&mut state, row);
         let mut presented: Vec<_> = attempts
             .get(&id)
             .into_iter()
@@ -766,6 +770,12 @@ pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
             "created_at",
         ] {
             result[field] = state[field].clone();
+        }
+        // The event that ended the activity names it; until then, its record.
+        let last_failure = first(&[&state["last_failure"],
+            &super::activity_attempts::last_failure(&row["activity_options"], string(&row["status"]).unwrap_or_default())]);
+        if !last_failure.is_null() {
+            result["last_failure"] = last_failure;
         }
         activities.push(result);
     }

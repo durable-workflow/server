@@ -215,6 +215,7 @@ async fn after_a_root_cancellation_is_delivered_only_cleanup_is_checkpointed() {
     let app = router(database.open().await.unwrap());
     register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
     start(&app, "scope-cancelled").await;
+    picked_up(&database).await;
     let response = request(&app, "POST", "/api/workflows/scope-cancelled/cancel",
         json!({"reason":"stop","cleanup_timeout_seconds":30})).await;
     assert_eq!(response.0, StatusCode::ACCEPTED, "{}", response.1);

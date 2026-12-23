@@ -351,12 +351,6 @@ async fn assert_parent_close_origin(app: &Router, database: &TestDatabase, insta
     context
 }
 
-/// Marks every workflow task as one that a worker had once, so that its run may
-/// have something to clean up.
-async fn picked_up(database: &TestDatabase) {
-    database.execute("UPDATE workflow_tasks SET leased_at=created_at WHERE task_type='workflow' AND leased_at IS NULL").await;
-}
-
 /// The children a run's history scheduled, in order.
 fn scheduled_children(history: &Value) -> Vec<(Value, Value)> {
     history

@@ -41,7 +41,14 @@ async function openResult(activity: ActivityRecord): Promise<void> {
 }
 
 function failedAttempts(activity: ActivityRecord): number {
-  return (activity.attempts ?? []).filter((attempt) => attempt.status === 'failed').length;
+  const failed = (activity.attempts ?? []).filter((attempt) => attempt.status === 'failed' || attempt.status === 'expired').length;
+  // The Server lists the first and the latest attempts of a long row.
+  return Math.max(failed, activity.last_failure?.attempt ?? 0);
+}
+
+function unlimited(activity: ActivityRecord): boolean {
+  const policy = activity.retry_policy;
+  return !!policy && typeof policy === 'object' && !Array.isArray(policy) && policy.max_attempts === null;
 }
 </script>
 
@@ -80,9 +87,14 @@ function failedAttempts(activity: ActivityRecord): number {
             <td class="numeric">{{ durationBetween(activity.started_at, activity.closed_at) }}</td>
             <td><TimeText :value="activity.last_heartbeat_at ?? null" /></td>
             <td>
+              <p v-if="activity.last_failure">
+                Attempt {{ activity.last_failure.attempt }} failed: {{ activity.last_failure.message ?? humanize(activity.last_failure.kind ?? 'failure') }}
+                <span v-if="activity.last_failure.next_attempt_at" class="muted">· next attempt <TimeText :value="activity.last_failure.next_attempt_at" /></span>
+              </p>
               <details>
                 <summary>Attempts and retry policy<span class="visually-hidden"> for activity {{ activity.sequence }}</span></summary>
                 <h3>Retry policy</h3>
+                <p v-if="unlimited(activity)">No limit on attempts.</p>
                 <JsonTree :value="activity.retry_policy ?? null" />
                 <h3>Attempts</h3>
                 <ul>

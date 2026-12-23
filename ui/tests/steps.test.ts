@@ -2,7 +2,7 @@ import { mount, RouterLinkStub } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
 import type { HistoryEvent, JsonObject } from '@/api/types';
 import StepsPanel from '@/run/StepsPanel.vue';
-import { spokenDuration, stepBars, stepDuration, stepsFromHistory } from '@/run/steps';
+import { spokenDuration, stepBars, stepDuration, stepsFromHistory, withLatestAttempts } from '@/run/steps';
 import { axeViolations } from './helpers';
 
 /** History events at the given seconds after 10:00:00. */
@@ -97,6 +97,21 @@ describe('steps from history', () => {
     const steps = stepsFromHistory(history(...order), true);
     expect(steps[1]).toMatchObject({ state: 'unfinished', until: null });
     expect(stepDuration(steps[1]!, true)).toBe('');
+  });
+
+  it('takes the attempts after the tenth from the wait', () => {
+    const steps = stepsFromHistory(history(
+      [0, 'ActivityScheduled', charge],
+      [1, 'ActivityStarted', { ...charge, attempt_number: 10 }],
+      [2, 'ActivityRetryScheduled', { ...charge, message: 'refused', retry_available_at: '2026-12-22T10:01:42Z' }],
+    ), false);
+    const failure = { attempt: 50, kind: 'failure', message: 'still refused', next_attempt_at: '2026-12-22T11:00:00Z' };
+    const wait = { dependency_id: 'a1', kind: 'activity_retry', task_status: 'ready', attempt_number: 51, last_failure: failure };
+    expect(withLatestAttempts(steps, [wait])[0]).toMatchObject({ state: 'retrying', attempt: 50, detail: 'still refused', until: '2026-12-22T11:00:00Z' });
+    expect(withLatestAttempts(steps, [{ ...wait, task_status: 'leased' }])[0]).toMatchObject({ state: 'running', attempt: 51, detail: 'still refused', until: null });
+    // A wait that is older than the history changes nothing.
+    expect(withLatestAttempts(steps, [{ ...wait, last_failure: { ...failure, attempt: 9 } }])[0]).toEqual(steps[0]);
+    expect(withLatestAttempts(steps, [{ ...wait, dependency_id: 'other' }])).toEqual(steps);
   });
 
   it('places the bars inside the run', () => {

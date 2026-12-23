@@ -76,7 +76,7 @@ pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
     let text = |field: &str| body[field].as_str().map(str::to_owned);
     let activity_type = text("activity_type").expect("validated activity type");
     let policy = &body["retry_policy"];
-    let backoff = policy["backoff_seconds"].as_array().cloned().unwrap_or_default();
+    let backoff = policy["backoff_seconds"].as_array().cloned();
     let types: Vec<Value> = policy["non_retryable_error_types"]
         .as_array()
         .map(|values| {
@@ -89,15 +89,14 @@ pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
         })
         .unwrap_or_default();
     let command = json!({
-        "retry_policy": {"max_attempts": policy["max_attempts"].as_i64().unwrap_or(1),
+        "retry_policy": {"max_attempts": policy["max_attempts"].as_i64(),
             "backoff_seconds": backoff, "non_retryable_error_types": types},
         "start_to_close_timeout": body["start_to_close_timeout_seconds"].as_i64(),
         "schedule_to_start_timeout": body["schedule_to_start_timeout_seconds"].as_i64(),
         "schedule_to_close_timeout": body["schedule_to_close_timeout_seconds"].as_i64(),
         "heartbeat_timeout": body["heartbeat_timeout_seconds"].as_i64(),
     });
-    let policy = super::activity_failures::retry_policy(&command)?
-        .expect("an explicit policy always has a snapshot");
+    let policy = super::activity_failures::retry_policy(&command)?;
     Ok(StartRequest {
         activity_id: text("activity_id"),
         activity_class: text("activity_class").unwrap_or_else(|| activity_type.clone()),
@@ -395,6 +394,8 @@ where
                 "schedule_deadline_at":time(DB::optional_instant(&row,"schedule_deadline_at")?),
                 "schedule_to_close_deadline_at":time(DB::optional_instant(&row,"schedule_to_close_deadline_at")?),
                 "last_heartbeat_at":time(DB::optional_instant(&row,"last_heartbeat_at")?),
+                "last_failure":super::activity_attempts::last_failure(
+                    &DB::optional_document_row(&row, "activity_options")?.unwrap_or(Value::Null), &DB::string(&row, "status")?),
                 "result":DB::optional_string(&row,"result")?}),
         };
         Ok((host, execution))

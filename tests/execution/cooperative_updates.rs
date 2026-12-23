@@ -83,7 +83,7 @@ async fn verify_closed(
     pending: &Value,
     outcome: &str,
 ) -> Value {
-    let receipt = closed_receipt(app, run, update, "cancelled").await;
+    let receipt = closed_receipt(app, run, update, if outcome == "deadline_expired" { "cleanup_timed_out" } else { "cancelled" }).await;
     let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
     let events = history.as_array().unwrap();
     let terminal = events
