@@ -1658,7 +1658,7 @@ async fn append_message(
     Path((workflow_id, stream)): Path<(String, String)>,
     body: ControlBody<MessageStreamAppend>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(body) = body.0;
+    let body = body.0;
     let normalized = super::laravel_rules::normalize(&body);
     let context = request.context(&body, &workflow_id, "message_stream_append", metadata(&[
         ("stream_name", Some(json!(stream))),
@@ -1703,7 +1703,7 @@ fn update_context(request: &CommandRequest, body: &Value, workflow_id: &str, nam
 async fn start(
     Extension(runtime): Extension<Runtime>,
     command: CommandRequest,
-    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
+    Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let observability_context = super::observability_context::take(&mut body);
     // PHP names the target `pending` until the start assigns an id.
@@ -2148,7 +2148,7 @@ async fn signal_current(
     Path((workflow_id, name)): Path<(String, String)>,
     body: ControlBody<CurrentRun>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime
@@ -2172,7 +2172,7 @@ async fn signal_with_start(
     Path((workflow_id, name)): Path<(String, String)>,
     body: ControlBody<SignalWithStart>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     super::observability_context::take(&mut body);
     let queue = body.get("task_queue").filter(|queue| !queue.is_null()).cloned().unwrap_or(json!("default"));
     let context = request.context(&body, &workflow_id, "signal_with_start", metadata(&[
@@ -2197,7 +2197,7 @@ async fn update_current(
     Path((workflow_id, name)): Path<(String, String)>,
     body: ControlBody<Update>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
@@ -2235,7 +2235,7 @@ async fn update_run(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     body: ControlBody<SelectedRunUpdate>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
@@ -2253,7 +2253,7 @@ async fn signal_run(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     body: ControlBody<SelectedRun>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime

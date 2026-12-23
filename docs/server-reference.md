@@ -454,6 +454,16 @@ curl -X POST $SERVER/api/workflows \
 }
 ```
 
+<a id="json-input"></a>
+**`input` in plain JSON.** A list holds the arguments. An object is the only
+argument, so `"input": {"order_id": "order-42"}` is the same as
+`"input": [{"order_id": "order-42"}]`. The workflow gets the values as sent:
+names, spaces, empty texts and empty objects don't change. An object with
+exactly `codec` and `blob`, or `codec` and `external_payload`, is a payload
+envelope instead. The same holds for signals, queries, updates, standalone
+activities, stream messages and the webhook bridge. A schedule's `input` must be
+an envelope.
+
 ### 4. Register a Worker
 
 Before polling, register the worker with the server:
@@ -1388,9 +1398,8 @@ A query answer carries the value in `result` and its Avro frame in
 envelope, as the PHP, Python and Rust SDKs do, gets that `result` returned as
 sent. A worker that sends only `result_envelope`, as the Go SDK does, gets the
 envelope projected into `result` with the run description's preview rules:
-int64 values stay exact JSON integers, bytes become
-`{"$type":"bytes","base64":"…"}`, and an empty map or one with integer-like
-keys becomes `{"$type":"map","entries":[…]}`. A protected frame becomes
+int64 values stay exact JSON integers, and bytes become
+`{"$type":"bytes","base64":"…"}`. A protected frame becomes
 `{"$type":"protected","version":1}` and is never opened. `result` stays `null`
 for an external payload reference, a frame that does not decode, or a blob or
 projection larger than the 256 KiB query result budget. Read `result_envelope`
@@ -1593,7 +1602,7 @@ curl -X POST $SERVER/api/activities \
 `activity_id` is optional: up to 128 letters, digits, `.`, `_`, `:` or `-`;
 the server generates one when it is omitted. `task_queue` defaults to
 `default`. `activity_class` is a free-form label for describe and list.
-`input` is a positional argument list or a payload envelope. `business_key`,
+`input` is [plain JSON](#json-input) or a payload envelope. `business_key`,
 `retry_policy` (`max_attempts`, `backoff_seconds`,
 `non_retryable_error_types`) and the timeouts
 `start_to_close_timeout_seconds`, `schedule_to_start_timeout_seconds`,

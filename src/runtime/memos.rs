@@ -40,51 +40,24 @@ fn valid_key(key: &str) -> bool {
         && !(!numeric.is_empty() && numeric.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-// Initial JSON follows the published PHP associative-array boundary. Typed
-// portable envelopes bypass this conversion. Envelope-shaped JSON is literal.
+/// A JSON memo entry as sent. Envelope-shaped JSON is literal.
 pub(super) fn from_json(value: Value) -> Result<Payload> {
     Ok(match value {
         Value::Null => Payload::Null,
         Value::Bool(value) => Payload::Boolean(value),
         Value::String(value) => Payload::String(value),
-        Value::Number(value) if value.is_i64() => {
-            Payload::Long(value.as_i64().ok_or_else(invalid)?)
-        }
-        Value::Number(value) => Payload::Double(value.as_f64().ok_or_else(invalid)?),
-        Value::Array(values) => {
-            Payload::Array(values.into_iter().map(from_json).collect::<Result<_>>()?)
-        }
-        Value::Object(mut values) => {
-            if (0..values.len()).all(|index| values.contains_key(&index.to_string())) {
-                Payload::Array(
-                    (0..values.len())
-                        .map(|index| {
-                            from_json(
-                                values
-                                    .remove(&index.to_string())
-                                    .expect("contiguous JSON keys"),
-                            )
-                        })
-                        .collect::<Result<_>>()?,
-                )
-            } else {
-                if values.keys().any(|key| {
-                    key.parse::<i64>()
-                        .is_ok_and(|number| number.to_string() == *key)
-                }) {
-                    return Err(invalid());
-                }
-                Payload::Map(
-                    values
-                        .into_iter()
-                        .map(|(key, value)| Ok((key, from_json(value)?)))
-                        .collect::<Result<_>>()?,
-                )
-            }
-        }
+        Value::Number(value) => match value.as_i64() {
+            Some(value) => Payload::Long(value),
+            None => Payload::Double(value.as_f64().ok_or_else(invalid)?),
+        },
+        Value::Array(values) => Payload::Array(values.into_iter().map(from_json).collect::<Result<_>>()?),
+        Value::Object(values) => Payload::Map(
+            values.into_iter().map(|(key, value)| Ok((key, from_json(value)?))).collect::<Result<_>>()?,
+        ),
     })
 }
 
+/// The stored and exported projection, in the published bundle format.
 fn project(value: Payload) -> Value {
     match value {
         Payload::Null => Value::Null,
@@ -299,13 +272,7 @@ pub(super) async fn read_stored(
         let decode = || -> Result<Value> {
             let codec = ValueCodec::new().map_err(|_| invalid())?;
             let values = decode_rows(rows, &codec)?;
-            let prepared = encode(values)?;
-            Ok(Value::Object(
-                prepared
-                    .into_iter()
-                    .map(|(key, value)| (key, value.projection))
-                    .collect(),
-            ))
+            Ok(Value::Object(values.into_iter().map(|(key, value)| (key, super::previews::project(value))).collect()))
         };
         decode().map_err(|_| refuse(StatusCode::CONFLICT, "unsupported_stored_memo"))
     })
@@ -577,24 +544,16 @@ mod tests {
     }
 
     #[test]
-    fn initial_json_boundary_matches_the_actual_frozen_php_admissions() {
+    fn initial_json_is_stored_as_sent() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../../tests/Fixtures/memo-initial-json-v1.json"
         ))
         .unwrap();
         for case in fixture["cases"].as_array().unwrap() {
             let value: Value = serde_json::from_str(case["json"].as_str().unwrap()).unwrap();
-            let prepared = initial(json!({"metadata":value.clone()}));
-            if case["accepted"] == false {
-                assert!(prepared.is_err(), "{} must refuse", case["id"]);
-            } else {
-                assert_eq!(
-                    prepared.unwrap()["metadata"].projection,
-                    case["expected"],
-                    "{}",
-                    case["id"]
-                );
-            }
+            let prepared = initial(json!({"metadata":value.clone()})).unwrap();
+            let stored = ValueCodec::new().unwrap().decode(prepared["metadata"].envelope["blob"].as_str().unwrap()).unwrap();
+            assert_eq!(super::super::previews::project(stored), case["expected"], "{}", case["id"]);
             if let Some(bits) = case["expected_avro_double_bits"].as_str() {
                 let prepared = initial(json!({"metadata":value})).unwrap();
                 let decoded = ValueCodec::new()
@@ -627,7 +586,7 @@ mod tests {
             codec
                 .decode(values["map"].envelope["blob"].as_str().unwrap())
                 .unwrap(),
-            Payload::Array(vec![])
+            Payload::Map(BTreeMap::new())
         );
         assert_eq!(
             codec
@@ -708,10 +667,10 @@ mod tests {
         assert!(result["double"].as_i64().is_none());
         assert_eq!(result["bytes"], json!({"$type":"bytes", "base64":"/wA="}));
         assert_eq!(result["literal"], json!({"codec":"avro", "blob":"literal"}));
-        assert_eq!(result["empty_map"], json!({"$type":"map", "entries":[]}));
+        assert_eq!(result["empty_map"], json!({}));
         assert_eq!(
             result["numeric_map"],
-            json!({"$type":"map", "entries":[{"key":"0","value":"literal key"}]})
+            json!({"0":"literal key"})
         );
         assert!(
             read_stored(

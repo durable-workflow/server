@@ -46,7 +46,7 @@ pub(crate) struct PassRequest {
 /// `repairPass`'s rules, in PHP's order. Laravel trims strings and reads
 /// empty ones as null before validating.
 pub(super) fn pass_request(body: &Value) -> Result<PassRequest> {
-    let body = &super::start_request::normalized(body.clone());
+    let body = &super::laravel_validation::request_fields(body.clone());
     let mut errors = rule_errors(body, &[("run_ids", &[Rule::Nullable, Rule::Array, Rule::Max(100)])], |_, _| None);
     let items: Vec<(String, Value)> = match &body["run_ids"] {
         Value::Array(items) => items.iter().enumerate().map(|(index, item)| (index.to_string(), item.clone())).collect(),

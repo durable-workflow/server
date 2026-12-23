@@ -513,7 +513,7 @@ where
             ));
         }
         // `WorkflowController::update`'s rules, on the trimmed request.
-        let request = super::start_request::normalized(body.clone());
+        let request = super::laravel_validation::request_fields(body.clone());
         let rules: &[(&str, &[Rule])] = &[
             ("request_id", &[Rule::Nullable, Rule::String, Rule::Max(255),
                 Rule::Pattern(super::command_requests::unreserved_request_id)]),

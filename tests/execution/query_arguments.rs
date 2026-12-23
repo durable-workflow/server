@@ -228,17 +228,16 @@ async fn omitted_query_input_uses_official_empty_arguments_without_mutating_the_
     }
     assert_ne!(task_ids[0], task_ids[1]);
 
-    // Like PHP, plain input values are encoded as the query's arguments, and
-    // an envelope's codec is trimmed first.
-    let padded = json!({"codec":" avro ","blob":envelope(Payload::Array(vec![Payload::Long(7)]))["blob"]});
-    for input in [json!([7]), json!({"request":7}), padded] {
+    // A plain list holds the query's arguments, and an object is the only one.
+    let named = Payload::Map([("request".to_owned(), Payload::Long(7))].into());
+    for (input, argument) in [(json!([7]), Payload::Long(7)), (json!({"request":7}), named)] {
         let waiting = {
             let (app, path) = (app.clone(), required.clone());
             tokio::spawn(async move { request(&app, "POST", &path, json!({"input":input})).await })
         };
         let claim = await_query(&app, worker).await;
         let arguments = ValueCodec::new().unwrap().decode(claim["query_arguments"]["blob"].as_str().unwrap()).unwrap();
-        assert_eq!(arguments, Payload::Array(vec![Payload::Long(7)]));
+        assert_eq!(arguments, Payload::Array(vec![argument]));
         let receipt = request(
             &app, "POST",
             &format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap()),

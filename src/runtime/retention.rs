@@ -231,7 +231,7 @@ pub(super) fn status_limit(value: Option<&str>) -> super::Result<i64> {
 /// The rules of PHP's retention and activity timeout passes: the limit and
 /// up to 100 trimmed ids in `field`.
 pub(super) fn pass_request(body: &Value, field: &'static str) -> super::Result<(i64, Vec<String>)> {
-    let body = &super::start_request::normalized(body.clone());
+    let body = &super::laravel_validation::request_fields(body.clone());
     let rules: &[(&str, &[Rule])] = &[
         ("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
         (field, &[Rule::Nullable, Rule::Array, Rule::Max(MAX_LIMIT)]),

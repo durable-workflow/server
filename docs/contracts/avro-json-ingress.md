@@ -43,8 +43,7 @@ signal-with-start and updates) compare decoded values, so they ignore map
 order and keep the first request's stored bytes.
 
 When Native builds a payload from a caller's arguments, it keeps the caller's
-order inside each argument: a signal's or update's value and command record,
-and the argument list of a map-rooted request, whose values stay in key order.
+order inside each argument, in the value and in the command record.
 Memo `entries` and `merged` are the exception: Native merges memos and
 writes them in UTF-8 key order.
 

@@ -344,7 +344,7 @@ pub(super) async fn prepare_failure(
     body: &Value,
     semaphore: Arc<Semaphore>,
 ) -> Result<(Value, String)> {
-    let body = super::start_request::normalized(body.clone());
+    let body = super::laravel_validation::request_fields(body.clone());
     validate_failure(&body)?;
     let normalized = normalized_failure(&body["failure"])?;
     let stored = normalized.clone();

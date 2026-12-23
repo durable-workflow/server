@@ -35,6 +35,24 @@ pub(super) fn normalized(value: Option<&Value>) -> Option<Value> {
     }
 }
 
+/// The members of a request that hold the caller's own data.
+const CALLER_DATA: [&str; 4] = ["input", "signal_input", "arguments", "memo"];
+
+/// The request's own fields, each text without surrounding space and an empty
+/// one as null. A list or an object of the caller's own data stays as sent.
+pub(super) fn request_fields(value: Value) -> Value {
+    match value {
+        Value::String(_) => normalized(Some(&value)).unwrap_or(Value::Null),
+        Value::Array(items) => Value::Array(items.into_iter().map(request_fields).collect()),
+        Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, value)| {
+            let kept = CALLER_DATA.contains(&key.as_str()) && (value.is_array() || value.is_object());
+            let value = if kept { value } else { request_fields(value) };
+            (key, value)
+        }).collect()),
+        other => other,
+    }
+}
+
 /// Laravel's `required`: null, an empty string and an empty array fail.
 pub(super) fn present(value: Option<&Value>) -> bool {
     match value {

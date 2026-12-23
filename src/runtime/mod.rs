@@ -126,7 +126,6 @@ mod list_pages;
 mod local_activities;
 mod prepared_local;
 mod prepared_local_attempts;
-mod memo_json;
 mod memo_limits;
 mod observability_context;
 mod history_meter;

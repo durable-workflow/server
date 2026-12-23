@@ -437,7 +437,7 @@ pub(crate) async fn webhook(runtime: &Runtime, request: &CommandRequest, adapter
     if !routing_name(adapter) || adapter.len() > ADAPTER_MAX_BYTES {
         return rejected(adapter, None, None, "unsupported_routing", json!({"message":"Bridge adapter route is unsupported."}));
     }
-    let body = super::start_request::normalized(body);
+    let body = super::laravel_validation::request_fields(body);
     if let Some(errors) = errors(&body, EVENT_RULES) {
         return rejected(adapter, None, None, "malformed_payload", json!({"message":"Bridge event payload is malformed.","errors":errors}));
     }

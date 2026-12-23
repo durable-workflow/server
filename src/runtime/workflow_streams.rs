@@ -168,7 +168,7 @@ pub(crate) struct Directive {
 pub(super) fn directive(command: &Value) -> Result<Option<Directive>> {
     let raw = match command.get("workflow_stream") {
         None | Some(Value::Null) => return Ok(None),
-        Some(raw) => super::start_request::normalized(raw.clone()),
+        Some(raw) => super::laravel_validation::request_fields(raw.clone()),
     };
     let invalid = |message: &str| {
         protocol(StatusCode::UNPROCESSABLE_ENTITY,
@@ -1004,7 +1004,7 @@ pub(super) async fn append(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     // Laravel trims every string, payloads included, before anything reads it.
-    let body = super::start_request::normalized(body);
+    let body = super::laravel_validation::request_fields(body);
     references(&body)?;
     if located(&runtime, &workflow_id, &run_id).await? {
         return Err(projected_read_only(&workflow_id, &run_id));
@@ -1038,7 +1038,7 @@ pub(super) async fn close(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
-    let body = super::start_request::normalized(body);
+    let body = super::laravel_validation::request_fields(body);
     if located(&runtime, &workflow_id, &run_id).await? {
         return Err(projected_read_only(&workflow_id, &run_id));
     }
@@ -1090,7 +1090,7 @@ mod tests {
 
     #[test]
     fn append_rules_report_laravel_messages() {
-        let check = |body: Value| refusal(laravel_rules::validate(&super::super::start_request::normalized(body), APPEND_RULES)).1;
+        let check = |body: Value| refusal(laravel_rules::validate(&super::super::laravel_validation::request_fields(body), APPEND_RULES)).1;
         assert_eq!(check(json!({"items":[]}))["message"], "The items field is required.");
         assert_eq!(check(json!({"items":["text"]}))["errors"], json!({"items.0":["The items.0 field must be an array."]}));
         assert_eq!(check(json!({"items":[{"payload":1}],"max_pending_items":0}))["message"],
@@ -1104,7 +1104,7 @@ mod tests {
 
     #[test]
     fn validated_items_keep_only_item_fields_and_canonicalize_codecs() {
-        let body = super::super::start_request::normalized(json!({"items":[
+        let body = super::super::laravel_validation::request_fields(json!({"items":[
             {"payload":{"token":" Hello ","empty":{}},"payload_codec":null,"idempotency_key":"  "},
             {},
             {"unknown":1},

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "23"
+  version: "24"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -2164,10 +2164,11 @@ components:
       type: object
       additionalProperties: true
       description: >-
-        The command's arguments are in input: a list of positional values, an
-        object whose member values are taken in order, or a payload envelope
-        such as {codec: avro, blob}. Absent, null or empty input means no
-        arguments. An update may also name wait_for and wait_timeout_seconds.
+        The command's arguments are in input: a list of them, an object, which
+        is the only argument, or a payload envelope such as {codec: avro, blob}.
+        Plain values arrive as sent. Absent or null input and an empty list
+        mean no arguments. An update may also name wait_for and
+        wait_timeout_seconds.
       properties:
         input:
           type: [array, object, "null"]

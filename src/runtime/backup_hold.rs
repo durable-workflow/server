@@ -66,7 +66,7 @@ fn message(field: &str, rule: Rule) -> Option<&'static str> {
 /// `owner` is a required UUID; `ttl` is an integer from 1 to 3600 seconds,
 /// by default 900, and is ignored on release.
 pub(crate) fn request(body: &Value, action: Action) -> Result<Request> {
-    let body = &super::start_request::normalized(body.clone());
+    let body = &super::laravel_validation::request_fields(body.clone());
     let owner: &[Rule] = &[Rule::Required, Rule::String, Rule::Pattern(is_uuid)];
     let ttl: &[Rule] = &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_TTL_SECONDS)];
     let rules: Vec<(&str, &[Rule])> = if action == Action::Release {
