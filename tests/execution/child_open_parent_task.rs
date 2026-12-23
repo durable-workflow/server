@@ -84,7 +84,7 @@ async fn a_child_resolution_reuses_the_parents_ready_task_like_php() {
 
     // The ready task replays the parent with the child's result in history.
     let resumed = task_for(&app, &started["workflow_id"]).await;
-    assert!(resumed["workflow_update_id"].is_null(), "{resumed}");
+    assert!(applied_update(&resumed).is_null(), "{resumed}");
     let replayed: Vec<&str> = resumed["history_events"].as_array().unwrap().iter()
         .map(|event| event["event_type"].as_str().unwrap()).collect();
     assert!(replayed.contains(&"ChildRunCompleted"), "{replayed:?}");

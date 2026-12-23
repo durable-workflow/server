@@ -200,10 +200,9 @@ where
         let task = match (recovered_turn, &summary) {
             (Some(task), _) => Some(task),
             (None, Some(summary)) if liveness.as_deref() == Some("repair_needed") => Self::recover_task(&mut tx, &run, summary).await?,
-            // Where the summary sees nothing wrong, the run's own tasks and
-            // history decide (Server #2063). A cancelled run whose steps have
-            // all stopped gets its turn even without an outcome.
-            (None, _) => match Self::recover_lost_wake(&mut tx, &run, liveness.as_deref().is_none_or(|state| state == "waiting_for_cancellation")).await? {
+            // Where the summary sees nothing wrong, the run's own rows decide.
+            // A cancelled run whose steps have all stopped gets its turn.
+            (None, _) => match Self::recover_turn(&mut tx, &run, liveness.as_deref().is_none_or(|state| state == "waiting_for_cancellation")).await? {
                 Some(task_id) => Some(Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?),
                 None => None,
             },
@@ -614,7 +613,7 @@ where
             }
             "signal" => {
                 let signal = match resume_id.filter(|_| resume_kind == Some("workflow_signal")) {
-                    Some(id) => Self::query("SELECT id,signal_name,signal_wait_id,workflow_command_id FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
+                    Some(id) => Self::query("SELECT id,signal_name,workflow_command_id FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
                         .bind(id).bind(run_id).fetch_optional(&mut **tx).await?,
                     None => None,
                 };
@@ -628,7 +627,6 @@ where
                             ("resume_source_id", Some(id.clone())),
                             ("workflow_signal_id", Some(id)),
                             ("signal_name", DB::optional_string(&signal, "signal_name")?),
-                            ("signal_wait_id", DB::optional_string(&signal, "signal_wait_id")?),
                             ("workflow_command_id", DB::optional_string(&signal, "workflow_command_id")?),
                         ])
                     }

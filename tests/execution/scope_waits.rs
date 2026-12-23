@@ -71,15 +71,12 @@ fn signal_wait(scope: Option<&str>, name: &str, timeout: Option<i64>) -> Value {
     command
 }
 
-fn condition_wait(scope: Option<&str>, occurrence: Option<&str>, timeout: Option<i64>) -> Value {
+fn condition_wait(scope: Option<&str>, timeout: Option<i64>) -> Value {
     let mut command = signal_wait(scope, "", timeout);
     let fields = command.as_object_mut().unwrap();
     fields.remove("signal_name");
     fields.insert("type".into(), json!("open_condition_wait"));
     fields.insert("condition_key".into(), json!("ready"));
-    if let Some(occurrence) = occurrence {
-        fields.insert("condition_wait_occurrence_id".into(), json!(occurrence));
-    }
     command
 }
 
@@ -143,7 +140,7 @@ async fn a_cancelled_scope_cancels_its_open_waits_and_fences_their_timeouts() {
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
     let (status, body) = complete(&app, &first, json!([signal_wait(Some(&scope), "approve", None),
-        condition_wait(Some(&scope), None, Some(3600)), cancel(&scope)])).await;
+        condition_wait(Some(&scope), Some(3600)), cancel(&scope)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = history_of(&app, &run).await;
     let signal_opened = &events_of(&history, "SignalWaitOpened")[0]["payload"];
@@ -281,7 +278,7 @@ async fn a_timeout_that_fired_first_keeps_its_outcome() {
     let run = start(&app, "scope-timed-out").await;
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), None, Some(1))])).await;
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(1))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let fired = next_task(&app).await;
     let history = history_of(&app, &run).await;
@@ -302,8 +299,7 @@ async fn a_timeout_that_fired_first_keeps_its_outcome() {
     assert!(events_of(&history, "ConditionWaitCancelled").is_empty() && events_of(&history, "TimerCancelled").is_empty(), "{history}");
 }
 
-/// Refusals: an older protocol, an unknown or prepared scope, an occurrence
-/// that changes scope, and one its scope cancelled.
+/// Refusals: an older protocol, and an unknown or prepared scope.
 #[tokio::test]
 async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     let database = TestDatabase::new().await;
@@ -317,20 +313,16 @@ async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_scope_membership_unavailable")), "{body}");
     for (command, reason) in [
         (signal_wait(Some("missing"), "approve", None), "operation_scope_not_recorded"),
-        (condition_wait(Some("missing"), None, None), "operation_scope_not_recorded"),
+        (condition_wait(Some("missing"), None), "operation_scope_not_recorded"),
     ] {
         let (status, body) = complete(&app, &first, json!([command])).await;
         assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{command} {body}");
     }
-    // An occurrence stays in the scope of its first opening.
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some("occurrence-1"), Some(3600)),
-        condition_wait(None, Some("occurrence-1"), Some(3600))])).await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("condition_wait_occurrence_mismatch")), "{body}");
     assert_eq!(history_of(&app, &run).await.as_array().unwrap().len(), before);
 
-    // A delivered scope admits no new wait, and its cancelled occurrence
-    // cannot be reopened elsewhere.
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some("occurrence-1"), Some(3600)), cancel(&scope)])).await;
+    // A delivered scope admits no new wait, and its cancelled wait can't end
+    // again.
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600)), cancel(&scope)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let request = request_id(&history_of(&app, &run).await);
     let resume = claim(&app).await;
@@ -341,7 +333,7 @@ async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     assert_eq!((status, &delivered["wait_cancellations"][0]["cancelled"]), (StatusCode::OK, &json!(true)), "{delivered}");
     for (command, reason) in [
         (signal_wait(Some(&scope), "approve", None), "operation_scope_cancellation_prepared"),
-        (condition_wait(None, Some("occurrence-1"), Some(3600)), "condition_wait_occurrence_cancelled"),
+        (json!({"type":"resolve_condition_wait","sequence":2}), "condition_wait_not_open"),
     ] {
         let (status, body) = complete(&app, &resume, json!([command])).await;
         assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{command} {body}");
@@ -430,14 +422,11 @@ fn complete_update(update: &Value) -> Value {
     json!({"type": "complete_update", "update_id": update["update_id"], "result": envelope(Payload::String("requested".into()))})
 }
 
-/// Server #1882: an update and a signal arrive together at a scoped signal
-/// wait, as the Go SDK's live `kept` case sends them. The signal is received
-/// for the wait while the update's task is open, so no signal task can be
-/// created yet. The update cancels the scope, and the delivery keeps the
-/// received signal as the wait's outcome. The scope-request task's
-/// completion must then offer that signal its own task, which applies it.
+/// Server #1882: a signal arrives at a scoped signal wait after the task that
+/// delivers the scope's cancellation was handed out. The delivery keeps the
+/// received signal as the wait's outcome, and the next task applies it.
 #[tokio::test]
-async fn a_signal_received_before_the_fence_is_applied_on_its_own_task() {
+async fn a_signal_received_before_the_fence_is_applied_by_the_next_task() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let run = start(&app, "scope-kept").await;
@@ -447,15 +436,10 @@ async fn a_signal_received_before_the_fence_is_applied_on_its_own_task() {
     let (status, body) = complete(&app, &first, json!([signal_wait(Some(&scope), "approve", None)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let update = accept_update(&app, "scope-kept").await;
-    signal(&app, "scope-kept", "approve").await;
-    let history = history_of(&app, &run).await;
-    let wait_id = events_of(&history, "SignalWaitOpened")[0]["payload"]["signal_wait_id"].clone();
-    let received = events_of(&history, "SignalReceived")[0]["payload"].clone();
-    assert_eq!(received["signal_wait_id"], wait_id, "{history}");
 
     // The update's task cancels the scope.
     let updating = claim(&app).await;
-    assert_eq!(updating["workflow_update_id"], update["update_id"], "{updating}");
+    assert_eq!(applied_update(&updating), update["update_id"], "{updating}");
     let (status, body) = complete(&app, &updating, json!([cancel(&scope), complete_update(&update)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let request = request_id(&history_of(&app, &run).await);
@@ -463,6 +447,11 @@ async fn a_signal_received_before_the_fence_is_applied_on_its_own_task() {
     // The scope's delivery at the wait keeps its received signal.
     let resume = claim(&app).await;
     assert_eq!(resume["resume_source_kind"], "cancellation_scope_request", "{resume}");
+    signal(&app, "scope-kept", "approve").await;
+    let history = history_of(&app, &run).await;
+    let wait_id = events_of(&history, "SignalWaitOpened")[0]["payload"]["signal_wait_id"].clone();
+    let received = events_of(&history, "SignalReceived")[0]["payload"].clone();
+    assert_eq!(received["signal_wait_id"], wait_id, "{history}");
     let at = boundary(&scope, &request, 2, "signal");
     let (status, prepared) = call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
     assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
@@ -477,9 +466,8 @@ async fn a_signal_received_before_the_fence_is_applied_on_its_own_task() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["created_task_ids"].as_array().map(Vec::len), Some(1), "{body}");
     let applying = claim(&app).await;
-    assert_eq!((applying["task_id"].clone(), applying["resume_source_kind"].clone(), applying["workflow_signal_id"].clone(),
-        applying["signal_wait_id"].clone()),
-        (body["created_task_ids"][0].clone(), json!("workflow_signal"), received["signal_id"].clone(), wait_id.clone()), "{applying}");
+    assert_eq!((applying["task_id"].clone(), applied_signal(&applying).clone(), applied_wait(&applying).clone()),
+        (body["created_task_ids"][0].clone(), received["signal_id"].clone(), wait_id.clone()), "{applying}");
     let (status, body) = complete(&app, &applying, json!([{"type": "complete_workflow", "result": envelope(Payload::String("raced".into()))}])).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
 
@@ -493,12 +481,12 @@ async fn a_signal_received_before_the_fence_is_applied_on_its_own_task() {
 }
 
 /// Server #1882, through a run cancellation: the signal is received for the
-/// scoped wait while the cancellation's task is open. The run's request
+/// scoped wait while a worker holds the cancellation's task. The run's request
 /// reaches the scope, whose delivery keeps the signal. Cleanup goes on past
-/// that task, and the signal gets its own task before the run closes
+/// that task, and the next one applies the signal before the run closes
 /// cancelled.
 #[tokio::test]
-async fn a_run_cancellation_keeps_a_received_scoped_signal_for_its_own_task() {
+async fn a_run_cancellation_keeps_a_received_scoped_signal_for_the_next_task() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let run = start(&app, "scope-run-kept").await;
@@ -511,6 +499,7 @@ async fn a_run_cancellation_keeps_a_received_scoped_signal_for_its_own_task() {
         json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let pending = body["cancellation_request"].clone();
+    let resume = claim(&app).await;
     signal(&app, "scope-run-kept", "approve").await;
     let history = history_of(&app, &run).await;
     let wait_id = events_of(&history, "SignalWaitOpened")[0]["payload"]["signal_wait_id"].clone();
@@ -520,7 +509,6 @@ async fn a_run_cancellation_keeps_a_received_scoped_signal_for_its_own_task() {
         .find(|event| event["payload"]["scope_id"] == json!(scope)).unwrap_or_else(|| panic!("{history}"))["payload"]["request_id"].clone();
 
     // The run's request reaches the wait through its scope's delivery.
-    let resume = claim(&app).await;
     let (status, refused) = super::cooperative_children::deliver(&app, &resume, &pending, 2, "signal").await;
     assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_delivery_requires_scope")), "{refused}");
     let at = boundary(&scope, &scope_request, 2, "signal");
@@ -538,8 +526,7 @@ async fn a_run_cancellation_keeps_a_received_scoped_signal_for_its_own_task() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let applying = claim(&app).await;
     assert!(body["created_task_ids"].as_array().unwrap().contains(&applying["task_id"]), "{body} {applying}");
-    assert_eq!((applying["resume_source_kind"].clone(), applying["workflow_signal_id"].clone()),
-        (json!("workflow_signal"), received["signal_id"].clone()), "{applying}");
+    assert_eq!(applied_signal(&applying), received["signal_id"], "{applying}");
     let (status, body) = complete(&app, &applying, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = history_of(&app, &run).await;
@@ -549,37 +536,36 @@ async fn a_run_cancellation_keeps_a_received_scoped_signal_for_its_own_task() {
 }
 
 /// Server #1895: the condition-wait counterpart of #1882. A run with no
-/// recorded signal contract waits on a condition in a scope. A signal that
-/// condition could take is received while the update's task is open, so it
-/// gets no task. The update cancels the scope, and its scope-request task
-/// fences the wait and closes the run, after the SDK's replay ran the
-/// signal's handler. The close must give the signal its own task, as a
-/// recorded contract does, rather than reject it after `WorkflowCompleted`.
+/// recorded signal contract waits on a condition in a scope. An update cancels
+/// the scope. A signal that the condition could take arrives after the task
+/// that delivers the cancellation was handed out. That task fences the wait
+/// and closes the run. The close must wait for a task that applies the signal,
+/// as with a recorded contract, rather than reject it after
+/// `WorkflowCompleted`.
 #[tokio::test]
-async fn a_signal_a_fenced_condition_could_take_gets_its_task_before_the_close() {
+async fn a_signal_a_fenced_condition_could_take_is_applied_before_the_close() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let run = start(&app, "scope-condition-kept").await;
     register_update_worker(&app).await;
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), None, Some(3600))])).await;
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let update = accept_update(&app, "scope-condition-kept").await;
-    signal(&app, "scope-condition-kept", "approve").await;
-    let history = history_of(&app, &run).await;
-    let received = events_of(&history, "SignalReceived")[0]["payload"].clone();
-    let wait_id = events_of(&history, "ConditionWaitOpened")[0]["payload"]["condition_wait_id"].clone();
 
-    // The update's task cancels the scope; its scope-request task comes
-    // first, so the signal still has no task.
+    // The update's task cancels the scope.
     let updating = claim(&app).await;
-    assert_eq!(updating["workflow_update_id"], update["update_id"], "{updating}");
+    assert_eq!(applied_update(&updating), update["update_id"], "{updating}");
     let (status, body) = complete(&app, &updating, json!([cancel(&scope), complete_update(&update)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let request = request_id(&history_of(&app, &run).await);
     let resume = claim(&app).await;
     assert_eq!(resume["resume_source_kind"], "cancellation_scope_request", "{resume}");
+    signal(&app, "scope-condition-kept", "approve").await;
+    let history = history_of(&app, &run).await;
+    let received = events_of(&history, "SignalReceived")[0]["payload"].clone();
+    let wait_id = events_of(&history, "ConditionWaitOpened")[0]["payload"]["condition_wait_id"].clone();
     assert!(claim(&app).await.is_null(), "one open workflow task");
 
     // The delivery fences the condition wait, which the signal never
@@ -591,15 +577,14 @@ async fn a_signal_a_fenced_condition_could_take_gets_its_task_before_the_close()
     assert_eq!((status, &delivered["wait_cancellations"][0]["wait_id"], &delivered["wait_cancellations"][0]["cancelled"]),
         (StatusCode::OK, &wait_id, &json!(true)), "{delivered}");
 
-    // The replay ran the handler and closes the run. The close waits for the
-    // signal's own task.
+    // The workflow wants to close. The close waits for the signal's task.
     let (status, body) = complete(&app, &resume, json!([{"type": "complete_workflow", "result": envelope(Payload::String("done".into()))}])).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("waiting")), "{body}");
     assert_eq!(body["created_task_ids"].as_array().map(Vec::len), Some(1), "{body}");
     assert!(events_of(&history_of(&app, &run).await, "SignalRejected").is_empty());
     let applying = claim(&app).await;
-    assert_eq!((applying["task_id"].clone(), applying["resume_source_kind"].clone(), applying["workflow_signal_id"].clone()),
-        (body["created_task_ids"][0].clone(), json!("workflow_signal"), received["signal_id"].clone()), "{applying}");
+    assert_eq!((applying["task_id"].clone(), applied_signal(&applying).clone()),
+        (body["created_task_ids"][0].clone(), received["signal_id"].clone()), "{applying}");
     let (status, body) = complete(&app, &applying, json!([{"type": "complete_workflow", "result": envelope(Payload::String("done".into()))}])).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
 
@@ -611,28 +596,27 @@ async fn a_signal_a_fenced_condition_could_take_gets_its_task_before_the_close()
 }
 
 /// Server #1895, for a worker that declares no handler for the signal: the
-/// fenced condition still holds the close for the signal's own task, and
-/// that task's completion is accepted, although nothing applies the signal.
-/// Without application evidence the close then rejects it, as Core does.
+/// condition was open when the signal arrived, so the close waits for it as
+/// well, and the next task applies it.
 #[tokio::test]
-async fn a_fenced_condition_signal_without_a_declared_handler_is_rejected_after_its_turn() {
+async fn a_fenced_condition_signal_without_a_declared_handler_is_applied_before_the_close() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register_worker(&app).await;
     let run = start(&app, "scope-condition-undeclared").await;
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), None, Some(3600)),
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600)),
         {"type": "start_timer", "delay_seconds": 1}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // The timer's task is open when the signal arrives, and cancels the scope.
+    // The timer's task cancels the scope.
     let fired = next_task(&app).await;
-    signal(&app, "scope-condition-undeclared", "approve").await;
     let (status, body) = complete(&app, &fired, json!([cancel(&scope)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let request = request_id(&history_of(&app, &run).await);
     let resume = claim(&app).await;
     assert_eq!(resume["resume_source_kind"], "cancellation_scope_request", "{resume}");
+    signal(&app, "scope-condition-undeclared", "approve").await;
     let at = boundary(&scope, &request, 2, "condition");
     let (status, prepared) = call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
     assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
@@ -643,11 +627,10 @@ async fn a_fenced_condition_signal_without_a_declared_handler_is_rejected_after_
     let (status, body) = complete(&app, &resume, close.clone()).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("waiting")), "{body}");
     let signalled = claim(&app).await;
-    assert_eq!(signalled["resume_source_kind"], "workflow_signal", "{signalled}");
+    assert!(applied_signal(&signalled).is_string(), "{signalled}");
     let (status, body) = complete(&app, &signalled, close).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
     let history = history_of(&app, &run).await;
-    assert!(events_of(&history, "SignalApplied").is_empty(), "{history}");
-    let order = kinds(&history);
-    assert_eq!(&order[order.len() - 2..], ["WorkflowCompleted", "SignalRejected"], "{order:?}");
+    assert_eq!(events_of(&history, "SignalApplied").len(), 1, "{history}");
+    assert_eq!(kinds(&history).last().map(String::as_str), Some("WorkflowCompleted"), "{history}");
 }

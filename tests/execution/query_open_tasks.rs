@@ -227,34 +227,30 @@ async fn a_query_shows_a_signals_late_sequence_only_when_its_cutoff_holds_the_ap
     let signal = || request(&app, "POST", "/api/workflows/late-signal-query/signal/go",
         json!({"input":envelope(Payload::Array(vec![]))}));
 
-    // Admitted while the signal's task is leased, the query's cutoff comes
-    // before the application that task's completion records.
+    // Handed out before the signal's task is, the query doesn't have the
+    // application.
     assert_eq!(signal().await.0, StatusCode::ACCEPTED);
+    let query = query_request(&app, "late-signal-query", run);
+    let claim = admitted_poll(&app, "query-worker", 5).await["task"].clone();
     let task = poll(&app, "query-worker", "workflow").await;
-    let query = held_query(&app, "late-signal-query", run).await;
-    assert_eq!(finish_task(&app, &task, reopen.clone()).await.0, StatusCode::OK);
-    let applied = run_history(&app, workflow, run).await;
-    assert!(applied.as_array().unwrap().iter().any(|event| event["event_type"] == "SignalApplied"), "{applied}");
-    let claim = leased_claim(&app).await;
-    assert!(claim["history_cutoff_sequence"].is_i64(), "{claim}");
+    assert_eq!(applied(&task).len(), 1, "{task}");
     assert!(claim["history_events"].as_array().unwrap().iter().all(|event| event["event_type"] != "SignalApplied"), "{claim}");
     let signals = received(&claim);
     assert_eq!(signals.len(), 1, "{claim}");
-    assert!(signals[0].get("workflow_sequence").is_none(), "applied after the cutoff: {claim}");
+    assert!(signals[0].get("workflow_sequence").is_none(), "applied later: {claim}");
     answer(&app, &claim, 1).await;
     assert_eq!(query.await.unwrap().0, StatusCode::OK);
 
-    // A workflow task reads the member from the signal's record now.
-    assert_eq!(signal().await.0, StatusCode::ACCEPTED);
-    let task = poll(&app, "query-worker", "workflow").await;
+    // The workflow task reads the member from the signal's record.
     assert_eq!(received(&task)[0]["workflow_sequence"], wait, "{task}");
+    assert_eq!(signal().await.0, StatusCode::ACCEPTED);
     // So does a query whose cutoff is past the application. The second
     // signal, applied after that cutoff, still shows none.
     let query = held_query(&app, "late-signal-query", run).await;
     assert_eq!(finish_task(&app, &task, reopen).await.0, StatusCode::OK);
-    let applied = run_history(&app, workflow, run).await;
-    assert_eq!(applied.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalApplied").count(), 2, "{applied}");
     let claim = leased_claim(&app).await;
+    let task = poll(&app, "query-worker", "workflow").await;
+    assert_eq!(applied(&task).len(), 1, "{task}");
     let cutoff = claim["history_cutoff_sequence"].as_i64().expect("a cutoff");
     assert!(claim["history_events"].as_array().unwrap().iter()
         .any(|event| event["event_type"] == "SignalApplied" && event["sequence"].as_i64() < Some(cutoff)), "{claim}");

@@ -2,7 +2,6 @@
 //! rules, then the capability guards, in PHP's order. A passing request
 //! continues to the store with the normalized capability manifest.
 use super::laravel_rules::{self, Rule, Rule::*};
-use super::lease_policy::LeaseCredentialPolicy;
 use super::{Result, RuntimeError};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
@@ -54,23 +53,32 @@ pub(super) fn worker_runtimes() -> Value {
     json!({"accepted": RUNTIMES, "neutral": NEUTRAL_RUNTIME, "runtime_detail": {"max_characters": RUNTIME_DETAIL_CHARS}})
 }
 
-/// The first releases that prove who holds a task's lease
-/// (`lease_credentials.rs`). Older workers can register and poll, but every
-/// result they send is refused. `cluster_info` announces the same versions.
-pub(super) const LEASE_PROOF_SDKS: [(&str, &str, &str); 3] =
-    [("php", "PHP", "3.49.0"), ("python", "Python", "2.42.0"), ("rust", "Rust", "5.11.1")];
+/// The first releases that end a condition wait themselves
+/// (`condition_waits.rs`). An older worker expects the Server to end it after
+/// each signal. `cluster_info` announces the same versions.
+pub(super) const MINIMUM_SDKS: [(&str, &str, &str); 5] = [
+    ("go", "Go", "1.27.0"), ("php", "PHP", "3.70.0"), ("python", "Python", "2.64.0"),
+    ("rust", "Rust", "6.17.0"), ("typescript", "TypeScript", "0.7.0"),
+];
 
 /// The refusal of a worker whose SDK can't complete a task here. A version
 /// that doesn't come from one of these SDKs, or isn't a release number, passes.
 fn sdk_too_old(sdk_version: Option<&str>) -> Option<Value> {
     let (name, version) = sdk_version?.trim().strip_prefix("durable-workflow-")?.split_once('/')?;
-    let (_, language, minimum) = LEASE_PROOF_SDKS.iter().find(|(runtime, ..)| *runtime == name)?;
+    let (_, language, minimum) = MINIMUM_SDKS.iter().find(|(runtime, ..)| *runtime == name)?;
     let release = version.split('.').take(2).filter(|part| part.parse::<u64>().is_ok()).count() == 2;
     (release && !at_least(Some(version), minimum)).then(|| json!({
         "reason": "worker_sdk_too_old",
         "message": format!("{language} SDK {version} can't complete tasks on this Server. Upgrade to {minimum} or later."),
         "sdk_version": sdk_version, "minimum_sdk_version": minimum,
     }))
+}
+
+/// Whether a registration is from the previous release and wouldn't be admitted
+/// now. Its worker is still polling when the Server is upgraded first. It gets
+/// no workflow task, and registering again tells it why.
+pub(super) fn outdated<DB: super::backend::Backend>(registration: &DB::Row) -> Result<bool> {
+    Ok(sdk_too_old(DB::optional_string(registration, "sdk_version")?.as_deref()).is_some())
 }
 
 const MANIFEST_REQUIRED: &[Rule] = &[Required, Array, RequiredArrayKeys(AFFINITY)];
@@ -295,8 +303,7 @@ fn admit(body: &Value, version: Option<&str>) -> Result<()> {
         MANIFEST_NULLABLE
     };
     laravel_rules::validate(body, &rules(manifest_rule))?;
-    if LeaseCredentialPolicy::configured() == LeaseCredentialPolicy::Required
-        && let Some(refusal) = sdk_too_old(body["sdk_version"].as_str())
+    if let Some(refusal) = sdk_too_old(body["sdk_version"].as_str())
     {
         return Err(refused(refusal));
     }
@@ -383,17 +390,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_released_sdk_without_the_lease_proof_is_too_old() {
+    fn a_released_sdk_that_expects_the_server_to_end_its_waits_is_too_old() {
         for (version, message) in [
-            ("durable-workflow-php/3.48.1", "PHP SDK 3.48.1 can't complete tasks on this Server. Upgrade to 3.49.0 or later."),
-            ("durable-workflow-python/2.41.0", "Python SDK 2.41.0 can't complete tasks on this Server. Upgrade to 2.42.0 or later."),
-            ("durable-workflow-rust/5.10.0", "Rust SDK 5.10.0 can't complete tasks on this Server. Upgrade to 5.11.1 or later."),
+            ("durable-workflow-go/1.26.0", "Go SDK 1.26.0 can't complete tasks on this Server. Upgrade to 1.27.0 or later."),
+            ("durable-workflow-php/3.69.1", "PHP SDK 3.69.1 can't complete tasks on this Server. Upgrade to 3.70.0 or later."),
+            ("durable-workflow-typescript/0.6.2", "TypeScript SDK 0.6.2 can't complete tasks on this Server. Upgrade to 0.7.0 or later."),
         ] {
             assert_eq!(sdk_too_old(Some(version)).unwrap()["message"], message);
         }
-        for version in [None, Some(""), Some("durable-workflow-php/3.49.0"), Some("durable-workflow-python/2.42.0rc1"),
-            Some("durable-workflow-rust/6.12.0"), Some("durable-workflow-php/source-development"), Some("durable-workflow-python/unknown"),
-            Some("durable-workflow-go/0.31.0"), Some("durable-workflow-php"), Some("2.0.0"), Some("my-worker/1.0.0")] {
+        for version in [None, Some(""), Some("durable-workflow-php/3.70.0"), Some("durable-workflow-python/2.64.0rc1"),
+            Some("durable-workflow-rust/6.18.0"), Some("durable-workflow-php/source-development"), Some("durable-workflow-python/unknown"),
+            Some("durable-workflow-php"), Some("2.0.0"), Some("my-worker/1.0.0")] {
             assert!(sdk_too_old(version).is_none(), "{version:?}");
         }
     }

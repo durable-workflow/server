@@ -11,7 +11,7 @@ async fn worker_request(
 
 fn registration(worker: &str, queue: &str, extra: Value) -> Value {
     let mut body = json!({"worker_id": worker, "task_queue": queue, "runtime": "php",
-        "sdk_version": "durable-workflow-php/2.2.6", "supported_workflow_types": ["listing"],
+        "sdk_version": "durable-workflow-php/3.70.0", "supported_workflow_types": ["listing"],
         "supported_activity_types": ["listing-activity"]});
     for (key, value) in extra.as_object().unwrap() {
         body[key] = value.clone();

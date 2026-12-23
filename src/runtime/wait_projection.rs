@@ -313,11 +313,6 @@ where
             Self::query("UPDATE workflow_run_waits SET status='resolved',source_status='satisfied',summary='Condition satisfied.',resume_source_kind='external_input',resume_source_id=NULL,resolved_at=$1,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='condition' AND status='open'")
                 .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id).bind(wait_id)
                 .execute(&mut **tx).await?;
-        } else if event_type == "ConditionWaitTimedOut" && super::wait_timeouts::uses_condition_input_order(payload) {
-            let wait_id = super::text(payload, "condition_wait_id")?;
-            Self::query("UPDATE workflow_run_waits SET status='resolved',source_status='timed_out',summary='Condition timed out.',resolved_at=$1,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='condition' AND status='open'")
-                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id).bind(wait_id)
-                .execute(&mut **tx).await?;
         } else if event_type == "ConditionWaitCancelled" && payload.get("cancellation_scope").is_some() {
             let wait_id = super::text(payload, "condition_wait_id")?;
             Self::close_scope_cancelled_wait(tx, run_id, wait_id, "condition", "Condition wait was cancelled by its cancellation scope.", at).await?;
@@ -347,8 +342,8 @@ where
                 Self::query("UPDATE workflow_run_waits SET task_backed=FALSE,task_status=$1,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='condition'")
                     .bind(if event_type == "TimerFired" {"completed"} else {"cancelled"}).bind(DB::bind_time(at)).bind(run_id).bind(wait_id).execute(&mut **tx).await?;
                 if event_type == "TimerFired" {
-                    Self::query("UPDATE workflow_run_waits SET source_status='timeout_fired',summary='Waiting to apply condition timeout.',updated_at=$1 WHERE workflow_run_id=$2 AND wait_id=$3 AND kind='condition' AND status='open'")
-                        .bind(DB::bind_time(at)).bind(run_id).bind(wait_id).execute(&mut **tx).await?;
+                    Self::query("UPDATE workflow_run_waits SET status='resolved',source_status='timed_out',summary='Condition timed out.',resolved_at=$1,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='condition' AND status='open'")
+                        .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id).bind(wait_id).execute(&mut **tx).await?;
                 }
             }
         } else {

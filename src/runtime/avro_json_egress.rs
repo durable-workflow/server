@@ -629,8 +629,7 @@ mod tests {
             json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"commands":[command]}),
             Arc::new(Semaphore::new(1)), Default::default(), None,
             super::super::carried_polls::Config {protocol:None,pages:Default::default(),default_wait:30},
-            Default::default(), None, None,
-        ).await.unwrap();
+            Default::default(), None).await.unwrap();
         assert_eq!(result["recorded"], true);
     }
 

@@ -11,8 +11,6 @@ mod claim_prune_race;
 mod commands;
 #[path = "external_payloads/local_activities.rs"]
 mod local_activities;
-#[path = "external_payloads/signal_apply.rs"]
-mod signal_apply;
 #[path = "external_payloads/completion_uploads.rs"]
 mod completion_uploads;
 #[path = "external_payloads/retention.rs"]

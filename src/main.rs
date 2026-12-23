@@ -907,7 +907,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         listener,
         router(runtime.clone()),
         durable_workflow_server::runtime::http_server::header_read_timeout(),
-        shutdown_signal(),
+        async {
+            shutdown_signal().await;
+            runtime.end_polls();
+        },
     )
     .await?;
     runtime.close().await;

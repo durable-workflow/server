@@ -337,7 +337,7 @@ async fn an_overall_time_limit_ends_the_retries() {
 
 #[tokio::test]
 async fn a_cancellation_ends_the_wait_for_the_next_attempt() {
-    for attempts in [2, 13] {
+    for (attempts, policy) in [(2, "try_cancel"), (2, "wait_cancellation_completed"), (13, "wait_cancellation_completed")] {
         let database = TestDatabase::new().await;
         let app = router(database.open().await.unwrap());
         let registered = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"cleanup-worker","task_queue":"test",
@@ -346,7 +346,7 @@ async fn a_cancellation_ends_the_wait_for_the_next_attempt() {
         let started = start(&app, "stop").await;
         let task = cooperative_poll(&app, "workflow").await;
         let scheduled = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
-            completion(&task, json!([act(json!({}))])), "1.20").await;
+            completion(&task, json!([act(json!({"cancellation_policy":policy}))])), "1.20").await;
         assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
         let case = Case { database, app, started };
         for _ in 0..attempts {
@@ -366,7 +366,8 @@ async fn a_cancellation_ends_the_wait_for_the_next_attempt() {
         };
         let delivered = request_protocol(&case.app, "POST", &format!("{base}/deliver-cancellation"),
             owned(json!({"request_id":request_id,"sequence":1,"call_kind":"activity"})), "1.20").await;
-        assert_eq!(delivered.0, StatusCode::OK, "{}", delivered.1);
+        assert_eq!((delivered.0, &delivered.1["delivered"]), (StatusCode::OK, &json!(true)), "{}", delivered.1);
+        assert_eq!(count(&case.database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='activity' AND status IN ('ready','leased')".into()).await, 0);
         case.due().await;
         assert_eq!(cooperative_poll(&case.app, "activity").await, Value::Null, "after {attempts} attempts");
         let history = case.history().await;

@@ -15,14 +15,9 @@ const MARKER_TABLE: &str = "dw_server_schema";
 pub const MARKER_SQL: &str = "CREATE TABLE dw_server_schema (engine VARCHAR(64) NOT NULL PRIMARY KEY,version BIGINT NOT NULL,bootstrap_checksum VARBINARY(48) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 pub const LEDGER_SQL: &str ="CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY,description TEXT NOT NULL,installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,success BOOLEAN NOT NULL,checksum BLOB NOT NULL,execution_time BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
 
-/// What Server 3.59.0 to 3.75.1 kept to speed up large groups of children: a
-/// table, a view and a function that described the triggers, and three
-/// triggers on each of these tables (#2129).
-const CHILD_SUMMARY_TABLE: &str = "dw_child_summary_checkpoints";
-const CHILD_SUMMARY_PREFIX: &str = "dw_child_summary_";
-/// The name of both the view and the function.
+/// A view and a function that 3.76.0 left on MySQL if its user had no right to
+/// remove them. Nothing uses them.
 const CHILD_SUMMARY_CATALOG: &str = "dw_child_summary_catalog";
-const CHILD_SUMMARY_WATCHED: [&str; 9] = ["history", "wait", "call", "link", "task", "failure", "signal", "current", "summary"];
 
 #[derive(Clone, Copy)]
 pub(super) enum Flavor {
@@ -76,34 +71,24 @@ impl Flavor {
             (name.to_owned(), canonical(&format!("CREATE TABLE `{}", &statement[..end])))
         }).collect()
     }
-    /// The schema of Server 3.59.0 to 3.75.1.
+    /// The schema of Server 3.76.0.
     fn previous(self) -> &'static Previous {
         match self {
             Self::MySql => &Previous {
-                version: 33,
-                checksum: "8cf9d50b4a1cf222020d80ec4af5fd207c4ada98e9b4d5051799773096ac388222ab6f1f5dae97f07567670c25ec28a3",
+                version: 34,
+                checksum: "53f21026e3d4601401bebfc07b0ec4dd473b0b7260c9b4ed5d9732789062578e7c20a32a137a621014114586c558528e",
             },
             Self::MariaDb => &Previous {
-                version: 32,
-                checksum: "1c921dd8ff67c9c068d2dcb7c98471f05e6d9f88b5416d267680334c1bf56555a8f9853ab8f45c99e44e03103db7bf89",
+                version: 34,
+                checksum: "6a0fa0b880f6ced68aba95f708edb8c4f9e5c77c14bef52c648cccab347eaf22866c64b1fee8a84f747f18c820c4d7e5",
             },
         }
     }
-    /// The tables of the previous schema. An upgrade checks them before its
-    /// first change, because no change can be taken back here.
-    fn previous_catalog(self) -> Result<Catalog> {
-        let rows: Vec<(String, String)> = serde_json::from_str(match self {
-            Self::MySql => include_str!("../../migrations/mysql/0033_catalog.json"),
-            Self::MariaDb => include_str!("../../migrations/mariadb/0032_catalog.json"),
-        })?;
-        Ok(rows.into_iter().map(|(name, ddl)| (name, canonical(&ddl))).collect())
-    }
 }
 
-/// The database user lacks a right on triggers, routines, views or tables.
-/// 1419: binary logging without SUPER or trusted function creators.
+/// The database user lacks a right on the table.
 fn missing_right(error: &sqlx::Error) -> bool {
-    database_error(error).is_some_and(|number| matches!(number, 1044 | 1142 | 1227 | 1370 | 1419))
+    database_error(error).is_some_and(|number| matches!(number, 1044 | 1142))
 }
 
 fn database_error(error: &sqlx::Error) -> Option<u16> {
@@ -217,8 +202,7 @@ async fn stored_code(connection: &mut MySqlConnection) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The stored code that must not be in a current database: all but what
-/// [`remove`] may have left.
+/// The stored code that must not be in the database.
 async fn foreign_code(connection: &mut MySqlConnection) -> Result<Vec<String>> {
     Ok(stored_code(connection).await?.into_iter().filter(|name| name != CHILD_SUMMARY_CATALOG).collect())
 }
@@ -363,68 +347,55 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
     }
 }
 
-/// Server #2109: a run that no worker could replay is tried again by itself
-/// now. Of the runs that are blocked, one task each becomes an open one: one
-/// that runs the workflow, before an update's.
-const OPEN_BLOCKED_TASKS: &str = "UPDATE workflow_tasks SET status='ready',blocked_since=COALESCE(updated_at,leased_at,created_at),
-    available_at=UTC_TIMESTAMP(6)+INTERVAL 1 MINUTE,ready_origin_at=UTC_TIMESTAMP(6),
-    leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_available_at=NULL
-WHERE id IN (
-    SELECT id FROM (
-        SELECT t.id AS id,ROW_NUMBER() OVER (PARTITION BY t.workflow_run_id ORDER BY CASE WHEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.workflow_update_id')),'null') IS NULL THEN 0 ELSE 1 END,t.available_at,t.created_at,t.id) AS place
-        FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id
-        WHERE t.task_type='workflow' AND t.status='failed' AND JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.replay_blocked'))='true' AND r.status IN ('pending','running','waiting')
-            AND NOT EXISTS (SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status IN ('ready','leased') AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(o.payload,'$.workflow_update_id')),'null') IS NULL)
-    ) blocked WHERE place=1
-)";
+/// The indexes that 3.76.0 had although another index of the table begins with
+/// the same columns (Server #2167): the table, the index and its columns.
+const SUPERFLUOUS_INDEXES: &str = include_str!("../../migrations/mysql/0035_superfluous_indexes.txt");
 
-const BLOCKED_SINCE: &str = "`blocked_since`";
-
-/// The indexes that no query needs (Server #2118), by table. Each change of a
-/// summary or a task had to write them.
-const UNUSED_INDEXES: [(&str, &[&str]); 2] = [
-    ("workflow_run_summaries", &[
-        "wfrs_decl_contract_source_idx", "wfrs_decl_entry_mode_idx", "wfrs_namespace_sort_idx",
-        "workflow_run_summaries_archive_command_id_index", "workflow_run_summaries_archived_at_index",
-        "workflow_run_summaries_business_key_index", "workflow_run_summaries_is_current_run_index",
-        "workflow_run_summaries_namespace_index", "workflow_run_summaries_repair_attention_index",
-        "workflow_run_summaries_repair_blocked_reason_index", "workflow_run_summaries_sort_key_index",
-        "workflow_run_summaries_sort_order_index", "workflow_run_summaries_status_bucket_index",
-        "workflow_run_summaries_status_bucket_started_at_index",
-    ]),
-    ("workflow_tasks", &[
-        "workflow_tasks_dispatch_order_index", "workflow_tasks_prom_metrics_queue_idx",
-        "workflow_tasks_sticky_claimed_at_index", "workflow_tasks_sticky_replay_mode_index",
-        "workflow_tasks_sticky_until_index", "workflow_tasks_sticky_worker_id_index",
-        "workflow_tasks_workflow_run_id_index",
-    ]),
-];
-
-/// The statements that change the schema, each with the errors for a change
-/// that is already made. They remove [`CHILD_SUMMARY_TABLE`] and its triggers,
-/// the table after them: a trigger without it would make every write to the
-/// trigger's table fail.
-fn changes() -> Vec<(String, &'static [u16])> {
-    let mut statements = Vec::new();
-    // 3.75.1 and older replaced a trigger by way of a second one, `_repair`.
-    for suffix in ["", "_repair"] {
-        for table in CHILD_SUMMARY_WATCHED {
-            for event in ["insert", "update", "delete"] {
-                statements.push((format!("DROP TRIGGER {CHILD_SUMMARY_PREFIX}{table}_{event}{suffix}"), &[1360][..]));
-            }
+fn superfluous_indexes() -> BTreeMap<&'static str, Vec<(&'static str, &'static str)>> {
+    let mut tables = BTreeMap::<_, Vec<_>>::new();
+    for line in SUPERFLUOUS_INDEXES.lines() {
+        let mut words = line.splitn(3, ' ');
+        if let (Some(table), Some(index), Some(columns)) = (words.next(), words.next(), words.next()) {
+            tables.entry(table).or_default().push((index, columns));
         }
     }
-    statements.push((format!("DROP TABLE IF EXISTS {CHILD_SUMMARY_TABLE}"), &[]));
-    // An interruption leaves each statement's table as it was or as it has to
-    // be after it.
-    for (table, indexes) in UNUSED_INDEXES {
-        let parts: Vec<String> = indexes.iter().map(|index| format!("DROP INDEX {index}")).collect();
-        statements.push((format!("ALTER TABLE {table} {}", parts.join(",")), &[1091]));
+    tables
+}
+
+/// Tables of the PHP Server that 3.76.0 still had and nothing used (#2103).
+const UNUSED_TABLES: [&str; 2] = ["jobs", "failed_jobs"];
+
+/// Records of offered workflow tasks. Accepted tasks are leases in `workflow_tasks`.
+const DELETE_OFFERS: &str = "DELETE FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-%'";
+
+/// Error 1091: the index isn't there. A table loses all of its indexes or none.
+const NO_SUCH_INDEX: u16 = 1091;
+
+/// The statements of the upgrade. The first one needs the right to change tables.
+fn changes() -> Vec<String> {
+    let tables = std::iter::once(format!("DROP TABLE IF EXISTS {}", UNUSED_TABLES.join(",")));
+    tables.chain(superfluous_indexes().into_iter().map(|(table, indexes)| {
+        let parts: Vec<String> = indexes.iter().map(|(index, _)| format!("DROP INDEX {index}")).collect();
+        format!("ALTER TABLE {table} {}", parts.join(","))
+    })).chain([DELETE_OFFERS.to_owned()]).collect()
+}
+
+/// The tables as they are after [`changes`].
+fn changed(mut catalog: Catalog) -> Catalog {
+    for table in UNUSED_TABLES {
+        catalog.remove(table);
     }
-    // On its own, because MySQL and MariaDB then change only the table's
-    // description. Together with the indexes, they copy the whole table.
-    statements.push((format!("ALTER TABLE workflow_tasks ADD COLUMN {BLOCKED_SINCE} datetime(6) DEFAULT NULL"), &[1060]));
-    statements
+    for (table, indexes) in superfluous_indexes() {
+        let Some(ddl) = catalog.get_mut(table) else { continue };
+        let dropped: Vec<String> = indexes.iter().map(|(index, columns)| format!("  KEY `{index}` ({columns})")).collect();
+        let mut lines: Vec<&str> = ddl.lines().filter(|line| !dropped.iter().any(|index| line.trim_end_matches(',') == index)).collect();
+        // No comma before the closing line.
+        if let Some(last) = lines.iter_mut().rev().nth(1) {
+            *last = last.trim_end_matches(',');
+        }
+        *ddl = lines.join("\n");
+    }
+    catalog
 }
 
 /// Moves the marker from one state of the previous schema to another.
@@ -448,34 +419,18 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     }
     previous.recorded(&[(previous.version, true, markers[0].2.clone())])?;
     previous.recorded(&applied(connection).await?)?;
-    let mut expected = flavor.previous_catalog()?;
-    let actual = catalog(connection).await?;
-    if resumed && !actual.contains_key(CHILD_SUMMARY_TABLE) {
-        expected.remove(CHILD_SUMMARY_TABLE);
-        let changed = flavor.expected();
-        for (table, _) in UNUSED_INDEXES {
-            // The column comes after the indexes, so it can still be missing.
-            let without_column = |ddl: &String| ddl.lines().filter(|line| !line.contains(BLOCKED_SINCE)).collect::<Vec<_>>().join("\n");
-            if let (Some(found), Some(new)) = (actual.get(table), changed.get(table))
-                && (found == new || *found == without_column(new))
-            {
-                expected.insert(table.to_owned(), found.clone());
-            }
-        }
-    }
-    if actual != expected || stored_code(connection).await?.iter().any(|name| !name.starts_with(CHILD_SUMMARY_PREFIX)) {
+    if changed(catalog(connection).await?) != flavor.expected() || !foreign_code(connection).await?.is_empty() {
         return Err(mismatch());
     }
     Ok(resumed)
 }
 
-/// Makes [`changes`], and removes the stored code that this schema no longer
-/// has.
+/// Makes [`changes`].
 async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
-    for (statement, done) in changes() {
+    for statement in changes() {
         match connection.execute(AssertSqlSafe(statement)).await {
             Ok(_) => changed = true,
-            Err(error) if database_error(&error).is_some_and(|number| done.contains(&number)) => {}
+            Err(error) if database_error(&error) == Some(NO_SUCH_INDEX) => {}
             Err(error) if missing_right(&error) => {
                 // Nothing has changed yet, so the former version still runs.
                 if !changed {
@@ -484,24 +439,6 @@ async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: b
                 return Err(refuse(StatusCode::CONFLICT, "native_schema_upgrade_rights_required"));
             }
             Err(error) => return Err(error.into()),
-        }
-    }
-    // MySQL lets only an administrator drop what belongs to an administrator,
-    // for example if the Server once ran as `root`. Nothing uses these two, so
-    // they may stay. The view goes first: it reads the function.
-    if stored_code(connection).await?.iter().any(|name| name == CHILD_SUMMARY_CATALOG) {
-        for kind in ["VIEW", "FUNCTION"] {
-            match connection.execute(AssertSqlSafe(format!("DROP {kind} IF EXISTS {CHILD_SUMMARY_CATALOG}"))).await {
-                Ok(_) => {}
-                Err(error) if missing_right(&error) => {
-                    eprintln!(
-                        "This user may not remove the view and the function {CHILD_SUMMARY_CATALOG}. The Server doesn't use them, and they can stay. \
-                         An administrator can remove them with: DROP VIEW IF EXISTS {CHILD_SUMMARY_CATALOG}; DROP FUNCTION IF EXISTS {CHILD_SUMMARY_CATALOG};"
-                    );
-                    break;
-                }
-                Err(error) => return Err(error.into()),
-            }
         }
     }
     Ok(())
@@ -538,10 +475,6 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
         }
         let migration = flavor.migration();
         let mut tx = connection.begin().await?;
-        sqlx::query(OPEN_BLOCKED_TASKS).execute(&mut *tx).await?;
-        // The first maintenance pass writes the summary of every open run (#2069).
-        sqlx::query("INSERT INTO dw_run_summary_outbox(run_id) SELECT id FROM workflow_runs WHERE closed_at IS NULL")
-            .execute(&mut *tx).await?;
         sqlx::query("UPDATE _sqlx_migrations SET version=?,description=?,checksum=?")
             .bind(migration.version).bind(migration.description.as_ref()).bind(migration.checksum.as_ref())
             .execute(&mut *tx).await?;
@@ -795,11 +728,10 @@ mod tests {
     }
     async fn partial(connection: &mut MySqlConnection, flavor: Flavor) {
         let migration = flavor.migrator().iter().next().unwrap();
-        // This prefix ends immediately before the third PHP relation; both
-        // first relations have been acknowledged by the real database.
+        // The tables up to this one are there.
         let sql = migration.sql.as_ref();
         let end = sql
-            .find("CREATE TABLE IF NOT EXISTS `failed_jobs`")
+            .find("CREATE TABLE IF NOT EXISTS `runtime_external_payload_backup_hold`")
             .unwrap();
         connection
             .execute(AssertSqlSafe(sql[..end].to_owned()))
@@ -973,7 +905,6 @@ mod tests {
         store.qualify_task_offer_key_usage().await;
         store.qualify_exact_update_validation_claim().await;
         store.qualify_execution_offer_receipts().await;
-        store.qualify_condition_clock_offer_refusal().await;
         store.close().await;
         db.remove().await;
     }
@@ -1855,47 +1786,25 @@ mod tests {
         }
     }
 
-    /// What `removals` removes, as 3.75.1 creates it apart from the bodies.
-    fn child_summary_objects(flavor: Flavor) -> Vec<String> {
-        let tables = ["workflow_history_events", "workflow_run_waits", "workflow_child_calls", "workflow_links", "workflow_tasks",
-            "workflow_failures", "workflow_signal_records", "workflow_instances", "workflow_run_summaries"];
-        let mut statements = vec![
-            flavor.previous_catalog().unwrap()[CHILD_SUMMARY_TABLE].clone(),
-            "CREATE FUNCTION dw_child_summary_catalog() RETURNS INTEGER DETERMINISTIC RETURN 1".to_owned(),
-            "CREATE VIEW dw_child_summary_catalog AS SELECT dw_child_summary_catalog() AS catalog".to_owned(),
-        ];
-        for (name, table) in CHILD_SUMMARY_WATCHED.into_iter().zip(tables) {
-            for event in ["insert", "update", "delete"] {
-                statements.push(format!("CREATE TRIGGER dw_child_summary_{name}_{event} AFTER {event} ON {table} FOR EACH ROW
-                    UPDATE dw_child_summary_checkpoints SET generation=generation+1"));
-            }
-        }
-        statements
-    }
-
-    /// A database of the previous schema. The upgrade tests with released
-    /// images cover the real ones.
+    /// A database of the previous schema. `scripts/ci/schema_upgrade.py`
+    /// upgrades one of a released image.
     async fn previous_database(db: &Database) -> (MySqlConnection, Flavor) {
         MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         let flavor = Flavor::detect(&mut connection).await.unwrap();
-        // The tables whose columns or indexes the step changes.
-        let mut tables = flavor.previous_catalog().unwrap();
-        connection.execute("SET FOREIGN_KEY_CHECKS=0").await.unwrap();
-        for (table, _) in UNUSED_INDEXES {
-            connection.execute(AssertSqlSafe(format!("DROP TABLE {table}"))).await.unwrap();
-            connection.execute(AssertSqlSafe(tables.remove(table).unwrap())).await.unwrap();
-        }
-        connection.execute("SET FOREIGN_KEY_CHECKS=1").await.unwrap();
-        for statement in child_summary_objects(flavor) {
-            connection.execute(AssertSqlSafe(statement)).await.unwrap();
+        for (table, indexes) in superfluous_indexes() {
+            let parts: Vec<String> = indexes.iter().map(|(index, columns)| format!("ADD INDEX {index} ({columns})")).collect();
+            connection.execute(AssertSqlSafe(format!("ALTER TABLE {table} {}", parts.join(",")))).await.unwrap();
         }
         let previous = flavor.previous();
-        // Without the first one, which drops the new column.
-        for statement in super::super::schema_upgrade::BLOCKED_RUNS.iter().skip(1).map(|statement| (*statement).to_owned()).chain([
+        for statement in [
+            "CREATE TABLE jobs (id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY)".to_owned(),
+            "CREATE TABLE failed_jobs (id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY)".to_owned(),
+            "INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before')".to_owned(),
+            "INSERT INTO dw_query_cache(`key`,value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999)".to_owned(),
             format!("UPDATE dw_server_schema SET version={},bootstrap_checksum=X'{}'", previous.version, previous.checksum),
             format!("UPDATE _sqlx_migrations SET version={},checksum=X'{}'", previous.version, previous.checksum),
-        ]) {
+        ] {
             connection.execute(AssertSqlSafe(statement)).await.unwrap();
         }
         (connection, flavor)
@@ -1910,11 +1819,10 @@ mod tests {
 
     async fn upgraded(db: &Database, connection: &mut MySqlConnection) {
         MySqlStorage::check(db.options.clone()).await.unwrap();
-        // The first maintenance pass writes the summary of every open run.
-        let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox ORDER BY run_id").fetch_all(&mut *connection).await.unwrap();
-        assert_eq!(queued, ["goes-on", "open", "update"]);
-        let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
-        assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut *connection).await.unwrap(), expected);
+        let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut *connection).await.unwrap();
+        assert_eq!(kept, ["from before"]);
+        let cached: Vec<String> = sqlx::query_scalar("SELECT `key` FROM dw_query_cache").fetch_all(&mut *connection).await.unwrap();
+        assert_eq!(cached, ["kept"]);
         assert_eq!(upgrade(db.options.clone()).await.unwrap().1, VERSION, "a second run only checks");
     }
 
@@ -1922,19 +1830,13 @@ mod tests {
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
         let last = changes().len();
-        // Before the first statement, among the triggers, before and after the
-        // removed table, and after each change of a table.
-        // `last + 1` also removes the view.
-        for stop in [0, 1, 27, 28, last - 4, last - 3, last - 2, last - 1, last, last + 1] {
+        for stop in [0, 1, last - 1, last] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
-            let view = (format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), &[][..]);
-            for (statement, done) in changes().into_iter().chain([view]).take(stop) {
-                if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
-                    assert!(database_error(&error).is_some_and(|number| done.contains(&number)), "{error}");
-                }
+            for statement in changes().into_iter().take(stop) {
+                connection.execute(AssertSqlSafe(statement)).await.unwrap();
             }
             refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_incomplete");
             // Three Servers start at once: one goes on, the others wait.
@@ -1955,14 +1857,13 @@ mod tests {
         for (mutation, reason) in [
             ("ALTER TABLE workflow_namespaces ADD COLUMN unexpected TEXT", "native_schema_catalog_mismatch"),
             ("CREATE VIEW unexpected AS SELECT 1 AS value", "native_schema_catalog_mismatch"),
-            ("DROP TABLE dw_child_summary_checkpoints", "native_schema_catalog_mismatch"),
             ("UPDATE _sqlx_migrations SET checksum=X'00'", "native_migration_history_mismatch"),
             ("UPDATE dw_server_schema SET bootstrap_checksum=X'00'", "native_migration_history_mismatch"),
             ("UPDATE dw_server_schema SET version=31", "native_schema_too_old"),
             ("UPDATE dw_server_schema SET version=31,engine='rust-upgrading'", "native_schema_too_old"),
             ("UPDATE dw_server_schema SET version=99", "native_schema_newer_than_binary"),
-            ("UPDATE dw_server_schema SET version=8,engine='rust-takeover:php-2.11.8'", "database_of_php_server"),
-            ("DROP TABLE dw_server_schema", "database_of_php_server"),
+            ("UPDATE dw_server_schema SET version=8,engine='rust-takeover:php-2.11.8'", "native_schema_too_old"),
+            ("DROP TABLE dw_server_schema", "native_schema_too_old"),
         ] {
             let db = Database::new().await;
             let (mut connection, _) = previous_database(&db).await;
@@ -1976,24 +1877,20 @@ mod tests {
         }
     }
 
-    /// The triggers, the view and the function belong to an administrator,
-    /// because the Server once ran as one. The owner of the database upgrades
-    /// it all the same: MySQL doesn't let it drop the view and the function,
-    /// and they stay. A user without the right to triggers is refused before
-    /// the first change, and the former version still runs.
+    /// A user that may not change the tables is refused before the first
+    /// change, and the former version still runs. What 3.76.0 left of an
+    /// administrator's stored code stays.
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_without_the_rights_changes_nothing() {
-        let tables = "SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES";
-        for (rights, code) in [(tables, true), ("ALL PRIVILEGES", true), (tables, false)] {
+        for (rights, allowed) in [("SELECT,INSERT,UPDATE,DELETE", false), ("ALL PRIVILEGES", true)] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
-            if !code {
-                // Server #2105: 3.75.0 and 3.75.1 ran without the stored code.
-                let stored = [format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), format!("DROP FUNCTION {CHILD_SUMMARY_CATALOG}")];
-                for statement in stored.into_iter().chain(changes().into_iter().take(27).map(|(statement, _)| statement)) {
-                    connection.execute(AssertSqlSafe(statement)).await.unwrap();
-                }
+            for statement in [
+                "CREATE FUNCTION dw_child_summary_catalog() RETURNS INTEGER DETERMINISTIC RETURN 1",
+                "CREATE VIEW dw_child_summary_catalog AS SELECT dw_child_summary_catalog() AS catalog",
+            ] {
+                connection.execute(statement).await.unwrap();
             }
             let database = db.options.get_database().unwrap();
             let user = format!("dw_up_{}", ulid::Ulid::new().to_string().to_lowercase());
@@ -2010,19 +1907,15 @@ mod tests {
             let before = (catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap());
             let result = upgrade(db.options.clone().username(&user).password(&password)).await;
             admin.execute(AssertSqlSafe(format!("DROP USER '{user}'@'%'"))).await.unwrap();
-            let mut left = Vec::new();
-            if code && rights == tables {
+            if allowed {
+                assert_eq!(result.unwrap().1, flavor.previous().version);
+            } else {
                 upgrade_refused(result, "native_schema_upgrade_rights_required");
                 assert_eq!((catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap()), before);
                 assert_eq!(marker_of(&markers(&mut connection).await.unwrap(), flavor).unwrap(), Marker::Previous);
                 upgrade(db.options.clone()).await.unwrap();
-            } else {
-                assert_eq!(result.unwrap().1, flavor.previous().version, "{rights}");
-                if code && matches!(flavor, Flavor::MySql) {
-                    left = vec![CHILD_SUMMARY_CATALOG; 2];
-                }
             }
-            assert_eq!(stored_code(&mut connection).await.unwrap(), left);
+            assert_eq!(stored_code(&mut connection).await.unwrap(), before.1);
             upgraded(&db, &mut connection).await;
             for open in [admin, connection] {
                 open.close().await.unwrap();

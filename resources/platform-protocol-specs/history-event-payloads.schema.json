@@ -989,7 +989,7 @@
             "required": ["event_type"],
             "properties": {
               "event_type": {
-                "const": "SelectionCandidateReady"
+                "const": "ConditionWaitSatisfied"
               }
             }
           },
@@ -1000,7 +1000,7 @@
             "required": ["type"],
             "properties": {
               "type": {
-                "const": "SelectionCandidateReady"
+                "const": "ConditionWaitSatisfied"
               }
             }
           }
@@ -1009,7 +1009,7 @@
       "then": {
         "properties": {
           "payload": {
-            "$ref": "#/$defs/payloads/SelectionCandidateReady"
+            "$ref": "#/$defs/payloads/ConditionWaitSatisfied"
           }
         }
       }
@@ -2038,6 +2038,39 @@
           }
         }
       },
+      "ConditionWaitSatisfied": {
+        "type": "object",
+        "description": "The worker found the condition of an open wait true.",
+        "additionalProperties": true,
+        "properties": {
+          "sequence": {
+            "type": "integer"
+          },
+          "condition_wait_id": {
+            "type": "string"
+          },
+          "condition_key": {
+            "type": "string"
+          },
+          "condition_definition_fingerprint": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "type": ["integer", "null"]
+          },
+          "timer_id": {
+            "type": "string"
+          },
+          "history_sequence": {
+            "type": "integer",
+            "description": "The last event of the history the worker decided with. Replay shows the workflow the signals and updates up to it."
+          },
+          "resolved_at": {
+            "type": "string",
+            "description": "The started_at of the worker's task. Workflow time after the wait is this time."
+          }
+        }
+      },
       "ConditionWaitCancelled": {
         "type": "object",
         "description": "A condition wait closed without being satisfied: its cancellation scope was delivered, or a parallel group cancelled its remaining members.",
@@ -2620,68 +2653,6 @@
             "items": {
               "type": "string"
             }
-          }
-        }
-      },
-      "SelectionCandidateReady": {
-        "type": "object",
-        "description": "A selection member finished and is a candidate to resolve the selection.",
-        "additionalProperties": true,
-        "required": [
-          "selection_group_id",
-          "selection_group_base_sequence",
-          "selection_group_size",
-          "member_key",
-          "member_index",
-          "member_base_sequence",
-          "member_size",
-          "operation_kind",
-          "operation_identity",
-          "outcome",
-          "resolution_event_id",
-          "resolution_event_type",
-          "resolution_event_sequence"
-        ],
-        "properties": {
-          "selection_group_id": {
-            "type": "string"
-          },
-          "selection_group_base_sequence": {
-            "type": "integer"
-          },
-          "selection_group_size": {
-            "type": "integer"
-          },
-          "member_key": {
-            "type": ["string", "integer"]
-          },
-          "member_index": {
-            "type": "integer"
-          },
-          "member_base_sequence": {
-            "type": "integer"
-          },
-          "member_size": {
-            "type": "integer"
-          },
-          "operation_kind": {
-            "type": "string"
-          },
-          "operation_identity": {
-            "type": "string"
-          },
-          "outcome": {
-            "type": "string",
-            "enum": ["completed", "failed"]
-          },
-          "resolution_event_id": {
-            "type": "string"
-          },
-          "resolution_event_type": {
-            "type": "string"
-          },
-          "resolution_event_sequence": {
-            "type": "integer"
           }
         }
       },

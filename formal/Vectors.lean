@@ -464,10 +464,6 @@ def opFields : Op → List String
 def outcomeFields : Outcome → List String
   | .appended seq => [field "expect" (jsonString "appended"), field "seq" (toString seq)]
   | .claimed cut => [field "expect" (jsonString "claimed"), field "cut" (toString cut)]
-  | .fencedSelectionBehindCut seq =>
-    [field "expect" (jsonString "fenced_selection_behind_cut"), field "resolved_seq" (toString seq)]
-  | .fencedUpdateBehindWake seq =>
-    [field "expect" (jsonString "fenced_update_behind_wake"), field "resolved_seq" (toString seq)]
   | .refused => [field "expect" (jsonString "refused")]
 
 def scenarioEntry (sc : Scenario) : String :=

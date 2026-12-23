@@ -128,7 +128,7 @@ async fn redrive_copies_every_completed_step_without_running_it_again() {
     for again in [true, false] {
         let run = redriven(&app, "rr-all", &from, 8).await;
         let history = run_history(&app, &json!("rr-all"), &run).await;
-        let expected = [("SignalWaitOpened", json!(1)), ("SignalReceived", Value::Null), ("MessageCursorAdvanced", Value::Null), ("SignalApplied", json!(1)),
+        let expected = [("SignalWaitOpened", json!(1)), ("SignalReceived", Value::Null), ("SignalApplied", json!(1)),
             ("ChildWorkflowScheduled", json!(2)), ("ChildRunStarted", json!(2)), ("ChildRunCompleted", json!(2)),
             ("ActivityScheduled", json!(3)), ("ActivityStarted", json!(3)), ("ActivityFailed", json!(3)),
             ("ActivityScheduled", json!(4)), ("ActivityStarted", json!(4)), ("ActivityCompleted", json!(4)),

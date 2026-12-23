@@ -56,8 +56,9 @@ async fn named_signal_waits_keep_both_original_runs_and_foreign_polls_isolated()
             before.1["events"][1]["payload"]["declared_signal_contracts"][0]["parameters"][0]["type"],
             "int"
         );
-        let timed = scoped(&app,namespaces[index],"POST",&format!("/api/worker/workflow-tasks/{}/complete",task["task_id"].as_str().unwrap()),
-            completion(&task,json!([{"type":"open_condition_wait","condition_key":"data:0","condition_definition_fingerprint":fingerprint,"timeout_seconds":-1}]))).await;
+        let timed = published_schemas::refusing("a negative time limit",
+            scoped(&app,namespaces[index],"POST",&format!("/api/worker/workflow-tasks/{}/complete",task["task_id"].as_str().unwrap()),
+            completion(&task,json!([{"type":"open_condition_wait","condition_key":"data:0","condition_definition_fingerprint":fingerprint,"timeout_seconds":-1}])))).await;
         assert_eq!(timed.0, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             scoped(&app, namespaces[index], "GET", &history_path, Value::Null).await,
@@ -898,7 +899,7 @@ async fn named_namespace_commands_like_php() {
     assert!(status.is_success(), "{status} {body}");
     let update = body["update_id"].clone();
     let task = claim_named(&app, "gamma").await;
-    assert_eq!(task["workflow_update_id"], update, "{task}");
+    assert_eq!(applied_update(&task), update, "{task}");
     let (status, body) = complete_named(&app, "gamma", &task,
         json!([{"type":"complete_update","update_id":update,"result":envelope(Payload::Long(2))}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");

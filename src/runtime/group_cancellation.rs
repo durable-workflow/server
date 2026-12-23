@@ -117,13 +117,13 @@ where
         let opening = waits.condition_opening(&wait.id).ok_or_else(cancellation_history_incomplete)?;
         let mut payload = super::wait_timeouts::wait_fields(&opening.payload);
         payload["sequence"] = json!(sibling.sequence);
-        if let Some(timer) = wait.timer_id() {
+        if let Some(timer) = wait.timer_id.as_deref() {
             payload["timer_id"] = json!(timer);
         }
         super::selections::merge(&mut payload, &sibling.metadata);
         payload[CAUSE] = cause.clone();
         Self::append(tx, run_id, "ConditionWaitCancelled", payload, None, None).await?;
-        if let Some(timer) = wait.timer_id().filter(|_| wait.fired_at.is_none()) {
+        if let Some(timer) = wait.timer_id.as_deref() {
             Self::cancel_group_timer(tx, run_id, timer, cause, at).await?;
         }
         Ok(())

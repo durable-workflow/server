@@ -6,8 +6,8 @@
 //! apply.
 use super::*;
 
-const RESUME_FIELDS: [&str; 21] = ["workflow_wait_kind", "open_wait_id", "resume_source_kind", "resume_source_id",
-    "workflow_update_id", "workflow_signal_id", "signal_name", "signal_wait_id", "signal_arguments", "workflow_command_id",
+const RESUME_FIELDS: [&str; 16] = ["workflow_wait_kind", "open_wait_id", "resume_source_kind", "resume_source_id",
+    "workflow_command_id",
     "activity_execution_id", "activity_attempt_id", "activity_type", "child_call_id", "child_workflow_run_id",
     "workflow_sequence", "workflow_event_type", "timer_id", "condition_wait_id", "condition_key",
     "condition_definition_fingerprint"];

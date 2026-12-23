@@ -517,9 +517,7 @@ ROTATED_REFUSAL_REASONS = frozenset(
         "workflow_task_attempt_mismatch",
     }
 )
-CLAIM_CUT_FENCE_REASONS = frozenset(
-    {"update_queued_behind_wake", "signal_queued_behind_selection"}
-)
+CLAIM_CUT_FENCE_REASONS = frozenset({"condition_wait_ended"})
 
 
 def _classify_receipt_outcome(

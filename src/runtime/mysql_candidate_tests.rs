@@ -200,7 +200,7 @@ store_methods! {
         let input = json!({"codec":"avro","blob":ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap()});
         let queue = format!("{}-owned", "q".repeat(80));
         let mut runs = Vec::new();
-        for (workflow, build) in [("range-open",None),("range-build",Some("build")),("range-closed",None)] {
+        for (workflow, build) in [("range-open",None),("range-build",Some("build")),("range-closed",None),("range-live",None)] {
             let started = self.start(json!({"workflow_id":workflow,"workflow_type":"bounds","task_queue":queue,"input":input}),
                 Default::default(), None, None).await.unwrap();
             let run = started["run_id"].as_str().unwrap().to_owned();
@@ -223,16 +223,14 @@ store_methods! {
                 let available = if index % 5 == 0 {None} else {Some(if index % 11 == 0 {future} else {past})};
                 let lease = if index % 16 == 0 {None} else {Some(if index % 8 == 0 {past} else {future})};
                 let build = match index % 7 { 0 => Some("other"), 1 => Some("build"), 2 => Some(""), _ => None };
-                // A live lease that the lease condition excludes is an
-                // update task, so it does not also fence the run's other
-                // workflow tasks (Server #1282) and the ranges stay populated.
+                // A live lease fences its run's other workflow tasks (Server
+                // #1282). It gets a run of its own, so the ranges stay populated.
                 let live = index % 4 == 0 && lease.is_some_and(|lease| lease > at);
-                Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,queue,task_type,status,priority,available_at,lease_expires_at,compatibility,payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
-                    .bind(id()).bind(&runs[index % runs.len()]).bind(self.namespace.as_ref())
+                Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,queue,task_type,status,priority,available_at,lease_expires_at,compatibility) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+                    .bind(id()).bind(if live { &runs[3] } else { &runs[index % 3] }).bind(self.namespace.as_ref())
                     .bind(if index % 19 == 0 {"elsewhere"} else {queue.as_str()}).bind(kind)
                     .bind(if index % 4 == 0 {"leased"} else {"ready"}).bind(if index == 24 {1} else {5 + (index % 3) as i64})
                     .bind(DB::optional_time(available)).bind(DB::optional_time(lease)).bind(build)
-                    .bind(DB::document(&if live { json!({"resume_source_kind":"workflow_update"}) } else { json!({}) }))
                     .execute(&mut *transaction).await.unwrap();
             }
         }
@@ -252,11 +250,6 @@ store_methods! {
         }
         transaction.commit().await.unwrap();
         let predecessor = super::store::task_candidates_sql!("FROM workflow_tasks t FORCE INDEX (dw_workflow_tasks_poll) STRAIGHT_JOIN workflow_runs r", "100");
-        // The shared template reads JSON with PostgreSQL's operator.
-        let predecessor: &'static str = Box::leak(predecessor
-            .replace("t.payload->>'resume_source_kind'", "JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.resume_source_kind'))")
-            .replace("o.payload->>'resume_source_kind'", "JSON_UNQUOTE(JSON_EXTRACT(o.payload,'$.resume_source_kind'))")
-            .into_boxed_str());
         for statistics in ["before", "after"] {
             if statistics == "after" {
                 Self::query("ANALYZE TABLE workflow_tasks,workflow_runs").execute(&self.pool).await.unwrap();

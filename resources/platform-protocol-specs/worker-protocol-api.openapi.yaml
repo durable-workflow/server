@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "119"
+  version: "121"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -275,8 +275,6 @@ x-durable-workflow-cancellation-scope-execution:
     fields: [kind, sequence, wait_id, timer_id, descriptor_hash]
     kinds: [signal, condition]
     membership: [SignalWaitOpened.cancellation_scope_id, ConditionWaitOpened.cancellation_scope_id, timeout_TimerScheduled.cancellation_scope_id]
-    occurrence_scope_change: { status: 409, reason: condition_wait_occurrence_mismatch }
-    cancelled_occurrence_reopen: { status: 409, reason: condition_wait_occurrence_cancelled }
   wait_delivery:
     order: waits_before_timers_activities_and_children
     receipt_schema: durable-workflow.scoped-wait-cancellation/v1
@@ -317,7 +315,7 @@ x-durable-workflow-cancellation-scope-execution:
       answer: { status: 409, reason: stale_attempt, recorded: false }
       history: ActivityCancellationAcknowledged
       evidence_source: activity_result
-      requires: [scope_fence_of_this_attempt, original_lease_owner, original_lease_credential]
+      requires: [scope_or_run_cancellation_of_this_attempt, original_lease_owner, original_lease_credential]
       receipts: one_per_fence_later_acknowledgement_returns_it_as_duplicate
     wake: { resume_source_kind: activity_cancellation_acknowledged, when: run_waiting_without_ready_or_leased_workflow_task_within_authority }
     authority_expired_wake:
@@ -358,10 +356,9 @@ x-durable-workflow-cooperative-cancellation-contract:
       cooperative cancellation request, before and after its delivery. A
       workflow can take one of these steps before the wait at which it sees the
       cancellation. Any other command is refused with
-      cancellation_cleanup_command_not_available. An update task's
-      complete_update or fail_update is answered with 409
-      update_queued_behind_wake instead: nothing is recorded, and the update is
-      delivered again or closes with the run.
+      cancellation_cleanup_command_not_available. complete_update and
+      fail_update stay allowed: a task answers every update that its history
+      applies, also beside a cancellation.
     refused_command_ends_the_claim:
       description: >
         When the request came while a worker ran the task, the claim didn't
@@ -578,26 +575,6 @@ x-durable-workflow-typed-search-attributes-contract:
       submit_attribute_types: allowed
     rejection_status: 409
     rejection_reason: typed_search_attributes_unavailable
-x-durable-workflow-condition-wait-occurrence-identity-contract:
-  minimum_protocol_version: "1.17"
-  command:
-    type: open_condition_wait
-    field: condition_wait_occurrence_id
-  authoring_gate:
-    workers_below_minimum: forbidden
-    rejection_status: 409
-    rejection_reason: condition_wait_occurrence_identity_unavailable
-    recorded: false
-  replay_gate:
-    history_with_occurrence_identity: requires_minimum_worker_protocol_version
-    history_without_occurrence_identity: compatible_older_workers_allowed
-    applies_to: [cold_replay, cached_poll, redelivery]
-  history:
-    field: condition_wait_occurrence_id
-    event_types: [ConditionWaitOpened, ConditionWaitSatisfied, ConditionWaitTimedOut, TimerScheduled, TimerFired, TimerCancelled]
-  version_independence:
-    server_below_minimum_rejects_worker_1_17: ahead_request_version
-    server_at_minimum_accepts_worker_1_16_for_unaffected_history: true
 x-durable-workflow-portable-worker-affinity-contract:
   minimum_protocol_version: "1.18"
   worker_capabilities: [local_activities, worker_sessions, sticky_execution]
@@ -2222,7 +2199,6 @@ components:
           schema:
             anyOf:
               - $ref: "#/components/schemas/WorkflowMetadataCapabilityFailure"
-              - $ref: "#/components/schemas/ConditionWaitOccurrenceIdentityFailure"
               - $ref: "#/components/schemas/PortableWorkerAffinityFailure"
               - $ref: "#/components/schemas/WorkerError"
     WorkflowTaskPollConflict:
@@ -2485,21 +2461,6 @@ components:
                 outcome: { type: string, const: rejected }
                 recorded: { type: boolean, const: false }
                 command_type: { type: string, enum: [upsert_memo, upsert_search_attributes] }
-    ConditionWaitOccurrenceIdentityFailure:
-      allOf:
-        - $ref: "#/components/schemas/WorkerError"
-        - type: object
-          required: [task_id, workflow_task_attempt, outcome, recorded, reason, requested_version, minimum_protocol_version, command_type, command_field]
-          properties:
-            task_id: { type: string, minLength: 1 }
-            workflow_task_attempt: { type: integer, minimum: 1 }
-            outcome: { type: string, const: rejected }
-            recorded: { type: boolean, const: false }
-            reason: { type: string, const: condition_wait_occurrence_identity_unavailable }
-            requested_version: { type: string }
-            minimum_protocol_version: { type: string, const: "1.17" }
-            command_type: { type: string, const: open_condition_wait }
-            command_field: { type: string, const: condition_wait_occurrence_id }
     WorkerSdkTooOldFailure:
       description: >-
         The worker's SDK doesn't prove who holds a task's lease, so the Server
@@ -2610,13 +2571,6 @@ components:
             field: { const: registration_token }
             required_for_every_worker: { type: boolean }
           description: The server verifies the lease owner's current registration token on lease requests. A worker may then declare the lease_registration_token capability and must send registration_token (LeaseRegistrationToken) on every lease request. required_for_every_worker is true by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down.
-        condition_wait_input_order:
-          type: string
-          const: durable_receipt_order
-          description: >
-            This Server can replay history marked for durable input ordering.
-            Workers that understand the marker register condition_wait_input_order.
-            A separate field on the workflow lease permits opening a new marked wait.
         timeout_cleanup:
           type: object
           required: [supported, version]
@@ -2633,16 +2587,6 @@ components:
             A worker reports an uncaught timeout-cleanup interruption with
             fail_workflow failure.interruption "timeout_cleanup"; any other
             failure records failed cleanup. The run always closes timed out.
-        condition_wait_occurrence_deadline:
-          type: boolean
-          description: >
-            Literal true accepts open_condition_wait deadline_policy "occurrence"
-            with condition_wait_timeout_budget_seconds. The server then keeps the
-            occurrence's first physical wait deadline (its timer fire_at) for every
-            same-chain reopen after a false wake. The chain is the run, occurrence
-            id, condition key, definition fingerprint and original budget; a new
-            occurrence or run gets a fresh budget. Without this capability a producer
-            must not send the policy, and per-open deadlines apply.
         activity_workflow_continuation:
           type: object
           description: >
@@ -2815,7 +2759,7 @@ components:
             minItems: 2
             maxItems: 2
             items: { type: string, enum: [activity, child, group, timer, signal, condition] }
-          description: The member kinds a two-member selection may pair, each in either order. A group is an all() group of children. A worker that finds no list assumes activity/timer, child/signal, child/condition, group/signal, group/condition and signal/signal. Server #1808 adds child/timer, group/timer and timer/condition. A timer that fires while a receipt-ordered condition member is open is a SelectionCandidateReady, as a child terminal is.
+          description: The member kinds a two-member selection may pair, each in either order. A group is an all() group of children. A worker that finds no list assumes activity/timer, child/signal, child/condition, group/signal, group/condition and signal/signal. Server #1808 adds child/timer, group/timer and timer/condition.
         workflow_task_poll_request_idempotency: { type: boolean, const: true }
         workflow_memo_updates:
           $ref: "#/components/schemas/WorkflowMemoUpdateCapability"
@@ -2823,12 +2767,6 @@ components:
           $ref: "#/components/schemas/MessageStreamsCapability"
         typed_search_attributes:
           $ref: "#/components/schemas/TypedSearchAttributesCapability"
-        condition_wait_occurrence_identity:
-          $ref: "#/components/schemas/ConditionWaitOccurrenceIdentityCapability"
-          description: >-
-            Advertised by a server that enforces the protocol 1.17 authoring
-            and replay gates for condition_wait_occurrence_id. Native Server
-            accepts the field without advertising the gates.
         update_validation_tasks: { type: boolean, const: true }
         workflow_updates:
           type: boolean
@@ -3039,23 +2977,6 @@ components:
         command_field: { type: string, const: attribute_types }
         history_field: { type: string, const: attribute_types }
         legacy_history_rule: { type: string, const: absent_metadata_is_unknown_type_identity }
-    ConditionWaitOccurrenceIdentityCapability:
-      type: object
-      additionalProperties: true
-      required: [supported, minimum_worker_protocol_version, command_type, command_field, history_field, history_events, history_routing]
-      properties:
-        supported: { type: boolean, const: true }
-        minimum_worker_protocol_version: { type: string, const: "1.17" }
-        command_type: { type: string, const: open_condition_wait }
-        command_field: { type: string, const: condition_wait_occurrence_id }
-        history_field: { type: string, const: condition_wait_occurrence_id }
-        history_events:
-          type: array
-          uniqueItems: true
-          minItems: 6
-          maxItems: 6
-          items: { type: string, enum: [ConditionWaitOpened, ConditionWaitSatisfied, ConditionWaitTimedOut, TimerScheduled, TimerFired, TimerCancelled] }
-        history_routing: { type: string, const: requires_minimum_worker_protocol_version }
     WorkerRuntime:
       type: string
       enum: [go, php, python, rust, typescript, java, external, other]
@@ -3638,14 +3559,16 @@ components:
         task.
         A leased task carries every resume context field, null when it does
         not apply, as PHP's workflowTaskResumeContext did; a worker should
-        still treat a missing field as null. Native adds timer_kind and
-        condition_wait_occurrence_id when they apply.
+        still treat a missing field as null. Native adds timer_kind when it
+        applies.
       properties:
         observability_context:
           description: Optional run start trace origin. Native projects it on an opted-in ordinary poll for the verified live claim.
           $ref: "#/components/schemas/CallerTraceContext"
         observability_links:
-          description: Optional links bound to the live claim. Native emits at most one command link for the retained signal or update of an opted-in ordinary workflow poll.
+          description: >-
+            Optional links bound to the live claim. An opted-in ordinary workflow poll gets one for each traced
+            command of the task, first a pending cancellation, then the signals and updates that the task applied.
           $ref: "#/components/schemas/WorkflowTraceLinks"
         ready_age_ms:
           $ref: "#/components/schemas/ClaimedTaskReadyAgeMs"
@@ -3656,20 +3579,13 @@ components:
         workflow_task_attempt: { type: integer, minimum: 1 }
         lease_owner: { type: string, minLength: 1 }
         lease_expires_at: { type: string, format: date-time }
-        condition_wait_input_order_authoring:
-          type: boolean
-          const: true
+        started_at:
+          type: string
+          format: date-time
           description: >
-            This lease may author a new ordered condition wait. Omission keeps
-            existing authoring behavior and does not disable replay of marked
-            history. Retried polls for the same claim preserve this field.
-        condition_wait_pending_input_sequence:
-          type: [integer, "null"]
-          minimum: 1
-          description: >
-            For a marked run, the first accepted signal or update that has not
-            settled in the task snapshot. Null means all accepted inputs seen
-            by this claim have settled. Omission means no snapshot was supplied.
+            When this claim began, never earlier than the last event of its
+            history. ConditionWaitSatisfied keeps it as resolved_at, and
+            workflow time after the wait is this time.
         sticky_worker_id:
           type: [string, "null"]
           description: Process identity holding this run's optional sticky affinity.
@@ -3691,28 +3607,16 @@ components:
         history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
         workflow_wait_kind:
           type: [string, "null"]
-          description: The wait this task applies, such as update, signal, activity, child, condition or timer. Null for a start or ordinary replay task.
+          description: The wait this task applies, such as activity, child, condition or timer. Null for a start, for an ordinary replay task, and for a task that a signal or an update woke, whose history applies the message.
         open_wait_id:
           type: [string, "null"]
-          description: Stable wait identity, such as update:{id}, signal-application:{id}, activity:{activity_execution_id} or timer:{timer_id}.
+          description: Stable wait identity, such as activity:{activity_execution_id} or timer:{timer_id}.
         resume_source_kind:
           type: [string, "null"]
-          description: The durable source that woke the task, such as workflow_update, workflow_signal, activity_execution, timer or child_workflow_run.
+          description: The durable source that woke the task, such as activity_execution, timer or child_workflow_run.
         resume_source_id:
           type: [string, "null"]
-          description: The identity of that source, such as the update, signal, activity execution, timer or child run id.
-        workflow_update_id:
-          type: [string, "null"]
-          description: The accepted update this task delivers. Requires the workflow_updates worker capability.
-        workflow_signal_id:
-          type: [string, "null"]
-          description: The accepted signal this task delivers.
-        signal_name:
-          type: [string, "null"]
-          description: The signal target when the task applies a signal or a timer-backed signal wait.
-        signal_wait_id:
-          type: [string, "null"]
-          description: The signal wait identity when the task applies a signal or a timer-backed signal wait.
+          description: The identity of that source, such as the activity execution, timer or child run id.
         workflow_command_id:
           type: [string, "null"]
           description: The control-plane command that produced the task, when there is one.
@@ -3746,12 +3650,6 @@ components:
         condition_definition_fingerprint:
           type: [string, "null"]
           description: The predicate fingerprint a keyed condition wait recorded.
-        signal_arguments:
-          description: The delivered signal's argument envelope, or null.
-          oneOf:
-            - type: object
-              additionalProperties: true
-            - type: "null"
         workflow_sequence:
           type: [integer, "null"]
           minimum: 1
@@ -3771,17 +3669,6 @@ components:
           x-durable-workflow-minimum-protocol-version: "1.20"
         replay_clock:
           $ref: "#/components/schemas/WorkerReplayClock"
-        condition_wait_resolution_clock_authoring:
-          type: boolean
-          const: true
-          description: This lease can author task_start_v1 on open_condition_wait.
-        condition_wait_resolution_clock:
-          $ref: "#/components/schemas/ConditionWaitResolutionClock"
-        condition_wait_resolution_clock_wait_id:
-          type: string
-          minLength: 1
-          maxLength: 191
-          description: The physical wait authorized to consume this task's clock. Present with the candidate.
     SdkBehaviorFlagSet:
       type: array
       uniqueItems: true
@@ -3820,34 +3707,6 @@ components:
         states:
           type: object
           additionalProperties: { enum: [unready, inactive, active] }
-    ConditionWaitResolutionClockConfirmation:
-      type: string
-      minLength: 1
-      maxLength: 191
-      description: >-
-        Physical wait ID confirmed satisfied by the first workflow task to
-        pass that wait on a capable lease. A capable signal lease can use its
-        bound candidate. Other tasks preserve the previous clock. Without
-        confirmation, a signal task at a marked wait records no satisfaction
-        and may only settle the signal, reopen the same
-        occurrence, or close the run with fail_workflow. complete_workflow,
-        continue_as_new and every other advancing command are refused with
-        condition_wait_resolution_clock_confirmation_required.
-    ConditionWaitResolutionClock:
-      type: object
-      additionalProperties: false
-      required: [schema, resolved_at]
-      description: >-
-        On a workflow task, a candidate instant to consume when an opted-in
-        condition wait is satisfied during the task. Its ConditionWaitSatisfied
-        history payload carries the same object for replay.
-      properties:
-        schema: { type: string, const: durable-workflow.condition-wait-resolution-clock/v1 }
-        resolved_at:
-          type: string
-          format: date-time
-          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$'
-          description: Assigned when the workflow task is created. Stable across retries and re-leases.
     WorkerReplayClock:
       type: object
       additionalProperties: false
@@ -4133,10 +3992,6 @@ components:
       description: Ordinary retained prefix before scope opening. Does not admit local callbacks.
       allOf:
         - $ref: "#/components/schemas/PreparedLocalCheckpointRequest"
-        - type: object
-          properties:
-            condition_wait_resolution_clock_wait_id:
-              $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
     CancellationScopeCheckpointResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
@@ -5188,8 +5043,6 @@ components:
           $ref: "#/components/schemas/LeaseRegistrationToken"
         lease_owner: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
-        condition_wait_resolution_clock_wait_id:
-          $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
         activity_poll:
           $ref: "#/components/schemas/CarriedActivityPollRequest"
           description: Requires server capability workflow_task_completion_activity_poll. A transport poll is separate from authored completion idempotency.
@@ -5328,72 +5181,30 @@ components:
             required: [type]
           then:
             properties:
-              condition_wait_occurrence_id:
-                type: [string, "null"]
-                x-durable-workflow-minimum-protocol-version: "1.17"
-                description: SDK-authored stable identity for one logical condition-wait occurrence.
-              deadline_policy:
-                type: [string, "null"]
-                enum: [occurrence, null]
-                x-durable-workflow-server-capability: condition_wait_occurrence_deadline
-                description: >
-                  "occurrence" keeps this occurrence's first-open wall deadline across
-                  false-wake reopens. It requires a nonempty condition_wait_occurrence_id,
-                  condition_wait_timeout_budget_seconds and an integer timeout_seconds no
-                  greater than that budget; the first open's timeout_seconds equals it.
-                  Reopens record occurrence_deadline_at and fire exactly then, already due
-                  if it has passed. Conflicts refuse with nothing written:
-                  condition_wait_occurrence_mismatch (identity or budget differs),
-                  condition_wait_occurrence_timed_out (the chain's timeout already fired),
-                  condition_wait_anchor_unavailable (no provable first anchor). Invalid
-                  shapes refuse 422 invalid_condition_deadline_policy.
-              condition_wait_timeout_budget_seconds:
+              condition_key: { type: [string, "null"], maxLength: 191 }
+              condition_definition_fingerprint: { type: [string, "null"], maxLength: 191 }
+              timeout_seconds:
                 type: [integer, "null"]
                 minimum: 0
-                x-durable-workflow-server-capability: condition_wait_occurrence_deadline
-                description: >
-                  The original authored timeout T of the occurrence, distinct from
-                  timeout_seconds, which is the worker's remaining replay budget.
-              condition_wait_input_order:
-                type: string
-                const: durable_receipt_order
-                x-durable-workflow-server-capability: condition_wait_input_order
-                description: >
-                  Requires deadline_policy occurrence and permission on the
-                  original workflow claim. Its original timer bounds the
-                  eligible applied effects by receipt sequence.
-              condition_wait_resolution_clock_policy:
-                type: string
-                const: task_start_v1
-                x-durable-workflow-worker-capability: condition_wait_resolution_clock
-                description: >-
-                  The opening records the wait's resolution clock policy.
-                  Requires a root wait and a nonempty condition_wait_occurrence_id.
-                  Author it only on a lease allowing resolution clock
-                  authoring, and preserve it on reopens of the same occurrence.
+                description: The wait's time limit. Nothing restarts it.
         - if:
             properties:
               type: { const: resolve_condition_wait }
             required: [type]
           then:
-            required: [condition_wait_id, satisfied]
-            x-durable-workflow-worker-capability: condition_wait_input_order
+            required: [sequence]
+            description: >
+              Ends an open condition wait whose condition is true. The worker
+              evaluates every open condition in each workflow task and sends
+              nothing for the false ones. In a race it names the first true
+              member. A wait may be opened and ended by one completion. If the
+              wait ended after the claim, the answer is 409
+              condition_wait_ended and the task is offered again.
             properties:
-              condition_wait_id: { type: string, minLength: 1, maxLength: 191 }
-              satisfied: { type: boolean }
-              input_receipt_sequence:
+              sequence:
                 type: integer
                 minimum: 1
-                description: Receipt of the applied input that first satisfied the predicate.
-              competing_resolution_event_id:
-                type: string
-                minLength: 1
-                maxLength: 191
-                description: >
-                  With satisfied false, selects the exact competing terminal
-                  event identified by SelectionCandidateReady after evaluating
-                  the earlier eligible inputs. This leaves the condition wait
-                  itself unresolved.
+                description: The workflow sequence of the wait's ConditionWaitOpened.
         - if:
             properties:
               type: { const: record_local_activity }
@@ -5868,9 +5679,6 @@ components:
                     accepted update cannot end this way (422
                     development_workflow_task_waiting_messages_unqualified).
                     Any other type fails the attempt and retries the task.
-            condition_wait_resolution_clock_wait_id:
-              $ref: "#/components/schemas/ConditionWaitResolutionClockConfirmation"
-              description: Accepted on a waiting-for-history report.
     ActivityFailureCauseChainCapability:
       type: object
       additionalProperties: false

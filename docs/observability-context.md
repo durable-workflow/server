@@ -101,14 +101,15 @@ business payloads, and poll receipts.
 
 Native advertises `links_schema: durable-workflow.trace-links` for signal,
 update, and cooperative cancellation command links. An ordinary workflow poll that opts in when
-acquiring the task can return one link in `task.observability_links`.
-Match the link's `command_id` to `task.workflow_command_id` for signal and
-update links or to `task.cancellation_request.request_id` for a pending
-cancellation. If the same task carries a traced pending cancellation and a
-signal or update, the cancellation takes precedence for the one link.
+acquiring the task can return one link for each traced command of the task in
+`task.observability_links`: a pending cancellation first, then the signals and
+updates that the task applied, in the order in which they arrived. Match a
+link's `command_id` to `task.cancellation_request.request_id`, or to the
+`workflow_command_id` of a `SignalApplied` or `UpdateApplied` in the task's
+history. `max_links` and `max_links_bytes` limit them.
 Native stores the trace parent with the newly accepted command
 and keeps it when a retried request returns the original command. A retry
-of the poll projects the same link while its granting lease and registration
+of the poll projects the same links while its granting lease and registration
 remain current. A claim acquired without this opt-in requires a new attempt
 before it can carry a command link. Command carriers and grants use private
 storage and stay outside public history, portable exports, and poll receipts.

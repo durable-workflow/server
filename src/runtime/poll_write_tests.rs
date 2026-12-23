@@ -27,7 +27,7 @@ store_methods! {
                         "start_to_close_timeout":120,"schedule_to_close_timeout":600,"heartbeat_timeout":300}]}),
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
                 super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
-                Default::default(), None, None).await.unwrap();
+                Default::default(), None).await.unwrap();
             let activity = Self::query("SELECT id FROM activity_executions WHERE workflow_run_id=$1")
                 .bind(run_id).fetch_one(&self.pool).await.unwrap();
             let scheduled_id = DB::string(&activity, "id").unwrap();
@@ -186,7 +186,7 @@ store_methods! {
                     "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands}),
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
                 super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
-                Default::default(),None,None)).await;
+                Default::default(), None)).await;
             let answer = answer.unwrap();
             assert_eq!(answer["recorded"],true);
             assert_eq!(answer["run_status"],expected);
@@ -252,7 +252,7 @@ store_methods! {
                     task["task_id"].as_str().unwrap(),body,
                     std::sync::Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
                     super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
-                    Default::default(),None,None)).await;
+                    Default::default(), None)).await;
                 let answer = answer.unwrap();
                 assert_eq!(answer["recorded"],true,"{answer}");
                 assert_eq!(answer["run_status"],expected);
