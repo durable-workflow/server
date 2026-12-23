@@ -619,8 +619,8 @@ impl MySqlStorage {
     pub(super) fn into_pool(self) -> MySqlPool {
         self.pool
     }
-    /// Opens the database for a Server and creates its tables on the first
-    /// start.
+    /// Opens the database for a Server. Creates its tables on the first start,
+    /// and upgrades those of the schema before this one.
     pub async fn open(connect_options: MySqlConnectOptions) -> Result<Self> {
         let connect_options = options(connect_options);
         let mut read = MySqlConnection::connect_with(&connect_options).await?;
@@ -634,7 +634,11 @@ impl MySqlStorage {
         }
         .await;
         read.close().await?;
-        result?;
+        if super::schema_upgrade::needed(&result) {
+            super::schema_upgrade::upgraded_at_start(upgrade(connect_options.clone()).await?.1);
+        } else {
+            result?;
+        }
         let mut connection = MySqlConnection::connect_with(&connect_options).await?;
         let result=async {
             configure(&mut connection).await?;
@@ -773,7 +777,7 @@ mod tests {
             MySql::drop_database(&self.url).await.unwrap();
         }
     }
-    fn refused(result: Result<MySqlStorage>, expected: &str) {
+    fn refused<T>(result: Result<T>, expected: &str) {
         match result {
             Err(super::super::RuntimeError::Refused { reason, .. }) => assert_eq!(reason, expected),
             Err(error) => panic!("unexpected qualification error: {error}"),
@@ -1923,7 +1927,7 @@ mod tests {
         for stop in [0, 1, 27, 28, last - 4, last - 3, last - 2, last - 1, last, last + 1] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
-            refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_required");
+            refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
             let view = (format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), &[][..]);
             for (statement, done) in changes().into_iter().chain([view]).take(stop) {
@@ -1931,8 +1935,13 @@ mod tests {
                     assert!(database_error(&error).is_some_and(|number| done.contains(&number)), "{error}");
                 }
             }
-            refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_incomplete");
-            assert_eq!(upgrade(db.options.clone()).await.unwrap(), (flavor.name(), flavor.previous().version), "stopped after {stop}");
+            refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_incomplete");
+            // Three Servers start at once: one goes on, the others wait.
+            let open = || MySqlStorage::open(db.options.clone());
+            let (one, two, three) = tokio::join!(open(), open(), open());
+            for storage in [one, two, three] {
+                storage.unwrap_or_else(|error| panic!("stopped after {stop}: {error}")).close().await;
+            }
             upgraded(&db, &mut connection).await;
             connection.close().await.unwrap();
             db.remove().await;

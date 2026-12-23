@@ -25,10 +25,10 @@ polling use durable task rows as the lease source of truth, so a load balancer
 needs no sticky sessions for poll, heartbeat, complete or fail requests. A
 task leased through one replica can be completed through another.
 
-Native never upgrades its schema on start. A replica whose binary expects a
-newer schema refuses with `native_schema_upgrade_required` and stays unready,
-so a load balancer that routes on `/api/ready` keeps traffic on replicas that
-match the database.
+The first replica of a new version upgrades the schema when it starts, and the
+others wait for it. A replica of an older version is then unready, so a load
+balancer that routes on `/api/ready` sends traffic only to replicas that match
+the database.
 
 ## Upgrades
 
@@ -36,8 +36,8 @@ match the database.
   replicas one at a time; mixed patch versions serve the same database during
   the roll.
 - **A release whose notes announce a schema change** is a stop-the-world
-  upgrade. Stop every replica, back up the database, run the new image's
-  `schema-upgrade`, then start the replicas on the new image. See
+  upgrade. Stop every replica, back up the database, then start the replicas on
+  the new image. See
   [Upgrading the Server](upgrading.md), also for the PHP Server.
 
 ## CI Harness

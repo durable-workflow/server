@@ -105,9 +105,7 @@ clients must check it before offering a pause.
 ## Schema
 
 The table is added by native schema SQLite 12, PostgreSQL 13, MariaDB 13 and
-MySQL 14. An existing database needs the stopped-node backup and explicit
-`schema-upgrade` before the new binary starts; startup refuses an older
-schema with `native_schema_upgrade_required`.
+MySQL 14.
 
 `tests/execution/task_queue_pauses.rs` covers named-namespace isolation
 (a pause in one namespace neither shows in nor holds another's same-named
