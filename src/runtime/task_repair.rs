@@ -722,7 +722,8 @@ where
 
     /// A new worker process on `queue` may have the code that can replay the
     /// blocked runs. They are tried within the next minute, but none of them
-    /// more than once a minute, however often workers restart.
+    /// more than once a minute, however often workers restart. Runs that all
+    /// failed just now are spread over the 15 seconds after that minute.
     pub(super) async fn try_blocked_runs_sooner(tx: &mut Transaction<'_, DB>, namespace: &str, queue: &str) -> Result<()> {
         let (at, minute) = (now(), Duration::minutes(1));
         let waiting = Self::query("SELECT id,workflow_run_id,available_at,updated_at FROM workflow_tasks \
@@ -732,7 +733,8 @@ where
         for task in &waiting {
             let run_id = DB::string(task, "workflow_run_id")?;
             let failed_at = DB::optional_instant(task, "updated_at")?.unwrap_or(at);
-            let sooner = (at + minute * super::task_failures::spread(&run_id) as i32 / 256).max(failed_at + minute);
+            let share = super::task_failures::spread(&run_id) as i32;
+            let sooner = (at + minute * share / 256).max(failed_at + minute + minute * share / 1024);
             if sooner < DB::instant(task, "available_at")? {
                 Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2")
                     .bind(DB::bind_time(sooner)).bind(DB::string(task, "id")?).execute(&mut **tx).await?;
