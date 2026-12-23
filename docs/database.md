@@ -4,7 +4,7 @@ The Server keeps everything in one database: SQLite, PostgreSQL, MySQL or MariaD
 
 ## Upgrade the schema
 
-The Server creates its tables in an empty database, and upgrades those of an
+The Server creates its tables when it first starts on a database, and upgrades those of an
 earlier release when it starts. The release notes say when a release changes the
 schema. Patch releases never do.
 
@@ -35,9 +35,21 @@ change of a table at once, so the engine in `dw_server_schema` is
 `native_schema_upgrade_incomplete`, except the new one, which goes on from any
 point when it starts.
 
+## What you may add
+
+At every start, the Server checks that its own tables, columns, constraints and
+indexes are there and unchanged. It ignores everything else: extensions such as
+`pg_stat_statements`, your own tables, views, functions and triggers, other
+schemas, and additional indexes on the Server's tables. An additional column or
+constraint in one of the Server's tables is refused, because it can make every
+write fail.
+
+If something of the Server is missing or changed, it doesn't start, and the log
+names it. PostgreSQL uses the schema `public`.
+
 ## Triggers on MySQL and MariaDB
 
-3.76.0 and later have no triggers. For 3.75.1 and older, see
+3.76.0 and later create no triggers. For 3.75.1 and older, see
 [their documentation](https://github.com/durable-workflow/server/blob/3.75.1/docs/native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb).
 
 ## Prepared statements

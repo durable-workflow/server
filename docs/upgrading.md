@@ -148,5 +148,7 @@ guide, under
 | `native_schema_upgrade_rights_required` | Give the database user the rights `ALTER`, `INDEX` and `DROP` on the database, and start again |
 | `native_initialization_busy` | Another Server creates or upgrades the tables. Wait until it has finished |
 | `native_schema_newer_than_binary` | A newer version upgraded the database. Start that version, or [go back](#going-back) |
-| `native_schema_catalog_mismatch`, `native_migration_history_mismatch` | Somebody changed the tables, or a backup was restored in part. Restore a complete backup |
+| `native_schema_catalog_mismatch` | A table, column, constraint or index of the Server is missing or changed. The log names it. Undo the change, or restore a complete backup. What you add yourself, like an index, a table or an extension, isn't checked |
+| `database_table_exists` | The database already has a table with a name that the Server needs. The log names it. Use another database |
+| `native_migration_history_mismatch` | Somebody changed the table `_sqlx_migrations`, or a backup was restored in part. Restore a complete backup |
 | `native_schema_not_initialized` | The database is empty. Check `DB_CONNECTION` and `DB_DATABASE`, or start the Server to create the tables |
