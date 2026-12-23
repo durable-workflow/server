@@ -5053,13 +5053,15 @@ where
     }
 
     /// The checks that put a completed task back behind the run's next turn,
-    /// and the answer for its worker. Nothing of the completion is recorded.
+    /// and the answer for its worker. Of the completion, only the outcomes of
+    /// its local activities are recorded, with the commands before them.
     ///
     /// Not an `async fn`, like
     /// [`complete_or_checkpoint`](Self::complete_or_checkpoint): the
     /// completion's own poll frame is the largest there is.
     fn release_behind_turn<'a>(
-        tx: &'a mut Transaction<'_, DB>, run: &'a DB::Row, task: &'a DB::Row, attempt: &'a Value, commands: &'a [Value], deferred: bool,
+        &'a self, tx: &'a mut Transaction<'_, DB>, run: &'a DB::Row, task: &'a DB::Row, attempt: &'a Value, commands: &'a [Value], deferred: bool,
+        recorded: &'a RecordedCommands<'a>,
     ) -> super::group_commit::BoxedTurn<'a, Option<Value>> {
         Box::pin(async move {
             let run_id = DB::string(run, "id")?;
@@ -5074,7 +5076,8 @@ where
                 && DB::document_row(task, "payload")?[super::cooperative::CLAIM_KEY]["carried_cancellation"].is_null()
                 && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?, Self::authored_sequence(tx, &run_id).await?)
             {
-                return Self::release_behind_request(tx, &run_id, task, attempt, reason).await.map(Some);
+                let kept = self.record_finished_local_activities(tx, run, task, attempt, commands, recorded).await?;
+                return Self::release_behind_request(tx, &run_id, kept.as_ref().unwrap_or(task), attempt, reason).await.map(Some);
             }
             if let Some(ended) = Self::condition_ended_since_claim(tx, &run_id, task, commands).await? {
                 refused(super::condition_waits::ENDED)?;
@@ -5506,7 +5509,8 @@ where
         } else {
             self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"]).await?
         };
-        if let Some(response) = Self::release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], &commands, deferred).await? {
+        if let Some(response) = self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred,
+            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits }).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
@@ -8135,6 +8139,15 @@ enum ActivityPayloadState<'a> {
         started_at: DateTime<Utc>,
     },
     Completed(DateTime<Utc>),
+}
+
+/// What a completion prepared for its commands before it took them.
+pub(super) struct RecordedCommands<'a> {
+    pub(super) codec: &'a Arc<Semaphore>,
+    pub(super) external: &'a super::external_resolution::PreparedCommands,
+    pub(super) local: &'a std::collections::BTreeMap<usize, super::local_activities::Record>,
+    pub(super) exceptions: &'a std::collections::BTreeMap<usize, String>,
+    pub(super) limits: &'a super::memo_limits::StructuralLimits,
 }
 
 /// What a workflow task's non-terminal commands are applied with: the run
