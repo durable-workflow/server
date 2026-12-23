@@ -115,13 +115,6 @@ const NAMES: &[Name] = &[
             deletes those runs and their tasks. A deleted run takes no continuation.",
     },
     Name {
-        file: "runtime/mysql_checkpoint_catalog.rs",
-        literal: "workflow_history_events",
-        count: 1,
-        use_: "Names the table whose MySQL triggers maintain `dw_child_summary_checkpoints`. The triggers write \
-            only the checkpoint table.",
-    },
-    Name {
         file: "runtime/operator_metrics.rs",
         literal: "workflow_history_events",
         count: 4,

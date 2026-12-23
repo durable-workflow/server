@@ -172,9 +172,9 @@ The payload is the engine's `serviceOperationEventPayload`
   plane's `serialize` view of the call (`plane_view`), plus `accepted`,
   `idempotent_replay`, `reason` and `handler`.
 
-A failure adds `exception_type`, `exception_class: "RuntimeException"`,
-`message`, `code: 0` and `exception {class, type, message, code}`. These come
-from `serviceOperationFailurePayload`. Native also records `task`, as its
+A failure adds `exception_type`, `message`, `code: 0` and
+`exception {type, message, code}`. It has no class, because no program raised
+it (Server #2114). Native also records `task`, as its
 other step events do. The terminal payload drops it.
 
 Native never records `ServiceOperationScheduled`. The engine records it only
@@ -418,7 +418,7 @@ The handler is in `service_call_activities.rs`, and both paths call the same
   | --- | --- | --- |
   | Completed | `WorkflowCompleted` | `completed`, with the activity's result as `metadata.nexus_result`. |
   | Failed after its last retry, or a non-retryable failure | `WorkflowFailed` | `failed` / `handler_failed`. The typed error is the failure's `exception_type`, else its `exception_class`. The message is the failure's `message`. |
-  | Timed out (schedule-to-start, start-to-close or schedule-to-close) with no retry left | `WorkflowFailed` | `failed` / `handler_failed`, typed `Workflow\V2\Exceptions\ActivityTimeoutException`. |
+  | Timed out (schedule-to-start, start-to-close or schedule-to-close) with no retry left | `WorkflowFailed` | `failed` / `handler_failed`, typed `activity_timed_out`. |
   | Host run cancelled or terminated through the workflow routes | Closed by `resolve_child` | `cancelled`, or `failed` / `handler_failed`. |
 
   A retryable failure retries only the activity, and the call stays open.

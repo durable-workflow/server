@@ -65,8 +65,8 @@ services:
       MYSQL_ROOT_PASSWORD: race-database-root
     # MySQL's defaults, stated so the harness can check them, plus TLS for
     # every connection. Binary logging stays on; trusting function creators
-    # lets the application account install native's checkpoint triggers
-    # (docs/database.md, Triggers on MySQL and MariaDB) without changing durability.
+    # lets the application account of 3.75.1 and older install its checkpoint
+    # triggers without changing durability.
     command: ["--innodb-flush-log-at-trx-commit=1", "--sync-binlog=1", "--require-secure-transport=ON", "--log-bin-trust-function-creators=1"]
     volumes:
       - mysql-data:/var/lib/mysql

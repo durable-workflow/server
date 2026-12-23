@@ -8,6 +8,7 @@ import type {
   WaitRecord,
   WorkflowDescribe,
 } from '@/api/types';
+import { formatTimestamp } from '@/lib/format';
 
 /**
  * Pure helpers for the run page. They read only what the Server returned and
@@ -197,28 +198,41 @@ export function runDiagnostics(input: {
     });
   }
 
-  const latest = debug?.latest_workflow_task_failure;
-  if (latest) {
-    const replay = JSON.stringify(latest).toLowerCase().includes('replay');
-    const attempts = num(latest.attempt_count) ?? num(latest.attempt);
-    if (replay) {
-      results.push({
-        id: 'replay-blocked',
-        severity: 'bad',
-        title: 'Replay blocked',
-        detail: 'A worker could not replay this run\'s history. Deploy a compatible worker, then repair the run.',
-      });
-    } else if (attempts !== null && attempts >= DIAGNOSTIC_DEFAULTS.workflowTaskFailureAttempts) {
-      results.push({
-        id: 'workflow-task-failures',
-        severity: 'bad',
-        title: 'Workflow task keeps failing',
-        detail: `The workflow task failed ${attempts} times.`,
-      });
-    }
+  const attention = describe?.task_attention;
+  const blocked = attention?.reason === 'workflow_replay_blocked';
+  if (attention && blocked) {
+    results.push({
+      id: 'replay-blocked',
+      severity: 'bad',
+      title: `Replay blocked since ${formatTimestamp(attention.blocked_since)}`,
+      detail: [
+        attention.message,
+        attention.next_step,
+        `Failed tries: ${attention.consecutive ?? 1}.`,
+        attention.next_try_at ? `Next try: ${formatTimestamp(attention.next_try_at)}.` : 'A worker is trying it now.',
+      ].filter(Boolean).join(' '),
+    });
+  } else if (attention) {
+    results.push({
+      id: 'lease-lost',
+      severity: 'warn',
+      title: 'Workers keep losing the workflow task',
+      detail: `The task's lease ran out ${attention.consecutive ?? 'several'} times in a row before a worker finished it. Look for workers that crash or need too long for it.`,
+    });
   }
 
-  for (const task of debug?.pending_workflow_tasks ?? []) {
+  const latest = debug?.latest_workflow_task_failure;
+  const failures = latest ? num(latest.attempt_count) ?? num(latest.attempt) : null;
+  if (!blocked && failures !== null && failures >= DIAGNOSTIC_DEFAULTS.workflowTaskFailureAttempts) {
+    results.push({
+      id: 'workflow-task-failures',
+      severity: 'bad',
+      title: 'Workflow task keeps failing',
+      detail: `The workflow task failed ${failures} times.`,
+    });
+  }
+
+  for (const task of blocked ? [] : debug?.pending_workflow_tasks ?? []) {
     const attempts = num(task.attempt_count);
     if (attempts !== null && attempts >= DIAGNOSTIC_DEFAULTS.workflowTaskFailureAttempts && !results.some((item) => item.id === 'workflow-task-failures')) {
       results.push({

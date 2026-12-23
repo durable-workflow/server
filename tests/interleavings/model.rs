@@ -73,11 +73,11 @@ pub(crate) enum ChildEnd {
     Cancelled,
 }
 
-/// An open workflow task, and whether it only delivers an update.
+/// An open workflow task, and whether a worker couldn't replay it.
 #[derive(Clone, Debug, PartialEq)]
 struct OpenTask {
     id: String,
-    update: bool,
+    blocked: bool,
 }
 
 /// One step the explorer can take.
@@ -108,7 +108,7 @@ pub(crate) enum Action {
     AdvanceClock,
     /// The worker can't replay the history and reports its turn as blocked.
     BlockReplay,
-    /// An operator repairs the run while a task of it is blocked.
+    /// An operator repairs the run while a blocked task of it pauses.
     Repair,
     /// The run's child workflow ends.
     EndChild(ChildEnd),
@@ -253,8 +253,8 @@ pub(crate) struct Scenario {
     pub(crate) activity: fn(&str) -> ActivityRules,
     /// The explorer may let the leased workflow task's lease expire once.
     pub(crate) lease_expiry: bool,
-    /// How many turns the explorer may report as replay blocked. A blocked
-    /// run continues with a repair or with a later wake.
+    /// How many turns the explorer may report as replay blocked. The Server
+    /// offers a blocked task again by itself after a pause (Server #2109).
     pub(crate) replay_blocks: u8,
     /// Steps to the state this scenario is about, if the search would reach it
     /// late. The breadth-first search starts there and from nothing.
@@ -404,12 +404,6 @@ pub(crate) struct World {
     expiries_used: u8,
     restarts_used: u8,
     blocks_used: u8,
-    /// A task of the run is blocked, and no repair has made it ready since.
-    blocked: bool,
-    /// The tasks that a worker couldn't replay since the last repair.
-    blocked_tasks: Vec<String>,
-    /// Repairs refused since the last one that worked.
-    repairs_refused: u8,
     /// A turn of the workflow has seen the run's cancellation. From then on
     /// the Server holds the run's updates and closes them with the run
     /// (docs/contracts/terminal-update-closure.md).
@@ -463,9 +457,6 @@ impl World {
             expiries_used: 0,
             restarts_used: 0,
             blocks_used: 0,
-            blocked: false,
-            blocked_tasks: Vec::new(),
-            repairs_refused: 0,
             updates_held: false,
             history: Vec::new(),
             status: "none".into(),
@@ -572,7 +563,7 @@ impl World {
         if self.turn.is_some() && self.blocks_used < self.scenario.replay_blocks {
             actions.push(Action::BlockReplay);
         }
-        if self.blocked && !self.closed() && self.repairs_refused < 2 {
+        if self.paused().is_some() && !self.closed() {
             actions.push(Action::Repair);
         }
         if self.open_child().is_some() {
@@ -610,7 +601,15 @@ impl World {
         let parse = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&chrono::Utc));
         let scheduled =
             self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now());
-        [self.next_timer(), scheduled].into_iter().flatten().min()
+        [self.next_timer(), scheduled, self.paused()].into_iter().flatten().min()
+    }
+
+    /// When the Server offers a blocked task of the run again.
+    fn paused(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.debug["pending_workflow_tasks"].as_array().into_iter().flatten()
+            .filter(|task| task["replay_blocked"] == true && task["status"] == "ready")
+            .filter_map(|task| chrono::DateTime::parse_from_rfc3339(task["available_at"].as_str()?).ok())
+            .map(|at| at.with_timezone(&chrono::Utc)).filter(|at| *at > self.server.now()).min()
     }
 
     /// The earliest pending timer's `fire_at`.
@@ -660,7 +659,7 @@ impl World {
             (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token)
         })));
         state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned,
-            self.blocks_used, self.blocked, self.repairs_refused, self.updates_held)));
+            self.blocks_used, self.paused().is_some(), self.updates_held)));
         state.push(format!("run {}", self.status));
         for event in &self.history {
             let payload = &event["payload"];
@@ -812,9 +811,13 @@ impl World {
         if !self.started() || self.closed() || self.turn.is_some() || self.token.is_none() {
             return Ok(());
         }
-        let tasks = self.debug["pending_workflow_tasks"].as_array().map(Vec::len).unwrap_or(0);
-        // A blocked run waits for its repair.
-        if tasks > 0 || self.blocked {
+        let tasks = self.debug["pending_workflow_tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let blocked = tasks.iter().any(|task| task["replay_blocked"] == true);
+        if blocked != (self.debug["execution"]["liveness_state"] == "workflow_replay_blocked") {
+            return Err(fail("blocked-run-shows", format!("liveness_state {} with the tasks {}", self.debug["execution"]["liveness_state"],
+                short(&self.debug["pending_workflow_tasks"], 600))));
+        }
+        if !tasks.is_empty() {
             return Ok(());
         }
         let undelivered = self.undelivered_signals();
@@ -1230,13 +1233,6 @@ impl World {
             return Ok(false);
         }
         let id = task["task_id"].as_str().unwrap_or_default().to_owned();
-        // The Server offered the blocked task again, because a time limit
-        // passed while an input waits (Server #2109). The run isn't blocked
-        // any more, unless this turn fails as well.
-        if self.blocked_tasks.contains(&id) {
-            self.blocked = false;
-            self.blocked_tasks.clear();
-        }
         // The server records a task for each wake, beside a ready one
         // (src/runtime/selections.rs coalesces only parallel groups), so a
         // task still ready now may resume what this turn consumes.
@@ -1586,7 +1582,7 @@ impl World {
         debug["pending_workflow_tasks"].as_array().into_iter().flatten().filter(open)
             .filter_map(|task| Some(OpenTask {
                 id: task["task_id"].as_str()?.to_owned(),
-                update: task["workflow_resume_source_kind"] == "workflow_update",
+                blocked: task["replay_blocked"] == true,
             })).collect()
     }
 
@@ -1607,54 +1603,26 @@ impl World {
         if let Some(signal) = turn.task["workflow_signal_id"].as_str() {
             self.delivered_signals.remove(signal);
         }
-        self.blocked = true;
-        self.blocked_tasks.push(id);
-        self.repairs_refused = 0;
+        // The same task is offered again, unless another turn is open already.
+        let open = self.open_workflow_tasks().await;
+        if answer["next_task_id"] != Value::Null && answer["next_task_id"] != *id || !open.iter().any(|task| task.blocked) {
+            return Err(fail("replay-blocks", format!("fail -> {}; then {open:?}", short(&answer, 400))));
+        }
         Ok(())
     }
 
-    /// Server #2057 and #2060: a repair makes the blocked task the run's one
-    /// open task that runs the workflow. If another one is open, for example
-    /// because a timer fired first, the repair names it and changes nothing.
-    /// An update's task doesn't run the workflow, so it stays and waits behind
-    /// the repaired one (#2063). If the Server has offered the blocked task
-    /// again, because a time limit passed while an input waits, there is
-    /// nothing left to repair, also if it's an update's task (#2109).
+    /// Server #2109: a repair offers the blocked task now. It neither adds nor
+    /// takes away a task of the run.
     async fn repair(&mut self) -> Check {
-        self.observe().await?;
         let open = self.open_workflow_tasks().await;
-        let updates = open.iter().filter(|task| task.update).count();
-        let recorded = self.history.len();
         let (status, answer) = self.server.call("POST", &format!("/api/workflows/{WORKFLOW_ID}/repair"), json!({})).await;
-        let after = self.open_workflow_tasks().await;
-        if open.iter().any(|task| self.blocked_tasks.contains(&task.id)) {
-            if status != StatusCode::OK || answer["outcome"] != "repair_not_needed" || after != open {
-                return Err(fail("repair-keeps-open-work", format!("beside the offered {open:?}, repair -> {status}: {}; then {after:?}", short(&answer, 400))));
-            }
-            self.blocked = false;
-            self.blocked_tasks.clear();
-            return Ok(());
+        if status != StatusCode::OK || answer["outcome"] != "repair_dispatched" {
+            return Err(fail("repair-tries-now", format!("repair -> {status}: {}", short(&answer, 400))));
         }
-        if open.len() == updates {
-            if status != StatusCode::OK || answer["outcome"] != "repair_dispatched" {
-                return Err(fail("repair-frees-the-run", format!("repair -> {status}: {}", short(&answer, 400))));
-            }
-            if after.len() != updates + 1 || !open.iter().all(|task| after.contains(task)) {
-                return Err(fail("repair-frees-the-run", format!("open workflow tasks before the repair: {open:?}, after it: {after:?}")));
-            }
-            self.blocked = false;
-            self.blocked_tasks.clear();
-            self.repairs_refused = 0;
-            return Ok(());
-        }
-        let names_it = answer["blocking_task_id"].as_str().is_some_and(|id| open.iter().any(|task| !task.update && task.id == id));
-        if status != StatusCode::UNPROCESSABLE_ENTITY || !names_it || after != open {
-            return Err(fail("repair-keeps-open-work", format!("beside {open:?}, repair -> {status}: {}; then {after:?}", short(&answer, 400))));
-        }
-        self.repairs_refused += 1;
         self.observe().await?;
-        if self.history.len() != recorded {
-            return Err(fail("repair-keeps-open-work", "a refused repair recorded history"));
+        let after = self.open_workflow_tasks().await;
+        if after != open || self.paused().is_some() {
+            return Err(fail("repair-tries-now", format!("open workflow tasks before the repair: {open:?}, after it: {after:?}")));
         }
         Ok(())
     }
@@ -1906,7 +1874,8 @@ impl World {
             }
             // Nothing more happens without the clock.
             let undelivered = self.undelivered_signals();
-            if !undelivered.is_empty() {
+            let pausing = self.paused().is_some();
+            if !undelivered.is_empty() && !pausing {
                 return Err(fail(
                     "signal-delivered",
                     format!(
@@ -1917,7 +1886,7 @@ impl World {
                 ));
             }
             let open = self.deliverable_updates();
-            if !open.is_empty() {
+            if !open.is_empty() && !pausing {
                 return Err(fail("update-closes", format!("the worker drained every task, yet update(s) {open:?} are open")));
             }
             if !self.advance_to_next_deadline().await {
@@ -1987,11 +1956,6 @@ impl World {
                 continue;
             }
             self.trace.pop();
-            if self.blocked && !self.closed() {
-                self.perform(Action::Repair).await?;
-                self.observe().await?;
-                continue;
-            }
             if self.open_child().is_some() {
                 self.perform(Action::EndChild(ChildEnd::Completed)).await?;
                 self.observe().await?;

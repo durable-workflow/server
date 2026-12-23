@@ -1,5 +1,7 @@
-//! Ordinary task retry admission. Replay blockage and manual repair remain
-//! unqualified; never turn a published replay failure into an automatic retry.
+//! After a workflow task failed, the same task is offered again after a pause
+//! that grows with each try. A run that no worker can replay is never given up:
+//! its pauses grow further, and a new worker process on its queue shortens them
+//! (Server #2109).
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -13,11 +15,25 @@ pub(super) fn next_fault_count(payload: &Value) -> i64 {
         .saturating_add(1)
 }
 
-pub(super) fn fault_delay_ms(run_id: &str, faults: i64) -> i64 {
-    let exponent = faults.saturating_sub(1).clamp(0, 6);
-    let jitter = i64::from(Sha256::digest(run_id.as_bytes())[0]);
-    ((1_000 << exponent) + jitter).min(60_000)
+/// A number below 256 that is the run's own.
+pub(super) fn spread(run_id: &str) -> i64 {
+    i64::from(Sha256::digest(run_id.as_bytes())[0])
 }
+
+/// The pause before a failed task is offered again: a second, doubling up to a
+/// minute, or up to five if no worker could replay the run. It differs from run
+/// to run, so that many runs that failed together don't come back together.
+pub(super) fn fault_delay_ms(run_id: &str, faults: i64, blocked: bool) -> i64 {
+    let doubled = 1_000 << faults.saturating_sub(1).clamp(0, 9);
+    if blocked {
+        let pause = doubled.min(MAX_BLOCKED_PAUSE_MS);
+        pause - pause * spread(run_id) / 1_024
+    } else {
+        (doubled + spread(run_id)).min(60_000)
+    }
+}
+
+const MAX_BLOCKED_PAUSE_MS: i64 = 300_000;
 
 // Keep in sync with PHP WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
 const REPLAY_REASONS: &[&str] = &[
@@ -158,13 +174,29 @@ mod tests {
         let mut delays = Vec::new();
         for _ in expected {
             let faults = next_fault_count(&payload);
-            delays.push(json!(fault_delay_ms(run_id, faults)));
+            delays.push(json!(fault_delay_ms(run_id, faults, false)));
             payload[CONSECUTIVE_FAULTS] = json!(faults);
         }
         assert_eq!(payload[CONSECUTIVE_FAULTS], 10);
         assert_eq!(&delays, expected);
         assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: "old"})), 1);
         assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: i64::MAX})), i64::MAX);
+    }
+
+    /// Server #2109: a blocked run is tried again for weeks, so the pauses go
+    /// on growing to five minutes, spread by run, and never end.
+    #[test]
+    fn a_blocked_run_pauses_for_up_to_five_minutes() {
+        let mut longest = std::collections::BTreeSet::new();
+        for run in 0..200 {
+            let run_id = format!("run-{run}");
+            let delays: Vec<i64> = (1..=12).map(|tries| fault_delay_ms(&run_id, tries, true)).collect();
+            assert!((750..=1_000).contains(&delays[0]) && delays.is_sorted(), "{delays:?}");
+            assert!((225_000..=300_000).contains(&delays[11]) && delays[9] == delays[11], "{delays:?}");
+            assert_eq!(fault_delay_ms(&run_id, i64::MAX, true), delays[11]);
+            longest.insert(delays[11]);
+        }
+        assert!(longest.len() > 100, "the pauses of many runs are spread: {}", longest.len());
     }
 
     #[test]

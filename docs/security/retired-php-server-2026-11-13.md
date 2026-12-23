@@ -48,7 +48,7 @@ Blocking these routes reduces the identified storage-route exposure. It does
 not install the upstream fixes or establish that custom extensions are safe.
 
 An existing PHP database must not be opened by native startup as an assumed
-conversion. The [backup-first takeover runbook](../rust-server-upgrade-takeover.md)
+conversion. The [backup-first takeover runbook](https://github.com/durable-workflow/server/blob/3.75.1/docs/rust-server-upgrade-takeover.md)
 states the exact layouts, refused state, backend/version limits and historical
 published-image evidence. Rehearse only the applicable procedure on a restored
 copy and preserve the original backup. That runbook's published takeover
@@ -63,6 +63,6 @@ retirement decision. The PHP publisher remains disabled.
 ## Historical source
 
 The retired Laravel implementation and its source-only checks are available
-at the recorded archival revision. Published image tags and the Native
-takeover runbook retain their existing references.
+at the recorded archival revision. Published image tags keep their existing
+references.
 [Archived PHP Server source](https://github.com/durable-workflow/server/tree/e52fea43a70b490598732e27fabaf275bc823e24)

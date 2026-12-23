@@ -436,8 +436,8 @@ async fn every_authored_deadline_fences_outcomes_and_resolves_once() {
         );
         assert_eq!(timed[0]["payload"]["failure_category"], "timeout");
         assert_eq!(
-            timed[0]["payload"]["exception_class"],
-            specification()["activity_deadline_authority"]["exception_class"]
+            timed[0]["payload"]["exception_type"],
+            "activity_timed_out"
         );
         assert_eq!(rows(&database,"SELECT COUNT(*) FROM workflow_history_events WHERE event_type IN ('ActivityCompleted','ActivityHeartbeatRecorded','ActivityRetryScheduled')").await,0);
         assert_eq!(rows(&database,"SELECT COUNT(*) FROM workflow_failures WHERE failure_category='timeout' AND non_retryable=FALSE").await,1);

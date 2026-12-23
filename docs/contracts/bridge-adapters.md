@@ -45,7 +45,8 @@ Every request must include:
 }
 ```
 
-`input` and `correlation` are optional. The response never echoes raw provider
+`input` and `correlation` are optional. An object as `input` is the one argument
+of the workflow, signal or update, and a list holds several. The response never echoes raw provider
 payloads, authorization material, signatures, tokens, or secrets.
 
 ## Reference Journey: Incident Event Signals A Workflow

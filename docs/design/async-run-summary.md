@@ -54,9 +54,7 @@ Why this is correct:
 - **Out of order:** an older projector that finishes after a newer one finds `MAX(id)` changed (a newer row) or gone (the newer projector deleted rows up to its own version). It rolls back.
 - **Concurrent writes:** a newer projector that writes while an older one still holds the summary row waits for the older one's commit or rollback, so the newer state is written last.
 - **Writers never wait for the projector.** They don't touch summary or outbox rows in this mode, and outbox inserts take no gap locks at READ COMMITTED.
-- **The one shared row:** the `dw_child_summary_*` checkpoint row of a run inside a parallel child group. The summary write's trigger bumps it, so a writer touching that run can wait out one projector commit.
 - **Ids never repeat on a live table:** MySQL 8.0, MariaDB 10.2.4+ and PostgreSQL never reuse auto-increment values. The guard compares only against the live maximum, so an id gap is harmless.
-- **The barrier fast path is not used.** Its checkpoint proof certifies a summary written in the same transaction as the state, so in this mode the projector never certifies checkpoints. Its own summary write bumps the checkpoint generation, so any earlier certificate fails closed. With the switch off again, the next inline projection certifies afresh.
 - **G1, the MySQL upgrade fence:** the projector cannot take the marker row's lock, because that is the writer lock. Instead it re-reads the marker without a lock just before `COMMIT`, and rolls back if `schema-upgrade` has flipped it. Its writes are derived rows, and a new binary re-projects anything left in the outbox.
 
 ## Readers while the projection lags

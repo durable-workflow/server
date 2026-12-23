@@ -36,14 +36,22 @@ pub(super) fn transport(body: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `assertEnvelope`, then `resolveExplicitEnvelope`, on the trimmed `input`.
-/// Any object with a codec names an allowed codec; an exact envelope also
-/// has a non-empty codec and a string blob.
+/// Whether an object is a payload envelope: a codec and one payload.
+pub(super) fn is_envelope(fields: &serde_json::Map<String, Value>) -> bool {
+    fields.len() == 2 && fields.contains_key("codec")
+        && ["blob", "external_payload", "external_storage"].iter().any(|payload| fields.contains_key(*payload))
+}
+
+/// A codec beside a payload names an allowed codec; an exact envelope also
+/// has a non-empty codec and a string blob. Any other object is the caller's
+/// own, and may have a `codec` member too.
 pub(super) fn check(body: &Value) -> Result<()> {
     let Some(fields) = body["input"].as_object() else {
         return Ok(());
     };
-    if let Some(message) = fields.get("codec").and_then(codec_refusal) {
+    let payload = fields.contains_key("blob") || fields.contains_key("external_payload")
+        || fields.get("codec").is_some_and(|codec| codec == "avro-json");
+    if payload && let Some(message) = fields.get("codec").and_then(codec_refusal) {
         return Err(invalid("input.codec", message));
     }
     let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
@@ -54,8 +62,8 @@ pub(super) fn check(body: &Value) -> Result<()> {
     if !fields["codec"].as_str().is_some_and(|codec| !codec.is_empty()) {
         return Err(invalid("input.codec", "The payload envelope codec must be a non-empty string.".into()));
     }
-    if !fields["blob"].is_string() {
-        return Err(invalid("input.blob", "The payload envelope blob must be a string.".into()));
+    if fields["blob"].as_str().is_none_or(str::is_empty) {
+        return Err(invalid("input.blob", "The payload envelope blob must be a non-empty string.".into()));
     }
     Ok(())
 }
@@ -91,11 +99,11 @@ mod tests {
     #[test]
     fn input_checks_follow_php() {
         let codec = |value: Value| errors(check(&json!({"input": value})));
-        assert!(codec(json!({"codec":"json"}))["input.codec"][0].as_str().unwrap().contains("codec \"json\" is not supported"));
+        assert!(codec(json!({"codec":"json","blob":"x"}))["input.codec"][0].as_str().unwrap().contains("codec \"json\" is not supported"));
         assert!(codec(json!({"codec":1,"blob":"x"}))["input.codec"][0].as_str().unwrap().contains("codec \"int\" is not supported"));
         assert_eq!(codec(json!({"codec":null,"blob":"x"}))["input.codec"], json!(["The payload envelope codec must be a non-empty string."]));
-        assert_eq!(codec(json!({"codec":"avro","blob":null}))["input.blob"], json!(["The payload envelope blob must be a string."]));
-        for accepted in [json!([1]), json!({"codec":"avro"}), json!({"codec":null}), json!({"codec":"avro","blob":"x"}), json!(null)] {
+        assert_eq!(codec(json!({"codec":"avro","blob":null}))["input.blob"], json!(["The payload envelope blob must be a non-empty string."]));
+        for accepted in [json!([1]), json!({"codec":"avro"}), json!({"codec":"h264","bitrate":1}), json!({"codec":null}), json!({"codec":"avro","blob":"x"}), json!(null)] {
             assert!(check(&json!({"input": accepted})).is_ok(), "{accepted}");
         }
         assert!(transport(&json!({"input":{"codec":"avro","external_storage":"x"}})).is_err());

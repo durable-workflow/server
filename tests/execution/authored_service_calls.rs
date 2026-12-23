@@ -200,9 +200,9 @@ async fn a_failed_target_resumes_the_caller_with_a_typed_failure() {
     let failed = &events[1]["payload"];
     assert_eq!((failed["sequence"].clone(), failed["status"].clone(), failed["outcome"].clone(), failed["exception_type"].clone(),
         failed["exception_class"].clone(), failed["message"].clone(), failed["code"].clone()),
-        (json!(1), json!("failed"), json!("handler_failed"), json!("invoice_declined"), json!("RuntimeException"),
+        (json!(1), json!("failed"), json!("handler_failed"), json!("invoice_declined"), Value::Null,
             json!("The invoice approval was denied."), json!(0)), "{failed}");
-    assert_eq!(failed["exception"], json!({"class": "RuntimeException", "type": "invoice_declined",
+    assert_eq!(failed["exception"], json!({"type": "invoice_declined",
         "message": "The invoice approval was denied.", "code": 0}));
     let surface = &failed["service_call"];
     assert_eq!((surface["status"].clone(), surface["service_error_type"].clone(), surface["caller_observed_error_type"].clone(),

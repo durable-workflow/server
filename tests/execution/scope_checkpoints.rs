@@ -420,7 +420,7 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
             json!({"worker_id":"signal-worker","task_queue":"test","history_page_size":1,"timeout_seconds":2}), "1.20").await;
         assert_eq!(status, StatusCode::OK, "{replacement}");
         let replacement = replacement["task"].clone();
-        assert_ne!(replacement["task_id"], task["task_id"]);
+        assert_eq!(replacement["task_id"], task["task_id"]);
         assert_eq!(replacement["task_id"], refusal["next_task_id"]);
         assert_eq!(replacement["workflow_task_attempt"].as_i64(), task["workflow_task_attempt"].as_i64().map(|attempt| attempt + 1));
         replacement
@@ -675,4 +675,116 @@ async fn a_prefix_refuses_a_child_start_turn() {
         json!({"checkpoint_id":"turn","start_sequence":1,"commands":[child(Some("result"))]}), "1.20").await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert!(history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await).contains(&"ChildWorkflowScheduled".to_owned()));
+}
+
+fn local_report() -> Value {
+    json!({"type": "record_local_activity", "activity_type": "local.echo", "arguments": envelope(Payload::Array(vec![])),
+        "result": envelope(Payload::Long(7)), "outcome": "completed",
+        "attempts": [{"attempt_id": "w-1", "attempt_number": 1, "outcome": "completed", "duration_ms": 25}]})
+}
+
+async fn open_at(app: &Router, task: &Value, sequence: i64) -> (StatusCode, Value) {
+    request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/cancellation-scopes/open", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"], "sequence": sequence}), "1.20").await
+}
+
+/// Server #2101: `await localActivity(); await cancellationScope(...)`. The
+/// report joins the scope's prefix, so the scope opens in the same task.
+#[tokio::test]
+async fn a_scope_opens_right_after_a_local_activity() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "scope-worker", json!(["cooperative_cancellation", "local_activities"])).await;
+    let run = start(&app, "local-then-scope").await;
+    let task = claim(&app, "scope-worker").await;
+    let block = &task["server_capabilities"]["cancellation_scopes"];
+    assert!(block.is_null() || block["checkpoint_local_activities"] == true, "{block}");
+    let fields = json!({"checkpoint_id": "local", "start_sequence": 1, "commands": [local_report()]});
+    let (status, receipt) = checkpoint(&app, &task, fields.clone(), "1.20").await;
+    assert_eq!((status, &receipt["next_sequence"]), (StatusCode::OK, &json!(2)), "{receipt}");
+    // Nothing waits for a finished local activity.
+    assert_eq!(receipt["created_task_ids"], json!([]), "{receipt}");
+    let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    assert_eq!(recorded.iter().filter(|kind| *kind == "ActivityCompleted").count(), 1, "{recorded:?}");
+    let (status, again) = checkpoint(&app, &task, fields, "1.20").await;
+    assert_eq!((status, &again["duplicate"]), (StatusCode::OK, &json!(true)), "{again}");
+    assert_eq!(history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await), recorded);
+
+    let (status, opened) = open_at(&app, &task, 2).await;
+    assert_eq!((status, &opened["opened"]), (StatusCode::OK, &json!(true)), "{opened}");
+    let (status, finished) = request_protocol(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        completion(&task, json!([{"type": "start_timer", "delay_seconds": 60, "cancellation_scope_id": opened["scope_id"]}])),
+        "1.20").await;
+    assert_eq!((status, &finished["run_status"]), (StatusCode::OK, &json!("waiting")), "{finished}");
+}
+
+/// The local activity has run when a cancellation comes before its report. It
+/// is recorded, and the workflow sees the cancellation at its next wait.
+#[tokio::test]
+async fn a_local_report_joins_the_prefix_of_a_run_being_cancelled() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "scope-worker", json!(["cooperative_cancellation", "local_activities"])).await;
+    let run = start(&app, "local-then-cancelled-scope").await;
+    let task = claim(&app, "scope-worker").await;
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", run["workflow_id"].as_str().unwrap()),
+        json!({"cleanup_timeout_seconds": 60})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, receipt) = checkpoint(&app, &task,
+        json!({"checkpoint_id": "local", "start_sequence": 1, "commands": [local_report()]}), "1.20").await;
+    assert_eq!((status, &receipt["next_sequence"]), (StatusCode::OK, &json!(2)), "{receipt}");
+    let (status, opened) = open_at(&app, &task, 2).await;
+    assert_eq!((status, &opened["opened"]), (StatusCode::OK, &json!(true)), "{opened}");
+}
+
+/// A local activity that failed is finished work too: the workflow may catch
+/// the failure and open a scope next.
+#[tokio::test]
+async fn a_scope_opens_after_a_failed_local_activity() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "scope-worker", json!(["cooperative_cancellation", "local_activities"])).await;
+    let run = start(&app, "failed-local-then-scope").await;
+    let task = claim(&app, "scope-worker").await;
+    let mut report = local_report();
+    report.as_object_mut().unwrap().remove("result");
+    report["outcome"] = json!("failed");
+    report["message"] = json!("no");
+    report["exception_type"] = json!("Refused");
+    report["attempts"] = json!([{"attempt_id": "w-1", "attempt_number": 1, "outcome": "failed", "duration_ms": 25,
+        "message": "no", "exception_type": "Refused"}]);
+    let fields = json!({"checkpoint_id": "failed", "start_sequence": 1, "commands": [report]});
+    let (status, receipt) = checkpoint(&app, &task, fields.clone(), "1.20").await;
+    assert_eq!((status, &receipt["next_sequence"]), (StatusCode::OK, &json!(2)), "{receipt}");
+    let (status, again) = checkpoint(&app, &task, fields, "1.20").await;
+    assert_eq!((status, &again["duplicate"]), (StatusCode::OK, &json!(true)), "{again}");
+    let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    assert_eq!(recorded.iter().filter(|kind| *kind == "ActivityFailed").count(), 1, "{recorded:?}");
+    let (status, opened) = open_at(&app, &task, 2).await;
+    assert_eq!((status, &opened["opened"]), (StatusCode::OK, &json!(true)), "{opened}");
+}
+
+/// Inside a scope as well: the local activity belongs to the outer scope, the
+/// next one opens in it. A worker that dies after that finds both in history.
+#[tokio::test]
+async fn an_inner_scope_opens_after_a_local_activity_of_the_outer_one() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "scope-worker", json!(["cooperative_cancellation", "local_activities"])).await;
+    let run = start(&app, "local-in-scope-then-scope").await;
+    let task = claim(&app, "scope-worker").await;
+    let (status, outer) = open_at(&app, &task, 1).await;
+    assert_eq!((status, &outer["opened"]), (StatusCode::OK, &json!(true)), "{outer}");
+    let (status, receipt) = checkpoint(&app, &task, json!({"checkpoint_id": "inner", "start_sequence": 2,
+        "commands": [marker("before"), local_report()]}), "1.20").await;
+    assert_eq!((status, &receipt["next_sequence"]), (StatusCode::OK, &json!(4)), "{receipt}");
+    let (status, inner) = request_protocol(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/cancellation-scopes/open", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"], "sequence": 4,
+            "parent_scope_id": outer["scope_id"]}), "1.20").await;
+    assert_eq!((status, &inner["opened"]), (StatusCode::OK, &json!(true)), "{inner}");
+    let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
+    let position = |kind: &str| recorded.iter().rposition(|event| event == kind).unwrap();
+    assert!(position("ActivityCompleted") < position("CancellationScopeOpened"), "{recorded:?}");
 }

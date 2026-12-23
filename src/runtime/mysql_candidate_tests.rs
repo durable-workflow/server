@@ -176,36 +176,17 @@ store_methods! {
         let candidates = DB::statement(DB::TASK_CANDIDATES_SQL).into_owned();
         let mut connection = self.pool.acquire().await.unwrap();
         let before = Self::mysql_candidate_read_next(&mut connection).await;
-        let expected = bind(candidates.clone()).fetch_all(&mut *connection).await.unwrap();
+        let expected = bind(candidates).fetch_all(&mut *connection).await.unwrap();
         let bounded = Self::mysql_candidate_read_next(&mut connection).await - before;
-        // Reproduce the rejected cross-tenant index choice with the same
-        // query/filter/page shape and the corrected positional parameters.
-        let old = bind(candidates.replace("FORCE INDEX (dw_workflow_tasks_scoped_dispatch)",
-            "FORCE INDEX (workflow_tasks_dispatch_order_index)"));
-        let before = Self::mysql_candidate_read_next(&mut connection).await;
-        let actual = old.fetch_all(&mut *connection).await.unwrap();
-        let cross_tenant = Self::mysql_candidate_read_next(&mut connection).await - before;
-        // The same-run fence (Server #1282) before its own index (Server
-        // #1327) probed every task of the candidate's run.
-        let run_scan = bind(candidates.replace("FORCE INDEX (dw_workflow_tasks_run_fence)",
-            "FORCE INDEX (workflow_tasks_workflow_run_id_index)"));
-        let before = Self::mysql_candidate_read_next(&mut connection).await;
-        let probed = run_scan.fetch_all(&mut *connection).await.unwrap();
-        let run_probes = Self::mysql_candidate_read_next(&mut connection).await - before;
-        let identities = |rows: &[DB::Row]| rows.iter().map(|row| DB::string(row,"id").unwrap()).collect::<Vec<_>>();
-        assert_eq!(identities(&actual),identities(&expected));
-        assert_eq!(identities(&probed),identities(&expected));
+        assert!(!expected.is_empty());
         // Each examined candidate's fence probe reads at most its run's
-        // leased workflow tasks, and through the run index every task of the
-        // run. This fixture parks 1,200 expired leases of a foreign namespace
-        // on one run, so the bound sums those per candidate in the range.
+        // leased workflow tasks. This fixture parks 1,200 expired leases of a
+        // foreign namespace on one run, so the bound sums those per candidate
+        // in the range.
         let leases = Self::query("SELECT CAST(COALESCE(SUM(l.rows_read),0) AS SIGNED) AS rows_read FROM workflow_tasks t JOIN (SELECT workflow_run_id,COUNT(*) AS rows_read FROM workflow_tasks WHERE task_type='workflow' AND status='leased' GROUP BY workflow_run_id) l ON l.workflow_run_id=t.workflow_run_id WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type='workflow' AND t.status IN ('ready','leased')")
             .bind(self.namespace.as_ref()).bind(queue.to_owned()).fetch_one(&mut *connection).await.unwrap();
         let leases = u64::try_from(DB::number(&leases, "rows_read").unwrap()).unwrap();
         assert!(bounded <= 840 + leases, "the scoped range and fence probes must stay bounded: {bounded} > 840 + {leases}");
-        assert!(run_probes > bounded * 2, "the run index exposes every task of the run: run={run_probes}, fence={bounded}");
-        assert!(cross_tenant > bounded + 2000, "the rejected index must expose the foreign prefix: old={cross_tenant}, new={bounded}");
-        println!("mysql_candidate_scope_work old_cross_tenant_next={cross_tenant} run_index_fence_next={run_probes} new_scoped_next={bounded} lease_bound={leases}");
     }
 
     pub(super) async fn qualify_mysql_candidate_ranges(&self) {

@@ -1,13 +1,20 @@
 # Workflow tasks
 
+## A run that no worker can replay
+
+The run is blocked, and its `task_attention` says why. The Server tries it again
+by itself. What to do and what each field means is in the
+[Server reference](server-reference.md#a-run-that-no-worker-can-replay).
+
 ## A task that keeps losing its worker
 
 If a worker takes a workflow task and dies, the task goes to another worker when
 its lease ends. If that happens again and again, something is wrong with the task
 or the workers. After three losses in a row the Server points it out:
 
-- Run descriptions, observations and lists carry `task_attention` with the task,
-  the number of losses and the time of the last one.
+- Run descriptions, observations and lists carry `task_attention` with the reason
+  `workflow_task_lease_lost`, the task, the number of losses and the time of the
+  last one.
 - The list of workflows accepts `task_attention=true` or `false` as a filter if
   cluster info advertises `task_attention_workflow_list`.
 - Operator metrics count the runs and tasks concerned.

@@ -13,7 +13,7 @@ test.describe('browser storage and cookies', () => {
     await page.getByRole('tab', { name: /History/ }).click();
     await expect(page.getByText(/events loaded/)).toBeVisible();
 
-    const cookie = (await page.context().cookies()).find((item) => item.name === '__Secure-dw_waterline_session')!;
+    const cookie = (await page.context().cookies()).find((item) => item.name === 'dw_waterline_session')!;
     const { csrf_token: csrf } = await sessionDocument(page);
     const stored = await page.evaluate(async () => {
       const dump = (storage: Storage) =>
@@ -37,7 +37,7 @@ test.describe('browser storage and cookies', () => {
     expect(stored.session).toEqual([]);
     // The session cookie is HttpOnly, so scripts never see it.
     expect(stored.documentCookie).not.toContain('dw_waterline_session');
-    expect(cookie).toMatchObject({ httpOnly: true, secure: true, sameSite: 'Strict', path: BASE_PATH });
+    expect(cookie).toMatchObject({ httpOnly: true, secure: false, sameSite: 'Strict', path: BASE_PATH });
 
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page.getByRole('heading', { name: 'Sign in to Waterline' })).toBeVisible();

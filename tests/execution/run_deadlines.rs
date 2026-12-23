@@ -48,7 +48,7 @@ async fn workflow_task_after_the_run_deadline_times_out_the_run() {
     assert_eq!(payload["timeout_kind"], "run_timeout");
     assert_eq!(payload["failure_category"], "timeout");
     assert_eq!(payload["message"], "Workflow run deadline expired at 2000-01-01T00:00:00+00:00.");
-    assert_eq!(payload["exception_class"], "Workflow\\V2\\Exceptions\\WorkflowTimeoutException");
+    assert_eq!(payload["exception_type"], "workflow_timed_out");
     assert_eq!(payload["run_deadline_at"], "2000-01-01T00:00:00+00:00");
     assert!(payload["execution_deadline_at"].is_null());
     assert!(payload["failure_id"].is_string());

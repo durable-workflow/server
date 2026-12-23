@@ -1,4 +1,5 @@
-//! Operational diagnostics for workflow tasks that lose their lease before completing.
+//! What an operator has to look at: workflow tasks that lose their lease again
+//! and again before completing, and runs that no worker can replay.
 use super::{
     Result, backend::Backend, store::Store, task_queues::json_time, transaction::Transaction,
 };
@@ -9,6 +10,9 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(super) const DEFAULT_THRESHOLD: i64 = 3;
 pub(super) const VISIBILITY_FILTER_CAPABILITY: &str = "task_attention_workflow_list";
+
+const BLOCKED_NEXT_STEP: &str = "Run a worker with code that can replay this run, for example by rolling back the last change. \
+    The Server tries again by itself; repairing the run tries at once.";
 
 pub(super) struct TaskAttentionMetrics {
     pub(super) runs: i64,
@@ -25,27 +29,39 @@ macro_rules! open_tasks {
     };
 }
 
-/// The page's workflow tasks that lost their lease at least the threshold
-/// times. The list reads them in one statement with the ready task types
+/// Which open workflow tasks `t` need attention: one that lost its lease at
+/// least the threshold times, and one that no worker could replay.
+macro_rules! needs_attention {
+    ($threshold:literal) => {
+        concat!("(t.blocked_since IS NOT NULL OR t.lost_lease_count >= ", $threshold, ")")
+    };
+}
+
+/// What [`Store::attention_value`] reads besides the task's ID.
+macro_rules! attention_columns {
+    () => { "t.lost_lease_count,t.last_lease_lost_at,t.blocked_since,t.last_error,t.available_at,t.status,t.payload" };
+}
+
+/// The page's workflow tasks that need attention. The list reads them in one statement with the ready task types
 /// (`page_task_decorations`), so the placeholders are parameters.
 macro_rules! attention_rows {
-    ($columns:literal, $namespace:literal, $threshold:literal, $members:expr) => {
+    ($columns:expr, $namespace:literal, $threshold:literal, $members:expr) => {
         concat!(
             "SELECT ", $columns,
             open_tasks!($namespace),
-            " AND t.lost_lease_count >= ", $threshold, " AND r.id IN (",
+            " AND ", needs_attention!($threshold), " AND r.id IN (",
             $members,
             ")"
         )
     };
 }
-pub(super) use {attention_rows, open_tasks};
+pub(super) use {attention_columns, attention_rows, needs_attention, open_tasks};
 
 macro_rules! attention_for_runs {
     ($members:literal) => {
         concat!(
-            attention_rows!("t.id,t.workflow_run_id,t.lost_lease_count,t.last_lease_lost_at", "$1", "$2", $members),
-            " ORDER BY t.lost_lease_count DESC,t.id"
+            attention_rows!(concat!("t.id,t.workflow_run_id,", attention_columns!()), "$1", "$2", $members),
+            " ORDER BY CASE WHEN t.blocked_since IS NULL THEN 1 ELSE 0 END,t.lost_lease_count DESC,t.id"
         )
     };
 }
@@ -116,6 +132,20 @@ where
 
     /// One run's `task_attention` from its first qualifying task row.
     pub(super) fn attention_value(row: &DB::Row, task_id: &str, threshold: i64) -> Result<Value> {
+        if let Some(since) = DB::optional_instant(row, "blocked_since")? {
+            let payload = DB::optional_document_row(row, "payload")?.unwrap_or(Value::Null);
+            let waits = DB::string(row, "status")? == "ready";
+            return Ok(json!({
+                "reason": "workflow_replay_blocked",
+                "message": DB::optional_string(row, "last_error")?,
+                "failure_type": payload["failure_type"],
+                "blocked_since": json_time(Some(since)),
+                "consecutive": payload[super::task_failures::CONSECUTIVE_FAULTS],
+                "workflow_task_id": DB::string(row, task_id)?,
+                "next_try_at": json_time(DB::optional_instant(row, "available_at")?.filter(|_| waits)),
+                "next_step": BLOCKED_NEXT_STEP,
+            }));
+        }
         Ok(json!({
             "reason": "workflow_task_lease_lost",
             "consecutive": DB::number(row, "lost_lease_count")?,
@@ -140,10 +170,10 @@ where
     pub(super) async fn task_attention_metrics(&self) -> Result<TaskAttentionMetrics> {
         let threshold = self.workflow_task_lost_lease_attention_threshold;
         let counts = concat!(
-            "WITH open_task_losses AS (SELECT r.id AS run_id,t.lost_lease_count AS losses",
+            "WITH open_task_losses AS (SELECT r.id AS run_id,t.lost_lease_count AS losses,t.blocked_since",
             open_tasks!(),
-            " AND t.lost_lease_count > 0) ",
-            "SELECT COUNT(DISTINCT CASE WHEN losses >= $2 THEN run_id END) AS runs,",
+            " AND (t.lost_lease_count > 0 OR t.blocked_since IS NOT NULL)) ",
+            "SELECT COUNT(DISTINCT CASE WHEN blocked_since IS NOT NULL OR losses >= $2 THEN run_id END) AS runs,",
             "COUNT(CASE WHEN losses >= $3 THEN 1 END) AS tasks,",
             "COALESCE(MAX(losses),0) AS max_losses FROM open_task_losses"
         );

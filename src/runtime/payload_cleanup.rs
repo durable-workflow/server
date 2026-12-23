@@ -31,7 +31,7 @@ pub(crate) const MAX_BATCH_SIZE: i64 = 1000;
 
 /// The pass's rule: `limit` is `nullable|integer|min:1|max:1000`, by default 100.
 pub(super) fn pass_limit(body: &Value) -> Result<i64> {
-    let body = &super::start_request::normalized(body.clone());
+    let body = &super::laravel_validation::request_fields(body.clone());
     let rules: &[(&str, &[Rule])] = &[("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_BATCH_SIZE)])];
     if let Some(error) = failure_messages(rule_errors(body, rules, |_, _| None)) {
         return Err(error);

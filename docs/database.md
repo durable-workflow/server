@@ -9,85 +9,42 @@ existing schema by itself. If a new release needs a newer schema, it stops at th
 start with `native_schema_upgrade_required`. The release notes say when that's the
 case. Patch releases never change the schema.
 
-1. Stop every Server that uses the database.
-2. [Back up the database](self-hosted-backup-and-restore.md). There is no way back
-   except this backup.
-3. Run `schema-upgrade` once with the new image and the same `DB_*` settings:
+[Upgrading the Server](upgrading.md) has the steps, the backups and the way back.
 
-   ```sh
-   docker run --rm -e DB_CONNECTION=pgsql -e DB_HOST \
-     -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD "$IMAGE" schema-upgrade
-   ```
+### What `schema-upgrade` does
 
-4. Start the new Servers.
+The table `dw_server_schema` holds the version of the schema, its engine and its
+checksum, and `_sqlx_migrations` one SQLx migration. 3.76.0 has version 34 on
+every database. It upgrades the schema of 3.59.0 to 3.75.1 (version 33 on MySQL,
+32 on MariaDB, 31 on PostgreSQL, 29 on SQLite) in one step and refuses everything
+else before its first change. It recognizes the earlier schema by its marker, its
+checksum and a comparison of every table.
 
-Running it on a current database changes nothing and prints `"status":"current"`.
-The command recognizes each earlier schema exactly and refuses anything else
-before it changes a table.
+The files are in `migrations/<database>/`:
 
-If it's interrupted, run it again. SQLite and PostgreSQL upgrade in one
-transaction. MySQL and MariaDB can't, so the database is marked first, and every
-Server refuses it with `native_schema_upgrade_incomplete` until the upgrade has
-finished.
+- `schema.sql` creates the complete schema on an empty database;
+- `0034_from_3.59.sql` (SQLite and PostgreSQL) changes the schema of 3.59.0. The
+  step on MySQL and MariaDB is in `mysql.rs`;
+- on MySQL and MariaDB, a catalog of the earlier schema, for the check before
+  the step.
 
-A Server that is older than its database refuses to start with
-`native_schema_newer_than_binary`.
+A test per database compares the result of the step with `schema.sql`, and
+`scripts/ci/schema_upgrade.py` upgrades databases that released images made,
+with open runs in them.
 
-Some upgrades rewrite a large table and take time in proportion to its size:
-`workflow_runs` when upgrading past schema 29 (MySQL) or 28 (MariaDB), and on
-MySQL every table with JSON columns when upgrading past schema 12. A million
-history rows took about two minutes on a small MySQL server.
+SQLite and PostgreSQL upgrade in one transaction. MySQL and MariaDB commit each
+change of a table at once, so the engine in `dw_server_schema` is
+`rust-upgrading` during the step. Every version refuses such a database with
+`native_schema_upgrade_incomplete`, and `schema-upgrade` goes on from any point.
+
+The step puts every open run into `dw_run_summary_outbox`. The maintenance loop
+of the first Server that starts writes a summary for each, 16 runs per
+transaction.
 
 ## Triggers on MySQL and MariaDB
 
-A few triggers tell the Server when it has to count the children of a large
-parallel group again. MySQL refuses to create triggers if binary logging is on,
-`log_bin_trust_function_creators` is off and the account isn't an administrator.
-That is what a plain MySQL 8 does.
-
-The Server works without them. Results are the same, but each child that finishes
-in a large group takes longer. The log names the missing setting or right, and
-every start tries again to add the triggers.
-
-To add them, choose one:
-
-- Set `log_bin_trust_function_creators=1` on the database server and restart the
-  Server.
-- Let an administrator do it. Run the `schema-checkpoint-ddl` command with the
-  Server's `DB_*` settings. It prints SQL that names the Server's account as the
-  definer. The administrator runs that SQL, and you restart the Servers. The
-  published Compose file does this by itself.
-
-The account needs the `TRIGGER` right to see the triggers. You can add or remove
-them at any time. Releases before 3.75.1 refuse a database without them with
-`native_schema_catalog_mismatch`.
-
-An upgrade can stop with `native_child_checkpoint_trigger_privilege_required` if
-an administrator installed the stored function. Keep the Servers stopped, let the
-administrator run the output of `schema-checkpoint-ddl`, and run `schema-upgrade`
-again.
-
-## Back up MySQL with mysqldump
-
-Stop every Server, and include stored routines:
-
-```sh
-mysqldump --single-transaction --quick --hex-blob --no-tablespaces --routines \
-  --set-gtid-purged=OFF "$DB_DATABASE" > server-backup.sql
-```
-
-Without `--routines`, a restore stops with `ERROR 1305` at the view
-`dw_child_summary_catalog`.
-
-Restore into an empty database with `mysql --binary-mode`, as the Server's own
-account or one that may keep the definers of the dump. Then run `schema-check`
-with the image you're going to start.
-
-Databases created by 3.22.0 to 3.35.0 can have triggers whose dump doesn't
-restore: `ERROR 1064` near `*/`. From 3.35.1 the log says
-`native_checkpoint_triggers_need_repair` for them, and `schema-upgrade` repairs
-them while every Server is stopped. For a dump from before the repair, see the
-[notes of 3.35.1](releases/3.35.1.md#restore-a-backup-taken-before-3351).
+3.76.0 and later have no triggers. For 3.75.1 and older, see
+[their documentation](https://github.com/durable-workflow/server/blob/3.75.1/docs/native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb).
 
 ## Prepared statements
 

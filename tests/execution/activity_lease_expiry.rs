@@ -69,7 +69,7 @@ async fn an_expired_activity_lease_consumes_the_retry_policy_like_php() {
     );
     assert_eq!(payload["lease_expires_at"], "2020-01-02T03:04:05.000000Z", "{retry}");
     assert!(payload.get("timeout_kind").is_none(), "{retry}");
-    assert_eq!(payload["message"], "Activity act lost its original task lease before the attempt settled.");
+    assert_eq!(payload["message"], "The Server lost contact with the worker that ran activity act (attempt 1 of 2).");
     assert_eq!(payload["retry_after_attempt"], 1);
     assert_eq!(
         count(&database, format!("SELECT COUNT(*) FROM workflow_tasks WHERE id='{first_id}' AND status='cancelled' AND last_error='lease_expired'")).await,
@@ -92,7 +92,7 @@ async fn an_expired_activity_lease_consumes_the_retry_policy_like_php() {
     assert!(kinds.iter().rposition(|kind| kind == "ActivityStarted").unwrap() > retried_at, "{kinds:?}");
 }
 
-// With no attempt left, or when the policy names the lease exception as
+// With no attempt left, or when the policy names the lost lease as
 // non-retryable, the lost lease fails the activity: an internal failure, not
 // a timeout, and the workflow runs again to see it.
 #[tokio::test]
@@ -100,7 +100,7 @@ async fn an_expired_activity_lease_without_retries_fails_the_activity_like_php()
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "worker", json!(["echo"]), json!(["act"])).await;
-    let non_retryable = json!({"max_attempts":3,"non_retryable_error_types":["Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"]});
+    let non_retryable = json!({"max_attempts":3,"non_retryable_error_types":["activity_lease_expired"]});
     for (workflow, policy, flag) in [("lease-once", Value::Null, false), ("lease-non-retryable", non_retryable, true)] {
         let (started, task) = claimed(&app, workflow, policy).await;
         expire(&database, &task).await;
@@ -109,11 +109,17 @@ async fn an_expired_activity_lease_without_retries_fails_the_activity_like_php()
         let failed = events.iter().find(|event| event["event_type"] == "ActivityFailed").unwrap();
         let payload = &failed["payload"];
         assert_eq!(
-            [&payload["exception_class"], &payload["failure_category"], &payload["non_retryable"], &payload["failure_reason"]],
-            [&json!("Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"), &json!("internal"), &json!(flag), &json!("lease_expired")],
+            [&payload["exception_type"], &payload["failure_category"], &payload["non_retryable"], &payload["failure_reason"]],
+            [&json!("activity_lease_expired"), &json!("internal"), &json!(flag), &json!("lease_expired")],
             "{failed}"
         );
         assert!(payload.get("timeout_kind").is_none() && payload.get("close_deadline_at").is_none(), "{failed}");
+        let message = if flag {
+            "The Server lost contact with the worker that ran activity act (attempt 1 of 3)."
+        } else {
+            "The Server lost contact with the worker that ran activity act (attempt 1 of 1). Set a retry policy so that another worker can try again."
+        };
+        assert_eq!(payload["message"], message);
         let run = started["run_id"].as_str().unwrap();
         let expected = if flag { "TRUE" } else { "FALSE" };
         assert_eq!(
@@ -187,10 +193,12 @@ async fn fenced_deregistration_fails_an_activity_without_retries_like_php() {
     let events = history.as_array().unwrap();
     let failed = &event(events, "ActivityFailed")["payload"];
     assert_eq!(
-        (failed["failure_reason"].clone(), failed["exception_class"].clone(), failed["non_retryable"].clone()),
-        (json!("worker_deregistered"), json!("Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"), json!(false)),
+        (failed["failure_reason"].clone(), failed["exception_type"].clone(), failed["non_retryable"].clone()),
+        (json!("worker_deregistered"), json!("activity_lease_expired"), json!(false)),
         "{failed}"
     );
     assert!(failed["lease_revoked_at"].is_string(), "{failed}");
+    assert_eq!(failed["message"],
+        "The worker that ran activity act shut down or was deregistered before the activity finished (attempt 1 of 1). Set a retry policy so that another worker can try again.");
     assert!(!events.iter().any(|event| event["event_type"] == "ActivityRetryScheduled"));
 }

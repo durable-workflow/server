@@ -16,8 +16,8 @@ async fn events(app: &Router, workflow: &Value) -> Vec<Value> {
 }
 
 // Published PHP names the instance, picks the default queue and starts with
-// no arguments when the request leaves them out; plain JSON input is its
-// values, encoded by the server.
+// no arguments when the request leaves them out; the server encodes plain
+// JSON input.
 #[tokio::test]
 async fn start_takes_php_defaults_and_plain_input() {
     let database = TestDatabase::new().await;

@@ -211,7 +211,6 @@ where
             let refusal = &payload[REFUSAL_FIELD];
             if refusal["reason"] != PROMOTED_BUILD_UNAVAILABLE
                 || refusal["workflow_task_attempt"].as_i64() != Some(DB::number(task, "attempt_count")?)
-                || payload["replay_blocked"] == true
             {
                 continue;
             }

@@ -28,12 +28,12 @@ test.describe('sign-in and sign-out', () => {
       await page.getByRole('link', { name: landing }).click();
       await expect(page.getByRole('heading', { level: 1, name: landing })).toBeVisible();
 
-      const cookie = (await page.context().cookies()).find((item) => item.name === '__Secure-dw_waterline_session');
+      const cookie = (await page.context().cookies()).find((item) => item.name === 'dw_waterline_session');
       expect(cookie, 'the session cookie').toBeDefined();
 
       await page.getByRole('button', { name: 'Sign out' }).click();
       await expect(page.getByRole('heading', { name: 'Sign in to Waterline' })).toBeVisible();
-      expect((await page.context().cookies()).some((item) => item.name === '__Secure-dw_waterline_session')).toBe(false);
+      expect((await page.context().cookies()).some((item) => item.name === 'dw_waterline_session')).toBe(false);
 
       // The signed-out session is gone on the Server too: replaying its
       // cookie is refused.

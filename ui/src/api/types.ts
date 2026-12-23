@@ -18,7 +18,15 @@ export interface Principal {
 }
 
 export interface TaskAttention {
-  [key: string]: Json;
+  [key: string]: Json | undefined;
+  reason?: string;
+  workflow_task_id?: string;
+  consecutive?: number | null;
+  // workflow_replay_blocked
+  message?: string | null;
+  blocked_since?: string | null;
+  next_try_at?: string | null;
+  next_step?: string;
 }
 
 export interface WorkflowListItem {

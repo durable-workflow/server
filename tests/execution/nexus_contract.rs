@@ -120,7 +120,7 @@ async fn caller(app: &Router, workflow: &str) -> (Value, Value) {
 }
 
 #[tokio::test]
-async fn native_advertises_authored_service_calls_and_publishes_the_nexus_contract() {
+async fn the_server_advertises_authored_service_calls() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -129,7 +129,6 @@ async fn native_advertises_authored_service_calls_and_publishes_the_nexus_contra
     assert_eq!((info["capabilities"]["nexus"].clone(), info["capabilities"]["nexus_caller_history"].clone(),
         info["capabilities"]["service_catalog"].clone(), info["capabilities"]["service_execution"].clone()),
         (json!(true), json!(true), json!(true), json!(true)), "{info}");
-    assert!(info["native_unqualified"].get("capabilities.nexus").is_none(), "{info}");
 
     // The worker protocol lists the command and the Nexus cooperative
     // cancellation as the PHP Server's `WorkerProtocol::serverCapabilities`
@@ -149,31 +148,6 @@ async fn native_advertises_authored_service_calls_and_publishes_the_nexus_contra
         json!({"worker_id": "nexus-worker", "task_queue": "test", "timeout_seconds": 0})).await;
     assert_eq!(status, StatusCode::OK, "{polled}");
     assert_eq!(advertised(&polled["server_capabilities"]), expected, "{polled}");
-
-    // The PHP Server's `NexusContract::manifest`, with the native runner.
-    let contract = &info["nexus_contract"];
-    assert_eq!((contract["schema"].clone(), contract["version"].clone(), contract["result_schema"].clone(),
-        contract["result_version"].clone(), contract["authority_document"].clone(), contract["cluster_info_key"].clone(),
-        contract["capability_flag"].clone(), contract["underlying_execution_contract"].clone(),
-        contract["platform_conformance_suite_authority"].clone()),
-        (json!("durable-workflow.v2.nexus.contract"), json!(2), json!("durable-workflow.v2.nexus-runtime.result"), json!(1),
-            json!("docs/contracts/nexus.md"), json!("nexus_contract"), json!("nexus"),
-            json!("durable-workflow.v2.service-execution.contract"), json!("durable-workflow.v2.platform-conformance.suite")),
-        "{contract}");
-    assert_eq!(contract["addressing"]["durable_call_id_field"], "service_call_id", "{contract}");
-    assert_eq!(contract["wire_surface"]["caller_history"], "GET /api/workflows/{workflowId}/runs/{runId}/nexus-operations");
-    assert_eq!(contract["operation_modes"], json!(["sync", "async", "sync_with_durable_reference"]));
-    assert_eq!(contract["lifecycle_statuses"], json!(["pending", "accepted", "started", "completed", "failed", "cancelled"]));
-    assert_eq!(contract["outcomes"].as_array().map(Vec::len), Some(11), "{contract}");
-    assert_eq!(contract["handler_binding_kinds"], json!(["workflow_run", "workflow_update", "workflow_signal", "workflow_query",
-        "activity_execution", "invocable_carrier_request"]));
-    assert_eq!(contract["required_scenarios"].as_array().map(Vec::len), Some(14), "{contract}");
-    assert_eq!(contract["result_gate"]["schema"], "durable-workflow.v2.nexus-runtime.result.gate");
-    let runner = &contract["host_runner_contract"];
-    assert_eq!((runner["status"].clone(), runner["runner_path"].clone(), runner["runner_command"].clone(), runner["result_files"].clone()),
-        (json!("required_for_passing_nexus_conformance"), json!("scripts/conformance/native-sdk-published-artifacts.sh"),
-            json!("scripts/conformance/native-sdk-published-artifacts.sh --scope nexus --result-dir <result-dir>"),
-            json!(["nexus-result.json"])), "{runner}");
     runtime.close().await;
     database.remove().await;
 }

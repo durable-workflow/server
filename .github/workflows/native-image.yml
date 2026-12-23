@@ -18,7 +18,6 @@ on:
       - scripts/ci/native-image-first-start.sh
       - src/main.rs
       - src/runtime/mysql.rs
-      - src/runtime/mysql_checkpoint_catalog.rs
       - src/runtime/postgres.rs
       - src/runtime/start_refusals.rs
       - scripts/ci/native-registry-absence.sh

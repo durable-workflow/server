@@ -845,17 +845,12 @@ async def authored_execution(run, orders):
     """Every PHP/Python caller and service pair, each across a cold replay of its caller."""
     status, info = http("GET", "/api/cluster/info")
     info = info if isinstance(info, dict) else {}
-    contract = info.get("nexus_contract") if isinstance(info.get("nexus_contract"), dict) else {}
-    runner = contract.get("host_runner_contract") if isinstance(contract.get("host_runner_contract"), dict) else {}
     server = (info.get("worker_protocol") or {}).get("server_capabilities") or {}
-    run.check("cluster info advertises Nexus: capabilities.nexus, nexus_contract and the cooperative cancellation",
+    run.check("cluster info advertises Nexus: capabilities.nexus and the cooperative cancellation",
               status == 200 and (info.get("capabilities") or {}).get("nexus") is True
-              and contract.get("schema") == "durable-workflow.v2.nexus.contract" and contract.get("version") == 2
-              and runner.get("runner_path") == "scripts/conformance/native-sdk-published-artifacts.sh"
               and server.get("nexus_cooperative_cancellation") is True
               and server.get("nexus_cooperative_cancellation_binding_kinds") == ["workflow_run"],
-              {"http": status, "nexus": (info.get("capabilities") or {}).get("nexus"), "schema": contract.get("schema"),
-               "runner": runner.get("runner_path"),
+              {"http": status, "nexus": (info.get("capabilities") or {}).get("nexus"),
                "nexus_cooperative_cancellation": server.get("nexus_cooperative_cancellation"),
                "binding_kinds": server.get("nexus_cooperative_cancellation_binding_kinds")})
     client = PythonClient(orders)

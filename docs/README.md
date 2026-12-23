@@ -9,7 +9,9 @@ change the Server's code.
 
 - [Server reference](server-reference.md): installation, every setting, tokens,
   metrics and upgrades
-- [Database](database.md): schema upgrades, rights on MySQL, backups, connection use
+- [Upgrading the Server](upgrading.md): the steps, backups, and the way from the
+  PHP Server
+- [Database](database.md): what an upgrade does, connection use
 - [Backup and restore](self-hosted-backup-and-restore.md)
 - [When the database is full](database-storage-recovery.md) and
   [stopping new work before it is](storage-admission.md)
@@ -19,13 +21,12 @@ change the Server's code.
 - [Helm chart checks](helm-validation.md) and [one-click templates](deploy-templates.md)
 - [Large payloads](contracts/external-payload-storage.md) and
   [history archives](history-archives.md)
-- [Workflow tasks](workflow-tasks.md): tasks that lose their worker, staged
-  patches, ordered waits
+- [Workflow tasks](workflow-tasks.md): blocked runs, tasks that lose their worker,
+  staged patches, ordered waits
 - [Retiring an old worker build](worker-build-retirement.md)
 - [Which open runs use an old version](workflow-version-usage.md)
 - [Tracing fields](observability-context.md)
-- [Moving from the PHP Server 2.x](rust-server-upgrade-takeover.md) and
-  [security notice for that Server](security/retired-php-server-2026-11-13.md)
+- [Security notice for the PHP Server 2.x](security/retired-php-server-2026-11-13.md)
 
 ## Write a worker
 

@@ -19,7 +19,9 @@
 #                    describes the same calls.
 #   migration        The two ways onto the native release: upgrade-takeover of a
 #                    PHP 2.x SQLite database and schema-upgrade of each earlier
-#                    native release's PostgreSQL database. In-flight runs written through
+#                    native release's PostgreSQL database. Both go through 3.75.1,
+#                    the last release that knows those databases
+#                    (docs/upgrading.md). In-flight runs written through
 #                    the SDKs before the upgrade resume, are signalled, queried
 #                    and complete afterwards. Workflow polls must claim again
 #                    within 30 s of the upgraded server becoming ready. The CLI
@@ -35,14 +37,15 @@
 # that release's SHA256SUMS. Required environment: DW_SERVER_VERSION,
 # DW_SERVER_IMAGE, DW_PHP_SDK_VERSION, DW_PYTHON_SDK_VERSION, DW_CLI_VERSION.
 # The migration scope also needs DW_TAKEOVER_SOURCE_IMAGE (a published PHP 2.x
-# image by digest) and DW_SCHEMA_SOURCE_IMAGE (one or more earlier native
-# releases by digest, separated by spaces).
+# image by digest), DW_SCHEMA_SOURCE_IMAGE (one or more earlier native
+# releases by digest, separated by spaces) and DW_UPGRADE_BRIDGE_IMAGE (3.75.1
+# by digest).
 #
 # The result is <DIR>/<scope>-result.json. The command exits non-zero when any
 # check fails.
 set -euo pipefail
 
-usage() { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [[ $# == 4 && "$1" == --scope && "$3" == --result-dir ]] || [[ $# == 2 && "$1" == --cleanup ]] || usage
 mode="$1"
 if [[ "$mode" == --scope ]]; then
@@ -90,6 +93,8 @@ done
 if [[ "$scope" == migration ]]; then
   [[ "${DW_TAKEOVER_SOURCE_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
     || { printf '%s\n' 'DW_TAKEOVER_SOURCE_IMAGE must be ghcr.io/durable-workflow/server@sha256:<digest>.' >&2; exit 2; }
+  [[ "${DW_UPGRADE_BRIDGE_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
+    || { printf '%s\n' 'DW_UPGRADE_BRIDGE_IMAGE must be ghcr.io/durable-workflow/server@sha256:<digest>.' >&2; exit 2; }
   [[ -n "${DW_SCHEMA_SOURCE_IMAGE// /}" ]] \
     || { printf '%s\n' 'DW_SCHEMA_SOURCE_IMAGE must name at least one earlier native image.' >&2; exit 2; }
   for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
@@ -197,8 +202,9 @@ status=0
 volume=(-v "$resource-database:/app/database")
 sqlite=(-e DB_CONNECTION=sqlite -e DB_DATABASE=/app/database/database.sqlite)
 
-# Leg 1: PHP 2.x SQLite database -> upgrade-takeover (docs/rust-server-upgrade-takeover.md).
+# Leg 1: PHP 2.x SQLite database -> upgrade-takeover of 3.75.1 -> schema-upgrade.
 docker pull -q "$DW_TAKEOVER_SOURCE_IMAGE" >/dev/null
+docker pull -q "$DW_UPGRADE_BRIDGE_IMAGE" >/dev/null
 source_release="$(release_of "$DW_TAKEOVER_SOURCE_IMAGE")"
 docker volume create "$resource-database" >/dev/null
 source_env=("${native_env[@]}" -e DW_TASK_DISPATCH_MODE=poll -e APP_ENV=local)
@@ -218,16 +224,16 @@ queues=(-e DW_RUST_UPGRADE_QUEUE_CONNECTION=database -e DW_RUST_UPGRADE_QUEUE_DE
         -e DW_RUST_UPGRADE_QUEUE_DEFAULT_QUEUE=default)
 readonly_volume=(-v "$resource-database:/app/database:ro")
 if [[ "$status" == 0 ]]; then
-  upgrade "${volume[@]}" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-prepare-sqlite > "$result_dir/takeover-prepare.json"
-  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-inspect > "$result_dir/takeover-inspect.json"
-  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "${queues[@]}" "$DW_SERVER_IMAGE" upgrade-queue-inspect \
+  upgrade "${volume[@]}" "${sqlite[@]}" "$DW_UPGRADE_BRIDGE_IMAGE" upgrade-prepare-sqlite > "$result_dir/takeover-prepare.json"
+  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "$DW_UPGRADE_BRIDGE_IMAGE" upgrade-inspect > "$result_dir/takeover-inspect.json"
+  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "${queues[@]}" "$DW_UPGRADE_BRIDGE_IMAGE" upgrade-queue-inspect \
     > "$result_dir/takeover-queue-inspect.json"
-  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-fingerprint > "$result_dir/takeover-fingerprint.json"
+  upgrade "${readonly_volume[@]}" "${sqlite[@]}" "$DW_UPGRADE_BRIDGE_IMAGE" upgrade-fingerprint > "$result_dir/takeover-fingerprint.json"
   # The backup: a byte copy of the prepared file, fingerprinted on its own.
   docker volume create "$resource-backup" >/dev/null
-  upgrade -v "$resource-database:/src:ro" -v "$resource-backup:/app/database" --entrypoint cp "$DW_SERVER_IMAGE" \
+  upgrade -v "$resource-database:/src:ro" -v "$resource-backup:/app/database" --entrypoint cp "$DW_UPGRADE_BRIDGE_IMAGE" \
     /src/database.sqlite /app/database/database.sqlite
-  upgrade -v "$resource-backup:/app/database:ro" "${sqlite[@]}" "$DW_SERVER_IMAGE" upgrade-fingerprint \
+  upgrade -v "$resource-backup:/app/database:ro" "${sqlite[@]}" "$DW_UPGRADE_BRIDGE_IMAGE" upgrade-fingerprint \
     > "$result_dir/takeover-backup-fingerprint.json"
   fingerprint="$(grep -o 'sha256:[0-9a-f]\{64\}' "$result_dir/takeover-backup-fingerprint.json" | head -n 1)"
   if [[ -z "$fingerprint" || "$fingerprint" != "$(grep -o 'sha256:[0-9a-f]\{64\}' "$result_dir/takeover-fingerprint.json" | head -n 1)" ]]; then
@@ -235,7 +241,8 @@ if [[ "$status" == 0 ]]; then
     exit 1
   fi
   upgrade "${volume[@]}" "${sqlite[@]}" "${queues[@]}" -e DW_UPGRADE_BACKUP_FINGERPRINT="$fingerprint" \
-    "$DW_SERVER_IMAGE" upgrade-takeover > "$result_dir/takeover.json"
+    "$DW_UPGRADE_BRIDGE_IMAGE" upgrade-takeover > "$result_dir/takeover.json"
+  upgrade "${volume[@]}" "${sqlite[@]}" "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/takeover-schema-upgrade.json"
   docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${volume[@]}" "${sqlite[@]}" "${target_env[@]}" \
     "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
@@ -254,7 +261,7 @@ if [[ "$status" == 0 ]]; then
 fi
 docker volume rm "$resource-database" "$resource-backup" >/dev/null 2>&1 || true
 
-# Leg 2: earlier native releases -> schema-upgrade (docs/database.md#upgrade-the-schema),
+# Leg 2: earlier native releases -> schema-upgrade (docs/upgrading.md),
 # on PostgreSQL, once for each image in DW_SCHEMA_SOURCE_IMAGE.
 for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
   docker pull -q "$schema_source" >/dev/null
@@ -275,11 +282,12 @@ for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
   for _ in $(seq 1 30); do [[ "$(docker inspect --format '{{.State.Running}}' "$resource-server")" == false ]] && break; sleep 1; done
   docker logs "$resource-server" > "$result_dir/$leg-refusal.log" 2>&1 || true
   docker rm -f "$resource-server" >/dev/null
-  if ! grep -q native_schema_upgrade_required "$result_dir/$leg-refusal.log"; then
-    printf 'The current release did not refuse the %s schema with native_schema_upgrade_required.\n' "$schema_release" >&2
+  if ! grep -Eq 'native_schema_(upgrade_required|too_old)' "$result_dir/$leg-refusal.log"; then
+    printf 'The current release did not refuse the %s schema.\n' "$schema_release" >&2
     status=1
   fi
-  upgrade "${postgres[@]}" -e DW_RUST_EXPERIMENTAL=1 "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/$leg.json"
+  upgrade "${postgres[@]}" "$DW_UPGRADE_BRIDGE_IMAGE" schema-upgrade > "$result_dir/$leg-bridge.json"
+  upgrade "${postgres[@]}" "$DW_SERVER_IMAGE" schema-upgrade > "$result_dir/$leg.json"
   docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${target_env[@]}" "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
   probe "http://server:8080" migration-verify "$leg" "$schema_release" || status=1

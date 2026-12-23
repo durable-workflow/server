@@ -36,6 +36,6 @@ Before others use your Server, set a strong `DW_AUTH_TOKEN`, put HTTPS in front 
 ## Tags
 
 - `3`, `3.<minor>` and `latest` move with each release. In production, use `3.<minor>.<patch>` or a digest.
-- `2.x` is the retired PHP Server. It gets no security fixes; see the [retirement notice](https://github.com/durable-workflow/server/blob/main/docs/security/retired-php-server-2026-11-13.md).
+- `2.x` is the retired PHP Server. It gets no security fixes; see the [retirement notice](https://github.com/durable-workflow/server/blob/main/docs/security/retired-php-server-2026-11-13.md) and [how to move to the current Server](https://github.com/durable-workflow/server/blob/main/docs/upgrading.md#from-the-php-server).
 
 Durable Workflow is open source and paid for by its sponsors: https://github.com/sponsors/durable-workflow

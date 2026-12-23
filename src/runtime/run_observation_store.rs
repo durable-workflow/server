@@ -448,6 +448,9 @@ where
             item["non_retryable"] = json!(DB::number(row, "non_retryable")? != 0);
             item["handled"] = json!(DB::number(row, "handled")? != 0);
             item["handled_source"] = json!("workflow_failures");
+            if item["exception_class"] == "" {
+                item["exception_class"] = Value::Null;
+            }
             let event = Self::query(DB::OBSERVATION_FAILURE_EVENT)
                 .bind(run)
                 .bind(item["id"].as_str().unwrap())

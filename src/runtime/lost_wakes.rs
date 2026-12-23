@@ -60,7 +60,7 @@ struct Turns {
     open: Vec<String>,
     /// When the latest one was leased, and its id.
     last: Option<(DateTime<Utc>, String)>,
-    /// A task waits for a repair, or an update's task is open.
+    /// An update's task is open.
     held: bool,
 }
 
@@ -112,7 +112,6 @@ store_methods! {
                 turns.held |= open;
                 continue;
             }
-            turns.held |= status == "failed" && payload["replay_blocked"] == true;
             let id = DB::string(&row, "id")?;
             if let Some(leased) = DB::optional_instant(&row, "leased_at")?
                 && turns.last.as_ref().is_none_or(|(last, _)| *last < leased)

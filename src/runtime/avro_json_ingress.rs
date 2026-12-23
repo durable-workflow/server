@@ -26,7 +26,6 @@ use super::{
     Result, Runtime, RuntimeError, command_payloads,
     http::{AuthenticatedPrincipal, ObjectMembers},
     json_body::{self, Json},
-    memo_json::StartBody,
     payload_limits, refuse,
 };
 use crate::codec::{AvroJsonError, ValueCodec};
@@ -99,12 +98,6 @@ impl ControlRoute {
             Self::Update | Self::SelectedRunUpdate => Some("Avro JSON updates require a request ID."),
             Self::MessageStream => None,
         }
-    }
-
-    /// Whether the route reads its body as a start body, which keeps PHP's
-    /// memo and input shapes. The stream append reads plain JSON.
-    const fn start_body(self) -> bool {
-        !matches!(self, Self::MessageStream)
     }
 
     fn enabled(self, runtime: &Runtime) -> bool {
@@ -632,18 +625,11 @@ impl AdmittedRoute for MessageStreamAppend {
 }
 
 /// A signal, update or stream append body. With the route's startup switch
-/// off this is exactly the route's ordinary extractor: `StartBody` for
-/// signals and updates, a plain JSON value for a stream append.
-pub(super) struct ControlBody<R = CurrentRun>(pub(super) StartBody, PhantomData<fn() -> R>);
+/// off this is exactly the JSON body.
+pub(super) struct ControlBody<R = CurrentRun>(pub(super) Value, PhantomData<fn() -> R>);
 
-/// The route's ordinary body extractor.
-async fn ordinary_body<S: Send + Sync>(route: ControlRoute, request: Request, state: &S) -> std::result::Result<StartBody, Response> {
-    if route.start_body() {
-        Json::<StartBody>::from_request(request, state).await.map(|Json(body)| body)
-    } else {
-        Json::<Value>::from_request(request, state).await.map(|Json(body)| StartBody(body))
-    }
-    .map_err(IntoResponse::into_response)
+async fn ordinary_body<S: Send + Sync>(request: Request, state: &S) -> std::result::Result<Value, Response> {
+    Json::<Value>::from_request(request, state).await.map(|Json(body)| body).map_err(IntoResponse::into_response)
 }
 
 impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for ControlBody<R> {
@@ -653,7 +639,7 @@ impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for ControlBody<R> {
         let route = R::ROUTE;
         // The guard installs the namespace runtime. No request can supply it.
         if !request.extensions().get::<Runtime>().is_some_and(|runtime| route.enabled(runtime)) {
-            return ordinary_body(route, request, state).await.map(|body| Self(body, PhantomData));
+            return ordinary_body(request, state).await.map(|body| Self(body, PhantomData));
         }
 
         let (parts, body) = request.into_parts();
@@ -669,13 +655,13 @@ impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for ControlBody<R> {
             return Err(refuse(StatusCode::FORBIDDEN, "avro_json_requires_identity").into_response());
         }
         let original = Request::from_parts(parts, Body::from(bytes.clone()));
-        let mut body = ordinary_body(route, original, state).await?;
+        let mut body = ordinary_body(original, state).await?;
         if let Some((input, occurrences)) = selected {
             if occurrences != 1 {
                 return Err(invalid_body().into_response());
             }
             if let Some(message) = route.unkeyed()
-                && body.0["request_id"].as_str().is_none_or(|key| key.trim().is_empty())
+                && body["request_id"].as_str().is_none_or(|key| key.trim().is_empty())
             {
                 return Err(command_payloads::invalid("request_id", message).into_response());
             }
@@ -683,7 +669,7 @@ impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for ControlBody<R> {
             let normalized = prepare_signal_input(&runtime, input.to_owned(), route.field())
                 .await
                 .map_err(IntoResponse::into_response)?;
-            body.0[route.field()] = normalized;
+            body[route.field()] = normalized;
         }
         Ok(Self(body, PhantomData))
     }
@@ -1191,19 +1177,19 @@ mod tests {
             "signal_input":{"z":"first","a":"second"},
             "input":{"value":{"value":null},"codec":"avro-json"}
         }"#;
-        let StartBody(mut expected) = json_body::from_slice(body).unwrap();
+        let mut expected: Value = json_body::from_slice(body).unwrap();
         let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.as_slice())).unwrap();
         request.extensions_mut().insert(AuthenticatedPrincipal {
             principal: Principal::role("operator", "token", false),
         });
         request.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
-        let ControlBody::<CurrentRun>(StartBody(parsed), _) =
+        let ControlBody::<CurrentRun>(parsed, _) =
             ControlBody::from_request(request, &()).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
         expected["input"] = json!({"codec":"avro","blob":binary});
-        assert_eq!(expected["signal_input"], json!(["first", "second"]));
+        assert_eq!(expected["signal_input"], json!({"z":"first","a":"second"}));
         assert_eq!(parsed, expected);
         runtime.close().await;
     }
@@ -1219,7 +1205,7 @@ mod tests {
             "input":{"value":{"value":null},"codec":"avro-json"},
             "signal_input":{"codec":"avro-json","value":{"value":null}}
         }"#;
-        let StartBody(mut expected) = json_body::from_slice(body).unwrap();
+        let mut expected: Value = json_body::from_slice(body).unwrap();
         let mut request = Request::builder().header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.as_slice())).unwrap();
         request.extensions_mut().insert(AuthenticatedPrincipal {
@@ -1229,12 +1215,12 @@ mod tests {
         let mut keyed_only = Request::builder().header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.as_slice())).unwrap();
         keyed_only.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
-        let ControlBody::<SignalWithStart>(StartBody(untouched), _) =
+        let ControlBody::<SignalWithStart>(untouched, _) =
             ControlBody::from_request(keyed_only, &()).await.unwrap();
         assert_eq!(untouched, expected);
 
         request.extensions_mut().insert(runtime.clone().with_avro_json_signal_with_start_input(true));
-        let ControlBody::<SignalWithStart>(StartBody(parsed), _) =
+        let ControlBody::<SignalWithStart>(parsed, _) =
             ControlBody::from_request(request, &()).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let binary = codec.transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
@@ -1260,22 +1246,21 @@ mod tests {
             request.extensions_mut().insert(runtime);
             request
         };
-        // A stream append reads plain JSON, not a start body: an object
-        // input keeps its members, with the switch off and on.
+        // An object keeps its members, with the switch off and on.
         let plain = br#"{"message_id":"m1","input":{"z":"first","a":"second"},"memo":{"1":"x","0":"y"}}"#;
         let expected: Value = serde_json::from_slice(plain).unwrap();
         for runtime in [runtime.clone(), runtime.clone().with_avro_json_message_stream_input(true)] {
-            let ControlBody::<MessageStreamAppend>(StartBody(parsed), _) =
+            let ControlBody::<MessageStreamAppend>(parsed, _) =
                 ControlBody::from_request(request(plain, runtime), &()).await.unwrap();
             assert_eq!(parsed, expected);
         }
         let body = br#"{"message_id":"m1","signal_input":{"codec":"avro-json","value":{"value":null}},
             "input":{"codec":"avro-json","value":{"value":null}}}"#;
         // The update switch converts nothing on this route.
-        let ControlBody::<MessageStreamAppend>(StartBody(untouched), _) = ControlBody::from_request(
+        let ControlBody::<MessageStreamAppend>(untouched, _) = ControlBody::from_request(
             request(body, runtime.clone().with_avro_json_update_input(true)), &()).await.unwrap();
         assert_eq!(untouched["input"]["codec"], "avro-json");
-        let ControlBody::<MessageStreamAppend>(StartBody(parsed), _) = ControlBody::from_request(
+        let ControlBody::<MessageStreamAppend>(parsed, _) = ControlBody::from_request(
             request(body, runtime.clone().with_avro_json_message_stream_input(true)), &()).await.unwrap();
         let binary = ValueCodec::new().unwrap().transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
         assert_eq!(parsed["input"], json!({"codec":"avro","blob":binary}));

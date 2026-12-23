@@ -881,7 +881,7 @@ pub(crate) enum Level {
     Operation,
 }
 
-/// Catalog rows as published PHP writes them, for the takeover tests: lowercase
+/// Catalog rows as published PHP writes them, for the test of a database that was taken over: lowercase
 /// ULIDs, microsecond UTC times and `json_encode` documents, with escaped
 /// slashes and `[]` for an empty map.
 #[cfg(test)]

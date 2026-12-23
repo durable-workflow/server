@@ -548,11 +548,12 @@ fn exception_resolution(class: &Value) -> (Value, Value) {
 }
 
 fn failure(row: &Value) -> Value {
-    let (resolved, source) = exception_resolution(&row["exception_class"]);
+    let class = super::failure_commands::recorded_class(row["exception_class"].as_str().map(str::to_owned));
+    let (resolved, source) = exception_resolution(&json!(class));
     json!({"id": row["id"], "source_kind": row["source_kind"], "source_id": row["source_id"],
         "propagation_kind": row["propagation_kind"], "failure_category": row["failure_category"],
         "non_retryable": row["non_retryable"], "handled": row["handled"], "history_authority": "typed_history",
-        "diagnostic_only": false, "exception_type": null, "exception_class": row["exception_class"],
+        "diagnostic_only": false, "exception_type": null, "exception_class": class,
         "exception_resolved_class": resolved, "exception_resolution_source": source, "exception_resolution_error": null,
         "exception_replay_blocked": false, "message": row["message"], "file": row["file"], "line": row["line"],
         "trace_preview": row["trace_preview"], "created_at": row["created_at"]})

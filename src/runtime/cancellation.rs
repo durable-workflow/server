@@ -61,10 +61,10 @@ impl TerminalCommand {
         }
     }
 
-    fn exception(self) -> &'static str {
+    fn failure_type(self) -> &'static str {
         match self {
-            Self::Cancel => "Workflow\\V2\\Exceptions\\WorkflowCancelledException",
-            Self::Terminate => "Workflow\\V2\\Exceptions\\WorkflowTerminatedException",
+            Self::Cancel => super::failure_commands::WORKFLOW_CANCELLED,
+            Self::Terminate => super::failure_commands::WORKFLOW_TERMINATED,
         }
     }
 
@@ -364,15 +364,14 @@ where
         } else {
             message
         };
-        let exception = command.exception();
-        Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,$4,$5,FALSE,$6,$7,'',0,'',$8,$9)")
-            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(closed_as).bind(closed_as).bind(exception).bind(super::workflow_failures::stored_message(&message).as_ref())
+        Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,$4,$5,FALSE,'',$6,'',0,'',$7,$8)")
+            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(closed_as).bind(closed_as).bind(super::workflow_failures::stored_message(&message).as_ref())
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         let mut terminal = identity;
         terminal["failure_id"] = json!(failure_id);
         terminal["failure_category"] = json!(closed_as);
         terminal["closed_reason"] = json!(closed_as);
-        terminal["exception_class"] = json!(exception);
+        terminal["exception_type"] = json!(command.failure_type());
         terminal["message"] = json!(message);
         // A hard cancel or terminate ends deadline-triggered cleanup early.
         if let Some(preempted) = Self::preempted_timeout_cleanup(tx, run, at).await? {
@@ -594,7 +593,6 @@ where
         if let Some(summary) = timeout_cleanup.as_ref().and_then(super::timeout_cleanup::summary) {
             message = format!("{message} {summary}");
         }
-        let exception = "Workflow\\V2\\Exceptions\\WorkflowTimeoutException";
         let activities = Self::query("SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND status IN ('pending','running') ORDER BY id")
             .bind(&run_id).fetch_all(&mut **tx).await?;
         let timers = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND status='pending' ORDER BY id")
@@ -612,13 +610,13 @@ where
             Self::append(tx, &run_id, "TimerCancelled", payload, None, None).await?;
         }
         let failure_id = id();
-        Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,'timeout','timeout',FALSE,$4,$5,'',0,'',$6,$7)")
-            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(exception).bind(super::workflow_failures::stored_message(&message).as_ref())
+        Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,'timeout','timeout',FALSE,'',$4,'',0,'',$5,$6)")
+            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(super::workflow_failures::stored_message(&message).as_ref())
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         Self::query("UPDATE workflow_runs SET status='failed',closed_reason='timed_out',closed_at=$1,last_progress_at=$2 WHERE id=$3")
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
         let mut timed_out = json!({"failure_id":failure_id,"timeout_kind":timeout_kind,"failure_category":"timeout",
-            "message":message,"exception_class":exception,"execution_deadline_at":iso(execution_deadline),
+            "message":message,"exception_type":super::failure_commands::WORKFLOW_TIMED_OUT,"execution_deadline_at":iso(execution_deadline),
             "run_deadline_at":iso(run_deadline)});
         if let Some(cleanup) = timeout_cleanup {
             timed_out[super::timeout_cleanup::STARTED_KEY] = cleanup;

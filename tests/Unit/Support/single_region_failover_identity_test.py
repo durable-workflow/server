@@ -321,7 +321,6 @@ class NativeWorkerProtocolTest(unittest.TestCase):
             runner.require_configured_claim_lease({"lease_expires_at": far}, claimed)
 
     def test_topology_is_the_native_service_set(self):
-        self.assertEqual({"schema-plan", "schema-install", "server-a", "server-b", "load-balancer", "mysql"},
-                         runner.NATIVE_SERVICES)
+        self.assertEqual({"server-a", "server-b", "load-balancer", "mysql"}, runner.NATIVE_SERVICES)
         self.assertNotIn("redis_interruption", runner.REQUIRED_PHASES)
         self.assertIn("durable_schedule_restart", runner.REQUIRED_PHASES)

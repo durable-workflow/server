@@ -6,6 +6,7 @@
   "precedence": {
     "connection_values": [
       "flag",
+      "named_profile",
       "environment",
       "selected_profile",
       "default"
@@ -18,6 +19,8 @@
     ],
     "notes": [
       "flags win only for the current invocation",
+      "a named profile is one that flag_env selects; no environment value fills a gap in it",
+      "a persisted token, and a persisted tls.verify of false, count only for the server of their own profile",
       "environment values are portable carrier inputs and must not be persisted by default",
       "selected profile values are persisted configuration, but secret fields should be references",
       "defaults are explicit and must appear in effective-config diagnostics"
@@ -67,7 +70,8 @@
       "selected_profile",
       "profile_env",
       "default",
-      "server"
+      "server",
+      "none"
     ],
     "field_contracts": {
       "server_url": {

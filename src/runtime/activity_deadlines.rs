@@ -1,14 +1,11 @@
 //! Original authored activity deadlines, shared by claiming and outcome fences.
 use super::store::{Store, id};
-use super::{Result, backend::Backend, refuse, store::now};
+use super::{Result, backend::Backend, failure_commands, refuse, store::now};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use super::transaction::Transaction;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-
-/// The failure PHP records when an attempt loses its task lease.
-const LEASE_EXCEPTION: &str = "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
 
 pub(super) const NAMESPACE_ATTEMPT_TIMEOUT: &str = "namespace_start_to_close_timeout_seconds";
 
@@ -138,15 +135,22 @@ pub(super) fn deadlines_view<DB: Backend>(
     Ok(if deadlines.is_empty() { Value::Null } else { Value::Object(deadlines) })
 }
 
-/// PHP's message for an expired deadline.
+/// What happened to the worker that ran the activity, and what makes another
+/// one try again when the activity has only one attempt.
+fn lost_worker_message(label: &str, lease: &Value, attempt: i64, attempts: i64) -> String {
+    let happened = if lease["failure_reason"] == "worker_deregistered" {
+        format!("The worker that ran activity {label} shut down or was deregistered before the activity finished (attempt {attempt} of {attempts}).")
+    } else {
+        format!("The Server lost contact with the worker that ran activity {label} (attempt {attempt} of {attempts}).")
+    };
+    if attempts > 1 { happened } else { format!("{happened} Set a retry policy so that another worker can try again.") }
+}
+
+/// The message for an expired deadline.
 fn timeout_message<DB: Backend>(activity: &DB::Row, kind: &str) -> Result<String>
 where
     usize: ColumnIndex<DB::Row>,
 {
-    if kind == "lease" {
-        let label = DB::string(activity, "activity_type")?;
-        return Ok(format!("Activity {label} lost its original task lease before the attempt settled."));
-    }
     let deadline_field = match kind {
         "schedule_to_close" => "schedule_to_close_deadline_at",
         "schedule_to_start" => "schedule_deadline_at",
@@ -557,8 +561,8 @@ where
 
     /// Fails the expired attempt, then schedules a retry or records the
     /// timeout. A lost lease (`lease` carries its metadata) closes the
-    /// attempt as expired and settles as PHP's `ActivityLeaseExpiredException`
-    /// instead. Returns whether it retried.
+    /// attempt as expired and settles as a lost
+    /// worker instead. Returns whether it retried.
     async fn time_out_activity(
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
@@ -573,12 +577,10 @@ where
         let count = DB::number(activity, "attempt_count")?.max(1);
         let max = policy["max_attempts"].as_i64().unwrap_or(1);
         let current = DB::optional_string(activity, "current_attempt_id")?;
-        // `isNonRetryableFailure` for the lease exception: its class is the
-        // only class or type it reports.
         let non_retryable = lease.is_some()
             && policy["non_retryable_error_types"]
                 .as_array()
-                .is_some_and(|types| types.contains(&json!(LEASE_EXCEPTION)));
+                .is_some_and(|types| types.contains(&json!(failure_commands::ACTIVITY_LEASE_EXPIRED)));
         let retried = count < max && kind != "schedule_to_close" && !non_retryable;
         // `LocalActivityRuntime::isExecution`: a prepared local execution
         // retries and resumes on a workflow task of its run, never an
@@ -628,7 +630,10 @@ where
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=$1 WHERE id=$2")
                 .bind(error).bind(task_id).execute(&mut **tx).await?;
         }
-        let message = timeout_message::<DB>(activity, kind)?;
+        let message = match lease {
+            Some(lease) => lost_worker_message(&DB::string(activity, "activity_type")?, lease, count, max.max(1)),
+            None => timeout_message::<DB>(activity, kind)?,
+        };
         // A lease loss names itself by its metadata and retry reason, not a
         // timeout kind.
         let lease_fields = |payload: &mut Value, retry_reason: bool| {
@@ -699,10 +704,10 @@ where
             let failure_id = id();
             // A lost lease is an internal activity failure; a deadline is a
             // timeout.
-            let (class, category, propagation, event) = if lease.is_some() {
-                (LEASE_EXCEPTION, "internal", "activity", "ActivityFailed")
+            let (failure_type, category, propagation, event) = if lease.is_some() {
+                (failure_commands::ACTIVITY_LEASE_EXPIRED, "internal", "activity", "ActivityFailed")
             } else {
-                ("Workflow\\V2\\Exceptions\\ActivityTimeoutException", "timeout", "timeout", "ActivityTimedOut")
+                (failure_commands::ACTIVITY_TIMED_OUT, "timeout", "timeout", "ActivityTimedOut")
             };
             Self::query(
                 "UPDATE activity_executions SET status='failed',closed_at=$1 WHERE id=$2",
@@ -711,15 +716,15 @@ where
             .bind(activity_id)
             .execute(&mut **tx)
             .await?;
-            Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,$6,$7,CASE WHEN $8='true' THEN TRUE ELSE FALSE END,FALSE,'',0,$9,$10)")
-                .bind(&failure_id).bind(&run_id).bind(activity_id).bind(propagation).bind(category).bind(class).bind(super::workflow_failures::stored_message(&message).as_ref())
+            Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,'',$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,$8,$9)")
+                .bind(&failure_id).bind(&run_id).bind(activity_id).bind(propagation).bind(category).bind(super::workflow_failures::stored_message(&message).as_ref())
                 .bind(if non_retryable { "true" } else { "false" }).bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
             let updated = Self::query("SELECT * FROM activity_executions WHERE id=$1")
                 .bind(activity_id)
                 .fetch_one(&mut **tx)
                 .await?;
             let mut payload = Self::activity_payload(&updated)?;
-            for (key,value) in json!({"activity_attempt_id":current,"attempt_number":count,"failure_id":failure_id,"failure_category":category,"timeout_kind":kind,"message":message,"exception_class":class}).as_object().unwrap() {payload[key]=value.clone();}
+            for (key,value) in json!({"activity_attempt_id":current,"attempt_number":count,"failure_id":failure_id,"failure_category":category,"timeout_kind":kind,"message":message,"exception_type":failure_type}).as_object().unwrap() {payload[key]=value.clone();}
             if lease.is_some() {
                 lease_fields(&mut payload, false);
                 payload["non_retryable"] = json!(non_retryable);
@@ -768,7 +773,7 @@ where
             // A standalone activity's host run fails with it: as failed for a
             // lost lease, otherwise as timed out.
             let host = super::standalone_activities::HostClose::Failed {
-                payload: super::standalone_activities::timed_out_payload(&failure_id, activity_id, category, non_retryable, class, &message),
+                payload: super::standalone_activities::timed_out_payload(&failure_id, activity_id, category, non_retryable, failure_type, &message),
                 closed_reason: if lease.is_some() { "failed" } else { "timed_out" },
             };
             if !Self::close_standalone_host(tx, &run_id, host).await? {
