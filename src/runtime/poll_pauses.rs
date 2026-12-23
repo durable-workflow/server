@@ -6,7 +6,7 @@
 //! lets it go. Regressions use it to commit a duplicate's work inside a window
 //! between a poll's steps, in a fixed order and without sleeping. Release
 //! builds compile neither this module nor its call sites.
-use std::sync::{Mutex, PoisonError};
+use std::{future::Future, pin::Pin, sync::{Mutex, PoisonError}, time::Duration};
 use tokio::sync::oneshot;
 
 /// Where a workflow poll with a request ID can be stopped.
@@ -41,10 +41,17 @@ pub enum PollPoint {
 
 /// A registered stop. `reached` resolves when the poll arrives; sending on
 /// `release`, or dropping it, lets the poll go on.
+///
+/// A poll can answer without arriving, for example when the machine stalls
+/// past its deadline. `reached` then fails after [`ARRIVAL_LIMIT`], so the test
+/// fails instead of waiting forever.
 pub struct PollPause {
-    pub reached: oneshot::Receiver<()>,
+    pub reached: Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send>>,
     pub release: oneshot::Sender<()>,
 }
+
+/// How long a test waits for a poll to arrive at its stop.
+const ARRIVAL_LIMIT: Duration = Duration::from_secs(60);
 
 struct Stop {
     request_id: String,
@@ -64,6 +71,12 @@ pub fn pause_workflow_poll(request_id: &str, point: PollPoint) -> PollPause {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(Stop { request_id: request_id.to_owned(), point, arrived, resume });
+    let reached = Box::pin(async move {
+        match tokio::time::timeout(ARRIVAL_LIMIT, reached).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err("the poll answered without arriving at its stop"),
+        }
+    });
     PollPause { reached, release }
 }
 
