@@ -254,7 +254,7 @@ if [[ "$status" == 0 ]]; then
 fi
 docker volume rm "$resource-database" "$resource-backup" >/dev/null 2>&1 || true
 
-# Leg 2: earlier native releases -> schema-upgrade (docs/native-crate.md#native-schema-upgrades),
+# Leg 2: earlier native releases -> schema-upgrade (docs/database.md#upgrade-the-schema),
 # on PostgreSQL, once for each image in DW_SCHEMA_SOURCE_IMAGE.
 for schema_source in $DW_SCHEMA_SOURCE_IMAGE; do
   docker pull -q "$schema_source" >/dev/null
