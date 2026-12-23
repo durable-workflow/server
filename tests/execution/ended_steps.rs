@@ -656,6 +656,7 @@ async fn a_request_the_workflow_has_not_seen_moves_to_the_continued_run() {
         (StatusCode::OK, &json!(true), &last, &taken["request_id"], &taken["cleanup_deadline_at"]), "{again}");
     let (status, refused) = request_cancellation(&app, &format!("race/runs/{}", runs[0].as_str().unwrap())).await;
     assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("selected_run_not_current")), "{refused}");
+    assert_eq!(refused["message"], "The workflow goes on in a later run.");
     // The debug view of either run shows the whole chain.
     for run in [&runs[0], &last] {
         let (_, debug) = request(&app, "GET", &format!("/api/workflows/race/runs/{}/debug", run.as_str().unwrap()), Value::Null).await;

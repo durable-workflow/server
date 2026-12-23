@@ -51,6 +51,7 @@ The [contracts](contracts/) explain single parts of it.
   [failure causes](contracts/activity-failure-cause-chain.md),
   [status and lease](worker-activity-observation.md)
 - **Children, cancellation, endings:** [child start](contracts/child-start-turn.md),
+  [cancellation in a worker](contracts/worker-cancellation.md),
   [cancellation scopes](contracts/cancellation-scope-execution.md),
   [workflow failure](contracts/workflow-failure-command.md),
   [updates of a closed run](contracts/terminal-update-closure.md),

@@ -1,8 +1,9 @@
 //! Published PHP's `WorkflowQueryTaskBroker::registeredQueryRoute`: whether a
 //! fresh worker on the run's task queue can take the run's query tasks. The
 //! checks run in PHP's order, and the first one that leaves no worker names
-//! the refusal: an active worker, query-task capability, the workflow type,
-//! the run's compatibility and its recorded definition fingerprint.
+//! the refusal: an active worker, query-task capability, the workflow type and
+//! the run's compatibility. A worker whose workflow was edited since the run
+//! started answers too: it replays the history, as it does for the next task.
 //!
 //! Native counts a worker as query-capable only when it registered the
 //! `query_tasks` capability, because only such workers can claim native query
@@ -30,7 +31,6 @@ pub(super) struct Worker {
     pub(super) capabilities: Vec<String>,
     pub(super) workflow_types: Vec<String>,
     pub(super) build_id: Option<String>,
-    pub(super) fingerprints: Value,
 }
 
 /// `stringArray`: trimmed, non-empty strings.
@@ -111,30 +111,12 @@ pub(super) fn route(
             [active, query.len(), typed.len(), 0],
         );
     }
-    let recorded = super::definition_routing::worker_fingerprint(started);
-    let compatible = built
-        .iter()
-        .filter(|worker| match recorded {
-            None => true,
-            Some(recorded) => workflow_type
-                .and_then(|kind| trimmed(worker.fingerprints[kind].as_str()))
-                .is_some_and(|advertised| advertised == recorded),
-        })
-        .count();
-    if compatible == 0 {
-        return QueryRoute::refused(
-            "query_worker_incompatible",
-            format!("Query-capable workers on task queue [{task_queue}] support workflow type [{type_label}], but none advertise the recorded workflow definition fingerprint."),
-            task_queue,
-            [active, query.len(), typed.len(), 0],
-        );
-    }
     QueryRoute {
         servable: true,
         reason: None,
         message: None,
         task_queue: task_queue.to_owned(),
-        counts: [active, query.len(), typed.len(), compatible],
+        counts: [active, query.len(), typed.len(), built.len()],
     }
 }
 
@@ -143,12 +125,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn worker(capabilities: &[&str], types: &[&str], build_id: Option<&str>, fingerprints: Value) -> Worker {
+    fn worker(capabilities: &[&str], types: &[&str], build_id: Option<&str>) -> Worker {
         Worker {
             capabilities: capabilities.iter().map(|value| (*value).to_owned()).collect(),
             workflow_types: types.iter().map(|value| (*value).to_owned()).collect(),
             build_id: build_id.map(str::to_owned),
-            fingerprints,
         }
     }
 
@@ -157,34 +138,23 @@ mod tests {
         let started = json!({"declared_queries":["status"]});
         let refused = |workers: &[Worker], compatibility| route("orders", Some("echo"), compatibility, &started, workers);
         assert_eq!(refused(&[], None).message.unwrap(), "No active worker is registered on task queue [orders].");
-        let plain = worker(&[], &["echo"], None, json!({}));
+        let plain = worker(&[], &["echo"], None);
         assert_eq!(refused(&[plain], None).counts, [1, 0, 0, 0]);
-        let other = worker(&["query_tasks"], &["other"], None, json!({}));
+        let other = worker(&["query_tasks"], &["other"], None);
         let route_other = refused(&[other], None);
         assert_eq!(route_other.reason, Some("query_worker_incompatible"));
         assert!(route_other.message.unwrap().ends_with("do not advertise workflow type [echo]."));
         // A declared query makes an unversioned run need an unversioned worker.
-        let built = worker(&["query_tasks"], &["echo"], Some("b1"), json!({}));
+        let built = worker(&["query_tasks"], &["echo"], Some("b1"));
         assert!(refused(std::slice::from_ref(&built), None).message.unwrap().ends_with("match run compatibility [unversioned]."));
         assert!(refused(std::slice::from_ref(&built), Some("b1")).servable);
         assert!(refused(std::slice::from_ref(&built), Some("b2")).message.unwrap().ends_with("match run compatibility [b2]."));
-        let open = worker(&["query_tasks"], &["echo"], None, json!({}));
+        let open = worker(&["query_tasks"], &["echo"], None);
         assert_eq!(refused(&[open], None).counts, [1, 1, 1, 1]);
     }
 
     #[test]
-    fn recorded_fingerprints_must_match() {
-        let started = json!({"workflow_definition_fingerprint":"sha256:a","workflow_definition_fingerprint_source":"worker"});
-        let matching = worker(&["query_tasks"], &["echo"], Some("b1"), json!({"echo":" sha256:a "}));
-        let stale = worker(&["query_tasks"], &["echo"], Some("b1"), json!({"echo":"sha256:b"}));
-        assert!(route("q", Some("echo"), None, &started, &[matching]).servable);
-        let refused = route("q", Some("echo"), None, &started, &[stale]);
-        assert!(refused.message.unwrap().ends_with("recorded workflow definition fingerprint."));
-        // An embedded application's own fingerprint pins no worker (Server #2037).
-        let imported = json!({"workflow_definition_fingerprint":"sha256:embedded"});
-        let other = worker(&["query_tasks"], &["echo"], Some("b1"), json!({"echo":"sha256:b"}));
-        assert!(route("q", Some("echo"), None, &imported, &[other]).servable);
-        // Without declared queries an unversioned run accepts any build.
-        assert!(route("q", Some("echo"), None, &json!({}), &[worker(&["query_tasks"], &["echo"], Some("b9"), json!({}))]).servable);
+    fn an_unversioned_run_without_declared_queries_accepts_any_build() {
+        assert!(route("q", Some("echo"), None, &json!({}), &[worker(&["query_tasks"], &["echo"], Some("b9"))]).servable);
     }
 }
