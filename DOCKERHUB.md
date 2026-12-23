@@ -37,7 +37,7 @@ Kubernetes: the Helm chart is at `oci://ghcr.io/durable-workflow/charts/durable-
 ## Tags
 
 - `3`, `3.<minor>`, `latest`: the current Native (Rust) Server. Pin `3.<minor>.<patch>` or a digest in production.
-- `2.x`: the retired PHP Server. It is unpatched; see the [retirement notice](https://github.com/durable-workflow/server/blob/main/docs/security/retired-php-server-2026-11-13.md) and the Native takeover runbook.
+- `2.x`: the retired PHP Server. It is unpatched; see the [retirement notice](https://github.com/durable-workflow/server/blob/main/docs/security/retired-php-server-2026-11-13.md) and how to [move to the current Server](https://github.com/durable-workflow/server/blob/main/docs/upgrading.md#from-the-php-server).
 
 `dev-token` is for local use only. Production deployments must set a strong `DW_AUTH_TOKEN` and terminate HTTPS at a proxy. See the [self-hosting reference](https://github.com/durable-workflow/server/blob/main/docs/server-reference.md).
 

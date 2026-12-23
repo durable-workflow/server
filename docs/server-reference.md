@@ -127,13 +127,6 @@ docker run -d --name durable-workflow-server --network durable-workflow \
 If the Server doesn't start, `docker logs durable-workflow-server` says what is
 wrong and what to do.
 
-**A warning about triggers on MySQL.** On MySQL with binary logging, which is
-its default, an ordinary user may not create triggers. The Server works without
-them and logs one line about it. They only make large groups of child workflows
-faster. To add them, start MySQL with `--log-bin-trust-function-creators=1` and
-restart the Server, or let an administrator run the output of
-[`schema-checkpoint-ddl`](native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb).
-
 ### Official Image + Compose
 
 Use this path when you want a source-free stack: the native server backed by
@@ -252,16 +245,15 @@ Persistence and backups:
   `server_storage`, such as a shared mount, keeps its objects outside these
   volumes. Copy and verify that directory as part of the same recovery point.
 
-Back up with the Server stopped, as the native logical-backup procedure
-requires. Include stored routines (`--routines` carries the checkpoint catalog
-function) and restore into an empty database with `--binary-mode`:
+Back up with the Server stopped, and restore into an empty database with
+`--binary-mode`:
 
 ```bash
 docker compose --env-file durable-workflow.prod.env \
   -f docker-compose.published.yml stop server
 docker compose --env-file durable-workflow.prod.env \
   -f docker-compose.published.yml exec -T mysql \
-  sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --quick --hex-blob --no-tablespaces --routines --set-gtid-purged=OFF "$MYSQL_DATABASE"' \
+  sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --quick --hex-blob --no-tablespaces --set-gtid-purged=OFF "$MYSQL_DATABASE"' \
   > durable-workflow-$(date +%Y%m%d%H%M%S).sql
 docker compose --env-file durable-workflow.prod.env \
   -f docker-compose.published.yml up -d --wait
@@ -281,24 +273,11 @@ Upgrade order:
 5. Confirm `/api/ready`, `/api/cluster/info`, and worker registration before
    shifting external traffic.
 
-Patch releases within a native minor line keep the schema, so the steps above
-are enough. A release whose notes announce a schema change refuses to start on
-the older schema (`native_schema_upgrade_required`). For that release, stop the
-Server, back up, and run the new image's `schema-upgrade` once before step 4:
-
-```bash
-docker compose --env-file durable-workflow.prod.env \
-  -f docker-compose.published.yml stop server
-docker compose --env-file durable-workflow.prod.env \
-  -f docker-compose.published.yml run --rm --no-deps server schema-upgrade
-```
-
-See [Native schema upgrades](native-crate.md#native-schema-upgrades) for the
-upgrade report and refusals. If MySQL refuses the stored code with
-`native_child_checkpoint_trigger_privilege_required`, apply the
-`schema-checkpoint-ddl` output as `root`, as the `schema-install` service does,
-and rerun `schema-upgrade`
-([child summary checkpoints](native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb)).
+Patch releases within a minor line keep the schema, so the steps above are
+enough. A release whose notes announce a schema change refuses to start on the
+earlier schema (`native_schema_upgrade_required`). For that release, stop the
+Server, back up, and run the new image's `schema-upgrade` once before step 4, as
+[Upgrading the Server](upgrading.md) shows.
 
 The image generates an internal runtime key automatically. Set `DW_SERVER_KEY`
 only if your deployment needs that key to remain stable across container
@@ -317,12 +296,9 @@ native API replicas behind a stateless load balancer on one external MySQL or
 PostgreSQL database, with independently scaled external SDK workers. Each
 replica runs the API and its maintenance (timers, schedules, repair and
 retention) in one process and coordinates through the database, so the shape
-has no Redis, queue worker, scheduler or bootstrap process. Prepare the schema
-once before the replicas start with `schema-bootstrap`. On MySQL, its report says
-when the application account may not create the
-[triggers for large groups of children](native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb).
-The Server works without them. Route the load
-balancer on `/api/ready`; sticky sessions are not required.
+has no Redis, queue worker, scheduler or bootstrap process. The first replica on
+an empty database creates the tables. Route the load balancer on `/api/ready`;
+sticky sessions are not required.
 
 Replacing replicas one at a time is supported between patch releases of one
 native minor line, which share a schema. A release that changes the schema is
@@ -372,9 +348,8 @@ curl http://localhost:8080/api/ready
 
 Use Docker Compose v2.20 or later. The default project
 `durable-workflow-server-native-dev` uses the published Native stack and creates
-its own volumes. Native starts after the MySQL schema preparation services
-finish. To migrate an existing PHP database, follow the
-[Native takeover runbook](rust-server-upgrade-takeover.md).
+its own volumes. To move the database of a PHP Server, see
+[From the PHP Server](upgrading.md#from-the-php-server).
 
 ### Using the CLI
 
@@ -3306,8 +3281,8 @@ export DW_SERVER_IMAGE=durable-workflow-server:native-local
 PHP Server 2.x is retired. Use the
 [retirement and recovery notice](security/retired-php-server-2026-11-13.md)
 to recover an existing PHP Server deployment and the
-[Native takeover runbook](rust-server-upgrade-takeover.md) to move its database
-to native.
+[upgrade guide](upgrading.md#from-the-php-server) to move its database to
+native.
 
 #### Native long-poll capacity
 
@@ -3447,7 +3422,7 @@ PHP Server 2.11.8 is the final PHP Server release. Its images and tags remain
 published only for migration and verification. Review the
 [PHP retirement and security notice](security/retired-php-server-2026-11-13.md)
 and rehearse the migration on a restored database copy.
-See the [Native takeover runbook](rust-server-upgrade-takeover.md).
+See [From the PHP Server](upgrading.md#from-the-php-server).
 
 The checked-in Helm chart selects its Native image and chart version separately
 in `resources/release/source-release.json`. Run

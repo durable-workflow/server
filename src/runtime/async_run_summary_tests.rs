@@ -181,11 +181,28 @@ store_methods! {
         assert_eq!(restarted.outbox_rows(&run).await, 0);
         assert_eq!(restarted.stored_summary(&run).await, restarted.inline_summary(&run).await);
 
-        // With the switch off, only the first tick sweeps.
+        // With the switch off, the ticks sweep until nothing is left.
         let off = self.clone_with_summaries(RunSummaries::new(false));
+        let mut queued = Vec::new();
+        for index in 0..70 {
+            let started = off.start(json!({"workflow_id":format!("queued-{index}"),"workflow_type":"echo","task_queue":"queued","input":{"codec":"avro","blob":"wwHioz3/VYAiNwwA"}}),
+                BTreeMap::new(), None, None).await.unwrap();
+            queued.push(started["run_id"].as_str().unwrap().to_owned());
+        }
+        Self::query("DELETE FROM workflow_run_summaries").execute(&self.pool).await.unwrap();
+        for run in queued.iter().map(String::as_str).chain(["a-run-that-is-gone"]) {
+            Self::query("INSERT INTO dw_run_summary_outbox(run_id) VALUES ($1)").bind(run).execute(&self.pool).await.unwrap();
+        }
         assert!(off.run_summaries.sweep_due());
-        assert_eq!(off.sweep_run_summary_outbox().await.unwrap(), 0);
+        assert_eq!(off.sweep_run_summary_outbox().await.unwrap(), 64, "one tick takes a part");
+        assert!(off.run_summaries.sweep_due());
+        assert_eq!(off.sweep_run_summary_outbox().await.unwrap(), 7);
         assert!(!off.run_summaries.sweep_due());
+        for run in &queued {
+            assert_eq!(off.outbox_rows(run).await, 0);
+            assert!(off.stored_summary(run).await.is_some());
+            assert_eq!(off.stored_summary(run).await, off.inline_summary(run).await);
+        }
     }
 
     fn clone_with_summaries(&self, summaries: RunSummaries<DB>) -> Self {

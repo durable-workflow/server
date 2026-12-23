@@ -277,54 +277,40 @@ statement holds memory in its own backend.
 
 ## Native schema upgrades
 
-A native database records its schema version in the `dw_server_schema`
-marker and one SQLx migration, the cumulative bootstrap of that version.
-A server never upgrades its schema at startup. Started on an earlier native
-version it refuses with `native_schema_upgrade_required`; on a later one,
-with `native_schema_newer_than_binary`, so an older binary cannot write to a
-schema it does not know.
+[Upgrading the Server](upgrading.md) is the guide for operators. This section
+describes what `schema-upgrade` does.
 
-To move to a release with a newer schema, stop every native node, back up
-the database, then run the new image's `schema-upgrade` once with the same
-`DB_*` settings and `DW_RUST_EXPERIMENTAL=1`, as with `upgrade-takeover`:
+A database records its schema version, its engine and the checksum of its schema
+in the table `dw_server_schema`, and one SQLx migration in `_sqlx_migrations`. A
+Server never upgrades a schema on start. 3.76.0 has version 34 on every
+database. It upgrades the schema of 3.59.0 to 3.75.1 (version 33 on MySQL, 32 on
+MariaDB, 31 on PostgreSQL, 29 on SQLite) in one step and refuses everything else
+before its first change. It recognises the earlier schema by its marker, its
+recorded checksum and a comparison of every table.
 
-```sh
-docker run --rm -e DW_RUST_EXPERIMENTAL=1 -e DB_CONNECTION=pgsql -e DB_HOST \
-  -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD "$IMAGE" schema-upgrade
-```
+The files are in `migrations/<database>/`:
 
-It works on SQLite, PostgreSQL, MySQL and MariaDB. It accepts only an earlier
-version this binary knows, recognised exactly: marker, recorded migration
-checksum and captured catalog. It then runs each later step file in order and
-records this version's migration in place of the earlier one, so the result
-is verified exactly as a fresh bootstrap is. A current database is only
-verified (`"status":"current"`). SQLite and PostgreSQL upgrade in one
-transaction, PostgreSQL under the bootstrap advisory lock. MySQL and MariaDB
-commit DDL on their own: under the bootstrap named lock, the marker first
-moves to `rust-upgrading`, which every node refuses
-(`native_schema_upgrade_incomplete`), and running `schema-upgrade` again
-resumes an interrupted upgrade. Anything else is refused before any change.
-There is no downgrade: restore the backup to go back.
+- `schema.sql` creates the complete schema on an empty database;
+- `0034_from_3.59.sql` (SQLite and PostgreSQL) changes the schema of 3.59.0. The
+  step on MySQL and MariaDB only removes things and is in `mysql.rs`;
+- on MySQL and MariaDB, a catalog of the earlier schema, for the check before
+  the step.
 
-Upgrading MySQL to 30 or MariaDB to 29 rewrites `workflow_runs` once
-(`ALGORITHM=COPY`) to store run deadlines as UTC `DATETIME(6)` instead of
-`TIMESTAMP(6)`, whose range ends in 2038. The copy runs on a `+00:00` session,
-so every stored deadline keeps its instant. It takes time proportional to the
-table's size, and no node serves while it runs. PostgreSQL 28 widens the two
-stored timeout durations to `bigint`. SQLite already stored the full range.
-These steps let every backend store the start API's maximum timeout of
-3,153,600,000 seconds (server#1486).
+A test per database compares the result of the step with `schema.sql`, and
+`scripts/ci/schema_upgrade.py` upgrades databases that released images made,
+with open runs in them.
 
-Upgradable versions: 7 (`3.0.0-rc.1`, `3.0.0-rc.2`) to 8. Released step
-files never change; `0007_checksum.txt` pins the version 7 migration each
-backend recorded.
+SQLite and PostgreSQL upgrade in one transaction. MySQL and MariaDB commit each
+change of a table at once, so the engine in `dw_server_schema` is
+`rust-upgrading` during the step. Every version refuses such a database with
+`native_schema_upgrade_incomplete`, and `schema-upgrade` goes on from any point.
 
-Schema policy for releases: 3.0.0 uses schema version 8. Patch releases in a
-minor line (3.0.x) keep that line's schema version, so replacing the image is
-enough to apply one. A schema change ships only in a new minor release (3.1.0
-and later) and always needs the explicit, backed-up `schema-upgrade` step
-above; startup never upgrades. Each minor release's notes say whether its
-schema changed.
+The step puts every open run into `dw_run_summary_outbox`. The maintenance loop
+of the first Server that starts writes a summary for each, 16 runs per
+transaction.
+
+A change of the schema ships only in a minor release, never in a patch release,
+and the notes of the release say so.
 
 ### Staged workflow patches
 
@@ -334,7 +320,7 @@ and permit operators to stage and activate patches. The setting defaults to
 `false`. A queue enrolls new runs only when at least one live workflow
 worker serves it and all of its live workflow workers support logical turns.
 
-Follow the backed-up schema upgrade procedure above and bring every serving
+Follow [Upgrading the Server](upgrading.md) and bring every serving
 Native node to a version that supports logical turns before connecting
 turn-aware workers. Enable enrollment on the serving nodes when ready to
 stage patches. Staging and activation remain separate authenticated operator
@@ -345,88 +331,6 @@ enrollment and changes to staged patches. Existing tracked runs keep their
 turns and recorded patch decisions. Their workflow tasks still require
 compatible workers. Authenticated operators can still list staged patches,
 and administrators can still restore portable tracked histories.
-
-### Child summary checkpoints on MySQL and MariaDB
-
-The checkpoint migration installs triggers that invalidate a cached child-group
-summary when its underlying rows change. A read-only catalog function and view
-let `schema-check` verify the stored code from a SELECT-only role without
-granting permission to alter it. A binlogged server with
-`log_bin_trust_function_creators=OFF` may refuse creation of the stored code by the
-database-scoped application account.
-
-The Server works without the triggers. It never reuses a cached summary then, so
-the result stays right, but each child that finishes in a large group takes
-longer. The Server and the commands `schema-bootstrap` and `schema-upgrade` log
-one line that names the setting or the right that is missing, and every start
-tries again to add the triggers. The same holds if the triggers exist, but the
-Server's account doesn't have the `TRIGGER` right and can't see them. You can add
-or remove them at any time, and Servers with different accounts can share a
-database: a summary counts only as long as the same triggers have watched it.
-Releases before 3.75.1 refuse a database without the triggers with
-`native_schema_catalog_mismatch`.
-
-To add them, either allow the account to create them, or let an administrator do
-it. The report of `schema-bootstrap` then has `"child_summary_triggers":"missing"`.
-Run the same image with the same application `DB_*` settings and the
-`schema-checkpoint-ddl` command. Its SQL output selects the database and
-specifies the application account as the definer. An authorized database
-administrator applies those statements on the writer, and you restart the
-Servers. The published Compose file does this by itself. The trigger definer
-requires access to the checkpoint table for as long as the triggers are
-installed.
-
-Schema MySQL 23 / MariaDB 22 replaces only the catalog function, so that it
-reads this database's triggers through MariaDB's `EVENT_OBJECT_SCHEMA` lookup
-instead of every database's tables (server#1339). `schema-upgrade` drops the
-earlier function and creates the new one; tables, rows, the view and the
-triggers are unchanged. An account that was not granted `ALTER ROUTINE` on the
-function, because an administrator installed it from `schema-checkpoint-ddl`,
-is refused with `native_child_checkpoint_trigger_privilege_required`. Keep the
-nodes stopped, let an administrator apply the output of `schema-checkpoint-ddl`,
-and run `schema-upgrade` again. The output then includes the `DROP FUNCTION` before the
-replacement. On a binlogged server the drop can succeed and the creation be
-refused instead; the output then creates only the function, and
-`schema-upgrade` resumes from there.
-
-### Native MySQL logical backups
-
-Stop every Native node before you dump the database. Include stored routines:
-
-```sh
-mysqldump --single-transaction --quick --hex-blob --no-tablespaces --routines \
-  --set-gtid-purged=OFF "$DB_DATABASE" > native-backup.sql
-```
-
-`--routines` carries the checkpoint catalog function. Without it, a restore
-stops at the `dw_child_summary_catalog` view with `ERROR 1305`. Restore into
-an empty database with `mysql --binary-mode`, as an account that may keep the
-dump's definers, or as the application account itself. Then run
-`schema-check` with the image you will start. The triggers, function and view
-must be defined by the application account Native connects as.
-
-Native creates each checkpoint trigger in its own statement without a
-terminator. Releases from 3.22.0 through 3.35.0 bootstrapped MySQL databases
-whose stored trigger bodies kept a trailing `;`. Dumps of those databases
-fail to restore with `ERROR 1064` near `*/` (server#1514). Those triggers
-still work. From 3.35.1, startup only logs
-`native_checkpoint_triggers_need_repair` for them. With every node stopped,
-`schema-upgrade` recreates them without the stored trailing `;`. Each
-trigger's logic, definer and firing order stay the same:
-
-- It refuses with `native_schema_in_use` while another session uses the
-  database.
-- It fences the database until it finishes. Nodes refuse with
-  `native_schema_catalog_mismatch` while a shadow trigger exists (partway
-  through one trigger's replacement), and with
-  `native_schema_upgrade_incomplete` otherwise.
-- It replaces each trigger through a shadow trigger, so a watched write always
-  fires one.
-- After an interruption, run it again to finish. A database with nothing to
-  replace is only checked, which is always the case on MariaDB.
-
-The [3.35.1 release notes](../docs/releases/3.35.1.md#restore-a-backup-taken-before-3351)
-show how to restore a dump taken before the repair.
 
 ## Rolling out durable input ordering for timed waits
 
@@ -702,56 +606,8 @@ version-1/version-2/version-3 development schemas are refused without conversion
 needed old development data separately; this unpublished slice supplies no
 older-development converter. Use a new isolated file for version 4.
 
-This refusal is not the upgrade mechanism. A stopped PHP database can be taken
-over with the development `upgrade-takeover` command, following the
-[takeover design](../docs/rust-server-upgrade-takeover.md):
-
-1. Run PHP Server 2.5.14 or later, which refuses a Rust-owned database, and
-   stop every PHP role.
-   PHP Server keeps SQLite in WAL mode, which the upgrade commands refuse. With
-   PHP stopped, run `upgrade-prepare-sqlite` on the source file (writable).
-   It has SQLite checkpoint every committed WAL frame into the file and switch
-   it to the rollback journal, refusing with `upgrade_source_in_use` while any
-   other process has the file open. The rows are unchanged; the backup below
-   is taken afterwards. A journal left by a crashed writer is rolled back the
-   same way.
-2. Run `upgrade-fingerprint` on the source: a SQLite file mounted read-only,
-   or the database through a read-only account. Back the database up (a file
-   copy, `pg_dump` or `mysqldump --single-transaction`), restore the backup
-   separately, and fingerprint that too. The digests must be equal.
-3. Run `upgrade-takeover` with `DW_UPGRADE_BACKUP_FINGERPRINT` set to that
-   digest and the original queue settings (`DW_RUST_UPGRADE_QUEUE_*`, as for
-   `upgrade-queue-inspect`). PostgreSQL uses the owner's `DB_*` settings.
-   MySQL and MariaDB use an account that owns the database and has the
-   `PROCESS` privilege, so the takeover can see every other session.
-
-On SQLite and PostgreSQL, inspection, the fingerprint check, the conversion
-of the recorded PHP release layout, the native relations, the migration ledger
-and native's own startup verification all happen in one transaction. SQLite
-holds the file
-exclusively; PostgreSQL takes native's bootstrap lock and locks every table
-before reading, and refuses with `upgrade_source_in_use` if a session still
-holds one after five seconds. A refusal leaves the PHP database unchanged. An
-interrupted takeover commits nothing: rerun it with the same digest. On
-SQLite, the rerun lets SQLite roll back the journal the interrupted run left,
-and the fingerprint check then proves the file is the backed-up one.
-
-MySQL and MariaDB commit DDL implicitly, so their takeover runs in steps under
-native's bootstrap lock. It refuses with `upgrade_source_in_use` while any
-other session uses the database. Once the source is verified, it first writes
-native's marker with a `rust-takeover:<layout>` row: PHP refuses the database
-from then on, and native refuses it with `native_takeover_incomplete` until
-the takeover finishes. It then checks the sessions and the fingerprint again,
-and runs each conversion step, recording each in that row. An interrupted
-takeover is rerun with the same digest and continues after the last recorded
-step; a different digest is refused.
-
-The command refuses:
-
-- a digest that differs, so any write after the backup stops it;
-- unrecognized queued jobs, external payloads and service calls;
-- a layout other than the frozen one, PHP 2.8.0 or PHP 2.9.7 (with either
-  Laravel MariaDB driver), or a database native already owns.
+To move a PHP database to this Server, see
+[From the PHP Server](upgrading.md#from-the-php-server).
 
 Nested payload columns and multi-node qualification remain open. **Never connect PHP to a Rust development database.**
 Named namespace isolation and configured worker/operator/admin roles have
@@ -790,5 +646,3 @@ stores share each server process's monotonic cleanup throttle.
 `DW_NATIVE_POLL_SWEEP_BATCH_SIZE` defaults to `256`. Both require positive
 integers. Each sweep deletes at most one batch. A failed transaction still
 consumes its sweep interval; logical expiry does not wait for cleanup.
-The native schema adds expiry indexes through `schema-upgrade` and retains
-all earlier migration checksums and existing poll/claim identities.

@@ -2,8 +2,8 @@ name: durable-workflow-single-region-failover
 
 # Two Native Server replicas on one MySQL database behind a load balancer.
 # Each replica runs the API and maintenance in one process, so the topology has
-# no queue worker, scheduler, Redis or bootstrap job. Two one-shot services
-# prepare the schema first, as in docker-compose.published.yml.
+# no queue worker, scheduler, Redis or bootstrap job. The first replica to
+# start creates the tables, and the other one waits for it.
 x-server-image: &server-image ${DW_FAILOVER_SERVER_IMAGE:?Run through scripts/conformance/single-region-failover-published-artifacts.sh}
 
 x-server-database: &server-database
@@ -39,54 +39,6 @@ x-server-healthcheck: &server-healthcheck
   retries: 30
 
 services:
-  schema-plan:
-    image: *server-image
-    environment: *server-database
-    depends_on:
-      mysql:
-        condition: service_healthy
-    volumes:
-      - schema_plan:/app/storage
-    entrypoint: [bash, -ec]
-    command:
-      - |
-        umask 077
-        plan=/app/storage/checkpoint.sql
-        report=/app/storage/bootstrap.json
-        errors=/app/storage/bootstrap.stderr
-        : > "$$plan"
-        # MySQL's ordinary user may not create triggers. The Server reports
-        # them as missing; up to 3.75.0 it refused instead. The next service
-        # adds them as the administrator.
-        if durable-workflow-server schema-bootstrap >"$$report" 2>"$$errors"; then
-          if grep -Fq '"child_summary_triggers":"missing"' "$$report"; then
-            durable-workflow-server schema-checkpoint-ddl >"$$plan"
-          fi
-        elif grep -Fxq native_child_checkpoint_trigger_privilege_required "$$errors"; then
-          durable-workflow-server schema-checkpoint-ddl >"$$plan"
-        else
-          cat "$$errors" >&2
-          exit 1
-        fi
-
-  schema-install:
-    image: ${DW_FAILOVER_MYSQL_IMAGE:?The runner resolves the database image}
-    user: "1000:1000"
-    network_mode: service:mysql
-    depends_on:
-      schema-plan:
-        condition: service_completed_successfully
-    environment:
-      MYSQL_PWD: ${DB_ROOT_PASSWORD:-root}
-    volumes:
-      - schema_plan:/plan:ro
-    entrypoint: [sh, -ec]
-    command:
-      - |
-        if [ -s /plan/checkpoint.sql ]; then
-          mysql --protocol=TCP --host=127.0.0.1 --user=root --batch < /plan/checkpoint.sql
-        fi
-
   server-a:
     image: *server-image
     ports:
@@ -97,8 +49,8 @@ services:
     volumes:
       - server_storage:/app/storage
     depends_on:
-      schema-install:
-        condition: service_completed_successfully
+      mysql:
+        condition: service_healthy
     healthcheck: *server-healthcheck
 
   server-b:
@@ -111,8 +63,8 @@ services:
     volumes:
       - server_storage:/app/storage
     depends_on:
-      schema-install:
-        condition: service_completed_successfully
+      mysql:
+        condition: service_healthy
     healthcheck: *server-healthcheck
 
   load-balancer:
@@ -170,4 +122,3 @@ services:
 volumes:
   mysql_data:
   server_storage:
-  schema_plan:

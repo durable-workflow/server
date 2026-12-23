@@ -15,7 +15,7 @@
 #   missing asset;
 # - the first start on MySQL 8.4 and PostgreSQL 17 and 18 with the commands of
 #   docs/server-reference.md (native-image-first-start.sh);
-# - that the takeover commands answer, refusing a missing source rather
+# - that schema-upgrade answers, refusing a missing database rather
 #   than creating one.
 set -euo pipefail
 # A failure inside $(serve ...) must stop the run too.
@@ -189,13 +189,13 @@ until docker exec "$RESOURCE_SCOPE-mysql" mysql --protocol=TCP -h127.0.0.1 -uroo
 results+=("$(serve mysql -e DB_CONNECTION=mysql -e DB_HOST="$RESOURCE_SCOPE-mysql" -e DB_PORT=3306 \
   -e DB_DATABASE=native -e DB_USERNAME=root -e DB_PASSWORD=$password)")
 
-# The takeover commands are present and refuse a source that does not exist,
-# without creating it in the mounted state directory.
+# The upgrade command refuses a database that does not exist, without creating
+# it in the mounted state directory.
 status=0
 missing=$(docker run --rm --platform "$platform" -v "$state:/app/database" "${optin[@]}" \
-  -e DB_CONNECTION=sqlite -e DB_DATABASE=/app/database/missing.sqlite "$image" upgrade-inspect 2>&1) || status=$?
+  -e DB_CONNECTION=sqlite -e DB_DATABASE=/app/database/missing.sqlite "$image" schema-upgrade 2>&1) || status=$?
 [[ "$status" != 0 ]]
-grep -qx 'upgrade_inspection_unavailable' <<<"$missing"
+grep -qx 'native_schema_not_initialized' <<<"$missing"
 [[ ! -e "$state/missing.sqlite" ]]
 [[ -e "$state/database.sqlite" ]]
 
@@ -209,5 +209,5 @@ printf '%s\n' "${results[@]}" | jq -s --arg image "$image" --arg platform "$plat
   '{schema:"durable-workflow.native-image-smoke.v1", image:$image, platform:$platform, image_id:$id,
     release:(if $version == "" then null else {tag:$tag, version:$version, no_auth_refused:true} end),
     config:{user:"1000:1000", stop_signal:"SIGTERM", port:8080, opt_in_required:($version == "")},
-    backends:., waterline:$waterline, takeover_commands:"present"}' > "$receipt"
+    backends:., waterline:$waterline}' > "$receipt"
 cat "$receipt"

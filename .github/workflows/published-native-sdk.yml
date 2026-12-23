@@ -72,6 +72,9 @@ jobs:
       # poll receipts held every workflow poll for up to an hour after the
       # upgrade until Server #1749.
       DW_TAKEOVER_SOURCE_IMAGE: ghcr.io/durable-workflow/server@sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd
+      # 3.75.1, the last release that upgrades those databases; the release under
+      # test goes on from there (docs/upgrading.md).
+      DW_UPGRADE_BRIDGE_IMAGE: ghcr.io/durable-workflow/server@sha256:68756ec6fafd8862959c090103cca79048be7fd4c9bf9a2f438069121acd170f
       DW_SCHEMA_SOURCE_IMAGE: >-
         ghcr.io/durable-workflow/server@sha256:3cb6e5bf8ec766ac2abd933369b40a77af62794b6d7b921ce21d3fb263e88b72
         ghcr.io/durable-workflow/server@sha256:651253bdfd23c78c9ca64f1ab2a40463fce11162e728419703d74f9e45cf9f21

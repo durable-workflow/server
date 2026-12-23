@@ -9,6 +9,9 @@
 //! READ COMMITTED transaction outside the lock, and applies it only while
 //! its version is still the run's newest outbox row (the guard). Rows a
 //! crash left behind are swept by the maintenance loop.
+//!
+//! With the switch off, only `schema-upgrade` queues runs: every open one, so
+//! that each has the summary this version writes (Server #2069).
 use super::backend::Backend;
 use super::transaction::Transaction;
 use super::{Result, refuse, store::Store};
@@ -35,11 +38,16 @@ const IDLE: Duration = Duration::from_secs(5);
 pub(super) const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 /// The most outbox rows one sweep reads.
 const SWEEP_ROWS: i64 = 256;
+/// With the switch off: the runs one transition projects, and the transitions
+/// of one maintenance tick, because others wait for them.
+const QUEUED_ROWS: i64 = 16;
+const QUEUED_TRANSITIONS: usize = 4;
 
 pub(super) const OUTBOX_INSERT: &str = "INSERT INTO dw_run_summary_outbox(run_id) VALUES ($1)";
 pub(super) const NEWEST_VERSION: &str = "SELECT MAX(id) FROM dw_run_summary_outbox WHERE run_id=$1";
 const APPLIED: &str = "DELETE FROM dw_run_summary_outbox WHERE run_id=$1 AND id<=$2";
 const SWEEP_ALL: &str = "SELECT run_id,id FROM dw_run_summary_outbox WHERE id<=$1 ORDER BY id LIMIT $2";
+const SWEEP_AFTER: &str = "SELECT run_id,id FROM dw_run_summary_outbox WHERE id>$1 ORDER BY id LIMIT $2";
 const OUTBOX_HIGH: &str = "SELECT MAX(id) FROM dw_run_summary_outbox";
 const RUN_PENDING: &str = "SELECT id FROM dw_run_summary_outbox WHERE run_id=$1 AND id<=$2 LIMIT 1";
 const ANY_PENDING: &str = "SELECT id FROM dw_run_summary_outbox WHERE id<=$1 LIMIT 1";
@@ -95,9 +103,12 @@ struct State {
     latest: HashMap<String, u64>,
     running: bool,
     /// The highest outbox id the previous sweep saw: `None` until the
-    /// first sweep, which takes every row.
+    /// first sweep, which takes every row. With the switch off, the last id
+    /// that was taken from the queue.
     swept: Option<i64>,
     last_sweep: Option<std::time::Instant>,
+    /// The previous sweep left rows that the next tick takes.
+    more: bool,
 }
 
 impl<DB: Backend> RunSummaries<DB> {
@@ -145,12 +156,13 @@ impl<DB: Backend> RunSummaries<DB> {
     }
 
     /// Whether the maintenance loop's repair sweep is due: its first tick
-    /// after start, whatever the switch, then every [`SWEEP_INTERVAL`]
-    /// while the switch is on.
+    /// after start, whatever the switch, and each one until no old row is
+    /// left, then every [`SWEEP_INTERVAL`] while the switch is on.
     pub(super) fn sweep_due(&self) -> bool {
         let state = self.state.lock().expect("run summaries");
         match state.last_sweep {
             None => true,
+            Some(_) if state.more => true,
             Some(at) => self.enabled && at.elapsed() >= SWEEP_INTERVAL,
         }
     }
@@ -339,9 +351,13 @@ store_methods! {
     /// the live projector for fresh rows. The first sweep after start takes
     /// every row. Returns how many runs it projected.
     pub(super) async fn sweep_run_summary_outbox(&self) -> Result<usize> {
+        if !self.run_summaries.enabled() {
+            return self.project_queued_summaries().await;
+        }
         {
             let mut state = self.run_summaries.state.lock().expect("run summaries");
             state.last_sweep = Some(std::time::Instant::now());
+            state.more = false;
         }
         let high = Self::query(OUTBOX_HIGH).fetch_one(&self.pool).await?;
         let high = {
@@ -354,8 +370,11 @@ store_methods! {
             None => high.unwrap_or(0),
         };
         let mut runs = BTreeSet::new();
+        let mut full = false;
         if high.is_some() {
-            for row in Self::query(SWEEP_ALL).bind(through).bind(SWEEP_ROWS).fetch_all(&self.pool).await? {
+            let rows = Self::query(SWEEP_ALL).bind(through).bind(SWEEP_ROWS).fetch_all(&self.pool).await?;
+            full = rows.len() as i64 == SWEEP_ROWS;
+            for row in rows {
                 runs.insert(DB::string(&row, "run_id")?);
             }
         }
@@ -366,11 +385,62 @@ store_methods! {
                 failed = Some(error);
             }
         }
-        self.run_summaries.state.lock().expect("run summaries").swept = Some(high.unwrap_or(0));
+        let mut state = self.run_summaries.state.lock().expect("run summaries");
+        state.swept = Some(high.unwrap_or(0));
+        state.more = full && failed.is_none();
         match failed {
             Some(error) => Err(error),
             None => Ok(runs.len()),
         }
+    }
+
+    /// The sweep with the switch off. Transitions write their summaries
+    /// themselves then, so a queued run is projected in a transition of its
+    /// own, never beside one. A run that fails keeps its row until the next
+    /// start and doesn't hold up the others.
+    async fn project_queued_summaries(&self) -> Result<usize> {
+        let mut projected = 0;
+        let mut failed = None;
+        for _ in 0..QUEUED_TRANSITIONS {
+            let after = self.run_summaries.state.lock().expect("run summaries").swept.unwrap_or(0);
+            let mut runs = BTreeSet::new();
+            let mut last = after;
+            let rows = Self::query(SWEEP_AFTER).bind(after).bind(QUEUED_ROWS).fetch_all(&self.pool).await?;
+            let more = rows.len() as i64 == QUEUED_ROWS;
+            for row in rows {
+                last = DB::number(&row, "id")?;
+                runs.insert(DB::string(&row, "run_id")?);
+            }
+            let runs: Vec<String> = runs.into_iter().collect();
+            if !runs.is_empty() && self.project_queued(&runs).await.is_err() {
+                for run in &runs {
+                    if let Err(error) = self.project_queued(std::slice::from_ref(run)).await {
+                        failed = Some(error);
+                    }
+                }
+            }
+            projected += runs.len();
+            let mut state = self.run_summaries.state.lock().expect("run summaries");
+            state.last_sweep = Some(std::time::Instant::now());
+            state.swept = Some(last);
+            state.more = more;
+            if !more {
+                break;
+            }
+        }
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(projected),
+        }
+    }
+
+    async fn project_queued(&self, runs: &[String]) -> Result<()> {
+        let mut tx = self.begin().await?;
+        for run in runs {
+            Self::project_run_summary(&mut tx, run).await?;
+            Self::query("DELETE FROM dw_run_summary_outbox WHERE run_id=$1").bind(run.as_str()).execute(&mut *tx).await?;
+        }
+        tx.commit().await
     }
 
     /// A reader waits for the run's projections committed before it

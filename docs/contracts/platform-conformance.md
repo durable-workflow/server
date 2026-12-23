@@ -179,7 +179,9 @@ signal is refused `403 forbidden` without changing history.
   matching fingerprint, and takeover. The second is `schema-upgrade` of the
   PostgreSQL database of each published native release in
   `DW_SCHEMA_SOURCE_IMAGE` (3.0.5 and 3.1.0), after the current release has
-  refused it with `native_schema_upgrade_required`. After each upgrade,
+  refused it. Both paths run the image of 3.75.1 first and then the
+  `schema-upgrade` of the current release, as
+  [Upgrading the Server](../upgrading.md) shows. After each upgrade,
   workflow polls must claim the carried runs within 30 s (Server #1749).
   `dw workflow:describe` reads each migrated run, and `dw workflow:history`
   reads the completed run's history exactly as the source server recorded it

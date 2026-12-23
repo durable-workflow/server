@@ -6,7 +6,7 @@ use std::error::Error;
 const BACKUP: &str = "Restore a backup from before the change, or start with an empty database.";
 
 /// Each reason for which opening the storage can refuse a start.
-const TEXTS: [(&str, &str); 17] = [
+const TEXTS: [(&str, &str); 16] = [
     ("database_not_empty",
      "The database already holds tables or other objects that this Server didn't create. Use an empty database."),
     ("database_of_php_server",
@@ -24,8 +24,6 @@ const TEXTS: [(&str, &str); 17] = [
     ("native_schema_catalog_mismatch",
      "The tables in this database differ from the ones that this Server created. Somebody changed a table, an index or a trigger, \
       or a backup was restored in part."),
-    ("native_schema_in_use",
-     "Another connection still uses this database. Stop every Server on it, then run the command again."),
     ("native_schema_newer_than_binary",
      "A newer Server has upgraded this database. Start that version or a later one. An older Server can't use it any more."),
     ("native_schema_not_initialized",
@@ -39,8 +37,9 @@ const TEXTS: [(&str, &str); 17] = [
     ("native_schema_upgrade_required",
      "This database belongs to an earlier Server version. Stop every Server, make a backup, and run the command schema-upgrade once with this version."),
     ("native_schema_upgrade_rights_required",
-     "The database user may not remove the triggers, the view or the function that 3.75.1 and older created. Keep every Server stopped and run \
-      the command schema-upgrade again with a user that has all rights on this database."),
+     "This database user may not remove the triggers, the view or the function that 3.75.1 and older kept in the database. Keep every Server \
+      stopped and run the command schema-upgrade again with DB_USERNAME and DB_PASSWORD of the database's administrator, for example root. \
+      The Server itself doesn't need that user."),
     ("postgres_public_schema_required",
      "The PostgreSQL user works in another schema than 'public'. Set its search_path to public, or use a user that has the default one."),
     ("unsupported_rust_schema",

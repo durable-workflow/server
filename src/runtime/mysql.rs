@@ -211,6 +211,7 @@ async fn stored_code(connection: &mut MySqlConnection) -> Result<Vec<String>> {
     ] {
         names.extend(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut *connection).await?);
     }
+    names.sort();
     Ok(names)
 }
 
@@ -355,10 +356,20 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
 }
 
 /// The statements that remove what [`CHILD_SUMMARY_TABLE`] says, each with
-/// the error for an object that isn't there. The triggers go first: a trigger
-/// without the table would make every write to its table fail.
-fn removals() -> Vec<(String, Option<u16>)> {
+/// the error for an object that isn't there. The table goes last: a trigger
+/// without it would make every write to the trigger's table fail.
+///
+/// The function goes first, because a user is most likely to lack the right
+/// for it: MySQL lets only an administrator drop what an administrator
+/// created. A user without the right is told so even if there is no function,
+/// so `code`, the names in the database, decides whether to try.
+fn removals(code: &[String]) -> Vec<(String, Option<u16>)> {
     let mut statements = Vec::new();
+    let catalog = format!("{CHILD_SUMMARY_PREFIX}catalog");
+    if code.contains(&catalog) {
+        statements.push((format!("DROP FUNCTION {catalog}"), Some(1305)));
+        statements.push((format!("DROP VIEW IF EXISTS {catalog}"), None));
+    }
     // 3.75.1 and older replaced a trigger by way of a second one, `_repair`.
     for suffix in ["", "_repair"] {
         for table in CHILD_SUMMARY_WATCHED {
@@ -367,8 +378,6 @@ fn removals() -> Vec<(String, Option<u16>)> {
             }
         }
     }
-    statements.push((format!("DROP VIEW IF EXISTS {CHILD_SUMMARY_PREFIX}catalog"), None));
-    statements.push((format!("DROP FUNCTION {CHILD_SUMMARY_PREFIX}catalog"), Some(1305)));
     statements.push((format!("DROP TABLE IF EXISTS {CHILD_SUMMARY_TABLE}"), None));
     statements
 }
@@ -407,7 +416,7 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
 
 /// Removes the tables and the stored code that this schema no longer has.
 async fn remove(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
-    for (statement, absent) in removals() {
+    for (statement, absent) in removals(&stored_code(connection).await?) {
         match connection.execute(AssertSqlSafe(statement)).await {
             Ok(_) => changed = true,
             Err(error) if absent.is_some() && database_error(&error) == absent => {}
@@ -1824,15 +1833,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
-        let last = removals().len();
-        // Before the first statement, among the triggers, before the view, the
-        // function and the table, and after everything.
-        for stop in [0, 1, 26, 27, last - 3, last - 2, last - 1, last] {
+        let code = [format!("{CHILD_SUMMARY_PREFIX}catalog")];
+        let last = removals(&code).len();
+        // Before the first statement, between the function and the view, among
+        // the triggers, before the table, and after everything.
+        for stop in [0, 1, 2, 3, 28, 29, last - 1, last] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
-            for (statement, absent) in removals().into_iter().take(stop) {
+            for (statement, absent) in removals(&code).into_iter().take(stop) {
                 if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
                     assert_eq!(database_error(&error), absent);
                 }
@@ -1872,37 +1882,51 @@ mod tests {
         }
     }
 
-    /// A user that may write rows and change tables, but has no right on
-    /// triggers. The former version still runs after the refusal, and a user
-    /// with all rights finishes the upgrade.
+    /// The function belongs to an administrator, as in the published Compose
+    /// file. Neither a user that may only write rows and change tables nor, on
+    /// MySQL, the owner of the database may drop it. The former version still
+    /// runs after the refusal, and the administrator finishes the upgrade.
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
-    async fn qualification_schema_upgrade_without_the_right_to_drop_triggers_changes_nothing() {
-        let db = Database::new().await;
-        let (mut connection, flavor) = previous_database(&db).await;
-        let database = db.options.get_database().unwrap();
-        let user = format!("dw_up_{}", ulid::Ulid::new().to_string().to_lowercase());
-        let mut secret = [0_u8; 32];
-        getrandom::fill(&mut secret).unwrap();
-        let password: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut admin = MySqlConnection::connect_with(&db.options.clone().disable_statement_logging()).await.unwrap();
-        for statement in [
-            format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{password}'"),
-            format!("GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES,SHOW VIEW,CREATE VIEW,EXECUTE ON `{database}`.* TO '{user}'@'%'"),
-        ] {
-            admin.execute(AssertSqlSafe(statement)).await.unwrap();
+    async fn qualification_schema_upgrade_without_the_rights_changes_nothing() {
+        let tables = "SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES";
+        for (rights, code) in [(tables, true), ("ALL PRIVILEGES", true), (tables, false)] {
+            let db = Database::new().await;
+            let (mut connection, flavor) = previous_database(&db).await;
+            if !code {
+                // Server #2105: 3.75.0 and 3.75.1 ran without the stored code.
+                for (statement, _) in removals(&stored_code(&mut connection).await.unwrap()).into_iter().take(2 + 27) {
+                    connection.execute(AssertSqlSafe(statement)).await.unwrap();
+                }
+            }
+            let database = db.options.get_database().unwrap();
+            let user = format!("dw_up_{}", ulid::Ulid::new().to_string().to_lowercase());
+            let mut secret = [0_u8; 32];
+            getrandom::fill(&mut secret).unwrap();
+            let password: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+            let mut admin = MySqlConnection::connect_with(&db.options.clone().disable_statement_logging()).await.unwrap();
+            for statement in [
+                format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{password}'"),
+                format!("GRANT {rights} ON `{database}`.* TO '{user}'@'%'"),
+            ] {
+                admin.execute(AssertSqlSafe(statement)).await.unwrap();
+            }
+            let before = (catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap());
+            let result = upgrade(db.options.clone().username(&user).password(&password)).await;
+            admin.execute(AssertSqlSafe(format!("DROP USER '{user}'@'%'"))).await.unwrap();
+            if code && (rights == tables || matches!(flavor, Flavor::MySql)) {
+                upgrade_refused(result, "native_schema_upgrade_rights_required");
+                assert_eq!((catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap()), before);
+                assert_eq!(marker_of(&markers(&mut connection).await.unwrap(), flavor).unwrap(), Marker::Previous);
+                upgrade(db.options.clone()).await.unwrap();
+            } else {
+                assert_eq!(result.unwrap().1, flavor.previous().version, "{rights}");
+            }
+            upgraded(&db, &mut connection).await;
+            for open in [admin, connection] {
+                open.close().await.unwrap();
+            }
+            db.remove().await;
         }
-        let before = (catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap());
-        let result = upgrade(db.options.clone().username(&user).password(&password)).await;
-        admin.execute(AssertSqlSafe(format!("DROP USER '{user}'@'%'"))).await.unwrap();
-        upgrade_refused(result, "native_schema_upgrade_rights_required");
-        assert_eq!((catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap()), before);
-        assert_eq!(marker_of(&markers(&mut connection).await.unwrap(), flavor).unwrap(), Marker::Previous);
-        upgrade(db.options.clone()).await.unwrap();
-        upgraded(&db, &mut connection).await;
-        for open in [admin, connection] {
-            open.close().await.unwrap();
-        }
-        db.remove().await;
     }
 }

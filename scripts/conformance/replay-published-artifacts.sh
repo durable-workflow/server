@@ -664,7 +664,7 @@ capture_compose_diagnostics() {
   docker compose -p "$compose_project" -f "$compose_file" logs --no-color --tail=200 \
     > "$result_dir/${prefix}-logs.log" 2>&1 || true
 
-  for service in schema-plan schema-install server mysql; do
+  for service in server mysql; do
     docker compose -p "$compose_project" -f "$compose_file" logs --no-color --tail=200 "$service" \
       > "$result_dir/${service}.log" 2>&1 || true
   done
@@ -725,7 +725,7 @@ def load_compose_ps(path: Path) -> list[dict[str, Any]]:
 
 
 service_logs = {}
-for name in ["schema-plan", "schema-install", "server", "mysql"]:
+for name in ["server", "mysql"]:
     snippet = tail_text(result_dir / f"{name}.log")
     if snippet:
         service_logs[name] = {
@@ -937,8 +937,6 @@ metadata = {
         "docker-compose-ps.log",
         "docker-compose-ps.json",
         "docker-compose-logs.log",
-        "schema-plan.log",
-        "schema-install.log",
         "server.log",
         "mysql.log",
         "replay-conformance-result.json",

@@ -569,7 +569,7 @@ pub fn audit(environment: &BTreeMap<String, String>) -> Report {
 /// Settings only native reads, outside PHP's environment contract.
 const NATIVE_ONLY: &[&str] = &[
     "DW_BIND_ADDRESS", "DW_ENV", "DW_RUST_EXPERIMENTAL", "DW_RUST_MAINTENANCE_LOOP",
-    "DW_ORDERED_CONDITION_WAIT_AUTHORING", "DW_UPGRADE_BACKUP_FINGERPRINT",
+    "DW_ORDERED_CONDITION_WAIT_AUTHORING",
     "DW_WORKFLOW_TURN_ENROLLMENT", "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING",
     "DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED", "DW_AVRO_JSON_SIGNAL_INPUT_ENABLED",
     "DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED", "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED",
@@ -582,7 +582,7 @@ const NATIVE_ONLY: &[&str] = &[
 
 fn native_only(name: &str) -> bool {
     NATIVE_ONLY.contains(&name)
-        || ["DW_RUST_UPGRADE_QUEUE_", "DW_SCHEMA_TEST_", "DW_TAKEOVER_TEST_", "DW_TEST_"]
+        || ["DW_SCHEMA_TEST_", "DW_TEST_"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
 }
@@ -1378,7 +1378,6 @@ mod tests {
         let values = [
             ("DW_AUTH_TOKN", "typo"),
             ("DW_TEST_POSTGRES_URL", "native test"),
-            ("DW_RUST_UPGRADE_QUEUE_CONNECTION", "native"),
             ("WORKFLOW_SERVER_AUTH_TOKEN", "legacy"),
             ("DW_V2_LEGACY_SCHEDULE_STORAGE_TIMEZONE", ""),
         ];
@@ -1438,12 +1437,10 @@ mod tests {
     const NATIVE_ONLY_UNLISTED: &[&str] = &[
         // The auth composition profile name (auth-composition.v1.json).
         "DW_ENV",
-        // Development builds only (docs/rust-server-upgrade-takeover.md).
+        // Development builds only.
         "DW_RUST_EXPERIMENTAL",
         // Set by the native image itself (docs/mysql-innodb-cluster-validation.md).
         "DW_RUST_MAINTENANCE_LOOP",
-        // An argument of the upgrade-takeover command (docs/rust-server-upgrade-takeover.md).
-        "DW_UPGRADE_BACKUP_FINGERPRINT",
     ];
 
     /// Server #1741: `docs/server-reference.md` describes each setting with
