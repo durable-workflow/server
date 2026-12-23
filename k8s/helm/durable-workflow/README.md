@@ -71,7 +71,7 @@ them:
    Server if it is already running. Keep the administrator credentials in the
    database administration process.
 
-See the [Server checkpoint setup guide](../../../docs/database.md#triggers-on-mysql-and-mariadb)
+See the [Server checkpoint setup guide](https://github.com/durable-workflow/server/blob/3.75.1/docs/native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb)
 for the original account and stored-code requirements.
 
 ### From the OCI registry (recommended for production)

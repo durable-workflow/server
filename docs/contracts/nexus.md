@@ -474,5 +474,3 @@ SDKs implementing Nexus calls and Nexus services MUST:
   runtime.
 - Auth composition contract:
   `docs/contracts/auth-composition.md` for principal resolution.
-- Parity tracker row that owns the Nexus capability:
-  `docs/temporal-compatibility-parity.md`.

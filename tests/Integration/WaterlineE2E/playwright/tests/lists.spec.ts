@@ -51,24 +51,25 @@ test.describe('run lists', () => {
     await expect(table.locator('tbody tr').first()).toBeVisible();
 
     // Workflow type and task queue fields.
+    await page.getByText('Filters and views').click();
     await page.getByRole('textbox', { name: 'Workflow type' }).fill('e2e.go-order');
     await page.getByRole('textbox', { name: 'Task queue' }).fill('waterline-e2e-go');
     await page.getByRole('button', { name: 'Apply filters' }).click();
     await expect(page).toHaveURL(/workflow_type=e2e\.go-order/);
-    await expect(page.getByRole('heading', { name: /Filters\s+2 active/ })).toBeVisible();
+    await expect(page.getByText('2 active')).toBeVisible();
     await expect(table.locator('tbody tr')).toHaveCount(7);
     await expect(page.getByText('7 runs match.')).toBeVisible();
     await expect(table.locator('tbody tr').filter({ hasNotText: 'e2e.go-order' })).toHaveCount(0);
 
     // A plain search term matches workflow IDs.
     await page.getByRole('button', { name: 'Clear' }).click();
-    await page.getByLabel('Search or visibility query').fill('py-long-history');
+    await page.getByRole('searchbox', { name: 'Search' }).fill('py-long-history');
     await page.getByRole('button', { name: 'Apply filters' }).click();
     await expect(table.locator('tbody tr')).toHaveCount(1);
     await expect(table.getByRole('link', { name: 'py-long-history' })).toBeVisible();
 
     // A structured query in the Server's visibility language.
-    await page.getByLabel('Search or visibility query').fill("WorkflowType = 'e2e.long-history' AND Status = 'completed'");
+    await page.getByRole('searchbox', { name: 'Search' }).fill("WorkflowType = 'e2e.long-history' AND Status = 'completed'");
     await page.getByRole('button', { name: 'Apply filters' }).click();
     await expect(table.locator('tbody tr')).toHaveCount(1);
     await expect(table.getByRole('link', { name: 'py-long-history' })).toBeVisible();
@@ -86,6 +87,7 @@ test.describe('run lists', () => {
   test('a saved view keeps the filters in this browser', async ({ page }) => {
     await page.goto('workflows?workflow_type=e2e.payment');
     await expect(runsTable(page).locator('tbody tr').first()).toBeVisible();
+    await page.getByText('Filters and views').click();
     await page.getByRole('button', { name: 'Save current filters' }).click();
     const dialog = page.getByRole('dialog', { name: 'Save view' });
     await expect(dialog.getByLabel('Name')).toBeFocused();
@@ -94,6 +96,7 @@ test.describe('run lists', () => {
     await expect(dialog).toBeHidden();
 
     await page.goto('workflows');
+    await page.getByText('Filters and views').click();
     await page.getByLabel('View', { exact: true }).selectOption({ label: 'Payments' });
     await page.getByRole('button', { name: 'Open', exact: true }).click();
     await expect(page).toHaveURL(/workflow_type=e2e\.payment/);

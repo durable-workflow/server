@@ -11,7 +11,7 @@ const emit = defineEmits<{ previous: []; next: [] }>();
 </script>
 
 <template>
-  <nav class="pager" :aria-label="label">
+  <nav v-if="hasPrevious || hasNext" class="pager" :aria-label="label">
     <button type="button" class="button button--small" :disabled="disabled || !hasPrevious" @click="emit('previous')">
       Previous
     </button>

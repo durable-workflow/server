@@ -26,10 +26,6 @@ scripts/smoke-small-cluster.sh
 scripts/ci/test_helm_chart_release.py
 scripts/ci/test_helm_runtime_modes.py
 scripts/ci/test-source-release.mjs
-# Not pulls: the public distribution identity recorded in evidence, and the
-# Docker Hub tag-list API read that picks the newest release.
-scripts/conformance/distribution_identities.py
-scripts/conformance/replay-published-artifacts.sh
 # Docker Hub page and tag maintenance: manages the listing, pulls nothing.
 .github/workflows/dockerhub-maintenance.yml
 scripts/ci/dockerhub_maintenance.py
