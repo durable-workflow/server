@@ -155,8 +155,12 @@ store_methods! {
             let lost = match kind.as_str() {
                 "UpdateApplied" => Self::waits(tx, run_id).await?.latest_open_condition().is_some()
                     && !Self::condition_opened_after(tx, run_id, &DB::string(row, "id")?).await?,
-                // A turn that only confirmed its condition ends there.
-                "ConditionWaitSatisfied" if recorded_by_task => Self::ends_history(tx, run_id, &DB::string(row, "id")?).await?,
+                // A turn that only confirmed its condition ends there. A worker
+                // that named the input knew the outcome, and a group that is
+                // still open waits for its other members.
+                "ConditionWaitSatisfied" if recorded_by_task => payload["input_receipt_sequence"].is_null()
+                    && Self::ends_history(tx, run_id, &DB::string(row, "id")?).await?
+                    && Self::all_groups_closed(tx, run_id, &payload).await?,
                 _ if own => false,
                 "SelectionResolved" | "ConditionWaitSatisfied" => true,
                 _ => {

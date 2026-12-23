@@ -375,7 +375,7 @@ pub(crate) fn registration(worker: &str, queue: &str, workflow_type: &str, activ
         "supported_workflow_types": [workflow_type],
         "supported_activity_types": activity_types,
         "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement",
-            "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies"],
+            "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies", "condition_wait_update_settlement"],
         "capability_manifest": {
             "parallel_group_policies": {"supported": true, "version": 1, "policies": ["cancel_remaining"]},
             "local_activities": {"supported": false},
@@ -773,7 +773,52 @@ impl World {
             ));
         }
         self.check_time_limit()?;
+        self.check_conditions()?;
         self.check_waiting().await
+    }
+
+    /// What may end a condition wait, read from history alone: an input that
+    /// workflow code saw after the wait opened. A wait ends once, and a race
+    /// has one winner.
+    fn check_conditions(&self) -> Check {
+        let of = |kind: &'static str| self.history.iter().filter(move |event| event["event_type"] == kind);
+        let position = |event: &Value| event["sequence"].as_i64().unwrap_or(0);
+        for wait in of("ConditionWaitOpened") {
+            let id = &wait["payload"]["condition_wait_id"];
+            let ends: Vec<_> = self.history.iter().filter(|event| event["payload"]["condition_wait_id"] == *id
+                && matches!(event["event_type"].as_str(), Some("ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "ConditionWaitCancelled" | "TimerFired"))).collect();
+            if ends.len() > 1 {
+                return Err(fail("condition-ends-once", format!("a wait ended {} times: {}", ends.len(), short(&json!(ends), 900))));
+            }
+            let Some(receipt) = ends.first().and_then(|end| end["payload"]["input_receipt_sequence"].as_i64()) else { continue };
+            let input = self.history.iter().find(|event| position(event) == receipt).unwrap_or(&Value::Null);
+            let applied = match input["event_type"].as_str() {
+                Some("SignalReceived") => of("SignalApplied").find(|event| event["payload"]["signal_id"] == input["payload"]["signal_id"]),
+                Some("UpdateAccepted") => of("UpdateApplied").find(|event| event["payload"]["update_id"] == input["payload"]["update_id"]),
+                _ => None,
+            };
+            if applied.is_none_or(|applied| position(applied) < position(wait) || position(applied) > position(ends[0])) {
+                return Err(fail("condition-ends-by-its-input", format!("the wait at {} ended with event {receipt}, which workflow code didn't see while it was open", wait["sequence"])));
+            }
+        }
+        let mut races = BTreeSet::new();
+        for won in of("SelectionResolved") {
+            if !races.insert(won["payload"]["selection_group_id"].to_string()) {
+                return Err(fail("one-winner", format!("a race has two winners: {}", short(won, 400))));
+            }
+        }
+        Ok(())
+    }
+
+    /// A worker that ends a condition by its input may only be refused when
+    /// something else happened after the history it was given.
+    fn check_condition_refusal(&self, snapshot: i64, answer: &Value) -> Check {
+        let overtaken = self.closed() || self.history.iter().any(|event| event["sequence"].as_i64() > Some(snapshot)
+            && matches!(event["event_type"].as_str(), Some("SelectionResolved" | "TimerFired" | "CooperativeCancellationDelivered")));
+        if answer["reason"] == "condition_wait_outcome_mismatch" && !overtaken {
+            return Err(fail("condition-ends-by-its-input", format!("the Server refuses the end of a condition: {}", short(answer, 400))));
+        }
+        Ok(())
     }
 
     /// A time limit comes after an input that arrived before it, and before
@@ -1453,6 +1498,10 @@ impl World {
                     // Nothing was recorded, for example because the lease had
                     // ended: what woke this turn wakes the next one again.
                     self.turn = None;
+                }
+                if status == StatusCode::CONFLICT && self.checking {
+                    self.observe().await?;
+                    self.check_condition_refusal(snapshot, &answer)?;
                 }
                 if status == StatusCode::UNPROCESSABLE_ENTITY {
                     return Err(fail("turn-accepted", format!("{route} -> 422: {}", short(&answer, 400))));

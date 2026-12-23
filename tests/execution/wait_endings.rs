@@ -813,3 +813,42 @@ async fn a_condition_ends_only_with_an_input_it_was_evaluated_with() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// An input made the condition true, and then the run's cancellation is
+/// requested before a worker answers. The wait is over, so the workflow goes on
+/// and meets the cancellation at its next wait.
+#[tokio::test]
+async fn a_condition_met_before_a_cancellation_request_ends_its_wait() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for stands in [Alone, Older, Race] {
+        for input in [Arrives::Signal, Arrives::Update] {
+            let label = format!("{stands:?}-{input:?}");
+            let mut case = Case::new(&app, &database, &format!("requested-{label}"), stands, false, input).await;
+            let first = case.claim().await.unwrap();
+            case.complete(&first, (0..case.members.len()).map(|index| case.command(index)).collect()).await.unwrap();
+            if input == Arrives::Signal {
+                case.signal().await;
+            } else {
+                case.update().await;
+                assert_eq!(case.turn().await, Ok(false), "{label}");
+            }
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+                json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let task = case.claim().await.unwrap();
+            assert!(task["cancellation_request"].is_object(), "{label}: {task}");
+            assert_eq!(case.answer(&task).await, Ok(true), "{label}: {}", case.log.join("; "));
+            let history = case.history().await;
+            let ended = condition(&history, "a").1.map(|event| event["event_type"].clone());
+            assert_eq!(ended, Some(json!("ConditionWaitSatisfied")), "{label}: {}", names(&history));
+            assert!(of(&history, "CooperativeCancellationDelivered").is_empty(), "{label}");
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/terminate", case.workflow), json!({"reason": "seen"})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}

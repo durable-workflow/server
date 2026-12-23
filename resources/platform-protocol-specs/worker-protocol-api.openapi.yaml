@@ -2633,6 +2633,19 @@ components:
             A worker reports an uncaught timeout-cleanup interruption with
             fail_workflow failure.interruption "timeout_cleanup"; any other
             failure records failed cleanup. The run always closes timed out.
+        condition_wait_update_settlement:
+          type: boolean
+          description: >
+            Literal true accepts resolve_condition_wait after an update, for an
+            open wait that isn't receipt-ordered. Without
+            settle_any_condition_wait, only for the newest open wait, outside
+            groups, races and cancellation scopes.
+        settle_any_condition_wait:
+          type: boolean
+          description: >
+            Literal true accepts resolve_condition_wait for every open condition
+            wait that isn't receipt-ordered, after a signal as after an update,
+            wherever the wait stands.
         condition_wait_occurrence_deadline:
           type: boolean
           description: >
@@ -5374,7 +5387,11 @@ components:
             required: [type]
           then:
             required: [condition_wait_id, satisfied]
-            x-durable-workflow-worker-capability: condition_wait_input_order
+            description: >
+              Says how an open condition wait ends. For a receipt-ordered wait the
+              worker needs condition_wait_input_order. For any other it needs
+              condition_wait_update_settlement, sends satisfied true, and names
+              the input that made the condition true.
             properties:
               condition_wait_id: { type: string, minLength: 1, maxLength: 191 }
               satisfied: { type: boolean }

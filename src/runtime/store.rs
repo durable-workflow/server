@@ -9247,6 +9247,9 @@ fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
 /// cancellation request (Server #2056). A completion and a checkpoint before
 /// the delivery accept the same commands (Server #2085).
 ///
+/// `resolve_condition_wait` is accepted because it starts nothing: it says that
+/// an input ended a wait before the request reached it.
+///
 /// `movable`: the request wasn't delivered yet, so the run may still continue
 /// as new and take the request along (Server #2088).
 pub(super) fn refused_under_request(commands: &[Value], movable: bool) -> Option<&'static str> {
@@ -9257,6 +9260,7 @@ pub(super) fn refused_under_request(commands: &[Value], movable: bool) -> Option
                 "schedule_activity" | "start_timer" | "record_local_activity" | "record_side_effect"
                     | "record_version_marker" | "upsert_memo" | "upsert_search_attributes"
                     | "signal_external_workflow" | "complete_workflow" | "fail_workflow"
+                    | super::wait_timeouts::RESOLVE_CONDITION_WAIT
             )
         )
     };

@@ -268,6 +268,51 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "conditions-together",
+            summary: "a signal and an update end the conditions of a group, whose timer fires meanwhile",
+            workflow_type: "explore.conditions",
+            activity_types: &["cleanup"],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::Update { name: "bump", value: 2 }],
+            script: conditions_together,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (48, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "condition-race",
+            summary: "a signal, an update and a timer race for one condition",
+            workflow_type: "explore.condition-race",
+            activity_types: &["cleanup"],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::Update { name: "bump", value: 2 }],
+            script: condition_race,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (48, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "older-condition",
+            summary: "a signal, an update, a time limit and a cancellation meet at a condition older than another open one",
+            workflow_type: "explore.older-condition",
+            activity_types: &["cleanup"],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::Update { name: "bump", value: 2 }, Event::RequestCancellation],
+            script: older_condition,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            replay_blocks: 0,
+            opening: "",
+            states: (48, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "mixed",
             summary: "two signals, an update, a query, an activity with retry and a timer at once",
             workflow_type: "explore.mixed",
@@ -748,6 +793,156 @@ fn time_limit(turn: &Turn) -> Step {
         vec![json!({"type": "open_condition_wait", "condition_key": super::model::ANY_INPUT, "timeout_seconds": 600,
             "condition_wait_occurrence_id": "limit:0", "condition_definition_fingerprint": format!("sha256:{}", "a".repeat(64))})]
     })
+}
+
+/// A condition that is true after a number of signals and updates.
+struct Condition {
+    key: &'static str,
+    needs: usize,
+    /// What its command carries besides the condition.
+    extra: Value,
+}
+
+/// The receipts of the inputs that workflow code has seen, in its order: those
+/// applied in history, then the signal this task delivers.
+fn seen_inputs(turn: &Turn) -> Vec<i64> {
+    let mut inputs: Vec<(i64, i64)> = Vec::new();
+    for (received, applied, id) in [("SignalReceived", "SignalApplied", "signal_id"), ("UpdateAccepted", "UpdateApplied", "update_id")] {
+        for input in turn.of(received) {
+            let application = turn.of(applied).find(|event| event["payload"][id] == input["payload"][id]);
+            let current = id == "signal_id" && input["payload"][id] == turn.task["workflow_signal_id"];
+            if application.is_some() || current {
+                inputs.push((application.map_or(i64::MAX, |event| event["sequence"].as_i64().unwrap()), input["sequence"].as_i64().unwrap()));
+            }
+        }
+    }
+    inputs.sort_unstable();
+    inputs.into_iter().map(|(_, receipt)| receipt).collect()
+}
+
+/// What an SDK sends for its open conditions: it opens the ones it hasn't
+/// opened, says which came true and with which input, and after a signal opens
+/// the false ones again. A cancelled run opens none.
+fn condition_commands(turn: &Turn, conditions: &[Condition]) -> Vec<Value> {
+    let inputs = seen_inputs(turn);
+    let (mut ended, mut open) = (Vec::new(), Vec::new());
+    for condition in conditions {
+        let opened = turn.of("ConditionWaitOpened").filter(|event| event["payload"]["condition_key"] == condition.key).last();
+        let wait = opened.map(|event| &event["payload"]["condition_wait_id"]);
+        let over = wait.is_some_and(|wait| ["ConditionWaitSatisfied", "TimerFired"].iter()
+            .any(|kind| turn.of(kind).any(|event| event["payload"]["condition_wait_id"] == *wait)));
+        if over {
+            continue;
+        }
+        if let (Some(wait), Some(receipt)) = (wait, inputs.get(condition.needs - 1)) {
+            ended.push(json!({"type": "resolve_condition_wait", "condition_wait_id": wait, "satisfied": true, "input_receipt_sequence": receipt}));
+        } else if wait.is_none() || turn.task["resume_source_kind"] == "workflow_signal" && turn.task["cancellation_request"].is_null() {
+            let mut command = json!({"type": "open_condition_wait", "condition_key": condition.key,
+                "condition_wait_occurrence_id": format!("{}:0", condition.key), "condition_definition_fingerprint": format!("sha256:{}", "a".repeat(64))});
+            command.as_object_mut().unwrap().extend(condition.extra.as_object().unwrap().clone());
+            open.push(command);
+        }
+    }
+    ended.extend(open);
+    ended
+}
+
+/// An update's task runs only its handler. A workflow that is past its wait
+/// completes with the last open update.
+fn update_turn(turn: &Turn, passed: bool) -> Option<Step> {
+    let (id, value) = turn.update()?;
+    let mut commands = vec![json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))})];
+    if passed && turn.open_updates() == 0 {
+        commands.push(complete_workflow("passed"));
+    }
+    Some(Step::Complete(commands))
+}
+
+/// Ends the turn, and the workflow with it once its wait is over. A cancelled
+/// run holds its updates and closes them itself.
+fn pass(turn: &Turn, passed: bool, mut commands: Vec<Value>) -> Step {
+    if passed && (turn.open_updates() == 0 || turn.task["cancellation_request"].is_object()) {
+        commands.push(complete_workflow("passed"));
+    }
+    Step::Complete(commands)
+}
+
+fn member(id: &str, size: usize, index: usize) -> Value {
+    json!({"parallel_group_id": format!("{id}:1:{size}"), "parallel_group_kind": "mixed", "parallel_group_base_sequence": 1,
+        "parallel_group_size": size, "parallel_group_index": index})
+}
+
+fn in_group(frame: Value) -> Value {
+    let mut fields = frame.clone();
+    fields["parallel_group_path"] = json!([frame]);
+    fields
+}
+
+/// All of: two inputs or a time limit, one input, a timer.
+fn conditions_together(turn: &Turn) -> Step {
+    let frame = |index| in_group(member("parallel-calls", 3, index));
+    // An update that is refused never comes, so the first one has a limit.
+    let mut limited = frame(0);
+    limited["timeout_seconds"] = json!(900);
+    let conditions = [Condition { key: "both", needs: 2, extra: limited }, Condition { key: "one", needs: 1, extra: frame(1) }];
+    let timers: Vec<_> = turn.of("TimerFired").map(|event| event["payload"]["timer_kind"] == "condition_timeout").collect();
+    let ended = |inputs: usize| timers.contains(&false) && inputs >= if timers.contains(&true) { 1 } else { 2 };
+    if let Some(step) = update_turn(turn, false) {
+        return step;
+    }
+    let mut commands = condition_commands(turn, &conditions);
+    if !turn.has("TimerScheduled") {
+        let mut timer = json!({"type": "start_timer", "delay_seconds": 600});
+        timer.as_object_mut().unwrap().extend(frame(2).as_object().unwrap().clone());
+        commands.push(timer);
+    }
+    pass(turn, ended(seen_inputs(turn).len()), commands)
+}
+
+/// The first of: one input, a timer. The timer's win leaves the condition open.
+fn condition_race(turn: &Turn) -> Step {
+    let frame = |index: usize, key: &str, kind: &str| {
+        let mut entry = member("select-calls", 2, index);
+        entry.as_object_mut().unwrap().extend(json!({"parallel_group_mode": "select", "selection_member_key": key, "selection_member_index": index,
+            "selection_member_base_sequence": index + 1, "selection_member_size": 1, "selection_member_kind": kind}).as_object().unwrap().clone());
+        in_group(entry)
+    };
+    let decided = turn.has("SelectionResolved");
+    if let Some(step) = update_turn(turn, decided) {
+        return step;
+    }
+    if decided {
+        return pass(turn, true, vec![]);
+    }
+    let mut commands = condition_commands(turn, &[Condition { key: "one", needs: 1, extra: frame(0, "input", "condition") }]);
+    if !turn.has("TimerScheduled") {
+        let mut timer = json!({"type": "start_timer", "delay_seconds": 600});
+        timer.as_object_mut().unwrap().extend(frame(1, "timer", "timer").as_object().unwrap().clone());
+        commands.push(timer);
+    }
+    pass(turn, !seen_inputs(turn).is_empty(), commands)
+}
+
+/// The workflow waits for one input or a time limit, while a later condition
+/// of another branch is open too.
+fn older_condition(turn: &Turn) -> Step {
+    let over = turn.has("TimerFired") || turn.of("ConditionWaitSatisfied").any(|event| event["payload"]["condition_key"] == super::model::ANY_INPUT);
+    if let Some(step) = update_turn(turn, over) {
+        return step;
+    }
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    let passed = over || !seen_inputs(turn).is_empty();
+    if !passed && let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str().filter(|_| turn.calls.is_empty()) {
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 1, "call_kind": "condition"}));
+    }
+    if over {
+        return pass(turn, true, vec![]);
+    }
+    let conditions = [Condition { key: super::model::ANY_INPUT, needs: 1, extra: json!({"timeout_seconds": 600}) },
+        Condition { key: "both", needs: 2, extra: json!({}) }];
+    pass(turn, passed, condition_commands(turn, &conditions))
 }
 
 /// A side effect, then a scope with a signal wait in it. An SDK checkpoints

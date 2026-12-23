@@ -813,10 +813,10 @@ While a run holds a cooperative cancellation request, a workflow task
 completion may carry only these commands: `schedule_activity`,
 `start_timer`, `record_local_activity`, `record_side_effect`,
 `record_version_marker`, `upsert_memo`, `upsert_search_attributes`,
-`signal_external_workflow`, `complete_workflow` and `fail_workflow`. They are
-accepted both before the cancellation is delivered and during cleanup, because
-a workflow can take such a step before the wait at which it sees the
-cancellation. Any other command is refused with
+`signal_external_workflow`, `resolve_condition_wait`, `complete_workflow` and
+`fail_workflow`. They are accepted both before the cancellation is delivered
+and during cleanup, because a workflow can take such a step before the wait at
+which it sees the cancellation. Any other command is refused with
 `422 cancellation_cleanup_command_not_available`, and nothing is recorded.
 If the cancellation was requested while the worker ran the task, the refusal
 also ends that claim: the answer is `409 task_not_leased` with the reason in
@@ -1994,6 +1994,9 @@ whose replay history does not contain that identity.
 Native additionally advertises `condition_wait_idempotent_reopen` when opening
 an already-unresolved occurrence preserves its existing wait and deadline.
 See [idempotent condition-wait opens](contracts/condition-wait-occurrences.md).
+With `settle_any_condition_wait`, a worker can name each condition that a signal
+or an update made true, wherever its wait stands. See
+[how an open condition wait ends](contracts/condition-wait-outcomes.md).
 Native advertises `activity_workflow_continuation` for activity completions
 that also complete the run's resumed workflow task with worker-computed
 commands. Its top-level fields describe version 1 and keep `version: 1` for
