@@ -545,11 +545,11 @@ async fn a_task_that_ends_in_a_wait_inside_a_scope_is_delivered_again_with_the_c
     database.remove().await;
 }
 
-fn effect() -> Value {
+pub(super) fn effect() -> Value {
     json!({"type":"record_side_effect","result":envelope(Payload::Long(1))})
 }
 
-async fn checkpoints(app: &Router, task: &Value, id: &str, sequence: i64, commands: &Value) -> Value {
+pub(super) async fn checkpoints(app: &Router, task: &Value, id: &str, sequence: i64, commands: &Value) -> Value {
     let (status, body) = call(app, task, "cancellation-scopes/checkpoint",
         json!({"checkpoint_id":id,"start_sequence":sequence,"commands":commands})).await;
     assert_eq!((status, &body["checkpointed"]), (StatusCode::OK, &json!(true)), "{commands}: {body}");

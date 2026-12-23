@@ -2397,14 +2397,7 @@ store_methods! {
         {
             return Ok(None);
         }
-        let span = match delivered.get("sequence_span") {
-            None => 1,
-            Some(span) => match span.as_i64() {
-                Some(span) if span >= 1 => span,
-                _ => return Ok(None),
-            },
-        };
-        if start.checked_add(span).is_none_or(|end| sequence < end) {
+        if sequence <= start {
             return Ok(None);
         }
         let requested = DB::document_row(&request, "payload")?["cancellation"].clone();

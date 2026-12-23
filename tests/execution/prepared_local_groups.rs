@@ -376,3 +376,40 @@ async fn another_worker_finishes_the_local_activities_of_a_cleanup() {
     assert_eq!(events(&history, "ActivityCompleted").len(), 2, "{history}");
     assert!(events(&history, "ActivityCancelled").is_empty(), "{history}");
 }
+
+/// The cancellation can take the place of a group that never started. Go and
+/// TypeScript count such a group as one step, the other SDKs count its
+/// members, and the cleanup goes on after it either way.
+#[tokio::test]
+async fn a_cleanup_goes_on_after_a_group_that_never_started() {
+    use steps_before_cancellation::{call, cancel, checkpoints, closes_cancelled, completes, effect, opens};
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for (runtime, next) in [("go", 3), ("typescript", 3), ("php", 5), ("python", 5), ("rust", 5)] {
+        let registered = request_protocol(&app, "POST", "/api/worker/register",
+            json!({"worker_id":"group-worker","task_queue":"test","runtime":runtime,"supported_workflow_types":["echo"],
+                "supported_activity_types":[],"capabilities":["cooperative_cancellation", "cancellation_scopes", PREPARED, GROUPS]}), "1.20").await;
+        assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+        for first in ["side effect", "local activity"] {
+            let workflow = format!("cleanup-after-group-{runtime}-{}", first.replace(' ', "-"));
+            start(&app, &workflow).await;
+            completes(&app, &claim(&app, "group-worker").await, json!([{"type":"start_timer","delay_seconds":1}])).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let request_id = cancel(&app, &database, &workflow).await;
+            let task = claim(&app, "group-worker").await;
+            let (status, delivered) = call(&app, &task, "deliver-cancellation",
+                json!({"request_id":request_id,"sequence":2,"call_kind":"parallel","sequence_span":3})).await;
+            assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{workflow}: {delivered}");
+            if first == "side effect" {
+                checkpoints(&app, &task, "before-scope", next, &json!([effect()])).await;
+                opens(&app, &task, next + 1, "root", false).await;
+            } else {
+                let (status, prepared) = prepare(&app, &task, next, "callback", plain("record_local_activity", None)).await;
+                assert_eq!((status, prepared["prepared"].clone()), (StatusCode::OK, json!(true)), "{workflow}: {prepared}");
+                let (status, recorded) = outcome(&app, &task, &prepared["activity_attempt_id"], 7).await;
+                assert_eq!(status, StatusCode::OK, "{workflow}: {recorded}");
+            }
+            closes_cancelled(&app, &task).await;
+        }
+    }
+}

@@ -138,7 +138,7 @@ fn instant(value: &Value) -> Option<DateTime<Utc>> {
 store_methods! {
     /// `PortableLocalActivityCleanup::snapshot` for the run's own request: a
     /// prefix may follow a root cancellation request only after the request
-    /// was delivered, starting past the delivered boundary, with the
+    /// was delivered, starting after it, with the
     /// delivery's context the request's own.
     async fn root_cleanup_proved(tx: &mut Transaction<'_, DB>, run: &DB::Row, start_sequence: i64) -> Result<bool> {
         let Some(request_id) = DB::optional_string(run, "cancellation_request_command_id")? else {
@@ -168,14 +168,9 @@ store_methods! {
         {
             return Ok(false);
         }
-        let span = match payload.get("sequence_span") {
-            None | Some(Value::Null) => 1,
-            Some(span) => match span.as_i64() {
-                Some(span) if span >= 1 && span <= i64::MAX - sequence => span,
-                _ => return Ok(false),
-            },
-        };
-        if start_sequence < sequence + span {
+        // A group that never started counts as one step or as its whole span,
+        // which `authored_sequence` knows for each SDK.
+        if start_sequence <= sequence {
             return Ok(false);
         }
         let requested = &DB::document_row(&request, "payload")?["cancellation"];
