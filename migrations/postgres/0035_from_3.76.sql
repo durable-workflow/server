@@ -4,6 +4,9 @@
 DROP TABLE IF EXISTS public.jobs;
 DROP TABLE IF EXISTS public.failed_jobs;
 
+-- Records of offered workflow tasks. Accepted tasks are leases in workflow_tasks.
+DELETE FROM public.dw_query_cache WHERE "key" LIKE 'dw-native-offer-%';
+
 -- Another index of the same table begins with the same columns (#2167).
 DROP INDEX IF EXISTS public.activity_attempts_activity_execution_id_index;
 DROP INDEX IF EXISTS public.activity_executions_workflow_run_id_index;

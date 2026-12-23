@@ -1487,6 +1487,7 @@ mod tests {
             CREATE TABLE public.jobs (id bigserial PRIMARY KEY);
             CREATE INDEX workflow_history_events_workflow_run_id_index ON public.workflow_history_events (workflow_run_id);
             INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
+            INSERT INTO dw_query_cache(key,value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999);
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')",
             PREVIOUS.checksum, version=PREVIOUS.version)))
@@ -1509,6 +1510,8 @@ mod tests {
         PostgresStorage::check(db.options.clone()).await.unwrap();
         let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut connection).await.unwrap();
         assert_eq!(kept, ["from before"]);
+        let cached: Vec<String> = sqlx::query_scalar("SELECT key FROM dw_query_cache").fetch_all(&mut connection).await.unwrap();
+        assert_eq!(cached, ["kept"]);
         assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), VERSION, "a second run only checks");
         connection.close().await.unwrap();
         db.remove().await;

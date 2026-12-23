@@ -452,6 +452,7 @@ mod tests {
         ).await.unwrap();
         bootstrap(&mut connection).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
+            INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999);
             CREATE TABLE jobs (id INTEGER PRIMARY KEY);
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=X'{}';",
@@ -460,7 +461,8 @@ mod tests {
         connection.close().await.unwrap();
     }
 
-    const KEPT: &str = "SELECT description FROM workflow_namespaces WHERE name='kept'";
+    /// What the step keeps: a namespace and, in the cache, all but the records of offered tasks.
+    const KEPT: &str = "SELECT description FROM workflow_namespaces WHERE name='kept' UNION ALL SELECT \"key\" FROM dw_query_cache";
 
     async fn reason<T>(result: Result<T>) -> &'static str {
         match result {
@@ -521,7 +523,7 @@ mod tests {
             let (one, two, three) = tokio::join!(open(), open(), open());
             for runtime in [one, two, three] {
                 let runtime = runtime.unwrap();
-                assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(runtime.sqlite_pool()).await.unwrap(), ["from before"]);
+                assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(runtime.sqlite_pool()).await.unwrap(), ["from before", "kept"]);
                 runtime.close().await;
             }
         }
@@ -619,7 +621,7 @@ mod tests {
         assert_eq!(report["status"], "upgraded");
         assert_eq!(journal_and_bytes(&upgraded).await.0, "delete");
         let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&upgraded)).await.unwrap();
-        assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(&mut connection).await.unwrap(), ["from before"]);
+        assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(&mut connection).await.unwrap(), ["from before", "kept"]);
         connection.close().await.unwrap();
     }
 }

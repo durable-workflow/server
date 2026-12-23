@@ -22,7 +22,8 @@ The files are in `migrations/<database>/`:
 
 - `schema.sql` creates the complete schema on an empty database;
 - `0035_from_3.76.sql` (SQLite and PostgreSQL) changes the schema of 3.76.0. The
-  step on MySQL and MariaDB is in `mysql.rs`.
+  step on MySQL and MariaDB is in `mysql.rs`, and the indexes that it drops are in
+  `mysql/0035_superfluous_indexes.txt`.
 
 A test per database compares the result of the step with `schema.sql`, and
 `scripts/ci/schema_upgrade.py` starts the Server on a database of the previous

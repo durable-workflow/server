@@ -349,55 +349,11 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
 
 /// The indexes that 3.76.0 had although another index of the table begins with
 /// the same columns (Server #2167): the table, the index and its columns.
-const SUPERFLUOUS_INDEXES: &str = "
-activity_attempts activity_attempts_activity_execution_id_index `activity_execution_id`
-activity_executions activity_executions_workflow_run_id_index `workflow_run_id`
-runtime_external_payloads runtime_external_payloads_namespace_index `namespace`
-search_attribute_definitions search_attribute_definitions_namespace_index `namespace`
-workflow_child_calls child_calls_parent_status `parent_workflow_run_id`,`status`
-workflow_child_calls workflow_child_calls_parent_workflow_run_id_index `parent_workflow_run_id`
-workflow_child_calls workflow_child_calls_resolved_child_instance_id_index `resolved_child_instance_id`
-workflow_commands workflow_commands_workflow_instance_id_index `workflow_instance_id`
-workflow_durable_stream_items workflow_durable_stream_items_workflow_run_id_index `workflow_run_id`
-workflow_durable_streams workflow_durable_streams_namespace_index `namespace`
-workflow_durable_streams workflow_durable_streams_workflow_run_id_index `workflow_run_id`
-workflow_history_events workflow_history_events_workflow_run_id_index `workflow_run_id`
-workflow_inbound_stream_items workflow_inbound_stream_items_namespace_index `namespace`
-workflow_inbound_streams workflow_inbound_streams_namespace_index `namespace`
-workflow_links workflow_links_parent_workflow_run_id_index `parent_workflow_run_id`
-workflow_messages wf_msgs_instance_stream_seq `workflow_instance_id`,`stream_key`,`sequence`
-workflow_messages workflow_messages_stream_key_index `stream_key`
-workflow_messages workflow_messages_target_workflow_instance_id_index `target_workflow_instance_id`
-workflow_messages workflow_messages_workflow_instance_id_index `workflow_instance_id`
-workflow_messages workflow_messages_workflow_run_id_index `workflow_run_id`
-workflow_run_lineage_entries workflow_run_lineage_entries_workflow_instance_id_index `workflow_instance_id`
-workflow_run_lineage_entries workflow_run_lineage_entries_workflow_run_id_index `workflow_run_id`
-workflow_run_timeline_entries workflow_run_timeline_entries_workflow_instance_id_index `workflow_instance_id`
-workflow_run_timeline_entries workflow_run_timeline_entries_workflow_run_id_index `workflow_run_id`
-workflow_run_timer_entries workflow_run_timer_entries_workflow_instance_id_index `workflow_instance_id`
-workflow_run_timer_entries workflow_run_timer_entries_workflow_run_id_index `workflow_run_id`
-workflow_run_timers workflow_run_timers_workflow_run_id_index `workflow_run_id`
-workflow_run_waits workflow_run_waits_workflow_instance_id_index `workflow_instance_id`
-workflow_run_waits workflow_run_waits_workflow_run_id_index `workflow_run_id`
-workflow_runs workflow_runs_namespace_index `namespace`
-workflow_runs workflow_runs_workflow_instance_id_index `workflow_instance_id`
-workflow_schedule_history_events wf_schedule_history_namespace_idx `namespace`
-workflow_schedule_history_events wf_schedule_history_workflow_schedule_idx `workflow_schedule_id`
-workflow_schedules workflow_schedules_namespace_index `namespace`
-workflow_search_attributes workflow_search_attributes_workflow_instance_id_index `workflow_instance_id`
-workflow_search_attributes workflow_search_attributes_workflow_run_id_index `workflow_run_id`
-workflow_service_calls wf_service_calls_caller_namespace_idx `caller_namespace`
-workflow_service_calls wf_service_calls_namespace_idx `namespace`
-workflow_service_calls wf_service_calls_target_namespace_idx `target_namespace`
-workflow_service_endpoints wf_service_endpoints_namespace_idx `namespace`
-workflow_service_operations wf_service_ops_namespace_idx `namespace`
-workflow_services wf_services_namespace_idx `namespace`
-workflow_update_validation_tasks workflow_update_validation_tasks_namespace_index `namespace`
-";
+const SUPERFLUOUS_INDEXES: &str = include_str!("../../migrations/mysql/0035_superfluous_indexes.txt");
 
 fn superfluous_indexes() -> BTreeMap<&'static str, Vec<(&'static str, &'static str)>> {
     let mut tables = BTreeMap::<_, Vec<_>>::new();
-    for line in SUPERFLUOUS_INDEXES.trim().lines() {
+    for line in SUPERFLUOUS_INDEXES.lines() {
         let mut words = line.splitn(3, ' ');
         if let (Some(table), Some(index), Some(columns)) = (words.next(), words.next(), words.next()) {
             tables.entry(table).or_default().push((index, columns));
@@ -409,16 +365,19 @@ fn superfluous_indexes() -> BTreeMap<&'static str, Vec<(&'static str, &'static s
 /// Tables of the PHP Server that 3.76.0 still had and nothing used (#2103).
 const UNUSED_TABLES: [&str; 2] = ["jobs", "failed_jobs"];
 
+/// Records of offered workflow tasks. Accepted tasks are leases in `workflow_tasks`.
+const DELETE_OFFERS: &str = "DELETE FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-%'";
+
 /// Error 1091: the index isn't there. A table loses all of its indexes or none.
 const NO_SUCH_INDEX: u16 = 1091;
 
-/// The statements that change the schema.
+/// The statements of the upgrade. The first one needs the right to change tables.
 fn changes() -> Vec<String> {
     let tables = std::iter::once(format!("DROP TABLE IF EXISTS {}", UNUSED_TABLES.join(",")));
     tables.chain(superfluous_indexes().into_iter().map(|(table, indexes)| {
         let parts: Vec<String> = indexes.iter().map(|(index, _)| format!("DROP INDEX {index}")).collect();
         format!("ALTER TABLE {table} {}", parts.join(","))
-    })).collect()
+    })).chain([DELETE_OFFERS.to_owned()]).collect()
 }
 
 /// The tables as they are after [`changes`].
@@ -1843,6 +1802,7 @@ mod tests {
             "CREATE TABLE jobs (id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY)".to_owned(),
             "CREATE TABLE failed_jobs (id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY)".to_owned(),
             "INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before')".to_owned(),
+            "INSERT INTO dw_query_cache(`key`,value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999)".to_owned(),
             format!("UPDATE dw_server_schema SET version={},bootstrap_checksum=X'{}'", previous.version, previous.checksum),
             format!("UPDATE _sqlx_migrations SET version={},checksum=X'{}'", previous.version, previous.checksum),
         ] {
@@ -1862,6 +1822,8 @@ mod tests {
         MySqlStorage::check(db.options.clone()).await.unwrap();
         let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut *connection).await.unwrap();
         assert_eq!(kept, ["from before"]);
+        let cached: Vec<String> = sqlx::query_scalar("SELECT `key` FROM dw_query_cache").fetch_all(&mut *connection).await.unwrap();
+        assert_eq!(cached, ["kept"]);
         assert_eq!(upgrade(db.options.clone()).await.unwrap().1, VERSION, "a second run only checks");
     }
 
