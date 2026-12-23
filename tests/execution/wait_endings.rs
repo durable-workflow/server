@@ -930,3 +930,119 @@ async fn a_condition_met_before_a_cancellation_request_ends_its_wait() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// What Server 3.76.0 leaves after a signal that leaves condition `a` false:
+/// its wait has ended, and the workflow has opened it again at `sequence` with
+/// the time that remained. Returns the ID of the first wait.
+async fn reopened_by_3_76_0(case: &Case<'_>, sequence: i64) -> Value {
+    let run = case.run["run_id"].as_str().unwrap();
+    let history = case.history().await;
+    let opened = of(&history, "ConditionWaitOpened").into_iter().find(|event| event["payload"]["condition_key"] == "a").unwrap();
+    let wait = opened["payload"]["condition_wait_id"].as_str().unwrap();
+    let limit = of(&history, "TimerScheduled").into_iter().find(|event| event["payload"]["condition_wait_id"] == wait).unwrap();
+    let timer = limit["payload"]["timer_id"].as_str().unwrap();
+    let (next_wait, next_timer) = (format!("W{}", &wait[1..]), format!("T{}", &timer[1..]));
+    let execute = async |sql: String| case.database.execute(sqlx::AssertSqlSafe(sql)).await;
+    let text = |payload: &Value| payload.to_string().replace('\'', "''");
+    let occurrence = |event: &Value| {
+        let mut payload = event["payload"].clone();
+        payload["condition_wait_occurrence_id"] = json!("php:condition-wait:0");
+        payload
+    };
+    let again = |mut payload: Value| {
+        payload["sequence"] = json!(sequence);
+        payload["condition_wait_id"] = json!(next_wait);
+        if payload["timer_id"].is_string() {
+            payload["timer_id"] = json!(next_timer);
+        }
+        payload
+    };
+    let (opened, limit) = (occurrence(opened), occurrence(limit));
+    for (kind, payload) in [("ConditionWaitOpened", &opened), ("TimerScheduled", &limit)] {
+        execute(format!("UPDATE workflow_history_events SET payload='{}' WHERE id=(SELECT id FROM \
+            (SELECT id FROM workflow_history_events WHERE workflow_run_id='{run}' AND event_type='{kind}' AND sequence={}) picked)",
+            text(payload), history.as_array().unwrap().iter().find(|event| event["event_type"] == kind
+                && event["payload"]["condition_wait_id"] == wait).unwrap()["sequence"])).await;
+    }
+    for (index, (kind, payload)) in [("ConditionWaitSatisfied", opened.clone()), ("TimerCancelled", limit.clone()),
+        ("ConditionWaitOpened", again(opened)), ("TimerScheduled", again(limit))].into_iter().enumerate()
+    {
+        execute(format!("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,recorded_at,created_at,updated_at) \
+            SELECT 'R{index}{}',id,last_history_sequence+1,'{kind}','{}',last_progress_at,last_progress_at,last_progress_at \
+            FROM workflow_runs WHERE id='{run}'", &wait[2..], text(&payload))).await;
+        execute(format!("UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE id='{run}'")).await;
+    }
+    execute(format!("INSERT INTO workflow_run_timers(id,workflow_run_id,sequence,status,delay_seconds,fire_at,created_at,updated_at) \
+        SELECT '{next_timer}',workflow_run_id,{sequence},status,delay_seconds,fire_at,created_at,updated_at FROM workflow_run_timers WHERE id='{timer}'")).await;
+    execute(format!("UPDATE workflow_run_timers SET status='cancelled' WHERE id='{timer}'")).await;
+    let payload = if matches!(case.database, TestDatabase::Postgres { .. }) { "payload::text" } else { "payload" };
+    let cast = if matches!(case.database, TestDatabase::Postgres { .. }) { "::json" } else { "" };
+    execute(format!("UPDATE workflow_tasks SET payload=REPLACE(REPLACE({payload},'{timer}','{next_timer}'),'{wait}','{next_wait}'){cast} \
+        WHERE workflow_run_id='{run}' AND task_type='timer' AND status='ready' AND {payload} LIKE '%{timer}%'")).await;
+    execute(format!("UPDATE workflow_run_waits SET wait_id='{next_wait}',sequence={sequence},resume_source_id='{next_timer}' \
+        WHERE workflow_run_id='{run}' AND wait_id='{wait}'")).await;
+    json!(wait)
+}
+
+/// A run that 3.76.0 started goes on. Its open condition ends like any other,
+/// and a race or a group knows it by its first place.
+#[tokio::test]
+async fn a_condition_that_3_76_0_opened_again_ends_like_any_other() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for (stands, step_ended) in [(Alone, false), (Race, false), (AllWithStep, false), (AllWithStep, true)] {
+        for arrives in [Arrives::Signal, Arrives::Update, Arrives::Limit] {
+            let mut case = Case::new(&app, &database, &format!("from-3-76-{stands:?}-{step_ended}-{arrives:?}"), stands, false, arrives).await;
+            case.members.iter_mut().find(|member| member.name == "a").unwrap().limited = true;
+            let first = case.claim().await.unwrap();
+            let commands: Vec<_> = (0..case.members.len()).map(|index| case.command(index)).collect();
+            let sequence = commands.len() as i64 + 1;
+            case.complete(&first, commands).await.unwrap();
+            if step_ended {
+                case.step_ends().await;
+            }
+            case.signal().await;
+            let unmet = case.claim().await.unwrap();
+            case.complete(&unmet, Vec::new()).await.unwrap();
+            let first_wait = reopened_by_3_76_0(&case, sequence).await;
+
+            if arrives == Arrives::Limit { case.fire(sequence).await } else { case.input(arrives).await }
+            let waits_for_step = stands == AllWithStep && !step_ended;
+            let next = json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))});
+            let mut commands = Vec::new();
+            if arrives == Arrives::Update {
+                let update = of(&case.history().await, "UpdateAccepted")[0]["payload"]["update_id"].clone();
+                commands.push(json!({"type": "complete_update", "update_id": update, "result": envelope(Payload::Null)}));
+            }
+            if arrives != Arrives::Limit {
+                commands.push(resolve(&json!(sequence)));
+            }
+            if !waits_for_step {
+                commands.push(next.clone());
+            }
+            if !commands.is_empty() {
+                let task = case.claim().await.unwrap();
+                case.complete(&task, commands).await.unwrap();
+            }
+            if waits_for_step {
+                case.no_task().await.unwrap();
+                case.step_ends().await;
+                let task = case.claim().await.unwrap();
+                case.complete(&task, vec![next]).await.unwrap();
+            }
+            let history = case.history().await;
+            let steps = of(&history, "ActivityScheduled").len() - usize::from(stands == AllWithStep);
+            assert_eq!(steps, 1, "{}: {}", case.workflow, names(&history));
+            let winners: Vec<_> = of(&history, "SelectionResolved").iter()
+                .map(|event| (event["payload"]["member_key"].clone(), event["payload"]["operation_identity"].clone())).collect();
+            assert_eq!(winners, vec![(json!("a"), first_wait); usize::from(stands == Race)], "{}: {history}", case.workflow);
+            case.activity_ends().await;
+            let last = case.claim().await.unwrap();
+            case.complete(&last, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}

@@ -275,8 +275,6 @@ x-durable-workflow-cancellation-scope-execution:
     fields: [kind, sequence, wait_id, timer_id, descriptor_hash]
     kinds: [signal, condition]
     membership: [SignalWaitOpened.cancellation_scope_id, ConditionWaitOpened.cancellation_scope_id, timeout_TimerScheduled.cancellation_scope_id]
-    occurrence_scope_change: { status: 409, reason: condition_wait_occurrence_mismatch }
-    cancelled_occurrence_reopen: { status: 409, reason: condition_wait_occurrence_cancelled }
   wait_delivery:
     order: waits_before_timers_activities_and_children
     receipt_schema: durable-workflow.scoped-wait-cancellation/v1

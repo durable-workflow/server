@@ -8951,7 +8951,7 @@ fn capabilities_template() -> Value {
         "workflow_task_poll_request_idempotency": true,
         "claimed_task_ready_age": true, "activity_lease_renewal": true, "activity_cancellation_acknowledgement": true,
         "query_task_slot_reporting": true,
-        "child_workflow_start_turn": true, "condition_wait_idempotent_reopen": true,
+        "child_workflow_start_turn": true,
         "signal_external_workflow": true,
         "workflow_task_completion_activity_poll": true, "activity_completion_workflow_poll": true, "workflow_task_completion_workflow_poll": true});
     value[super::children::CAPABILITY_EXPLICIT_ID] = json!(true);
