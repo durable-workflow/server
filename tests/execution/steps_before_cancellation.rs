@@ -362,6 +362,10 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
     let local = |name: &str| json!({"type":"record_local_activity","activity_type":"local","arguments":envelope(Payload::Array(vec![])),
         "result":envelope(Payload::Long(1)),"outcome":"completed",
         "attempts":[{"attempt_id":name,"attempt_number":1,"outcome":"completed","duration_ms":5}]});
+    let failed = |name: &str| json!({"type":"record_local_activity","activity_type":"local","arguments":envelope(Payload::Array(vec![])),
+        "outcome":"failed","message":"declined","exception_type":"CardDeclined","non_retryable":true,
+        "attempts":[{"attempt_id":name,"attempt_number":1,"outcome":"failed","duration_ms":5,"message":"declined",
+            "exception_type":"CardDeclined","non_retryable":true}]});
     for (name, ending, reason) in refused_endings() {
         // A group's own commands start at its base sequence.
         if matches!(name, "group" | "selection") {
@@ -378,16 +382,35 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
             }
             let stale = claim(&app, &run).await;
             let request_id = cancel(&app, &workflow).await;
-            let mut commands = vec![effect.clone(), local(&format!("{workflow}-1")), local(&format!("{workflow}-2")), effect.clone()];
+            let mut commands = vec![effect.clone(), local(&format!("{workflow}-1")), failed(&format!("{workflow}-2")),
+                local(&format!("{workflow}-3")), effect.clone()];
             commands.extend(ending.as_array().unwrap().iter().cloned());
             let sent = json!({"commands":commands});
+            // A worker whose lease has ended records nothing.
+            if started {
+                let untouched = run_history(&app, &json!(workflow), &run).await;
+                database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+                    stale["task_id"].as_str().unwrap()))).await;
+                let expired = call(&app, &stale, "complete", sent.clone()).await;
+                assert_eq!((expired.0, expired.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", expired.1);
+                assert_eq!(run_history(&app, &json!(workflow), &run).await, untouched, "{workflow}: an ended lease records nothing");
+                let next = claim(&app, &run).await;
+                assert_eq!(next["cancellation_request"]["request_id"], request_id, "{workflow}: {next}");
+                let late = call(&app, &stale, "complete", sent).await;
+                assert_eq!((late.0, late.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", late.1);
+                assert_eq!(run_history(&app, &json!(workflow), &run).await, untouched, "{workflow}: nor when another claim has the task");
+                delivers(&app, &next, &request_id, before + 1).await;
+                closes_cancelled(&app, &next).await;
+                continue;
+            }
             claim_is_over(&stale, &call(&app, &stale, "complete", sent.clone()).await, reason);
             let recorded = run_history(&app, &json!(workflow), &run).await;
             let sequences = |history: &Value, kind: &str| payloads(history, kind).iter()
                 .map(|payload| payload["sequence"].as_i64().unwrap()).filter(|sequence| *sequence > before).collect::<Vec<_>>();
             assert_eq!(sequences(&recorded, "SideEffectRecorded"), [before + 1], "{workflow}: {recorded}");
-            assert_eq!(sequences(&recorded, "ActivityCompleted"), [before + 2, before + 3], "{workflow}: {recorded}");
-            for outcome in payloads(&recorded, "ActivityCompleted").iter().filter(|payload| payload["sequence"].as_i64() > Some(before)) {
+            assert_eq!(sequences(&recorded, "ActivityCompleted"), [before + 2, before + 4], "{workflow}: {recorded}");
+            assert_eq!(sequences(&recorded, "ActivityFailed"), [before + 3], "{workflow}: {recorded}");
+            for outcome in ["ActivityCompleted", "ActivityFailed"].iter().flat_map(|kind| payloads(&recorded, kind)) {
                 assert_eq!(outcome["execution_mode"], "local", "{workflow}: a worker recognizes by it that the step has passed");
             }
             // The worker repeats its completion, for example after a lost answer.
@@ -398,12 +421,12 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
             let task = claim(&app, &run).await;
             assert_eq!((&task["cancellation_request"]["request_id"], &task["cancellation_request"]["delivered_at"]),
                 (&request_id, &Value::Null), "{workflow}: {task}");
-            delivers(&app, &task, &request_id, before + 4).await;
+            delivers(&app, &task, &request_id, before + 5).await;
             completes(&app, &task, json!([clean()])).await;
             finish_clean(&app).await;
             closes_cancelled(&app, &claim(&app, &run).await).await;
             let history = run_history(&app, &json!(workflow), &run).await;
-            assert_eq!(sequences(&history, "ActivityCompleted"), [before + 2, before + 3, before + 5], "{workflow}: {history}");
+            assert_eq!(sequences(&history, "ActivityCompleted"), [before + 2, before + 4, before + 6], "{workflow}: {history}");
         }
     }
     runtime.close().await;
