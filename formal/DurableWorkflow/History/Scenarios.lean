@@ -1,10 +1,11 @@
 import DurableWorkflow.History.Model
 
 /-!
-# History monotonicity and claim-cut fencing conformance scenarios
+# History monotonicity and hand-out conformance scenarios
 
-Drives selection/signal claim-cut fencing (#1875), update-behind-wake fencing
-(#1811), and contiguous terminal history transitions. Replayed over HTTP in
+Drives what a hand-out decides (#2166): a signal wins its selection when its task
+is handed out, and an answer is recorded beside a wait that ended meanwhile. Also
+contiguous terminal history transitions. Replayed over HTTP in
 `tests/execution/formal_history.rs`.
 -/
 
@@ -19,30 +20,26 @@ def Scenario.outcomes (sc : Scenario) : List (Op × Outcome) :=
 
 open Op in
 def scenarios : List Scenario := [
-  ⟨"signal-behind-selection-fenced-then-redelivered", [
+  ⟨"child-wins-selection-before-the-signal-is-handed-out", [
     openSelection,
     receiveSignal,
-    claimSignal,
     resolveSelection .child,
-    completeSignalClaim,
     claimSignal,
     completeSignalClaim,
     closeRun .completed,
     receiveSignal
   ]⟩,
-  ⟨"signal-wins-open-selection-before-child", [
+  ⟨"handed-out-signal-wins-selection-before-child", [
     openSelection,
     receiveSignal,
     claimSignal,
-    completeSignalClaim,
     resolveSelection .child,
+    completeSignalClaim,
     closeRun .completed
   ]⟩,
-  ⟨"update-behind-wake-fenced-then-redelivered", [
+  ⟨"update-is-answered-beside-a-wait-that-ended", [
     claimUpdate,
     resolveWait,
-    completeUpdateClaim,
-    claimUpdate,
     completeUpdateClaim,
     closeRun .completed,
     claimUpdate

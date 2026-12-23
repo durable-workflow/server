@@ -131,7 +131,6 @@ const RULES: &Rules = &[
     ("commands.*.cancellation_policy", &[NUL, STR, one_of(&["try_cancel", "wait_cancellation_completed", "abandon"])]),
     ("commands.*.condition_key", &[NUL, STR, max(191)]),
     ("commands.*.condition_definition_fingerprint", &[NUL, STR, max(191)]),
-    ("commands.*.condition_wait_occurrence_id", &[NUL, STR]),
     // An open signal wait stores it as workflow_run_waits.target_name, varchar(191).
     ("commands.*.signal_name", &[NUL, STR, max(191)]),
     ("commands.*.timeout_seconds", &[NUL, INT, min(0)]),
@@ -211,8 +210,7 @@ pub(super) fn checked(body: Value, protocol: Option<&str>) -> Result<Value> {
     }
     let body = super::validation::request_fields(body);
     let advancing_without_commands = body["commands"].as_array().is_some_and(Vec::is_empty)
-        && (super::sdk_behavior_flags::has_additions(&body)
-            || super::condition_resolution_clock::confirmation(Some(&body))?.is_some());
+        && super::sdk_behavior_flags::has_additions(&body);
     let mut found = errors(&body, RULES);
     found.retain(|(field, _)| !advancing_without_commands || field != "commands");
     if let Some(error) = failure(found) {
@@ -602,11 +600,9 @@ const READS: &[(&str, &[&str])] = &[
     ("record_version_marker", &["change_id", "version", "min_supported", "max_supported"]),
     ("upsert_search_attributes", &["attributes", "attribute_types"]),
     ("upsert_memo", &["entries"]),
-    ("open_condition_wait", &["condition_key", "condition_definition_fingerprint", "condition_wait_occurrence_id", "timeout_seconds",
-        "deadline_policy", "condition_wait_timeout_budget_seconds",
-        super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD, super::condition_resolution_clock::POLICY]),
+    ("open_condition_wait", &["condition_key", "condition_definition_fingerprint", "timeout_seconds"]),
     ("open_signal_wait", &["signal_name", "timeout_seconds"]),
-    (super::wait_timeouts::RESOLVE_CONDITION_WAIT, &["condition_wait_id", "satisfied", "input_receipt_sequence", "competing_resolution_event_id"]),
+    (super::condition_waits::RESOLVE, &["sequence"]),
 ];
 
 /// `parallelMetadataValidationRules`' fields, read for the leaf commands.

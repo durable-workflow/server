@@ -105,17 +105,19 @@ fn refused(task_id: &str, reason: &str) -> Value {
 }
 
 /// Commands that cannot be part of a retained-claim prefix: a terminal
-/// command and a wait (it closes a turn). Selection cancellation and a scope
+/// command and a wait, which closes a turn unless the prefix also ends one
+/// (`condition_waits`). Selection cancellation and a scope
 /// cancellation request (Server #1800) also belong to completion. A local
 /// report is finished work, so a scope can open right after it (Server
 /// #2101); before a prepared local activity it stays with the completion.
-fn excluded(command: &Value, kind: Kind) -> bool {
+fn excluded(command: &Value, kind: Kind, ends_a_wait: bool) -> bool {
     if command["type"] == super::local_activities::COMMAND {
         return kind != Kind::Scope;
     }
-    matches!(
+    let waits = matches!(command["type"].as_str(), Some("open_condition_wait" | "open_signal_wait"));
+    waits && !ends_a_wait || matches!(
         command["type"].as_str(),
-        Some("open_condition_wait" | "open_signal_wait" | "complete_workflow" | "fail_workflow"
+        Some("complete_workflow" | "fail_workflow"
             | "continue_as_new" | super::selection_cancellation::COMMAND | super::cancellation_scopes::REQUEST_COMMAND)
     )
 }
@@ -200,13 +202,10 @@ store_methods! {
         body: &Value,
         commands: &[Value],
         checkpoint: &Checkpoint,
-        transition_codec: std::sync::Arc<tokio::sync::Semaphore>,
         external: &super::external_resolution::PreparedCommands,
         local: &std::collections::BTreeMap<usize, super::local_activities::Record>,
         exceptions: &std::collections::BTreeMap<usize, String>,
         limits: super::memo_limits::StructuralLimits,
-        signal: Option<&super::signal_payloads::ResolvedSignal>,
-        partial_occurrences: &std::collections::BTreeSet<String>,
     ) -> Result<Value> {
         let task_id = DB::string(&task, "id")?;
         // Server: the claim must be the cooperative claim it issued, and for
@@ -246,7 +245,8 @@ store_methods! {
             tx.rollback().await?;
             return refusal(&format!("invalid_{name}_checkpoint"));
         }
-        if commands.iter().any(|command| excluded(command, checkpoint.kind)) {
+        let ends_a_wait = commands.iter().any(|command| command["type"] == super::condition_waits::RESOLVE);
+        if commands.iter().any(|command| excluded(command, checkpoint.kind, ends_a_wait)) {
             tx.rollback().await?;
             return refusal(&invalid_commands);
         }
@@ -287,7 +287,6 @@ store_methods! {
                 || receipt["lease_owner"].as_str() != Some(owner)
                 || receipt["start_sequence"].as_i64() != Some(checkpoint.start_sequence)
                 || receipt["fingerprint"].as_str() != Some(fingerprint.as_str())
-                || receipt[super::condition_resolution_clock::CONFIRMATION] != body[super::condition_resolution_clock::CONFIRMATION]
             {
                 return refusal(&format!("{name}_checkpoint_mismatch"));
             }
@@ -333,25 +332,16 @@ store_methods! {
             tx.rollback().await?;
             return refusal(reason);
         }
-        match Self::validate_update_commands(&mut tx, &run_id, &task, commands).await {
+        match Self::validate_update_commands(&mut tx, &run_id, commands).await {
             Err(RuntimeError::Refused { reason, .. }) => {
                 tx.rollback().await?;
                 return refusal(reason);
             }
             other => other?,
         }
-        let grouped_condition_repeats = Self::checked_grouped_condition_repeats(&mut tx, &run_id, commands, partial_occurrences).await?;
         // Metered like a completion (Workflow #930).
         tx.meter = Some(super::history_meter::Meter::new(&limits, &task_id, &body["workflow_task_attempt"]));
-        // Core answers its own refusals as a refused checkpoint.
-        match Self::apply_task_inputs(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal, Some(body)).await {
-            Ok(_) => {}
-            Err(RuntimeError::Refused { reason, .. }) => {
-                tx.rollback().await?;
-                return refusal(reason);
-            }
-            Err(error) => return Err(error),
-        }
+        Self::record_task_inputs(&mut tx, &run_id, &task_id, &DB::document_row(&task, "payload")?).await?;
         // A checkpoint keeps the parent's claim, so a child start turn has
         // nothing to resume; it belongs to the task's completion (Server #966).
         if commands.iter().any(|command| command["type"] == "start_child_workflow" && command["await"] == super::children::AWAIT_STARTED) {
@@ -383,7 +373,7 @@ store_methods! {
             local,
             exceptions,
             start_turn: &start_turn,
-            grouped_condition_repeats: &grouped_condition_repeats,
+            resolved_waits: &super::condition_waits::resolved_waits(commands),
             worker: None,
         };
         let mut created = Vec::new();
@@ -438,10 +428,6 @@ store_methods! {
         });
         if checkpoint.kind == Kind::Group {
             receipt["local_activities"] = json!(members);
-        }
-        let confirmation = super::condition_resolution_clock::CONFIRMATION;
-        if let Some(wait_id) = body.get(confirmation) {
-            receipt[confirmation] = wait_id.clone();
         }
         if let Some(ordinal) = payload[super::workflow_turns::CLAIM_ORDINAL].as_i64() {
             let run = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")

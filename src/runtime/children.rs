@@ -253,8 +253,8 @@ where
             }
             return Ok(ChildParentResume::Existing { id, status });
         }
-        // An update's task doesn't run the workflow, so the parent needs its
-        // own turn beside it, to deliver a cancellation as well (Server #2063).
+        // An update's task may wait for a worker that has the update's handler
+        // (Server #2063), so the parent gets its own beside it.
         Ok(ChildParentResume::New)
     }
 

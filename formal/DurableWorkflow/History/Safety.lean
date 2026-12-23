@@ -1,7 +1,7 @@
 import DurableWorkflow.History.Model
 
 /-!
-# History monotonicity and claim-cut fencing safety proofs
+# History monotonicity and hand-out safety proofs
 
 * `history_contiguous`: `events.map (·.seq) = List.range' 1 events.length`.
 * `history_strictly_monotone`: for any `i < j`, `events[i].seq < events[j].seq`.
@@ -10,11 +10,11 @@ import DurableWorkflow.History.Model
   cancellation, the terminal event is the last event in `events`.
 * `selection_single_winner`: once a selection resolves to `(winner, seq)`,
   neither `winner` nor `seq` ever changes.
-* `signal_behind_selection_fenced`: a signal claim whose `cut < resolvedSeq`
-  while the signal is `received` is fenced (`fencedSelectionBehindCut`),
-  leaving history and signal status unchanged (Server #1875).
-* `update_behind_wake_fenced`: an update claim whose `cut < resolvedSeq` is
-  fenced (`fencedUpdateBehindWake`), leaving history unchanged (Server #1811).
+* `handed_out_signal_wins`: a signal that is handed out while a selection waits
+  has won it. With `selection_single_winner`, no later child or timer changes
+  that (Server #1875, #2166).
+* `applied_update_answer_recorded`: the answer to an applied update is recorded,
+  whatever was recorded since its task was handed out (Server #1811, #2166).
 -/
 
 namespace DurableWorkflow.History
@@ -80,8 +80,8 @@ private theorem inv_append_open {s : State} (hs : Inv s) (hopen : s.runOpen = tr
     simp [appendEvent, hnc] at hc
 
 private theorem inv_set_fields {s : State} (hs : Inv s)
-    (sel : SelectionState) (sig : SignalStatus) (lw : Option Nat) (cl : Option ClaimKind) :
-    Inv { s with selection := sel, signalStatus := sig, lastWaitResolvedSeq := lw, activeClaim := cl } :=
+    (sel : SelectionState) (sig : SignalStatus) (cl : Option ClaimKind) :
+    Inv { s with selection := sel, signalStatus := sig, activeClaim := cl } :=
   ⟨hs.contiguous, hs.nonempty, hs.open_no_terminal, hs.closed_one_terminal,
     hs.closed_direct_terminal_last, hs.coop_requires_closed⟩
 
@@ -95,7 +95,7 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
       have hopen : s.runOpen = true := by
         cases ho : s.runOpen <;> simp_all
       have h1 := inv_append_open hs hopen .selectionOpened rfl
-      exact inv_set_fields h1 .waiting s.signalStatus s.lastWaitResolvedSeq s.activeClaim
+      exact inv_set_fields h1 .waiting s.signalStatus s.activeClaim
   | receiveSignal =>
     simp only [step]
     split
@@ -104,22 +104,30 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
       have hopen : s.runOpen = true := by
         cases ho : s.runOpen <;> simp_all
       have h1 := inv_append_open hs hopen .signalReceived rfl
-      exact inv_set_fields h1 s.selection .received s.lastWaitResolvedSeq s.activeClaim
+      exact inv_set_fields h1 s.selection .received s.activeClaim
   | claimOrdinary =>
     simp only [step]
     split
     · exact hs
-    · exact inv_set_fields hs s.selection s.signalStatus s.lastWaitResolvedSeq (some .ordinary)
+    · exact inv_set_fields hs s.selection s.signalStatus (some .ordinary)
   | claimSignal =>
     simp only [step]
     split
     · exact hs
-    · exact inv_set_fields hs s.selection s.signalStatus s.lastWaitResolvedSeq (some (.signal s.events.length))
+    · rename_i h
+      have hopen : s.runOpen = true := by
+        cases ho : s.runOpen <;> simp_all
+      have h1 := inv_append_open hs hopen .signalApplied rfl
+      exact inv_set_fields h1 _ .applied (some .signal)
   | claimUpdate =>
     simp only [step]
     split
     · exact hs
-    · exact inv_set_fields hs s.selection s.signalStatus s.lastWaitResolvedSeq (some (.update s.events.length))
+    · rename_i h
+      have hopen : s.runOpen = true := by
+        cases ho : s.runOpen <;> simp_all
+      have h1 := inv_append_open hs hopen .updateApplied rfl
+      exact inv_set_fields h1 s.selection s.signalStatus (some .update)
   | resolveSelection winner =>
     simp only [step]
     split
@@ -129,8 +137,7 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
       cases hsel : s.selection with
       | waiting =>
         have h1 := inv_append_open hs hopen (.selectionResolved winner) rfl
-        exact inv_set_fields h1 (.resolved winner (s.events.length + 1)) s.signalStatus
-          (some (s.events.length + 1)) s.activeClaim
+        exact inv_set_fields h1 (.resolved winner (s.events.length + 1)) s.signalStatus s.activeClaim
       | none => exact hs
       | resolved _ _ => exact hs
   | resolveWait =>
@@ -139,62 +146,25 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
     · exact hs
     · rename_i h
       have hopen : s.runOpen = true := by cases ho : s.runOpen <;> simp_all
-      have h1 := inv_append_open hs hopen .waitResolved rfl
-      exact inv_set_fields h1 s.selection s.signalStatus (some (s.events.length + 1)) s.activeClaim
+      exact inv_append_open hs hopen .waitResolved rfl
   | completeSignalClaim =>
     simp only [step]
     split
     · exact hs
     · rename_i h
-      have hopen : s.runOpen = true := by cases ho : s.runOpen <;> simp_all
-      cases hc : s.activeClaim with
-      | none => exact hs
-      | some ck =>
-        cases ck with
-        | ordinary => exact hs
-        | update _ => exact hs
-        | signal cut =>
-          simp only []
-          split
-          · exact hs
-          · cases hsel : s.selection with
-            | resolved w rseq =>
-              simp only []
-              split
-              · exact inv_set_fields hs (.resolved w rseq) s.signalStatus s.lastWaitResolvedSeq none
-              · have h1 := inv_append_open hs hopen .signalApplied rfl
-                exact inv_set_fields h1 _ _ _ _
-            | waiting =>
-              have h1 := inv_append_open hs hopen .signalApplied rfl
-              exact inv_set_fields h1 (.resolved .signal (s.events.length + 1)) .applied
-                (some (s.events.length + 1)) none
-            | none =>
-              have h1 := inv_append_open hs hopen .signalApplied rfl
-              exact inv_set_fields h1 s.selection .applied s.lastWaitResolvedSeq none
+      have hopen : s.runOpen = true := by
+        cases ho : s.runOpen <;> simp_all
+      have h1 := inv_append_open hs hopen .stepRecorded rfl
+      exact inv_set_fields h1 s.selection s.signalStatus none
   | completeUpdateClaim =>
     simp only [step]
     split
     · exact hs
     · rename_i h
-      have hopen : s.runOpen = true := by cases ho : s.runOpen <;> simp_all
-      cases hc : s.activeClaim with
-      | none => exact hs
-      | some ck =>
-        cases ck with
-        | ordinary => exact hs
-        | signal _ => exact hs
-        | update cut =>
-          simp only []
-          cases hlw : s.lastWaitResolvedSeq with
-          | none =>
-            have h1 := inv_append_open hs hopen .updateApplied rfl
-            exact inv_set_fields h1 s.selection s.signalStatus s.lastWaitResolvedSeq none
-          | some rseq =>
-            simp only []
-            split
-            · exact inv_set_fields hs s.selection s.signalStatus (some rseq) none
-            · have h1 := inv_append_open hs hopen .updateApplied rfl
-              exact inv_set_fields h1 _ _ _ _
+      have hopen : s.runOpen = true := by
+        cases ho : s.runOpen <;> simp_all
+      have h1 := inv_append_open hs hopen .updateAnswered rfl
+      exact inv_set_fields h1 s.selection s.signalStatus none
   | closeRun reason =>
     simp only [step]
     split
@@ -269,65 +239,30 @@ theorem selection_single_winner {s : State} {w : Winner} {atSeq : Nat}
   | receiveSignal => simp [step]; split <;> simp [appendEvent, h]
   | claimOrdinary => simp [step]; split <;> simp [h]
   | claimSignal => simp [step]; split <;> simp [h]
-  | claimUpdate => simp [step]; split <;> simp [h]
+  | claimUpdate => simp [step]; split <;> simp [appendEvent, h]
   | resolveSelection _ => simp [step]; split <;> simp [h]
   | resolveWait => simp [step]; split <;> simp [appendEvent, h]
-  | completeSignalClaim =>
-    simp only [step]
-    split
-    · exact h
-    · cases s.activeClaim with
-      | none => exact h
-      | some ck =>
-        cases ck with
-        | ordinary => exact h
-        | update _ => exact h
-        | signal cut =>
-          simp only []
-          split
-          · exact h
-          · simp only [h]
-            split <;> simp [appendEvent, h]
-  | completeUpdateClaim =>
-    simp only [step]
-    split
-    · exact h
-    · cases s.activeClaim with
-      | none => exact h
-      | some ck =>
-        cases ck with
-        | ordinary => exact h
-        | signal _ => exact h
-        | update cut =>
-          simp only []
-          cases s.lastWaitResolvedSeq with
-          | none => simp [appendEvent, h]
-          | some rseq =>
-            by_cases hgt : rseq > cut <;> simp [hgt, appendEvent, h]
+  | completeSignalClaim => simp [step]; split <;> simp [appendEvent, h]
+  | completeUpdateClaim => simp [step]; split <;> simp [appendEvent, h]
   | closeRun _ => simp [step]; split <;> simp [appendEvent, h]
   | settleAbandonedActivity => simp [step]; split <;> simp [appendEvent, h]
 
-/-- Server #1875: a signal claim delivered at `cut` before a selection resolved
-at `resolvedSeq > cut` is fenced, leaving history and signal status unchanged
-and releasing the claim for redelivery. -/
-theorem signal_behind_selection_fenced {s : State} {cut resolvedSeq : Nat} {w : Winner}
+/-- Server #2166: a signal that is handed out while a selection waits wins it, at
+the sequence of its own application. -/
+theorem handed_out_signal_wins {s : State}
     (hopen : s.runOpen = true)
-    (hclaim : s.activeClaim = some (.signal cut))
+    (hclaim : s.activeClaim = none)
     (hsig : s.signalStatus = .received)
-    (hsel : s.selection = .resolved w resolvedSeq)
-    (hbehind : resolvedSeq > cut) :
-    step s .completeSignalClaim = ({ s with activeClaim := none }, .fencedSelectionBehindCut resolvedSeq) := by
-  simp [step, hopen, hclaim, hsig, hsel, hbehind]
+    (hsel : s.selection = .waiting) :
+    (step s .claimSignal).1.selection = .resolved .signal (s.events.length + 1) := by
+  simp [step, hopen, hclaim, hsig, hsel, appendEvent]
 
-/-- Server #1811: an update claim delivered at `cut` before a wait resolved at
-`resolvedSeq > cut` is fenced, leaving history unchanged and releasing the claim
-for redelivery. -/
-theorem update_behind_wake_fenced {s : State} {cut resolvedSeq : Nat}
+/-- Server #2166: the answer to an applied update is recorded in any state of its
+open run, so whatever ended since the hand-out doesn't refuse it. -/
+theorem applied_update_answer_recorded {s : State}
     (hopen : s.runOpen = true)
-    (hclaim : s.activeClaim = some (.update cut))
-    (hwait : s.lastWaitResolvedSeq = some resolvedSeq)
-    (hbehind : resolvedSeq > cut) :
-    step s .completeUpdateClaim = ({ s with activeClaim := none }, .fencedUpdateBehindWake resolvedSeq) := by
-  simp [step, hopen, hclaim, hwait, hbehind]
+    (hclaim : s.activeClaim = some .update) :
+    (step s .completeUpdateClaim).2 = .appended (s.events.length + 1) := by
+  simp [step, hopen, hclaim, appendEvent]
 
 end DurableWorkflow.History

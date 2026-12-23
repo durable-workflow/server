@@ -27,7 +27,7 @@ async fn a_run_is_described_by_its_waits_after_more_than_64_updates() {
             "request_id":format!("many:{index}"),"wait_for":"accepted"})).await;
         assert_eq!(receipt.0, StatusCode::ACCEPTED, "{}", receipt.1);
         let task = poll(&app, "update-worker", "workflow").await;
-        assert_eq!(task["workflow_update_id"], receipt.1["update_id"]);
+        assert_eq!(applied_update(&task), receipt.1["update_id"]);
         let result = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
             completion(&task, json!([{"type":"complete_update","update_id":receipt.1["update_id"],
                 "result":envelope(Payload::Long(index))}]))).await;

@@ -85,7 +85,6 @@ Two members are skipped and keep their own contracts:
 This covers, among others:
 
 - `task.arguments`, the start input;
-- `task.signal_arguments`;
 - every payload in `history_events`: activity arguments, results and failure
   details, signal arguments, update arguments and results, child output,
   side effects, memo `entries`, and continue-as-new arguments;

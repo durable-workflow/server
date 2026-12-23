@@ -94,7 +94,7 @@ async fn run_observation_updates_preserve_ready_leased_and_resolved_identity_acr
         );
         let task = poll(&app, "update-observer", "workflow").await;
         assert_eq!(task["task_id"], task_id);
-        assert_eq!(task["workflow_update_id"], accepted.1["update_id"]);
+        assert_eq!(applied_update(&task), accepted.1["update_id"]);
         let leased = export(&database, &app, &run).await;
         assert_eq!(leased["liveness_state"], "workflow_task_leased");
         assert_eq!(
@@ -106,10 +106,8 @@ async fn run_observation_updates_preserve_ready_leased_and_resolved_identity_acr
         );
         assert_eq!(update_wait(&leased)["task_status"], "leased");
         assert_eq!(update_wait(&leased)["id"], wait["id"]);
-        assert_eq!(
-            run_history(&app, &run["workflow_id"], &run["run_id"]).await,
-            before
-        );
+        let handed_out = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        assert_eq!(handed_out.as_array().unwrap()[..before.as_array().unwrap().len()], before.as_array().unwrap()[..]);
         let commands = complete(&accepted.1, failed);
         let completed = finish_task(&app, &task, commands.clone()).await;
         assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
@@ -168,10 +166,8 @@ async fn run_observation_updates_missing_wait_is_not_rebuilt_by_reads_claim_or_r
     );
     let task = poll(&app, "missing-update-observer", "workflow").await;
     assert_eq!(observe(&app, &run).await["summary_state"], "observed");
-    assert_eq!(
-        run_history(&app, &run["workflow_id"], &run["run_id"]).await,
-        before
-    );
+    let handed_out = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(handed_out.as_array().unwrap()[..before.as_array().unwrap().len()], before.as_array().unwrap()[..]);
     assert_eq!(
         finish_task(&app, &task, complete(&accepted.1, false))
             .await
@@ -279,7 +275,7 @@ async fn run_observation_updates_validate_retained_command_and_task_identity() {
         assert_eq!(observe(&app, &run).await["summary_state"], "observed");
         database.execute(mutation).await;
         let task = poll(&app, "update-identity", "workflow").await;
-        assert_eq!(task["workflow_update_id"], accepted.1["update_id"]);
+        assert_eq!(applied_update(&task), accepted.1["update_id"]);
         let observed = observe(&app, &run).await;
         assert_eq!(
             observed["summary_state"], "observed",
@@ -316,8 +312,7 @@ async fn run_observation_updates_take_precedence_over_condition_and_restore_orig
         &app,
         &task,
         json!([{"type":"open_condition_wait","condition_key":"ready 日本語",
-        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64)),
-        "condition_wait_occurrence_id":"original-condition"}]),
+        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))}]),
     )
     .await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);

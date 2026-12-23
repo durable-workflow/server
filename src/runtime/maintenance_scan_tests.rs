@@ -99,8 +99,6 @@ store_methods! {
             .bind(DB::bind_time(at - Duration::days(30))).bind(100_i64).bind(0_i64)
             .fetch_all(&self.pool).await.unwrap();
         plans.push(("retention candidates", Some("dw_workflow_run_summaries_retention"), Self::plan_lines(rows)));
-        let rows = sqlx::query::<DB>(explained(super::lost_wakes::CANDIDATES)).fetch_all(&self.pool).await.unwrap();
-        plans.push(("lost wake-ups", None, Self::plan_lines(rows)));
         let mut repair = self.maintenance_scan_rows(explain, at).await.into_iter();
         plans.push(("repair deadline runs", Some("dw_workflow_runs_status_deadline"), Self::plan_lines(repair.next().unwrap())));
         plans.push(("repair expired activities", Some("dw_activity_executions_status"), Self::plan_lines(repair.next().unwrap())));
@@ -177,7 +175,7 @@ store_methods! {
         let plans = Self::plan_lines(sqlx::query::<DB>(explained)
             .bind(stamp.as_str()).bind(stamp.as_str()).fetch_all(&self.pool).await.unwrap());
         assert!(plans.iter().all(|line| !mysql_full_scan(&serde_json::from_str(line).unwrap())), "{plans:?}");
-        assert!(plans.iter().any(|line| line.contains("workflow_history_events_workflow_run_id_index")), "{plans:?}");
+        assert!(plans.iter().any(|line| line.contains("workflow_history_events_workflow_run_id_sequence_unique")), "{plans:?}");
         let selected = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str())
             .fetch_all(&self.pool).await.unwrap();
         let ids: Vec<_> = selected.iter().map(|row| DB::string(row, "id").unwrap()).collect();

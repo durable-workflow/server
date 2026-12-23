@@ -76,7 +76,7 @@ fn message(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.trim().is_empty())
 }
 
-pub(super) fn validate_batch(commands: &[Value]) -> Result<std::collections::BTreeSet<String>> {
+pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
     // A second terminal command is the bridge's 409, after the ownership
     // checks (`Store::complete_workflow`).
     // PHP parseCommands removes terminal commands before group validation.

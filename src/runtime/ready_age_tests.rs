@@ -20,7 +20,7 @@ store_methods! {
                 "commands":[{"type":"schedule_activity","activity_type":"ready-age-activity",
                     "arguments":{"codec":"avro","blob":"AA=="},
                     "retry_policy":{"max_attempts":2,"backoff_seconds":[0]}}]}),
-                Arc::new(Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None, None).await.unwrap();
+                Arc::new(Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None).await.unwrap();
         }
         let row = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type=$2 AND status='ready'")
             .bind(run).bind(kind).fetch_one(&self.pool).await.unwrap();
@@ -88,8 +88,7 @@ store_methods! {
             assert_eq!(leased["task"]["task_id"], retry);
             let failed = self.fail_workflow_task(&retry, json!({"lease_owner":"ready-age-worker",
                 "workflow_task_attempt":leased["task"]["workflow_task_attempt"],
-                "failure":{"message":"retry source control","type":"RuntimeException"}}),
-                Arc::new(Semaphore::new(1)), None).await.unwrap();
+                "failure":{"message":"retry source control","type":"RuntimeException"}})).await.unwrap();
             assert_eq!(failed["next_task_id"], retry, "the same task is offered again");
             let row = self.ready_age_row(&retry).await;
             let failed_at = DB::instant(&row, "updated_at").unwrap();

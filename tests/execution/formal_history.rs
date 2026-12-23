@@ -1,8 +1,9 @@
-//! Server #1958: replays the Lean model's history monotonicity and claim-cut
-//! fencing scenarios (`formal/vectors/history-v1.json`) over HTTP on every
-//! supported database. Holds the Server to strictly contiguous `1..=N` history
-//! sequences, at-most-one terminal event, #1875 signal-behind-selection fencing,
-//! and #1811 update-behind-wake fencing.
+//! Server #1958: replays the Lean model's history scenarios
+//! (`formal/vectors/history-v1.json`) over HTTP on every supported database.
+//! Holds the Server to strictly contiguous `1..=N` history sequences,
+//! at-most-one terminal event, and to what a hand-out decides (#2166): a signal
+//! wins its selection there, and an answer is recorded beside a wait that ended
+//! meanwhile.
 use super::selections::child_and_signal_selection;
 use super::*;
 
@@ -191,8 +192,8 @@ impl<'a> HistoryReplay<'a> {
 
     async fn op_claim_signal(&mut self, expect: &str, ctx: &str) {
         let task = poll(&self.app, self.parent_worker, "workflow").await;
-        if expect == "claimed" {
-            assert!(task.is_object(), "{ctx}: expected signal claim");
+        if expect == "appended" {
+            assert!(applied_signal(&task).is_string(), "{ctx}: {task}");
             self.signal_claim = Some(task);
         } else {
             assert!(!task.is_object(), "{ctx}: expected no claim, got {task}");
@@ -214,13 +215,11 @@ impl<'a> HistoryReplay<'a> {
             if !self.submit_update(expect, ctx).await {
                 return;
             }
-        } else if expect == "claimed" {
-            self.drain_resumed_timer_task(ctx).await;
         }
         if self.update_claim.is_none() {
             let task = poll(&self.app, self.parent_worker, "workflow").await;
-            if expect == "claimed" {
-                assert!(task.is_object(), "{ctx}: expected update claim");
+            if expect == "appended" {
+                assert!(applied_update(&task).is_string(), "{ctx}: {task}");
                 self.update_claim = Some(task);
             } else {
                 assert!(!task.is_object(), "{ctx}: expected refused update claim, got {task}");
@@ -249,21 +248,6 @@ impl<'a> HistoryReplay<'a> {
         assert_eq!(status, StatusCode::ACCEPTED, "{ctx}: {accepted}");
         self.update_id = Some(accepted["update_id"].clone());
         true
-    }
-
-    async fn drain_resumed_timer_task(&mut self, ctx: &str) {
-        let maybe = poll(&self.app, self.parent_worker, "workflow").await;
-        if maybe["resume_source_kind"] == "timer" {
-            let (status, body) = finish_task(
-                &self.app,
-                &maybe,
-                json!([{"type":"open_signal_wait","signal_name":"finish"}]),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{ctx}: {body}");
-        } else if maybe.is_object() {
-            self.update_claim = Some(maybe);
-        }
     }
 
     async fn op_resolve_selection(&mut self, expect: &str, ctx: &str) {
@@ -321,14 +305,7 @@ impl<'a> HistoryReplay<'a> {
             json!([{"type":"open_signal_wait","signal_name":"after"}]),
         )
         .await;
-        if expect == "fenced_selection_behind_cut" {
-            assert_eq!(status, StatusCode::CONFLICT, "{ctx}: {body}");
-            assert_eq!(body["reason"], "signal_queued_behind_selection", "{ctx}: {body}");
-            assert_eq!(body["recorded"], false, "{ctx}: {body}");
-            assert_eq!(body["task_status"], "ready", "{ctx}: {body}");
-        } else {
-            assert_eq!(status, StatusCode::OK, "{ctx}: {body}");
-        }
+        assert_eq!((expect, status), ("appended", StatusCode::OK), "{ctx}: {body}");
     }
 
     async fn op_complete_update_claim(&mut self, expect: &str, ctx: &str) {
@@ -340,14 +317,7 @@ impl<'a> HistoryReplay<'a> {
             json!([{"type":"complete_update","update_id":uid,"result":envelope(Payload::Long(5))}]),
         )
         .await;
-        if expect == "fenced_update_behind_wake" {
-            assert_eq!(status, StatusCode::CONFLICT, "{ctx}: {body}");
-            assert_eq!(body["reason"], "update_queued_behind_wake", "{ctx}: {body}");
-            assert_eq!(body["recorded"], false, "{ctx}: {body}");
-            assert_eq!(body["task_status"], "ready", "{ctx}: {body}");
-        } else {
-            assert_eq!(status, StatusCode::OK, "{ctx}: {body}");
-        }
+        assert_eq!((expect, status), ("appended", StatusCode::OK), "{ctx}: {body}");
     }
 
     async fn op_close_cooperatively(&mut self, ctx: &str) {

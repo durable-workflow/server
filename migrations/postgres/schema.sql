@@ -277,44 +277,6 @@ CREATE TABLE public.dw_workflow_turns (
     CONSTRAINT dw_workflow_turns_turn_sequence_check CHECK ((turn_sequence > 0))
 );
 
-CREATE TABLE public.failed_jobs (
-    id bigint NOT NULL,
-    uuid character varying(255) NOT NULL,
-    connection text NOT NULL,
-    queue text NOT NULL,
-    payload text NOT NULL,
-    exception text NOT NULL,
-    failed_at timestamp(0) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
-);
-
-CREATE SEQUENCE public.failed_jobs_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE public.failed_jobs_id_seq OWNED BY public.failed_jobs.id;
-
-CREATE TABLE public.jobs (
-    id bigint NOT NULL,
-    queue character varying(255) NOT NULL,
-    payload text NOT NULL,
-    attempts smallint NOT NULL,
-    reserved_at integer,
-    available_at integer NOT NULL,
-    created_at integer NOT NULL
-);
-
-CREATE SEQUENCE public.jobs_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE public.jobs_id_seq OWNED BY public.jobs.id;
-
 CREATE TABLE public.migrations (
     id integer NOT NULL,
     migration character varying(255) NOT NULL,
@@ -1422,10 +1384,6 @@ CREATE SEQUENCE public.workflow_worker_sessions_id_seq
 
 ALTER SEQUENCE public.workflow_worker_sessions_id_seq OWNED BY public.workflow_worker_sessions.id;
 
-ALTER TABLE ONLY public.failed_jobs ALTER COLUMN id SET DEFAULT nextval('public.failed_jobs_id_seq'::regclass);
-
-ALTER TABLE ONLY public.jobs ALTER COLUMN id SET DEFAULT nextval('public.jobs_id_seq'::regclass);
-
 ALTER TABLE ONLY public.migrations ALTER COLUMN id SET DEFAULT nextval('public.migrations_id_seq'::regclass);
 
 ALTER TABLE ONLY public.search_attribute_definitions ALTER COLUMN id SET DEFAULT nextval('public.search_attribute_definitions_id_seq'::regclass);
@@ -1551,15 +1509,6 @@ ALTER TABLE ONLY public.dw_workflow_turns
 
 ALTER TABLE ONLY public.dw_workflow_turns
     ADD CONSTRAINT dw_workflow_turns_workflow_run_id_open_guard_key UNIQUE (workflow_run_id, open_guard);
-
-ALTER TABLE ONLY public.failed_jobs
-    ADD CONSTRAINT failed_jobs_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY public.failed_jobs
-    ADD CONSTRAINT failed_jobs_uuid_unique UNIQUE (uuid);
-
-ALTER TABLE ONLY public.jobs
-    ADD CONSTRAINT jobs_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.migrations
     ADD CONSTRAINT migrations_pkey PRIMARY KEY (id);
@@ -1798,23 +1747,15 @@ ALTER TABLE ONLY public.workflow_worker_sessions
 ALTER TABLE ONLY public.workflow_worker_sessions
     ADD CONSTRAINT workflow_worker_sessions_pkey PRIMARY KEY (id);
 
-CREATE INDEX activity_attempts_activity_execution_id_index ON public.activity_attempts USING btree (activity_execution_id);
-
 CREATE INDEX activity_attempts_workflow_run_id_index ON public.activity_attempts USING btree (workflow_run_id);
 
 CREATE INDEX activity_attempts_workflow_task_id_index ON public.activity_attempts USING btree (workflow_task_id);
 
 CREATE INDEX activity_exec_prom_metrics_series_idx ON public.activity_executions USING btree (workflow_run_id, queue, activity_type);
 
-CREATE INDEX activity_executions_workflow_run_id_index ON public.activity_executions USING btree (workflow_run_id);
-
 CREATE INDEX child_calls_child_parent ON public.workflow_child_calls USING btree (resolved_child_instance_id, parent_workflow_run_id);
 
 CREATE INDEX child_calls_parent_seq ON public.workflow_child_calls USING btree (parent_workflow_run_id, sequence);
-
-CREATE INDEX child_calls_parent_status ON public.workflow_child_calls USING btree (parent_workflow_run_id, status);
-
-CREATE INDEX jobs_queue_index ON public.jobs USING btree (queue);
 
 CREATE INDEX runtime_credentials_expires_at_index ON public.runtime_credentials USING btree (expires_at);
 
@@ -1824,15 +1765,11 @@ CREATE INDEX runtime_credentials_tenant_index ON public.runtime_credentials USIN
 
 CREATE INDEX runtime_external_payloads_expires_at_index ON public.runtime_external_payloads USING btree (expires_at);
 
-CREATE INDEX runtime_external_payloads_namespace_index ON public.runtime_external_payloads USING btree (namespace);
-
 CREATE INDEX runtime_external_payloads_reclamation_idx ON public.runtime_external_payloads USING btree (retained_at, expires_at, upload_status);
 
 CREATE INDEX runtime_payload_completion_budgets_expires_at_index ON public.runtime_payload_completion_budgets USING btree (expires_at);
 
 CREATE INDEX runtime_payload_completion_budgets_namespace_index ON public.runtime_payload_completion_budgets USING btree (namespace);
-
-CREATE INDEX search_attribute_definitions_namespace_index ON public.search_attribute_definitions USING btree (namespace);
 
 CREATE INDEX wf_durable_stream_items_run_name_offset_idx ON public.workflow_durable_stream_items USING btree (workflow_run_id, stream_name, "offset");
 
@@ -1841,8 +1778,6 @@ CREATE INDEX wf_durable_streams_ns_instance_name_idx ON public.workflow_durable_
 CREATE INDEX wf_durable_streams_ns_status_idx ON public.workflow_durable_streams USING btree (namespace, status);
 
 CREATE INDEX wf_inbound_items_ns_instance_name_position_idx ON public.workflow_inbound_stream_items USING btree (namespace, workflow_instance_id, stream_name, "position");
-
-CREATE INDEX wf_msgs_instance_stream_seq ON public.workflow_messages USING btree (workflow_instance_id, stream_key, sequence);
 
 CREATE INDEX wf_msgs_run_dir_state ON public.workflow_messages USING btree (workflow_run_id, direction, consume_state);
 
@@ -1854,8 +1789,6 @@ CREATE INDEX wf_schedule_history_event_recorded_idx ON public.workflow_schedule_
 
 CREATE INDEX wf_schedule_history_instance_idx ON public.workflow_schedule_history_events USING btree (workflow_instance_id);
 
-CREATE INDEX wf_schedule_history_namespace_idx ON public.workflow_schedule_history_events USING btree (namespace);
-
 CREATE INDEX wf_schedule_history_namespace_schedule_idx ON public.workflow_schedule_history_events USING btree (namespace, schedule_id);
 
 CREATE INDEX wf_schedule_history_occurrence_idx ON public.workflow_schedule_history_events USING btree (workflow_schedule_id, event_type, occurrence_at_utc);
@@ -1864,15 +1797,11 @@ CREATE INDEX wf_schedule_history_run_idx ON public.workflow_schedule_history_eve
 
 CREATE INDEX wf_schedule_history_schedule_idx ON public.workflow_schedule_history_events USING btree (schedule_id);
 
-CREATE INDEX wf_schedule_history_workflow_schedule_idx ON public.workflow_schedule_history_events USING btree (workflow_schedule_id);
-
 CREATE INDEX wf_service_calls_accepted_at_idx ON public.workflow_service_calls USING btree (accepted_at);
 
 CREATE INDEX wf_service_calls_binding_kind_idx ON public.workflow_service_calls USING btree (resolved_binding_kind);
 
 CREATE INDEX wf_service_calls_caller_instance_idx ON public.workflow_service_calls USING btree (caller_workflow_instance_id);
-
-CREATE INDEX wf_service_calls_caller_namespace_idx ON public.workflow_service_calls USING btree (caller_namespace);
 
 CREATE INDEX wf_service_calls_caller_outcome_idx ON public.workflow_service_calls USING btree (caller_namespace, outcome);
 
@@ -1892,8 +1821,6 @@ CREATE INDEX wf_service_calls_linked_update_idx ON public.workflow_service_calls
 
 CREATE INDEX wf_service_calls_mode_idx ON public.workflow_service_calls USING btree (operation_mode);
 
-CREATE INDEX wf_service_calls_namespace_idx ON public.workflow_service_calls USING btree (namespace);
-
 CREATE INDEX wf_service_calls_namespace_outcome_idx ON public.workflow_service_calls USING btree (namespace, outcome);
 
 CREATE INDEX wf_service_calls_namespace_status_idx ON public.workflow_service_calls USING btree (namespace, status);
@@ -1912,15 +1839,11 @@ CREATE INDEX wf_service_calls_service_idx ON public.workflow_service_calls USING
 
 CREATE INDEX wf_service_calls_status_idx ON public.workflow_service_calls USING btree (status);
 
-CREATE INDEX wf_service_calls_target_namespace_idx ON public.workflow_service_calls USING btree (target_namespace);
-
 CREATE INDEX wf_service_calls_target_outcome_idx ON public.workflow_service_calls USING btree (target_namespace, outcome);
 
 CREATE INDEX wf_service_calls_target_status_idx ON public.workflow_service_calls USING btree (target_namespace, status);
 
 CREATE INDEX wf_service_endpoints_name_idx ON public.workflow_service_endpoints USING btree (endpoint_name);
-
-CREATE INDEX wf_service_endpoints_namespace_idx ON public.workflow_service_endpoints USING btree (namespace);
 
 CREATE INDEX wf_service_ops_binding_kind_idx ON public.workflow_service_operations USING btree (handler_binding_kind);
 
@@ -1930,8 +1853,6 @@ CREATE INDEX wf_service_ops_mode_idx ON public.workflow_service_operations USING
 
 CREATE INDEX wf_service_ops_name_idx ON public.workflow_service_operations USING btree (operation_name);
 
-CREATE INDEX wf_service_ops_namespace_idx ON public.workflow_service_operations USING btree (namespace);
-
 CREATE INDEX wf_service_ops_namespace_name_idx ON public.workflow_service_operations USING btree (namespace, operation_name);
 
 CREATE INDEX wf_service_ops_service_idx ON public.workflow_service_operations USING btree (workflow_service_id);
@@ -1939,8 +1860,6 @@ CREATE INDEX wf_service_ops_service_idx ON public.workflow_service_operations US
 CREATE INDEX wf_services_endpoint_idx ON public.workflow_services USING btree (workflow_service_endpoint_id);
 
 CREATE INDEX wf_services_name_idx ON public.workflow_services USING btree (service_name);
-
-CREATE INDEX wf_services_namespace_idx ON public.workflow_services USING btree (namespace);
 
 CREATE INDEX wf_services_namespace_name_idx ON public.workflow_services USING btree (namespace, service_name);
 
@@ -1951,10 +1870,6 @@ CREATE INDEX wfrs_namespace_type_sort_idx ON public.workflow_run_summaries USING
 CREATE INDEX wfrs_prom_metrics_series_idx ON public.workflow_run_summaries USING btree (namespace, queue, workflow_type);
 
 CREATE INDEX workflow_child_calls_parent_workflow_instance_id_index ON public.workflow_child_calls USING btree (parent_workflow_instance_id);
-
-CREATE INDEX workflow_child_calls_parent_workflow_run_id_index ON public.workflow_child_calls USING btree (parent_workflow_run_id);
-
-CREATE INDEX workflow_child_calls_resolved_child_instance_id_index ON public.workflow_child_calls USING btree (resolved_child_instance_id);
 
 CREATE INDEX workflow_child_calls_resolved_child_run_id_index ON public.workflow_child_calls USING btree (resolved_child_run_id);
 
@@ -1978,21 +1893,13 @@ CREATE INDEX workflow_commands_source_index ON public.workflow_commands USING bt
 
 CREATE INDEX workflow_commands_status_index ON public.workflow_commands USING btree (status);
 
-CREATE INDEX workflow_commands_workflow_instance_id_index ON public.workflow_commands USING btree (workflow_instance_id);
-
 CREATE INDEX workflow_commands_workflow_run_id_index ON public.workflow_commands USING btree (workflow_run_id);
 
 CREATE INDEX workflow_durable_stream_items_namespace_index ON public.workflow_durable_stream_items USING btree (namespace);
 
-CREATE INDEX workflow_durable_stream_items_workflow_run_id_index ON public.workflow_durable_stream_items USING btree (workflow_run_id);
-
-CREATE INDEX workflow_durable_streams_namespace_index ON public.workflow_durable_streams USING btree (namespace);
-
 CREATE INDEX workflow_durable_streams_status_index ON public.workflow_durable_streams USING btree (status);
 
 CREATE INDEX workflow_durable_streams_workflow_instance_id_index ON public.workflow_durable_streams USING btree (workflow_instance_id);
-
-CREATE INDEX workflow_durable_streams_workflow_run_id_index ON public.workflow_durable_streams USING btree (workflow_run_id);
 
 CREATE INDEX workflow_failures_failure_category_index ON public.workflow_failures USING btree (failure_category);
 
@@ -2002,8 +1909,6 @@ CREATE INDEX workflow_failures_workflow_run_id_index ON public.workflow_failures
 
 CREATE INDEX workflow_history_events_workflow_command_id_index ON public.workflow_history_events USING btree (workflow_command_id);
 
-CREATE INDEX workflow_history_events_workflow_run_id_index ON public.workflow_history_events USING btree (workflow_run_id);
-
 CREATE INDEX workflow_history_events_workflow_task_id_index ON public.workflow_history_events USING btree (workflow_task_id);
 
 CREATE INDEX workflow_inbound_stream_items_consumed_run_id_index ON public.workflow_inbound_stream_items USING btree (consumed_run_id);
@@ -2011,8 +1916,6 @@ CREATE INDEX workflow_inbound_stream_items_consumed_run_id_index ON public.workf
 CREATE INDEX workflow_inbound_stream_items_consumed_task_id_index ON public.workflow_inbound_stream_items USING btree (consumed_task_id);
 
 CREATE INDEX workflow_inbound_stream_items_delivered_run_id_index ON public.workflow_inbound_stream_items USING btree (delivered_run_id);
-
-CREATE INDEX workflow_inbound_stream_items_namespace_index ON public.workflow_inbound_stream_items USING btree (namespace);
 
 CREATE INDEX workflow_inbound_stream_items_payload_released_at_index ON public.workflow_inbound_stream_items USING btree (payload_released_at);
 
@@ -2023,8 +1926,6 @@ CREATE INDEX workflow_inbound_stream_items_workflow_instance_id_index ON public.
 CREATE INDEX workflow_inbound_streams_cleanup_blocked_run_id_index ON public.workflow_inbound_streams USING btree (cleanup_blocked_run_id);
 
 CREATE INDEX workflow_inbound_streams_cursor_checkpoint_run_id_index ON public.workflow_inbound_streams USING btree (cursor_checkpoint_run_id);
-
-CREATE INDEX workflow_inbound_streams_namespace_index ON public.workflow_inbound_streams USING btree (namespace);
 
 CREATE INDEX workflow_inbound_streams_waiting_run_id_index ON public.workflow_inbound_streams USING btree (waiting_run_id);
 
@@ -2044,8 +1945,6 @@ CREATE INDEX workflow_links_parent_sequence_type_index ON public.workflow_links 
 
 CREATE INDEX workflow_links_parent_workflow_instance_id_index ON public.workflow_links USING btree (parent_workflow_instance_id);
 
-CREATE INDEX workflow_links_parent_workflow_run_id_index ON public.workflow_links USING btree (parent_workflow_run_id);
-
 CREATE INDEX workflow_memos_instance_key ON public.workflow_memos USING btree (workflow_instance_id, key);
 
 CREATE INDEX workflow_messages_channel_index ON public.workflow_messages USING btree (channel);
@@ -2061,14 +1960,6 @@ CREATE INDEX workflow_messages_idempotency_key_index ON public.workflow_messages
 CREATE INDEX workflow_messages_sequence_index ON public.workflow_messages USING btree (sequence);
 
 CREATE INDEX workflow_messages_source_workflow_instance_id_index ON public.workflow_messages USING btree (source_workflow_instance_id);
-
-CREATE INDEX workflow_messages_stream_key_index ON public.workflow_messages USING btree (stream_key);
-
-CREATE INDEX workflow_messages_target_workflow_instance_id_index ON public.workflow_messages USING btree (target_workflow_instance_id);
-
-CREATE INDEX workflow_messages_workflow_instance_id_index ON public.workflow_messages USING btree (workflow_instance_id);
-
-CREATE INDEX workflow_messages_workflow_run_id_index ON public.workflow_messages USING btree (workflow_run_id);
 
 CREATE INDEX workflow_run_lineage_entries_child_call_id_index ON public.workflow_run_lineage_entries USING btree (child_call_id);
 
@@ -2093,10 +1984,6 @@ CREATE INDEX workflow_run_lineage_entries_sequence_index ON public.workflow_run_
 CREATE INDEX workflow_run_lineage_entries_status_bucket_index ON public.workflow_run_lineage_entries USING btree (status_bucket);
 
 CREATE INDEX workflow_run_lineage_entries_status_index ON public.workflow_run_lineage_entries USING btree (status);
-
-CREATE INDEX workflow_run_lineage_entries_workflow_instance_id_index ON public.workflow_run_lineage_entries USING btree (workflow_instance_id);
-
-CREATE INDEX workflow_run_lineage_entries_workflow_run_id_index ON public.workflow_run_lineage_entries USING btree (workflow_run_id);
 
 CREATE INDEX workflow_run_lineage_instance_direction_type_index ON public.workflow_run_lineage_entries USING btree (workflow_instance_id, direction, link_type);
 
@@ -2138,10 +2025,6 @@ CREATE INDEX workflow_run_timeline_entries_timer_id_index ON public.workflow_run
 
 CREATE INDEX workflow_run_timeline_entries_type_index ON public.workflow_run_timeline_entries USING btree (type);
 
-CREATE INDEX workflow_run_timeline_entries_workflow_instance_id_index ON public.workflow_run_timeline_entries USING btree (workflow_instance_id);
-
-CREATE INDEX workflow_run_timeline_entries_workflow_run_id_index ON public.workflow_run_timeline_entries USING btree (workflow_run_id);
-
 CREATE INDEX workflow_run_timeline_instance_kind_recorded_index ON public.workflow_run_timeline_entries USING btree (workflow_instance_id, kind, recorded_at);
 
 CREATE INDEX workflow_run_timeline_run_sequence_index ON public.workflow_run_timeline_entries USING btree (workflow_run_id, sequence);
@@ -2164,13 +2047,7 @@ CREATE INDEX workflow_run_timer_entries_status_index ON public.workflow_run_time
 
 CREATE INDEX workflow_run_timer_entries_timer_kind_index ON public.workflow_run_timer_entries USING btree (timer_kind);
 
-CREATE INDEX workflow_run_timer_entries_workflow_instance_id_index ON public.workflow_run_timer_entries USING btree (workflow_instance_id);
-
-CREATE INDEX workflow_run_timer_entries_workflow_run_id_index ON public.workflow_run_timer_entries USING btree (workflow_run_id);
-
 CREATE INDEX workflow_run_timers_status_fire_at_index ON public.workflow_run_timers USING btree (status, fire_at);
-
-CREATE INDEX workflow_run_timers_workflow_run_id_index ON public.workflow_run_timers USING btree (workflow_run_id);
 
 CREATE INDEX workflow_run_waits_command_id_index ON public.workflow_run_waits USING btree (command_id);
 
@@ -2198,10 +2075,6 @@ CREATE INDEX workflow_run_waits_task_backed_index ON public.workflow_run_waits U
 
 CREATE INDEX workflow_run_waits_task_id_index ON public.workflow_run_waits USING btree (task_id);
 
-CREATE INDEX workflow_run_waits_workflow_instance_id_index ON public.workflow_run_waits USING btree (workflow_instance_id);
-
-CREATE INDEX workflow_run_waits_workflow_run_id_index ON public.workflow_run_waits USING btree (workflow_run_id);
-
 CREATE INDEX workflow_runs_archive_command_id_index ON public.workflow_runs USING btree (archive_command_id);
 
 CREATE INDEX workflow_runs_archived_at_index ON public.workflow_runs USING btree (archived_at);
@@ -2218,8 +2091,6 @@ CREATE INDEX workflow_runs_import_source_index ON public.workflow_runs USING btr
 
 CREATE INDEX workflow_runs_imported_at_index ON public.workflow_runs USING btree (imported_at);
 
-CREATE INDEX workflow_runs_namespace_index ON public.workflow_runs USING btree (namespace);
-
 CREATE INDEX workflow_runs_namespace_status_quota_idx ON public.workflow_runs USING btree (namespace, status);
 
 CREATE INDEX workflow_runs_prom_metrics_queue_idx ON public.workflow_runs USING btree (namespace, queue);
@@ -2228,11 +2099,7 @@ CREATE INDEX workflow_runs_sticky_until_index ON public.workflow_runs USING btre
 
 CREATE INDEX workflow_runs_sticky_worker_id_index ON public.workflow_runs USING btree (sticky_worker_id);
 
-CREATE INDEX workflow_runs_workflow_instance_id_index ON public.workflow_runs USING btree (workflow_instance_id);
-
 CREATE INDEX workflow_schedules_latest_workflow_instance_id_index ON public.workflow_schedules USING btree (latest_workflow_instance_id);
-
-CREATE INDEX workflow_schedules_namespace_index ON public.workflow_schedules USING btree (namespace);
 
 CREATE INDEX workflow_schedules_status_next_fire_at_index ON public.workflow_schedules USING btree (status, next_fire_at);
 
@@ -2245,10 +2112,6 @@ CREATE INDEX workflow_search_attributes_value_float_index ON public.workflow_sea
 CREATE INDEX workflow_search_attributes_value_int_index ON public.workflow_search_attributes USING btree (value_int);
 
 CREATE INDEX workflow_search_attributes_value_keyword_index ON public.workflow_search_attributes USING btree (value_keyword);
-
-CREATE INDEX workflow_search_attributes_workflow_instance_id_index ON public.workflow_search_attributes USING btree (workflow_instance_id);
-
-CREATE INDEX workflow_search_attributes_workflow_run_id_index ON public.workflow_search_attributes USING btree (workflow_run_id);
 
 CREATE INDEX workflow_search_attrs_instance_key_type ON public.workflow_search_attributes USING btree (workflow_instance_id, key, type);
 
@@ -2297,8 +2160,6 @@ CREATE INDEX workflow_update_validation_tasks_compatibility_index ON public.work
 CREATE INDEX workflow_update_validation_tasks_lease_expires_at_index ON public.workflow_update_validation_tasks USING btree (lease_expires_at);
 
 CREATE INDEX workflow_update_validation_tasks_lease_owner_index ON public.workflow_update_validation_tasks USING btree (lease_owner);
-
-CREATE INDEX workflow_update_validation_tasks_namespace_index ON public.workflow_update_validation_tasks USING btree (namespace);
 
 CREATE INDEX workflow_update_validation_tasks_status_index ON public.workflow_update_validation_tasks USING btree (status);
 
@@ -2453,4 +2314,4 @@ ALTER TABLE ONLY public.workflow_messages
 ALTER TABLE ONLY public.workflow_search_attributes
     ADD CONSTRAINT workflow_search_attributes_workflow_run_id_foreign FOREIGN KEY (workflow_run_id) REFERENCES public.workflow_runs(id) ON DELETE CASCADE;
 
-INSERT INTO public.dw_server_schema VALUES ('rust-development', 34);
+INSERT INTO public.dw_server_schema VALUES ('rust-development', 35);

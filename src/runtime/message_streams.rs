@@ -239,7 +239,7 @@ async fn runtime_arguments(codec: Arc<Semaphore>, delivery: crate::codec::Value)
     let values = vec![delivery];
     let arguments = super::queries::encode_arguments(codec.clone(), crate::codec::Value::Array(values.clone())).await?;
     let command = super::queries::encode_arguments(
-        codec.clone(),
+        codec,
         map(vec![
             ("name", crate::codec::Value::String(INTERNAL_SIGNAL.into())),
             ("arguments", crate::codec::Value::Array(values.clone())),
@@ -247,8 +247,7 @@ async fn runtime_arguments(codec: Arc<Semaphore>, delivery: crate::codec::Value)
         ]),
     )
     .await?;
-    let value = super::queries::encode_arguments(codec, values[0].clone()).await?;
-    Ok(PreparedControlArguments { arguments, values, value, command })
+    Ok(PreparedControlArguments { arguments, values, command })
 }
 
 /// `CommandContext::controlPlane`: the context of a delivery with no request.

@@ -445,10 +445,7 @@ fn signal_steps<'e>(events: &[&'e Event], run: &SourceRun, provenance: &Provenan
         if !applied_signals.insert(signal) {
             return Err("mismatched_signal_receipt");
         }
-        if applied_payload.get("value").is_none() {
-            return Err("incomplete_signal_step");
-        }
-        if holds_external(&receipt_payload["arguments"]) || holds_external(&applied_payload["value"]) {
+        if holds_external(&receipt_payload["arguments"]) {
             return Err("external_signal_payload_not_supported");
         }
         steps.insert(*sequence, [*wait, *receipt, *application]);
@@ -604,7 +601,6 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
     let mut markers: BTreeMap<i64, &Event> = BTreeMap::new();
     let mut timers: BTreeMap<i64, Vec<&Event>> = BTreeMap::new();
     let mut signals: Vec<&Event> = Vec::new();
-    let mut cursors: Vec<&Event> = Vec::new();
     let mut updates: Vec<&Event> = Vec::new();
     let mut children: BTreeMap<i64, Vec<&Event>> = BTreeMap::new();
     let mut last_activity: Option<&Event> = None;
@@ -645,9 +641,8 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
                 }
                 updates.push(event);
             }
-            // Message bookkeeping, not a step. A signal's own advance is
-            // copied with its wait.
-            "MessageCursorAdvanced" => cursors.push(event),
+            // Message bookkeeping, not a step.
+            "MessageCursorAdvanced" => {}
             kind if SIGNALS.contains(&kind) => {
                 if started.is_none() {
                     return Err("invalid_step_sequence");
@@ -742,9 +737,6 @@ pub(super) fn plan(run: &SourceRun, events: &[Event], decodes: Decodes) -> Resul
         }
         if let Some([wait, receipt, application]) = signal_events.get(&sequence) {
             let mut whole = vec![*wait, *receipt, *application];
-            // The Server writes the advance directly before the application.
-            // The Go SDK replays a signal wait only with it.
-            whole.extend(cursors.iter().find(|cursor| cursor.sequence + 1 == application.sequence));
             whole.sort_by_key(|event| event.sequence);
             reused.push(Reused::whole("SignalApplied", application, lifecycle(&whole)));
             continue;

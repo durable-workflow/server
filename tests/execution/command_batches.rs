@@ -262,8 +262,7 @@ async fn a_child_continued_into_another_type_resolves_its_parent_like_php() {
     assert!(resumed["task_id"].is_string(), "{resumed}");
 }
 
-// `validateUpdateCommands`: an update completes alongside other commands, and
-// an update task may leave its update for a later task.
+// An update is answered alongside other commands, wherever its answer stands.
 #[tokio::test]
 async fn an_update_completes_alongside_other_commands_like_php() {
     let database = TestDatabase::new().await;
@@ -277,16 +276,7 @@ async fn an_update_completes_alongside_other_commands_like_php() {
     let update = body["update_id"].clone();
 
     let task = poll(&app, "worker", "workflow").await;
-    assert_eq!(task["workflow_update_id"], update, "{task}");
-    // The update task leaves its update open.
-    let (status, body) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    let (status, body) = request(&app, "POST", "/api/workflows/update-batch/signal/finish",
-        json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = poll(&app, "worker", "workflow").await;
-    assert!(task["task_id"].is_string(), "{task}");
+    assert_eq!(applied_update(&task), update, "{task}");
     let (status, body) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":60},
         {"type":"complete_update","update_id":update,"result":envelope(Payload::Long(5))},
         {"type":"start_timer","delay_seconds":120}])).await;

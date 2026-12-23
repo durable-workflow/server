@@ -11,12 +11,12 @@ use tokio::sync::OnceCell;
 
 use super::{Result, refuse, schema_upgrade::{Marker, Previous, VERSION}};
 
-/// The schema of Server 3.59.0 to 3.75.1.
+/// The schema of Server 3.76.0.
 pub(super) const PREVIOUS: Previous = Previous {
-    version: 29,
-    checksum: "f953cdb988f3a84bb47a5ee13e92449b16ab9fb156a09bc55ad476772e31dd291b4711f8b57074abfa43eeb5776b8bd5",
+    version: 34,
+    checksum: "6073232dbe2ff831c53ddccc287c05d916baf792c5ec68988ef3cb11c7d13d7d68e7e83414bc35aadd54329aeb8eaa90",
 };
-const STEP: &str = include_str!("../../migrations/sqlite/0034_from_3.59.sql");
+const STEP: &str = include_str!("../../migrations/sqlite/0035_from_3.76.sql");
 
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
@@ -444,20 +444,25 @@ mod tests {
     }
 
     /// A database that is marked and recorded as the schema before this one.
-    /// It lacks what the step removes. The databases of the released images
-    /// are upgraded in `scripts/ci/schema-upgrade.sh`.
+    /// It lacks what the step removes. `scripts/ci/schema_upgrade.py` upgrades
+    /// the database of a released image.
     async fn previous_database(path: &Path, mode: SqliteJournalMode) {
         let mut connection = SqliteConnection::connect_with(
             &SqliteConnectOptions::new().filename(path).create_if_missing(true).journal_mode(mode),
         ).await.unwrap();
         bootstrap(&mut connection).await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before'); {};
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
+            INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999);
+            CREATE TABLE jobs (id INTEGER PRIMARY KEY);
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=X'{}';",
-            super::super::schema_upgrade::BLOCKED_RUNS.join(";"), PREVIOUS.checksum, version=PREVIOUS.version)))
+            PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection.close().await.unwrap();
     }
+
+    /// What the step keeps: a namespace and, in the cache, all but the records of offered tasks.
+    const KEPT: &str = "SELECT description FROM workflow_namespaces WHERE name='kept' UNION ALL SELECT \"key\" FROM dw_query_cache";
 
     async fn reason<T>(result: Result<T>) -> &'static str {
         match result {
@@ -481,6 +486,31 @@ mod tests {
         runtime.close().await;
     }
 
+    /// Each index costs time with every write, and the planner can choose the
+    /// shorter one, which reads far more rows (Server #2167).
+    #[tokio::test]
+    async fn no_index_has_only_the_first_columns_of_another() {
+        let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().in_memory(true)).await.unwrap();
+        bootstrap(&mut connection).await.unwrap();
+        let indexes: Vec<(String, String, bool, bool, String)> = sqlx::query_as(
+            "SELECT t.name,l.name,l.\"unique\",l.partial,(SELECT group_concat(COALESCE(name,'?'),',') FROM (SELECT name FROM pragma_index_info(l.name) ORDER BY seqno)) \
+             FROM sqlite_schema t JOIN pragma_index_list(t.name) l WHERE t.type='table'",
+        ).fetch_all(&mut connection).await.unwrap();
+        assert!(indexes.len() > 200, "{}", indexes.len());
+        for (table, index, unique, partial, columns) in &indexes {
+            if *unique || *partial {
+                continue;
+            }
+            for (other_table, other, _, partial, longer) in &indexes {
+                assert!(
+                    table != other_table || index == other || *partial || !format!("{longer},").starts_with(&format!("{columns},")),
+                    "{table}: {other} ({longer}) does everything that {index} ({columns}) does"
+                );
+            }
+        }
+        connection.close().await.unwrap();
+    }
+
     /// Three Servers start at once on the schema before this one: one upgrades
     /// it, the others wait.
     #[tokio::test]
@@ -493,8 +523,7 @@ mod tests {
             let (one, two, three) = tokio::join!(open(), open(), open());
             for runtime in [one, two, three] {
                 let runtime = runtime.unwrap();
-                let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
-                assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(runtime.sqlite_pool()).await.unwrap(), expected);
+                assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(runtime.sqlite_pool()).await.unwrap(), ["from before", "kept"]);
                 runtime.close().await;
             }
         }
@@ -517,7 +546,7 @@ mod tests {
             ("ALTER TABLE workflow_namespaces ADD COLUMN unexpected TEXT", "native_schema_catalog_mismatch"),
             ("UPDATE _sqlx_migrations SET checksum=X'00'", "native_migration_history_mismatch"),
             ("UPDATE dw_server_schema SET version=99", "native_schema_newer_than_binary"),
-            ("UPDATE dw_server_schema SET version=28", "native_schema_too_old"),
+            ("UPDATE dw_server_schema SET version=29", "native_schema_too_old"),
             ("UPDATE dw_server_schema SET engine='php'", "unsupported_rust_schema"),
         ] {
             let path = directory.path().join(format!("refused-{}.sqlite", ulid::Ulid::new()));
@@ -592,8 +621,7 @@ mod tests {
         assert_eq!(report["status"], "upgraded");
         assert_eq!(journal_and_bytes(&upgraded).await.0, "delete");
         let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&upgraded)).await.unwrap();
-        let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
-        assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut connection).await.unwrap(), expected);
+        assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(&mut connection).await.unwrap(), ["from before", "kept"]);
         connection.close().await.unwrap();
     }
 }

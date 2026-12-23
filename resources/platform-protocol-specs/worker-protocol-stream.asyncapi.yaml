@@ -112,16 +112,6 @@ x-durable-workflow-typed-search-attributes-contract:
     explicit_completion_without_capability: { status: 409, reason: workflow_metadata_capability_not_advertised, recorded: false }
     typed_history_routing: requires_active_lease_owner_registration_capability
     legacy_untyped_history_routing: capability_not_required
-x-durable-workflow-condition-wait-occurrence-identity-contract:
-  minimum_protocol_version: "1.17"
-  command_field: commands[].condition_wait_occurrence_id
-  authoring_below_minimum: { status: 409, reason: condition_wait_occurrence_identity_unavailable, recorded: false }
-  history_field: condition_wait_occurrence_id
-  history_events: [ConditionWaitOpened, ConditionWaitSatisfied, ConditionWaitTimedOut, TimerScheduled, TimerFired, TimerCancelled]
-  history_routing:
-    history_with_occurrence_identity: requires_minimum_worker_protocol_version
-    history_without_occurrence_identity: compatible_older_workers_allowed
-    applies_to: [cold_replay, cached_poll, redelivery]
 x-durable-workflow-object-families:
   - name: worker_poll_stream
     owner_repo: durable-workflow/server

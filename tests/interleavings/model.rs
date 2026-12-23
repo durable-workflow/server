@@ -30,16 +30,11 @@ const TERMINAL_EVENTS: [&str; 6] =
 
 /// The resume context fields the worker protocol puts on every leased
 /// workflow task, null when they do not apply.
-pub(crate) const RESUME_FIELDS: [&str; 21] = [
+pub(crate) const RESUME_FIELDS: [&str; 16] = [
     "workflow_wait_kind",
     "open_wait_id",
     "resume_source_kind",
     "resume_source_id",
-    "workflow_update_id",
-    "workflow_signal_id",
-    "signal_name",
-    "signal_wait_id",
-    "signal_arguments",
     "workflow_command_id",
     "activity_execution_id",
     "activity_attempt_id",
@@ -172,23 +167,19 @@ impl Turn {
     pub(crate) fn next_sequence(&self) -> i64 {
         self.history
             .iter()
-            .filter(|event| !matches!(event["event_type"].as_str(), Some("StartAccepted" | "WorkflowStarted")))
+            // An update names the step before which it is seen and takes none.
+            .filter(|event| !matches!(event["event_type"].as_str(), Some("StartAccepted" | "WorkflowStarted" | "UpdateApplied" | "UpdateCompleted")))
             .filter_map(|event| event["payload"]["sequence"].as_i64())
             .max()
             .unwrap_or(0)
             + 1
     }
-    /// First argument of each signal of this name delivered to workflow code:
-    /// applied in history, or the one this task delivers.
+    /// First argument of each applied signal of this name.
     pub(crate) fn delivered(&self, name: &str) -> Vec<String> {
         let applied: BTreeSet<&str> = self.of("SignalApplied").filter_map(|event| event["payload"]["signal_id"].as_str()).collect();
-        let current = self.task["workflow_signal_id"].as_str();
         self.of("SignalReceived")
             .filter(|event| event["payload"]["signal_name"] == name)
-            .filter(|event| {
-                let id = event["payload"]["signal_id"].as_str();
-                id.is_some_and(|id| applied.contains(id)) || (id.is_some() && id == current)
-            })
+            .filter(|event| event["payload"]["signal_id"].as_str().is_some_and(|id| applied.contains(id)))
             .map(|event| match harness::decode(&event["payload"]["arguments"]) {
                 Some(Payload::Array(values)) => match values.first() {
                     Some(Payload::String(text)) => text.clone(),
@@ -198,32 +189,26 @@ impl Turn {
             })
             .collect()
     }
-    /// The accepted update this task delivers.
-    pub(crate) fn update(&self) -> Option<(String, i64)> {
-        let id = self.task["workflow_update_id"].as_str()?;
-        let accepted = self.of("UpdateAccepted").find(|event| event["payload"]["update_id"] == id)?;
-        let value = match harness::decode(&accepted["payload"]["arguments"]) {
-            Some(Payload::Array(values)) => match values.first() {
-                Some(Payload::Long(n)) => *n,
-                _ => 0,
-            },
-            _ => 0,
-        };
-        Some((id.to_owned(), value))
+    /// The answers to the applied updates that have none yet: each update's
+    /// number and one more, so that no caller can get another's answer.
+    fn answers(&self) -> Vec<Value> {
+        let answered: BTreeSet<&str> = self.of("UpdateCompleted").filter_map(|event| event["payload"]["update_id"].as_str()).collect();
+        self.of("UpdateApplied")
+            .filter(|event| event["payload"]["update_id"].as_str().is_some_and(|id| !answered.contains(id)))
+            .map(|event| json!({"type": "complete_update", "update_id": event["payload"]["update_id"],
+                "result": envelope(Payload::Long(update_number(event) + 1))}))
+            .collect()
     }
-    /// Accepted updates that are still open, other than the one this task delivers.
-    pub(crate) fn open_updates(&self) -> usize {
-        let closed: BTreeSet<&str> = self
-            .history
-            .iter()
-            .filter(|event| matches!(event["event_type"].as_str(), Some("UpdateCompleted" | "UpdateFailed" | "UpdateRejected")))
-            .filter_map(|event| event["payload"]["update_id"].as_str())
-            .collect();
-        let current = self.task["workflow_update_id"].as_str();
-        self.of("UpdateAccepted")
-            .filter_map(|event| event["payload"]["update_id"].as_str())
-            .filter(|id| !closed.contains(id) && Some(*id) != current)
-            .count()
+}
+
+/// The number that a caller sent with an update, from its `UpdateApplied`.
+fn update_number(event: &Value) -> i64 {
+    match harness::decode(&event["payload"]["arguments"]) {
+        Some(Payload::Array(values)) => match values.first() {
+            Some(Payload::Long(number)) => *number,
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 
@@ -423,8 +408,6 @@ pub(crate) struct World {
     /// Whether the run has a bound command contract: the worker registered
     /// before the start, or a turn completed.
     bound: bool,
-    /// Signals a leased task delivered.
-    delivered_signals: BTreeSet<String>,
     receipts: Vec<Receipt>,
     pub(crate) trace: Vec<Action>,
     /// Invariant checks run; off while a branch replays a prefix that an
@@ -466,7 +449,6 @@ impl World {
             sources: BTreeMap::new(),
             turned: false,
             bound: false,
-            delivered_signals: BTreeSet::new(),
             receipts: Vec::new(),
             trace: Vec::new(),
             checking: true,
@@ -773,7 +755,55 @@ impl World {
             ));
         }
         self.check_time_limit()?;
+        self.check_conditions()?;
+        self.check_messages()?;
         self.check_waiting().await
+    }
+
+    /// A condition wait opens once and ends once, and a race has one winner.
+    /// The end that a worker names keeps the history and the time it had.
+    fn check_conditions(&self) -> Check {
+        let of = |kind: &'static str| self.history.iter().filter(move |event| event["event_type"] == kind);
+        let mut opened = BTreeSet::new();
+        for wait in of("ConditionWaitOpened") {
+            if !opened.insert(wait["payload"]["condition_key"].to_string()) {
+                return Err(fail("condition-opens-once", format!("a wait opened again: {}", short(wait, 400))));
+            }
+            let id = &wait["payload"]["condition_wait_id"];
+            let ends: Vec<_> = self.history.iter().filter(|event| event["payload"]["condition_wait_id"] == *id
+                && matches!(event["event_type"].as_str(), Some("ConditionWaitSatisfied" | "ConditionWaitCancelled" | "TimerFired"))).collect();
+            if ends.len() > 1 {
+                return Err(fail("condition-ends-once", format!("a wait ended {} times: {}", ends.len(), short(&json!(ends), 900))));
+            }
+        }
+        for end in of("ConditionWaitSatisfied") {
+            let at = |value: &Value| value.as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+            let (Some(seen), Some(resolved)) = (end["payload"]["history_sequence"].as_i64(), at(&end["payload"]["resolved_at"])) else {
+                return Err(fail("condition-end-replays", format!("an end without the history or the time it was decided with: {}", short(end, 400))));
+            };
+            let last = self.history.iter().find(|event| event["sequence"] == seen);
+            if last.is_none_or(|last| at(&last["timestamp"]).is_none_or(|last| last > resolved)) || end["sequence"].as_i64() <= Some(seen) {
+                return Err(fail("condition-end-replays", format!("an end decided at {resolved} with the history up to {seen}: {}", short(end, 400))));
+            }
+        }
+        let mut races = BTreeSet::new();
+        for won in of("SelectionResolved") {
+            if !races.insert(won["payload"]["selection_group_id"].to_string()) {
+                return Err(fail("one-winner", format!("a race has two winners: {}", short(won, 400))));
+            }
+        }
+        Ok(())
+    }
+
+    /// A worker that names an open condition may only be refused when the wait
+    /// ended after the history it was given.
+    fn check_condition_refusal(&self, snapshot: i64, answer: &Value) -> Check {
+        let overtaken = self.history.iter().any(|event| event["sequence"].as_i64() > Some(snapshot)
+            && matches!(event["event_type"].as_str(), Some("SelectionResolved" | "TimerFired" | "CooperativeCancellationDelivered")));
+        if answer["reason"] == "condition_wait_not_open" || answer["reason"] == "condition_wait_ended" && !overtaken {
+            return Err(fail("condition-ends-when-true", format!("the Server refuses the end of a condition: {}", short(answer, 400))));
+        }
+        Ok(())
     }
 
     /// A time limit comes after an input that arrived before it, and before
@@ -869,7 +899,7 @@ impl World {
             .filter(|e| e["event_type"] == "SignalReceived")
             .filter(|e| e["payload"]["signal_name"].as_str().is_some_and(|name| declared.iter().any(|d| d == name)))
             .filter_map(|e| e["payload"]["signal_id"].as_str())
-            .filter(|id| !applied.contains(id) && !self.delivered_signals.contains(*id))
+            .filter(|id| !applied.contains(id))
             .map(str::to_owned)
             .collect()
     }
@@ -1266,10 +1296,10 @@ impl World {
         if let Some(page) = task["next_history_page_token"].as_str() {
             history.extend(self.history_pages(&task, page.to_owned()).await?);
         }
-        if let Some(signal) = task["workflow_signal_id"].as_str() {
-            self.delivered_signals.insert(signal.to_owned());
+        if self.checking {
+            self.check_arrivals(&history)?;
         }
-        if task["cancellation_request"].is_object() && !task["workflow_update_id"].is_string() {
+        if task["cancellation_request"].is_object() {
             self.updates_held = true;
         }
         let named = [task["resume_source_kind"].clone(), task["resume_source_id"].clone()];
@@ -1286,9 +1316,80 @@ impl World {
         Ok(true)
     }
 
+    /// The history that a task is handed out with applies every message that
+    /// arrived before, in the order in which they arrived (Server #2166). Three
+    /// stay for a later task: a signal nothing takes, an update that this worker
+    /// has no handler for, and what came after a time limit that waits.
+    fn check_arrivals(&self, history: &[Value]) -> Check {
+        if skipped("arrivals") {
+            return Ok(());
+        }
+        let at = |value: &Value| value.as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let of = |kind: &'static str| history.iter().filter(move |event| event["event_type"] == kind);
+        let message = |event: &Value| event["payload"][if event["payload"]["signal_id"].is_string() { "signal_id" } else { "update_id" }].clone();
+        let applied: Vec<Value> = history.iter().filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).map(message).collect();
+        let answered: Vec<Value> = of("UpdateCompleted").map(message).collect();
+        let ended: Vec<&Value> = of("TimerFired").chain(of("TimerCancelled")).map(|event| &event["payload"]["timer_id"]).collect();
+        let limits: Vec<_> = of("TimerScheduled").filter(|event| !ended.contains(&&event["payload"]["timer_id"]))
+            .filter_map(|event| at(&event["payload"]["fire_at"])).collect();
+        let declares = |member: &str, name: &Value| self.declaration.is_some_and(|index|
+            self.scenario.declarations[index as usize].1[member].as_array().is_some_and(|names| names.contains(name)));
+        let mut arrived = Vec::new();
+        for event in history.iter().filter(|event| matches!(event["event_type"].as_str(), Some("SignalReceived" | "UpdateAccepted"))) {
+            let id = message(event);
+            if applied.contains(&id) {
+                arrived.push(id);
+                continue;
+            }
+            let signal = event["event_type"] == "SignalReceived";
+            if at(&event["recorded_at"]).is_some_and(|time| limits.iter().any(|limit| *limit <= time)) {
+                break;
+            }
+            if signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {
+                continue;
+            }
+            if !signal && !declares("updates", &event["payload"]["update_name"]) {
+                break;
+            }
+            return Err(fail("arrivals", format!("a task was handed out without applying {}", short(event, 300))));
+        }
+        // What one hand-out applied is the end of the history.
+        let last: Vec<&Value> = history.iter().rev().take_while(|event| !matches!(event["event_type"].as_str(),
+            Some("SignalReceived" | "UpdateAccepted"))).filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).collect();
+        let places: Vec<_> = last.iter().rev().map(|event| arrived.iter().position(|id| *id == message(event))).collect();
+        if !places.is_sorted() {
+            return Err(fail("arrivals", format!("messages were applied in another order than they arrived: {}", short(&json!(last), 900))));
+        }
+        Ok(())
+    }
+
+    /// Each message is applied once, and each caller gets one answer, its own.
+    fn check_messages(&self) -> Check {
+        let of = |kind: &'static str| self.history.iter().filter(move |event| event["event_type"] == kind);
+        for (kind, id) in [("SignalApplied", "signal_id"), ("UpdateApplied", "update_id"), ("UpdateCompleted", "update_id")] {
+            let mut seen = BTreeSet::new();
+            for event in of(kind) {
+                if !seen.insert(event["payload"][id].to_string()) {
+                    return Err(fail("message-once", format!("a second {kind}: {}", short(event, 300))));
+                }
+            }
+        }
+        for answer in of("UpdateCompleted").filter(|event| event["payload"]["result"].is_object()) {
+            let applied = of("UpdateApplied").find(|event| event["payload"]["update_id"] == answer["payload"]["update_id"]);
+            let Some(applied) = applied else {
+                return Err(fail("message-once", format!("an answer to an update that no task applied: {}", short(answer, 300))));
+            };
+            if harness::decode(&answer["payload"]["result"]) != Some(Payload::Long(update_number(applied) + 1)) {
+                return Err(fail("message-once", format!("an update got another one's answer: {}", short(answer, 300))));
+            }
+        }
+        Ok(())
+    }
+
     /// The task names what woke it. One leased `again` that never named a
     /// source is the run's first, repaired after a later task took its turn:
-    /// what arrived since then has tasks of its own, right behind it.
+    /// what arrived since then has tasks of its own, right behind it. A task
+    /// that applies messages may name no source.
     fn check_resume(&self, turn: &Turn, again: bool) -> Check {
         if skipped("resume-context") {
             return Ok(());
@@ -1298,20 +1399,14 @@ impl World {
         if !missing.is_empty() {
             return Err(fail("resume-context", format!("leased workflow task lacks resume fields {missing:?}")));
         }
-        // Wake sources: what arrived since the last finished turn's
-        // snapshot, and any signal or update not applied yet, however
-        // early it arrived.
-        let applied = |kind: &str, field: &str, id: &Value| {
-            turn.history.iter().any(|event| event["event_type"] == kind && event["payload"][field] == *id)
-        };
+        // Wake sources: what was recorded since the last finished turn's
+        // snapshot.
+        let since = |event: &&Value| event["sequence"].as_i64().unwrap_or(0) > self.seen_through;
+        let applies = turn.history.iter().filter(since).any(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied")));
         let wakes: Vec<(&str, &str, &Value)> = turn
             .history
             .iter()
-            .filter(|event| {
-                event["sequence"].as_i64().unwrap_or(0) > self.seen_through
-                    || (event["event_type"] == "SignalReceived" && !applied("SignalApplied", "signal_id", &event["payload"]["signal_id"]))
-                    || (event["event_type"] == "UpdateAccepted" && !applied("UpdateApplied", "update_id", &event["payload"]["update_id"]))
-            })
+            .filter(since)
             .filter_map(|event| {
                 let payload = &event["payload"];
                 let (kind, id) = match event["event_type"].as_str()? {
@@ -1319,8 +1414,6 @@ impl World {
                         ("activity_execution", payload["activity_execution_id"].as_str()?)
                     }
                     "TimerFired" => ("timer", payload["timer_id"].as_str()?),
-                    "SignalReceived" => ("workflow_signal", payload["signal_id"].as_str()?),
-                    "UpdateAccepted" => ("workflow_update", payload["update_id"].as_str()?),
                     "ActivityCancellationAcknowledged" => ("activity_cancellation_acknowledged", ""),
                     _ => return None,
                 };
@@ -1328,15 +1421,10 @@ impl World {
             })
             .collect();
         let kind = task["resume_source_kind"].as_str();
-        // An accepted update's task names the update in
-        // `workflow_update_id` only (tests/execution/workflow_repair.rs).
-        let source = match task["resume_source_kind"].as_str() {
-            Some("workflow_update") => task["workflow_update_id"].as_str(),
-            _ => task["resume_source_id"].as_str(),
-        };
+        let source = task["resume_source_id"].as_str();
         let Some(kind) = kind else {
             // The first task resumes nothing; later ones resume what arrived.
-            if self.turned && !again && !wakes.is_empty() {
+            if self.turned && !again && !applies && !wakes.is_empty() {
                 let named: Vec<String> = wakes.iter().map(|(_, _, e)| format!("{} {}", e["sequence"], e["event_type"])).collect();
                 return Err(fail(
                     "resume-context",
@@ -1370,10 +1458,6 @@ impl World {
                 ("workflow_event_type", event["event_type"].clone()),
             ],
             "timer" => vec![("timer_id", payload["timer_id"].clone())],
-            "workflow_signal" => {
-                vec![("workflow_signal_id", payload["signal_id"].clone()), ("signal_name", payload["signal_name"].clone())]
-            }
-            "workflow_update" => vec![("workflow_update_id", payload["update_id"].clone())],
             _ => Vec::new(),
         };
         for (field, value) in expect {
@@ -1435,7 +1519,11 @@ impl World {
                 }
                 Ok(())
             }
-            Step::Complete(commands) => {
+            Step::Complete(steps) => {
+                // The worker answers the updates that this task applied, and
+                // the workflow goes on in the same turn.
+                let mut commands = turn.answers();
+                commands.extend(steps);
                 let (route, body) = if commands.is_empty() {
                     let mut body = fence;
                     body["failure"] = json!({"message": "turn ends without a new command", "type": WAITING});
@@ -1453,6 +1541,13 @@ impl World {
                     // Nothing was recorded, for example because the lease had
                     // ended: what woke this turn wakes the next one again.
                     self.turn = None;
+                }
+                if status == StatusCode::CONFLICT && self.checking {
+                    self.observe().await?;
+                    self.check_condition_refusal(snapshot, &answer)?;
+                    if matches!(answer["reason"].as_str(), Some("invalid_commands" | "update_not_answered")) {
+                        return Err(fail("turn-accepted", format!("{route} -> 409: {}", short(&answer, 400))));
+                    }
                 }
                 if status == StatusCode::UNPROCESSABLE_ENTITY {
                     return Err(fail("turn-accepted", format!("{route} -> 422: {}", short(&answer, 400))));
@@ -1478,8 +1573,6 @@ impl World {
         let field = match kind {
             "activity_execution" => "activity_execution_id",
             "timer" => "timer_id",
-            "workflow_signal" => "signal_id",
-            "workflow_update" => "update_id",
             _ => return false,
         };
         source.is_some() && turn.history.iter().any(|event| event["payload"][field].as_str() == source)
@@ -1599,9 +1692,6 @@ impl World {
         }
         if status != StatusCode::OK || answer["recorded"] != true {
             return Err(fail("replay-blocks", format!("fail -> {status}: {}", short(&answer, 400))));
-        }
-        if let Some(signal) = turn.task["workflow_signal_id"].as_str() {
-            self.delivered_signals.remove(signal);
         }
         // The same task is offered again, unless another turn is open already.
         let open = self.open_workflow_tasks().await;

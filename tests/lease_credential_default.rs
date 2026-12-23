@@ -67,7 +67,8 @@ async fn every_worker_proves_its_registration_by_default() {
     // An SDK that never sends the token hears so at once, not at its first task.
     for (runtime, version, expected) in [
         ("python", "2.41.0", StatusCode::CONFLICT),
-        ("python", "2.42.0", StatusCode::CREATED),
+        ("python", "2.63.0", StatusCode::CONFLICT),
+        ("python", "2.64.0", StatusCode::CREATED),
         ("php", "3.48.1", StatusCode::CONFLICT),
         ("rust", "5.10.0", StatusCode::CONFLICT),
     ] {

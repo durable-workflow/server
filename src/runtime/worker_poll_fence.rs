@@ -255,17 +255,19 @@ store_methods! {
         Ok(if row.is_some() { refusal } else { NOT_REGISTERED })
     }
 
-    /// Whether a lease owner's registration is fresh, read in the caller's
-    /// transaction ([`owner_fresh`]).
+    /// Whether a workflow task's lease owner has a fresh registration that is
+    /// not [`outdated`](super::worker_admission::outdated), read in the
+    /// caller's transaction ([`owner_fresh`]).
     pub(super) async fn lease_owner_fresh(
         tx: &mut super::transaction::Transaction<'_, DB>,
         namespace: &str,
         owner: &str,
         stale_after_seconds: i64,
     ) -> Result<bool> {
-        let row = Self::query("SELECT status,last_heartbeat_at FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+        let row = Self::query("SELECT status,last_heartbeat_at,sdk_version FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
             .bind(namespace).bind(owner).fetch_optional(&mut **tx).await?;
-        owner_fresh::<DB>(row.as_ref(), stale_after_seconds)
+        Ok(owner_fresh::<DB>(row.as_ref(), stale_after_seconds)?
+            && !row.as_ref().map_or(Ok(false), super::worker_admission::outdated::<DB>)?)
     }
 
     /// Why a lease owner's registration can't act, or None when it is fresh.

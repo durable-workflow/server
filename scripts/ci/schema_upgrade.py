@@ -40,8 +40,8 @@ import urllib.error
 import urllib.request
 
 REGISTRY = "ghcr.io/durable-workflow/server"
-PREVIOUS = "3.75.1"
-PREVIOUS_IMAGE = f"{REGISTRY}@sha256:68756ec6fafd8862959c090103cca79048be7fd4c9bf9a2f438069121acd170f"
+PREVIOUS = "3.76.0"
+PREVIOUS_IMAGE = f"{REGISTRY}@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3"
 DATABASES = {
     "mysql": "mirror.gcr.io/library/mysql:8.0",
     "mariadb": "mirror.gcr.io/library/mariadb:10.11",
@@ -56,6 +56,7 @@ KEY = "base64:" + base64.b64encode(secrets.token_bytes(32)).decode()
 EMPTY = {"codec": "avro", "blob": "wwHioz3/VYAiNwwA"}
 NULL = {"codec": "avro", "blob": "wwHioz3/VYAiNwA="}
 FILE = "/app/database/database.sqlite"
+INDEXES = "SELECT COUNT(DISTINCT TABLE_NAME,INDEX_NAME) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE()"
 
 
 def run(*command, check=True, **options):
@@ -167,11 +168,11 @@ class Database:
         else:
             self.inside(*self.client(name), stdin=dump)
 
-    def flags(self, name=None, administrator=True):
+    def flags(self, name=None):
         name = name or self.name
         if self.kind == "sqlite":
             return [*self.volume(name), "-eDB_CONNECTION=sqlite", f"-eDB_DATABASE={FILE}"]
-        port, user = (5432, "postgres") if self.kind == "pgsql" else (3306, "root" if administrator else "owner")
+        port, user = (5432, "postgres") if self.kind == "pgsql" else (3306, "owner")
         return [f"-eDB_CONNECTION={'pgsql' if self.kind == 'pgsql' else 'mysql'}", "-eDB_HOST=db", f"-eDB_PORT={port}",
                 f"-eDB_DATABASE={name}", f"-eDB_USERNAME={user}", f"-eDB_PASSWORD={PASSWORD}"]
 
@@ -182,9 +183,6 @@ class Release:
     def __init__(self, version):
         self.version = version
         self.container = f"{SCOPE}-{'previous' if version == PREVIOUS else 'server'}"
-        # 3.75.1 creates triggers on MySQL and MariaDB, which only an
-        # administrator may do with binary logging. This build needs none.
-        self.administrator = version == PREVIOUS
         self.flags = ["-eDW_AUTH_DRIVER=token", f"-eDW_AUTH_TOKEN={TOKEN}", f"-eDW_SERVER_KEY={KEY}", "-eDW_RUST_EXPERIMENTAL=1"]
         self.image = PREVIOUS_IMAGE
         if version != PREVIOUS:
@@ -194,11 +192,11 @@ class Release:
                            "--entrypoint=/usr/local/bin/server-under-test"]
 
     def command(self, database, *command, name=None, check=True):
-        return docker("run", "--rm", "--network", SCOPE, *database.flags(name, self.administrator), *self.flags, self.image, *command, check=check)
+        return docker("run", "--rm", "--network", SCOPE, *database.flags(name), *self.flags, self.image, *command, check=check)
 
     def start(self, database):
         docker("run", "-d", "--name", self.container, "--network", SCOPE, "-p", "127.0.0.1:0:8080",
-               *database.flags(administrator=self.administrator), *self.flags, self.image)
+               *database.flags(), *self.flags, self.image)
         port = docker("port", self.container, "8080/tcp").stdout.decode().split(":")[-1].strip()
         api = Api(f"http://127.0.0.1:{port}")
         until(f"{self.version} is ready", lambda: self.alive() and api.ready())
@@ -334,21 +332,22 @@ def finish(api):
 
 def kill_upgrade(database, build):
     """Kills a start while its upgrade waits for a table that somebody reads."""
+    before = int(database.rows(INDEXES)[0][0])
     reader = subprocess.Popen(["docker", "exec", "-e", f"MYSQL_PWD={PASSWORD}", database.container, *database.client(database.name),
-                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_run_summaries; DO SLEEP(4)"], stdout=subprocess.DEVNULL)
+                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_runs; DO SLEEP(4)"], stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     name = f"{SCOPE}-killed"
-    docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(administrator=False), *build.flags, build.image)
-    waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'DROP TRIGGER%'"
+    docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(), *build.flags, build.image)
+    waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE workflow_runs %'"
     until("the upgrade waits among its statements", lambda: database.rows(waiting) == [["1"]], 4)
     docker("kill", "--signal=KILL", name)
     code = docker("inspect", "--format={{.State.ExitCode}}", name).stdout.strip()
     docker("rm", "-f", name)
     reader.wait()
     marker = database.rows("SELECT engine FROM dw_server_schema")
-    left = int(database.rows("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()")[0][0])
-    if code != b"137" or marker != [["rust-upgrading"]] or not 0 < left < 27:
-        sys.exit(f"the kill didn't interrupt the upgrade: exit {code}, marker {marker}, {left} triggers left")
+    left = int(database.rows(INDEXES)[0][0])
+    if code != b"137" or marker != [["rust-upgrading"]] or not 0 < before - left < 43:
+        sys.exit(f"the kill didn't interrupt the upgrade: exit {code}, marker {marker}, {before} indexes before, {left} left")
     return left
 
 
@@ -361,7 +360,7 @@ def upgrade(database):
     if database.kind == "sqlite":
         previous.stop()
     if database.kind in ("mysql", "mariadb"):
-        report["triggers_left_at_the_kill"] = kill_upgrade(database, build)
+        report["indexes_left_at_the_kill"] = kill_upgrade(database, build)
     started = time.monotonic()
     api = build.start(database)
     report["ready_after_seconds"] = round(time.monotonic() - started, 1)
@@ -379,7 +378,6 @@ def upgrade(database):
         database.name = "durable_workflow"
         build.command(database, "schema-check", name="restored")
     api = build.start(database)
-    until("every open run has its summary", lambda: database.rows("SELECT COUNT(*) FROM dw_run_summary_outbox") == [["0"]])
     summaries = database.rows("SELECT COUNT(*) FROM workflow_runs r JOIN workflow_run_summaries s ON s.id=r.id")
     if summaries != [["6"]]:
         sys.exit(f"summaries for {summaries} of 6 runs")

@@ -6,13 +6,9 @@ use std::error::Error;
 const BACKUP: &str = "Restore a backup from before the change, or start with an empty database.";
 
 /// Each reason for which opening the storage can refuse a start.
-const TEXTS: [(&str, &str); 16] = [
+const TEXTS: [(&str, &str); 15] = [
     ("database_not_empty",
      "The database already holds tables or other objects that this Server didn't create. Use an empty database."),
-    ("database_of_php_server",
-     "This is the database of the PHP Server. This version can't take it over, but 3.75.1 can: stop every Server, make a backup, \
-      and run upgrade-fingerprint and upgrade-takeover with the image durableworkflow/server:3.75.1, as the upgrade guide for the \
-      PHP Server shows. Then start this version."),
     ("invalid_development_configuration",
      "DB_DATABASE has to be the path of the SQLite file, without '?' or ':'."),
     ("native_initialization_busy",
@@ -30,15 +26,15 @@ const TEXTS: [(&str, &str); 16] = [
      "This database has no tables of the Server yet. Start the Server once, or run the command schema-bootstrap. \
       Also check that DB_CONNECTION and DB_DATABASE name the right database."),
     ("native_schema_too_old",
-     "This database belongs to Server 3.58 or older, and this version upgrades only from 3.59 on. Stop every Server, make a backup, and run \
-      the command schema-upgrade with the image durableworkflow/server:3.75.1. Then start this version."),
+     "This database is older than Server 3.76.0. Stop every Server, make a backup, and start the image durableworkflow/server:3.76.0 once. \
+      It upgrades the database, or says what has to come first. Then start this version."),
     ("native_schema_upgrade_incomplete",
      "An upgrade of this database was interrupted. Start the Server again. It goes on where it stopped."),
     ("native_schema_upgrade_required",
      "This database belongs to an earlier Server version. Start this version of the Server once, and it upgrades the database."),
     ("native_schema_upgrade_rights_required",
-     "This database user may not remove the triggers that 3.75.1 and older kept in the database. Nothing has changed. Give the user the rights \
-      TRIGGER and DROP on this database, and start again."),
+     "This database user may not change the tables. Nothing has changed. Give the user the rights ALTER, INDEX and DROP on this database, \
+      and start again."),
     ("postgres_public_schema_required",
      "The PostgreSQL user works in another schema than 'public'. Set its search_path to public, or use a user that has the default one."),
     ("unsupported_rust_schema",

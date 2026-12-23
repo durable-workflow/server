@@ -422,7 +422,6 @@ where
         }
         // A validator replays the run and needs its recorded policies.
         let mut connection = self.pool.acquire().await?;
-        let mut missing_condition_clock = false;
         let mut missing_replay_support = false;
         for row in &rows {
             let worker = self.registration(row)?;
@@ -430,22 +429,15 @@ where
                 && request.matches(&worker)
                 && Self::group_policies_supported(&mut *connection, row, request.run_id).await?
             {
-                if Self::condition_resolution_clock_supported(&mut *connection, row, request.run_id).await? {
-                    if self.validation_replay_mode(&mut *connection, row, request.run_id, true).await?.is_some() {
-                        return Ok(None);
-                    }
-                    missing_replay_support = true;
+                if self.validation_replay_mode(&mut *connection, row, request.run_id, true).await?.is_some() {
+                    return Ok(None);
                 }
-                missing_condition_clock = true;
+                missing_replay_support = true;
             }
         }
         if missing_replay_support {
             return Ok(Some(("update_validator_workflow_replay_unsupported",
                 "Active validator workers do not support the workflow turns and staged patches recorded by this run.", true)));
-        }
-        if missing_condition_clock {
-            return Ok(Some(("update_validator_condition_wait_resolution_clock_unsupported",
-                "Active validator workers do not support the condition wait resolution clock recorded by this run.", true)));
         }
         Ok(Some(("update_validator_parallel_group_policy_unsupported",
             "Active validator workers do not register every parallel group policy this workflow run's history records.", true)))
@@ -800,9 +792,7 @@ where
             return Ok(Some(ValidationReplay::Legacy));
         }
         let run_id = DB::string(task, "workflow_run_id")?;
-        if !Self::group_policies_supported(&mut *connection, row, &run_id).await?
-            || !Self::condition_resolution_clock_supported(&mut *connection, row, &run_id).await?
-        {
+        if !Self::group_policies_supported(&mut *connection, row, &run_id).await? {
             return Ok(None);
         }
         let flag_protocol = protocol == workflow_turns::PROTOCOL_VERSION;

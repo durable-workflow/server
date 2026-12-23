@@ -19,7 +19,7 @@ async fn update_waits_report_php_timeouts() {
     assert!(accepted["wait_timeout_seconds"].is_null(), "{accepted}");
 
     let task = poll(&app, "update-a", "workflow").await;
-    assert_eq!(task["workflow_update_id"], accepted["update_id"], "{task}");
+    assert_eq!(applied_update(&task), accepted["update_id"], "{task}");
     let waiting = {
         let app = app.clone();
         tokio::spawn(async move {
@@ -42,7 +42,7 @@ async fn update_waits_report_php_timeouts() {
     })
     .await
     .expect("the second update is delivered");
-    let second = task["workflow_update_id"].clone();
+    let second = applied_update(&task).clone();
     assert!(second.is_string(), "{task}");
     let (status, body) = finish_task(&app, &task, json!([{"type":"complete_update","update_id":second,
         "result":envelope(Payload::Long(2))}])).await;

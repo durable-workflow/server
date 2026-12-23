@@ -4,7 +4,8 @@ use super::{Result, backend::Backend, memo_limits::COMMAND_BATCH_SIZE, refuse, s
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
 
 const FIELDS: [&str; 11] = [
     "parallel_group_id",
@@ -48,15 +49,6 @@ pub(super) fn is_selection(value: &Value) -> bool {
 pub(super) fn member_position(entry: &Value) -> i64 {
     entry["parallel_group_base_sequence"].as_i64().unwrap()
         + entry["parallel_group_index"].as_i64().unwrap()
-}
-
-pub(super) fn reopened_condition(payload: &Value) -> bool {
-    payload["parallel_group_mode"] == "select"
-        && payload["selection_member_kind"] == "condition"
-        && matches!(
-            (payload["sequence"].as_i64(), payload["selection_member_base_sequence"].as_i64()),
-            (Some(physical), Some(logical)) if physical > logical
-        )
 }
 
 pub(super) fn member_identity(entry: &Value, operation_identity: &str) -> String {
@@ -268,10 +260,9 @@ pub(super) fn fields(command: &Value, ordinary: &[&str]) -> Result<()> {
     super::store::reject_fields(command, &allowed)
 }
 
-/// A new selection must arrive in one atomic batch. A partial batch may
-/// repeat a condition only after its occurrence matches the locked history.
-pub(super) fn validate_batch(commands: &[Value]) -> Result<BTreeSet<String>> {
-    let mut partial_occurrences = super::all_groups::validate_batch(commands)?;
+/// A selection must arrive in one atomic batch.
+pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
+    super::all_groups::validate_batch(commands)?;
     let mut groups = BTreeMap::<String, Vec<(usize, Value)>>::new();
     for (offset, command) in commands.iter().enumerate() {
         if !present(command) {
@@ -322,19 +313,7 @@ pub(super) fn validate_batch(commands: &[Value]) -> Result<BTreeSet<String>> {
     for members in groups.into_values() {
         let (first_offset, first_leaf) = &members[0];
         let first = selection(first_leaf).unwrap();
-        if first["parallel_group_size"] != members.len() {
-            for (offset, _) in members {
-                let command = &commands[offset];
-                let occurrence = command["condition_wait_occurrence_id"].as_str()
-                    .filter(|id| !id.is_empty() && command["type"] == "open_condition_wait")
-                    .ok_or_else(unqualified)?;
-                if !partial_occurrences.insert(occurrence.to_owned()) {
-                    return Err(unqualified());
-                }
-            }
-            continue;
-        }
-        if new_selection {
+        if first["parallel_group_size"] != members.len() || new_selection {
             return Err(unqualified());
         }
         new_selection = true;
@@ -350,7 +329,7 @@ pub(super) fn validate_batch(commands: &[Value]) -> Result<BTreeSet<String>> {
             return Err(unqualified());
         }
     }
-    Ok(partial_occurrences)
+    Ok(())
 }
 
 pub(super) fn check_sequence(metadata: &Value, sequence: i64) -> Result<()> {
@@ -502,7 +481,7 @@ where
             for event in &page {
                 let kind = DB::string(event, "event_type")?;
                 let payload = DB::document_row(event, "payload")?;
-                if kind == "ConditionWaitOpened" && reopened_condition(&payload) {
+                if kind == "ConditionWaitOpened" && super::previous_release::reopened_condition(&payload) {
                     before = DB::number(event, "sequence")?;
                     continue;
                 }
@@ -516,30 +495,6 @@ where
                 return Ok(Value::Null);
             }
         }
-    }
-
-    async fn selection_condition_identity(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        entry: &Value,
-        completion: &Value,
-        current_id: &str,
-    ) -> Result<String> {
-        if !reopened_condition(completion) {
-            return Ok(current_id.into());
-        }
-        let mismatch = || refuse(StatusCode::CONFLICT, "selection_resolution_mismatch");
-        let occurrence = completion["condition_wait_occurrence_id"].as_str().ok_or_else(mismatch)?;
-        let waits = Self::waits(tx, run_id).await?;
-        let original = waits.conditions.iter().find(|wait| {
-            wait.sequence == Some(member_position(entry)) && wait.occurrence() == Some(occurrence)
-        }).ok_or_else(mismatch)?;
-        let opening = waits.condition_opening(&original.id).ok_or_else(mismatch)?;
-        let metadata = metadata(&opening.payload, "condition")?;
-        if !selection(&metadata).is_some_and(|original| same_member(original, entry)) {
-            return Err(mismatch());
-        }
-        Ok(original.id.clone())
     }
 
     pub(super) async fn resolve_selection(
@@ -575,12 +530,11 @@ where
             ));
         }
         let identity = if kind == "condition" {
-            let payload = DB::document_row(&event, "payload")?;
-            Self::selection_condition_identity(tx, run_id, entry, &payload, identity).await?
+            Self::selection_condition_identity(tx, run_id, entry, identity).await?
         } else {
             member_identity(entry, identity)
         };
-        let mut resolution = json!({
+        let resolution = json!({
             "selection_group_id":group_id,"selection_group_base_sequence":entry["parallel_group_base_sequence"],
             "selection_group_size":entry["parallel_group_size"],"member_key":entry["selection_member_key"],
             "member_index":entry["selection_member_index"],"member_base_sequence":entry["selection_member_base_sequence"],
@@ -588,57 +542,8 @@ where
             "operation_identity":identity,"outcome":outcome(event_type),
             "resolution_event_id":DB::string(&event,"id")?,"resolution_event_type":event_type,
         });
-        if matches!(kind, "child" | "timer")
-            && Self::ordered_selection_has_open_condition(tx, run_id, group_id).await?
-        {
-            if Self::query(DB::SELECTION_CANDIDATE_SQL).bind(run_id).bind(group_id)
-                .fetch_optional(&mut **tx).await?.is_none()
-            {
-                // The child terminal or timer fire is authoritative. The
-                // winner waits for the parent's predicate over inputs
-                // received before it (a timer since Server #1808).
-                resolution["resolution_event_sequence"] = json!(DB::number(&event, "sequence")?);
-                Self::append(tx, run_id, "SelectionCandidateReady", resolution, None, None).await?;
-            }
-            return Ok(false);
-        }
         Self::append(tx, run_id, "SelectionResolved", resolution, None, None).await?;
         Ok(true)
-    }
-
-    async fn ordered_selection_has_open_condition(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        group_id: &str,
-    ) -> Result<bool> {
-        if Self::query(DB::ORDERED_CONDITION_HISTORY)
-            .bind(run_id).fetch_optional(&mut **tx).await?.is_none()
-        {
-            return Ok(false);
-        }
-        let waits = Self::waits(tx, run_id).await?;
-        Ok(waits.conditions.iter().filter(|wait| wait.is_open())
-            .filter_map(|wait| waits.condition_opening(&wait.id))
-            .any(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload)
-                && selection(&opening.payload).is_some_and(|entry| entry["parallel_group_id"] == group_id)))
-    }
-
-    pub(super) async fn unresolved_selection_candidate(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        opening: &Value,
-    ) -> Result<Option<Value>> {
-        let Some(group_id) = selection(opening).and_then(|entry| entry["parallel_group_id"].as_str()) else {
-            return Ok(None);
-        };
-        if Self::query(DB::SELECTION_RESOLUTION_SQL)
-            .bind(run_id).bind(group_id).fetch_optional(&mut **tx).await?.is_some()
-        {
-            return Ok(None);
-        }
-        let candidate = Self::query(DB::SELECTION_CANDIDATE_SQL)
-            .bind(run_id).bind(group_id).fetch_optional(&mut **tx).await?;
-        candidate.map(|row| DB::document_row(&row, "payload")).transpose()
     }
 
     /// Wakes the workflow after a member's close, or returns `None` when
@@ -678,23 +583,6 @@ where
             Self::stamp_grouped_activity_wake(tx, run_id, id, &activity, metadata).await?;
         }
         Ok(task)
-    }
-
-    /// Wakes a parallel group immediately so the worker can evaluate an
-    /// ordered-input boundary (such as a fired receipt-ordered condition
-    /// timeout), bypassing the group closure barrier even for `settle` groups,
-    /// while still coalescing into an existing ready workflow task.
-    pub(super) async fn selection_resume_now(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        queue: &str,
-        payload: Value,
-        metadata: &Value,
-    ) -> Result<Option<String>> {
-        if Self::cancel_remaining_siblings(tx, run_id, metadata, true).await? {
-            return Ok(None);
-        }
-        Self::coalesce_group_resume(tx, run_id, queue, payload, metadata).await
     }
 
     async fn coalesce_group_resume(
@@ -801,7 +689,7 @@ where
                     else { continue };
                     if let Some(index) = member["parallel_group_index"].as_i64().filter(|index| (0..size).contains(index)) {
                         let position = base + index;
-                        if positions.insert(position) && (wait.completed_successfully() || settled && !wait.is_open()) {
+                        if positions.insert(position) && (wait.completed() || settled && !wait.is_open()) {
                             closed.insert(position);
                         }
                     }

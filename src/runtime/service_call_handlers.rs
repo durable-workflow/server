@@ -836,7 +836,7 @@ store_methods! {
             let row = Self::query("SELECT status FROM workflow_service_calls WHERE id=$1").bind(call_id).fetch_optional(&self.pool).await?;
             let open = row.map(|row| DB::string(&row, "status")).transpose()?
                 .is_some_and(|status| matches!(status.as_str(), "pending" | "accepted" | "started"));
-            if !open || tokio::time::Instant::now() >= deadline {
+            if !open || tokio::time::Instant::now() >= deadline || self.stopping() {
                 return Ok(());
             }
             tokio::select! {

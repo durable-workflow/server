@@ -683,19 +683,10 @@ async fn concurrent_workflow_update_admission_and_dedup_storm() {
         }
         assert_eq!(winners.len(), 2, "round {round}: expected one winner per key");
 
-        for _ in 0..2 {
-            let task = poll(&app_b, "race-upd-worker", "workflow").await;
-            assert!(task.is_object(), "round {round}: expected update workflow task");
-            let uid = task["workflow_update_id"].clone();
-            assert!(uid.is_string(), "round {round}: missing workflow_update_id: {task}");
-            let (st, res) = finish_task(
-                &app_b,
-                &task,
-                json!([{"type": "complete_update", "update_id": uid, "result": envelope(Payload::Long(1))}]),
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK, "round {round}: complete_update failed: {res}");
-        }
+        let task = poll(&app_b, "race-upd-worker", "workflow").await;
+        assert_eq!(applied_updates(&task).len(), 2, "round {round}: one task holds both updates: {task}");
+        let (st, res) = finish_task(&app_b, &task, answering(&task, json!([]))).await;
+        assert_eq!(st, StatusCode::OK, "round {round}: complete_update failed: {res}");
 
         let events = assert_contiguous_history(&app_a, &workflow_id, &run_id, &format!("round {round}")).await;
         let mut accepted_ids = HashSet::new();
