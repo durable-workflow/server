@@ -92,6 +92,8 @@ mod named_signal_timeouts;
 mod command_context;
 #[path = "execution/signal_claims.rs"]
 mod signal_claims;
+#[path = "execution/arrivals.rs"]
+mod arrivals;
 #[path = "execution/parallel_cancellation.rs"]
 mod parallel_cancellation;
 #[path = "execution/unscheduled_group_cancellation.rs"]
@@ -249,8 +251,6 @@ mod completion_open_work;
 mod query_open_tasks;
 #[path = "execution/retry_message_tasks.rs"]
 mod retry_message_tasks;
-#[path = "execution/signal_applied_values.rs"]
-mod signal_applied_values;
 #[path = "execution/update_admission.rs"]
 mod update_admission;
 #[path = "execution/cancellation_beside_messages.rs"]
@@ -510,8 +510,6 @@ mod external_payloads;
 #[path = "execution/trace_carriers.rs"]
 mod trace_carriers;
 
-#[path = "execution/trace_command_links.rs"]
-mod trace_command_links;
 
 #[path = "execution/workflow_poll_requests.rs"]
 mod workflow_poll_requests;
@@ -1885,6 +1883,58 @@ async fn finish_task(app: &Router, task: &Value, commands: Value) -> (StatusCode
     .await
 }
 
+/// What a task applied when it was handed out: the messages at the end of its
+/// history, in their order.
+fn applied(task: &Value) -> Vec<&Value> {
+    let mut messages: Vec<_> = task["history_events"].as_array().into_iter().flatten().rev()
+        .take_while(|event| matches!(event["event_type"].as_str(), Some("SignalReceived" | "SignalApplied" | "UpdateAccepted"
+            | "UpdateApplied" | "MessageCursorAdvanced")))
+        .filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).collect();
+    messages.reverse();
+    messages
+}
+
+/// The updates that the task has to answer.
+fn applied_updates(task: &Value) -> Vec<Value> {
+    let events = || task["history_events"].as_array().into_iter().flatten();
+    let answered = |id: &Value| events().any(|event| event["event_type"] == "UpdateCompleted" && &event["payload"]["update_id"] == id);
+    events().filter(|event| event["event_type"] == "UpdateApplied").map(|event| &event["payload"]["update_id"])
+        .filter(|id| !answered(id)).cloned().collect()
+}
+
+/// The first of them.
+fn applied_update(task: &Value) -> Value {
+    applied_updates(task).into_iter().next().unwrap_or_default()
+}
+
+/// An answer for each of the task's updates, then `commands`.
+fn answering(task: &Value, commands: Value) -> Value {
+    let mut all: Vec<_> = applied_updates(task).into_iter()
+        .map(|update| json!({"type": "complete_update", "update_id": update, "result": envelope(Payload::Null)})).collect();
+    all.extend(commands.as_array().unwrap().iter().cloned());
+    json!(all)
+}
+
+/// The last signal that the task applied.
+fn applied_signal(task: &Value) -> Value {
+    applied(task).into_iter().rev().find(|event| event["event_type"] == "SignalApplied")
+        .map(|event| event["payload"]["signal_id"].clone()).unwrap_or_default()
+}
+
+/// The wait that took that signal.
+fn applied_wait(task: &Value) -> Value {
+    applied(task).into_iter().rev().find(|event| event["event_type"] == "SignalApplied")
+        .map(|event| event["payload"]["signal_wait_id"].clone()).unwrap_or_default()
+}
+
+/// That signal's arguments, as the caller sent them.
+fn applied_arguments(task: &Value) -> Value {
+    let signal = applied_signal(task);
+    task["history_events"].as_array().into_iter().flatten()
+        .find(|event| event["event_type"] == "SignalReceived" && event["payload"]["signal_id"] == signal)
+        .map(|event| event["payload"]["arguments"].clone()).unwrap_or_default()
+}
+
 async fn run_history(app: &Router, workflow: &Value, run: &Value) -> Value {
     let (status, body) = request(
         app,
@@ -2750,15 +2800,16 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
     assert_eq!(polled.0, StatusCode::OK);
     assert_eq!(polled.1["server_capabilities"], capabilities);
     let old = polled.1["task"].clone();
-    assert_eq!(old["workflow_update_id"], admitted.1["update_id"]);
+    assert_eq!(applied_update(&old), admitted.1["update_id"]);
     // The unknown update and the invalid arguments above were recorded as
     // `UpdateRejected` events, as in PHP.
     let events = old["history_events"].as_array().unwrap();
-    assert_eq!(events.len(), 6);
+    assert_eq!(events.len(), 8);
     assert_eq!(
         events.iter().filter(|event| event["event_type"] == "UpdateRejected").count(),
         2
     );
+    let before = request(&a, "GET", &history_path, Value::Null).await.1;
     let complete_path = format!(
         "/api/worker/workflow-tasks/{}/complete",
         old["task_id"].as_str().unwrap()
@@ -2776,8 +2827,7 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
             StatusCode::CONFLICT
         );
     }
-    // Published PHP's `validateUpdateCommands` refuses another update in a
-    // task that carries its own.
+    // Only an applied update can be answered.
     let mut wrong_update = original.clone();
     wrong_update["commands"][0]["update_id"] = json!("another-update");
     let refused = request(&a, "POST", &complete_path, wrong_update).await;
@@ -2804,7 +2854,7 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
     );
     let recovered = poll(&b, "update-b", "workflow").await;
     assert_eq!(recovered["task_id"], old["task_id"]);
-    assert_eq!(recovered["workflow_update_id"], old["workflow_update_id"]);
+    assert_eq!(applied_update(&recovered), applied_update(&old));
     assert_eq!(recovered["workflow_task_attempt"], 2);
     assert_eq!(recovered["history_events"], old["history_events"]);
     let released = completion(&recovered, commands.clone());
@@ -2827,7 +2877,7 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
     update_worker(&b, "update-b").await;
     let replacement = poll(&b, "update-b", "workflow").await;
     assert_eq!(replacement["task_id"], old["task_id"]);
-    assert_eq!(replacement["workflow_update_id"], old["workflow_update_id"]);
+    assert_eq!(applied_update(&replacement), applied_update(&old));
     assert_eq!(replacement["workflow_task_attempt"], 3);
     assert_eq!(replacement["history_events"], old["history_events"]);
     assert_eq!(
@@ -2891,8 +2941,8 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
             "UpdateRejected",
             "UpdateAccepted",
             "UpdateApplied",
-            "UpdateCompleted",
-            "MessageCursorAdvanced"
+            "MessageCursorAdvanced",
+            "UpdateCompleted"
         ]
     );
     assert_eq!(
@@ -2900,7 +2950,7 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
         admitted.1["update_id"]
     );
     assert_eq!(
-        completed_history["events"][7]["payload"]["result"],
+        completed_history["events"][8]["payload"]["result"],
         envelope(Payload::Long(9007199254740993))
     );
     assert_eq!(
@@ -2921,7 +2971,7 @@ async fn updates_preserve_original_receipts_and_fence_recovered_tasks_across_poo
         StatusCode::ACCEPTED
     );
     let finish = poll(&b, "update-b", "workflow").await;
-    assert!(finish["workflow_update_id"].is_null());
+    assert!(applied_update(&finish).is_null());
     let finish_path = format!(
         "/api/worker/workflow-tasks/{}/complete",
         finish["task_id"].as_str().unwrap()
@@ -2995,6 +3045,7 @@ async fn failed_updates_preserve_terminal_identity_and_parent_continuation_after
         before
     );
     let task = poll(&a, "failure-author", "workflow").await;
+    let before = request(&a, "GET", &history_path, Value::Null).await.1;
     let task_path = format!(
         "/api/worker/workflow-tasks/{}/complete",
         task["task_id"].as_str().unwrap()
@@ -3085,11 +3136,12 @@ async fn failed_updates_preserve_terminal_identity_and_parent_continuation_after
             "WorkflowStarted",
             "SignalWaitOpened",
             "UpdateAccepted",
-            "UpdateCompleted",
-            "MessageCursorAdvanced"
+            "UpdateApplied",
+            "MessageCursorAdvanced",
+            "UpdateCompleted"
         ]
     );
-    let failure_event = &completed_history["events"][4]["payload"];
+    let failure_event = &completed_history["events"][6]["payload"];
     assert_eq!(failure_event["failure_id"], receipt.1["failure_id"]);
     assert_eq!(failure_event["exception_class"], "builtins.ValueError");
     assert_eq!(failure_event["exception_type"], "ValueError");
@@ -3151,9 +3203,9 @@ async fn failed_updates_preserve_terminal_identity_and_parent_continuation_after
     let admitted_good = request(&app, "POST", path, good).await;
     assert_eq!(admitted_good.0, StatusCode::ACCEPTED);
     let good_task = poll(&app, "replacement-author", "workflow").await;
-    assert_eq!(good_task["history_events"].as_array().unwrap().len(), 7);
+    assert_eq!(good_task["history_events"].as_array().unwrap().len(), 10);
     assert_eq!(
-        good_task["history_events"][4]["payload"]["failure_id"],
+        good_task["history_events"][6]["payload"]["failure_id"],
         receipt.1["failure_id"]
     );
     let good_path = format!(
@@ -3234,7 +3286,7 @@ async fn updates_have_no_lifetime_cap_and_preserve_accepted_work_after_wait_time
         assert_eq!(receipt.0, StatusCode::ACCEPTED, "{}", receipt.1);
         assert_eq!(receipt.1["wait_timed_out"], index == 0);
         let task = poll(&app, "update-worker", "workflow").await;
-        assert_eq!(task["workflow_update_id"], receipt.1["update_id"]);
+        assert_eq!(applied_update(&task), receipt.1["update_id"]);
         let complete_path = format!(
             "/api/worker/workflow-tasks/{}/complete",
             task["task_id"].as_str().unwrap()
@@ -3670,7 +3722,7 @@ async fn buffered_signals_survive_restart_and_each_wait_commits_once() {
     );
     let open = completion(
         &task,
-        json!([{"type":"open_signal_wait","signal_name":"payload"}]),
+        json!([{"type":"open_signal_wait","signal_name":"payload"},{"type":"open_signal_wait","signal_name":"payload"}]),
     );
     assert_eq!(
         request(&app, "POST", &complete_path, open.clone()).await.0,
@@ -3696,41 +3748,24 @@ async fn buffered_signals_survive_restart_and_each_wait_commits_once() {
         "/api/worker/workflow-tasks/{}/complete",
         resumed["task_id"].as_str().unwrap()
     );
-    let second_wait = completion(
+    let finish = completion(
         &resumed,
-        json!([{"type":"open_signal_wait","signal_name":"payload"}]),
+        json!([{"type":"complete_workflow","result":envelope(value.clone())}]),
     );
-    let mut stale = second_wait.clone();
+    let mut stale = finish.clone();
     stale["workflow_task_attempt"] = json!(99);
     assert_eq!(
         request(&app_b, "POST", &resume_path, stale).await.0,
         StatusCode::CONFLICT
     );
     assert_eq!(
-        request(&app_a, "POST", &resume_path, second_wait.clone())
+        request(&app_a, "POST", &resume_path, finish.clone())
             .await
             .0,
         StatusCode::OK
     );
     assert_eq!(
-        request(&app_b, "POST", &resume_path, second_wait).await.1["recorded"],
-        false
-    );
-    let final_task = poll(&app_b, "signal-worker", "workflow").await;
-    let final_path = format!(
-        "/api/worker/workflow-tasks/{}/complete",
-        final_task["task_id"].as_str().unwrap()
-    );
-    let finish = completion(
-        &final_task,
-        json!([{"type":"complete_workflow","result":envelope(value.clone())}]),
-    );
-    assert_eq!(
-        request(&app_b, "POST", &final_path, finish.clone()).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        request(&app_a, "POST", &final_path, finish).await.1["recorded"],
+        request(&app_b, "POST", &resume_path, finish).await.1["recorded"],
         false
     );
     let history = request(&app_a, "GET", &history_path, Value::Null).await.1;
@@ -3746,20 +3781,15 @@ async fn buffered_signals_survive_restart_and_each_wait_commits_once() {
             "SignalReceived",
             "SignalReceived",
             "SignalWaitOpened",
-            "MessageCursorAdvanced",
-            "SignalApplied",
             "SignalWaitOpened",
-            "MessageCursorAdvanced",
             "SignalApplied",
+            "SignalApplied",
+            "MessageCursorAdvanced",
             "WorkflowCompleted"
         ]
     );
-    for (index, (opened, applied)) in [(4, 6), (7, 9)].into_iter().enumerate() {
+    for (index, (opened, applied)) in [(4, 6), (5, 7)].into_iter().enumerate() {
         assert_eq!(events[opened]["payload"]["sequence"], index + 1);
-        assert_eq!(
-            events[opened]["payload"]["signal_wait_id"],
-            signals[index]["signal_wait_id"]
-        );
         assert_eq!(
             events[applied]["payload"]["signal_id"],
             signals[index]["signal_id"]
@@ -3770,24 +3800,22 @@ async fn buffered_signals_survive_restart_and_each_wait_commits_once() {
         );
         assert_eq!(
             events[applied]["payload"]["signal_wait_id"],
-            signals[index]["signal_wait_id"]
+            events[opened]["payload"]["signal_wait_id"]
         );
         assert_eq!(events[applied]["payload"]["sequence"], index + 1);
         assert_eq!(
             ValueCodec::new()
                 .unwrap()
                 .decode(
-                    events[applied]["payload"]["value"]["blob"]
+                    signals[index]["arguments"]["blob"]
                         .as_str()
                         .unwrap()
                 )
                 .unwrap(),
-            value
+            Payload::Array(vec![value.clone()])
         );
     }
-    assert_eq!(events[5]["payload"]["previous_position"], 0);
-    assert_eq!(events[5]["payload"]["new_position"], 1);
-    assert_eq!(events[8]["payload"]["previous_position"], 1);
+    assert_eq!(events[8]["payload"]["previous_position"], 0);
     assert_eq!(events[8]["payload"]["new_position"], 2);
     assert!(poll(&app_a, "signal-worker", "workflow").await.is_null());
     a.close().await;

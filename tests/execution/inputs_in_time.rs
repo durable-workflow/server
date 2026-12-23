@@ -47,7 +47,7 @@ async fn a_signal_in_time_wins_while_no_worker_runs() {
         past_the_limit().await;
         assert_eq!(event_count(&events(&app, &started).await, "TimerFired"), 0, "{wait}");
         let turn = unsafe_poll(&app, "workflow").await;
-        assert!(turn["workflow_signal_id"].is_string(), "{turn}");
+        assert!(applied_signal(&turn).is_string(), "{turn}");
         let finished = finish_task(&app, &turn, completes_run()).await;
         assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
         let history = events(&app, &started).await;
@@ -98,7 +98,7 @@ async fn past_due_tick() {
 }
 
 // A message after the time limit never overtakes it, although the maintenance
-// loop may not have fired the timer yet.
+// loop may not have fired the timer yet. One task holds both, in that order.
 #[tokio::test]
 async fn a_message_after_the_limit_comes_after_the_timer() {
     for consumer in ["signal", "update"] {
@@ -115,7 +115,8 @@ async fn a_message_after_the_limit_comes_after_the_timer() {
             let received = position(&history, if consumer == "signal" { "SignalReceived" } else { "UpdateAccepted" });
             assert!(position(&history, "TimerFired") < received, "{consumer}: {history}");
             let turn = unsafe_poll(&app, "workflow").await;
-            assert!(turn["workflow_signal_id"].is_null() && turn["workflow_update_id"].is_null(), "{turn}");
+            let message = if consumer == "signal" { "SignalApplied" } else { "UpdateApplied" };
+            assert!(position(&turn["history_events"], "TimerFired") < position(&turn["history_events"], message), "{turn}");
             assert_eq!(finish_task(&app, &turn, json!([{"type":"fail_workflow","message":"timed out"}])).await.0, StatusCode::OK);
         }
         runtime.close().await;
@@ -137,14 +138,16 @@ async fn a_late_signal_stays_behind_a_waiting_time_limit() {
     let history = events(&app, &started).await;
     assert_eq!((event_count(&history, "TimerFired"), event_count(&history, "SignalApplied")), (1, 1), "{history}");
     let timeout = unsafe_poll(&app, "workflow").await;
-    assert!(timeout["task_id"].is_string() && timeout["workflow_signal_id"].is_null(), "{timeout}");
+    let kinds: Vec<_> = timeout["history_events"].as_array().unwrap().iter().filter_map(|event| event["event_type"].as_str())
+        .filter(|kind| matches!(*kind, "TimerFired" | "SignalApplied")).collect();
+    assert_eq!(kinds, ["SignalApplied", "TimerFired", "SignalApplied"], "{timeout}");
     runtime.close().await;
     database.remove().await;
 }
 
 // The task of an update that arrived in time comes before the time limit. If
 // the update leaves the condition false, the limit passes right after it. A
-// late signal joins neither.
+// late signal comes with the next task.
 #[tokio::test]
 async fn an_update_in_time_wins_while_no_worker_runs() {
     for (satisfies, late) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -153,7 +156,7 @@ async fn an_update_in_time_wins_while_no_worker_runs() {
         let update = send_message(&app, "updated", "update").await;
         past_the_limit().await;
         let handler = unsafe_poll(&app, "workflow").await;
-        assert_eq!(handler["workflow_update_id"], update, "{handler}");
+        assert_eq!(applied_update(&handler), update, "{handler}");
         assert_eq!(event_count(&events(&app, &started).await, "TimerFired"), 0);
         let mut commands = completes_update(&update);
         if satisfies {
@@ -165,11 +168,11 @@ async fn an_update_in_time_wins_while_no_worker_runs() {
         }
         past_due_tick().await;
         let turn = unsafe_poll(&app, "workflow").await;
-        assert!(turn["task_id"].is_string() && turn["workflow_update_id"].is_null() && turn["workflow_signal_id"].is_null(), "{turn}");
+        assert!(turn["task_id"].is_string() && applied_update(&turn).is_null() && applied_signal(&turn).is_string() == late, "{turn}");
         let history = events(&app, &started).await;
         assert_eq!((event_count(&history, "UpdateCompleted"), event_count(&history, "ConditionWaitSatisfied"),
             event_count(&history, "TimerFired"), event_count(&history, "SignalApplied")),
-            (1, usize::from(satisfies), usize::from(!satisfies), 0), "{history}");
+            (1, usize::from(satisfies), usize::from(!satisfies), usize::from(late)), "{history}");
         if !late {
             let finished = finish_task(&app, &turn, completes_run()).await;
             assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
@@ -200,7 +203,7 @@ async fn a_signal_in_time_wins_after_a_blocked_run_goes_on() {
             assert_eq!((answer.0, &answer.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", answer.1);
         }
         let next = unsafe_poll(&app, "workflow").await;
-        assert_eq!((&next["task_id"], next["workflow_signal_id"].is_string()), (&turn["task_id"], true), "{next}");
+        assert_eq!((&next["task_id"], applied_signal(&next).is_string()), (&turn["task_id"], true), "{next}");
         let finished = finish_task(&app, &next, completes_run()).await;
         assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
         let history = events(&app, &started).await;
@@ -245,7 +248,7 @@ async fn a_signal_in_time_wins_a_selection_against_a_timer() {
     past_the_limit().await;
     assert_eq!(event_count(&events(&app, &started).await, "TimerFired"), 0);
     let turn = unsafe_poll(&app, "workflow").await;
-    assert!(turn["workflow_signal_id"].is_string(), "{turn}");
+    assert!(applied_signal(&turn).is_string(), "{turn}");
     let finished = finish_task(&app, &turn, json!([{"type":"resolve_condition_wait","sequence":2}, completes_run()[0]])).await;
     assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
     let history = events(&app, &started).await;

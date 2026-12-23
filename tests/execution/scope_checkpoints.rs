@@ -399,7 +399,6 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
         json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
     assert_eq!(signalled.0, StatusCode::ACCEPTED, "{}", signalled.1);
     let task = claim(&app, "signal-worker").await;
-    assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
     let task = if track_turns {
         let path = format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap());
         let body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
@@ -419,7 +418,7 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
     };
 
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert!(events_of(&history, "SignalApplied").is_empty(), "{history}");
+    assert_eq!(events_of(&history, "SignalApplied").len(), 1, "{history}");
     let claim_cut = history.as_array().unwrap().last().unwrap()["sequence"].as_i64().unwrap();
     let mut prefix = json!({"checkpoint_id":"after-signal","start_sequence":2,"commands":[marker("after-signal")]});
     if !declared {
@@ -432,7 +431,7 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
     assert_eq!(applications.len(), 1, "{checkpointed}");
     let application = applications[0];
     if declared {
-        assert_eq!(application["payload"]["signal_id"], task["workflow_signal_id"]);
+        assert_eq!(application["payload"]["signal_id"], applied_signal(&task));
     }
     if let Some(parked_cut) = parked_cut {
         let turns = text_rows(&database,
@@ -588,11 +587,10 @@ async fn a_prefix_leaves_the_run_status_until_completion() {
     assert_eq!(status_of().await, "waiting");
 }
 
-// Core's applyCompleteUpdate records the update at the batch's next sequence
-// and returns the one after it: a command after the update takes the
-// following sequence, in a completion as in a prefix checkpoint.
+// The answer to an update takes no sequence: the command after it takes the
+// workflow's next step, in a completion as in a prefix checkpoint.
 #[tokio::test]
-async fn a_command_after_an_update_completion_takes_the_following_sequence() {
+async fn the_answer_to_an_update_takes_no_sequence() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     contract_worker(&app, "update-worker").await;
@@ -605,7 +603,7 @@ async fn a_command_after_an_update_completion_takes_the_following_sequence() {
             json!({"input":envelope(Payload::Array(vec![Payload::Long(round)])),"request_id":format!("set-{round}"),"wait_for":"accepted"})).await;
         assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
         let task = claim(&app, "update-worker").await;
-        assert_eq!(task["workflow_update_id"], accepted.1["update_id"], "{task}");
+        assert_eq!(applied_update(&task), accepted.1["update_id"], "{task}");
         let commands = json!([{"type":"complete_update","update_id":accepted.1["update_id"],"result":envelope(Payload::Long(round))},
             marker(&format!("after-update-{round}"))]);
         if through == "complete" {
@@ -615,13 +613,13 @@ async fn a_command_after_an_update_completion_takes_the_following_sequence() {
             let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
             let next = events_of(&history, "VersionMarkerRecorded").iter().filter_map(|event| event["payload"]["sequence"].as_i64()).max().unwrap() + 1;
             let (status, receipt) = checkpoint(&app, &task, json!({"checkpoint_id":"update","start_sequence":next,"commands":commands}), "1.20").await;
-            assert_eq!((status, receipt["next_sequence"].clone()), (StatusCode::OK, json!(next + 2)), "{receipt}");
+            assert_eq!((status, receipt["next_sequence"].clone()), (StatusCode::OK, json!(next + 1)), "{receipt}");
         }
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         let update = *events_of(&history, "UpdateCompleted").last().unwrap();
         let marker_event = events_of(&history, "VersionMarkerRecorded").into_iter()
             .find(|event| event["payload"]["change_id"] == format!("after-update-{round}")).unwrap();
-        assert_eq!(marker_event["payload"]["sequence"].as_i64().unwrap(), update["payload"]["sequence"].as_i64().unwrap() + 1,
+        assert_eq!(marker_event["payload"]["sequence"].as_i64().unwrap(), update["payload"]["sequence"].as_i64().unwrap(),
             "{update} {marker_event}");
     }
 }

@@ -3567,7 +3567,7 @@ components:
           description: Optional run start trace origin. Native projects it on an opted-in ordinary poll for the verified live claim.
           $ref: "#/components/schemas/CallerTraceContext"
         observability_links:
-          description: Optional links bound to the live claim. Native emits at most one command link for the retained signal or update of an opted-in ordinary workflow poll.
+          description: Optional links bound to the live claim. An opted-in ordinary workflow poll gets one for each traced command of the task: a pending cancellation, then the signals and updates that the task applied.
           $ref: "#/components/schemas/WorkflowTraceLinks"
         ready_age_ms:
           $ref: "#/components/schemas/ClaimedTaskReadyAgeMs"

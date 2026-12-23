@@ -153,7 +153,7 @@ async fn a_signal_received_during_a_leased_task_gets_the_next_task() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let delivered = poll(&app, "follower", "workflow").await;
     assert_eq!(delivered["run_id"], started["run_id"], "{delivered}");
-    assert_eq!(delivered["resume_source_kind"], "workflow_signal", "{delivered}");
+    assert!(applied_signal(&delivered).is_string(), "{delivered}");
     let (status, body) = finish_task(&app, &delivered, json!([{"type":"open_signal_wait","signal_name":"other"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(poll(&app, "follower", "workflow").await, Value::Null, "nothing received, no follow-up task");
@@ -161,7 +161,7 @@ async fn a_signal_received_during_a_leased_task_gets_the_next_task() {
     assert_eq!(events_of(&history, "SignalApplied").len(), 1, "{history}");
     signal(&app, "leased-signal", "other").await;
     let resumed = poll(&app, "follower", "workflow").await;
-    assert_eq!(resumed["resume_source_kind"], "workflow_signal", "{resumed}");
+    assert!(applied_signal(&resumed).is_string(), "{resumed}");
 }
 
 // A received signal that cannot advance the run does not hold the close: the

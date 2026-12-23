@@ -81,7 +81,7 @@ async fn a_signal_the_bound_contract_declares_gets_its_own_task() {
     let receipt = signal(&app, "bound-delivery", "note").await;
     let task = poll(&app, "declaring", "workflow").await;
     assert_eq!(task["run_id"], started["run_id"], "the bound declaration's signal gets a task: {task}");
-    assert_eq!((&task["resume_source_kind"], &task["workflow_command_id"]), (&json!("workflow_signal"), &receipt["command_id"]), "{task}");
+    assert_eq!(applied(&task)[0]["payload"]["workflow_command_id"], receipt["command_id"], "{task}");
     let (status, body) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
         json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
             "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Workflow task waiting for scheduled history."}})).await;
@@ -124,8 +124,7 @@ async fn a_declared_signal_wakes_the_run_when_a_query_or_update_lacks_its_contra
         let receipt = signal(&app, &workflow, "note").await;
         let task = poll(&app, "declaring", "workflow").await;
         assert_eq!(task["run_id"], started["run_id"], "{commands}: the declared signal gets a task: {task}");
-        assert_eq!(task["resume_source_kind"], "workflow_signal", "{commands}: {task}");
-        assert_eq!(task["workflow_command_id"], receipt["command_id"], "{commands}: {task}");
+        assert_eq!(applied(&task)[0]["payload"]["workflow_command_id"], receipt["command_id"], "{commands}: {task}");
         let (status, body) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
             json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
                 "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Workflow task waiting for scheduled history."}})).await;
@@ -190,10 +189,6 @@ async fn each_signal_an_open_condition_reads_is_recorded_as_applied() {
         for (index, name) in ["undeclared", "note"].into_iter().enumerate() {
             signal(&app, workflow, name).await;
             let task = poll(&app, "declaring", "workflow").await;
-            assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
-            assert_eq!(task["signal_name"], name, "{task}");
-            let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-            assert_eq!(events(&before, "SignalApplied").len(), index, "{before}");
             still_waiting(&app, &task).await;
             let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
             assert!(events(&history, "ConditionWaitSatisfied").is_empty(), "{history}");
@@ -202,8 +197,7 @@ async fn each_signal_an_open_condition_reads_is_recorded_as_applied() {
             assert_eq!(applications.len(), index + 1, "{history}");
             let application = applications[index];
             assert_eq!(application["payload"]["signal_name"], name, "{history}");
-            assert_eq!(application["payload"]["signal_id"], task["workflow_signal_id"], "{history}");
-            assert_eq!(application["payload"]["workflow_command_id"], task["workflow_command_id"], "{history}");
+            assert_eq!(application["payload"]["signal_id"], applied_signal(&task), "{history}");
             assert!(application["payload"].get("sequence").is_none(), "{history}");
             if tracked {
                 assert_eq!(turn_inputs(&database).await.last(),
@@ -252,7 +246,6 @@ async fn a_pre_registration_signal_settles_the_condition_with_one_tracked_input(
 
     signal(&app, workflow, "note").await;
     let wake = poll(&app, "declaring", "workflow").await;
-    assert_eq!(wake["resume_source_kind"], "workflow_signal", "{wake}");
     let body = completion(&wake, json!([{"type":"resolve_condition_wait","sequence":1},
         {"type":"complete_workflow","result":envelope(Payload::Long(1))}]));
     let path = format!("/api/worker/workflow-tasks/{}/complete", wake["task_id"].as_str().unwrap());
@@ -263,8 +256,7 @@ async fn a_pre_registration_signal_settles_the_condition_with_one_tracked_input(
     let history = run_history(&app, workflow_id, run_id).await;
     let [application] = events(&history, "SignalApplied")[..] else { panic!("{history}") };
     let [satisfaction] = events(&history, "ConditionWaitSatisfied")[..] else { panic!("{history}") };
-    assert_eq!(application["payload"]["signal_id"], wake["workflow_signal_id"], "{history}");
-    assert_eq!(application["payload"]["workflow_command_id"], wake["workflow_command_id"], "{history}");
+    assert_eq!(application["payload"]["signal_id"], applied_signal(&wake), "{history}");
     assert_eq!(&satisfaction["payload"]["condition_wait_id"], wait_id, "{history}");
     assert_eq!(application["payload"]["task"]["id"], wake["task_id"], "{history}");
     assert_eq!(satisfaction["payload"]["task"]["id"], wake["task_id"], "{history}");

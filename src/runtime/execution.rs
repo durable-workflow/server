@@ -1304,7 +1304,6 @@ impl Runtime {
     }
     delegate!(change_backup_hold(action: super::backup_hold::Action, request: &super::backup_hold::Request) -> Result<Value>);
     delegate!(backup_hold_status(owner: Option<&str>) -> Result<Value>);
-    delegate!(claimed_task_signal(task_id: &str, body: Value) -> Result<Option<(String, String, String)>>);
     delegate!(retention_status(limit: i64) -> Result<Value>);
     delegate!(retention_pass(limit: i64, run_ids: Vec<String>) -> Result<(Value, bool)>);
     delegate!(activity_timeout_status(limit: i64) -> Result<Value>);
@@ -2369,24 +2368,17 @@ impl Runtime {
     async fn project_command_trace(&self, answer: &mut Value, registration: &str) {
         use super::observability_context::{self, WorkflowLease};
         let Some(lease) = WorkflowLease::from_answer(answer) else { return; };
-        let task = &answer["task"];
-        let cancellation = observability_context::pending_cancellation_command(&task["cancellation_request"]);
-        let command = task["workflow_command_id"].as_str().filter(|command| Some(*command) != cancellation);
         let lookup = async {
-            for command in [cancellation, command].into_iter().flatten() {
-                let parent = match &*self.storage {
-                    Storage::Sqlite(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
-                    Storage::Postgres(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
-                    Storage::MySql(store) => store.trace_parent_for_command_lease(&lease, registration, command).await,
-                }?;
-                if let Some(parent) = parent {
-                    return Ok::<_, super::RuntimeError>(Some((command, parent)));
-                }
+            match &*self.storage {
+                Storage::Sqlite(store) => store.command_traces_for_lease(&lease, registration).await,
+                Storage::Postgres(store) => store.command_traces_for_lease(&lease, registration).await,
+                Storage::MySql(store) => store.command_traces_for_lease(&lease, registration).await,
             }
-            Ok(None)
         };
-        if let Ok(Ok(Some((command, parent)))) = tokio::time::timeout(Duration::from_millis(100), lookup).await {
-            let links = observability_context::command_link(&lease, self.namespace(), command, &parent);
+        if let Ok(Ok(commands)) = tokio::time::timeout(Duration::from_millis(100), lookup).await
+            && !commands.is_empty()
+        {
+            let links = observability_context::command_links(&lease, self.namespace(), &commands);
             answer["task"][observability_context::LINKS_FIELD] = links;
         }
     }
@@ -2981,24 +2973,7 @@ impl Runtime {
     delegate!(task_history(task_id: &str, body: Value, pages: super::history_pages::HistoryPages, protocol: &str) -> Result<Value>);
     delegate!(release_unsupported_workflow_patch(task_id: &str, body: Value) -> Result<Value>);
     delegate!(release_unsupported_sdk_behavior_flag(task_id: &str, body: Value) -> Result<Value>);
-    pub(crate) async fn fail_workflow_task(&self, task_id: &str, body: Value) -> Result<Value> {
-        let codec = self.transition_codec.clone();
-        // Of the failures, only a waiting acknowledgement applies the task's
-        // signal (Server #979).
-        // Only a failure the store accepts in full can apply the signal, so
-        // a malformed one writes nothing.
-        let well_formed = super::store::workflow_task_failure_shape(&body).is_ok();
-        let signal = if well_formed && super::store::waiting_acknowledgement(&body["failure"]) {
-            self.resolve_task_signal(task_id, &body).await?
-        } else {
-            None
-        };
-        match &*self.storage {
-            Storage::Sqlite(store) => store.fail_workflow_task(task_id, body, codec, signal.as_ref()).await,
-            Storage::Postgres(store) => store.fail_workflow_task(task_id, body, codec, signal.as_ref()).await,
-            Storage::MySql(store) => store.fail_workflow_task(task_id, body, codec, signal.as_ref()).await,
-        }
-    }
+    delegate!(fail_workflow_task(task_id: &str, body: Value) -> Result<Value>);
     pub(crate) async fn complete_workflow(
         &self,
         task_id: &str,
@@ -3081,9 +3056,6 @@ impl Runtime {
         checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
     ) -> Result<Value> {
         self.check_command_payloads(&body).await?;
-        // Resolve the resumed signal before taking the transfer slot for
-        // command references. Either operation can need that same slot.
-        let signal = self.resolve_task_signal(task_id, &body).await?;
         // Service-call requests stored by reference release their transfer
         // slot before the command references take it (Server #1746).
         let service_requests = self.prepare_service_requests(&body, worker.as_ref()).await?;
@@ -3140,17 +3112,17 @@ impl Runtime {
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
-                    .complete_or_checkpoint(task_id, body, self.transition_codec.clone(), external, worker, polling, self.structural, checkpoint, signal.as_ref())
+                    .complete_or_checkpoint(task_id, body, self.transition_codec.clone(), external, worker, polling, self.structural, checkpoint)
                     .await
             }
             Storage::Postgres(store) => {
                 store
-                    .complete_or_checkpoint(task_id, body, self.transition_codec.clone(), external, worker, polling, self.structural, checkpoint, signal.as_ref())
+                    .complete_or_checkpoint(task_id, body, self.transition_codec.clone(), external, worker, polling, self.structural, checkpoint)
                     .await
             }
             Storage::MySql(store) => {
                 store
-                    .complete_or_checkpoint(task_id, body, self.transition_codec.clone(), external, worker, polling, self.structural, checkpoint, signal.as_ref())
+                    .complete_or_checkpoint(task_id, body, self.transition_codec.clone(), external, worker, polling, self.structural, checkpoint)
                     .await
                     .map_err(super::payload_limits::packet_refusal)
             }

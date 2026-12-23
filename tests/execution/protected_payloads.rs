@@ -526,7 +526,7 @@ async fn protected_signal_worker(app: &Router, typed: bool) {
 }
 
 #[tokio::test]
-async fn protected_signal_deduplicates_exact_ciphertext_and_preserves_both_history_events() {
+async fn protected_signal_deduplicates_exact_ciphertext_and_preserves_it_in_history() {
     let fixture: Value = serde_json::from_str(include_str!("../Fixtures/protected-workflow-payloads-v1.json")).unwrap();
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
@@ -555,7 +555,7 @@ async fn protected_signal_deduplicates_exact_ciphertext_and_preserves_both_histo
     }
 
     let resumed = poll(&app, "signal-worker", "workflow").await;
-    assert_eq!(resumed["signal_arguments"], *input);
+    assert_eq!(applied_arguments(&resumed), *input);
     let (status, body) = finish_task(&app, &resumed, json!([{"type":"complete_workflow","result":fixture["result"]}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, replayed) = request(&app, "POST", path, request_body(input)).await;
@@ -564,13 +564,9 @@ async fn protected_signal_deduplicates_exact_ciphertext_and_preserves_both_histo
     assert_eq!(replayed["retained"], true);
 
     let history = run_history(&app, &json!("protected-signal"), &started["run_id"]).await;
-    for (event, field) in [("SignalReceived", "arguments"), ("SignalApplied", "value")] {
-        let values: Vec<_> = history.as_array().unwrap().iter()
-            .filter(|entry| entry["event_type"] == event)
-            .map(|entry| &entry["payload"][field])
-            .collect();
-        assert_eq!(values, vec![input], "{history}");
-    }
+    let received: Vec<_> = history.as_array().unwrap().iter().filter(|entry| entry["event_type"] == "SignalReceived")
+        .map(|entry| &entry["payload"]["arguments"]).collect();
+    assert_eq!(received, [input], "{history}");
 }
 
 #[tokio::test]

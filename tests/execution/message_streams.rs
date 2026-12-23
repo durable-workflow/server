@@ -151,9 +151,9 @@ async fn appended_messages_reach_the_run_and_follow_it_when_it_continues() {
     let commands = json!([{"type":"resolve_condition_wait","sequence":1}, receive(1)[0]]);
     let (status, body) = complete(&app, &task, commands, cursor, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["created_task_ids"].as_array().unwrap().len(), 1, "the next message task is reported: {body}");
+    assert_eq!(body["created_task_ids"], json!([]), "one task applied both messages: {body}");
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    assert_eq!(types(&history).iter().filter(|kind| *kind == "SignalApplied").count(), 1, "the condition read the first message: {history}");
+    assert_eq!(types(&history).iter().filter(|kind| *kind == "SignalApplied").count(), 2, "{history}");
     let cursors: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "MessageCursorAdvanced").collect();
     assert_eq!(cursors.len(), 2, "{history}");
     assert_eq!(cursors[0]["payload"]["stream_key"], "instance:streams-flow");

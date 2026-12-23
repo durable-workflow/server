@@ -148,38 +148,6 @@ where
         Ok(())
     }
 
-    /// A worker can stop where it ended a wait, as after an update that made a
-    /// condition true. If nothing follows in its completion, the workflow goes
-    /// on with its next task, as after every step.
-    pub(super) async fn resume_after_condition(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        queue: &str,
-        commands: &[Value],
-    ) -> Result<Option<String>> {
-        let ended: Vec<_> = commands.iter().rev()
-            .filter(|command| !matches!(command["type"].as_str(), Some("complete_update" | "fail_update")))
-            .take_while(|command| command["type"] == RESOLVE).collect();
-        if ended.is_empty() || Self::turn_open(tx, run_id).await? {
-            return Ok(None);
-        }
-        let waits = Self::waits(tx, run_id).await?;
-        // A wait in a group resumes the workflow only if the group is closed.
-        for command in ended {
-            let sequence = resolved(command)?;
-            let Some((wait, opening)) = waits.condition(sequence) else { continue };
-            let group = Value::Object(super::activity_metadata::payload_for_path(&opening.payload));
-            let task = Self::selection_resume(tx, run_id, queue, json!({
-                "resume_source_kind": "condition", "resume_source_id": wait.id,
-                "workflow_wait_kind": "condition", "open_wait_id": wait.id, "condition_wait_id": wait.id,
-                "workflow_event_type": "ConditionWaitSatisfied", "workflow_sequence": sequence,
-            }), &group, true).await?;
-            if task.is_some() {
-                return Ok(task);
-            }
-        }
-        Ok(None)
-    }
 }
 
 #[cfg(test)]

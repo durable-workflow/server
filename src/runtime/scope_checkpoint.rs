@@ -207,12 +207,10 @@ store_methods! {
         body: &Value,
         commands: &[Value],
         checkpoint: &Checkpoint,
-        transition_codec: std::sync::Arc<tokio::sync::Semaphore>,
         external: &super::external_resolution::PreparedCommands,
         local: &std::collections::BTreeMap<usize, super::local_activities::Record>,
         exceptions: &std::collections::BTreeMap<usize, String>,
         limits: super::memo_limits::StructuralLimits,
-        signal: Option<&super::signal_payloads::ResolvedSignal>,
     ) -> Result<Value> {
         let task_id = DB::string(&task, "id")?;
         // Server: the claim must be the cooperative claim it issued, and for
@@ -339,7 +337,7 @@ store_methods! {
             tx.rollback().await?;
             return refusal(reason);
         }
-        match Self::validate_update_commands(&mut tx, &run_id, &task, commands).await {
+        match Self::validate_update_commands(&mut tx, &run_id, commands).await {
             Err(RuntimeError::Refused { reason, .. }) => {
                 tx.rollback().await?;
                 return refusal(reason);
@@ -348,15 +346,7 @@ store_methods! {
         }
         // Metered like a completion (Workflow #930).
         tx.meter = Some(super::history_meter::Meter::new(&limits, &task_id, &body["workflow_task_attempt"]));
-        // Core answers its own refusals as a refused checkpoint.
-        match Self::apply_task_inputs(&mut tx, &run_id, &task_id, &task, transition_codec, true, commands, signal).await {
-            Ok(_) => {}
-            Err(RuntimeError::Refused { reason, .. }) => {
-                tx.rollback().await?;
-                return refusal(reason);
-            }
-            Err(error) => return Err(error),
-        }
+        Self::record_task_inputs(&mut tx, &run_id, &task_id, &DB::document_row(&task, "payload")?).await?;
         // A checkpoint keeps the parent's claim, so a child start turn has
         // nothing to resume; it belongs to the task's completion (Server #966).
         if commands.iter().any(|command| command["type"] == "start_child_workflow" && command["await"] == super::children::AWAIT_STARTED) {

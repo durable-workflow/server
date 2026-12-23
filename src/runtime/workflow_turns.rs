@@ -609,6 +609,13 @@ where
         Ok(Claim::Open(turn))
     }
 
+    /// Whether a turn of the run is open: its next claim replays the history
+    /// that the turn began with.
+    pub(super) async fn turn_recording(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+        Ok(Self::query("SELECT turn_sequence FROM dw_workflow_turns WHERE workflow_run_id=$1 AND open_guard=1")
+            .bind(run_id).fetch_optional(&mut **tx).await?.is_some())
+    }
+
     pub(super) async fn validate_staged_patch_marker(
         &self, tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, task: &DB::Row, marker: &Value,
     ) -> Result<bool> {
@@ -1093,14 +1100,6 @@ where
             Self::workflow_turn_timer_outcome(tx, run_id, timer).await?
         } else if task.get(CHILD_RESUME_EVENT).is_some() {
             Some(Self::workflow_turn_child_outcome(tx, run_id, turn.turn_sequence, task).await?)
-        } else if task["resume_source_kind"] == "workflow_signal" {
-            let signal = super::text(task, "workflow_signal_id")?;
-            if let Some(history_sequence) = Self::pending_signal_receipt(tx, run_id, signal).await?
-                && history_sequence <= turn.history_start_sequence
-            {
-                return Ok(Some(InputApplication { history_sequence, turn_sequence: turn.turn_sequence }));
-            }
-            None
         } else if task[CLAIM_OUTCOME_AUTHORING] == true {
             Self::workflow_turn_command_outcome(tx, run_id, turn.turn_sequence, task).await?
         } else {
@@ -1111,25 +1110,6 @@ where
             history_sequence: outcome.history_sequence,
             turn_sequence: turn.turn_sequence,
         }))
-    }
-
-    async fn pending_signal_receipt(
-        tx: &mut Transaction<'_, DB>, run_id: &str, signal: &str,
-    ) -> Result<Option<i64>> {
-        let received = Self::query("SELECT id FROM workflow_signal_records WHERE workflow_run_id=$1 AND id=$2 AND status='received'")
-            .bind(run_id).bind(signal).fetch_optional(&mut **tx).await?;
-        let Some(received) = received else { return Ok(None); };
-        if DB::string(&received, "id")? != signal {
-            return Ok(None);
-        }
-        let receipt = Self::query(DB::SIGNAL_RECEIVED_SEQUENCE_SQL)
-            .bind(run_id).bind(signal).fetch_optional(&mut **tx).await?;
-        let Some(receipt) = receipt else { return Ok(None); };
-        let sequence = DB::number(&receipt, "sequence")?;
-        if Self::workflow_turn_input_application(tx, run_id, sequence).await?.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(sequence))
     }
 
     async fn workflow_turn_input_application(

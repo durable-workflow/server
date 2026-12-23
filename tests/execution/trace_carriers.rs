@@ -342,19 +342,17 @@ fn command_carrier(mut body: Value, request_id: &str, parent: &str) -> Value {
     body
 }
 
-fn assert_command_link(answer: &Value, receipt: &Value, parent: &str) {
+/// The claim's links: one for each command, in the order of its history.
+fn assert_command_links(answer: &Value, run: &Value, commands: &[(&Value, &str)]) {
     let task = &answer["task"];
-    assert_eq!(task["workflow_command_id"], receipt["command_id"]);
+    let links: Vec<_> = commands.iter().map(|(command, parent)| json!({"kind":"command","command_id":command,"context":{
+        "schema":"durable-workflow.trace-context","version":1,"carrier":{"traceparent":parent}}})).collect();
     assert_eq!(task["observability_links"], json!({"schema":"durable-workflow.trace-links","version":1,
-        "task_id":task["task_id"],"run_id":receipt["run_id"],"namespace":"default","links":[
-            {"kind":"command","command_id":receipt["command_id"],"context":{
-                "schema":"durable-workflow.trace-context","version":1,"carrier":{"traceparent":parent}
-            }}
-        ]}));
+        "task_id":task["task_id"],"run_id":run,"namespace":"default","links":links}));
 }
 
 #[tokio::test]
-async fn an_opted_in_command_link_follows_its_grant_and_stays_out_of_portable_history() {
+async fn opted_in_command_links_follow_their_grant_and_stay_out_of_portable_history() {
     const SIGNAL_PARENT: &str = "00-11111111111111111111111111111111-1111111111111111-01";
     const UPDATE_PARENT: &str = "00-22222222222222222222222222222222-2222222222222222-01";
     let database = TestDatabase::new().await;
@@ -393,11 +391,12 @@ async fn an_opted_in_command_link_follows_its_grant_and_stays_out_of_portable_hi
         }
     }
 
+    let links = [(&signal["command_id"], SIGNAL_PARENT), (&second["command_id"], OTHER_PARENT), (&update["command_id"], UPDATE_PARENT)];
     let first = command_poll(&app, "test", "first", &worker, true).await;
     assert!(first["task"]["history_events"].to_string().contains(update["command_id"].as_str().unwrap()));
-    assert_command_link(&first, &signal, SIGNAL_PARENT);
+    assert_command_links(&first, &started["run_id"], &links);
     let replay = command_poll(&app, "test", "first", &worker, true).await;
-    assert_command_link(&replay, &signal, SIGNAL_PARENT);
+    assert_command_links(&replay, &started["run_id"], &links);
     for (router, opt_in) in [(&app, false), (&disabled, true)] {
         let ordinary = command_poll(router, "test", "first", &worker, opt_in).await;
         assert_eq!(ordinary["task"]["task_id"], first["task"]["task_id"]);
@@ -411,25 +410,22 @@ async fn an_opted_in_command_link_follows_its_grant_and_stays_out_of_portable_hi
     let replacement = command_poll(&app, "test", "replacement", &successor, true).await;
     assert_eq!(replacement["task"]["task_id"], first["task"]["task_id"]);
     assert_eq!(replacement["task"]["workflow_task_attempt"], 2);
-    assert_command_link(&replacement, &signal, SIGNAL_PARENT);
+    assert_command_links(&replacement, &started["run_id"], &links);
     let retired = command_poll(&app, "test", "replacement", &worker, true).await;
     assert_eq!(retired["task"]["task_id"], replacement["task"]["task_id"]);
     assert!(retired["task"].get("observability_links").is_none());
-    let complete = finish_task(&app, &replacement["task"], json!([{"type":"start_timer","delay_seconds":600}])).await;
+    let complete = finish_task(&app, &replacement["task"],
+        json!([{"type":"complete_update","update_id":update["update_id"],"result":envelope(Payload::Long(3))}])).await;
     assert_eq!(complete.0, StatusCode::OK, "{}", complete.1["message"]);
 
+    let (status, third) = request(&app, "POST", signal_path, command_carrier(number(4), "signal-four", OTHER_PARENT)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{third}");
     let ordinary = command_poll(&app, "test", "second", &successor, false).await;
-    assert_eq!(ordinary["task"]["workflow_command_id"], second["command_id"]);
+    assert_eq!(applied(&ordinary["task"])[0]["payload"]["workflow_command_id"], third["command_id"]);
     let reread = command_poll(&app, "test", "second", &successor, true).await;
     assert_eq!(reread["task"]["task_id"], ordinary["task"]["task_id"]);
     assert!(reread["task"].get("observability_links").is_none());
     let complete = finish_task(&app, &ordinary["task"], json!([{"type":"start_timer","delay_seconds":600}])).await;
-    assert_eq!(complete.0, StatusCode::OK, "{}", complete.1["message"]);
-
-    let applying = command_poll(&app, "test", "applying-update", &successor, true).await;
-    assert_command_link(&applying, &update, UPDATE_PARENT);
-    let complete = finish_task(&app, &applying["task"],
-        json!([{"type":"complete_update","update_id":update["update_id"],"result":envelope(Payload::Long(3))}])).await;
     assert_eq!(complete.0, StatusCode::OK, "{}", complete.1["message"]);
 
     for suffix in ["history", "history/export"] {
@@ -468,7 +464,7 @@ async fn a_pending_cancellation_gets_its_own_link_on_a_new_lease() {
     assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
     let (status, prior) = trace_poll(&app, poll_body("prior", &worker), true, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{prior}");
-    assert_command_link(&prior, &signal, SIGNAL_PARENT);
+    assert_command_links(&prior, &started["run_id"], &[(&signal["command_id"], SIGNAL_PARENT)]);
 
     let (status, cancellation) = request(&app, "POST", &format!("/api/workflows/{WORKFLOW}/request-cancellation"),
         traced(json!({"reason":"caller requested cleanup","cleanup_timeout_seconds":120}))).await;
@@ -482,7 +478,7 @@ async fn a_pending_cancellation_gets_its_own_link_on_a_new_lease() {
     let (status, prior_retry) = trace_poll(&app, poll_body("prior", &worker), true, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{prior_retry}");
     assert_eq!(prior_retry["task"]["task_id"], prior["task"]["task_id"]);
-    assert_command_link(&prior_retry, &signal, SIGNAL_PARENT);
+    assert_command_links(&prior_retry, &started["run_id"], &[(&signal["command_id"], SIGNAL_PARENT)]);
 
     let successor = command_registration(&app, "test", "1.20").await;
     let (status, fresh) = trace_poll(&app, poll_body("replacement", &successor), true, "1.20").await;
@@ -490,15 +486,10 @@ async fn a_pending_cancellation_gets_its_own_link_on_a_new_lease() {
     let task = &fresh["task"];
     assert_eq!(task["task_id"], prior["task"]["task_id"]);
     assert_eq!(task["workflow_task_attempt"], 2);
-    assert_eq!(task["workflow_command_id"], signal["command_id"]);
     assert_eq!(&task["cancellation_request"], pending);
     let parent = format!("00-{TRACE_ID}-00f067aa0ba902b7-01");
-    assert_eq!(task["observability_links"], json!({"schema":"durable-workflow.trace-links","version":1,
-        "namespace":"default","run_id":run,"task_id":task["task_id"],"links":[
-            {"kind":"command","command_id":pending["request_id"],"context":{
-                "schema":"durable-workflow.trace-context","version":1,"carrier":{"traceparent":parent}
-            }}
-        ]}));
+    assert_command_links(&fresh, &started["run_id"], &[(&pending["request_id"], &parent), (&signal["command_id"], SIGNAL_PARENT)]);
+
     let (status, retry) = trace_poll(&app, poll_body("replacement", &successor), true, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{retry}");
     assert_eq!(retry["task"]["observability_links"], task["observability_links"]);

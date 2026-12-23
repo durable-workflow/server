@@ -368,8 +368,8 @@ async fn signal_application_satisfies_then_cancels_the_original_physical_timeout
                 "ConditionWaitOpened",
                 "TimerScheduled",
                 "SignalReceived",
-                "MessageCursorAdvanced",
                 "SignalApplied",
+                "MessageCursorAdvanced",
                 "ConditionWaitSatisfied",
                 "TimerCancelled",
                 "WorkflowCompleted"
@@ -445,27 +445,12 @@ async fn buffered_condition_input_keeps_zero_and_positive_timer_semantics_distin
             );
             observed(&database, &app, namespace, &run).await;
             let task = claim(&app, namespace, "condition-worker", 0).await;
-            assert_eq!(
-                task["resume_source_kind"],
-                if seconds == 0 {
-                    "timer"
-                } else {
-                    "workflow_signal"
-                }
-            );
+            assert_eq!(task["resume_source_kind"], if seconds == 0 { json!("timer") } else { Value::Null }, "{task}");
+            assert_eq!(applied(&task).len(), 1, "{task}");
             assert_eq!(
                 finish(&app, namespace, &task, if seconds > 0 { met(1) } else { close(false) }).await.0,
                 StatusCode::OK
             );
-            // The zero timeout fired before the condition took the buffered
-            // signal. That signal is declared, so it can still advance the
-            // run without a wait: Server 2.10.0 holds the close and delivers
-            // it first (`PendingMessageTask`), and nothing is rejected.
-            if seconds == 0 {
-                let delivery = claim(&app, namespace, "condition-worker", 0).await;
-                assert_eq!(delivery["resume_source_kind"], "workflow_signal", "{delivery}");
-                assert_eq!(finish(&app, namespace, &delivery, close(false)).await.0, StatusCode::OK);
-            }
             assert_eq!(
                 task_retry::rows(
                     &database,
@@ -497,13 +482,9 @@ async fn input_after_fire_advances_a_later_wait_and_preserves_the_expired_occurr
         receive(&app, namespace, &run).await;
         let task = claim(&app, namespace, "condition-worker", 0).await;
         assert_eq!(task["resume_source_kind"], "timer");
-        let done = finish(
-            &app,
-            namespace,
-            &task,
-            json!([condition(json!(60))]),
-        )
-        .await;
+        // The same task holds the input, and it satisfies the later wait.
+        assert_eq!(applied(&task).len(), 1, "{task}");
+        let done = finish(&app, namespace, &task, json!([condition(json!(60)), {"type": "resolve_condition_wait", "sequence": 2}])).await;
         assert_eq!(done.0, StatusCode::OK, "{}", done.1);
         let history = read(&app, namespace, &run, "history").await;
         let events = history["events"].as_array().unwrap();
@@ -517,20 +498,7 @@ async fn input_after_fire_advances_a_later_wait_and_preserves_the_expired_occurr
             opens[0]["payload"]["condition_wait_id"],
             opens[1]["payload"]["condition_wait_id"]
         );
-        assert_eq!(
-            observed(&database, &app, namespace, &run).await["current_waits"]["returned_count"],
-            1
-        );
-        let task = claim(&app, namespace, "condition-worker", 0).await;
-        assert_eq!(task["resume_source_kind"], "workflow_signal");
-        assert_eq!(
-            finish(&app, namespace, &task, met(2)).await.0,
-            StatusCode::OK
-        );
-        let final_history = read(&app, namespace, &run, "history").await;
-        let satisfied: Vec<_> = final_history["events"]
-            .as_array()
-            .unwrap()
+        let satisfied: Vec<_> = events
             .iter()
             .filter(|e| e["event_type"] == "ConditionWaitSatisfied")
             .collect();
@@ -557,7 +525,7 @@ async fn claimed_input_after_timeout_fire_does_not_satisfy_or_cancel_that_wait()
         .await;
         receive(&app, namespace, &run).await;
         let task = claim(&app, namespace, "condition-worker", 0).await;
-        assert_eq!(task["resume_source_kind"], "workflow_signal");
+        assert_eq!(applied(&task).len(), 1, "{task}");
         // Servers before 3.75.1 fired the timer although the signal came first
         // (Server #2109), and runs with such a history go on.
         database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
@@ -823,7 +791,7 @@ async fn sqlite_condition_application_failure_keeps_signal_and_pending_timer_ori
     assert_eq!(
         task_retry::rows(
             &database,
-            "SELECT COUNT(*) FROM workflow_signal_records WHERE status='received'"
+            "SELECT COUNT(*) FROM workflow_signal_records WHERE status='applied'"
         )
         .await,
         1

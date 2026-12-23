@@ -579,7 +579,7 @@ store_methods! {
         self.complete_or_checkpoint(workflow["task"]["task_id"].as_str().unwrap(), json!({"lease_owner":"count-worker",
             "workflow_task_attempt":workflow["task"]["workflow_task_attempt"],
             "commands":[{"type":"complete_workflow","result":input()}]}),
-            Arc::new(Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None, None).await.unwrap();
+            Arc::new(Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None).await.unwrap();
         let config = QueryTaskConfig { timeout_seconds: 10, ..Default::default() };
         // A positive-wait query still uses the existing coordinated path but
         // finds a task immediately. It is the unchanged five-lock control.

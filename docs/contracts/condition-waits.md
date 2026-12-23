@@ -24,9 +24,9 @@ restarts it.
 
 ## Evaluating
 
-In every workflow task, after it has applied the new signals and updates, the
-worker evaluates each condition that is still open. That includes the task of an
-update.
+A task's history applies every signal and update that arrived before the task was
+handed out (see [Messages](workflow-messages.md)). In every task, after it has run
+their handlers, the worker evaluates each condition that is still open.
 
 - **False:** the worker says nothing about that wait. It stays open, with its
   time limit.
@@ -37,9 +37,9 @@ update.
 ```
 
 The Server records `ConditionWaitSatisfied`, cancels the time limit and decides
-the race if the wait stands in one. The completion may carry the workflow's next
-steps as well. If nothing follows the wait's end in the completion, the Server
-creates another workflow task.
+the race if the wait stands in one. The workflow goes on in the same task, and
+its next steps follow in the same completion. The Server creates no other task
+for the end of a condition.
 
 A worker whose conditions are all false, and which has nothing else to record,
 reports the task as failed with the type `WorkflowTaskWaitingForHistory`. The
@@ -72,8 +72,7 @@ limit is evaluated first, also when its task comes after the limit
 
 | Answer | Meaning |
 | --- | --- |
-| `409 condition_wait_ended` | The wait ended after the worker claimed the task. Nothing is recorded, and the task is offered again with the new history. An update in it stays accepted. |
-| `409 signal_queued_behind_selection`, `409 update_queued_behind_wake` | The same for the task of a signal whose race was decided meanwhile, and for the task of an update when any wait ended meanwhile. |
+| `409 condition_wait_ended` | The wait ended after the worker claimed the task. Nothing is recorded, and the task is offered again with the new history. The worker answers its updates then. |
 | `409 condition_wait_not_open` | The wait wasn't open in the history that the worker had, or it is named twice. |
 | `422 invalid_condition_wait_sequence` | The command names no sequence. |
 
@@ -81,13 +80,10 @@ limit is evaluated first, also when its task comes after the limit
 
 `ConditionWaitSatisfied` says what the worker had when it decided:
 
-- `history_sequence`: the last event of its history. When replay reaches the
-  event, it shows the workflow the signals and updates up to there.
+- `history_sequence`: the last event of its history.
 - `resolved_at`: the task's `started_at`, which the Server sends with the task.
   Workflow time after the wait is this time. It is never earlier than the last
   event of the task's history. After a time limit it is the time of `TimerFired`.
-
-A signal is recorded as applied whether or not it made a condition true.
 
 ## Groups
 

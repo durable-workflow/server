@@ -346,7 +346,7 @@ store_methods! {
                         "commands":[{"type":"schedule_activity","activity_type":"receipt","arguments":input}]}),
                         Arc::new(Semaphore::new(1)), Default::default(), None,
                         super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
-                        Default::default(), None, None).await.unwrap();
+                        Default::default(), None).await.unwrap();
                 }
             }
             let PollAdmission::Fenced(fence) = store.admit_worker_poll("worker", "received").await.unwrap()

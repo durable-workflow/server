@@ -972,7 +972,7 @@ async fn a_stop_wakes_a_held_scope_delivery_while_an_update_waits() {
     let (status, refused) = report(&app, &held.leased, Outcome::Complete).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     let mut woken = claim(&app, "scope-worker", "test").await;
-    if woken["workflow_update_id"].is_string() {
+    if applied_update(&woken).is_string() {
         let (status, body) = complete(&app, &woken, json!([{"type": "complete_update", "update_id": update["update_id"],
             "result": envelope(Payload::Null)}])).await;
         assert_eq!(status, StatusCode::OK, "{body}");

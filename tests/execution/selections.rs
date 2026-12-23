@@ -1370,11 +1370,11 @@ async fn selection_observation_sqlite_failures_keep_original_selection_and_no_re
     database.remove().await;
 }
 
-/// Server #1875: a signal task claimed before the selection's child won is
-/// not recorded. Its worker decided the selection without that win, so the
-/// task returns to polling and is delivered again with it.
+/// Server #1875: a signal decides its selection when the task that carries it
+/// is handed out. A child that finishes while the worker computes comes too
+/// late, and the completion is recorded.
 #[tokio::test]
-async fn signal_task_claimed_before_a_child_wins_its_selection_is_delivered_again() {
+async fn a_signal_handed_out_wins_its_selection_before_a_child_that_finishes_later() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -1394,31 +1394,14 @@ async fn signal_task_claimed_before_a_child_wins_its_selection_is_delivered_agai
     let (status, completed) = finish_task(&app, &child,
         json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
     assert_eq!(status, StatusCode::OK, "{completed}");
-    let before = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    let winner = before.as_array().unwrap().iter().find(|event| event["event_type"] == "SelectionResolved").unwrap();
-    assert_eq!(winner["payload"]["operation_kind"], "child");
-
-    // The worker took the signal as the winner.
-    let (status, refused) = finish_task(&app, &claimed,
-        json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["reason"], "signal_queued_behind_selection");
-    assert_eq!(refused["recorded"], false);
-    assert_eq!(refused["task_status"], "ready");
-    assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, before);
-
-    // Delivered again after the win, the signal reaches the losing wait.
-    let next = poll(&app, "selection-parent-worker", "workflow").await;
-    assert_eq!(next["task_id"], claimed["task_id"], "{next}");
-    let (status, result) = finish_task(&app, &next, json!([{"type":"open_signal_wait","signal_name":"after"}])).await;
+    let (status, result) = finish_task(&app, &claimed, json!([{"type":"open_signal_wait","signal_name":"after"}])).await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    assert!(history.as_array().unwrap().iter().any(|event| event["event_type"] == "SignalApplied"), "{history}");
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let events = history.as_array().unwrap();
     let winners: Vec<_> = events.iter().filter(|event| event["event_type"] == "SelectionResolved").collect();
     assert_eq!(winners.len(), 1);
-    assert_eq!(winners[0]["payload"]["operation_kind"], "child");
+    assert_eq!(winners[0]["payload"]["operation_kind"], "signal");
+    assert_eq!(events.iter().filter(|event| event["event_type"] == "ChildRunCompleted").count(), 1, "{history}");
     runtime.close().await;
     database.remove().await;
 }

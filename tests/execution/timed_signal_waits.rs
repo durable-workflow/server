@@ -742,10 +742,10 @@ async fn sqlite_projection_failure_rolls_back_signal_application_and_timer_cance
         StatusCode::OK
     );
     receive(&app, &run).await;
-    let task = poll(&app, "atomic-signal-apply", "workflow").await;
     let prefix = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     database.execute("CREATE TRIGGER reject_signal_application BEFORE UPDATE ON workflow_run_waits WHEN NEW.source_status='applied' BEGIN SELECT RAISE(ABORT, 'signal projection rejected'); END").await;
-    let result = finish_task(&app, &task, close()).await;
+    let claim = json!({"worker_id":"atomic-signal-apply","task_queue":"test","timeout_seconds":0});
+    let result = request(&app, "POST", "/api/worker/workflow-tasks/poll", claim).await;
     assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE, "{}", result.1);
     assert_eq!(
         run_history(&app, &run["workflow_id"], &run["run_id"]).await,
@@ -770,6 +770,7 @@ async fn sqlite_projection_failure_rolls_back_signal_application_and_timer_cance
     database
         .execute("DROP TRIGGER reject_signal_application")
         .await;
+    let task = poll(&app, "atomic-signal-apply", "workflow").await;
     assert_eq!(finish_task(&app, &task, close()).await.0, StatusCode::OK);
     runtime.close().await;
     database.remove().await;

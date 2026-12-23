@@ -162,7 +162,7 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     assert_eq!(status, StatusCode::OK, "{receipt}");
     let successor = &receipt["workflow_poll"]["answer"]["task"];
     assert_eq!(successor["run_id"], run["run_id"], "{receipt}");
-    assert_eq!(successor["workflow_update_id"], admitted["update_id"]);
+    assert_eq!(applied_update(&successor), admitted["update_id"]);
     assert_eq!(successor[EFFECTIVE], json!(["go.selector-order"]));
     assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 2);
     assert_eq!(receipt["carried_workflow_task_turn"][EFFECTIVE], successor[EFFECTIVE]);

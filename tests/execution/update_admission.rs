@@ -19,12 +19,6 @@ async fn complete_update(app: &Router, task: &Value, update_id: &Value, value: i
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
 }
 
-fn accepted_event<'a>(history: &'a Value, update_id: &Value) -> &'a Value {
-    history.as_array().unwrap().iter()
-        .find(|event| event["event_type"] == "UpdateAccepted" && event["payload"]["update_id"] == *update_id)
-        .unwrap_or_else(|| panic!("no UpdateAccepted for {update_id}: {history}"))
-}
-
 fn event_types(history: &Value) -> Vec<String> {
     history.as_array().unwrap().iter()
         .map(|event| event["event_type"].as_str().unwrap().to_owned()).collect()
@@ -42,14 +36,17 @@ async fn tracked_turns_record_successful_and_failed_update_applications() {
     let run = start(&app, workflow).await;
     open_update_wait(&app, worker).await;
     let mut expected = Vec::new();
-    for (index, event_kind) in ["UpdateApplied", "UpdateCompleted"].into_iter().enumerate() {
+    for (index, succeeds) in [true, false].into_iter().enumerate() {
         let accepted = update(&app, workflow, 1).await;
         assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
         let update_id = &accepted.1["update_id"];
         let task = poll(&app, worker, "workflow").await;
-        assert_eq!(&task["workflow_update_id"], update_id);
+        assert_eq!(&applied_update(&task), update_id);
+        let applied = task["history_events"].as_array().unwrap().iter()
+            .find(|event| event["event_type"] == "UpdateApplied" && event["payload"]["update_id"] == *update_id).unwrap();
+        expected.push((applied["sequence"].to_string(), (index + 2).to_string()));
         assert_eq!(turn_inputs(&database).await, expected);
-        let command = if event_kind == "UpdateApplied" {
+        let command = if succeeds {
             json!({"type":"complete_update","update_id":update_id,"result":envelope(Payload::Long(1))})
         } else {
             json!({"type":"fail_update","update_id":update_id,"message":"Update rejected by the workflow"})
@@ -57,14 +54,10 @@ async fn tracked_turns_record_successful_and_failed_update_applications() {
         let (status, result) = finish_task(&app, &task, json!([command.clone()])).await;
         assert_eq!(status, StatusCode::OK, "{result}");
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-        let application = history.as_array().unwrap().iter()
-            .find(|event| event["event_type"] == event_kind && event["payload"]["update_id"] == *update_id)
-            .unwrap_or_else(|| panic!("no {event_kind} for {update_id}: {history}"));
-        if event_kind == "UpdateCompleted" {
-            assert!(application["payload"]["failure_id"].is_string(), "{application}");
-        }
-        expected.push((application["sequence"].to_string(), (index + 2).to_string()));
-        assert_eq!(turn_inputs(&database).await, expected);
+        let answer = history.as_array().unwrap().iter()
+            .find(|event| event["event_type"] == "UpdateCompleted" && event["payload"]["update_id"] == *update_id)
+            .unwrap_or_else(|| panic!("no answer for {update_id}: {history}"));
+        assert_eq!(answer["payload"]["failure_id"].is_string(), !succeeds, "{answer}");
         let (status, replay) = finish_task(&app, &task, json!([command])).await;
         assert_eq!(status, StatusCode::OK, "{replay}");
         assert_eq!(replay["recorded"], false);
@@ -75,88 +68,39 @@ async fn tracked_turns_record_successful_and_failed_update_applications() {
 }
 
 #[tokio::test]
-async fn updates_admitted_during_open_tasks_follow_their_completion_in_order() {
+async fn updates_around_the_first_task_are_answered_in_order() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     update_worker(&app, "update-worker").await;
     let started = start(&app, "open-task-updates").await;
-    // The first workflow task is ready, then leased, when each update arrives.
-    let first = update(&app, "open-task-updates", 1).await;
-    assert_eq!(first.0, StatusCode::ACCEPTED, "{}", first.1);
-    assert_eq!(first.1["update_status"], "accepted", "{}", first.1);
+    // One arrives before the first task is handed out, two while a worker has it.
+    let mut sent = vec![update(&app, "open-task-updates", 1).await.1["update_id"].clone()];
     let initial = poll(&app, "update-worker", "workflow").await;
-    assert!(initial["workflow_update_id"].is_null(), "{initial}");
-    let second = update(&app, "open-task-updates", 2).await;
-    assert_eq!(second.0, StatusCode::ACCEPTED, "{}", second.1);
-    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    for receipt in [&first, &second] {
-        let accepted = &accepted_event(&history, &receipt.1["update_id"])["payload"];
-        assert_eq!(accepted["ordering_state"], "ready", "{accepted}");
-        assert!(accepted["queued_behind_command_id"].is_null(), "{accepted}");
+    assert_eq!(applied_updates(&initial), sent, "{initial}");
+    for value in [2, 3] {
+        sent.push(update(&app, "open-task-updates", value).await.1["update_id"].clone());
     }
-    let finished = finish_task(&app, &initial,
-        json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
+    let finished = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", initial["task_id"].as_str().unwrap()),
+        json!({"lease_owner":initial["lease_owner"],"workflow_task_attempt":initial["workflow_task_attempt"],
+            "commands":answering(&initial, json!([{"type":"open_signal_wait","signal_name":"finish"}]))})).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
-    // Each update gets its own task, in admission order, after the open one.
     let delivered = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(delivered["workflow_update_id"], first.1["update_id"], "{delivered}");
+    assert_eq!(applied_updates(&delivered), sent[1..], "{delivered}");
     assert_eq!(poll(&app, "update-worker", "workflow").await, Value::Null);
-    complete_update(&app, &delivered, &first.1["update_id"], 1).await;
-    let next = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(next["workflow_update_id"], second.1["update_id"], "{next}");
-    complete_update(&app, &next, &second.1["update_id"], 2).await;
+    let answered = finish_task(&app, &delivered, answering(&delivered, json!([]))).await;
+    assert_eq!(answered.0, StatusCode::OK, "{}", answered.1);
     assert_eq!(poll(&app, "update-worker", "workflow").await, Value::Null);
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    let completed = history.as_array().unwrap().iter()
-        .filter(|event| event["event_type"] == "UpdateCompleted")
-        .map(|event| event["payload"]["update_id"].clone()).collect::<Vec<_>>();
-    assert_eq!(completed, [first.1["update_id"].clone(), second.1["update_id"].clone()]);
+    for kind in ["UpdateAccepted", "UpdateApplied", "UpdateCompleted"] {
+        let updates = history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind)
+            .map(|event| event["payload"]["update_id"].clone()).collect::<Vec<_>>();
+        assert_eq!(updates, sent, "{kind}");
+    }
     // The run is still waiting for its signal.
     assert_eq!(finish_signal(&app, "open-task-updates").await.0, StatusCode::ACCEPTED);
     let signalled = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(signalled["resume_source_kind"], "workflow_signal", "{signalled}");
-    runtime.close().await;
-    database.remove().await;
-}
-
-#[tokio::test]
-async fn an_update_queues_behind_an_unapplied_signal() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    update_worker(&app, "update-worker").await;
-    let started = start(&app, "queued-update").await;
-    let initial = poll(&app, "update-worker", "workflow").await;
-    let signal = finish_signal(&app, "queued-update").await;
-    assert_eq!(signal.0, StatusCode::ACCEPTED, "{}", signal.1);
-    let queued = update(&app, "queued-update", 5).await;
-    assert_eq!(queued.0, StatusCode::ACCEPTED, "{}", queued.1);
-    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    let accepted = &accepted_event(&history, &queued.1["update_id"])["payload"];
-    assert_eq!(
-        (accepted["ordering_state"].clone(), accepted["queued_behind_command_id"].clone(),
-            accepted["queued_behind_command_sequence"].clone(), accepted["queued_behind_command_type"].clone()),
-        (json!("queued"), signal.1["command_id"].clone(), signal.1["command_sequence"].clone(), json!("signal")),
-        "{accepted}"
-    );
-    let finished = finish_task(&app, &initial,
-        json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
-    assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
-    // The earlier signal is delivered first; the update follows it.
-    let signalled = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(signalled["resume_source_kind"], "workflow_signal", "{signalled}");
-    assert!(signalled["workflow_update_id"].is_null(), "{signalled}");
-    let applied = finish_task(&app, &signalled,
-        json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
-    assert_eq!(applied.0, StatusCode::OK, "{}", applied.1);
-    let delivered = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(delivered["workflow_update_id"], queued.1["update_id"], "{delivered}");
-    complete_update(&app, &delivered, &queued.1["update_id"], 5).await;
-    let types = event_types(&run_history(&app, &started["workflow_id"], &started["run_id"]).await);
-    let position = |name: &str| types.iter().position(|event| event == name)
-        .unwrap_or_else(|| panic!("{name} missing: {types:?}"));
-    assert!(position("SignalApplied") < position("UpdateApplied"), "{types:?}");
+    assert!(applied_signal(&signalled).is_string(), "{signalled}");
     runtime.close().await;
     database.remove().await;
 }
@@ -176,7 +120,7 @@ async fn a_rejected_signal_does_not_hold_back_later_updates() {
     let accepted = update(&app, "rejected-signal-update", 3).await;
     assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
     let delivered = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(delivered["workflow_update_id"], accepted.1["update_id"], "{delivered}");
+    assert_eq!(applied_update(&delivered), accepted.1["update_id"], "{delivered}");
     complete_update(&app, &delivered, &accepted.1["update_id"], 3).await;
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let advanced = history.as_array().unwrap().iter()
@@ -207,7 +151,7 @@ async fn a_waiting_acknowledgement_delivers_a_pending_update() {
     assert!(next.is_string(), "{}", acknowledged.1);
     let delivered = poll(&app, "update-worker", "workflow").await;
     assert_eq!(delivered["task_id"], next);
-    assert_eq!(delivered["workflow_update_id"], accepted.1["update_id"], "{delivered}");
+    assert_eq!(applied_update(&delivered), accepted.1["update_id"], "{delivered}");
     complete_update(&app, &delivered, &accepted.1["update_id"], 4).await;
     runtime.close().await;
     database.remove().await;
@@ -222,12 +166,14 @@ async fn tracked_waiting_acknowledgement_preserves_distinct_turns_at_equal_cuts(
     let worker = "equal-cut-worker";
     let workflow = "tracked-equal-cuts";
     update_worker(&app, worker).await;
+    // This one has no handler for the update, so it stays for the next task.
+    register(&app, "first-worker", json!(["echo"]), json!([])).await;
     let run = start(&app, workflow).await;
     let (status, accepted) = update(&app, workflow, 4).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let prefix = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let cut = &prefix.as_array().unwrap().last().unwrap()["sequence"];
-    let first = poll(&app, worker, "workflow").await;
+    let first = poll(&app, "first-worker", "workflow").await;
     assert_eq!(first["workflow_task_turn"], json!({"turn_sequence":1,"history_start_sequence":cut,"history_end_sequence":null}));
     let (status, acknowledged) = request(&app, "POST",
         &format!("/api/worker/workflow-tasks/{}/fail", first["task_id"].as_str().unwrap()),
@@ -237,9 +183,11 @@ async fn tracked_waiting_acknowledgement_preserves_distinct_turns_at_equal_cuts(
     assert_eq!(acknowledged["outcome"], "waiting_for_history");
     let second = poll(&app, worker, "workflow").await;
     assert_eq!(second["task_id"], acknowledged["next_task_id"]);
-    assert_eq!(second["workflow_update_id"], accepted["update_id"]);
+    assert_eq!(applied_update(&second), accepted["update_id"]);
     assert_eq!(second["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
-    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, prefix);
+    let applied = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let kinds = event_types(&applied);
+    assert_eq!(kinds[prefix.as_array().unwrap().len()..], ["UpdateApplied", "MessageCursorAdvanced"], "{applied}");
     let path = format!("/api/worker/workflow-tasks/{}/history", second["task_id"].as_str().unwrap());
     let mut page_request = json!({"lease_owner":second["lease_owner"],"workflow_task_attempt":second["workflow_task_attempt"],"history_page_size":1});
     let (status, page) = request(&app, "POST", &path, page_request.clone()).await;
@@ -260,7 +208,7 @@ async fn tracked_waiting_acknowledgement_preserves_distinct_turns_at_equal_cuts(
 }
 
 #[tokio::test]
-async fn a_child_resolves_while_its_parent_has_an_update_task() {
+async fn a_child_ends_while_its_parent_has_an_update_task() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -271,31 +219,20 @@ async fn a_child_resolves_while_its_parent_has_an_update_task() {
     let scheduled = finish_task(&app, &initial, json!([child_command(1)])).await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     let child = poll(&app, "child-worker", "workflow").await;
-    // The parent waits on its child; the update gets its own task.
     let accepted = update(&app, "update-parent", 6).await;
     assert_eq!(accepted.0, StatusCode::ACCEPTED, "{}", accepted.1);
     let finished = finish_task(&app, &child,
         json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
-    // The resolution gets its own resume task. The update waits for it, so
-    // the update's history never ends at a resolution no task consumed
-    // (Server #1811).
-    let resume = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(resume["resume_source_kind"], "child_workflow_run", "{resume}");
-    assert_eq!(poll(&app, "update-worker", "workflow").await, Value::Null);
-    let waiting = finish_task(&app, &resume, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
-    assert_eq!(waiting.0, StatusCode::OK, "{}", waiting.1);
-    let update_task = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(update_task["workflow_update_id"], accepted.1["update_id"], "{update_task}");
-    complete_update(&app, &update_task, &accepted.1["update_id"], 6).await;
-    assert_eq!(finish_signal(&app, "update-parent").await.0, StatusCode::ACCEPTED);
-    let signalled = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(signalled["resume_source_kind"], "workflow_signal", "{signalled}");
-    let completed = finish_task(&app, &signalled,
-        json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
+    // One task holds both, and the workflow can close in it.
+    let task = poll(&app, "update-worker", "workflow").await;
+    assert_eq!(applied_update(&task), accepted.1["update_id"], "{task}");
+    assert!(event_types(&task["history_events"]).contains(&"ChildRunCompleted".to_owned()), "{task}");
+    let completed = finish_task(&app, &task,
+        answering(&task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}]))).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
+    assert_eq!(poll(&app, "update-worker", "workflow").await, Value::Null);
     let types = event_types(&run_history(&app, &parent["workflow_id"], &parent["run_id"]).await);
-    assert!(types.iter().any(|event| event == "ChildRunCompleted"), "{types:?}");
     assert_eq!(types.last().map(String::as_str), Some("WorkflowCompleted"), "{types:?}");
     runtime.close().await;
     database.remove().await;

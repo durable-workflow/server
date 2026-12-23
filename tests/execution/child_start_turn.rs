@@ -384,14 +384,11 @@ async fn an_update_task_does_not_replace_the_start_turn() {
     let (status, body) = finish_task(&app, &first, json!([child(Some("started"))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let root = poll(&app, "worker", "workflow").await;
-    assert!(root["workflow_update_id"].is_null(), "the root start turn first: {root}");
+    assert_eq!(applied_update(&root), update["update_id"], "one task holds both: {root}");
     assert_eq!(events(&root, "ChildRunStarted").len(), 1, "{root}");
-    assert_eq!(poll(&app, "worker", "workflow").await, Value::Null, "the update waits for the start turn");
-    assert_eq!(parent_tasks(&database, &started["run_id"]).await, 3, "the claim, the update task and the turn");
-    let (status, body) = finish_task(&app, &root, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
+    let (status, body) = finish_task(&app, &root, answering(&root, json!([{"type":"open_signal_wait","signal_name":"finish"}]))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let delivered = poll(&app, "worker", "workflow").await;
-    assert_eq!(delivered["workflow_update_id"], update["update_id"], "the update task remains: {delivered}");
+    assert_eq!(poll(&app, "worker", "workflow").await, Value::Null);
     runtime.close().await;
     database.remove().await;
 }

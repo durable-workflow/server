@@ -315,7 +315,7 @@ async fn scenario(app: &Router, mode: Mode) -> (Vec<Stored>, Value) {
         json!({"input":envelope(Payload::Array(vec![Payload::Array(vec![Payload::Long(3)])])),"wait_for":"accepted"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{update}");
     let task = claim_workflow(app, &worker, &main).await;
-    assert_eq!(task["resume_source_kind"], "workflow_update", "{task}");
+    assert_eq!(applied_update(&task), update["update_id"], "{task}");
     complete(app, &task, json!([{"type":"complete_update","update_id":update["update_id"],
         "result":payload(mode, &value("update-result"))}])).await;
 

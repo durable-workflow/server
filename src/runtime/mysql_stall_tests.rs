@@ -110,7 +110,7 @@ impl Stall {
                 "start_to_close_timeout":120,"schedule_to_close_timeout":600}]
         }), Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
             super::super::carried_polls::Config { protocol:Some("1.20"), pages:Default::default(), default_wait:30 },
-            Default::default(), None, None).await.unwrap();
+            Default::default(), None).await.unwrap();
         assert_eq!(result["created_task_ids"].as_array().unwrap().len(), 1);
     }
 

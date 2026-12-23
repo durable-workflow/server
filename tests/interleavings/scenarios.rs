@@ -427,20 +427,16 @@ fn activity_signal(turn: &Turn) -> Step {
     }
 }
 
-/// An update applied while an activity runs; completes when the activity
-/// has an outcome and no update is open.
+/// An update applied while an activity runs; completes when the activity has an
+/// outcome. The model's worker answers the updates itself.
 fn update(turn: &Turn) -> Step {
-    let mut commands = Vec::new();
-    if let Some((id, value)) = turn.update() {
-        commands.push(json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))}));
-    }
     if !turn.has("ActivityScheduled") {
-        commands
-            .push(schedule("act", json!({"start_to_close_timeout": 90, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
-    } else if outcome(turn, "act").is_some() && turn.open_updates() == 0 {
-        commands.push(complete_workflow("updated"));
+        return Step::Complete(vec![schedule(
+            "act",
+            json!({"start_to_close_timeout": 90, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}}),
+        )]);
     }
-    Step::Complete(commands)
+    Step::Complete(if outcome(turn, "act").is_some() { vec![complete_workflow("updated")] } else { vec![] })
 }
 
 /// A scenario with a planted bug, to prove the search itself. It isn't one of
@@ -485,13 +481,8 @@ fn planted(turn: &Turn) -> Step {
     Step::Complete(vec![])
 }
 
-/// Awaits two timers together inside a scope, as an SDK's
-/// all-of does. An update's task runs only the handler (Server #2063), so the
-/// workflow continues in the turn that the group's last outcome starts.
+/// Awaits two timers together inside a scope, as an SDK's all-of does.
 fn group_update(turn: &Turn) -> Step {
-    if let Some((id, value)) = turn.update() {
-        return Step::Complete(vec![json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))})]);
-    }
     if !turn.has("TimerScheduled") {
         let opened = turn.of("CancellationScopeOpened").next().and_then(|event| event["payload"]["scope_id"].as_str().map(str::to_owned));
         let scope = opened.or_else(|| turn.calls.iter().find_map(|call| call["scope_id"].as_str().map(str::to_owned)));
@@ -766,13 +757,9 @@ struct Condition {
     extra: Value,
 }
 
-/// The inputs that workflow code has seen: those applied in history, and the
-/// signal or update of this task.
+/// The inputs that workflow code has seen.
 fn seen_inputs(turn: &Turn) -> usize {
-    let applied = |kind: &str, id: &str, current: &Value| turn.of(kind).filter(|event| event["payload"][id] != *current).count();
-    let (signal, update) = (&turn.task["workflow_signal_id"], turn.update());
-    applied("SignalApplied", "signal_id", signal) + usize::from(signal.is_string())
-        + applied("UpdateApplied", "update_id", &Value::Null) + usize::from(update.is_some())
+    turn.of("SignalApplied").count() + turn.of("UpdateApplied").count()
 }
 
 /// What an SDK sends for its conditions: it opens the ones it hasn't opened,
@@ -801,21 +788,12 @@ fn condition_commands(turn: &Turn, conditions: &[Condition]) -> Vec<Value> {
     open
 }
 
-/// An update's task runs its handler first.
-fn handler(turn: &Turn) -> Vec<Value> {
-    turn.update().map(|(id, value)| json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))}))
-        .into_iter().collect()
-}
-
-/// Ends the turn, and the workflow with it once its wait is over. A cancelled
-/// run holds its updates and closes them itself.
-fn pass(turn: &Turn, passed: bool, steps: Vec<Value>) -> Step {
-    let mut commands = handler(turn);
-    commands.extend(steps);
-    if passed && (turn.open_updates() == 0 || turn.task["cancellation_request"].is_object()) {
-        commands.push(complete_workflow("passed"));
+/// Ends the turn, and the workflow with it once its wait is over.
+fn pass(passed: bool, mut steps: Vec<Value>) -> Step {
+    if passed {
+        steps.push(complete_workflow("passed"));
     }
-    Step::Complete(commands)
+    Step::Complete(steps)
 }
 
 fn member(id: &str, size: usize, index: usize) -> Value {
@@ -844,7 +822,7 @@ fn conditions_together(turn: &Turn) -> Step {
         timer.as_object_mut().unwrap().extend(frame(2).as_object().unwrap().clone());
         commands.push(timer);
     }
-    pass(turn, ended(seen_inputs(turn)), commands)
+    pass(ended(seen_inputs(turn)), commands)
 }
 
 /// The first of: one input, a timer. The timer's win leaves the condition open.
@@ -856,7 +834,7 @@ fn condition_race(turn: &Turn) -> Step {
         in_group(entry)
     };
     if turn.has("SelectionResolved") {
-        return pass(turn, true, vec![]);
+        return pass(true, vec![]);
     }
     let mut commands = condition_commands(turn, &[Condition { key: "one", needs: 1, extra: frame(0, "input", "condition") }]);
     if !turn.has("TimerScheduled") {
@@ -864,7 +842,7 @@ fn condition_race(turn: &Turn) -> Step {
         timer.as_object_mut().unwrap().extend(frame(1, "timer", "timer").as_object().unwrap().clone());
         commands.push(timer);
     }
-    pass(turn, seen_inputs(turn) > 0, commands)
+    pass(seen_inputs(turn) > 0, commands)
 }
 
 /// One input or a time limit. The model checks that an input in time comes
@@ -880,7 +858,7 @@ fn older_condition(turn: &Turn) -> Step {
 }
 
 /// The workflow waits for the first condition. A cancellation is delivered
-/// there, but not in an update's task.
+/// there, unless the same task ends the wait.
 fn limited_conditions(turn: &Turn, conditions: &[Condition]) -> Step {
     if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
         return cleanup_then_complete(turn);
@@ -889,7 +867,7 @@ fn limited_conditions(turn: &Turn, conditions: &[Condition]) -> Step {
     if !passed && let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str().filter(|_| turn.calls.is_empty()) {
         return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 1, "call_kind": "condition"}));
     }
-    pass(turn, passed, condition_commands(turn, conditions))
+    pass(passed, condition_commands(turn, conditions))
 }
 
 /// A side effect, then a scope with a signal wait in it. An SDK checkpoints
@@ -926,13 +904,8 @@ fn cancelled_scope_prefix(turn: &Turn) -> Step {
 
 /// A child on a queue of its own, then an activity, both with
 /// `wait_cancellation_completed`. A cancellation is delivered at the one the
-/// run waits for, once that has stopped, and one cleanup activity follows. An
-/// update's task runs only its handler, so it can't deliver the cancellation
-/// (Server #2063).
+/// run waits for, once that has stopped, and one cleanup activity follows.
 fn cancelled_child(turn: &Turn) -> Step {
-    if let Some((id, value)) = turn.update() {
-        return Step::Complete(vec![json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value + 1))})]);
-    }
     if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
         return cleanup_then_complete(turn);
     }
@@ -963,18 +936,14 @@ fn cancelled_child(turn: &Turn) -> Step {
 }
 
 /// Everything at once: an activity with retry and a timer, a `note` handler,
-/// updates, and completion once `stop`, the activity and the timer are done
-/// and no update is open.
+/// updates, and completion once `stop`, the activity and the timer are done.
 fn mixed(turn: &Turn) -> Step {
     let mut commands = Vec::new();
-    if let Some((id, value)) = turn.update() {
-        commands.push(json!({"type": "complete_update", "update_id": id, "result": envelope(Payload::Long(value * 2))}));
-    }
     if !turn.has("ActivityScheduled") {
         commands
             .push(schedule("act", json!({"start_to_close_timeout": 90, "retry_policy": {"max_attempts": 2, "backoff_seconds": [300]}})));
         commands.push(json!({"type": "start_timer", "delay_seconds": 900}));
-    } else if !turn.delivered("stop").is_empty() && outcome(turn, "act").is_some() && turn.has("TimerFired") && turn.open_updates() == 0 {
+    } else if !turn.delivered("stop").is_empty() && outcome(turn, "act").is_some() && turn.has("TimerFired") {
         commands.push(complete_workflow(&format!("notes:{}", turn.delivered("note").len())));
     }
     Step::Complete(commands)

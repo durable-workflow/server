@@ -224,17 +224,5 @@ mod tests {
     fn statements_name_every_way_to_end() {
         assert_eq!(listed(RUN_CLOSURE_SQL), names(|event| matches!(event.ending(), Ending::Closes(_))));
         assert_eq!(listed(RESOLUTION_AFTER_CUT_SQL), names(|event| resolves_call(event.name())));
-        // A lost wake follows an outcome the Server recorded by itself. A
-        // cancellation is recorded by the turn that delivers it, and a signal
-        // and a wait's timeout wake the run with a task of their own.
-        let own = names(|event| match event.ending() {
-            Ending::Ends(Step::Activity, end) => end != End::Cancelled,
-            Ending::Ends(Step::Timer | Step::Condition | Step::Selection, end) => end == End::Completed,
-            Ending::Ends(Step::Child, _) => true,
-            _ => false,
-        });
-        assert_eq!(listed(crate::runtime::lost_wakes::OUTCOMES), own);
-        let latest = own.into_iter().chain(["ActivityCancellationAcknowledged"]).collect();
-        assert_eq!(listed(crate::runtime::lost_wakes::LATEST_OUTCOME), latest);
     }
 }

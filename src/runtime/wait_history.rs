@@ -22,31 +22,12 @@ pub(super) enum SignalStatus {
     Cancelled,
 }
 
-/// Which signal waits a received signal already holds still take that
-/// signal when the run's next message is chosen
-/// (`includeReceivedProjectedSignalWait`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HeldWaits {
-    /// None: an open wait only.
-    Excluded,
-    /// Only a wait opened in a cancellation scope (Server #1882). A scope's
-    /// fence keeps a received signal as its wait's outcome
-    /// (`ScopedWaitCancellation`), and the signal must still be applied on
-    /// its own task. When it arrived while another task was open, nothing
-    /// offered it that task.
-    Scoped,
-    /// Every held wait.
-    Included,
-}
-
 #[derive(Debug)]
 pub(super) struct SignalWait {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) sequence: Option<i64>,
     pub(super) status: SignalStatus,
-    /// Its opening named a cancellation scope other than the root.
-    scoped: bool,
 }
 
 /// The first `SignalWaitOpened` / `ConditionWaitOpened` that named a wait's
@@ -210,8 +191,7 @@ impl Waits {
                 if explicit.is_some() {
                     self.signal_openings.entry((name.clone(), id.clone())).or_insert_with(|| opening(payload));
                 }
-                let scoped = string(&payload["cancellation_scope_id"]).is_some_and(|scope| scope != super::cancellation_scopes::ROOT);
-                let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open, scoped };
+                let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open };
                 match self.signal_index.get(&id) {
                     Some(index) => self.signals[*index] = wait,
                     None => {
@@ -375,22 +355,14 @@ impl Waits {
         &mut self.conditions[index]
     }
 
-    /// `advanceableSignalWaitsById`: whether a signal wait of this name
-    /// under this id can take a signal; one a received signal holds counts
-    /// as `held` says.
-    pub(super) fn signal_advanceable(&self, name: &str, id: &str, held: HeldWaits) -> bool {
-        self.signal(id).is_some_and(|wait| {
-            wait.name == name
-                && match wait.status {
-                    SignalStatus::Open => true,
-                    SignalStatus::Received => match held {
-                        HeldWaits::Excluded => false,
-                        HeldWaits::Scoped => wait.scoped,
-                        HeldWaits::Included => true,
-                    },
-                    _ => false,
-                }
-        })
+    /// The wait that takes a signal of this name: the one reserved for it, or
+    /// for a buffered signal (`signal-command:`) the latest one still open.
+    /// A wait that its cancellation scope cancelled takes none.
+    pub(super) fn signal_wait(&self, name: &str, reserved: Option<&str>) -> Option<&SignalWait> {
+        let reserved = reserved?;
+        self.signal(reserved)
+            .filter(|wait| wait.name == name && matches!(wait.status, SignalStatus::Open | SignalStatus::Received) && !self.scope_cancelled.contains(reserved))
+            .or_else(|| reserved.starts_with("signal-command:").then(|| self.latest_open_signal(name)).flatten())
     }
 
     /// `SignalWaits::openWaitIdForName`: the latest wait of the name still
@@ -420,19 +392,6 @@ impl Waits {
         self.signal_opening(name, id).is_some()
     }
 
-    pub(super) fn scope_cancelled(&self, id: &str) -> bool {
-        self.scope_cancelled.contains(id)
-    }
-
-    /// Whether a signal wait the run has had carries this id.
-    pub(super) fn knows(&self, id: &str) -> bool {
-        self.signal_index.contains_key(id)
-    }
-
-    pub(super) fn received_at(&self, signal: &str) -> Option<i64> {
-        self.received.get(signal).copied()
-    }
-
     pub(super) fn any_open_condition(&self) -> bool {
         self.conditions.iter().any(ConditionWait::is_open)
     }
@@ -455,22 +414,12 @@ impl Waits {
         self.condition(sequence)?.0.end.map(|(_, at)| at)
     }
 
-    /// Whether a signal arrived while a condition was open whose end has been
-    /// recorded since.
-    pub(super) fn ended_after(&self, signal_id: &str) -> bool {
-        self.ended_with(signal_id, |_| true)
-    }
-
-    /// Server #1895: the same, for a wait that a cancellation ended. The
-    /// signal keeps the turn that wait gave it: it still advances the run,
-    /// and a close waits for it. A later signal is buffered as usual.
+    /// Server #1895: whether a signal arrived while a condition was open that a
+    /// cancellation has ended since. The workflow still sees that signal, and a
+    /// close waits for it. A later signal is buffered as usual.
     pub(super) fn cancelled_after(&self, signal_id: &str) -> bool {
-        self.ended_with(signal_id, |end| end == End::Fenced)
-    }
-
-    fn ended_with(&self, signal_id: &str, ended: impl Fn(End) -> bool) -> bool {
-        self.received_at(signal_id).is_some_and(|received| self.conditions.iter().any(|wait| {
-            wait.opened_at < received && wait.end.is_some_and(|(end, at)| received < at && ended(end))
+        self.received.get(signal_id).is_some_and(|received| self.conditions.iter().any(|wait| {
+            wait.opened_at < *received && wait.end.is_some_and(|(end, at)| *received < at && end == End::Fenced)
         }))
     }
 
@@ -491,11 +440,6 @@ impl Waits {
         }
     }
 
-    /// Whether the run holds any open signal or condition wait.
-    pub(super) fn any_current(&self) -> bool {
-        self.signals.iter().any(|wait| matches!(wait.status, SignalStatus::Open | SignalStatus::Received))
-            || self.conditions.iter().any(ConditionWait::is_open)
-    }
 }
 
 /// Which inputs can still end a timer's wait ([`Waits::takers`]).
@@ -641,7 +585,6 @@ mod tests {
         ]);
         assert_eq!(status(&waits, "signal-command:x"), SignalStatus::Open);
         assert!(waits.taken("dup", "signal-command:x"));
-        assert_eq!(waits.received_at("s"), Some(1));
     }
 
     #[test]
@@ -766,18 +709,12 @@ mod tests {
             ("SignalReceived", json!({"signal_name":"go","signal_wait_id":"scoped"})),
             ("SignalWaitCancelled", json!({"signal_name":"go","signal_wait_id":"cancelled"})),
         ]);
-        let advanceable = |id: &str, held| waits.signal_advanceable("go", id, held);
-        for (id, excluded, scoped, included) in [
-            ("plain", false, false, true),
-            ("root", false, false, true),
-            ("scoped", false, true, true),
-            ("cancelled", false, false, false),
-            ("open", true, true, true),
-        ] {
-            assert_eq!((advanceable(id, HeldWaits::Excluded), advanceable(id, HeldWaits::Scoped), advanceable(id, HeldWaits::Included)),
-                (excluded, scoped, included), "{id}");
+        for (id, takes) in [("plain", true), ("root", true), ("scoped", true), ("cancelled", false), ("open", true)] {
+            assert_eq!(waits.signal_wait("go", Some(id)).is_some(), takes, "{id}");
         }
-        assert!(!waits.signal_advanceable("other", "scoped", HeldWaits::Included), "a wait takes only its own name");
+        assert!(waits.signal_wait("other", Some("scoped")).is_none(), "a wait takes only its own name");
+        assert_eq!(waits.signal_wait("go", Some("signal-command:later")).map(|wait| wait.id.as_str()), Some("open"));
+        assert!(waits.signal_wait("go", Some("unknown")).is_none());
     }
 
     // Server #1895: a signal that arrived while a condition was open keeps its
@@ -798,7 +735,6 @@ mod tests {
             let waits = fold(&[received("early"), ("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
                 received("during"), end.clone(), received("late")]);
             assert_eq!(["early", "during", "late", "unknown"].map(|signal| waits.cancelled_after(signal)), [false, cancelled, false, false], "{end:?}");
-            assert_eq!(["early", "during", "late", "unknown"].map(|signal| waits.ended_after(signal)), [false, true, false, false], "{end:?}");
         }
         let elsewhere = fold(&[("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
             ("CooperativeCancellationDelivered", json!({"sequence":2,"sequence_span":3}))]);

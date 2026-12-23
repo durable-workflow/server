@@ -236,7 +236,7 @@ info: 'DurableWorkflow.Lease.spent_attempt_never_redelivered' depends on axioms:
 #guard_msgs in
 #print axioms DurableWorkflow.History.inv_initial
 
-/-- info: 'DurableWorkflow.History.inv_step' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'DurableWorkflow.History.inv_step' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms DurableWorkflow.History.inv_step
 
@@ -252,17 +252,17 @@ info: 'DurableWorkflow.Lease.spent_attempt_never_redelivered' depends on axioms:
 #guard_msgs in
 #print axioms DurableWorkflow.History.non_abandoned_closed_terminal_last
 
-/-- info: 'DurableWorkflow.History.selection_single_winner' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'DurableWorkflow.History.selection_single_winner' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms DurableWorkflow.History.selection_single_winner
 
-/-- info: 'DurableWorkflow.History.signal_behind_selection_fenced' depends on axioms: [propext] -/
+/-- info: 'DurableWorkflow.History.handed_out_signal_wins' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms DurableWorkflow.History.signal_behind_selection_fenced
+#print axioms DurableWorkflow.History.handed_out_signal_wins
 
-/-- info: 'DurableWorkflow.History.update_behind_wake_fenced' depends on axioms: [propext] -/
+/-- info: 'DurableWorkflow.History.applied_update_answer_recorded' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms DurableWorkflow.History.update_behind_wake_fenced
+#print axioms DurableWorkflow.History.applied_update_answer_recorded
 
 /-- info: 'DurableWorkflow.LeaseExtended.abandon_requires_delivered_cancel' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in

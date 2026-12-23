@@ -84,7 +84,7 @@ async fn an_undeliverable_update_task_names_the_missing_capability_or_declaratio
     assert_eq!(task["update_supported_in_fleet"], true, "{task}");
     assert!(finding(&findings).is_none(), "{findings:?}");
     let leased = poll(&app, "fixed", "workflow").await;
-    assert_eq!(leased["workflow_update_id"], update["update_id"], "{leased}");
+    assert_eq!(applied_update(&leased), update["update_id"], "{leased}");
     runtime.close().await;
     database.remove().await;
 }

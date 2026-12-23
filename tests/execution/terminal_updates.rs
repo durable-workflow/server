@@ -207,7 +207,7 @@ async fn direct_cancel(leased: bool) {
         Value::Null
     };
     if leased {
-        assert_eq!(task["workflow_update_id"], update["update_id"]);
+        assert_eq!(applied_update(&task), update["update_id"]);
     }
     let cancel = request(
         &app,
@@ -257,27 +257,20 @@ async fn direct_cancel(leased: bool) {
 
 #[tokio::test]
 async fn terminal_updates_workflow_failure_closes_original_update_with_terminal_task_snapshot() {
-    worker_terminal(true).await;
+    worker_terminal().await;
 }
 
-#[tokio::test]
-async fn terminal_updates_workflow_completion_closes_original_update_with_terminal_task_snapshot() {
-    worker_terminal(false).await;
-}
-
-async fn worker_terminal(failed: bool) {
+async fn worker_terminal() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    update_worker(&app, "update-owner").await;
     update_worker(&app, "terminal-owner").await;
     let run = start(&app, "timed-terminal-update").await;
-    let initial = poll(&app, "update-owner", "workflow").await;
+    let initial = poll(&app, "terminal-owner", "workflow").await;
     let opened = finish_task(
         &app,
         &initial,
-        json!([{"type":"start_timer","delay_seconds":10},
-        {"type":"open_condition_wait","condition_key":"finish",
+        json!([{"type":"open_condition_wait","condition_key":"finish",
         "condition_definition_fingerprint":format!("sha256:{}","a".repeat(64))}]),
     )
     .await;
@@ -291,42 +284,12 @@ async fn worker_terminal(failed: bool) {
     .await;
     assert_eq!(update.0, StatusCode::ACCEPTED, "{}", update.1);
     let before = reference_before(&database, &app, &run, &update.1).await;
-    let owned = poll(&app, "update-owner", "workflow").await;
-    assert_eq!(owned["workflow_update_id"], update.1["update_id"]);
-    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let scheduled = history
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["event_type"] == "TimerScheduled")
-        .unwrap();
-    let fire_at =
-        chrono::DateTime::parse_from_rfc3339(scheduled["payload"]["fire_at"].as_str().unwrap())
-            .unwrap();
-    let remaining = (fire_at.with_timezone(&chrono::Utc) - chrono::Utc::now())
-        .to_std()
-        .unwrap_or_default();
-    assert!(remaining <= std::time::Duration::from_secs(10));
-    tokio::time::sleep(remaining + std::time::Duration::from_millis(30)).await;
-    let polled = request(
-        &app,
-        "POST",
-        "/api/worker/workflow-tasks/poll",
-        json!({"worker_id":"terminal-owner","task_queue":"test","timeout_seconds":2}),
-    )
-    .await;
-    assert_eq!(polled.0, StatusCode::OK, "{}", polled.1);
-    let terminal = polled.1["task"].clone();
-    assert!(terminal["task_id"].is_string(), "{terminal}");
-    assert!(terminal["workflow_update_id"].is_null(), "{terminal}");
-    let commands = if failed {
-        json!([{"type":"fail_workflow","message":"ordinary terminal failure"}])
-    } else {
-        json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])
-    };
+    let terminal = poll(&app, "terminal-owner", "workflow").await;
+    assert_eq!(applied_update(&terminal), update.1["update_id"]);
+    let commands = json!([{"type":"fail_workflow","message":"ordinary terminal failure"}]);
     let done = finish_task(&app, &terminal, commands.clone()).await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
-    let reason = if failed { "failed" } else { "completed" };
+    let reason = "failed";
     assert_eq!(done.1["run_status"], reason);
     let receipt = closed_receipt(&app, &run, &update.1, reason).await;
     reference_after(&database, &app, &run, before).await;
@@ -364,7 +327,6 @@ async fn worker_terminal(failed: bool) {
         finish_task(&app, &terminal, commands).await.1["recorded"],
         false
     );
-    assert_eq!(finish_task(&app,&owned,json!([{"type":"complete_update","update_id":update.1["update_id"],"result":envelope(Payload::Long(42))}])).await.0,StatusCode::CONFLICT);
     assert_eq!(
         run_history(&app, &run["workflow_id"], &run["run_id"]).await,
         history
@@ -475,7 +437,7 @@ async fn terminal_updates_preserve_completed_receipts_and_another_active_run() {
     assert_eq!(other_update.0, StatusCode::ACCEPTED);
     let other_task = poll(&app, "terminal-update-worker", "workflow").await;
     assert_eq!(
-        other_task["workflow_update_id"],
+        applied_update(&other_task),
         other_update.1["update_id"]
     );
     let pending = request(&app, "POST", first_path, input("pending")).await;

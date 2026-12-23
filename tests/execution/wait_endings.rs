@@ -6,9 +6,9 @@
 //! The worker below answers as the SDKs do. It replays the history of its
 //! claim and holds no other state. In each task it evaluates every condition
 //! that is still open, names the ones that are true with
-//! `resolve_condition_wait`, and says nothing about the others. A worker that
-//! `stops` ends its turn there; any other goes on in the same completion. With
-//! nothing to add, a worker acknowledges the task as waiting for history.
+//! `resolve_condition_wait`, says nothing about the others, and goes on in the
+//! same completion. With nothing to add, it acknowledges the task as waiting for
+//! history.
 use super::*;
 use std::time::Duration;
 
@@ -105,8 +105,6 @@ struct Case<'a> {
     workflow: String,
     run: Value,
     scope: Value,
-    /// The worker ends its turn after it named a condition.
-    stops: bool,
     /// The members in the order the workflow opens them.
     members: Vec<Member>,
     /// The sequence of the first member.
@@ -150,7 +148,7 @@ fn limit_passed(history: &Value, name: &str) -> bool {
 }
 
 fn inputs(history: &Value) -> usize {
-    of(history, "SignalReceived").len() + of(history, "UpdateApplied").len()
+    of(history, "SignalApplied").len() + of(history, "UpdateApplied").len()
 }
 
 async fn worker_call(app: &Router, task: &Value, route: &str, extra: Value) -> (StatusCode, Value) {
@@ -212,7 +210,7 @@ impl<'a> Case<'a> {
             Nested => vec![a, condition("b", need, false), step("activity")],
         };
         let base = 1 + i64::from(stands.scoped());
-        Case { app, database, stands, earlier, arrives, workflow, run, stops: false, scope: Value::Null, members, base, log: Vec::new() }
+        Case { app, database, stands, earlier, arrives, workflow, run, scope: Value::Null, members, base, log: Vec::new() }
     }
 
     async fn history(&self) -> Value {
@@ -377,25 +375,23 @@ impl<'a> Case<'a> {
     }
 
     async fn answer(&mut self, task: &Value) -> std::result::Result<bool, String> {
-        let mut history = task["history_events"].clone();
+        let history = task["history_events"].clone();
         let mut commands = Vec::new();
-        if let Some(update) = task["workflow_update_id"].as_str() {
+        let update = applied_update(task);
+        if !update.is_null() {
             commands.push(json!({"type": "complete_update", "update_id": update, "result": envelope(Payload::Null)}));
-            history.as_array_mut().unwrap().push(json!({"event_type": "UpdateApplied", "payload": {}}));
         }
         // A condition that lost its race has nothing left to end.
         let lost = self.stands.race() && of(&history, "SelectionResolved").iter()
             .any(|event| event["payload"]["selection_group_base_sequence"] == self.base && event["payload"]["member_key"] != "a");
-        let mut named = false;
         for member in self.members.iter().filter(|member| member.kind == "condition") {
             let (opened, ended) = condition(&history, member.name);
             let open = ended.is_none() && !limit_passed(&history, member.name) && !(lost && member.name == "a");
             if open && inputs(&history) >= member.need {
                 commands.push(resolve(&opened.unwrap()["payload"]["sequence"]));
-                named = true;
             }
         }
-        let goes_on = self.passed(&history) && !(named && self.stops);
+        let goes_on = self.passed(&history);
         if goes_on {
             commands.push(json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))}));
         }
@@ -623,18 +619,17 @@ async fn row(stands: Stands) {
     let app = router(runtime.clone());
     workers(&app).await;
     let mut wrong = Vec::new();
-    for (earlier, stops) in [(false, false), (true, false), (false, true), (true, true)] {
-        // A wait for a named signal has no condition to name.
-        if (earlier || stops) && stands.signal() {
+    for earlier in [false, true] {
+        // A wait for a named signal has no condition to leave open.
+        if earlier && stands.signal() {
             continue;
         }
         for arrives in COLUMNS.into_iter().filter(|arrives| stands.takes(*arrives)) {
-            let mut case = Case::new(&app, &database, &format!("{stands:?}-{earlier}-{arrives:?}-{stops}"), stands, earlier, arrives).await;
-            case.stops = stops;
+            let mut case = Case::new(&app, &database, &format!("{stands:?}-{earlier}-{arrives:?}"), stands, earlier, arrives).await;
             let outcome = case.run().await;
             let issue = FAILING.iter().find(|(rows, column, _)| rows.contains(&stands) && *column == arrives).map(|(.., issue)| *issue);
             if outcome.is_ok() != issue.is_none() {
-                wrong.push(format!("{stands:?}, earlier={earlier}, {arrives:?}, stops={stops}: {outcome:?} (known: {issue:?})\n    {}\n    {}",
+                wrong.push(format!("{stands:?}, earlier={earlier}, {arrives:?}: {outcome:?} (known: {issue:?})\n    {}\n    {}",
                     case.log.join("; "), names(&case.history().await)));
             }
             // Nothing of this cell is left for the next one.
@@ -672,7 +667,7 @@ rows! {
 /// A race that is decided while a worker holds the task of the input that made
 /// its condition true. The first outcome in history stays the winner. The
 /// Server takes the task back, and the next try goes on with the child. An
-/// update in the refused completion is offered again.
+/// answer in the refused completion isn't recorded; the next try gives it.
 #[tokio::test]
 async fn a_race_decided_meanwhile_keeps_its_winner() {
     let database = TestDatabase::new().await;
@@ -687,9 +682,8 @@ async fn a_race_decided_meanwhile_keeps_its_winner() {
         let held = case.claim().await.unwrap();
         case.step_ends().await;
         let refused = case.answer(&held).await.unwrap_err();
-        let reason = if input == Arrives::Update { "update_queued_behind_wake" } else { "signal_queued_behind_selection" };
-        assert!(refused.contains(&format!("409 \"{reason}\"")), "{input:?}: {refused}");
-        assert!(of(&case.history().await, "UpdateApplied").is_empty());
+        assert!(refused.contains("409 \"condition_wait_ended\""), "{input:?}: {refused}");
+        assert!(of(&case.history().await, "UpdateCompleted").is_empty());
         assert_eq!(case.goes_on().await, Ok(()), "{input:?}: {}\n{}", case.log.join("; "), names(&case.history().await));
         assert_eq!(of(&case.history().await, "UpdateCompleted").len(), usize::from(input == Arrives::Update));
     }
@@ -708,22 +702,16 @@ async fn a_group_completed_meanwhile_gets_its_task() {
     workers(&app).await;
     let mut wrong = Vec::new();
     for step in [Arrives::Timer, Arrives::Child, Arrives::Activity] {
-        for (input, stops) in [(Arrives::Signal, false), (Arrives::Signal, true), (Arrives::Update, false), (Arrives::Update, true)] {
-            let label = format!("{step:?}-{input:?}-{stops}");
+        for input in [Arrives::Signal, Arrives::Update] {
+            let label = format!("{step:?}-{input:?}");
             let mut case = Case::new(&app, &database, &format!("completed-{label}"), AllWithStep, false, step).await;
-            case.stops = stops;
             let first = case.claim().await.unwrap();
             case.complete(&first, vec![case.command(0), case.command(1)]).await.unwrap();
             case.input(input).await;
             let held = case.claim().await.unwrap();
             case.step_ends().await;
             let answered = case.answer(&held).await;
-            if input == Arrives::Update {
-                // The update is offered again, now with the other member's end.
-                assert!(answered.as_ref().is_err_and(|refused| refused.contains("update_queued_behind_wake")), "{label}: {answered:?}");
-            } else {
-                assert_eq!(answered, Ok(false), "{label}");
-            }
+            assert_eq!(answered, Ok(false), "{label}");
             if let Err(reason) = case.goes_on().await {
                 wrong.push(format!("{label}: {reason}: {}\n{}", case.log.join("; "), names(&case.history().await)));
             }
@@ -769,8 +757,9 @@ async fn only_an_open_condition_ends_and_only_once() {
     // The time limit of the first is over with it.
     assert_eq!(of(&ended, "TimerCancelled").len(), 1, "{ended}");
 
-    // Nothing followed, so the workflow goes on in another task.
-    assert_eq!(case.claim().await.unwrap()["resume_source_kind"], "condition");
+    // A workflow goes on in the task that ends its condition, so there is no
+    // other one.
+    case.no_task().await.unwrap();
     runtime.close().await;
     database.remove().await;
 }
@@ -811,20 +800,13 @@ async fn a_condition_already_true_ends_where_it_opens() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
-    for (stands, stops) in [(Alone, false), (Alone, true), (Race, false), (Race, true)] {
-        let mut case = Case::new(&app, &database, &format!("already-{stands:?}-{stops}"), stands, false, Arrives::Limit).await;
+    for stands in [Alone, Race] {
+        let mut case = Case::new(&app, &database, &format!("already-{stands:?}"), stands, false, Arrives::Limit).await;
         let first = case.claim().await.unwrap();
         let mut commands: Vec<_> = (0..case.members.len()).map(|index| case.command(index)).collect();
         commands.push(resolve(&json!(commands.len())));
-        let next = json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))});
-        if !stops {
-            commands.push(next.clone());
-        }
+        commands.push(json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))}));
         case.complete(&first, commands).await.unwrap();
-        if stops {
-            let task = case.claim().await.unwrap();
-            case.complete(&task, vec![next]).await.unwrap();
-        }
         case.no_task().await.unwrap();
         let history = case.history().await;
         let limits = of(&history, "TimerScheduled").iter().filter(|event| event["payload"]["timer_kind"] == "condition_timeout").count();

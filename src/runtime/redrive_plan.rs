@@ -445,10 +445,7 @@ fn signal_steps<'e>(events: &[&'e Event], run: &SourceRun, provenance: &Provenan
         if !applied_signals.insert(signal) {
             return Err("mismatched_signal_receipt");
         }
-        if applied_payload.get("value").is_none() {
-            return Err("incomplete_signal_step");
-        }
-        if holds_external(&receipt_payload["arguments"]) || holds_external(&applied_payload["value"]) {
+        if holds_external(&receipt_payload["arguments"]) {
             return Err("external_signal_payload_not_supported");
         }
         steps.insert(*sequence, [*wait, *receipt, *application]);

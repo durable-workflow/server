@@ -21,7 +21,7 @@ async fn a_failed_update_task_is_retried_with_its_update() {
         json!({"input":envelope(Payload::Array(vec![Payload::Long(7)])),"wait_for":"accepted"})).await;
     assert_eq!(receipt.0, StatusCode::ACCEPTED, "{}", receipt.1);
     let task = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(task["workflow_update_id"], receipt.1["update_id"]);
+    assert_eq!(applied_update(&task), receipt.1["update_id"]);
     let failed = fail_task(&app, &task, "handler threw").await;
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
     assert_eq!(failed.1["recorded"], true);
@@ -30,7 +30,7 @@ async fn a_failed_update_task_is_retried_with_its_update() {
     // The retry carries the same update, and the worker can complete it.
     let retry = poll_with_timeout(&app, "update-worker", "workflow", 5).await;
     assert_eq!(retry["task_id"], retry_id);
-    assert_eq!(retry["workflow_update_id"], receipt.1["update_id"]);
+    assert_eq!(applied_update(&retry), receipt.1["update_id"]);
     let completed = request(&app, "POST",
         &format!("/api/worker/workflow-tasks/{}/complete", retry["task_id"].as_str().unwrap()),
         completion(&retry, json!([{"type":"complete_update","update_id":receipt.1["update_id"],
@@ -56,13 +56,12 @@ async fn a_failed_signal_task_is_retried_with_its_signal() {
         json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
     assert_eq!(signal.0, StatusCode::ACCEPTED, "{}", signal.1);
     let task = poll(&app, "update-worker", "workflow").await;
-    assert_eq!(task["resume_source_kind"], "workflow_signal", "{task}");
+    assert!(applied_signal(&task).is_string(), "{task}");
     let failed = fail_task(&app, &task, "signal handler failed").await;
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
     let retry = poll_with_timeout(&app, "update-worker", "workflow", 5).await;
     assert_eq!(retry["task_id"], failed.1["next_task_id"]);
-    assert_eq!(retry["resume_source_kind"], "workflow_signal");
-    assert_eq!(retry["signal_wait_id"], task["signal_wait_id"]);
+    assert_eq!(applied(&retry), applied(&task));
     let completed = request(&app, "POST",
         &format!("/api/worker/workflow-tasks/{}/complete", retry["task_id"].as_str().unwrap()),
         completion(&retry, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}]))).await;

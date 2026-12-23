@@ -1,9 +1,8 @@
 /-!
-# History monotonicity and claim-cut fencing
+# History monotonicity and what a hand-out decides
 
-Models one workflow run's durable event log (`workflow_history_events`) together
-with Server #1811 (update-behind-wake fencing) and Server #1875 (signal-behind-
-selection fencing).
+Models one workflow run's durable event log (`workflow_history_events`) and the
+messages that a workflow task applies when it is handed out (Server #2166).
 
 * Every appended event takes sequence `events.length + 1`, so sequences stay
   strictly contiguous `1..=N` and strictly monotone.
@@ -13,14 +12,12 @@ selection fencing).
   settlements may follow (Server #971), still preserving contiguous sequences.
 * A selection wait resolves at most once to a single winner (`child`, `timer`,
   or `signal`).
-* Claiming a signal or update workflow task freezes `cut = events.length`.
-  - If a selection resolves at sequence `seq > cut` while the signal is still
-    `received`, completing the stale signal claim is fenced
-    (`fencedSelectionBehindCut`), releasing the claim back to ready with
-    history and signal status unchanged (Server #1875).
-  - If a wait resolves at sequence `seq > cut`, completing a stale update claim
-    is fenced (`fencedUpdateBehindWake`), releasing the claim back to ready with
-    history unchanged (Server #1811).
+* Handing out a workflow task applies the message that waits for it, in the same
+  step: `signalApplied` or `updateApplied` is recorded before the worker sees
+  the history. A signal that is applied while a selection waits wins it, so a
+  child or timer that ends while the worker computes comes too late.
+* A completion that answers an applied message is recorded, whatever else was
+  recorded in the meantime. Nothing the worker decided can be out of date.
 -/
 
 namespace DurableWorkflow.History
@@ -48,6 +45,8 @@ inductive EventKind where
   | selectionResolved (winner : Winner)
   | waitResolved
   | updateApplied
+  | updateAnswered
+  | stepRecorded
   | abandonedActivitySettled
   | terminal (reason : TerminalReason)
   deriving DecidableEq, Repr
@@ -75,8 +74,8 @@ inductive SignalStatus where
 
 inductive ClaimKind where
   | ordinary
-  | signal (cut : Nat)
-  | update (cut : Nat)
+  | signal
+  | update
   deriving DecidableEq, Repr
 
 structure State where
@@ -85,7 +84,6 @@ structure State where
   cooperativelyCancelled : Bool
   selection : SelectionState
   signalStatus : SignalStatus
-  lastWaitResolvedSeq : Option Nat
   activeClaim : Option ClaimKind
   deriving DecidableEq, Repr
 
@@ -95,7 +93,6 @@ def initial : State where
   cooperativelyCancelled := false
   selection := .none
   signalStatus := .none
-  lastWaitResolvedSeq := none
   activeClaim := none
 
 inductive Op where
@@ -115,8 +112,6 @@ inductive Op where
 inductive Outcome where
   | appended (seq : Nat)
   | claimed (cut : Nat)
-  | fencedSelectionBehindCut (resolvedSeq : Nat)
-  | fencedUpdateBehindWake (resolvedSeq : Nat)
   | refused
   deriving DecidableEq, Repr
 
@@ -141,65 +136,36 @@ def step (s : State) : Op → State × Outcome
   | .claimSignal =>
     if !s.runOpen || s.activeClaim.isSome || s.signalStatus != .received then (s, .refused)
     else
-      let cut := s.events.length
-      ({ s with activeClaim := some (.signal cut) }, .claimed cut)
+      let (s', seq) := appendEvent s .signalApplied
+      let selection := if s.selection = .waiting then .resolved .signal seq else s.selection
+      ({ s' with signalStatus := .applied, selection, activeClaim := some .signal }, .appended seq)
   | .claimUpdate =>
     if !s.runOpen || s.activeClaim.isSome then (s, .refused)
     else
-      let cut := s.events.length
-      ({ s with activeClaim := some (.update cut) }, .claimed cut)
+      let (s', seq) := appendEvent s .updateApplied
+      ({ s' with activeClaim := some .update }, .appended seq)
   | .resolveSelection winner =>
     if !s.runOpen then (s, .refused)
     else match s.selection with
     | .waiting =>
       let (s', seq) := appendEvent s (.selectionResolved winner)
-      ({ s' with selection := .resolved winner seq, lastWaitResolvedSeq := some seq }, .appended seq)
+      ({ s' with selection := .resolved winner seq }, .appended seq)
     | _ => (s, .refused)
   | .resolveWait =>
     if !s.runOpen then (s, .refused)
     else
       let (s', seq) := appendEvent s .waitResolved
-      ({ s' with lastWaitResolvedSeq := some seq }, .appended seq)
+      (s', .appended seq)
   | .completeSignalClaim =>
-    if !s.runOpen then (s, .refused)
-    else match s.activeClaim with
-    | some (.signal cut) =>
-      if s.signalStatus != .received then (s, .refused)
-      else match s.selection with
-      | .resolved _ resolvedSeq =>
-        if resolvedSeq > cut then
-          -- Server #1875: release stale signal claim back to ready, keeping signal received.
-          ({ s with activeClaim := none }, .fencedSelectionBehindCut resolvedSeq)
-        else
-          let (s', seq) := appendEvent s .signalApplied
-          ({ s' with signalStatus := .applied, activeClaim := none }, .appended seq)
-      | .waiting =>
-        let (s', seq) := appendEvent s .signalApplied
-        ({ s' with
-            signalStatus := .applied,
-            selection := .resolved .signal seq,
-            lastWaitResolvedSeq := some seq,
-            activeClaim := none }, .appended seq)
-      | .none =>
-        let (s', seq) := appendEvent s .signalApplied
-        ({ s' with signalStatus := .applied, activeClaim := none }, .appended seq)
-    | _ => (s, .refused)
+    if !s.runOpen || s.activeClaim != some .signal then (s, .refused)
+    else
+      let (s', seq) := appendEvent s .stepRecorded
+      ({ s' with activeClaim := none }, .appended seq)
   | .completeUpdateClaim =>
-    if !s.runOpen then (s, .refused)
-    else match s.activeClaim with
-    | some (.update cut) =>
-      match s.lastWaitResolvedSeq with
-      | some resolvedSeq =>
-        if resolvedSeq > cut then
-          -- Server #1811: release stale update claim back to ready.
-          ({ s with activeClaim := none }, .fencedUpdateBehindWake resolvedSeq)
-        else
-          let (s', seq) := appendEvent s .updateApplied
-          ({ s' with activeClaim := none }, .appended seq)
-      | none =>
-        let (s', seq) := appendEvent s .updateApplied
-        ({ s' with activeClaim := none }, .appended seq)
-    | _ => (s, .refused)
+    if !s.runOpen || s.activeClaim != some .update then (s, .refused)
+    else
+      let (s', seq) := appendEvent s .updateAnswered
+      ({ s' with activeClaim := none }, .appended seq)
   | .closeRun reason =>
     if !s.runOpen then (s, .refused)
     else

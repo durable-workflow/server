@@ -445,7 +445,7 @@ async fn a_signal_never_applies_to_another_namespaces_command() {
         &[&foreign_command, &run]).await;
     assert_eq!(forged, 1);
     let task = poll(&app, "forged-signal-worker", "workflow").await;
-    assert!(task["workflow_signal_id"].is_string(), "{task}");
+    assert!(applied_signal(&task).is_string(), "{task}");
     let (status, refusal) = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
     assert_eq!(refusal["reason"], "signal_command_unavailable", "{refusal}");
@@ -469,7 +469,7 @@ async fn an_update_never_applies_to_another_namespaces_command() {
     let forged = database.forge("UPDATE workflow_updates SET workflow_command_id=$1 WHERE id=$2", &[&foreign_command, &update_id]).await;
     assert_eq!(forged, 1);
     let task = poll(&app, "forged-update-worker", "workflow").await;
-    assert_eq!(task["workflow_update_id"], json!(update_id), "{task}");
+    assert_eq!(applied_update(&task), json!(update_id), "{task}");
     let commands = json!([{"type":"complete_update","update_id":update_id,"result":envelope(Payload::Long(1))}]);
     let (status, refusal) = finish_task(&app, &task, commands).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");

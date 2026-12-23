@@ -228,9 +228,9 @@ async fn named_signal_input_wins_with_original_timer_and_typed_value() {
         assert_eq!(
             ValueCodec::new()
                 .unwrap()
-                .decode(applied["value"]["blob"].as_str().unwrap())
+                .decode(received["arguments"]["blob"].as_str().unwrap())
                 .unwrap(),
-            signals::signal_value()
+            Payload::Array(vec![signals::signal_value()])
         );
         let cancelled: Vec<_> = history["events"]
             .as_array()

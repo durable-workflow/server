@@ -63,7 +63,7 @@ store_methods! {
             "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands,
             "sticky_cache":sticky(&task, &task["history_last_sequence"]),"continuation_tail":{"version":2},
             "activity_poll":{"worker_id":workflow,"task_queue":workflow,"poll_request_id":format!("{workflow}-seed"),"timeout_seconds":0}}),
-            Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None, polling, Default::default(), None, None).await.unwrap();
+            Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None, polling, Default::default(), None).await.unwrap();
         let activity = seeded["activity_poll"]["answer"]["task"].clone();
         // A long seed's tail is over its budget; the worker's cache is the
         // run's whole history either way.

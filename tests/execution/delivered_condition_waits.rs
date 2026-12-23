@@ -1,6 +1,7 @@
 //! Server #2053: a run's cancellation delivered at a condition wait closes
-//! the wait. A signal that arrives before or after the delivery is applied
-//! without it, and no satisfaction is recorded.
+//! the wait, and no satisfaction is recorded. A signal from before the delivery
+//! is applied, because the condition could still read it. A later one needs a
+//! handler.
 use super::*;
 
 async fn worker(app: &Router, declared: bool) {
@@ -61,8 +62,7 @@ async fn cleans_up_and_closes(app: &Router, workflow: &str, run: &Value, mut tas
     for turn in 0.. {
         assert!(turn < 8, "{workflow}: {}", run_history(app, &json!(workflow), run).await);
         let history = run_history(app, &json!(workflow), run).await;
-        // The completion of a signal's own task applies it.
-        let turns = events(&history, "SignalApplied").len() + usize::from(task["workflow_signal_id"].is_string());
+        let turns = events(&history, "SignalApplied").len();
         if turn >= steps && turns == applied {
             break;
         }
@@ -120,11 +120,11 @@ async fn a_signal_around_a_delivery_at_a_condition_wait_is_applied_without_the_w
         deliver(&app, &task, &request_id).await;
         // A signal after the delivery finds no wait either.
         signal(&app, &workflow).await;
-        let history = cleans_up_and_closes(&app, &workflow, &run, task, if declared { 2 } else { 0 }).await;
+        let history = cleans_up_and_closes(&app, &workflow, &run, task, if declared { 2 } else { 1 }).await;
         assert!(events(&history, "ConditionWaitSatisfied").is_empty(), "{workflow}: {history}");
         assert!(events(&history, "ConditionWaitCancelled").is_empty(), "{workflow}: {history}");
         let applied = events(&history, "SignalApplied");
-        assert_eq!(applied.len(), if declared { 2 } else { 0 }, "{workflow}: {history}");
+        assert_eq!(applied.len(), if declared { 2 } else { 1 }, "{workflow}: {history}");
         assert!(applied.iter().all(|event| event["sequence"].is_null()), "{workflow}: {applied:?}");
         assert_eq!(events(&history, "TimerCancelled").len(), usize::from(timed), "{workflow}: {history}");
     }

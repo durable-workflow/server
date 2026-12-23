@@ -899,7 +899,7 @@ async fn named_namespace_commands_like_php() {
     assert!(status.is_success(), "{status} {body}");
     let update = body["update_id"].clone();
     let task = claim_named(&app, "gamma").await;
-    assert_eq!(task["workflow_update_id"], update, "{task}");
+    assert_eq!(applied_update(&task), update, "{task}");
     let (status, body) = complete_named(&app, "gamma", &task,
         json!([{"type":"complete_update","update_id":update,"result":envelope(Payload::Long(2))}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");

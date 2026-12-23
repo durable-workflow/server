@@ -83,9 +83,9 @@ pub(super) async fn finish_after_updates(app: &Router, name: &str, token: &Value
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         }
-        let update = task["workflow_update_id"].is_string();
+        let update = applied_update(&task).is_string();
         let commands = if update {
-            json!([{"type":"complete_update","update_id":task["workflow_update_id"],"result":envelope(Payload::Boolean(true))}])
+            json!([{"type":"complete_update","update_id":applied_update(&task),"result":envelope(Payload::Boolean(true))}])
         } else {
             complete()
         };

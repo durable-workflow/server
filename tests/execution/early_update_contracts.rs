@@ -54,7 +54,7 @@ async fn an_early_run_binds_its_first_completing_workers_contract_once() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let task = poll(&app, "update-a", "workflow").await;
     assert!(task["task_id"].is_string(), "{task}");
-    let (status, body) = finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
+    let (status, body) = finish_task(&app, &task, answering(&task, json!([{"type":"open_signal_wait","signal_name":"finish"}]))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, unknown) = update(&app, "early-update", "other", 1).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");

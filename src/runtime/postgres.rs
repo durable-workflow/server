@@ -30,9 +30,9 @@ macro_rules! status_candidates {
             "WHERE t.namespace COLLATE \"C\"=$1 AND t.queue COLLATE \"C\"=$2 AND t.task_type COLLATE \"C\"=$3 AND t.status COLLATE \"C\"='", $status, "' ",
             "AND (t.status='ready' OR (t.task_type='workflow' AND t.lease_expires_at<=$4)) ",
             "AND (t.available_at IS NULL OR t.available_at<=$5) ",
-            "AND (t.task_type<>'workflow' OR COALESCE(t.payload->>'resume_source_kind','')='workflow_update' OR NOT EXISTS (",
+            "AND (t.task_type<>'workflow' OR NOT EXISTS (",
             "SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' ",
-            "AND o.id<>t.id AND o.lease_expires_at>$7 AND COALESCE(o.payload->>'resume_source_kind','')<>'workflow_update')) ",
+            "AND o.id<>t.id AND o.lease_expires_at>$7)) ",
             "ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit, ")")
     };
 }
