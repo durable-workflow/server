@@ -220,3 +220,20 @@ fn the_binary_refuses_to_enable_waterline_without_a_ui() {
     // It refuses before it opens storage.
     assert!(!directory.path().join("never.sqlite").exists());
 }
+
+/// The commands take the same defaults as the Server: without `DB_CONNECTION`,
+/// SQLite.
+#[test]
+fn schema_upgrade_uses_sqlite_by_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_durable-workflow-server"))
+        .arg("schema-upgrade")
+        .env_clear()
+        .env("DW_RUST_EXPERIMENTAL", "1")
+        .env("DB_DATABASE", directory.path().join("missing.sqlite"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("native_schema_not_initialized\n"), "{stderr}");
+}

@@ -240,7 +240,11 @@ impl PostgresStorage {
         }
         .await;
         connection.close().await?;
-        result?;
+        if super::schema_upgrade::needed(&result) {
+            super::schema_upgrade::upgraded_at_start(Self::upgrade(connect_options.clone()).await?);
+        } else {
+            result?;
+        }
 
         let pool = runtime_pool_options()
             .connect_with(connect_options)
@@ -600,7 +604,7 @@ mod tests {
         qualified.expect("bounded large-write qualification");
     }
 
-    fn refused(result: Result<PostgresStorage>, expected: &str) {
+    fn refused<T>(result: Result<T>, expected: &str) {
         match result {
             Err(super::super::RuntimeError::Refused { reason, .. }) => assert_eq!(reason, expected),
             Err(error) => panic!("unexpected qualification error: {error}"),
@@ -1496,8 +1500,13 @@ mod tests {
     async fn qualification_schema_upgrade_moves_the_previous_schema_in_one_transaction() {
         let db = Database::new().await;
         let mut connection = previous_database(&db).await;
-        refused(PostgresStorage::open(db.options.clone()).await, "native_schema_upgrade_required");
-        assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), PREVIOUS.version);
+        refused(PostgresStorage::open_existing(db.options.clone(), false).await, "native_schema_upgrade_required");
+        // Three Servers start at once: one upgrades, the others wait.
+        let open = || PostgresStorage::open(db.options.clone());
+        let (one, two, three) = tokio::join!(open(), open(), open());
+        for storage in [one, two, three] {
+            storage.unwrap().close().await;
+        }
         PostgresStorage::check(db.options.clone()).await.unwrap();
         // The first maintenance pass writes the summary of every open run.
         let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox ORDER BY run_id").fetch_all(&mut connection).await.unwrap();

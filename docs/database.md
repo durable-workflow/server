@@ -4,14 +4,13 @@ The Server keeps everything in one database: SQLite, PostgreSQL, MySQL or MariaD
 
 ## Upgrade the schema
 
-The Server creates its tables in an empty database, but it never changes an
-existing schema by itself. If a new release needs a newer schema, it stops at the
-start with `native_schema_upgrade_required`. The release notes say when that's the
-case. Patch releases never change the schema.
+The Server creates its tables in an empty database, and upgrades those of an
+earlier release when it starts. The release notes say when a release changes the
+schema. Patch releases never do.
 
 [Upgrading the Server](upgrading.md) has the steps, the backups and the way back.
 
-### What `schema-upgrade` does
+### What an upgrade does
 
 The table `dw_server_schema` holds the version of the schema, its engine and its
 checksum, and `_sqlx_migrations` one SQLx migration. 3.76.0 has version 34 on
@@ -29,13 +28,14 @@ The files are in `migrations/<database>/`:
   the step.
 
 A test per database compares the result of the step with `schema.sql`, and
-`scripts/ci/schema_upgrade.py` upgrades databases that released images made,
-with open runs in them.
+`scripts/ci/schema_upgrade.py` starts the Server on a database of the previous
+release with open runs in it.
 
 SQLite and PostgreSQL upgrade in one transaction. MySQL and MariaDB commit each
 change of a table at once, so the engine in `dw_server_schema` is
 `rust-upgrading` during the step. Every version refuses such a database with
-`native_schema_upgrade_incomplete`, and `schema-upgrade` goes on from any point.
+`native_schema_upgrade_incomplete`, except the new one, which goes on from any
+point when it starts.
 
 The step puts every open run into `dw_run_summary_outbox`. The maintenance loop
 of the first Server that starts writes a summary for each, 16 runs per

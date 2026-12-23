@@ -12,7 +12,7 @@ const TEXTS: [(&str, &str); 16] = [
     ("database_of_php_server",
      "This is the database of the PHP Server. This version can't take it over, but 3.75.1 can: stop every Server, make a backup, \
       and run upgrade-fingerprint and upgrade-takeover with the image durableworkflow/server:3.75.1, as the upgrade guide for the \
-      PHP Server shows. Then run the command schema-upgrade with this version."),
+      PHP Server shows. Then start this version."),
     ("invalid_development_configuration",
      "DB_DATABASE has to be the path of the SQLite file, without '?' or ':'."),
     ("native_initialization_busy",
@@ -28,17 +28,17 @@ const TEXTS: [(&str, &str); 16] = [
      "A newer Server has upgraded this database. Start that version or a later one. An older Server can't use it any more."),
     ("native_schema_not_initialized",
      "This database has no tables of the Server yet. Start the Server once, or run the command schema-bootstrap. \
-      Also check that DB_DATABASE names the right database."),
+      Also check that DB_CONNECTION and DB_DATABASE name the right database."),
     ("native_schema_too_old",
      "This database belongs to Server 3.58 or older, and this version upgrades only from 3.59 on. Stop every Server, make a backup, and run \
-      the command schema-upgrade twice: first with the image durableworkflow/server:3.75.1, then with this version."),
+      the command schema-upgrade with the image durableworkflow/server:3.75.1. Then start this version."),
     ("native_schema_upgrade_incomplete",
-     "An upgrade of this database was interrupted. Keep every Server stopped and run the command schema-upgrade again. It goes on where it stopped."),
+     "An upgrade of this database was interrupted. Start the Server again. It goes on where it stopped."),
     ("native_schema_upgrade_required",
-     "This database belongs to an earlier Server version. Stop every Server, make a backup, and run the command schema-upgrade once with this version."),
+     "This database belongs to an earlier Server version. Start this version of the Server once, and it upgrades the database."),
     ("native_schema_upgrade_rights_required",
      "This database user may not remove the triggers that 3.75.1 and older kept in the database. Nothing has changed. Give the user the rights \
-      TRIGGER and DROP on this database, and run the command schema-upgrade again."),
+      TRIGGER and DROP on this database, and start again."),
     ("postgres_public_schema_required",
      "The PostgreSQL user works in another schema than 'public'. Set its search_path to public, or use a user that has the default one."),
     ("unsupported_rust_schema",
@@ -110,7 +110,7 @@ mod tests {
     fn a_refusal_says_what_to_do_and_keeps_its_reason() {
         let refused = RuntimeError::Refused { status: StatusCode::CONFLICT, reason: "native_schema_upgrade_required" };
         let line = explain(&refused);
-        assert!(line.contains("run the command schema-upgrade") && line.ends_with("(native_schema_upgrade_required)"), "{line}");
+        assert!(line.contains("Start this version of the Server once") && line.ends_with("(native_schema_upgrade_required)"), "{line}");
         assert!(!line.contains("status") && !line.contains('{'), "{line}");
         let missing: Box<dyn Error> = "DW_AUTH_TOKEN is required".into();
         assert_eq!(explain(&*missing), "DW_AUTH_TOKEN is required");
