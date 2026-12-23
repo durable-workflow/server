@@ -371,8 +371,8 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
         if matches!(name, "group" | "selection") {
             continue;
         }
-        for started in [false, true] {
-            let workflow = format!("local-{name}-{started}");
+        for (started, expired) in [(false, false), (true, false), (true, true)] {
+            let workflow = format!("local-{name}-{started}-{expired}");
             let run = start(&app, &workflow).await["run_id"].clone();
             let mut before = 0;
             if started {
@@ -387,12 +387,12 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
             commands.extend(ending.as_array().unwrap().iter().cloned());
             let sent = json!({"commands":commands});
             // A worker whose lease has ended records nothing.
-            if started {
+            if expired {
                 let untouched = run_history(&app, &json!(workflow), &run).await;
                 database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
                     stale["task_id"].as_str().unwrap()))).await;
-                let expired = call(&app, &stale, "complete", sent.clone()).await;
-                assert_eq!((expired.0, expired.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", expired.1);
+                let refused = call(&app, &stale, "complete", sent.clone()).await;
+                assert_eq!((refused.0, refused.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", refused.1);
                 assert_eq!(run_history(&app, &json!(workflow), &run).await, untouched, "{workflow}: an ended lease records nothing");
                 let next = claim(&app, &run).await;
                 assert_eq!(next["cancellation_request"]["request_id"], request_id, "{workflow}: {next}");
@@ -410,7 +410,8 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
             assert_eq!(sequences(&recorded, "SideEffectRecorded"), [before + 1], "{workflow}: {recorded}");
             assert_eq!(sequences(&recorded, "ActivityCompleted"), [before + 2, before + 4], "{workflow}: {recorded}");
             assert_eq!(sequences(&recorded, "ActivityFailed"), [before + 3], "{workflow}: {recorded}");
-            for outcome in ["ActivityCompleted", "ActivityFailed"].iter().flat_map(|kind| payloads(&recorded, kind)) {
+            for outcome in ["ActivityCompleted", "ActivityFailed"].iter().flat_map(|kind| payloads(&recorded, kind))
+                .filter(|payload| payload["sequence"].as_i64() > Some(before)) {
                 assert_eq!(outcome["execution_mode"], "local", "{workflow}: a worker recognizes by it that the step has passed");
             }
             // The worker repeats its completion, for example after a lost answer.
