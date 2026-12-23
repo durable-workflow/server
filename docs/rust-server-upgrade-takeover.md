@@ -707,7 +707,7 @@ every native node, back up the database, run the new image once with
 node never upgrades at startup; it refuses an older schema with
 `native_schema_upgrade_required` and a newer one with
 `native_schema_newer_than_binary`. Restore the backup to go back. Details are
-in [schema upgrades](native-crate.md#native-schema-upgrades).
+in [schema upgrades](database.md#upgrade-the-schema).
 
 ## Behavior that differs from PHP 2.x
 
@@ -799,7 +799,7 @@ Native startup keeps refusing a PHP or unknown database.
    write that races in between is refused after the marker exists and needs
    the backup.
 5. Native starts normally on the upgraded database. PHP refuses it from the
-   marker onward ([PHP ownership checks](php-database-ownership.md)). Earlier
+   marker onward. Earlier
    PHP releases lack that check, which is why step 1 requires 2.5.14.
 
 There is no PHP rollback after step 4. Recovery restores the verified backup
