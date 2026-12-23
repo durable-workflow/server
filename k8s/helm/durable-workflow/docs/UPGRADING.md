@@ -73,11 +73,13 @@ The chart's values are unchanged, but **the database schema changes, and only a
 backup leads back to 3.75.x**.
 
 1. **From chart 6.23.0 or another one with Server 3.59.0 or later:** stop the
-   Server, make a backup, and run `schema-upgrade` once, as in
-   [Native schema upgrades](../README.md#native-schema-upgrades).
+   Server, make a backup, and start the new version, as in
+   [Native schema upgrades](../README.md#native-schema-upgrades). If you upgrade
+   the release without that, the first new pod upgrades the database, and there is
+   no backup.
 2. **From an older chart:** do the same with chart 6.23.0 first, and then with
-   6.24.0. If you skip that, the hook fails without changing anything, and its log
-   says `native_schema_too_old` with the image to use.
+   6.24.0. If you skip that, the new version refuses the database without changing
+   it, and its log says `native_schema_too_old` with the image to use.
 
 - **MySQL and MariaDB:** the triggers and their `schema-checkpoint-ddl` command are
   gone. The Server's own database user is enough for the upgrade.

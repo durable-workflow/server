@@ -310,9 +310,10 @@ override-with-care in `values.yaml`:
   an object, such as Argo CD sync waves or the standard
   `app.kubernetes.io/*` labels, are dropped in favor of the chart's value, so
   no rendered map carries a key twice.
-* **Native never upgrades its schema on start.** A pod on an older schema
-  refuses with `native_schema_upgrade_required` and stays unready. Schema
-  upgrades run only through the explicit hook below.
+* **The first new pod upgrades the schema** when a release changes it, and the
+  others wait. Pods of the old version are then unready. To make the backup
+  first, stop the Server and use the steps in
+  [Native schema upgrades](#native-schema-upgrades).
 * **Readiness probe is `/api/ready`, not `/api/health`.** `/api/ready`
   checks the schema and the in-process maintenance loop. Load-balancer routing
   decisions on `/api/health` would route traffic to a node whose database had
@@ -330,11 +331,12 @@ override-with-care in `values.yaml`:
 ## Native schema upgrades
 
 Patch releases within a native minor line keep the schema, so changing
-`image.tag` is enough. A release whose notes announce a schema change needs
-the image's `schema-upgrade` command, which requires every native Server
-stopped and a database backup first. Use the in-cluster hook with
-`helm upgrade`, or the manual path with GitOps or any other client that
-renders without the cluster.
+`image.tag` is enough. A release whose notes announce a schema change upgrades
+the database when its first pod starts, and only a backup leads back. The steps
+below stop the Server for the backup and upgrade the database before the new pods
+start. You also need them if the Server's own database account may not change
+tables. Use the in-cluster hook with `helm upgrade`, or the manual path with
+GitOps or any other client that renders without the cluster.
 
 **From a Server older than 3.59.0,** first upgrade to chart 6.23.0 (Server
 3.75.1) with these steps, and then to the current chart with the same steps.
@@ -476,8 +478,7 @@ helm test durable-workflow --namespace durable-workflow
 
 The test pod hits `/api/health` and `/api/ready` through the in-cluster
 Service. A failure usually means the Server could not reach, create or accept
-its schema (check the server pod log, for example for
-`native_schema_upgrade_required`).
+its schema (check the server pod log).
 
 For the human verification path, see `templates/NOTES.txt`.
 
