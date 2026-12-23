@@ -390,6 +390,10 @@ where
             if !findings.is_empty() {
                 fields.insert("findings".into(), json!(findings));
             }
+            let retrying = self.failing_activities(tx, &run_id).await?;
+            if !retrying.is_empty() {
+                fields.insert("retrying_activities".into(), json!(retrying));
+            }
         }
         fields.insert("search_attributes".into(), Self::typed_search_attributes(&mut **tx, &run_id).await?);
         let updatable = current && !terminal && {
@@ -418,6 +422,13 @@ where
         let failure = Self::terminal_failure_describe(tx, &run_id, DB::string(run, "status")?.as_str()).await?;
         for (key, value) in failure.into_iter().flatten() {
             fields.insert(key.into(), value);
+        }
+        if matches!(DB::string(run, "status")?.as_str(), "cancelled" | "terminated")
+            && let Some(closed) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCancelled','WorkflowTerminated') ORDER BY sequence DESC LIMIT 1")
+                .bind(&run_id).fetch_optional(&mut **tx).await?
+            && let Some(reason) = DB::document_row(&closed, "payload")?["reason"].as_str()
+        {
+            fields.insert("stop_reason".into(), json!(reason));
         }
         Ok(fields)
     }

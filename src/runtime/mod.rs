@@ -35,6 +35,7 @@ mod avro_json_activity_poll_tests;
 mod async_run_summary;
 #[cfg(test)]
 mod async_run_summary_tests;
+mod activity_attempts;
 mod activity_cancellation_ack;
 mod activity_completion_uploads;
 mod activity_deadlines;

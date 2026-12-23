@@ -62,8 +62,8 @@ pub(super) fn validate_request(body: &Value) -> Result<(Option<String>, i64)> {
 }
 
 /// Why a run can't be cancelled, for a person as well.
-fn not_requested(workflow_id: &str, run_id: &str, reason: &str, message: &str) -> RuntimeError {
-    RuntimeError::Protocol { status: StatusCode::CONFLICT,
+fn not_requested(status: StatusCode, workflow_id: &str, run_id: Option<&str>, reason: &str, message: &str) -> RuntimeError {
+    RuntimeError::Protocol { status,
         response: json!({"workflow_id": workflow_id, "run_id": run_id, "reason": reason, "message": message}) }
 }
 
@@ -1099,10 +1099,14 @@ where
         } else {
             "unavailable"
         };
-        let (closed_reason, reason) = if expired {
-            (CLEANUP_TIMED_OUT, "The time for the cleanup was over.")
-        } else {
-            ("cancelled", "Cooperative cancellation completed.")
+        let closed_reason = if expired { CLEANUP_TIMED_OUT } else { "cancelled" };
+        let context = Self::current_cancellation_context(tx, &run_id).await?.unwrap_or(Value::Null);
+        let given = context["reason"].as_str();
+        const TIME_OVER: &str = "The time for the cleanup was over.";
+        let reason = given.or(expired.then_some(TIME_OVER));
+        let message = match (given, expired) {
+            (Some(given), true) => super::cancellation::closed_message("cancelled", Some(&format!("{given} ({TIME_OVER})")))?,
+            _ => super::cancellation::closed_message("cancelled", reason)?,
         };
         if abandoned_tasks.is_empty() {
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE workflow_run_id=$1 AND status IN ('ready','leased')")
@@ -1127,17 +1131,19 @@ where
             Self::cancel_root_timer(tx, run, &request_id, &timer, task_id, at).await?;
         }
         let failure_id = id();
-        let message = format!("Workflow cancelled: {reason}");
         Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,'cancelled','cancelled',FALSE,'',$4,'',0,'',$5,$6)")
             .bind(&failure_id).bind(&run_id).bind(&run_id).bind(super::workflow_failures::stored_message(&message).as_ref())
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         Self::query("UPDATE workflow_runs SET status='cancelled',closed_reason=$1,output=NULL,closed_at=$2,last_progress_at=$3 WHERE id=$4")
             .bind(closed_reason).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
-        let terminal = json!({"workflow_command_id":request_id,
+        let mut terminal = json!({"workflow_command_id":request_id,
             "workflow_instance_id":DB::string(run,"workflow_instance_id")?,"workflow_run_id":run_id,"failure_id":failure_id,
-            "failure_category":"cancelled","closed_reason":closed_reason,"exception_type":super::failure_commands::WORKFLOW_CANCELLED,"message":message,"reason":reason,
+            "failure_category":"cancelled","closed_reason":closed_reason,"exception_type":super::failure_commands::WORKFLOW_CANCELLED,"message":message,
             "cancellation_cleanup":{"request_id":request_id,"outcome":outcome,"cleanup_deadline_at":timestamp(deadline),
                 "delivery_history_event_id":delivery_id,"delivery_sequence":delivery_sequence,"finished_at":timestamp(at)}});
+        if let Some(reason) = reason {
+            terminal["reason"] = json!(reason);
+        }
         Self::append_by_command_id(tx, &run_id, "WorkflowCancelled", terminal.clone(), task_id, &request_id).await?;
         Self::close_pending_updates(tx, &run_id, task).await?;
         Self::enforce_parent_close_policies(tx, run, "cancelled", 0).await?;
@@ -1283,14 +1289,14 @@ where
         .bind(self.namespace.as_ref())
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "instance_not_found"))?;
+        .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, workflow_id, None, "instance_not_found", "No workflow has this ID."))?;
         let current = DB::string(&instance, "current_run_id")?;
         let run_id = selected_run.unwrap_or(&current);
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
             .bind(run_id).bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
-            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "run_not_found"))?;
+            .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, workflow_id, Some(run_id), "run_not_found", "The workflow has no run with this ID."))?;
         if run_id != current {
-            return Err(not_requested(workflow_id, run_id, "selected_run_not_current", "The workflow goes on in a later run."));
+            return Err(not_requested(StatusCode::CONFLICT, workflow_id, Some(run_id), "selected_run_not_current", "The workflow goes on in a later run."));
         }
         // A Waterline v1 projection is read-only; its v1 runtime owns execution.
         if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
@@ -1321,7 +1327,7 @@ where
             DB::string(&run, "status")?.as_str(),
             "pending" | "running" | "waiting"
         ) {
-            return Err(not_requested(workflow_id, run_id, "run_not_active", "The workflow is already closed."));
+            return Err(not_requested(StatusCode::CONFLICT, workflow_id, Some(run_id), "run_not_active", "The workflow is already closed."));
         }
         if Self::nothing_to_clean_up(tx, &run).await? {
             let blob = reason.as_ref().map(|reason| encode_command_now(json!({"reason": reason}))).transpose()?;

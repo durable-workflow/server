@@ -84,6 +84,8 @@ mod search_attribute_upserts;
 #[path = "execution/storage_test.rs"]
 mod storage_test;
 
+#[path = "execution/default_retries.rs"]
+mod default_retries;
 #[path = "execution/named_timers.rs"]
 mod named_timers;
 
@@ -2528,7 +2530,7 @@ async fn direct_child_cancellation_or_termination_preserves_original_failure_and
             if terminate {
                 "Workflow terminated: direct child termination λ"
             } else if asked {
-                "Workflow cancelled: The time for the cleanup was over."
+                "Workflow cancelled: direct child cancellation λ (The time for the cleanup was over.)"
             } else {
                 "Workflow cancelled: direct child cancellation λ"
             }
@@ -5602,7 +5604,7 @@ async fn terminal_activity_failures_resume_once_and_preserve_original_failure() 
             true,
             true,
         ),
-        (Value::Null, 1, false, false),
+        (json!({"max_attempts":1}), 1, false, false),
     ] {
         let database = TestDatabase::new().await;
         let node_a = database.open().await.unwrap();

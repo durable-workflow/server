@@ -134,6 +134,8 @@ export interface WorkflowDescribe {
   run_number?: number;
   is_terminal: boolean;
   closed_reason?: string | null;
+  /** The reason given for cancelling or terminating the run. */
+  stop_reason?: string | null;
   /** Only an open run that was asked to stop has it. */
   cancellation_request?: { requested_at: string | null; cleanup_deadline_at: string | null; delivered_at: string | null } | null;
   continued_from_run_id?: string | null;
@@ -182,7 +184,23 @@ export interface WaitRecord {
   opened_at?: string | null;
   started_at?: string | null;
   deadline_at?: string | null;
+  dependency_id?: string | null;
+  task_status?: string | null;
+  attempt_number?: number | null;
+  last_failure?: AttemptFailure | null;
   [key: string]: unknown;
+}
+
+/** The last failed attempt of an activity that is still open. */
+export interface AttemptFailure {
+  attempt?: number;
+  /** `failure`, `timeout` or `worker_lost`. */
+  kind?: string;
+  type?: string | null;
+  message?: string | null;
+  at?: string | null;
+  /** Only while the activity waits for its next attempt. */
+  next_attempt_at?: string | null;
 }
 
 export interface Relationship {
@@ -336,6 +354,7 @@ export interface ActivityRecord {
   created_at?: string | null;
   local_activity?: boolean;
   attempts?: ActivityAttempt[];
+  last_failure?: AttemptFailure | null;
   failure?: Json;
   [key: string]: unknown;
 }

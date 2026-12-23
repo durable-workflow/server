@@ -1,4 +1,4 @@
-import type { HistoryEvent, Json, JsonObject } from '@/api/types';
+import type { HistoryEvent, Json, JsonObject, WaitRecord } from '@/api/types';
 import { asText, durationBetween } from '@/lib/format';
 
 /**
@@ -210,6 +210,30 @@ export function stepsFromHistory(events: HistoryEvent[], closed: boolean): Step[
     }
   }
   return list;
+}
+
+/**
+ * History holds an activity's first ten attempts. The wait of an activity that
+ * is past them knows its latest attempt, its last error and when it goes on.
+ */
+export function withLatestAttempts(steps: Step[], waits: WaitRecord[]): Step[] {
+  const byActivity = new Map(waits.map((wait) => [`activity-${wait.dependency_id}`, wait]));
+  return steps.map((item) => {
+    const wait = byActivity.get(item.id);
+    const failure = wait?.last_failure;
+    if (!wait || !failure || !OPEN.has(item.state)) return item;
+    const retrying = wait.kind === 'activity_retry' && wait.task_status === 'ready';
+    const attempt = (retrying ? failure.attempt : wait.attempt_number) ?? item.attempt;
+    // The history was read after the observation, so it knows more.
+    if (attempt < item.attempt || (attempt === item.attempt && !retrying)) return item;
+    return {
+      ...item,
+      attempt,
+      state: retrying ? 'retrying' : 'running',
+      detail: failure.message ?? item.detail,
+      until: retrying ? (failure.next_attempt_at ?? null) : null,
+    };
+  });
 }
 
 function waitId(data: JsonObject): string {

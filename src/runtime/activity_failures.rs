@@ -7,25 +7,38 @@ use super::{
     store::{Store, now, reject_fields},
     text,
 };
+use super::activity_attempts;
+use super::transaction::Transaction;
 use super::validation::{self, Rule, Rules};
 use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
+/// The policy that applies to an activity: what its command names, and the
+/// default for the rest. Without a number it has no limit on attempts
+/// (Server #2106).
+pub(super) fn retry_policy(command: &Value) -> Result<Value> {
+    policy_with(command, None, &activity_attempts::DEFAULT_WAITS)
+}
+
+/// The policy of a local activity, which has one attempt unless it names more.
+pub(super) fn local_retry_policy(command: &Value) -> Result<Option<Value>> {
+    let empty = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty);
+    let unnamed = command.get("retry_policy").is_none_or(empty)
+        && super::activity_deadlines::timeout_options(command)?.iter().all(Option::is_none);
+    if unnamed { Ok(None) } else { policy_with(command, Some(1), &[]).map(Some) }
+}
+
+fn policy_with(command: &Value, attempts: Option<i64>, waits: &[i64]) -> Result<Value> {
     let empty = json!({});
     let supplied = command.get("retry_policy").filter(|v| !v.is_null());
     let policy = supplied
         .filter(|value| !value.as_array().is_some_and(Vec::is_empty))
         .unwrap_or(&empty);
     let timeouts = super::activity_deadlines::timeout_options(command)?;
-    if policy.as_object().is_some_and(|value| value.is_empty())
-        && timeouts.iter().all(Option::is_none)
-    {
-        return Ok(None);
-    }
     reject_fields(
         policy,
         &[
@@ -35,7 +48,7 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
         ],
     )?;
     let max = match policy.get("max_attempts").filter(|v| !v.is_null()) {
-        Some(value) => value
+        Some(value) => Some(value
             .as_i64()
             .filter(|n| *n > 0 && *n <= i32::MAX as i64)
             .ok_or_else(|| {
@@ -43,8 +56,8 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "invalid_activity_retry_policy",
                 )
-            })?,
-        None => 1,
+            })?),
+        None => attempts,
     };
     let backoff = match policy.get("backoff_seconds").filter(|v| !v.is_null()) {
         Some(value) => value
@@ -57,7 +70,7 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
                 )
             })?
             .clone(),
-        None => vec![],
+        None => waits.iter().map(|wait| json!(wait)).collect(),
     };
     for value in &backoff {
         value
@@ -107,11 +120,11 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
             }
         }
     }
-    Ok(Some(
+    Ok(
         json!({"snapshot_version":1,"max_attempts":max,"backoff_seconds":backoff,
         "non_retryable_error_types":filters,"start_to_close_timeout":timeouts[0],"schedule_to_start_timeout":timeouts[1],
         "schedule_to_close_timeout":timeouts[2],"heartbeat_timeout":timeouts[3]}),
-    ))
+    )
 }
 
 const FAILURE_KINDS: &[&str] = &[
@@ -313,6 +326,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_policy_takes_the_default_for_what_it_does_not_name() {
+        let policy = |named: Value| {
+            let policy = retry_policy(&json!({"retry_policy": named})).unwrap();
+            super::super::activity_deadlines::validate_policy(&policy).unwrap();
+            (policy["max_attempts"].clone(), policy["backoff_seconds"].clone())
+        };
+        let waits = json!(activity_attempts::DEFAULT_WAITS);
+        for unnamed in [Value::Null, json!([]), json!({}), json!({"non_retryable_error_types": ["CardDeclined"]})] {
+            assert_eq!(policy(unnamed), (Value::Null, waits.clone()));
+        }
+        assert_eq!(policy(json!({"max_attempts": 3})), (json!(3), waits));
+        assert_eq!(policy(json!({"backoff_seconds": [5]})), (Value::Null, json!([5])));
+        assert_eq!(policy(json!({"max_attempts": 3, "backoff_seconds": []})), (json!(3), json!([])));
+        assert_eq!(local_retry_policy(&json!({"retry_policy": {}})).unwrap(), None);
+        let local = local_retry_policy(&json!({"start_to_close_timeout": 5})).unwrap().unwrap();
+        assert_eq!((&local["max_attempts"], &local["backoff_seconds"]), (&json!(1), &json!([])));
+    }
+
+    #[test]
     fn php_error_filter_normalization_preserves_unicode_and_strips_nul() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../../tests/Fixtures/Normalization/error-filter-types.json"
@@ -321,7 +353,6 @@ mod tests {
         let normalized = retry_policy(&json!({"retry_policy": {
             "max_attempts":2,"backoff_seconds":[1],"non_retryable_error_types":fixture["input"]
         }}))
-        .unwrap()
         .unwrap();
         assert_eq!(normalized["non_retryable_error_types"], fixture["expected"]);
         for rejected in fixture["rejected"].as_array().unwrap() {
@@ -419,7 +450,7 @@ where
         let selection_member = super::selections::is_selection(&metadata);
         let policy = DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
         super::activity_deadlines::validate_policy(&policy)?;
-        let max = policy["max_attempts"].as_i64().unwrap_or(1);
+        let max = activity_attempts::max_attempts(&policy);
         // Class/type filters use exact PHP matching. Preserve the original
         // report's flag in its payload; the derived terminal classification
         // also accounts for the immutable execution policy.
@@ -429,12 +460,8 @@ where
             || policy["non_retryable_error_types"].as_array().is_some_and(|types| {
                 types.contains(&failure["class"]) || types.contains(&failure["type"])
             });
-        let terminal = non_retryable || count >= max;
-        let backoff = policy["backoff_seconds"]
-            .as_array()
-            .and_then(|values| values.get((count - 1) as usize).or_else(|| values.last()))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let terminal = non_retryable || activity_attempts::exhausted(&policy, count);
+        let backoff = activity_attempts::wait_after(&policy, count);
         let closed_at = now();
         let available = chrono::Duration::try_seconds(backoff)
             .and_then(|duration| closed_at.checked_add_signed(duration))
@@ -586,7 +613,9 @@ where
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(
-            json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":true,"reason":null,"next_task_id":retry_task}),
+            json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":true,"reason":null,"next_task_id":retry_task,
+                // For the worker's log: which attempt failed and when the next one is due.
+                "attempt_number":count,"max_attempts":max,"next_attempt_at":activity_attempts::timestamp(available)}),
         )
     }
 }
@@ -631,5 +660,135 @@ store_methods! {
                 "message":"No qualified cause reader can claim this workflow run. Report the failure again without causes.",
                 "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities_slot()}),
         })
+    }
+}
+
+store_methods! {
+    /// Keeps an activity's own record up to date with an event about it.
+    /// Returns whether the event stays out of history. The event that ends
+    /// an activity first takes its last attempt into history and names the
+    /// last failure.
+    pub(super) async fn record_activity_step(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        event_type: &str,
+        payload: &mut Value,
+        task_id: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let Some(step) = activity_attempts::step(event_type, payload) else {
+            return Ok(false);
+        };
+        let Some(execution) = payload["activity_execution_id"].as_str().map(str::to_owned) else {
+            return Ok(false);
+        };
+        let Some(row) = Self::query("SELECT activity_options,arguments FROM activity_executions WHERE id=$1 AND workflow_run_id=$2")
+            .bind(&execution).bind(run_id).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(false);
+        };
+        let mut options = DB::optional_document_row(&row, "activity_options")?.unwrap_or_else(|| json!({}));
+        let mut record = options[activity_attempts::RECORD].take();
+        if !record.is_object() {
+            record = json!({});
+        }
+        let count = payload["activity"]["attempt_count"].as_i64().unwrap_or(0);
+        let late = count > activity_attempts::IN_HISTORY;
+        match step {
+            activity_attempts::Step::Attempt => {
+                if event_type == "ActivityRetryScheduled" {
+                    record["last_failure"] = activity_attempts::failure_of(payload, at);
+                }
+                if late {
+                    // The arguments stay in their own column.
+                    let mut kept = payload.clone();
+                    if let Some(activity) = kept["activity"].as_object_mut() {
+                        activity.remove("arguments");
+                    }
+                    let kept = json!({"event_type": event_type, "payload": kept, "task_id": task_id});
+                    match event_type {
+                        "ActivityStarted" => {
+                            if record["first_left_out"].is_null() {
+                                record["first_left_out"] = json!(count);
+                            }
+                            record["attempt"] = json!([kept]);
+                        }
+                        _ => {
+                            if event_type == "ActivityHeartbeatRecorded" && !payload["progress"]["details"].is_null() {
+                                record["heartbeat"] = json!({"details": payload["progress"]["details"], "heartbeat_at": payload["heartbeat_at"]});
+                            }
+                            // One heartbeat stands for all of its attempt.
+                            if let Some(events) = record["attempt"].as_array_mut() {
+                                events.retain(|event| event["event_type"] != event_type);
+                                events.push(kept);
+                            }
+                        }
+                    }
+                }
+            }
+            activity_attempts::Step::End => {
+                if let Some(Value::Array(events)) = record.as_object_mut().and_then(|record| record.remove("attempt")) {
+                    let arguments = DB::optional_string(&row, "arguments")?.map(|arguments| super::wire(&arguments));
+                    let first = record["first_left_out"].as_i64().unwrap_or(count);
+                    for event in events {
+                        Self::attempt_into_history(tx, run_id, event, arguments.as_ref(), first..count).await?;
+                    }
+                }
+                if let Some(mut failure) = record.get("last_failure").filter(|failure| failure.is_object()).cloned() {
+                    if let Some(fields) = failure.as_object_mut() {
+                        fields.remove("next_attempt_at");
+                    }
+                    payload["last_failure"] = failure;
+                }
+            }
+        }
+        options[activity_attempts::RECORD] = record;
+        Self::query("UPDATE activity_executions SET activity_options=$1 WHERE id=$2")
+            .bind(DB::document(&options)).bind(&execution).execute(&mut **tx).await?;
+        if !(late && matches!(step, activity_attempts::Step::Attempt)) {
+            return Ok(false);
+        }
+        Self::project_event(tx, run_id, event_type, payload, at).await?;
+        tx.summary_changed(run_id);
+        Ok(true)
+    }
+
+    async fn attempt_into_history(
+        tx: &mut Transaction<'_, DB>, run_id: &str, mut event: Value, arguments: Option<&Value>, left_out: std::ops::Range<i64>,
+    ) -> Result<()> {
+        let kind = event["event_type"].as_str().unwrap_or_default().to_owned();
+        let task = event["task_id"].as_str().map(str::to_owned);
+        let mut payload = event["payload"].take();
+        if let Some(arguments) = arguments {
+            payload["activity"]["arguments"] = arguments.clone();
+        }
+        // The attempts between the tenth and this one are counted, not kept.
+        if kind == "ActivityStarted" && !left_out.is_empty() {
+            payload["attempts_not_recorded"] = json!({"first": left_out.start, "last": left_out.end - 1});
+        }
+        let sequence = Self::allocate_history_sequence(tx, run_id).await?;
+        Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, None, false).await?;
+        Ok(())
+    }
+
+    /// Before attempt `count` starts: drops the row and the task of the
+    /// attempt that is now neither one of the first nor of the latest ones.
+    pub(super) async fn drop_old_attempt(tx: &mut Transaction<'_, DB>, activity: &DB::Row, count: i64) -> Result<()> {
+        let old = count - activity_attempts::LATEST_KEPT;
+        if old <= activity_attempts::IN_HISTORY {
+            return Ok(());
+        }
+        let execution = DB::string(activity, "id")?;
+        let Some(attempt) = Self::query("SELECT id,workflow_task_id FROM activity_attempts WHERE activity_execution_id=$1 AND attempt_number=$2 AND status<>'running'")
+            .bind(&execution).bind(old).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(());
+        };
+        Self::query("DELETE FROM activity_attempts WHERE id=$1").bind(DB::string(&attempt, "id")?).execute(&mut **tx).await?;
+        if let Some(task) = DB::optional_string(&attempt, "workflow_task_id")? {
+            Self::query("DELETE FROM workflow_tasks WHERE id=$1 AND status IN ('completed','cancelled','failed')")
+                .bind(task).execute(&mut **tx).await?;
+        }
+        Ok(())
     }
 }

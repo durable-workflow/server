@@ -146,7 +146,7 @@ fn descriptor(raw: &Value) -> Option<Descriptor> {
         return None;
     }
     let prepared = super::local_activities::prepared_fields(raw)?;
-    let retry_policy = super::activity_failures::retry_policy(raw).ok()?;
+    let retry_policy = super::activity_failures::local_retry_policy(raw).ok()?;
     let cancellation_cleanup = match raw.get("cancellation_cleanup") {
         None => None,
         Some(proof) => {

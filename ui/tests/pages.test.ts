@@ -77,3 +77,18 @@ describe('workers page', () => {
     wrapper.unmount();
   });
 });
+
+describe('run page', () => {
+  it('says why a run was cancelled, beside a cleanup that took too long', async () => {
+    const run = {
+      workflow_id: 'order-1', run_id: 'RUN', workflow_type: 'order', namespace: 'default', task_queue: 'orders',
+      status: 'cancelled', status_bucket: 'failed', is_current_run: true, is_terminal: true,
+      closed_reason: 'cleanup_timed_out', stop_reason: 'The customer changed their mind',
+      started_at: '2026-12-23T12:00:00Z', closed_at: '2026-12-23T12:10:00Z',
+    };
+    const wrapper = await open('/flows/instances/order-1', { '/workflows/order-1': run });
+    expect(wrapper.text()).toContain('Cleanup timed out');
+    expect(wrapper.text()).toContain('Reason: The customer changed their mind');
+    wrapper.unmount();
+  });
+});
