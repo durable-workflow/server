@@ -11,11 +11,13 @@
 //! of its wait. Counting from its arrival, not from now, keeps a poll whose
 //! worker died while it was held from extending the registration.
 //!
-//! A registration that was replaced, deregistered, or superseded because its
-//! workflow leases were recovered is never renewed: its poll stays stale.
+//! A registration that was replaced, or superseded because its workflow leases
+//! were recovered, is never renewed: its poll stays stale. A registration that
+//! is gone answers `worker_not_registered` (Server #2144).
 use super::backend::Backend;
-use super::worker_poll_fence::{FENCE_ROW, STALE, WorkerPollFence};
-use super::{Result, execution::Storage, store::now, text};
+use super::worker_poll_fence::{FENCE_ROW, NOT_REGISTERED, STALE, WorkerPollFence};
+use super::{Result, execution::Storage, refuse, store::now, text};
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -31,6 +33,8 @@ const REPEATS: u8 = 2;
 pub(super) enum Renewal {
     /// The token is not the active registration's: the poll is stale.
     Replaced,
+    /// The Server has no record of the worker.
+    Gone,
     /// The registration is current again, or already was.
     Fresh,
     /// The registration is the poll's own, but the poll arrived longer ago
@@ -39,7 +43,8 @@ pub(super) enum Renewal {
 }
 
 /// Whether `row` (`FENCE_ROW`) is the active registration that `body` polls
-/// for and whose token it carries.
+/// for and whose token it carries. Without a token nothing says which process
+/// polls.
 fn owned<DB: Backend>(row: &DB::Row, body: &Value) -> Result<bool> {
     let Some(token) = body["registration_token"].as_str() else { return Ok(false); };
     Ok(DB::optional_string(row, "status")?.as_deref() == Some("active")
@@ -66,7 +71,7 @@ store_methods! {
         let worker_id = text(body, "worker_id")?;
         let mut tx = self.begin().await?;
         let row = Self::query(FENCE_ROW).bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut *tx).await?;
-        let Some(row) = row else { return Ok(Renewal::Replaced); };
+        let Some(row) = row else { return Ok(Renewal::Gone); };
         if !owned::<DB>(&row, body)? {
             return Ok(Renewal::Replaced);
         }
@@ -114,8 +119,7 @@ impl<'a> Liveness<'a> {
 
     /// After a stale answer: what the poll's token makes of the registration.
     pub(super) async fn renew(&mut self) -> Result<Renewal> {
-        // Without a token nothing says which process polls.
-        if self.repeats == 0 || !self.body["registration_token"].is_string() {
+        if self.repeats == 0 {
             return Ok(Renewal::Replaced);
         }
         self.repeats -= 1;
@@ -147,6 +151,7 @@ where
         let Some(status) = answer.status().filter(|status| **status == STALE) else { return Ok(answer); };
         match liveness.renew().await? {
             Renewal::Replaced => return Ok(answer),
+            Renewal::Gone => return Err(refuse(StatusCode::CONFLICT, NOT_REGISTERED)),
             Renewal::Aged => {
                 *status = json!("empty");
                 return Ok(answer);

@@ -34,6 +34,11 @@ use std::collections::BTreeMap;
 
 pub(super) const STALE: &str = "stale_worker_registration";
 
+/// The reason when the Server has no record of the worker: it was deleted, or
+/// the database is a new one. Nobody else holds the ID then, so the worker can
+/// register again (Server #2144).
+pub(super) const NOT_REGISTERED: &str = "worker_not_registered";
+
 /// The registration a fence reads.
 macro_rules! fence_registration_sql {
     ($fields:literal) => {
@@ -248,6 +253,15 @@ pub(super) fn is_stale_claim(error: &super::RuntimeError) -> bool {
 }
 
 store_methods! {
+    /// `worker_not_registered` for a worker without a record, else `refusal`.
+    pub(super) async fn registration_refusal(connection: &mut DB::Connection, namespace: &str, worker_id: &str, refusal: &'static str)
+        -> Result<&'static str>
+    {
+        let row = Self::query("SELECT status FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+            .bind(namespace).bind(worker_id).fetch_optional(connection).await?;
+        Ok(if row.is_some() { refusal } else { NOT_REGISTERED })
+    }
+
     /// Whether a lease owner's registration is fresh, read in the caller's
     /// transaction ([`owner_fresh`]).
     pub(super) async fn lease_owner_fresh(
@@ -259,6 +273,16 @@ store_methods! {
         let row = Self::query("SELECT status,last_heartbeat_at FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
             .bind(namespace).bind(owner).fetch_optional(&mut **tx).await?;
         owner_fresh::<DB>(row.as_ref(), stale_after_seconds)
+    }
+
+    /// Why a lease owner's registration can't act, or None when it is fresh.
+    pub(super) async fn lease_owner_refusal(tx: &mut super::transaction::Transaction<'_, DB>, namespace: &str, owner: &str,
+        stale_after_seconds: i64) -> Result<Option<&'static str>>
+    {
+        if Self::lease_owner_fresh(tx, namespace, owner, stale_after_seconds).await? {
+            return Ok(None);
+        }
+        Ok(Some(Self::registration_refusal(&mut **tx, namespace, owner, STALE).await?))
     }
 
     /// `WorkerPollFence::snapshot` at admission, after `isFresh`.

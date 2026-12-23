@@ -1873,8 +1873,8 @@ store_methods! {
         if !Self::claim_supports_cancellation(&task)? {
             return Ok(Err((StatusCode::CONFLICT, "active_claim_cancellation_not_supported")));
         }
-        if !Self::lease_owner_fresh(tx, &self.namespace, owner, self.worker_stale_after_seconds).await? {
-            return Ok(Err((StatusCode::CONFLICT, "stale_worker_registration")));
+        if let Some(reason) = Self::lease_owner_refusal(tx, &self.namespace, owner, self.worker_stale_after_seconds).await? {
+            return Ok(Err((StatusCode::CONFLICT, reason)));
         }
         Ok(Ok((task, run)))
     }

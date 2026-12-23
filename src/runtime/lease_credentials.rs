@@ -97,12 +97,6 @@ fn same_token(left: &str, right: &str) -> bool {
     super::constant_time::eq_str(left, right)
 }
 
-/// The refusal for a missing or wrong lease credential. It names neither the
-/// lease owner nor the expected token.
-pub(crate) fn lease_credential_refusal() -> super::RuntimeError {
-    refuse(StatusCode::CONFLICT, "lease_credential_mismatch")
-}
-
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -159,7 +153,7 @@ where
             .filter(|token| !token.is_empty());
         let Some(presented) = presented else {
             return if Self::lease_credential_required(tx, namespace, lease_owner, policy).await? {
-                Err(lease_credential_refusal())
+                Err(Self::credential_refusal(tx, namespace, lease_owner).await?)
             } else {
                 Ok(())
             };
@@ -168,7 +162,15 @@ where
         if current.is_some_and(|current| same_token(&current, presented)) {
             Ok(())
         } else {
-            Err(lease_credential_refusal())
+            Err(Self::credential_refusal(tx, namespace, lease_owner).await?)
         }
+    }
+
+    /// The refusal for a missing or wrong lease credential. It names neither
+    /// the lease owner nor the expected token. Without a record of the worker
+    /// it is `worker_not_registered` (Server #2144).
+    async fn credential_refusal(tx: &mut Transaction<'_, DB>, namespace: &str, worker_id: &str) -> Result<super::RuntimeError> {
+        let reason = Self::registration_refusal(&mut **tx, namespace, worker_id, "lease_credential_mismatch").await?;
+        Ok(refuse(StatusCode::CONFLICT, reason))
     }
 }

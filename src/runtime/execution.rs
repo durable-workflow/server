@@ -2568,6 +2568,8 @@ impl Runtime {
             match liveness.renew().await? {
                 super::poll_liveness::Renewal::Fresh => request.timeout = liveness.left(),
                 super::poll_liveness::Renewal::Aged if packet.is_none() => break Ok(Delivery::Offer(None)),
+                super::poll_liveness::Renewal::Gone =>
+                    return Err(refuse(StatusCode::CONFLICT, super::worker_poll_fence::NOT_REGISTERED)),
                 _ => break outcome,
             }
         };

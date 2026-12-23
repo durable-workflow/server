@@ -7660,8 +7660,9 @@ where
     /// PHP's workflow task ownership guard, in PHP's order: a task that is
     /// no longer leased first (run_closed when its run has closed), then the
     /// lease's expiry, owner and attempt, and finally the owner's
-    /// registration: a claim whose owner is missing or no longer fresh
-    /// (`WorkerPollFence::isFresh`) is refused `stale_worker_registration`.
+    /// registration: a claim whose owner is no longer fresh
+    /// (`WorkerPollFence::isFresh`) is refused `stale_worker_registration`, and
+    /// one whose owner has no record `worker_not_registered`.
     pub(super) async fn workflow_task_guard(
         tx: &mut Transaction<'_, DB>,
         task: &DB::Row,
@@ -7741,11 +7742,11 @@ where
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
-            && !Self::lease_owner_fresh(tx, &DB::string(task, "namespace")?, lease_owner, stale_after_seconds).await?
+            && let Some(reason) = Self::lease_owner_refusal(tx, &DB::string(task, "namespace")?, lease_owner, stale_after_seconds).await?
         {
             return Err(refused(
                 "Workflow task lease owner is no longer an active worker.",
-                "stale_worker_registration",
+                reason,
                 json!({"task_status":"leased","lease_owner":lease_owner,"lease_expires_at":wire(expires)}),
             ));
         }

@@ -512,6 +512,8 @@ mod trace_command_links;
 #[path = "execution/workflow_poll_requests.rs"]
 mod workflow_poll_requests;
 
+#[path = "execution/worker_without_a_record.rs"]
+mod worker_without_a_record;
 #[path = "execution/worker_poll_fence.rs"]
 mod worker_poll_fence;
 #[path = "execution/activity_cancellation_ack.rs"]

@@ -416,8 +416,8 @@ where
         }
         // `WorkerPollFence::isFresh`, with the configured stale window.
         let owner = super::text(&body, "lease_owner")?;
-        if !Self::lease_owner_fresh(&mut tx, &DB::string(&task, "namespace")?, owner, self.worker_stale_after_seconds).await? {
-            return Err(refuse(StatusCode::CONFLICT, "stale_worker_registration"));
+        if let Some(reason) = Self::lease_owner_refusal(&mut tx, &DB::string(&task, "namespace")?, owner, self.worker_stale_after_seconds).await? {
+            return Err(refuse(StatusCode::CONFLICT, reason));
         }
         let run_id = DB::string(&task, "workflow_run_id")?;
         let run = Self::active_run(&mut tx, &run_id).await?;

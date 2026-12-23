@@ -517,8 +517,15 @@ Without heartbeats the registration goes stale after a few missed intervals.
 Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
 until the worker sends a heartbeat or registers again. A poll that carries the
 current `registration_token` counts as a heartbeat, so a worker that polls with
-its token goes on after an outage. A registration that was superseded or
-deregistered stays over: its worker has to register again.
+its token goes on after an outage. A registration that was superseded stays
+over: its worker has to register again.
+
+If the Server has no record of the worker, every worker route except the
+activity task routes answers `worker_not_registered`. That happens after a
+start with an empty database, after somebody deregistered the worker, or when
+the Server deleted a registration without heartbeats
+(`DW_WORKER_REGISTRATION_RETENTION_SECONDS`). Nobody else holds the ID then, so
+the worker can register again. The result of an activity is still accepted.
 
 A heartbeat doesn't end the worker's own held polls. Registering the same
 `worker_id` again does: the earlier registration's polls return

@@ -152,7 +152,7 @@ and `reason` pair is listed below:
 | `task_offer_unclaimable` | `task_offer_unclaimable` | No claim committed for the logical poll, and the selected task can no longer be claimed at the sealed attempt and eligibility, for example because a peer claimed it first. |
 | `task_offer_lease_ended` | `task_offer_lease_ended` | This packet's claim committed earlier, but its lease has ended and it grants no authority. |
 | `task_offer_conflict` | `task_offer_conflict` | The logical poll is already bound to a different packet, kind set or registration, so this packet can never be accepted. |
-| `stale_worker_registration` | `worker_registration_lost_authority` | The packet's registration incarnation was replaced, deregistered or superseded, or the worker hasn't been heard from within the stale window. A request that carries the current registration token counts as hearing from it. |
+| `stale_worker_registration` | `worker_registration_lost_authority` | The packet's registration incarnation was replaced or superseded, or the worker hasn't been heard from within the stale window. A request that carries the current registration token counts as hearing from it. |
 
 Server decides each answer under the transition lock after reading the
 logical poll's receipt. A refused acceptance rolls back. The first four mean

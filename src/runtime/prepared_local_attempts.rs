@@ -618,9 +618,9 @@ store_methods! {
             return Ok(refused(&body, &["worker_claim_capability"], Capability::Prepared));
         };
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
-        if !Self::lease_owner_fresh(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await? {
+        if let Some(reason) = Self::lease_owner_refusal(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await? {
             tx.rollback().await?;
-            return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": "stale_worker_registration"}))));
+            return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": reason}))));
         }
         let answer = if recover {
             self.recover_in(&mut tx, &task, &owner, task_attempt, sequence, raw).await?
@@ -1863,7 +1863,8 @@ store_methods! {
             return Ok(refused(&body, &["original_prepared_local_claim"], Capability::Prepared));
         }
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
-        let current = Self::lease_owner_fresh(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await?;
+        let lost = Self::lease_owner_refusal(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await?;
+        let current = lost.is_none();
         let answer = match operation {
             // A dead, drained or replaced registration may still report the
             // stop its surviving supervisor joined.
@@ -1873,7 +1874,7 @@ store_methods! {
             Operation::Outcome => {
                 let received = Self::outcome_receipt_exists(&mut tx, &attempt).await?;
                 if !current && !received {
-                    json!({"recorded": false, "reason": "stale_worker_registration"})
+                    json!({"recorded": false, "reason": lost})
                 } else {
                     self.record_outcome(&mut tx, attempt_id, &owner, task_attempt, report.as_ref(), exception.as_deref()).await?
                 }
@@ -1884,7 +1885,7 @@ store_methods! {
                 let mut answer = self.observe(&mut tx, attempt_id, &owner, task_attempt, renew, heartbeat).await?;
                 if !current && answer["active"] == true {
                     for (field, value) in [("active", json!(false)), ("renewed", json!(false)), ("heartbeat_recorded", json!(false)),
-                        ("stop_required", json!(true)), ("reason", json!("stale_worker_registration"))]
+                        ("stop_required", json!(true)), ("reason", json!(lost))]
                     {
                         answer[field] = value;
                     }

@@ -1809,32 +1809,24 @@ where
         Ok(task)
     }
 
-    async fn query_claim_reason<'e, E>(
-        executor: E,
+    async fn query_claim_reason(
+        connection: &mut DB::Connection,
         task: &Value,
         owner: &str,
         attempt: i64,
         config: &QueryTaskConfig,
-    ) -> Result<Option<&'static str>>
-    where
-        E: Executor<'e, Database = DB>,
-    {
+    ) -> Result<Option<&'static str>> {
+        let namespace = task["namespace"].as_str().unwrap_or("");
         let reason = authority::claim_reason(task, owner, attempt, authority::now());
         if reason.is_some_and(|reason| reason != "lease_expired") {
             return Ok(reason);
         }
-        let proof = Self::query_worker_proof(
-            executor,
-            task["namespace"].as_str().unwrap_or(""),
-            owner,
-            config,
-        )
-        .await?;
+        let proof = Self::query_worker_proof(&mut *connection, namespace, owner, config).await?;
         if proof
             .as_deref()
             .is_none_or(|proof| task["registration_incarnation"] != proof)
         {
-            return Ok(Some("stale_worker_registration"));
+            return Ok(Some(Self::registration_refusal(connection, namespace, owner, super::worker_poll_fence::STALE).await?));
         }
         // Database reads can consume the remaining lease. Recheck against a
         // fresh clock after observing current registration authority.
@@ -1868,7 +1860,7 @@ where
         if task["query_task_attempt"] != attempt {
             return Err(authority::reject_reason("query_task_attempt_mismatch"));
         }
-        let reason = Self::query_claim_reason(&self.pool, &task, owner, attempt, config).await?;
+        let reason = Self::query_claim_reason(&mut *self.pool.acquire().await?, &task, owner, attempt, config).await?;
         let status = match reason {
             Some("query_deadline_unavailable") => "failed",
             Some("query_task_timed_out") => "timed_out",
