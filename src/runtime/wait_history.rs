@@ -574,10 +574,38 @@ impl Waits {
         }
     }
 
+    /// The one rule for which open condition wait an input can end. Where the
+    /// wait stands, alone, in a race, in a group or in a cancellation scope,
+    /// and which waits opened after it, make no difference (Server #2153,
+    /// #2133, #2141, #2158). Its fold already closed a wait that a
+    /// cancellation, its scope or an earlier input ended.
+    pub(super) fn ended_by(&self, wait_id: &str, input: &ConditionInput) -> Option<(&ConditionWait, &Opening)> {
+        let wait = self.conditions.iter().find(|wait| wait.id == wait_id && wait.advanceable())?;
+        let opening = self.condition_opening(wait_id)?;
+        input.reached(opening.history_sequence).then_some((wait, opening))
+    }
+
     /// Whether the run holds any open signal or condition wait.
     pub(super) fn any_current(&self) -> bool {
         self.signals.iter().any(|wait| matches!(wait.status, SignalStatus::Open | SignalStatus::Received))
             || self.conditions.iter().any(ConditionWait::is_open)
+    }
+}
+
+/// A signal or update that a worker names as what made a condition true.
+pub(super) struct ConditionInput {
+    pub(super) command_id: Option<String>,
+    pub(super) update: bool,
+    /// The history sequence of its application.
+    pub(super) applied: Option<i64>,
+}
+
+impl ConditionInput {
+    /// Whether the workflow evaluated a wait opened at `opened` with this
+    /// input. Only an update records in history that it wasn't applied. A
+    /// signal that no worker declares never has an application there.
+    fn reached(&self, opened: i64) -> bool {
+        self.applied.map_or(!self.update, |applied| applied > opened)
     }
 }
 

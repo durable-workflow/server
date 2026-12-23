@@ -5,6 +5,7 @@ use super::{
     refuse,
     store::{Store, id, now},
     transaction::Transaction,
+    wait_history::{ConditionInput, ConditionWait, Opening, Waits},
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -17,6 +18,9 @@ pub(super) const CONDITION_INPUT_AUTHORING: &str = "condition_wait_input_order_a
 pub(super) const DURABLE_RECEIPT_ORDER: &str = "durable_receipt_order";
 pub(super) const RESOLVE_CONDITION_WAIT: &str = "resolve_condition_wait";
 pub(super) const UPDATE_CONDITION_SETTLEMENT: &str = "condition_wait_update_settlement";
+/// The Server accepts `resolve_condition_wait` for every open condition wait,
+/// after a signal as after an update.
+pub(super) const ANY_CONDITION_SETTLEMENT: &str = "settle_any_condition_wait";
 pub(super) const PENDING_CONDITION_INPUT: &str = "condition_wait_pending_input_sequence";
 
 pub(super) struct ConditionDecision<'a> {
@@ -313,6 +317,95 @@ where
         })).await.map(Some)
     }
 
+    /// The signal or update received at this history sequence.
+    async fn condition_input(tx: &mut Transaction<'_, DB>, run_id: &str, receipt: i64) -> Result<Option<ConditionInput>> {
+        let row = Self::query(
+            "SELECT received.event_type,received.workflow_command_id,applied.sequence AS applied_sequence
+             FROM workflow_history_events received
+             LEFT JOIN workflow_history_events applied
+               ON applied.workflow_run_id=received.workflow_run_id
+               AND applied.workflow_command_id=received.workflow_command_id
+               AND ((received.event_type='SignalReceived' AND applied.event_type='SignalApplied')
+                 OR (received.event_type='UpdateAccepted' AND applied.event_type='UpdateApplied'))
+             WHERE received.workflow_run_id=$1 AND received.sequence=$2
+               AND received.event_type IN ('SignalReceived','UpdateAccepted') LIMIT 1",
+        ).bind(run_id).bind(receipt).fetch_optional(&mut **tx).await?;
+        row.map(|row| Ok(ConditionInput {
+            command_id: DB::optional_string(&row, "workflow_command_id")?,
+            update: DB::string(&row, "event_type")? == "UpdateAccepted",
+            applied: DB::optional_number(&row, "applied_sequence")?,
+        })).transpose()
+    }
+
+    /// Whether a completion says itself which conditions a signal made true.
+    /// The Server then infers none. A receipt-ordered wait always has its own
+    /// command, which says nothing about the others.
+    pub(super) fn settles_conditions(waits: &Waits, commands: &[Value]) -> bool {
+        commands.iter().filter(|command| command["type"] == RESOLVE_CONDITION_WAIT)
+            .filter_map(|command| waits.condition_opening(command["condition_wait_id"].as_str()?))
+            .any(|opening| !uses_condition_input_order(&opening.payload))
+    }
+
+    /// Records how a condition wait ends: its event, the race it wins, and
+    /// the end of its pending time limit. `reopened`: the same completion
+    /// opens the wait again, so it wins nothing. Returns the won selection.
+    pub(super) async fn end_condition(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &DB::Row,
+        turn: Option<i64>,
+        wait: &ConditionWait,
+        opening: Option<&Opening>,
+        (event, payload): (&str, Value),
+        reopened: bool,
+    ) -> Result<Option<Value>> {
+        let task_id = &DB::string(task, "id")?;
+        Self::append_turn_application(tx, run_id, task_id, turn, event, payload, None).await?;
+        let winner = match opening.filter(|_| !reopened) {
+            Some(opening) => {
+                let group = super::activity_metadata::payload_for_path(&opening.payload);
+                Self::wake_group_closed_during_claim(tx, run_id, task, &group).await?;
+                Self::claim_wait_selection(tx, run_id, &group, "condition", &wait.id, event).await?
+            }
+            None => None,
+        };
+        if let Some(sequence) = wait.sequence.filter(|_| wait.fired_at.is_none()) {
+            Self::cancel_wait_timeout(tx, run_id,
+                &json!({"sequence":sequence,"condition_wait_id":wait.id}), task_id, now()).await?;
+        }
+        Ok(winner)
+    }
+
+    /// The task that ended a group's wait can close the group with it. If
+    /// another member ended after the task was claimed, its worker doesn't
+    /// know that, and that member woke nobody because the group was still
+    /// open. The workflow then gets another task.
+    pub(super) async fn wake_group_closed_during_claim(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        task: &DB::Row,
+        group: &serde_json::Map<String, Value>,
+    ) -> Result<()> {
+        let Some(path) = group.get("parallel_group_path").and_then(Value::as_array) else { return Ok(()) };
+        if path.iter().any(super::selections::is_selection) {
+            return Ok(());
+        }
+        let payload = DB::document_row(task, "payload")?;
+        let Some(cut) = payload[super::cooperative::CLAIM_KEY][super::updates::CLAIM_HISTORY_CUT].as_i64() else { return Ok(()) };
+        let mut closed_meanwhile = false;
+        for event in Self::query(super::updates::RESOLUTION_AFTER_CUT_SQL).bind(run_id).bind(cut).bind(DB::string(task, "id")?)
+            .fetch_all(&mut **tx).await?
+        {
+            closed_meanwhile |= super::activity_metadata::path(&DB::document_row(&event, "payload")?).iter()
+                .any(|member| path.iter().any(|entry| entry["parallel_group_id"] == member["parallel_group_id"]));
+        }
+        let metadata = Value::Object(group.clone());
+        if closed_meanwhile && Self::all_groups_closed(tx, run_id, &metadata).await? {
+            Self::selection_resume(tx, run_id, &DB::string(task, "queue")?, json!({}), &metadata, true).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn record_condition_decision(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -329,40 +422,28 @@ where
         let payload = DB::document_row(task, "payload")?;
         let capabilities = &payload[super::cooperative::CLAIM_KEY]["capabilities"];
         if !uses_condition_input_order(&opening.payload) {
-            // An update's evaluation can continue a scalar wait without a
-            // signal task. Persist the outcome before its next durable command.
+            // The worker says which condition an input made true. Persist the
+            // outcome before its next durable command.
             if !capabilities.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == UPDATE_CONDITION_SETTLEMENT)) {
                 return Err(refuse(StatusCode::CONFLICT, "condition_wait_update_settlement_not_supported"));
             }
-            let receipt = decision.receipt.filter(|_| decision.satisfied && wait.advanceable()
-                && !super::condition_resolution_clock::marked(&opening.payload)
-                && opening.payload["cancellation_scope_id"].is_null()
-                && !super::selections::present(&opening.payload)
-                && payload["resume_source_kind"] == "condition_input"
-                && payload["workflow_event_type"] == "UpdateApplied"
-                && payload["open_wait_id"] == wait.id
-            ).ok_or_else(mismatch)?;
-            let applied = payload["resume_source_id"].as_str().ok_or_else(mismatch)?;
-            let evidence = Self::query(
-                "SELECT 1 FROM workflow_history_events received
-                 JOIN workflow_history_events applied
-                   ON applied.workflow_run_id=received.workflow_run_id
-                   AND applied.workflow_command_id=received.workflow_command_id
-                 WHERE received.workflow_run_id=$1 AND received.sequence=$2
-                   AND received.event_type='UpdateAccepted'
-                   AND applied.event_type='UpdateApplied' AND applied.id=$3
-                   AND applied.sequence>$4 LIMIT 1",
-            ).bind(run_id).bind(receipt).bind(applied).bind(opening.history_sequence)
-                .fetch_optional(&mut **tx).await?;
-            if evidence.is_none() {
+            let receipt = decision.receipt.filter(|_| decision.satisfied).ok_or_else(mismatch)?;
+            let input = Self::condition_input(tx, run_id, receipt).await?.ok_or_else(mismatch)?;
+            let (wait, opening) = waits.ended_by(decision.wait_id, &input).ok_or_else(mismatch)?;
+            // The worker decided a race over the history of its claim. An
+            // outcome recorded since then came first, and stays the winner.
+            if super::selections::is_selection(&opening.payload)
+                && Self::selection_after_claim(tx, run_id, &payload, task_id).await?.is_some()
+            {
                 return Err(mismatch());
             }
-            let mut satisfied = wait.satisfied(Some(opening), &payload);
+            let own_signal = !input.update && input.command_id.as_deref() == payload["workflow_command_id"].as_str();
+            let mut satisfied = wait.satisfied(Some(opening), if own_signal { &payload } else { &Value::Null });
             satisfied["input_receipt_sequence"] = json!(receipt);
-            let sequence = wait.sequence.ok_or_else(mismatch)?;
-            Self::append(tx, run_id, "ConditionWaitSatisfied", satisfied, Some(task_id), None).await?;
-            Self::cancel_wait_timeout(tx, run_id,
-                &json!({"sequence":sequence,"condition_wait_id":wait.id}), task_id, now()).await?;
+            if let Some(clock) = super::condition_resolution_clock::claimed_candidate(&payload, &wait.id) {
+                satisfied[super::condition_resolution_clock::CLOCK] = clock.clone();
+            }
+            Self::end_condition(tx, run_id, task, None, wait, Some(opening), ("ConditionWaitSatisfied", satisfied), false).await?;
             return Ok(None);
         }
         if !supports_condition_input_order(capabilities) {
@@ -402,15 +483,7 @@ where
             // The received position is canonical even if the same task applied
             // the signal or ran the update after the timer. Failed updates have
             // no UpdateApplied event.
-            let evidence = Self::query(
-                "SELECT 1 FROM workflow_history_events received
-                 JOIN workflow_history_events applied
-                   ON applied.workflow_run_id=received.workflow_run_id
-                   AND applied.workflow_command_id=received.workflow_command_id
-                 WHERE received.workflow_run_id=$1 AND received.sequence=$2
-                   AND ((received.event_type='SignalReceived' AND applied.event_type='SignalApplied')
-                     OR (received.event_type='UpdateAccepted' AND applied.event_type='UpdateApplied')) LIMIT 1",
-            ).bind(run_id).bind(receipt).fetch_optional(&mut **tx).await?;
+            let evidence = Self::condition_input(tx, run_id, receipt).await?.and_then(|input| input.applied);
             if evidence.is_none() {
                 return Err(mismatch());
             }
@@ -439,13 +512,7 @@ where
         }
         let event = if decision.satisfied { "ConditionWaitSatisfied" } else { "ConditionWaitTimedOut" };
         let turn = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64().filter(|_| !decision.satisfied);
-        Self::append_turn_application(tx, run_id, task_id, turn, event, payload, None).await?;
-        let winner = Self::claim_wait_selection(tx, run_id, &group, "condition", &wait.id, event).await?;
-        if timeout.is_none() {
-            Self::cancel_wait_timeout(tx, run_id,
-                &json!({"sequence":sequence,"condition_wait_id":wait.id}), task_id, now()).await?;
-        }
-        if let Some(winner) = winner {
+        if let Some(winner) = Self::end_condition(tx, run_id, task, turn, wait, Some(opening), (event, payload), false).await? {
             return Self::selection_resume(tx, run_id, queue, json!({
                 "workflow_wait_kind":"condition","open_wait_id":wait.id,
                 "condition_wait_id":wait.id,"resume_source_kind":"condition_outcome",

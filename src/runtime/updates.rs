@@ -1702,9 +1702,6 @@ where
         if payload["resume_source_kind"] != "workflow_signal" {
             return Ok(None);
         }
-        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
-            return Ok(None);
-        };
         let Some(signal_id) = payload["workflow_signal_id"].as_str() else {
             return Ok(None);
         };
@@ -1716,12 +1713,22 @@ where
         if status.map(|row| DB::string(&row, "status")).transpose()?.as_deref() != Some("received") {
             return Ok(None);
         }
-        let resolved = Self::query(SELECTION_AFTER_CUT_SQL)
-            .bind(run_id)
-            .bind(cut)
-            .bind(DB::string(task, "id")?)
-            .fetch_optional(&mut **tx)
-            .await?;
+        Self::selection_after_claim(tx, run_id, &payload, &DB::string(task, "id")?).await
+    }
+
+    /// The first selection resolution recorded after the history a task was
+    /// delivered, by any writer but the task itself. A claim from before the
+    /// cut was recorded finds none.
+    pub(super) async fn selection_after_claim(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        payload: &Value,
+        task_id: &str,
+    ) -> Result<Option<i64>> {
+        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
+            return Ok(None);
+        };
+        let resolved = Self::query(SELECTION_AFTER_CUT_SQL).bind(run_id).bind(cut).bind(task_id).fetch_optional(&mut **tx).await?;
         resolved.map(|row| DB::number(&row, "sequence")).transpose()
     }
 

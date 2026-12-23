@@ -3003,11 +3003,7 @@ where
                 if let Some(candidate) = clock::claimed_candidate(&payload, wait_id) {
                     satisfied[clock::CLOCK] = candidate.clone();
                 }
-                Self::append(tx, run_id, "ConditionWaitSatisfied", satisfied, Some(task_id), None).await?;
-                if let Some(sequence) = wait.sequence {
-                    Self::cancel_wait_timeout(tx, run_id,
-                        &json!({"sequence":sequence,"condition_wait_id":wait_id}), task_id, now()).await?;
-                }
+                Self::end_condition(tx, run_id, task, None, wait, Some(opening), ("ConditionWaitSatisfied", satisfied), false).await?;
             }
             return Ok(None);
         }
@@ -3190,6 +3186,7 @@ where
                 applied.as_object_mut().unwrap().extend(group.clone());
                 Self::append_turn_application(tx, run_id, task_id, turn, "SignalApplied", applied, Some(&command_id)).await?;
                 if let Some(id) = wait_id.as_deref() {
+                    Self::wake_group_closed_during_claim(tx, run_id, task, &group).await?;
                     winner = Self::claim_wait_selection(tx, run_id, &group, "signal", id, "SignalApplied").await?;
                 }
             }
@@ -3209,7 +3206,8 @@ where
             } else {
                 vec![condition]
             };
-            for condition in awakened {
+            let told = confirmation.is_none() && Self::settles_conditions(&waits, commands);
+            for condition in awakened.into_iter().filter(|_| !told) {
                 let condition_opening = waits.condition_opening(&condition.id);
                 if condition_opening.is_some_and(|opening| {
                     super::wait_timeouts::uses_condition_input_order(&opening.payload)
@@ -3264,17 +3262,10 @@ where
                 if reopened && selected {
                     satisfied["condition_wait_reopened"] = json!(true);
                 }
-                Self::append_turn_application(tx, run_id, task_id, turn.filter(|_| !records_application), "ConditionWaitSatisfied", satisfied, None).await?;
-                if !reopened {
-                    let group = condition_opening.map(|opening| super::activity_metadata::payload_for_path(&opening.payload)).unwrap_or_default();
-                    if let Some(selected) =
-                        Self::claim_wait_selection(tx, run_id, &group, "condition", &condition.id, "ConditionWaitSatisfied").await?
-                    {
-                        winner = Some(selected);
-                    }
-                }
-                if let Some(sequence) = condition.sequence {
-                    Self::cancel_wait_timeout(tx, run_id, &json!({"sequence":sequence,"condition_wait_id":condition.id}), task_id, now()).await?;
+                if let Some(selected) = Self::end_condition(tx, run_id, task, turn.filter(|_| !records_application),
+                    condition, condition_opening, ("ConditionWaitSatisfied", satisfied), reopened).await?
+                {
+                    winner = Some(selected);
                 }
             }
         }
@@ -4907,10 +4898,11 @@ where
                     "updated_at":DB::instant(&worker,"updated_at")?,"last_heartbeat_at":DB::instant(&worker,"last_heartbeat_at")?,
                     "task_id":task_id,"run_id":run_id,"lease_owner":worker_id,"attempt":attempt});
             }
-            // Server #1811: the history an update task is delivered, which
-            // its completion is checked against. A signal task's too, for a
-            // selection another member wins meanwhile (Server #1875).
-            if kind == "workflow" && (update_task(&task_payload) || task_payload["resume_source_kind"] == "workflow_signal") {
+            // Server #1811: the history the task is delivered, which its
+            // completion is checked against: an update task's for any wait
+            // that resolved meanwhile, the others' for a selection that
+            // another member won meanwhile (Server #1875).
+            if kind == "workflow" {
                 task_payload[super::cooperative::CLAIM_KEY][super::updates::CLAIM_HISTORY_CUT] =
                     json!(DB::number(&run, "last_history_sequence")?);
             }
@@ -9441,6 +9433,7 @@ fn capabilities_template() -> Value {
     value[super::activity_deliveries::CAPABILITY] = super::activity_deliveries::capability();
     value[super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD] = json!(super::wait_timeouts::DURABLE_RECEIPT_ORDER);
     value[super::wait_timeouts::UPDATE_CONDITION_SETTLEMENT] = json!(true);
+    value[super::wait_timeouts::ANY_CONDITION_SETTLEMENT] = json!(true);
     value["supported_workflow_task_commands"]
         .as_array_mut()
         .expect("commands")
