@@ -1927,7 +1927,7 @@ mod tests {
             let db = Database::new().await;
             let store = super::super::store::Store::new(PostgresStorage::open(db.options.clone()).await.unwrap().into_pool());
             store.qualify_postgres_candidate_ranges().await;
-            store.qualify_postgres_summary_page().await;
+            store.qualify_postgres_history_pages().await;
             store.close().await;
             db.remove().await;
         }).await.expect("bounded PostgreSQL ordered candidate qualification");

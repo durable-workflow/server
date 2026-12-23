@@ -276,12 +276,17 @@ const SCOPE_MARKERS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_
 const SCOPE_MARKERS: [&str; 4] =
     ["CancellationScopeOpened", "CancellationScopeRequested", "CancellationScopeDeliveryPrepared", "CancellationScopeDelivered"];
 
-/// The events one read of `scope_events` fetches.
-const SCOPE_PAGE: usize = 2000;
+/// One page of a run's history for `scope_events`.
+pub(super) const SCOPE_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence";
+
+/// The event numbers one read of `scope_events` covers. The upper end lets
+/// PostgreSQL find the page by its index; with only a lower end and a limit it
+/// can sort the whole rest of the history for each page.
+const SCOPE_PAGE: i64 = 2000;
 
 /// The events that say whether an activity's stop answers a cancellation:
 /// every request, and the activity's own schedule, starts and cancellations.
-const STOP_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('CooperativeCancellationRequested','CancellationScopeRequested','ActivityScheduled','ActivityStarted','ActivityCancelled') ORDER BY sequence LIMIT 2000";
+pub(super) const STOP_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('CooperativeCancellationRequested','CancellationScopeRequested','ActivityScheduled','ActivityStarted','ActivityCancelled') ORDER BY sequence";
 
 /// The longest history a scope can be opened or cancelled in. Unlike every
 /// other step, that keeps the history's structure in memory while it holds the
@@ -1823,11 +1828,13 @@ store_methods! {
             _ => Arc::new(Vec::new()),
         };
         let mut cached = !events.is_empty();
+        let last = Self::run_last_history_sequence(tx, run_id).await?;
+        let mut after = events.last().map_or(0, |event| event.sequence);
         loop {
-            let after = events.last().map_or(0, |event| event.sequence);
-            let rows = Self::query("SELECT id,sequence,event_type,payload,workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 2000")
+            let rows = Self::query(SCOPE_EVENTS_SQL)
                 .bind(run_id)
                 .bind(after)
+                .bind(after + SCOPE_PAGE)
                 .fetch_all(&mut **tx)
                 .await?;
             #[cfg(test)]
@@ -1847,13 +1854,15 @@ store_methods! {
             if cached && fetched.iter().zip(after + 1..).any(|(event, expected)| event.sequence != expected) {
                 events = Arc::new(Vec::new());
                 cached = false;
+                after = 0;
                 continue;
             }
             if !fetched.is_empty() {
                 fetched.iter_mut().for_each(drop_user_data);
                 Arc::make_mut(&mut events).extend(fetched);
             }
-            if rows.len() == SCOPE_PAGE {
+            after += SCOPE_PAGE;
+            if after < last {
                 continue;
             }
             tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
@@ -1878,20 +1887,19 @@ store_methods! {
     /// checked against. Read in pages, like `scope_events`.
     pub(super) async fn stop_events(tx: &mut Transaction<'_, DB>, run_id: &str, execution_id: &str) -> Result<Vec<Event>> {
         Self::write_local_activities(tx).await?;
+        let last = Self::run_last_history_sequence(tx, run_id).await?;
         let (mut kept, mut after) = (Vec::new(), 0);
-        loop {
-            let rows = Self::query(STOP_EVENTS_SQL).bind(run_id).bind(after).fetch_all(&mut **tx).await?;
+        while after < last {
+            let rows = Self::query(STOP_EVENTS_SQL).bind(run_id).bind(after).bind(after + SCOPE_PAGE).fetch_all(&mut **tx).await?;
+            after += SCOPE_PAGE;
             for row in &rows {
                 let event = Self::scope_event(row)?;
-                after = event.sequence;
                 if event.kind.ends_with("Requested") || event.payload["activity_execution_id"] == execution_id {
                     kept.push(event);
                 }
             }
-            if rows.len() < SCOPE_PAGE {
-                return Ok(kept);
-            }
         }
+        Ok(kept)
     }
 
     fn scope_event(row: &DB::Row) -> Result<Event> {
@@ -3720,6 +3728,19 @@ mod history_cache {
             .execute(&mut **tx)
             .await
             .unwrap();
+        ends_at(tx, run_id, sequence).await;
+    }
+
+    /// The run's record, with the number of its last event.
+    async fn ends_at(tx: &mut super::Transaction<'_, sqlx::Sqlite>, run_id: &str, sequence: i64) {
+        sqlx::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_class,workflow_type,namespace,status,last_history_sequence) \
+            VALUES (?,?,1,'test','test','default','running',?) ON CONFLICT(id) DO UPDATE SET last_history_sequence=excluded.last_history_sequence")
+            .bind(run_id)
+            .bind(run_id)
+            .bind(sequence)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3803,7 +3824,7 @@ mod history_cache {
     fn mysql_converts_the_scope_statements() {
         use super::super::backend::Backend;
         assert_eq!(sqlx::MySql::statement(super::SCOPE_MARKERS_SQL).matches('?').count(), 1);
-        assert_eq!(sqlx::MySql::statement(super::STOP_EVENTS_SQL).matches('?').count(), 2);
+        assert_eq!(sqlx::MySql::statement(super::STOP_EVENTS_SQL).matches('?').count(), 3);
         assert!(super::SCOPE_MARKERS.iter().all(|kind| super::SCOPE_MARKERS_SQL.contains(&format!("'{kind}'"))));
         assert_eq!(super::SCOPE_MARKERS_SQL.matches("'Cancellation").count(), super::SCOPE_MARKERS.len());
     }
@@ -3823,6 +3844,7 @@ mod history_cache {
             .execute(&mut *tx)
             .await
             .unwrap();
+        ends_at(&mut tx, "run-a", 12000).await;
         let events = Store::scope_events(&mut tx, "run-a").await.unwrap();
         assert!(events.iter().map(|event| event.sequence).eq(1..=12000));
         assert_eq!(*events[11999].payload, serde_json::json!({"sequence": 12000}));

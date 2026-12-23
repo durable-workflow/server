@@ -170,13 +170,17 @@ const STEP_EVENTS: [&str; 30] = [
     "TimerCancelled",
 ];
 
-/// The most events one read of `kept_events` fetches.
-const EVENT_PAGE: usize = 2000;
+/// The event numbers one read of `kept_events` covers.
+const EVENT_PAGE: i64 = 2000;
+
+/// The most child links or child calls one read fetches. Their IDs have gaps,
+/// so these pages have a limit instead of an upper end.
+const LINK_PAGE: usize = 2000;
 
 /// The typed history a group or selection-handle member check reads: each
 /// member's opening event and its resolutions, a service call's admission
 /// (`callKindAt` names it), and selection outcomes.
-const MEMBER_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('TimerScheduled','TimerFired','TimerCancelled','ActivityScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 2000";
+pub(super) const MEMBER_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('TimerScheduled','TimerFired','TimerCancelled','ActivityScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
 
 /// `CooperativeCancellationDelivery::callKindAt` for one event at a
 /// selection handle's lone operation: the call kind a delivery there
@@ -1006,20 +1010,19 @@ where
     async fn kept_events(tx: &mut Transaction<'_, DB>, run_id: &str, sql: &'static str, keep: impl Fn(&str, &Value) -> bool)
         -> Result<Vec<(i64, String, Value)>>
     {
+        let last = Self::run_last_history_sequence(tx, run_id).await?;
         let (mut kept, mut after) = (Vec::new(), 0);
-        loop {
-            let rows = Self::query(sql).bind(run_id).bind(after).fetch_all(&mut **tx).await?;
+        while after < last {
+            let rows = Self::query(sql).bind(run_id).bind(after).bind(after + EVENT_PAGE).fetch_all(&mut **tx).await?;
+            after += EVENT_PAGE;
             for row in &rows {
-                after = DB::number(row, "sequence")?;
                 let (kind, payload) = (DB::string(row, "event_type")?, DB::document_row(row, "payload")?);
                 if keep(&kind, &payload) {
-                    kept.push((after, kind, payload));
+                    kept.push((DB::number(row, "sequence")?, kind, payload));
                 }
             }
-            if rows.len() < EVENT_PAGE {
-                return Ok(kept);
-            }
         }
+        Ok(kept)
     }
 
     /// The typed history a member check reads: the events of the `span` steps
@@ -1093,7 +1096,7 @@ where
         authored: bool,
         request_sequence: i64,
     ) -> Result<()> {
-        let events = Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 2000",
+        let events = Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence",
             |kind, payload| kind == "SelectionOperationCancelled" || payload["sequence"].as_i64() == Some(sequence)).await?;
         let (mut typed, mut conflicting, mut resolved) = (false, false, false);
         for (at_history, kind, payload) in &events {
@@ -1136,7 +1139,7 @@ where
             ("SignalWaitOpened", "signal_timeout")
         };
         let mismatch = || refuse(StatusCode::CONFLICT, "cancellation_delivery_shape_mismatch");
-        let events = Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('TimerScheduled','ActivityScheduled','ChildWorkflowScheduled','ConditionWaitOpened','SignalWaitOpened','VersionMarkerRecorded','SideEffectRecorded','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','TimerFired','TimerCancelled') ORDER BY sequence LIMIT 2000",
+        let events = Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('TimerScheduled','ActivityScheduled','ChildWorkflowScheduled','ConditionWaitOpened','SignalWaitOpened','VersionMarkerRecorded','SideEffectRecorded','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','TimerFired','TimerCancelled') ORDER BY sequence",
             |_, payload| payload["sequence"].as_i64() == Some(sequence)).await?;
         let mut found = false;
         for (at_history, kind, payload) in &events {
@@ -1169,7 +1172,7 @@ where
             let after = links.last().map(|link| DB::string(link, "id")).transpose()?.unwrap_or_default();
             let page = Self::query("SELECT * FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND link_type='child_workflow' AND id>$3 ORDER BY id LIMIT 2000")
                 .bind(run_id).bind(sequence).bind(after).fetch_all(&mut **tx).await?;
-            let last = page.len() < EVENT_PAGE;
+            let last = page.len() < LINK_PAGE;
             links.extend(page);
             if last {
                 break;
@@ -1197,7 +1200,7 @@ where
         let first = by_id.get(&call_id).copied();
         let (current, first) = (current.ok_or_else(mismatch)?, first.ok_or_else(mismatch)?);
         let (parent_close, cancellation) = Self::child_link_policies(tx, current).await?.ok_or_else(mismatch)?;
-        let events = Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') ORDER BY sequence LIMIT 2000",
+        let events = Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') ORDER BY sequence",
             |_, payload| payload["sequence"].as_i64() == Some(sequence)).await?;
         let mut scheduled = false;
         let mut started_links = HashSet::new();
@@ -1274,7 +1277,7 @@ where
     }
 
     async fn root_operation_membership(tx: &mut Transaction<'_, DB>, run_id: &str, start: i64, span: i64) -> Result<Option<&'static str>> {
-        for (_, kind, payload) in Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened') ORDER BY sequence LIMIT 2000",
+        for (_, kind, payload) in Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened') ORDER BY sequence",
             |_, payload| payload["sequence"].as_i64().is_some_and(|step| step >= start && step - start < span)).await?
         {
             let descriptor = match kind.as_str() {
@@ -1628,7 +1631,7 @@ where
         loop {
             let page = Self::query("SELECT * FROM workflow_links WHERE link_type='child_workflow' AND (parent_workflow_run_id=$1 OR child_workflow_run_id=$2) AND id>$3 ORDER BY id LIMIT 2000")
                 .bind(run_id).bind(run_id).bind(&after).fetch_all(&mut *tx).await?;
-            let last = page.len() < EVENT_PAGE;
+            let last = page.len() < LINK_PAGE;
             for link in page {
                 after = DB::string(&link, "id")?;
                 links.insert((DB::string(&link, "parent_workflow_run_id")?, DB::optional_number(&link, "sequence")?), link);
@@ -1656,7 +1659,7 @@ where
                         || Self::child_call_policies(&link, call)?.is_none();
                 }
             }
-            more = calls.len() == EVENT_PAGE;
+            more = calls.len() == LINK_PAGE;
         }
         // What is left is the call that started this run, or a link of the
         // run without a call.
@@ -1760,7 +1763,7 @@ mod tests {
 
     #[test]
     fn mysql_converts_the_member_events_statement() {
-        assert_eq!(sqlx::MySql::statement(MEMBER_EVENTS_SQL).matches('?').count(), 2);
+        assert_eq!(sqlx::MySql::statement(MEMBER_EVENTS_SQL).matches('?').count(), 3);
     }
 
     #[test]

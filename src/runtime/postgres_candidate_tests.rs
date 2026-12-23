@@ -161,19 +161,25 @@ impl Store<Postgres> {
         transaction.rollback().await.unwrap();
     }
 
-    /// The read of sixteen events for a run's summary, in a run that the
-    /// table's statistics don't know: it must not sort the rest of the history.
-    pub(super) async fn qualify_postgres_summary_page(&self) {
+    /// The pages of a long history, in a run that the
+    /// table's statistics don't know: no page may read or sort the rest of the history.
+    pub(super) async fn qualify_postgres_history_pages(&self) {
         let mut transaction = self.begin().await.unwrap();
         sqlx::query("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload) SELECT 'summary-'||n,'summary-page',n,'SideEffectRecorded','{}' FROM generate_series(1,20000) n")
             .execute(&mut *transaction).await.unwrap();
-        let sql = Postgres::SUMMARY_HISTORY_SQL.replace("$1", "'summary-page'").replace("$2", "4000").replace("$3", "4016");
-        let row = sqlx::query(AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) {sql}")))
-            .fetch_one(&mut *transaction).await.unwrap();
-        let plan = row.get::<Json<Value>, _>("QUERY PLAN").0;
-        let blocks = plan[0]["Plan"]["Shared Hit Blocks"].as_i64().unwrap() + plan[0]["Plan"]["Shared Read Blocks"].as_i64().unwrap();
-        assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(16.0), "{plan}");
-        assert!(blocks < 20, "{blocks} blocks for sixteen events: {plan}");
+        for (sql, rows, most) in [
+            (Postgres::SUMMARY_HISTORY_SQL, 16, 20),
+            (super::cancellation_scopes::SCOPE_EVENTS_SQL, 2000, 100),
+            (super::cancellation_scopes::STOP_EVENTS_SQL, 2000, 100),
+            (super::cooperative::MEMBER_EVENTS_SQL, 2000, 100),
+        ] {
+            let sql = sql.replace("$1", "'summary-page'").replace("$2", "2000").replace("$3", &(2000 + rows).to_string());
+            let row = sqlx::query(AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) {sql}")))
+                .fetch_one(&mut *transaction).await.unwrap();
+            let plan = row.get::<Json<Value>, _>("QUERY PLAN").0;
+            let blocks = plan[0]["Plan"]["Shared Hit Blocks"].as_i64().unwrap() + plan[0]["Plan"]["Shared Read Blocks"].as_i64().unwrap();
+            assert!(blocks < most, "{blocks} blocks for {rows} events: {plan}");
+        }
         transaction.rollback().await.unwrap();
     }
 }
