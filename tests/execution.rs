@@ -255,6 +255,8 @@ mod signal_applied_values;
 mod update_admission;
 #[path = "execution/cancellation_beside_messages.rs"]
 mod cancellation_beside_messages;
+#[path = "execution/wait_endings.rs"]
+mod wait_endings;
 #[path = "execution/updates_beside_wakes.rs"]
 mod updates_beside_wakes;
 #[path = "execution/update_wake_order.rs"]
