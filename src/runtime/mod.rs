@@ -121,6 +121,7 @@ mod http_request_metrics;
 pub mod http_server;
 mod laravel_validation;
 mod lease_credentials;
+mod lease_policy;
 mod list_pages;
 mod local_activities;
 mod prepared_local;

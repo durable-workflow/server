@@ -2,7 +2,7 @@
 //! rules, then the capability guards, in PHP's order. A passing request
 //! continues to the store with the normalized capability manifest.
 use super::laravel_rules::{self, Rule, Rule::*};
-use super::lease_credentials::LeaseCredentialPolicy;
+use super::lease_policy::LeaseCredentialPolicy;
 use super::{Result, RuntimeError};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};

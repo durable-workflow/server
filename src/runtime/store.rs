@@ -3465,7 +3465,7 @@ where
             &mut tx,
             self.namespace.as_ref(),
             worker_id,
-            super::lease_credentials::LeaseCredentialPolicy::configured(),
+            super::lease_policy::LeaseCredentialPolicy::configured(),
         )
         .await?
         {

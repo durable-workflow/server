@@ -1026,8 +1026,8 @@ impl Runtime {
     ) -> Result<Self> {
         Self::validate_token(&token)?;
         let policy = match lease_credential_policy {
-            Some(policy) => super::lease_credentials::LeaseCredentialPolicy::load_explicit(policy),
-            None => super::lease_credentials::LeaseCredentialPolicy::load_configured(),
+            Some(policy) => super::lease_policy::LeaseCredentialPolicy::load_explicit(policy),
+            None => super::lease_policy::LeaseCredentialPolicy::load_configured(),
         };
         policy
             .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_worker_lease_credential_configuration"))?;
