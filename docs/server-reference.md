@@ -1884,7 +1884,7 @@ workflow task with the token the activity request carried. An administrator
 can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
 no worker's token.
 This proof applies to every worker by default. Workers need the PHP SDK 3.49.0,
-the Python SDK 2.42.0 or the Rust SDK 5.11.0, or later. An older one is refused when it
+the Python SDK 2.42.0 or the Rust SDK 5.11.1, or later. An older one is refused when it
 registers, with `409 worker_sdk_too_old` and the version it needs. Programs that only
 start workflows or ask about them can use older versions.
 `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary

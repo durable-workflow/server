@@ -141,7 +141,7 @@ const CLIENT_RANGES: [(&str, &str, &str); 6] = [
     ("go", "sdk-go", ">=1.0.0,<2.0.0"),
     ("php", "sdk-php", ">=3.49.0,<4.0.0"),
     ("python", "sdk-python", ">=2.42.0,<3.0.0"),
-    ("rust", "sdk-rust", ">=5.11.0,<7.0.0"),
+    ("rust", "sdk-rust", ">=5.11.1,<7.0.0"),
     ("typescript", "sdk-typescript", ">=0.1.1,<1.0.0"),
     ("cli", "cli", ">=2.0.0,<3.0.0"),
 ];
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(ranges.as_object().unwrap().len(), 6);
         assert_eq!(compatibility["clients"].as_object().unwrap().len(), 6);
         assert_eq!(ranges, json!({"go": ">=1.0.0,<2.0.0", "php": ">=3.49.0,<4.0.0", "python": ">=2.42.0,<3.0.0",
-            "rust": ">=5.11.0,<7.0.0", "typescript": ">=0.1.1,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
+            "rust": ">=5.11.1,<7.0.0", "typescript": ">=0.1.1,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
     }
 
     #[test]

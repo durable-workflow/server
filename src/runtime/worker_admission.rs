@@ -58,7 +58,7 @@ pub(super) fn worker_runtimes() -> Value {
 /// (`lease_credentials.rs`). Older workers can register and poll, but every
 /// result they send is refused. `cluster_info` announces the same versions.
 pub(super) const LEASE_PROOF_SDKS: [(&str, &str, &str); 3] =
-    [("php", "PHP", "3.49.0"), ("python", "Python", "2.42.0"), ("rust", "Rust", "5.11.0")];
+    [("php", "PHP", "3.49.0"), ("python", "Python", "2.42.0"), ("rust", "Rust", "5.11.1")];
 
 /// The refusal of a worker whose SDK can't complete a task here. A version
 /// that doesn't come from one of these SDKs, or isn't a release number, passes.
@@ -387,7 +387,7 @@ mod tests {
         for (version, message) in [
             ("durable-workflow-php/3.48.1", "PHP SDK 3.48.1 can't complete tasks on this Server. Upgrade to 3.49.0 or later."),
             ("durable-workflow-python/2.41.0", "Python SDK 2.41.0 can't complete tasks on this Server. Upgrade to 2.42.0 or later."),
-            ("durable-workflow-rust/5.10.0", "Rust SDK 5.10.0 can't complete tasks on this Server. Upgrade to 5.11.0 or later."),
+            ("durable-workflow-rust/5.10.0", "Rust SDK 5.10.0 can't complete tasks on this Server. Upgrade to 5.11.1 or later."),
         ] {
             assert_eq!(sdk_too_old(Some(version)).unwrap()["message"], message);
         }
