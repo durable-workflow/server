@@ -96,10 +96,14 @@ async fn open_once(database: &str) -> Result<SqlitePool> {
             .foreign_keys(false),
     )
     .await?;
-    let preflight_result = inspect(&mut preflight).await;
+    let mut preflight_result = inspect(&mut preflight).await;
     // Await SQLite worker shutdown on refusal as well as success. An
     // error return must not abandon the preflight connection until exit.
     preflight.close().await?;
+    if super::schema_upgrade::needed(&preflight_result) {
+        super::schema_upgrade::upgraded_at_start(super::schema_upgrade::sqlite(database).await?);
+        preflight_result = Ok(true);
+    }
     let initialized = preflight_result?;
     let pool = super::backend::test_idle_connections(SqlitePoolOptions::new())
         .max_connections(crate::statement_cache::REQUEST_CONNECTIONS)

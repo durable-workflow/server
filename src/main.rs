@@ -114,6 +114,12 @@ fn statement_cache_capacity(url: Option<&str>) -> Result<usize, Box<dyn Error>> 
     Ok(statement_cache::capacity(configured.as_deref(), url)?)
 }
 
+/// The kind of database: SQLite unless `DB_CONNECTION` names another, for the
+/// Server and for every command.
+fn database_backend() -> String {
+    env::var("DB_CONNECTION").unwrap_or_else(|_| "sqlite".into())
+}
+
 fn postgres_options() -> Result<PgConnectOptions, Box<dyn Error>> {
     let (tls, url) = tls_settings(Driver::Postgres)?;
     let capacity = statement_cache_capacity(url.as_deref())?;
@@ -490,7 +496,7 @@ fn print_refusal(reason: &str) {
 async fn backup_hold_command() -> Result<(), Box<dyn Error>> {
     use durable_workflow_server::runtime::backup_hold;
     let args: Vec<String> = env::args().skip(2).collect();
-    let backend = env::var("DB_CONNECTION").unwrap_or_default();
+    let backend = database_backend();
     let result = match backup_hold::command(&args) {
         Err(error) => Err(error),
         Ok(command) => match backend.as_str() {
@@ -565,7 +571,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 "unknown command {command}. The commands are schema-bootstrap, schema-check, schema-upgrade, backup-hold and history-archive."
             ).into());
         }
-        let backend = env::var("DB_CONNECTION").unwrap_or_default();
+        let backend = database_backend();
         if command == "schema-upgrade" {
             use durable_workflow_server::runtime::schema_upgrade;
             let result = match backend.as_str() {
@@ -625,10 +631,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            _ => return Err(
-                "these development schema commands require DB_CONNECTION=pgsql, mysql or mariadb"
-                    .into(),
-            ),
+            _ => return Err(format!(
+                "{command} is for DB_CONNECTION=pgsql, mysql or mariadb. With SQLite, the Server creates and checks its file when it starts."
+            ).into()),
         };
         if let Err(error) = result {
             let driver = if backend == "pgsql" {
@@ -815,9 +820,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let address: SocketAddr = env::var("DW_BIND_ADDRESS")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
-    let runtime = match env::var("DB_CONNECTION")
-        .unwrap_or_else(|_| "sqlite".into())
-        .as_str()
+    let runtime = match database_backend().as_str()
     {
         "sqlite" => {
             let database = env::var("DB_DATABASE").map_err(|_| "DB_DATABASE is required")?;

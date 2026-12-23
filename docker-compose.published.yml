@@ -61,6 +61,11 @@ services:
       DW_WATERLINE_ENV_COLOR: ${DW_WATERLINE_ENV_COLOR:-}
       DW_HTTP_ACCESS_LOG: ${DW_HTTP_ACCESS_LOG:-false}
       DW_ORDERED_CONDITION_WAIT_AUTHORING: ${DW_ORDERED_CONDITION_WAIT_AUTHORING:-0}
+      # A name without a value is passed on only if you've set it. Add other
+      # settings the same way.
+      DW_HISTORY_RETENTION_DAYS:
+      DW_METRICS_TOKEN:
+      DW_TRUSTED_PROXIES:
     volumes:
       - server_storage:/app/storage
     depends_on:

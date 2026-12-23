@@ -1,30 +1,24 @@
 # Upgrading the Server
 
-Most releases need only a new image. A release that changes the tables says so
-in its notes. Its Server then doesn't start on the old tables. It says
-`native_schema_upgrade_required`, changes nothing, and waits for the command
-`schema-upgrade`.
-
-## Which steps you need
+Start the new image on the same database. If a release changes the tables, the
+Server upgrades them when it starts, and its notes say so. Running workflows go
+on.
 
 | Your database comes from | Steps |
 | --- | --- |
-| 3.76.0 or later | A new image, and `schema-upgrade` if the release notes ask for it |
-| 3.59.0 to 3.75.1 | [One upgrade](#upgrade-the-database) |
-| 3.0.0 to 3.58.x | [Two upgrades](#from-358-or-older): first with 3.75.1, then with the new version |
-| the PHP Server (2.x) | [Two steps](#from-the-php-server): the takeover with 3.75.1, then the upgrade with the new version |
+| 3.59.0 or later | [Start the new version](#upgrade-the-database) |
+| 3.0.0 to 3.58.x | [One step with 3.75.1 first](#from-358-or-older) |
+| the PHP Server (2.x) | [The takeover with 3.75.1 first](#from-the-php-server) |
 
-If you skip a step, the new version refuses the database without changing it,
-and its message names the next command.
+The Server refuses a database that is too old without changing it, and its
+message names the next command.
 
 ## Upgrade the database
 
-1. Stop every Server on the database. Workers can stay connected: they wait
-   and try again.
-2. [Make a backup](#backups). It is the only way back.
-3. Run `schema-upgrade` once with the **new** image and the Server's own `DB_*`
-   settings.
-4. Start the new version.
+1. If the release changes the tables, stop every Server on the database and
+   [make a backup](#backups). It is the only way back. Workers can stay
+   connected: they wait and try again.
+2. Start the new version.
 
 With the published Compose file:
 
@@ -33,23 +27,25 @@ docker compose -f docker-compose.published.yml stop server
 # Make the backup here. Then set DW_SERVER_IMAGE to the new version, or
 # download its Compose file.
 docker compose -f docker-compose.published.yml pull server
-docker compose -f docker-compose.published.yml run --rm --no-deps server schema-upgrade
 docker compose -f docker-compose.published.yml up -d --wait
 ```
 
-With plain Docker, here for PostgreSQL:
+After an upgrade the log of the Server says:
 
-```bash
-docker run --rm --network "$NETWORK" -e DB_CONNECTION=pgsql -e DB_HOST \
-  -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD durableworkflow/server:3.76.0 schema-upgrade
+```text
+This version has upgraded the database. Older versions can't use it any more.
 ```
 
-The command prints one JSON line. `"status":"upgraded"` means that it's done,
-`"status":"current"` that there was nothing to do. On Kubernetes, the Helm chart
-runs the command for you: see
+If several Servers start at once, one upgrades the database and the others wait.
+SQLite and PostgreSQL upgrade in one transaction, so an interrupted upgrade
+leaves the database as it was. On MySQL and MariaDB, start the new version again:
+it goes on where it stopped.
+
+The command `schema-upgrade` of the image does the same without starting a
+Server. The Helm chart runs it before it starts the new pods: see
 [Native schema upgrades](../k8s/helm/durable-workflow/README.md#native-schema-upgrades).
 
-On MySQL, the command can add a line like this one:
+On MySQL, the log can also hold a line like this one:
 
 ```text
 This user may not remove the view and the function dw_child_summary_catalog. The Server doesn't use them, and they can stay. …
@@ -57,25 +53,7 @@ This user may not remove the view and the function dw_child_summary_catalog. The
 
 The upgrade is complete all the same. The line appears if the Server once ran
 as an administrator of the database, for example `root`, and now has an
-ordinary user. An installation from the published Compose file doesn't show it.
-
-### If the upgrade is interrupted
-
-- **SQLite and PostgreSQL** upgrade in one transaction. After an interruption
-  the database is as it was before.
-- **MySQL and MariaDB** keep each change of a table at once. After an
-  interruption every version of the Server refuses the database with
-  `native_schema_upgrade_incomplete`.
-
-In both cases, keep every Server stopped and run `schema-upgrade` again. It goes
-on where it stopped.
-
-### After the upgrade
-
-The first Server that starts writes a new summary for every open run, a few at a
-time, while it already serves. With many thousands of open runs that takes some
-minutes. Until then, the lists in Waterline and `dw` can show an older state of
-some open runs. The runs themselves aren't affected.
+ordinary user.
 
 ## Backups
 
@@ -137,20 +115,17 @@ database with `native_schema_too_old`. 3.75.1 knows every version since 3.0.0, s
 it does the first half:
 
 1. Stop every Server and make a backup.
-2. Run `schema-upgrade` with the image `durableworkflow/server:3.75.1`.
-3. Run `schema-upgrade` with the new version.
-4. Start the new version.
+2. Run `schema-upgrade` with the image `durableworkflow/server:3.75.1`:
 
-```bash
-for version in 3.75.1 3.76.0; do
-  docker run --rm --network "$NETWORK" -e DB_CONNECTION=pgsql -e DB_HOST \
-    -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD "durableworkflow/server:$version" schema-upgrade || break
-done
-```
+   ```bash
+   docker run --rm --network "$NETWORK" -e DB_CONNECTION=pgsql -e DB_HOST \
+     -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD durableworkflow/server:3.75.1 schema-upgrade
+   ```
 
-You don't have to start 3.75.1 in between, and one backup before the first step
-is enough. On MySQL with binary logging, 3.75.1 can print a warning about
-triggers that it may not create. That's fine here.
+3. Start the new version.
+
+On MySQL with binary logging, 3.75.1 can print a warning about triggers that it
+may not create. That's fine here.
 
 ## From the PHP Server
 
@@ -161,8 +136,7 @@ database over, with every open run:
    [guide for the PHP Server](https://github.com/durable-workflow/server/blob/3.75.1/docs/rust-server-upgrade-takeover.md)
    up to and including `upgrade-takeover`, with the image
    `durableworkflow/server:3.75.1` for each of its commands.
-2. Don't start 3.75.1. Run `schema-upgrade` with the new version, as
-   [above](#upgrade-the-database), and start the new version.
+2. Don't start 3.75.1. Start the new version.
 
 The new version refuses the database of a PHP Server with
 `database_of_php_server`. What the Server does differently from the PHP Server
@@ -173,12 +147,12 @@ is listed in the same guide, under
 
 | Reason | What to do |
 | --- | --- |
-| `native_schema_upgrade_required` | [Upgrade the database](#upgrade-the-database) |
+| `native_schema_upgrade_required` | Only the commands `schema-check` and `backup-hold` say so. Start the Server once |
 | `native_schema_too_old` | [Upgrade with 3.75.1 first](#from-358-or-older) |
 | `database_of_php_server` | [Take the database over with 3.75.1 first](#from-the-php-server) |
-| `native_schema_upgrade_incomplete` | Run `schema-upgrade` again |
-| `native_schema_upgrade_rights_required` | Give the database user the rights `TRIGGER` and `DROP` on the database, and run `schema-upgrade` again |
+| `native_schema_upgrade_incomplete` | Start the new version again. It goes on where it stopped |
+| `native_schema_upgrade_rights_required` | Give the database user the rights `TRIGGER` and `DROP` on the database, and start again |
 | `native_initialization_busy` | Another Server creates or upgrades the tables. Wait until it has finished |
 | `native_schema_newer_than_binary` | A newer version upgraded the database. Start that version, or [go back](#going-back) |
 | `native_schema_catalog_mismatch`, `native_migration_history_mismatch` | Somebody changed the tables, or a backup was restored in part. Restore a complete backup |
-| `native_schema_not_initialized` | The database is empty. Check `DB_DATABASE`, or start the Server to create the tables |
+| `native_schema_not_initialized` | The database is empty. Check `DB_CONNECTION` and `DB_DATABASE`, or start the Server to create the tables |

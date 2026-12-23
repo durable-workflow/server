@@ -481,6 +481,25 @@ mod tests {
         runtime.close().await;
     }
 
+    /// Three Servers start at once on the schema before this one: one upgrades
+    /// it, the others wait.
+    #[tokio::test]
+    async fn a_start_upgrades_the_previous_schema() {
+        for mode in [SqliteJournalMode::Wal, SqliteJournalMode::Delete] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("previous.sqlite");
+            previous_database(&path, mode).await;
+            let open = || super::super::Runtime::open(path.to_str().unwrap(), "test-token".into());
+            let (one, two, three) = tokio::join!(open(), open(), open());
+            for runtime in [one, two, three] {
+                let runtime = runtime.unwrap();
+                let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
+                assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(runtime.sqlite_pool()).await.unwrap(), expected);
+                runtime.close().await;
+            }
+        }
+    }
+
     async fn raw(path: &Path, sql: &'static str) {
         let mut connection =
             SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
