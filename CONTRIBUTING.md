@@ -7,6 +7,11 @@ For native Server changes, run focused Cargo tests from the repository root with
 compatibility and release checks in the official PHP CLI image, pinned by
 digest, with PHPUnit and symfony/yaml pinned by checksum.
 
+Many modules in `src/runtime` depend on each other in circles, which makes them
+hard to change. CI therefore refuses a change that adds to these dependencies. To
+see what yours does, commit it and run
+`python3 scripts/ci/module_dependencies.py origin/main`.
+
 The retired Laravel application and its PHP implementation suite are available
 from a pinned source revision. Use its own contributing instructions and
 workflow definitions when reproducing historical PHP behavior.

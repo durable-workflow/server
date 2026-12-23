@@ -10,7 +10,6 @@ import StatusBadge from '@/components/StatusBadge.vue';
 import TabList, { type TabItem } from '@/components/TabList.vue';
 import TableRegion from '@/components/TableRegion.vue';
 import TimeText from '@/components/TimeText.vue';
-import TimelineChart from '@/components/TimelineChart.vue';
 import type { ActivityRecord, HistoryEvent, Json, RunDebug, RunObservation, RunSummary, WorkflowDescribe } from '@/api/types';
 import { useApp } from '@/lib/context';
 import { errorText, usePolling, useResource } from '@/lib/composables';
@@ -20,13 +19,14 @@ import ActivitiesPanel from '@/run/ActivitiesPanel.vue';
 import DiagnosticsPanel from '@/run/DiagnosticsPanel.vue';
 import HistoryPanel from '@/run/HistoryPanel.vue';
 import RunCommands from '@/run/RunCommands.vue';
+import StepsPanel from '@/run/StepsPanel.vue';
 import StreamsPanel from '@/run/StreamsPanel.vue';
-import { runDiagnostics, signalsFromHistory, timelineRows, timersFromHistory } from '@/run/derive';
+import { runDiagnostics, signalsFromHistory, timersFromHistory } from '@/run/derive';
 
 /**
- * Run detail (parity rows 22 to 52). Describe and the bounded observation
- * load first; history, activities and the diagnostic load when their tab is
- * opened or the operator asks for full details.
+ * One run. The steps come first, then the input and result, and everything
+ * else behind tabs. Describe, the bounded observation and the first page of
+ * history load at once; activities and the diagnostic when they're needed.
  */
 const { api, session } = useApp();
 const route = useRoute();
@@ -68,19 +68,29 @@ const historyToken = ref<string | null>(null);
 const historyLoading = ref(false);
 const historyError = ref<unknown>(null);
 const historyLoaded = ref(false);
+let historyRequest = 0;
 async function loadHistory(more = false): Promise<void> {
   if (!runId.value) return;
+  const request = ++historyRequest;
+  // A reload keeps as many events as are shown now.
+  const wanted = more ? 0 : events.value.length;
   historyLoading.value = true;
   historyError.value = null;
   try {
-    const page = await api.history(instanceId.value, runId.value, more ? historyToken.value : null);
-    events.value = more ? [...events.value, ...page.events] : page.events;
+    let page = await api.history(instanceId.value, runId.value, more ? historyToken.value : null);
+    let loaded = more ? [...events.value, ...page.events] : page.events;
+    while (page.next_page_token && loaded.length < wanted) {
+      page = await api.history(instanceId.value, runId.value, page.next_page_token);
+      loaded = [...loaded, ...page.events];
+    }
+    if (request !== historyRequest) return;
+    events.value = loaded;
     historyToken.value = page.next_page_token;
     historyLoaded.value = true;
   } catch (error) {
-    historyError.value = error;
+    if (request === historyRequest) historyError.value = error;
   } finally {
-    historyLoading.value = false;
+    if (request === historyRequest) historyLoading.value = false;
   }
 }
 
@@ -117,18 +127,12 @@ async function loadActivities(more = false): Promise<void> {
   }
 }
 
-function loadFullDetails(): void {
-  void loadDebug();
-  void loadActivities();
-  if (!historyLoaded.value) void loadHistory();
-}
-
-const TABS = ['overview', 'history', 'timeline', 'activities', 'signals', 'commands', 'timers', 'streams', 'diagnostics'];
-const tab = ref(TABS.includes(readPref('run-tab', 'overview')) ? readPref('run-tab', 'overview') : 'overview');
+const TABS = ['details', 'history', 'activities', 'signals', 'commands', 'timers', 'streams', 'diagnostics'];
+const storedTab = readPref('run-tab', 'details');
+const tab = ref(TABS.includes(storedTab) ? storedTab : 'details');
 const tabs = computed<TabItem[]>(() => [
-  { key: 'overview', label: 'Overview' },
+  { key: 'details', label: 'Details' },
   { key: 'history', label: 'History', count: historyLoaded.value ? events.value.length : null },
-  { key: 'timeline', label: 'Timeline' },
   { key: 'activities', label: 'Activities', count: activities.value?.length ?? null },
   { key: 'signals', label: 'Signals and updates' },
   { key: 'commands', label: 'Commands', count: describe.value?.commands?.length ?? null },
@@ -139,8 +143,7 @@ const tabs = computed<TabItem[]>(() => [
 
 function ensureTabData(key: string): void {
   if (!runId.value) return;
-  if (['history', 'timeline', 'timers', 'signals'].includes(key) && !historyLoaded.value && !historyLoading.value) void loadHistory();
-  if (['activities', 'timeline'].includes(key) && activities.value === null && !activitiesLoading.value) void loadActivities();
+  if (key === 'activities' && activities.value === null && !activitiesLoading.value) void loadActivities();
   if (key === 'diagnostics' && debug.value === null) void loadDebug();
 }
 
@@ -153,16 +156,21 @@ async function loadAll(): Promise<void> {
   await main.load();
   if (!describe.value) return;
   void loadRuns();
+  void loadHistory();
   ensureTabData(tab.value);
   // Diagnostics feed the banner; load them up front for open runs.
   if (!terminal.value && debug.value === null) void loadDebug();
 }
 
 function refresh(): void {
-  void main.load({ quiet: true });
+  const seen = observation.value?.history_event_count;
+  void main.load({ quiet: true }).then(() => {
+    // Read the history again only when the Server recorded something new.
+    const count = observation.value?.history_event_count;
+    if (!historyLoading.value && (typeof count !== 'number' || count !== seen || historyError.value)) void loadHistory();
+  });
   if (debug.value) void loadDebug();
   if (activities.value && !activitiesToken.value) void loadActivities();
-  if (historyLoaded.value && !historyToken.value && events.value.length <= 100) void loadHistory();
 }
 
 onMounted(() => void loadAll());
@@ -170,7 +178,6 @@ usePolling(refresh, 5000, () => !terminal.value && !main.loading.value);
 
 const timers = computed(() => timersFromHistory(events.value));
 const signals = computed(() => signalsFromHistory(events.value));
-const timeline = computed(() => timelineRows(activities.value ?? [], timers.value));
 const diagnostics = computed(() =>
   runDiagnostics({ describe: describe.value, observation: observation.value, debug: debug.value, activities: activities.value }),
 );
@@ -184,9 +191,7 @@ const failures = computed(() => {
   return list;
 });
 
-function relationships(direction: 'parents' | 'children') {
-  return observation.value?.[direction]?.relationships ?? [];
-}
+const parents = computed(() => observation.value?.parents?.relationships ?? []);
 
 function relLink(rel: Record<string, Json>) {
   const instance = String(rel.related_workflow_instance_id ?? rel.workflow_instance_id ?? rel.instance_id ?? rel.child_workflow_instance_id ?? rel.parent_workflow_instance_id ?? '');
@@ -194,6 +199,14 @@ function relLink(rel: Record<string, Json>) {
   if (!instance) return null;
   return run ? { name: 'run-selected', params: { instanceId: instance, runId: run } } : { name: 'run', params: { instanceId: instance } };
 }
+
+/** Whether a JSON object or list holds anything. */
+const filled = (value: unknown) => typeof value === 'object' && value !== null && Object.keys(value).length > 0;
+
+const hasRelatedRuns = computed(
+  () => runs.value.length > 1 || !!describe.value?.continued_from_run_id || !!runsError.value
+    || parents.value.length > 0,
+);
 
 const updateDetail = shallowRef<{ id: string; data: Json | null; error: string } | null>(null);
 async function openUpdate(updateId: string): Promise<void> {
@@ -213,19 +226,19 @@ async function openUpdate(updateId: string): Promise<void> {
       <template v-if="describe">
         <header class="page__header">
           <div>
-            <p class="muted small">Workflow run</p>
             <h1>{{ describe.workflow_type }}</h1>
             <p class="button-row">
               <StatusBadge :status="describe.status" />
               <span v-if="describe.closed_reason && describe.closed_reason !== describe.status" class="muted">{{ humanize(describe.closed_reason) }}</span>
               <span class="mono small">{{ describe.workflow_id }}</span>
-              <span class="muted mono small">run {{ describe.run_id }}</span>
+              <span class="muted small">
+                {{ describe.closed_at ? 'took' : 'open for' }} {{ durationBetween(describe.started_at, describe.closed_at) }}
+              </span>
               <span v-if="!describe.is_current_run" class="badge badge--warn">Not the current run</span>
             </p>
           </div>
           <div class="page__actions">
             <button type="button" class="button button--small" :disabled="main.loading.value" @click="loadAll">Refresh</button>
-            <button type="button" class="button button--small" @click="loadFullDetails">Inspect full details</button>
           </div>
         </header>
 
@@ -248,117 +261,119 @@ async function openUpdate(updateId: string): Promise<void> {
           {{ humanize(describe.status).toLowerCase() }} status is kept. Its history export holds only the retained run record.
         </p>
 
-        <div class="grid grid--two">
-          <PanelSection title="Summary">
-            <dl class="details-list">
-              <dt>Workflow ID</dt>
-              <dd class="mono">{{ describe.workflow_id }}</dd>
-              <dt>Run ID</dt>
-              <dd class="mono">{{ describe.run_id }}</dd>
-              <dt>Run number</dt>
-              <dd>{{ describe.run_number ?? '–' }} <span v-if="describe.run_count" class="muted">of {{ describe.run_count }}</span></dd>
-              <dt>Namespace</dt>
-              <dd>{{ describe.namespace }}</dd>
-              <dt>Task queue</dt>
-              <dd class="mono">{{ describe.task_queue ?? '–' }}</dd>
-              <dt v-if="describe.business_key">Business key</dt>
-              <dd v-if="describe.business_key">{{ describe.business_key }}</dd>
-              <dt>Started</dt>
-              <dd><TimeText :value="describe.started_at" /></dd>
-              <dt>Closed</dt>
-              <dd><TimeText :value="describe.closed_at" /></dd>
-              <dt>Duration</dt>
-              <dd>{{ durationBetween(describe.started_at, describe.closed_at) }}{{ describe.closed_at ? '' : ' so far' }}</dd>
-              <dt v-if="describe.last_progress_at">Last progress</dt>
-              <dd v-if="describe.last_progress_at"><TimeText :value="describe.last_progress_at" /></dd>
-              <dt v-if="describe.execution_deadline_at || describe.run_deadline_at">Deadlines</dt>
-              <dd v-if="describe.execution_deadline_at || describe.run_deadline_at">
-                Execution <TimeText :value="describe.execution_deadline_at ?? null" />, run <TimeText :value="describe.run_deadline_at ?? null" />
-              </dd>
-              <dt v-if="observation?.liveness_state">Liveness</dt>
-              <dd v-if="observation?.liveness_state">{{ humanize(observation.liveness_state) }} <span class="muted">{{ observation.liveness_reason }}</span></dd>
-              <dt v-if="describe.wait_kind">Waiting on</dt>
-              <dd v-if="describe.wait_kind">{{ humanize(describe.wait_kind) }} <span class="muted">{{ describe.wait_reason }}</span></dd>
-              <dt>Compatibility</dt>
-              <dd>{{ describe.compatibility ?? 'Any' }} <span class="muted">{{ humanize(describe.compatibility_status ?? null) }}</span></dd>
-              <dt v-if="describe.task_attention">Task attention</dt>
-              <dd v-if="describe.task_attention"><span class="badge badge--warn">Needs attention</span> <JsonTree :value="describe.task_attention" :expand-depth="0" /></dd>
-              <dt v-if="describe.archived_at">Archived</dt>
-              <dd v-if="describe.archived_at"><TimeText :value="describe.archived_at" /></dd>
-              <dt v-if="observation?.history_event_count !== undefined">History</dt>
-              <dd v-if="observation?.history_event_count !== undefined">
-                {{ formatNumber(observation.history_event_count) }} events, {{ formatBytes(observation.history_size_bytes) }}
-              </dd>
-            </dl>
-          </PanelSection>
+        <p v-if="describe.error" class="notice notice--bad" role="status"><strong>{{ describe.error }}</strong></p>
 
-          <PanelSection title="Run navigation">
-            <p v-if="describe.continued_from_run_id">
-              Continued from
-              <RouterLink class="mono" :to="{ name: 'run-selected', params: { instanceId: describe.workflow_id, runId: describe.continued_from_run_id } }">
-                {{ describe.continued_from_run_id }}
-              </RouterLink>
-            </p>
-            <div v-if="runsError" class="notice notice--bad" role="alert">
-              <p>Could not load runs. {{ errorText(runsError) }}</p>
-              <button type="button" class="button button--small" @click="loadRuns()">Retry</button>
-            </div>
-            <ol v-else class="stack" aria-label="Runs of this workflow">
-              <li v-for="run in runs" :key="run.run_id">
-                <RouterLink
-                  :to="{ name: 'run-selected', params: { instanceId: describe.workflow_id, runId: run.run_id } }"
-                  :aria-current="run.run_id === describe.run_id ? 'page' : undefined"
-                  class="mono"
-                >
-                  Run {{ run.run_number }}
-                </RouterLink>
-                <StatusBadge :status="run.status" />
-                <span v-if="run.is_current_run" class="badge badge--info">Current</span>
-                <span class="muted small"><TimeText :value="run.started_at" /></span>
-              </li>
-            </ol>
-            <button v-if="runsToken" type="button" class="button button--small" @click="loadRuns(true)">Load more runs</button>
-            <template v-if="relationships('parents').length">
-              <h3>Parents</h3>
-              <ul>
-                <li v-for="(rel, index) in relationships('parents')" :key="index">
-                  <RouterLink v-if="relLink(rel)" :to="relLink(rel)!">{{ relLink(rel)!.params.instanceId }}</RouterLink>
-                  <JsonTree v-else :value="rel" :expand-depth="0" />
-                </li>
-              </ul>
-            </template>
-            <template v-if="relationships('children').length">
-              <h3>Children</h3>
-              <ul>
-                <li v-for="(rel, index) in relationships('children')" :key="index">
-                  <RouterLink v-if="relLink(rel)" :to="relLink(rel)!">{{ relLink(rel)!.params.instanceId }}</RouterLink>
-                  <JsonTree v-else :value="rel" :expand-depth="0" />
-                </li>
-              </ul>
-            </template>
+        <StepsPanel
+          :events="events"
+          :loaded="historyLoaded"
+          :loading="historyLoading"
+          :error="historyError"
+          :has-more="!!historyToken"
+          :closed="terminal"
+          :closed-at="describe.closed_at ?? null"
+          :started-at="describe.started_at ?? null"
+          :task-queue="describe.task_queue ?? null"
+          @more="loadHistory(true)"
+          @retry="loadHistory()"
+        />
+
+        <div class="grid grid--two">
+          <PanelSection title="Input">
+            <PayloadView :value="describe.input" :omitted="describe.payload_previews?.input_omitted" empty-text="No input." />
+          </PanelSection>
+          <PanelSection title="Result">
+            <PayloadView :value="describe.output" :omitted="describe.payload_previews?.output_omitted" :empty-text="terminal ? 'No result.' : 'The run has not finished.'" />
           </PanelSection>
         </div>
+
+        <PanelSection v-if="hasRelatedRuns" title="Related runs">
+          <p v-if="describe.continued_from_run_id">
+            Continued from
+            <RouterLink class="mono" :to="{ name: 'run-selected', params: { instanceId: describe.workflow_id, runId: describe.continued_from_run_id } }">
+              {{ describe.continued_from_run_id }}
+            </RouterLink>
+          </p>
+          <div v-if="runsError" class="notice notice--bad" role="alert">
+            <p>Could not load runs. {{ errorText(runsError) }}</p>
+            <button type="button" class="button button--small" @click="loadRuns()">Retry</button>
+          </div>
+          <ol v-else-if="runs.length > 1" class="stack" aria-label="Runs of this workflow">
+            <li v-for="run in runs" :key="run.run_id">
+              <RouterLink
+                :to="{ name: 'run-selected', params: { instanceId: describe.workflow_id, runId: run.run_id } }"
+                :aria-current="run.run_id === describe.run_id ? 'page' : undefined"
+                class="mono"
+              >
+                Run {{ run.run_number }}
+              </RouterLink>
+              <StatusBadge :status="run.status" />
+              <span v-if="run.is_current_run" class="badge badge--info">Current</span>
+              <span class="muted small"><TimeText :value="run.started_at" /></span>
+            </li>
+          </ol>
+          <button v-if="runsToken" type="button" class="button button--small" @click="loadRuns(true)">Load more runs</button>
+          <template v-if="parents.length">
+            <h3>Started by</h3>
+            <ul>
+              <li v-for="(rel, index) in parents" :key="index">
+                <RouterLink v-if="relLink(rel)" :to="relLink(rel)!">{{ relLink(rel)!.params.instanceId }}</RouterLink>
+                <JsonTree v-else :value="rel" :expand-depth="0" />
+              </li>
+            </ul>
+          </template>
+        </PanelSection>
 
         <TabList v-model="tab" :tabs="tabs" label="Run details" base-id="run" />
 
         <section :id="`run-panel-${tab}`" role="tabpanel" :aria-labelledby="`run-tab-${tab}`" class="tabpanel stack" tabindex="0">
-          <template v-if="tab === 'overview'">
-            <div class="grid grid--two">
-              <PanelSection title="Input" :level="3">
-                <PayloadView :value="describe.input" :omitted="describe.payload_previews?.input_omitted" empty-text="No input." />
-              </PanelSection>
-              <PanelSection title="Output" :level="3">
-                <PayloadView :value="describe.output" :omitted="describe.payload_previews?.output_omitted" :empty-text="terminal ? 'No output.' : 'The run has not closed.'" />
-              </PanelSection>
-            </div>
-            <PanelSection title="Current waits" :level="3">
-              <p v-if="!waits" class="muted">Wait information is unavailable.</p>
-              <p v-else-if="waits.state === 'unavailable'" class="muted">Wait information is unavailable: {{ humanize(waits.unavailable_reason ?? null) }}.</p>
+          <template v-if="tab === 'details'">
+            <PanelSection title="Summary" :level="3">
+              <dl class="details-list">
+                <dt>Workflow ID</dt>
+                <dd class="mono">{{ describe.workflow_id }}</dd>
+                <dt>Run ID</dt>
+                <dd class="mono">{{ describe.run_id }}</dd>
+                <dt>Run number</dt>
+                <dd>{{ describe.run_number ?? '–' }} <span v-if="describe.run_count" class="muted">of {{ describe.run_count }}</span></dd>
+                <dt>Namespace</dt>
+                <dd>{{ describe.namespace }}</dd>
+                <dt>Task queue</dt>
+                <dd class="mono">{{ describe.task_queue ?? '–' }}</dd>
+                <dt v-if="describe.business_key">Business key</dt>
+                <dd v-if="describe.business_key">{{ describe.business_key }}</dd>
+                <dt>Started</dt>
+                <dd><TimeText :value="describe.started_at" /></dd>
+                <dt>Closed</dt>
+                <dd><TimeText :value="describe.closed_at" /></dd>
+                <dt>Duration</dt>
+                <dd>{{ durationBetween(describe.started_at, describe.closed_at) }}{{ describe.closed_at ? '' : ' so far' }}</dd>
+                <dt v-if="describe.last_progress_at">Last progress</dt>
+                <dd v-if="describe.last_progress_at"><TimeText :value="describe.last_progress_at" /></dd>
+                <dt v-if="describe.execution_deadline_at || describe.run_deadline_at">Deadlines</dt>
+                <dd v-if="describe.execution_deadline_at || describe.run_deadline_at">
+                  Execution <TimeText :value="describe.execution_deadline_at ?? null" />, run <TimeText :value="describe.run_deadline_at ?? null" />
+                </dd>
+                    <dt>Worker build</dt>
+                <dd>{{ describe.compatibility ?? 'Any' }}
+                  <span v-if="describe.compatibility_status && describe.compatibility_status !== 'compatible'" class="muted">{{ humanize(describe.compatibility_status) }}</span></dd>
+                <dt v-if="describe.task_attention">Task attention</dt>
+                <dd v-if="describe.task_attention"><span class="badge badge--warn">Needs attention</span> <JsonTree :value="describe.task_attention" :expand-depth="0" /></dd>
+                <dt v-if="describe.archived_at">Archived</dt>
+                <dd v-if="describe.archived_at"><TimeText :value="describe.archived_at" /></dd>
+                <dt v-if="typeof observation?.history_event_count === 'number'">History</dt>
+                <dd v-if="typeof observation?.history_event_count === 'number'">
+                  {{ formatNumber(observation.history_event_count) }} events, {{ formatBytes(observation.history_size_bytes) }}
+                </dd>
+              </dl>
+            </PanelSection>
+
+            <PanelSection v-if="waits && !terminal" title="Current waits" :level="3">
+              <p v-if="waits.state === 'unavailable'" class="muted">Wait information is unavailable: {{ humanize(waits.unavailable_reason ?? null) }}.</p>
               <p v-else-if="!waits.waits?.length" class="muted">The run is not waiting.</p>
               <ul v-else class="stack">
                 <li v-for="(wait, index) in waits.waits" :key="wait.id ?? index">
                   <strong>{{ humanize(wait.kind ?? wait.wait_kind ?? 'wait') }}</strong>
-                  <span v-if="wait.summary ?? wait.reason"> {{ wait.summary ?? wait.reason }}</span>
+                  <span v-if="wait.summary ?? wait.reason">{{ `: ${wait.summary ?? wait.reason}` }}</span>
                   <span v-if="wait.opened_at ?? wait.started_at" class="muted"> · opened <TimeText :value="wait.opened_at ?? wait.started_at ?? null" /></span>
                   <span v-if="wait.deadline_at" class="muted"> · deadline <TimeText :value="wait.deadline_at" /></span>
                   <JsonTree :value="wait" :expand-depth="0" label="details" />
@@ -366,26 +381,25 @@ async function openUpdate(updateId: string): Promise<void> {
               </ul>
               <p v-if="waits?.has_more" class="muted">More waits exist than the Server returned.</p>
             </PanelSection>
-            <PanelSection title="Failures" :level="3">
+            <PanelSection v-if="failures.length || describe.failure || describe.exception" title="Failures" :level="3">
               <template v-if="describe.failure || describe.exception">
                 <p v-if="describe.error"><strong>{{ describe.error }}</strong></p>
                 <JsonTree :value="(describe.exception ?? describe.failure) as Json" :expand-depth="2" label="exception" />
               </template>
-              <p v-if="failures.length === 0 && !describe.failure" class="muted">No failures recorded.</p>
-              <ul v-else-if="failures.length" class="stack">
+              <ul v-if="failures.length" class="stack">
                 <li v-for="(failure, index) in failures" :key="failure.id ?? index">
                   <strong>{{ failure.exception_class ?? failure.exception_type ?? humanize(failure.failure_category ?? 'failure') }}</strong>
                   <span v-if="failure.message">: {{ failure.message }}</span>
-                  <span class="muted"> · <TimeText :value="failure.created_at ?? failure.recorded_at ?? null" /></span>
+                  <span v-if="failure.created_at ?? failure.recorded_at" class="muted"> · <TimeText :value="failure.created_at ?? failure.recorded_at ?? null" /></span>
                   <JsonTree :value="failure" :expand-depth="0" label="details" />
                 </li>
               </ul>
             </PanelSection>
-            <div class="grid grid--two">
-              <PanelSection title="Search attributes" :level="3">
+            <div v-if="filled(describe.search_attributes) || filled(describe.memo)" class="grid grid--two">
+              <PanelSection v-if="filled(describe.search_attributes)" title="Search attributes" :level="3">
                 <PayloadView :value="describe.search_attributes" empty-text="No search attributes." />
               </PanelSection>
-              <PanelSection title="Memo" :level="3">
+              <PanelSection v-if="filled(describe.memo)" title="Memo" :level="3">
                 <PayloadView :value="describe.memo" empty-text="No memo." />
               </PanelSection>
             </div>
@@ -411,13 +425,6 @@ async function openUpdate(updateId: string): Promise<void> {
             @more="loadHistory(true)"
             @reload="loadHistory()"
           />
-
-          <template v-else-if="tab === 'timeline'">
-            <p v-if="historyToken" class="notice notice--info">The timeline uses the {{ events.length }} history events loaded so far. Load more history to extend it.</p>
-            <TimelineChart v-if="timeline.length" title="Activities and timers" :rows="timeline" :now="describe.closed_at" />
-            <p v-else-if="activitiesLoading || historyLoading" class="muted" role="status">Loading timeline…</p>
-            <p v-else class="muted">No activities or timers to chart.</p>
-          </template>
 
           <template v-else-if="tab === 'activities'">
             <div v-if="activitiesError" class="notice notice--bad" role="alert">
