@@ -1090,6 +1090,9 @@ where
         loop {
             let probe = self.poll_capacity.probe().await;
             let wake = self.wake.notified();
+            if self.stopping() {
+                return Ok(poll_result(None, if held { "workflow_task_leased" } else { "empty" }));
+            }
             // A later probe that cannot get a read slot by the poll's
             // deadline answers as at its deadline (Server #1355).
             let first_probe = std::mem::take(&mut first);
