@@ -6,8 +6,10 @@ worker as it is: there is no setting to turn it on.
 ## What every worker does
 
 - **It says that it can.** Every registration has the capability
-  `cooperative_cancellation`, and `timeout_cleanup` for runs that end at their
-  time limit.
+  `cooperative_cancellation`. A worker with workflows also has
+  `timeout_cleanup`, for runs that end at their time limit. A worker with
+  activities only must not name it: the Server would accept a start with
+  `timeout_cleanup_seconds` although nobody can do that cleanup.
 - **It raises the cancellation in the workflow** at the next call that waits,
   or at the call that the workflow waits in. That needs no separate process and
   nothing from the operating system. The workflow can catch the cancellation,
@@ -29,18 +31,22 @@ Cancellation changes nothing about where and how an activity runs.
 
 - **A running activity learns of the cancellation through its heartbeat.** The
   SDK tells it there in the way that's usual in its language, with an error or
-  through its context. An activity without a heartbeat runs to its end.
+  through its context. An activity that doesn't look at its heartbeat, or in Go
+  at its context, runs to its end.
 - **`try_cancel`, the default:** the workflow doesn't wait for the activity.
 - **`wait_cancellation_completed`:** the workflow gets the cancellation when the
   activity has ended, or when its worker confirms that the code has stopped.
-  Every worker confirms it as soon as the code has ended.
-- **`abandon`:** the activity runs on and hears nothing.
+  Every worker confirms it as soon as the code has ended. The wait lasts at most
+  until the end of the cleanup time.
+- **`abandon`:** the activity runs on and hears nothing. It needs a
+  schedule-to-close timeout, and a local activity can't use it. If the run is
+  terminated, its activities are cancelled as well.
 
 Stopping an activity by force is a separate setting of the worker, because it
 changes how every activity runs. In PHP and Python, each activity then has its
 own process (`activityProcesses`, `activity_processes`). In Rust, the worker
 drops the activity's future (`drop_cancelled_activities`). It's off unless you
-turn it on. With it, an activity without a heartbeat stops too.
+turn it on. With it, an activity that doesn't look stops too.
 
 A worker that runs one task at a time, like PHP's, can't take the workflow's
 task while its own activity runs. The workflow then gets its cancellation from
