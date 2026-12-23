@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.21.0
+version: 6.22.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.74.0"
+appVersion: "3.75.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.com/docs/deployment/
 sources:
@@ -28,14 +28,14 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.74.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.75.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
     - kind: fixed
-      description: "Selects Server 3.74.0 (native): a worker's own heartbeat no longer ends its open polls, so TypeScript workers on SDK 0.1.1 to 0.4.0 stop starting their running activities again (#2034), and a poll after an outage counts as a heartbeat (#2036)."
+      description: "Selects Server 3.75.0 (native): many cancelled runs that got stuck or closed without their cleanup now clean up, and a run no longer waits forever because an update was waiting (#2050, #2053, #2056, #2063, #2077, #2078, #2084, #2088)."
     - kind: fixed
-      description: "Server 3.74.0 continues more open runs imported from the embedded package and refuses at import the ones it can't continue. Check runs you already imported (#2037, #2041)."
-    - kind: added
-      description: "Server 3.74.0 redrives runs with more kinds of completed steps (#2012, #2032) and registers workers that aren't built on an SDK (#1984, #2031). Same schema as 3.73.0; values are unchanged. See docs/UPGRADING.md."
+      description: "Go workflows with a local activity finish again on Server 3.75.0 (#2096)."
+    - kind: changed
+      description: "On Server 3.75.0 an activity that a crash interrupts waits for its lease and then follows its retry policy, also when its worker comes back with the same worker_id (#2033). Same schema as 3.74.0; values are unchanged. See docs/UPGRADING.md."

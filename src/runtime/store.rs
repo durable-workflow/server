@@ -267,10 +267,93 @@ pub(super) const TRANSITION_QUEUE_DEADLINE: Duration = Duration::from_secs(30);
 /// A writer's turn: the transition mutex, or with MySQL group commit on its
 /// place at the head of the writer FIFO (Server #1683).
 pub(super) enum TransitionPermit {
-    Exclusive { _guard: tokio::sync::OwnedMutexGuard<()> },
+    Exclusive { _held: HeldTurn, _guard: tokio::sync::OwnedMutexGuard<()> },
     /// Boxed: a permit lives in every transaction, and debug-build futures
     /// copy transactions often (test threads have 2 MiB stacks).
     Grouping { _ticket: Box<super::writer_queue::Ticket<super::group_commit::Queued>> },
+}
+
+/// Logs a turn that kept every other writer waiting for long (Server #2102).
+/// Dropped right before the turn passes on, so on SQLite the commit counts as
+/// well. The other databases pass the turn on before their commit.
+pub(super) struct HeldTurn {
+    since: std::time::Instant,
+    /// The code that asked for the turn.
+    at: &'static std::panic::Location<'static>,
+    /// How long the transaction took to begin.
+    begin: Option<Duration>,
+    /// When its commit started.
+    commit: Option<std::time::Instant>,
+}
+
+impl HeldTurn {
+    const LONG: Duration = Duration::from_secs(1);
+
+    fn new(at: &'static std::panic::Location<'static>) -> Self {
+        Self { since: std::time::Instant::now(), at, begin: None, commit: None }
+    }
+
+    /// The log line for a turn that ends at `end`, if it was long.
+    fn report(&self, end: std::time::Instant) -> Option<Value> {
+        let millis = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        let held = end.saturating_duration_since(self.since);
+        (held >= Self::LONG).then(|| json!({"event":"runtime_transition_held","held_ms":millis(held),"begin_ms":self.begin.map(millis),
+            "commit_ms":self.commit.map(|commit| millis(end.saturating_duration_since(commit))),
+            "operation":format!("{}:{}", self.at.file(), self.at.line())}))
+    }
+}
+
+impl Drop for HeldTurn {
+    fn drop(&mut self) {
+        if let Some(report) = self.report(std::time::Instant::now()) {
+            eprintln!("{report}");
+        }
+    }
+}
+
+impl TransitionPermit {
+    fn begun(mut self) -> Self {
+        if let Self::Exclusive { _held: held, .. } = &mut self {
+            held.begin = Some(held.since.elapsed());
+        }
+        self
+    }
+
+    pub(super) fn committing(&mut self) {
+        if let Self::Exclusive { _held: held, .. } = self {
+            held.commit = Some(std::time::Instant::now());
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_turn_names_its_operation_and_a_short_one_says_nothing() {
+        let at = std::panic::Location::caller();
+        let mut turn = HeldTurn::new(at);
+        assert_eq!(turn.report(turn.since + Duration::from_millis(999)), None);
+        turn.begin = Some(Duration::from_millis(7));
+        turn.commit = Some(turn.since + Duration::from_millis(500));
+        let report = turn.report(turn.since + Duration::from_millis(5300)).unwrap();
+        assert_eq!(report, json!({"event":"runtime_transition_held","held_ms":5300,"begin_ms":7,"commit_ms":4800,
+            "operation":format!("{}:{}", file!(), at.line())}));
+    }
+
+    #[tokio::test]
+    async fn a_transition_knows_who_began_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("held.sqlite");
+        let store = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(path.to_str().unwrap()).await.unwrap());
+        let (turn, line) = (store.queue_transition(), line!());
+        let turn = turn.await.unwrap();
+        let TransitionPermit::Exclusive { _held: held, .. } = &turn else { panic!("SQLite turns are exclusive") };
+        assert_eq!((held.at.file(), held.at.line()), (file!(), line));
+        drop(turn);
+        store.close().await;
+    }
 }
 
 pub(super) struct Store<DB: Backend> {
@@ -902,8 +985,9 @@ where
     /// it is reported as `transition_queue_timeout`, not as a pool timeout.
     /// A timed-out waiter never abandons FIFO and continues to the database
     /// anyway.
-    pub(super) async fn queue_transition(&self) -> Result<TransitionPermit> {
-        self.queue_transition_until(None).await
+    #[track_caller]
+    pub(super) fn queue_transition(&self) -> impl Future<Output = Result<TransitionPermit>> {
+        self.queue_transition_at(None, std::panic::Location::caller())
     }
 
     /// [`queue_transition`](Self::queue_transition), giving up at `until`
@@ -911,9 +995,15 @@ where
     /// reads its answer any more (Server #1355). It still waits at least the
     /// pool's acquisition deadline, so a poll that is out of time (or never
     /// had any, `timeout_seconds: 0`) queues no shorter than it used to.
-    pub(super) async fn queue_transition_until(
+    #[track_caller]
+    pub(super) fn queue_transition_until(&self, until: Option<tokio::time::Instant>) -> impl Future<Output = Result<TransitionPermit>> {
+        self.queue_transition_at(until, std::panic::Location::caller())
+    }
+
+    async fn queue_transition_at(
         &self,
         until: Option<tokio::time::Instant>,
+        at: &'static std::panic::Location<'static>,
     ) -> Result<TransitionPermit> {
         if self.group_member {
             return Err(super::group_commit::boundary());
@@ -927,7 +1017,7 @@ where
         } else {
             let guard = tokio::time::timeout_at(deadline, self.transitions.clone().lock_owned())
                 .await.map_err(|_| super::RuntimeError::TransitionQueueTimeout)?;
-            TransitionPermit::Exclusive { _guard: guard }
+            TransitionPermit::Exclusive { _held: HeldTurn::new(at), _guard: guard }
         };
         #[cfg(debug_assertions)]
         {
@@ -948,13 +1038,17 @@ where
         until.map_or(deadline, |until| until.max(floor).min(deadline))
     }
 
-    pub(super) async fn begin(&self) -> Result<Transaction<'static, DB>> {
-        // Queue before borrowing a connection so readers keep the other pool
-        // slots. Once it is this transition's turn, borrowing the connection
-        // keeps the pool's acquisition deadline: a pool that has no free
-        // connection then is a real pool timeout.
-        let queued = self.queue_transition().await?;
-        self.begin_with_permit(queued).await
+    #[track_caller]
+    pub(super) fn begin(&self) -> impl Future<Output = Result<Transaction<'static, DB>>> {
+        let at = std::panic::Location::caller();
+        async move {
+            // Queue before borrowing a connection so readers keep the other
+            // pool slots. Once it is this transition's turn, borrowing the
+            // connection keeps the pool's acquisition deadline: a pool that has
+            // no free connection then is a real pool timeout.
+            let queued = self.queue_transition_at(None, at).await?;
+            self.begin_with_permit(queued).await
+        }
     }
 
     pub(super) async fn begin_with_permit(&self, queued: TransitionPermit) -> Result<Transaction<'static, DB>> {
@@ -962,7 +1056,7 @@ where
             .await
             .map(|inner| {
                 Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
-                    Some(queued), Some(self.history_wakes.clone()))
+                    Some(queued.begun()), Some(self.history_wakes.clone()))
                     .deferring_summaries(self.deferred_summaries())
                     .folding_summaries(self.summary_folds.clone())
             })
@@ -987,13 +1081,17 @@ where
     /// behind probe reads either. Callers begin the transaction with
     /// [`begin_on`](Self::begin_on) and return the connection with
     /// `ProbeConnection::finish` after it ends.
-    pub(super) async fn queue_budgeted_transition(
+    #[track_caller]
+    pub(super) fn queue_budgeted_transition(
         &self,
         until: Option<tokio::time::Instant>,
-    ) -> Result<(TransitionPermit, super::probe_connections::ProbeConnection<DB>)> {
-        let queued = self.queue_transition_until(until).await?;
-        let connection = self.budgeted_connection(&self.transition_slot).await?;
-        Ok((queued, connection))
+    ) -> impl Future<Output = Result<(TransitionPermit, super::probe_connections::ProbeConnection<DB>)>> {
+        let at = std::panic::Location::caller();
+        async move {
+            let queued = self.queue_transition_at(until, at).await?;
+            let connection = self.budgeted_connection(&self.transition_slot).await?;
+            Ok((queued, connection))
+        }
     }
 
     /// The transaction of a transition on a connection the caller holds.
@@ -1004,7 +1102,7 @@ where
     ) -> Result<Transaction<'c, DB>> {
         let inner = DB::begin_on(connection).await?;
         Ok(Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
-            Some(queued), Some(self.history_wakes.clone()))
+            Some(queued.begun()), Some(self.history_wakes.clone()))
             .deferring_summaries(self.deferred_summaries())
                     .folding_summaries(self.summary_folds.clone()))
     }
