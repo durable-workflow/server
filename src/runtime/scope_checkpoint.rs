@@ -16,7 +16,7 @@
 //! own normalized command arrays; native hashes the validated request
 //! commands, so the two servers' values differ for the same commands. No
 //! client computes or compares it (Server #325).
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::store::now;
 use super::transaction::Transaction;
 use super::{Result, RuntimeError};
@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 /// The checkpoint fields Server validates before the completion's own rules,
 /// in its order (`mutateWorkflowTaskCommands`).
-pub(super) const RULES: &laravel_rules::Rules = &[
+pub(super) const RULES: &validation::Rules = &[
     ("checkpoint_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("start_sequence", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("message_stream_cursors", &[Rule::Prohibited]),
@@ -80,14 +80,9 @@ pub(crate) struct Checkpoint {
 impl Checkpoint {
     /// The validated fields of a normalized body that passed [`RULES`].
     pub(super) fn of(body: &Value, kind: Kind) -> Self {
-        let start_sequence = match &body["start_sequence"] {
-            Value::Number(number) => number.as_i64().or_else(|| number.as_f64().map(|float| float as i64)),
-            Value::String(text) => text.trim().parse().ok(),
-            _ => None,
-        };
         Self {
             id: body["checkpoint_id"].as_str().unwrap_or_default().to_owned(),
-            start_sequence: start_sequence.unwrap_or_default(),
+            start_sequence: body["start_sequence"].as_i64().unwrap_or_default(),
             kind,
             members: std::collections::BTreeMap::new(),
         }

@@ -1088,7 +1088,7 @@ impl Backend for MySql {
     // WorkflowStarted payload before eliminating runs without deadlines.
     const TIMEOUT_CLEANUP_DUE: &str =
         "SELECT r.id FROM workflow_runs r FORCE INDEX (dw_workflow_runs_status_deadline) \
-         STRAIGHT_JOIN workflow_history_events e FORCE INDEX (workflow_history_events_workflow_run_id_index) \
+         STRAIGHT_JOIN workflow_history_events e FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) \
          ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' \
          WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL \
          AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) \

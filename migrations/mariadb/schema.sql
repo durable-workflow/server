@@ -30,7 +30,6 @@ CREATE TABLE IF NOT EXISTS `activity_attempts` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `activity_attempts_activity_execution_id_attempt_number_unique` (`activity_execution_id`,`attempt_number`),
   KEY `activity_attempts_workflow_run_id_index` (`workflow_run_id`),
-  KEY `activity_attempts_activity_execution_id_index` (`activity_execution_id`),
   KEY `activity_attempts_workflow_task_id_index` (`workflow_task_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -63,7 +62,6 @@ CREATE TABLE IF NOT EXISTS `activity_executions` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `activity_executions_workflow_run_id_sequence_unique` (`workflow_run_id`,`sequence`),
-  KEY `activity_executions_workflow_run_id_index` (`workflow_run_id`),
   KEY `activity_exec_prom_metrics_series_idx` (`workflow_run_id`,`queue`,`activity_type`),
   KEY `dw_activity_executions_status` (`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -124,7 +122,6 @@ CREATE TABLE IF NOT EXISTS `workflow_commands` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_commands_request_lookup` (`workflow_instance_id`,`command_type`,`request_id`),
-  KEY `workflow_commands_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_commands_workflow_run_id_index` (`workflow_run_id`),
   KEY `workflow_commands_requested_workflow_run_id_index` (`requested_workflow_run_id`),
   KEY `workflow_commands_resolved_workflow_run_id_index` (`resolved_workflow_run_id`),
@@ -210,8 +207,6 @@ CREATE TABLE IF NOT EXISTS `workflow_runs` (
   `cancellation_scope_recovery_until` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_runs_workflow_instance_id_run_number_unique` (`workflow_instance_id`,`run_number`),
-  KEY `workflow_runs_workflow_instance_id_index` (`workflow_instance_id`),
-  KEY `workflow_runs_namespace_index` (`namespace`),
   KEY `workflow_runs_business_key_index` (`business_key`),
   KEY `workflow_runs_sticky_worker_id_index` (`sticky_worker_id`),
   KEY `workflow_runs_sticky_until_index` (`sticky_until`),
@@ -358,7 +353,6 @@ CREATE TABLE IF NOT EXISTS `workflow_history_events` (
   `recorded_at_utc` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_history_events_workflow_run_id_sequence_unique` (`workflow_run_id`,`sequence`),
-  KEY `workflow_history_events_workflow_run_id_index` (`workflow_run_id`),
   KEY `workflow_history_events_workflow_task_id_index` (`workflow_task_id`),
   KEY `workflow_history_events_workflow_command_id_index` (`workflow_command_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -469,7 +463,6 @@ CREATE TABLE IF NOT EXISTS `workflow_update_validation_tasks` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_update_validation_tasks_idempotency_key_unique` (`idempotency_key`),
   KEY `workflow_update_validation_poll_index` (`namespace`,`task_queue`,`status`,`created_at`),
-  KEY `workflow_update_validation_tasks_namespace_index` (`namespace`),
   KEY `workflow_update_validation_tasks_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_update_validation_tasks_workflow_run_id_index` (`workflow_run_id`),
   KEY `workflow_update_validation_tasks_workflow_type_index` (`workflow_type`),
@@ -556,30 +549,6 @@ CREATE TABLE IF NOT EXISTS `dw_workflow_turn_inputs` (
   CONSTRAINT `dw_workflow_turn_inputs_turn_fk` FOREIGN KEY (`workflow_run_id`, `turn_sequence`) REFERENCES `dw_workflow_turns` (`workflow_run_id`, `turn_sequence`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS `failed_jobs` (
-  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-  `uuid` varchar(255) NOT NULL,
-  `connection` text NOT NULL,
-  `queue` text NOT NULL,
-  `payload` longtext NOT NULL,
-  `exception` longtext NOT NULL,
-  `failed_at` timestamp NOT NULL DEFAULT current_timestamp(),
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `failed_jobs_uuid_unique` (`uuid`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `jobs` (
-  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-  `queue` varchar(255) NOT NULL,
-  `payload` longtext NOT NULL,
-  `attempts` tinyint(3) unsigned NOT NULL,
-  `reserved_at` int(10) unsigned DEFAULT NULL,
-  `available_at` int(10) unsigned NOT NULL,
-  `created_at` int(10) unsigned NOT NULL,
-  PRIMARY KEY (`id`),
-  KEY `jobs_queue_index` (`queue`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
 CREATE TABLE IF NOT EXISTS `migrations` (
   `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
   `migration` varchar(255) NOT NULL,
@@ -660,7 +629,6 @@ CREATE TABLE IF NOT EXISTS `runtime_external_payloads` (
   `storage_binding` text DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `runtime_external_payloads_namespace_uri_unique` (`namespace`,`storage_uri_sha256`),
-  KEY `runtime_external_payloads_namespace_index` (`namespace`),
   KEY `runtime_external_payloads_expires_at_index` (`expires_at`),
   KEY `runtime_external_payloads_reclamation_idx` (`retained_at`,`expires_at`,`upload_status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -687,8 +655,7 @@ CREATE TABLE IF NOT EXISTS `search_attribute_definitions` (
   `created_at` timestamp NULL DEFAULT NULL,
   `updated_at` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `search_attribute_definitions_namespace_name_unique` (`namespace`,`name`),
-  KEY `search_attribute_definitions_namespace_index` (`namespace`)
+  UNIQUE KEY `search_attribute_definitions_namespace_name_unique` (`namespace`,`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_child_calls` (
@@ -721,12 +688,9 @@ CREATE TABLE IF NOT EXISTS `workflow_child_calls` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `child_calls_parent_seq` (`parent_workflow_run_id`,`sequence`),
-  KEY `child_calls_parent_status` (`parent_workflow_run_id`,`status`),
   KEY `child_calls_child_parent` (`resolved_child_instance_id`,`parent_workflow_run_id`),
-  KEY `workflow_child_calls_parent_workflow_run_id_index` (`parent_workflow_run_id`),
   KEY `workflow_child_calls_parent_workflow_instance_id_index` (`parent_workflow_instance_id`),
   KEY `workflow_child_calls_sequence_index` (`sequence`),
-  KEY `workflow_child_calls_resolved_child_instance_id_index` (`resolved_child_instance_id`),
   KEY `workflow_child_calls_resolved_child_run_id_index` (`resolved_child_run_id`),
   KEY `workflow_child_calls_status_index` (`status`),
   KEY `dw_child_calls_run_status_sequence` (`parent_workflow_run_id`,`status`,`sequence`),
@@ -769,9 +733,7 @@ CREATE TABLE IF NOT EXISTS `workflow_durable_streams` (
   UNIQUE KEY `wf_durable_streams_run_name_unique` (`workflow_run_id`,`stream_name`),
   KEY `wf_durable_streams_ns_instance_name_idx` (`namespace`,`workflow_instance_id`,`stream_name`),
   KEY `wf_durable_streams_ns_status_idx` (`namespace`,`status`),
-  KEY `workflow_durable_streams_namespace_index` (`namespace`),
   KEY `workflow_durable_streams_workflow_instance_id_index` (`workflow_instance_id`),
-  KEY `workflow_durable_streams_workflow_run_id_index` (`workflow_run_id`),
   KEY `workflow_durable_streams_status_index` (`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -798,7 +760,6 @@ CREATE TABLE IF NOT EXISTS `workflow_durable_stream_items` (
   UNIQUE KEY `wf_durable_stream_items_idempotency_unique` (`stream_id`,`idempotency_key`),
   KEY `wf_durable_stream_items_run_name_offset_idx` (`workflow_run_id`,`stream_name`,`offset`),
   KEY `workflow_durable_stream_items_namespace_index` (`namespace`),
-  KEY `workflow_durable_stream_items_workflow_run_id_index` (`workflow_run_id`),
   CONSTRAINT `workflow_durable_stream_items_stream_id_foreign` FOREIGN KEY (`stream_id`) REFERENCES `workflow_durable_streams` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -847,7 +808,6 @@ CREATE TABLE IF NOT EXISTS `workflow_inbound_streams` (
   `cleanup_blocked_run_id` varchar(26) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `wf_inbound_streams_ns_instance_name_unique` (`namespace`,`workflow_instance_id`,`stream_name`),
-  KEY `workflow_inbound_streams_namespace_index` (`namespace`),
   KEY `workflow_inbound_streams_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_inbound_streams_cursor_checkpoint_run_id_index` (`cursor_checkpoint_run_id`),
   KEY `workflow_inbound_streams_waiting_run_id_index` (`waiting_run_id`),
@@ -878,7 +838,6 @@ CREATE TABLE IF NOT EXISTS `workflow_inbound_stream_items` (
   UNIQUE KEY `wf_inbound_items_stream_message_unique` (`stream_id`,`message_id`),
   UNIQUE KEY `wf_inbound_items_stream_position_unique` (`stream_id`,`position`),
   KEY `wf_inbound_items_ns_instance_name_position_idx` (`namespace`,`workflow_instance_id`,`stream_name`,`position`),
-  KEY `workflow_inbound_stream_items_namespace_index` (`namespace`),
   KEY `workflow_inbound_stream_items_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_inbound_stream_items_delivered_run_id_index` (`delivered_run_id`),
   KEY `workflow_inbound_stream_items_workflow_command_id_index` (`workflow_command_id`),
@@ -927,7 +886,6 @@ CREATE TABLE IF NOT EXISTS `workflow_links` (
   UNIQUE KEY `workflow_links_parent_child_type_unique` (`parent_workflow_run_id`,`child_workflow_run_id`,`link_type`),
   KEY `workflow_links_parent_sequence_type_index` (`parent_workflow_run_id`,`sequence`,`link_type`),
   KEY `workflow_links_parent_workflow_instance_id_index` (`parent_workflow_instance_id`),
-  KEY `workflow_links_parent_workflow_run_id_index` (`parent_workflow_run_id`),
   KEY `workflow_links_child_workflow_instance_id_index` (`child_workflow_instance_id`),
   KEY `workflow_links_child_workflow_run_id_index` (`child_workflow_run_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -977,18 +935,13 @@ CREATE TABLE IF NOT EXISTS `workflow_messages` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `wf_msgs_stream_seq_unique` (`workflow_instance_id`,`stream_key`,`sequence`),
-  KEY `wf_msgs_instance_stream_seq` (`workflow_instance_id`,`stream_key`,`sequence`),
   KEY `wf_msgs_run_dir_state` (`workflow_run_id`,`direction`,`consume_state`),
   KEY `wf_msgs_stream_seq_state` (`stream_key`,`sequence`,`consume_state`),
   KEY `wf_msgs_target_state` (`target_workflow_instance_id`,`consume_state`),
-  KEY `workflow_messages_workflow_instance_id_index` (`workflow_instance_id`),
-  KEY `workflow_messages_workflow_run_id_index` (`workflow_run_id`),
   KEY `workflow_messages_direction_index` (`direction`),
   KEY `workflow_messages_channel_index` (`channel`),
-  KEY `workflow_messages_stream_key_index` (`stream_key`),
   KEY `workflow_messages_sequence_index` (`sequence`),
   KEY `workflow_messages_source_workflow_instance_id_index` (`source_workflow_instance_id`),
-  KEY `workflow_messages_target_workflow_instance_id_index` (`target_workflow_instance_id`),
   KEY `workflow_messages_correlation_id_index` (`correlation_id`),
   KEY `workflow_messages_idempotency_key_index` (`idempotency_key`),
   KEY `workflow_messages_consume_state_index` (`consume_state`),
@@ -1037,8 +990,6 @@ CREATE TABLE IF NOT EXISTS `workflow_run_lineage_entries` (
   UNIQUE KEY `workflow_run_lineage_run_direction_lineage_unique` (`workflow_run_id`,`direction`,`lineage_id`),
   KEY `workflow_run_lineage_run_direction_position_index` (`workflow_run_id`,`direction`,`position`),
   KEY `workflow_run_lineage_instance_direction_type_index` (`workflow_instance_id`,`direction`,`link_type`),
-  KEY `workflow_run_lineage_entries_workflow_run_id_index` (`workflow_run_id`),
-  KEY `workflow_run_lineage_entries_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_run_lineage_entries_direction_index` (`direction`),
   KEY `workflow_run_lineage_entries_link_type_index` (`link_type`),
   KEY `workflow_run_lineage_entries_child_call_id_index` (`child_call_id`),
@@ -1144,8 +1095,6 @@ CREATE TABLE IF NOT EXISTS `workflow_run_timeline_entries` (
   UNIQUE KEY `workflow_run_timeline_run_event_unique` (`workflow_run_id`,`history_event_id`),
   KEY `workflow_run_timeline_run_sequence_index` (`workflow_run_id`,`sequence`),
   KEY `workflow_run_timeline_instance_kind_recorded_index` (`workflow_instance_id`,`kind`,`recorded_at`),
-  KEY `workflow_run_timeline_entries_workflow_run_id_index` (`workflow_run_id`),
-  KEY `workflow_run_timeline_entries_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_run_timeline_entries_history_event_id_index` (`history_event_id`),
   KEY `workflow_run_timeline_entries_sequence_index` (`sequence`),
   KEY `workflow_run_timeline_entries_type_index` (`type`),
@@ -1188,8 +1137,6 @@ CREATE TABLE IF NOT EXISTS `workflow_run_timer_entries` (
   UNIQUE KEY `workflow_run_timer_entries_run_timer_unique` (`workflow_run_id`,`timer_id`),
   KEY `workflow_run_timer_entries_run_status_position_index` (`workflow_run_id`,`status`,`position`),
   KEY `workflow_run_timer_entries_instance_kind_status_index` (`workflow_instance_id`,`timer_kind`,`status`),
-  KEY `workflow_run_timer_entries_workflow_run_id_index` (`workflow_run_id`),
-  KEY `workflow_run_timer_entries_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_run_timer_entries_sequence_index` (`sequence`),
   KEY `workflow_run_timer_entries_status_index` (`status`),
   KEY `workflow_run_timer_entries_source_status_index` (`source_status`),
@@ -1211,8 +1158,7 @@ CREATE TABLE IF NOT EXISTS `workflow_run_timers` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_run_timers_workflow_run_id_sequence_unique` (`workflow_run_id`,`sequence`),
-  KEY `workflow_run_timers_status_fire_at_index` (`status`,`fire_at`),
-  KEY `workflow_run_timers_workflow_run_id_index` (`workflow_run_id`)
+  KEY `workflow_run_timers_status_fire_at_index` (`status`,`fire_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_run_waits` (
@@ -1251,8 +1197,6 @@ CREATE TABLE IF NOT EXISTS `workflow_run_waits` (
   UNIQUE KEY `workflow_run_waits_run_wait_unique` (`workflow_run_id`,`wait_id`),
   KEY `workflow_run_waits_run_status_position_index` (`workflow_run_id`,`status`,`position`),
   KEY `workflow_run_waits_instance_kind_status_index` (`workflow_instance_id`,`kind`,`status`),
-  KEY `workflow_run_waits_workflow_run_id_index` (`workflow_run_id`),
-  KEY `workflow_run_waits_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_run_waits_kind_index` (`kind`),
   KEY `workflow_run_waits_sequence_index` (`sequence`),
   KEY `workflow_run_waits_status_index` (`status`),
@@ -1284,9 +1228,7 @@ CREATE TABLE IF NOT EXISTS `workflow_schedule_history_events` (
   UNIQUE KEY `wf_schedule_history_schedule_sequence_unique` (`workflow_schedule_id`,`sequence`),
   KEY `wf_schedule_history_namespace_schedule_idx` (`namespace`,`schedule_id`),
   KEY `wf_schedule_history_event_recorded_idx` (`event_type`,`recorded_at`),
-  KEY `wf_schedule_history_workflow_schedule_idx` (`workflow_schedule_id`),
   KEY `wf_schedule_history_schedule_idx` (`schedule_id`),
-  KEY `wf_schedule_history_namespace_idx` (`namespace`),
   KEY `wf_schedule_history_instance_idx` (`workflow_instance_id`),
   KEY `wf_schedule_history_run_idx` (`workflow_run_id`),
   KEY `wf_schedule_history_occurrence_idx` (`workflow_schedule_id`,`event_type`,`occurrence_at_utc`)
@@ -1327,7 +1269,6 @@ CREATE TABLE IF NOT EXISTS `workflow_schedules` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_schedules_namespace_schedule_id_unique` (`namespace`,`schedule_id`),
   KEY `workflow_schedules_status_next_fire_at_index` (`status`,`next_fire_at`),
-  KEY `workflow_schedules_namespace_index` (`namespace`),
   KEY `workflow_schedules_latest_workflow_instance_id_index` (`latest_workflow_instance_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1356,8 +1297,6 @@ CREATE TABLE IF NOT EXISTS `workflow_search_attributes` (
   KEY `workflow_search_attrs_key_float` (`key`,`value_float`),
   KEY `workflow_search_attrs_key_bool` (`key`,`value_bool`),
   KEY `workflow_search_attrs_key_datetime` (`key`,`value_datetime`),
-  KEY `workflow_search_attributes_workflow_run_id_index` (`workflow_run_id`),
-  KEY `workflow_search_attributes_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_search_attributes_value_keyword_index` (`value_keyword`),
   KEY `workflow_search_attributes_value_int_index` (`value_int`),
   KEY `workflow_search_attributes_value_float_index` (`value_float`),
@@ -1427,11 +1366,8 @@ CREATE TABLE IF NOT EXISTS `workflow_service_calls` (
   KEY `wf_service_calls_endpoint_idx` (`workflow_service_endpoint_id`),
   KEY `wf_service_calls_service_idx` (`workflow_service_id`),
   KEY `wf_service_calls_operation_idx` (`workflow_service_operation_id`),
-  KEY `wf_service_calls_namespace_idx` (`namespace`),
-  KEY `wf_service_calls_caller_namespace_idx` (`caller_namespace`),
   KEY `wf_service_calls_caller_instance_idx` (`caller_workflow_instance_id`),
   KEY `wf_service_calls_caller_run_idx` (`caller_workflow_run_id`),
-  KEY `wf_service_calls_target_namespace_idx` (`target_namespace`),
   KEY `wf_service_calls_linked_instance_idx` (`linked_workflow_instance_id`),
   KEY `wf_service_calls_linked_run_idx` (`linked_workflow_run_id`),
   KEY `wf_service_calls_linked_update_idx` (`linked_workflow_update_id`),
@@ -1457,7 +1393,6 @@ CREATE TABLE IF NOT EXISTS `workflow_service_endpoints` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `wf_service_endpoints_namespace_name_unique` (`namespace`,`endpoint_name`),
-  KEY `wf_service_endpoints_namespace_idx` (`namespace`),
   KEY `wf_service_endpoints_name_idx` (`endpoint_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1485,7 +1420,6 @@ CREATE TABLE IF NOT EXISTS `workflow_service_operations` (
   KEY `wf_service_ops_namespace_name_idx` (`namespace`,`operation_name`),
   KEY `wf_service_ops_endpoint_idx` (`workflow_service_endpoint_id`),
   KEY `wf_service_ops_service_idx` (`workflow_service_id`),
-  KEY `wf_service_ops_namespace_idx` (`namespace`),
   KEY `wf_service_ops_name_idx` (`operation_name`),
   KEY `wf_service_ops_mode_idx` (`operation_mode`),
   KEY `wf_service_ops_binding_kind_idx` (`handler_binding_kind`)
@@ -1505,7 +1439,6 @@ CREATE TABLE IF NOT EXISTS `workflow_services` (
   UNIQUE KEY `wf_services_namespace_endpoint_name_unique` (`namespace`,`workflow_service_endpoint_id`,`service_name`),
   KEY `wf_services_namespace_name_idx` (`namespace`,`service_name`),
   KEY `wf_services_endpoint_idx` (`workflow_service_endpoint_id`),
-  KEY `wf_services_namespace_idx` (`namespace`),
   KEY `wf_services_name_idx` (`service_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

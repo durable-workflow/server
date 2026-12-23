@@ -4,7 +4,7 @@
 //! ConvertEmptyStringsToNull then rewrite every string. The history import
 //! verifies, checks and stores exactly that document, so it keeps PHP's
 //! order, key types and int/float distinction rather than serde's maps.
-use super::laravel_validation::laravel_trim;
+use super::validation::trimmed;
 
 #[derive(Clone, Debug)]
 pub(super) enum Php {
@@ -44,11 +44,20 @@ impl Key {
     }
 }
 
-/// An ordered PHP array.
+/// A JSON list or object, with its members in order. The flag tells an
+/// object, so an empty one and one with the names 0, 1, … stay objects.
 #[derive(Clone, Debug, Default)]
-pub(super) struct PhpArray(pub(super) Vec<(Key, Php)>);
+pub(super) struct PhpArray(pub(super) Vec<(Key, Php)>, bool);
 
 impl PhpArray {
+    pub(super) fn list(items: impl IntoIterator<Item = Php>) -> Self {
+        Self((0..).map(Key::Int).zip(items).collect(), false)
+    }
+
+    pub(super) fn object(members: Vec<(Key, Php)>) -> Self {
+        Self(members, true)
+    }
+
     pub(super) fn get(&self, key: &str) -> Option<&Php> {
         let key = Key::of(key);
         self.0.iter().find(|(candidate, _)| *candidate == key).map(|(_, value)| value)
@@ -71,9 +80,8 @@ impl PhpArray {
         self.0.retain(|(candidate, _)| *candidate != key);
     }
 
-    /// `array_is_list`.
     pub(super) fn is_list(&self) -> bool {
-        self.0.iter().enumerate().all(|(index, (key, _))| *key == Key::Int(index as i64))
+        !self.1
     }
 
     pub(super) fn len(&self) -> usize {
@@ -147,7 +155,7 @@ impl Php {
     pub(super) fn normalize(&mut self) {
         match self {
             Self::Str(text) => {
-                let trimmed = laravel_trim(text);
+                let trimmed = trimmed(text);
                 if trimmed.is_empty() {
                     *self = Self::Null;
                 } else if trimmed.len() != text.len() {
@@ -220,16 +228,30 @@ impl Php {
     pub(super) fn canonical(&self) -> Self {
         match self {
             Self::Array(array) if array.is_list() => {
-                Self::Array(PhpArray(array.0.iter().map(|(key, value)| (key.clone(), value.canonical())).collect()))
+                Self::Array(PhpArray::list(array.values().map(Self::canonical)))
             }
             Self::Array(array) => {
                 let mut entries: Vec<(Key, Php)> =
                     array.0.iter().map(|(key, value)| (key.clone(), value.canonical())).collect();
                 entries.sort_by(|(left, _), (right, _)| left.text().cmp(&right.text()));
-                Self::Array(PhpArray(entries))
+                Self::Array(PhpArray::object(entries))
             }
             other => other.clone(),
         }
+    }
+
+    /// The value as Servers up to 3.76.0 hashed it in a history bundle: an
+    /// object that is empty or has the names 0, 1, … as a list.
+    pub(super) fn canonical_until_3_76(&self) -> Self {
+        fn lists(value: &mut Php) {
+            if let Php::Array(array) = value {
+                array.0.iter_mut().for_each(|(_, value)| lists(value));
+                array.1 = array.0.iter().enumerate().any(|(index, (key, _))| *key != Key::Int(index as i64));
+            }
+        }
+        let mut value = self.canonical();
+        lists(&mut value);
+        value
     }
 
     /// The document PHP stores and reads back for this value through a JSON
@@ -374,9 +396,9 @@ impl Parser<'_> {
         }
     }
 
-    /// A JSON object as a PHP array, keeping each key's first position.
+    /// A JSON object, keeping each key's first position.
     fn json_object(parser: &mut Self) -> Option<PhpArray> {
-        let mut array = PhpArray::default();
+        let mut array = PhpArray::object(Vec::new());
         // Each key's position, so a large object parses in linear time.
         let mut positions: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
         parser.space();
@@ -548,7 +570,7 @@ pub(super) fn request_body(bytes: &[u8]) -> PhpArray {
     let mut body = match decoded {
         Php::Array(array) => array,
         Php::Null => PhpArray::default(),
-        scalar => PhpArray(vec![(Key::Int(0), scalar)]),
+        scalar => PhpArray::list([scalar]),
     };
     body.0.iter_mut().for_each(|(_, value)| value.normalize());
     body
@@ -578,103 +600,6 @@ pub(super) fn numeric(text: &str) -> Option<f64> {
     trimmed.parse::<f64>().ok()
 }
 
-/// A numeric string as PHP's `is_numeric_string_ex` reads it: an integer
-/// that fits, or a double, with `oflow` set (+1 or -1) for an integer-syntax
-/// string beyond the 64-bit range.
-#[derive(Clone, Copy)]
-enum NumericString {
-    Long(i64),
-    Double { value: f64, oflow: i8 },
-}
-
-fn numeric_string(text: &str) -> Option<NumericString> {
-    let value = numeric(text)?;
-    let trimmed = text.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    let integer_syntax = !trimmed.contains(['.', 'e', 'E']);
-    if integer_syntax {
-        if let Ok(whole) = trimmed.parse::<i64>() {
-            return Some(NumericString::Long(whole));
-        }
-        return Some(NumericString::Double { value, oflow: if trimmed.starts_with('-') { -1 } else { 1 } });
-    }
-    Some(NumericString::Double { value, oflow: 0 })
-}
-
-/// PHP 8's `zendi_smart_str_equals`: numeric strings compare as numbers,
-/// except that two integers overflowing to the same side, or two equal
-/// infinities, compare as text; any other pair compares as text.
-fn smart_str_equals(left: &str, right: &str) -> bool {
-    let (Some(a), Some(b)) = (numeric_string(left), numeric_string(right)) else {
-        return left == right;
-    };
-    match (a, b) {
-        (NumericString::Long(a), NumericString::Long(b)) => a == b,
-        (NumericString::Double { value: a, oflow: oa }, NumericString::Double { value: b, oflow: ob }) => {
-            if (oa != 0 && oa == ob && a - b == 0.0) || (a == b && !a.is_finite()) {
-                left == right
-            } else {
-                a == b
-            }
-        }
-        (NumericString::Long(whole), NumericString::Double { value, oflow })
-        | (NumericString::Double { value, oflow }, NumericString::Long(whole)) => oflow == 0 && whole as f64 == value,
-    }
-}
-
-/// PHP 8's `==` between two decoded JSON values, as `in_array` uses it by
-/// default: a boolean compares by truthiness, null equals the empty and the
-/// zero values, an integer against a numeric string compares as integers
-/// when the string is one, numeric strings compare as `smart_str_equals`
-/// does, other strings compare exactly, and arrays compare key by key.
-pub(crate) fn loose_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    fn truthy(value: &Value) -> bool {
-        match value {
-            Value::Null => false,
-            Value::Bool(flag) => *flag,
-            Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
-            Value::String(text) => !text.is_empty() && text != "0",
-            Value::Array(items) => !items.is_empty(),
-            Value::Object(fields) => !fields.is_empty(),
-        }
-    }
-    fn entries(value: &Value) -> Option<Vec<(String, &Value)>> {
-        match value {
-            Value::Array(items) => Some(items.iter().enumerate().map(|(index, item)| (index.to_string(), item)).collect()),
-            Value::Object(fields) => Some(fields.iter().map(|(key, item)| (key.clone(), item)).collect()),
-            _ => None,
-        }
-    }
-    match (left, right) {
-        (Value::Bool(flag), other) | (other, Value::Bool(flag)) => *flag == truthy(other),
-        (Value::Null, other) | (other, Value::Null) => !truthy(other) && !matches!(other, Value::String(text) if text == "0"),
-        (Value::Number(a), Value::Number(b)) => match (a.as_i64(), b.as_i64()) {
-            (Some(a), Some(b)) => a == b,
-            _ => a.as_f64() == b.as_f64(),
-        },
-        // `compare_longs_to_string` and `compare_doubles_to_string`.
-        (Value::Number(number), Value::String(text)) | (Value::String(text), Value::Number(number)) => {
-            match (number.as_i64(), numeric_string(text)) {
-                (Some(whole), Some(NumericString::Long(other))) => whole == other,
-                (Some(whole), Some(NumericString::Double { value, .. })) => whole as f64 == value,
-                (None, Some(NumericString::Long(other))) => number.as_f64() == Some(other as f64),
-                (None, Some(NumericString::Double { value, .. })) => number.as_f64() == Some(value),
-                (_, None) => match number.as_i64() {
-                    Some(whole) => whole.to_string() == *text,
-                    None => float(number.as_f64().unwrap_or_default(), false) == *text,
-                },
-            }
-        }
-        (Value::String(a), Value::String(b)) => smart_str_equals(a, b),
-        (Value::Array(_) | Value::Object(_), Value::Array(_) | Value::Object(_)) => {
-            let (a, b) = (entries(left).unwrap_or_default(), entries(right).unwrap_or_default());
-            a.len() == b.len()
-                && a.iter().all(|(key, item)| b.iter().any(|(other, value)| other == key && loose_eq(item, value)))
-        }
-        _ => false,
-    }
-}
-
 /// PHP's `(int)` cast of a numeric string.
 pub(super) fn int_cast(text: &str) -> Option<i64> {
     let value = numeric(text)?;
@@ -699,28 +624,6 @@ pub(super) fn int_cast(text: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn loose_eq_follows_php_8() {
-        use serde_json::json;
-        for (a, b, equal) in [
-            (json!(true), json!("workflow"), true), (json!(true), json!(""), false), (json!(false), json!("0"), true),
-            (json!(null), json!(""), true), (json!(null), json!(0), true), (json!(null), json!("0"), false), (json!(null), json!([]), true),
-            (json!(1), json!("1"), true), (json!(1), json!("01"), true), (json!(1), json!("1e0"), true), (json!(0), json!("a"), false),
-            (json!("1"), json!("01"), true), (json!("abc"), json!("ABC"), false), (json!("1e3"), json!("1000"), true),
-            (json!(1.5), json!(1.5), true), (json!(1), json!(1.0), true),
-            (json!([1, 2]), json!(["1", "2"]), true), (json!([1, 2]), json!([2, 1]), false), (json!({"a": 1}), json!({"a": "1"}), true),
-            (json!("workflow"), json!("update_validation"), false), (json!([]), json!(0), false),
-            (json!("9007199254740992"), json!("9007199254740993"), false), (json!(9007199254740992_i64), json!("9007199254740993"), false),
-            (json!("9223372036854775808"), json!("9223372036854775809"), false),
-            (json!("18446744073709551615"), json!("18446744073709551616"), false), (json!("1e9999"), json!("2e9999"), false),
-            (json!("9007199254740992e0"), json!("9007199254740993e0"), true), (json!("9223372036854775808"), json!("9223372036854775808"), true),
-            (json!("10"), json!("1e1"), true), (json!(" 1"), json!("1"), true),
-        ] {
-            assert_eq!(loose_eq(&a, &b), equal, "{a} == {b}");
-            assert_eq!(loose_eq(&b, &a), equal, "{b} == {a}");
-        }
-    }
-
     use super::*;
 
     fn decode(text: &str) -> Php {
@@ -737,7 +640,7 @@ mod tests {
         assert!(matches!(array.get("b"), Some(Php::Int(3))));
         assert!(matches!(array.get("big"), Some(Php::Float(_))));
         assert!(decode("[1,2]").array().unwrap().is_list());
-        assert!(decode(r#"{"0":1,"1":2}"#).array().unwrap().is_list());
+        assert!(!decode(r#"{"0":1,"1":2}"#).array().unwrap().is_list());
         assert!(!decode(r#"{"1":1,"0":2}"#).array().unwrap().is_list());
     }
 
@@ -748,11 +651,12 @@ mod tests {
         // (canonicalization sorts them).
         let value = decode(r#"{"k":"λ/é","f":1.0,"e":1e25,"o":{},"n":["a","b"],"big":18446744073709551615}"#);
         assert_eq!(value.encode(CANONICAL),
-            r#"{"k":"\u03bb/\u00e9","f":1.0,"e":1.0e+25,"o":[],"n":["a","b"],"big":1.8446744073709552e+19}"#);
+            r#"{"k":"\u03bb/\u00e9","f":1.0,"e":1.0e+25,"o":{},"n":["a","b"],"big":1.8446744073709552e+19}"#);
         assert_eq!(value.canonical().encode(CANONICAL),
-            r#"{"big":1.8446744073709552e+19,"e":1.0e+25,"f":1.0,"k":"\u03bb/\u00e9","n":["a","b"],"o":[]}"#);
-        // Sorted keys 0..n-1 encode as a list; string order puts "10" first.
-        assert_eq!(decode(r#"{"1":"a","0":"b"}"#).canonical().encode(CANONICAL), r#"["b","a"]"#);
+            r#"{"big":1.8446744073709552e+19,"e":1.0e+25,"f":1.0,"k":"\u03bb/\u00e9","n":["a","b"],"o":{}}"#);
+        assert_eq!(decode(r#"{"1":"a","0":"b"}"#).canonical().encode(CANONICAL), r#"{"0":"b","1":"a"}"#);
+        assert_eq!(decode(r#"{"1":"a","0":"b","o":{}}"#).canonical_until_3_76().encode(CANONICAL), r#"{"0":"b","1":"a","o":[]}"#);
+        assert_eq!(decode(r#"{"m":{"1":"a","0":"b"}}"#).canonical_until_3_76().encode(CANONICAL), r#"{"m":["b","a"]}"#);
         assert_eq!(decode(r#"{"x":{"2":1,"10":2}}"#).canonical().encode(CANONICAL), r#"{"x":{"10":2,"2":1}}"#);
         // Published PHP printed "a\/b\u0001\u2028\ud83d\ude00" for this value.
         assert_eq!(decode(r#""a/b\u0001\u2028\ud83d\ude00""#).encode(Flags::default()), r#""a\/b\u0001\u2028\ud83d\ude00""#);
@@ -793,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzz_php_json_decode_canonical_and_loose_eq_never_panic() {
+    fn fuzz_php_json_decode_and_canonical_never_panic() {
         struct Rng(u64);
         impl Rng {
             fn next(&mut self) -> u64 {
@@ -830,33 +734,6 @@ mod tests {
             let _ = request_body(raw.as_bytes());
             let _ = numeric(&raw);
             let _ = int_cast(&raw);
-        }
-        let samples = [
-            serde_json::json!(null),
-            serde_json::json!(true),
-            serde_json::json!(false),
-            serde_json::json!(0),
-            serde_json::json!(1),
-            serde_json::json!(-1),
-            serde_json::json!(1.0),
-            serde_json::json!(1.5),
-            serde_json::json!(""),
-            serde_json::json!("0"),
-            serde_json::json!("1"),
-            serde_json::json!("01"),
-            serde_json::json!("1e0"),
-            serde_json::json!(" 1 "),
-            serde_json::json!("€"),
-            serde_json::json!("9007199254740993"),
-            serde_json::json!(9_007_199_254_740_993_i64),
-            serde_json::json!([]),
-            serde_json::json!([1, "2"]),
-            serde_json::json!({"0": "1", "1": 2}),
-        ];
-        for a in &samples {
-            for b in &samples {
-                assert_eq!(loose_eq(a, b), loose_eq(b, a), "loose_eq asymmetry: {a} vs {b}");
-            }
         }
     }
 }

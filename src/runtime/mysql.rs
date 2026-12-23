@@ -1,6 +1,6 @@
 //! MySQL/MariaDB initialization and ownership checks for the native runtime.
 //! DDL implicitly commits: only unchanged native initialization can resume.
-use super::{Result, refuse, schema_upgrade::{DEVELOPMENT_ENGINE, Marker, Previous, UPGRADING_ENGINE, VERSION}};
+use super::{Result, refuse, schema_upgrade::{Catalog, DEVELOPMENT_ENGINE, Marker, Part, Previous, UPGRADING_ENGINE, VERSION, compare}};
 use axum::http::StatusCode;
 use sqlx::{
     AssertSqlSafe, Connection, Executor, MySqlConnection, MySqlPool, Row, SqlSafeStr,
@@ -10,19 +10,10 @@ use sqlx::{
 use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 
 /// Each table's name and its `SHOW CREATE TABLE` text.
-type Catalog = BTreeMap<String, String>;
+type Tables = BTreeMap<String, String>;
 const MARKER_TABLE: &str = "dw_server_schema";
 pub const MARKER_SQL: &str = "CREATE TABLE dw_server_schema (engine VARCHAR(64) NOT NULL PRIMARY KEY,version BIGINT NOT NULL,bootstrap_checksum VARBINARY(48) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 pub const LEDGER_SQL: &str ="CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY,description TEXT NOT NULL,installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,success BOOLEAN NOT NULL,checksum BLOB NOT NULL,execution_time BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
-
-/// What Server 3.59.0 to 3.75.1 kept to speed up large groups of children: a
-/// table, a view and a function that described the triggers, and three
-/// triggers on each of these tables (#2129).
-const CHILD_SUMMARY_TABLE: &str = "dw_child_summary_checkpoints";
-const CHILD_SUMMARY_PREFIX: &str = "dw_child_summary_";
-/// The name of both the view and the function.
-const CHILD_SUMMARY_CATALOG: &str = "dw_child_summary_catalog";
-const CHILD_SUMMARY_WATCHED: [&str; 9] = ["history", "wait", "call", "link", "task", "failure", "signal", "current", "summary"];
 
 #[derive(Clone, Copy)]
 pub(super) enum Flavor {
@@ -69,41 +60,31 @@ impl Flavor {
     }
     /// The tables of the complete schema. Its statements are what the
     /// database prints for them.
-    fn expected(self) -> Catalog {
+    fn tables(self) -> Tables {
         self.migration().sql.as_ref().split("CREATE TABLE IF NOT EXISTS `").skip(1).map(|statement| {
             let name = statement.split('`').next().unwrap_or_default();
             let end = statement.rfind(';').unwrap_or(statement.len());
-            (name.to_owned(), canonical(&format!("CREATE TABLE `{}", &statement[..end])))
+            (name.to_owned(), format!("CREATE TABLE `{}", &statement[..end]))
         }).collect()
     }
-    /// The schema of Server 3.59.0 to 3.75.1.
+    /// The schema of Server 3.76.0.
     fn previous(self) -> &'static Previous {
         match self {
             Self::MySql => &Previous {
-                version: 33,
-                checksum: "8cf9d50b4a1cf222020d80ec4af5fd207c4ada98e9b4d5051799773096ac388222ab6f1f5dae97f07567670c25ec28a3",
+                version: 34,
+                checksum: "53f21026e3d4601401bebfc07b0ec4dd473b0b7260c9b4ed5d9732789062578e7c20a32a137a621014114586c558528e",
             },
             Self::MariaDb => &Previous {
-                version: 32,
-                checksum: "1c921dd8ff67c9c068d2dcb7c98471f05e6d9f88b5416d267680334c1bf56555a8f9853ab8f45c99e44e03103db7bf89",
+                version: 34,
+                checksum: "6a0fa0b880f6ced68aba95f708edb8c4f9e5c77c14bef52c648cccab347eaf22866c64b1fee8a84f747f18c820c4d7e5",
             },
         }
     }
-    /// The tables of the previous schema. An upgrade checks them before its
-    /// first change, because no change can be taken back here.
-    fn previous_catalog(self) -> Result<Catalog> {
-        let rows: Vec<(String, String)> = serde_json::from_str(match self {
-            Self::MySql => include_str!("../../migrations/mysql/0033_catalog.json"),
-            Self::MariaDb => include_str!("../../migrations/mariadb/0032_catalog.json"),
-        })?;
-        Ok(rows.into_iter().map(|(name, ddl)| (name, canonical(&ddl))).collect())
-    }
 }
 
-/// The database user lacks a right on triggers, routines, views or tables.
-/// 1419: binary logging without SUPER or trusted function creators.
+/// The database user lacks a right on the table.
 fn missing_right(error: &sqlx::Error) -> bool {
-    database_error(error).is_some_and(|number| matches!(number, 1044 | 1142 | 1227 | 1370 | 1419))
+    database_error(error).is_some_and(|number| matches!(number, 1044 | 1142))
 }
 
 fn database_error(error: &sqlx::Error) -> Option<u16> {
@@ -123,20 +104,10 @@ pub(super) async fn configure(connection: &mut MySqlConnection) -> Result<()> {
     Ok(())
 }
 
-fn table_sql(prefix: &str, table: &str, suffix: &str) -> Result<AssertSqlSafe<String>> {
-    if table.is_empty()
-        || !table
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-    {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            "native_schema_catalog_mismatch",
-        ));
-    }
-    // Only database-owned ASCII identifiers are interpolated, quoted. All
+fn table_sql(prefix: &str, table: &str, suffix: &str) -> AssertSqlSafe<String> {
+    // Only names of this Server's own tables are interpolated, quoted. All
     // request data in the execution runtime continues to use bound parameters.
-    Ok(AssertSqlSafe(format!("{prefix}`{table}`{suffix}")))
+    AssertSqlSafe(format!("{prefix}`{table}`{suffix}"))
 }
 
 /// `CHARACTER SET x COLLATE x_…` and `COLLATE x_…` define the same column,
@@ -171,95 +142,63 @@ pub(super) fn canonical(sql: &str) -> String {
     result
 }
 
-pub fn definition(sql: String) -> String {
-    let Some(footer) = sql.rfind(") ENGINE=") else {
-        return sql;
-    };
-    let Some(relative) = sql[footer..].find(" AUTO_INCREMENT=") else {
-        return sql;
-    };
-    let start = footer + relative;
-    if sql[footer..]
-        .find(" COMMENT=")
-        .is_some_and(|comment| footer + comment < start)
-    {
-        return sql;
+/// What `SHOW CREATE TABLE` prints, line by line: the columns, constraints and
+/// indexes, and of the options at the end only those that decide how the table
+/// works.
+fn parts(tables: &Tables) -> Catalog {
+    let mut parts = Catalog::new();
+    for (table, ddl) in tables {
+        for line in canonical(ddl).lines().skip(1) {
+            let line = line.trim().trim_end_matches(',');
+            let text = match line.strip_prefix(") ") {
+                Some(options) => options.split(" COMMENT=").next().unwrap_or_default().split(' ')
+                    .filter(|option| ["ENGINE=", "CHARSET=", "COLLATE="].iter().any(|name| option.starts_with(name)))
+                    .collect::<Vec<_>>().join(" "),
+                None => line.to_owned(),
+            };
+            let index = ["KEY ", "UNIQUE KEY ", "FULLTEXT KEY ", "SPATIAL KEY "].iter().any(|word| text.starts_with(word));
+            parts.insert(Part { name: format!("{table}: {text}"), definition: String::new(), closed: !index });
+        }
     }
-    let mut end = start + " AUTO_INCREMENT=".len();
-    while sql.as_bytes().get(end).is_some_and(u8::is_ascii_digit) {
-        end += 1;
-    }
-    format!("{}{}", &sql[..start], &sql[end..])
+    parts
 }
 
-async fn table_names(connection: &mut MySqlConnection) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME")
-        .fetch_all(connection).await?)
+/// The names in the database that this Server needs for itself.
+async fn taken(connection: &mut MySqlConnection, flavor: Flavor) -> Result<Vec<String>> {
+    let own = flavor.tables();
+    let names: Vec<String> = sqlx::query_scalar("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME")
+        .fetch_all(connection).await?;
+    Ok(names.into_iter().filter(|name| own.contains_key(name)).collect())
 }
 
-/// The names of all views, routines, events and triggers that the user may
-/// see. This Server has none of its own.
-async fn stored_code(connection: &mut MySqlConnection) -> Result<Vec<String>> {
-    // A trigger always lives in its table's schema. MariaDB looks up only
-    // EVENT_OBJECT_SCHEMA; filtering on TRIGGER_SCHEMA read every database's
-    // tables and waited behind other databases' DDL (Server #1204).
-    let mut names = Vec::new();
-    for sql in [
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE<>'BASE TABLE'",
-        "SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()",
-        "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE()",
-        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()",
-    ] {
-        names.extend(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut *connection).await?);
-    }
-    names.sort();
-    Ok(names)
-}
-
-/// The stored code that must not be in a current database: all but what
-/// [`remove`] may have left.
-async fn foreign_code(connection: &mut MySqlConnection) -> Result<Vec<String>> {
-    Ok(stored_code(connection).await?.into_iter().filter(|name| name != CHILD_SUMMARY_CATALOG).collect())
-}
-
-async fn catalog(connection: &mut MySqlConnection) -> Result<Catalog> {
-    let mut result = Catalog::new();
-    for name in table_names(connection).await? {
-        let row = sqlx::query(table_sql("SHOW CREATE TABLE ", &name, "")?)
-            .fetch_one(&mut *connection)
-            .await?;
-        result.insert(name, canonical(&definition(row.try_get(1)?)));
+/// The Server's tables as they are.
+async fn tables(connection: &mut MySqlConnection, flavor: Flavor) -> Result<Tables> {
+    let mut result = Tables::new();
+    for name in taken(connection, flavor).await? {
+        let row = sqlx::query(table_sql("SHOW CREATE TABLE ", &name, "")).fetch_one(&mut *connection).await?;
+        result.insert(name, row.try_get(1)?);
     }
     Ok(result)
 }
 
-fn mismatch() -> super::RuntimeError {
-    refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch")
+async fn verify_tables(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    compare(&parts(&flavor.tables()), &parts(&tables(connection, flavor).await?))
 }
 
-/// Whether the database has no table, view or stored code at all.
-async fn empty(connection: &mut MySqlConnection) -> Result<bool> {
-    Ok(table_names(connection).await?.is_empty() && stored_code(connection).await?.is_empty())
-}
-
-/// Whether the database has the marker of this Server. Anything else that
-/// isn't empty is refused.
-async fn marked(connection: &mut MySqlConnection) -> Result<bool> {
-    let tables = table_names(connection).await?;
-    if tables.iter().any(|name| name == MARKER_TABLE) {
-        return Ok(true);
+/// Whether the database has the marker of this Server. Without one, a name that
+/// the Server needs is refused if it is taken.
+async fn marked(connection: &mut MySqlConnection, flavor: Flavor) -> Result<bool> {
+    let taken = taken(connection, flavor).await?;
+    match taken.iter().any(|name| name == MARKER_TABLE) {
+        false if !taken.is_empty() => Err(super::schema_upgrade::unowned(&taken)),
+        marked => Ok(marked),
     }
-    if tables.is_empty() && stored_code(connection).await?.is_empty() {
-        return Ok(false);
-    }
-    Err(super::schema_upgrade::not_ours(tables.iter().any(|name| name == "workflow_runs")))
 }
 
-async fn initialized(connection: &mut MySqlConnection) -> Result<()> {
-    match marked(connection).await? {
+async fn initialized(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
+    match marked(connection, flavor).await? {
         true => Ok(()),
-        false => Err(refuse(StatusCode::CONFLICT, "native_schema_not_initialized")),
+        false => Err(super::schema_upgrade::unowned(&[])),
     }
 }
 
@@ -291,20 +230,13 @@ async fn history(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()>
 
 pub(super) async fn verify_history(connection: &mut MySqlConnection) -> Result<()> {
     let flavor = Flavor::detect(connection).await?;
-    history(connection, flavor).await?;
-    match foreign_code(connection).await?.is_empty() {
-        true => Ok(()),
-        false => Err(mismatch()),
-    }
+    history(connection, flavor).await
 }
 
 pub(super) async fn verify(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
-    initialized(connection).await?;
+    initialized(connection, flavor).await?;
     history(connection, flavor).await?;
-    if !foreign_code(connection).await?.is_empty() || catalog(connection).await? != flavor.expected() {
-        return Err(mismatch());
-    }
-    Ok(())
+    verify_tables(connection, flavor).await
 }
 
 /// Checks an interrupted first start: every table is one of this Server's and
@@ -313,13 +245,12 @@ async fn verify_initializing(
     connection: &mut MySqlConnection,
     flavor: Flavor,
 ) -> Result<Option<bool>> {
-    let actual = catalog(connection).await?;
-    let expected = flavor.expected();
+    let actual = tables(connection, flavor).await?;
+    let mut expected = flavor.tables();
+    expected.retain(|name, _| actual.contains_key(name));
     // A partial bootstrap may contain only exact compiled relations. Never
     // repair a changed table/index/default, adopt rows, or erase unknown history.
-    if !stored_code(connection).await?.is_empty() || actual.iter().any(|(name, ddl)| expected.get(name) != Some(ddl)) {
-        return Err(mismatch());
-    }
+    compare(&parts(&expected), &parts(&actual))?;
     if !matches!(markers(connection).await?.as_slice(), [(_, version, checksum)] if *version == VERSION && checksum == flavor.checksum()) {
         return Err(refuse(StatusCode::CONFLICT, "unsupported_rust_schema"));
     }
@@ -336,7 +267,7 @@ async fn verify_initializing(
             "SELECT EXISTS(SELECT 1 FROM ",
             name,
             " LIMIT 1)",
-        )?)
+        ))
         .fetch_one(&mut *connection)
         .await?;
         if occupied {
@@ -350,81 +281,50 @@ async fn verify_initializing(
 }
 
 async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
-    if !marked(connection).await? {
+    if !marked(connection, flavor).await? {
         return Ok(());
     }
     let markers = markers(connection).await?;
     match markers.as_slice() {
         // Another node is between creating the marker table and recording its
         // marker (DDL commits on its own). Its bootstrap lock decides the rest.
-        [] if table_names(connection).await? == [MARKER_TABLE] => Ok(()),
+        [] if taken(connection, flavor).await? == [MARKER_TABLE] => Ok(()),
         [(engine, ..)] if engine == "rust-initializing" => verify_initializing(connection, flavor).await.map(|_| ()),
         _ => verify(connection, flavor).await,
     }
 }
 
-/// Server #2109: a run that no worker could replay is tried again by itself
-/// now. Of the runs that are blocked, one task each becomes an open one: one
-/// that runs the workflow, before an update's.
-const OPEN_BLOCKED_TASKS: &str = "UPDATE workflow_tasks SET status='ready',blocked_since=COALESCE(updated_at,leased_at,created_at),
-    available_at=UTC_TIMESTAMP(6)+INTERVAL 1 MINUTE,ready_origin_at=UTC_TIMESTAMP(6),
-    leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_available_at=NULL
-WHERE id IN (
-    SELECT id FROM (
-        SELECT t.id AS id,ROW_NUMBER() OVER (PARTITION BY t.workflow_run_id ORDER BY CASE WHEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.workflow_update_id')),'null') IS NULL THEN 0 ELSE 1 END,t.available_at,t.created_at,t.id) AS place
-        FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id
-        WHERE t.task_type='workflow' AND t.status='failed' AND JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.replay_blocked'))='true' AND r.status IN ('pending','running','waiting')
-            AND NOT EXISTS (SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status IN ('ready','leased') AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(o.payload,'$.workflow_update_id')),'null') IS NULL)
-    ) blocked WHERE place=1
-)";
+/// The indexes that 3.76.0 had although another index of the table begins with
+/// the same columns (Server #2167): the table, the index and its columns.
+const SUPERFLUOUS_INDEXES: &str = include_str!("../../migrations/mysql/0035_superfluous_indexes.txt");
 
-const BLOCKED_SINCE: &str = "`blocked_since`";
-
-/// The indexes that no query needs (Server #2118), by table. Each change of a
-/// summary or a task had to write them.
-const UNUSED_INDEXES: [(&str, &[&str]); 2] = [
-    ("workflow_run_summaries", &[
-        "wfrs_decl_contract_source_idx", "wfrs_decl_entry_mode_idx", "wfrs_namespace_sort_idx",
-        "workflow_run_summaries_archive_command_id_index", "workflow_run_summaries_archived_at_index",
-        "workflow_run_summaries_business_key_index", "workflow_run_summaries_is_current_run_index",
-        "workflow_run_summaries_namespace_index", "workflow_run_summaries_repair_attention_index",
-        "workflow_run_summaries_repair_blocked_reason_index", "workflow_run_summaries_sort_key_index",
-        "workflow_run_summaries_sort_order_index", "workflow_run_summaries_status_bucket_index",
-        "workflow_run_summaries_status_bucket_started_at_index",
-    ]),
-    ("workflow_tasks", &[
-        "workflow_tasks_dispatch_order_index", "workflow_tasks_prom_metrics_queue_idx",
-        "workflow_tasks_sticky_claimed_at_index", "workflow_tasks_sticky_replay_mode_index",
-        "workflow_tasks_sticky_until_index", "workflow_tasks_sticky_worker_id_index",
-        "workflow_tasks_workflow_run_id_index",
-    ]),
-];
-
-/// The statements that change the schema, each with the errors for a change
-/// that is already made. They remove [`CHILD_SUMMARY_TABLE`] and its triggers,
-/// the table after them: a trigger without it would make every write to the
-/// trigger's table fail.
-fn changes() -> Vec<(String, &'static [u16])> {
-    let mut statements = Vec::new();
-    // 3.75.1 and older replaced a trigger by way of a second one, `_repair`.
-    for suffix in ["", "_repair"] {
-        for table in CHILD_SUMMARY_WATCHED {
-            for event in ["insert", "update", "delete"] {
-                statements.push((format!("DROP TRIGGER {CHILD_SUMMARY_PREFIX}{table}_{event}{suffix}"), &[1360][..]));
-            }
+fn superfluous_indexes() -> BTreeMap<&'static str, Vec<(&'static str, &'static str)>> {
+    let mut tables = BTreeMap::<_, Vec<_>>::new();
+    for line in SUPERFLUOUS_INDEXES.lines() {
+        let mut words = line.splitn(3, ' ');
+        if let (Some(table), Some(index), Some(columns)) = (words.next(), words.next(), words.next()) {
+            tables.entry(table).or_default().push((index, columns));
         }
     }
-    statements.push((format!("DROP TABLE IF EXISTS {CHILD_SUMMARY_TABLE}"), &[]));
-    // An interruption leaves each statement's table as it was or as it has to
-    // be after it.
-    for (table, indexes) in UNUSED_INDEXES {
-        let parts: Vec<String> = indexes.iter().map(|index| format!("DROP INDEX {index}")).collect();
-        statements.push((format!("ALTER TABLE {table} {}", parts.join(",")), &[1091]));
-    }
-    // On its own, because MySQL and MariaDB then change only the table's
-    // description. Together with the indexes, they copy the whole table.
-    statements.push((format!("ALTER TABLE workflow_tasks ADD COLUMN {BLOCKED_SINCE} datetime(6) DEFAULT NULL"), &[1060]));
-    statements
+    tables
+}
+
+/// Tables of the PHP Server that 3.76.0 still had and nothing used (#2103).
+const UNUSED_TABLES: [&str; 2] = ["jobs", "failed_jobs"];
+
+/// Records of offered workflow tasks. Accepted tasks are leases in `workflow_tasks`.
+const DELETE_OFFERS: &str = "DELETE FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-%'";
+
+/// Error 1091: the index isn't there. A table loses all of its indexes or none.
+const NO_SUCH_INDEX: u16 = 1091;
+
+/// The statements of the upgrade. The first one needs the right to change tables.
+fn changes() -> Vec<String> {
+    let tables = std::iter::once(format!("DROP TABLE IF EXISTS {}", UNUSED_TABLES.join(",")));
+    tables.chain(superfluous_indexes().into_iter().map(|(table, indexes)| {
+        let parts: Vec<String> = indexes.iter().map(|(index, _)| format!("DROP INDEX {index}")).collect();
+        format!("ALTER TABLE {table} {}", parts.join(","))
+    })).chain([DELETE_OFFERS.to_owned()]).collect()
 }
 
 /// Moves the marker from one state of the previous schema to another.
@@ -448,34 +348,16 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     }
     previous.recorded(&[(previous.version, true, markers[0].2.clone())])?;
     previous.recorded(&applied(connection).await?)?;
-    let mut expected = flavor.previous_catalog()?;
-    let actual = catalog(connection).await?;
-    if resumed && !actual.contains_key(CHILD_SUMMARY_TABLE) {
-        expected.remove(CHILD_SUMMARY_TABLE);
-        let changed = flavor.expected();
-        for (table, _) in UNUSED_INDEXES {
-            // The column comes after the indexes, so it can still be missing.
-            let without_column = |ddl: &String| ddl.lines().filter(|line| !line.contains(BLOCKED_SINCE)).collect::<Vec<_>>().join("\n");
-            if let (Some(found), Some(new)) = (actual.get(table), changed.get(table))
-                && (found == new || *found == without_column(new))
-            {
-                expected.insert(table.to_owned(), found.clone());
-            }
-        }
-    }
-    if actual != expected || stored_code(connection).await?.iter().any(|name| !name.starts_with(CHILD_SUMMARY_PREFIX)) {
-        return Err(mismatch());
-    }
+    verify_tables(connection, flavor).await?;
     Ok(resumed)
 }
 
-/// Makes [`changes`], and removes the stored code that this schema no longer
-/// has.
+/// Makes [`changes`].
 async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
-    for (statement, done) in changes() {
+    for statement in changes() {
         match connection.execute(AssertSqlSafe(statement)).await {
             Ok(_) => changed = true,
-            Err(error) if database_error(&error).is_some_and(|number| done.contains(&number)) => {}
+            Err(error) if database_error(&error) == Some(NO_SUCH_INDEX) => {}
             Err(error) if missing_right(&error) => {
                 // Nothing has changed yet, so the former version still runs.
                 if !changed {
@@ -484,24 +366,6 @@ async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: b
                 return Err(refuse(StatusCode::CONFLICT, "native_schema_upgrade_rights_required"));
             }
             Err(error) => return Err(error.into()),
-        }
-    }
-    // MySQL lets only an administrator drop what belongs to an administrator,
-    // for example if the Server once ran as `root`. Nothing uses these two, so
-    // they may stay. The view goes first: it reads the function.
-    if stored_code(connection).await?.iter().any(|name| name == CHILD_SUMMARY_CATALOG) {
-        for kind in ["VIEW", "FUNCTION"] {
-            match connection.execute(AssertSqlSafe(format!("DROP {kind} IF EXISTS {CHILD_SUMMARY_CATALOG}"))).await {
-                Ok(_) => {}
-                Err(error) if missing_right(&error) => {
-                    eprintln!(
-                        "This user may not remove the view and the function {CHILD_SUMMARY_CATALOG}. The Server doesn't use them, and they can stay. \
-                         An administrator can remove them with: DROP VIEW IF EXISTS {CHILD_SUMMARY_CATALOG}; DROP FUNCTION IF EXISTS {CHILD_SUMMARY_CATALOG};"
-                    );
-                    break;
-                }
-                Err(error) => return Err(error.into()),
-            }
         }
     }
     Ok(())
@@ -523,7 +387,7 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
             return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "native_initialization_busy"));
         }
         let flavor = Flavor::detect(&mut connection).await?;
-        initialized(&mut connection).await?;
+        initialized(&mut connection, flavor).await?;
         if matches!(marker_of(&markers(&mut connection).await?, flavor), Ok(Marker::Current)) {
             verify(&mut connection, flavor).await?;
             return Ok((flavor.name(), VERSION));
@@ -533,15 +397,9 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await?;
         }
         change(&mut connection, flavor, resumed).await?;
-        if catalog(&mut connection).await? != flavor.expected() {
-            return Err(mismatch());
-        }
+        verify_tables(&mut connection, flavor).await?;
         let migration = flavor.migration();
         let mut tx = connection.begin().await?;
-        sqlx::query(OPEN_BLOCKED_TASKS).execute(&mut *tx).await?;
-        // The first maintenance pass writes the summary of every open run (#2069).
-        sqlx::query("INSERT INTO dw_run_summary_outbox(run_id) SELECT id FROM workflow_runs WHERE closed_at IS NULL")
-            .execute(&mut *tx).await?;
         sqlx::query("UPDATE _sqlx_migrations SET version=?,description=?,checksum=?")
             .bind(migration.version).bind(migration.description.as_ref()).bind(migration.checksum.as_ref())
             .execute(&mut *tx).await?;
@@ -646,7 +504,7 @@ impl MySqlStorage {
             if locked!=Some(1) {return Err(refuse(StatusCode::SERVICE_UNAVAILABLE,"native_initialization_busy"));}
             let flavor=Flavor::detect(&mut connection).await?;
             preflight(&mut connection,flavor).await?;
-            if empty(&mut connection).await? {
+            if taken(&mut connection, flavor).await?.is_empty() {
                 connection.execute(MARKER_SQL).await?;
             }
             // A node killed between creating the marker table and recording its
@@ -674,7 +532,7 @@ impl MySqlStorage {
                     let elapsed=i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
                     sqlx::query("UPDATE _sqlx_migrations SET success=TRUE,execution_time=? WHERE version=? AND checksum=? AND success=FALSE").bind(elapsed).bind(VERSION).bind(flavor.checksum()).execute(&mut connection).await?;
                 }
-                if catalog(&mut connection).await?!=flavor.expected() {return Err(mismatch());}
+                verify_tables(&mut connection,flavor).await?;
                 let mut tx=connection.begin().await?;
                 sqlx::query("UPDATE dw_server_schema SET engine='rust-development' WHERE engine='rust-initializing' AND version=? AND bootstrap_checksum=?").bind(VERSION).bind(flavor.checksum()).execute(&mut *tx).await?;
                 tx.commit().await?;
@@ -795,11 +653,10 @@ mod tests {
     }
     async fn partial(connection: &mut MySqlConnection, flavor: Flavor) {
         let migration = flavor.migrator().iter().next().unwrap();
-        // This prefix ends immediately before the third PHP relation; both
-        // first relations have been acknowledged by the real database.
+        // The tables up to this one are there.
         let sql = migration.sql.as_ref();
         let end = sql
-            .find("CREATE TABLE IF NOT EXISTS `failed_jobs`")
+            .find("CREATE TABLE IF NOT EXISTS `runtime_external_payload_backup_hold`")
             .unwrap();
         connection
             .execute(AssertSqlSafe(sql[..end].to_owned()))
@@ -1459,19 +1316,20 @@ mod tests {
         let db = Database::new().await;
         assert!(MySqlStorage::check(db.options.clone()).await.is_err());
         let mut connection = db.connection().await;
-        assert!(empty(&mut connection).await.unwrap());
-        connection.execute("CREATE TABLE acknowledged_php_data (id BIGINT PRIMARY KEY AUTO_INCREMENT,payload TEXT NOT NULL) ENGINE=InnoDB").await.unwrap();
-        sqlx::query("INSERT INTO acknowledged_php_data VALUES (9007199254740993,'preserve acknowledged input')").execute(&mut connection).await.unwrap();
-        let before = catalog(&mut connection).await.unwrap();
-        let counter:Option<u64>=sqlx::query_scalar("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='acknowledged_php_data'").fetch_one(&mut connection).await.unwrap();
+        let flavor = Flavor::detect(&mut connection).await.unwrap();
+        assert!(taken(&mut connection, flavor).await.unwrap().is_empty());
+        connection.execute("CREATE TABLE workflow_schedules (id BIGINT PRIMARY KEY AUTO_INCREMENT,payload TEXT NOT NULL) ENGINE=InnoDB").await.unwrap();
+        sqlx::query("INSERT INTO workflow_schedules VALUES (9007199254740993,'preserve acknowledged input')").execute(&mut connection).await.unwrap();
+        let before = tables(&mut connection, flavor).await.unwrap();
+        let counter:Option<u64>=sqlx::query_scalar("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='workflow_schedules'").fetch_one(&mut connection).await.unwrap();
         refused(
             MySqlStorage::open(db.options.clone()).await,
-            "database_not_empty",
+            "database_table_exists",
         );
-        assert_eq!(catalog(&mut connection).await.unwrap(), before);
-        let after:Option<u64>=sqlx::query_scalar("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='acknowledged_php_data'").fetch_one(&mut connection).await.unwrap();
+        assert_eq!(tables(&mut connection, flavor).await.unwrap(), before);
+        let after:Option<u64>=sqlx::query_scalar("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='workflow_schedules'").fetch_one(&mut connection).await.unwrap();
         assert_eq!(counter, after);
-        let row: (i64, String) = sqlx::query_as("SELECT id,payload FROM acknowledged_php_data")
+        let row: (i64, String) = sqlx::query_as("SELECT id,payload FROM workflow_schedules")
             .fetch_one(&mut connection)
             .await
             .unwrap();
@@ -1614,15 +1472,15 @@ mod tests {
                 "native_schema_catalog_mismatch",
             ),
             (
+                "ALTER TABLE workflow_runs ADD COLUMN unexpected TEXT NOT NULL",
+                "native_schema_catalog_mismatch",
+            ),
+            (
+                "ALTER TABLE dw_query_cache ENGINE=MyISAM",
+                "native_schema_catalog_mismatch",
+            ),
+            (
                 "ALTER TABLE workflow_runs ALTER status SET DEFAULT 'unexpected'",
-                "native_schema_catalog_mismatch",
-            ),
-            (
-                "CREATE TABLE unexpected (id BIGINT)",
-                "native_schema_catalog_mismatch",
-            ),
-            (
-                "CREATE TRIGGER unexpected BEFORE INSERT ON workflow_runs FOR EACH ROW SET NEW.status='pending'",
                 "native_schema_catalog_mismatch",
             ),
         ] {
@@ -1631,7 +1489,8 @@ mod tests {
             storage.close().await;
             let mut connection = db.connection().await;
             connection.execute(mutation).await.unwrap();
-            let before = catalog(&mut connection).await.unwrap();
+            let flavor = Flavor::detect(&mut connection).await.unwrap();
+            let before = tables(&mut connection, flavor).await.unwrap();
             let history: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
                 "SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version",
             )
@@ -1640,7 +1499,7 @@ mod tests {
             .unwrap();
             refused(MySqlStorage::open(db.options.clone()).await, reason);
             assert_eq!(
-                catalog(&mut connection).await.unwrap(),
+                tables(&mut connection, flavor).await.unwrap(),
                 before,
                 "{mutation}"
             );
@@ -1680,9 +1539,9 @@ mod tests {
             dirty(&mut connection, flavor).await;
             partial(&mut connection, flavor).await;
             connection.execute(mutation).await.unwrap();
-            let before = catalog(&mut connection).await.unwrap();
+            let before = tables(&mut connection, flavor).await.unwrap();
             refused(MySqlStorage::open(db.options.clone()).await, reason);
-            assert_eq!(catalog(&mut connection).await.unwrap(), before);
+            assert_eq!(tables(&mut connection, flavor).await.unwrap(), before);
             let marker: String = sqlx::query_scalar("SELECT engine FROM dw_server_schema")
                 .fetch_one(&mut connection)
                 .await
@@ -1693,24 +1552,40 @@ mod tests {
         }
     }
 
+    /// Somebody's own things: a table, a view, a function, an event, and an
+    /// index and a trigger on the Server's tables.
+    const ADDED: [&str; 5] = [
+        "CREATE TABLE my_notes (id BIGINT PRIMARY KEY,`a note` TEXT)",
+        "INSERT INTO my_notes VALUES (1,'mine')",
+        "CREATE VIEW my_view AS SELECT `a note` AS note FROM my_notes",
+        "CREATE FUNCTION my_function() RETURNS INTEGER DETERMINISTIC RETURN 1",
+        "CREATE EVENT my_event ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO SELECT 1",
+    ];
+    const ADDED_TO_TABLES: [&str; 3] = [
+        "CREATE INDEX my_index ON workflow_runs (created_at)",
+        "CREATE TRIGGER my_trigger BEFORE INSERT ON workflow_runs FOR EACH ROW SET NEW.status=NEW.status",
+        "ALTER TABLE workflow_tasks STATS_PERSISTENT=1, COMMENT='busy'",
+    ];
+
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
-    async fn qualification_views_and_stored_code_cannot_look_empty() {
-        for statement in [
-            "CREATE VIEW unexpected AS SELECT 1 AS value",
-            "CREATE FUNCTION unexpected() RETURNS INTEGER DETERMINISTIC RETURN 1",
-            "CREATE EVENT unexpected ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO SELECT 1",
-            "CREATE TABLE acknowledged (id BIGINT); CREATE TRIGGER unexpected BEFORE INSERT ON acknowledged FOR EACH ROW SET NEW.id=1",
-        ] {
+    async fn qualification_what_somebody_added_does_not_stop_a_start() {
+        for previous in [false, true] {
             let db = Database::new().await;
-            let mut connection = db.connection().await;
-            connection.execute(statement).await.unwrap();
-            refused(
-                MySqlStorage::open(db.options.clone()).await,
-                "database_not_empty",
-            );
-            let marker:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='dw_server_schema')").fetch_one(&mut connection).await.unwrap();
-            assert!(!marker, "refusal created a native marker: {statement}");
+            let mut connection = if previous { previous_database(&db).await.0 } else { db.connection().await };
+            for statement in ADDED.into_iter().chain(ADDED_TO_TABLES.into_iter().filter(|_| previous)) {
+                connection.execute(statement).await.unwrap();
+            }
+            // The first start, or the upgrade.
+            MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
+            for statement in ADDED_TO_TABLES.into_iter().filter(|_| !previous) {
+                connection.execute(statement).await.unwrap();
+            }
+            MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
+            MySqlStorage::check(db.options.clone()).await.unwrap();
+            let note: String = sqlx::query_scalar("SELECT note FROM my_view").fetch_one(&mut connection).await.unwrap();
+            assert_eq!(note, "mine");
+            connection.execute("DROP INDEX my_index ON workflow_runs").await.unwrap();
             connection.close().await.unwrap();
             db.remove().await;
         }
@@ -1854,47 +1729,25 @@ mod tests {
         }
     }
 
-    /// What `removals` removes, as 3.75.1 creates it apart from the bodies.
-    fn child_summary_objects(flavor: Flavor) -> Vec<String> {
-        let tables = ["workflow_history_events", "workflow_run_waits", "workflow_child_calls", "workflow_links", "workflow_tasks",
-            "workflow_failures", "workflow_signal_records", "workflow_instances", "workflow_run_summaries"];
-        let mut statements = vec![
-            flavor.previous_catalog().unwrap()[CHILD_SUMMARY_TABLE].clone(),
-            "CREATE FUNCTION dw_child_summary_catalog() RETURNS INTEGER DETERMINISTIC RETURN 1".to_owned(),
-            "CREATE VIEW dw_child_summary_catalog AS SELECT dw_child_summary_catalog() AS catalog".to_owned(),
-        ];
-        for (name, table) in CHILD_SUMMARY_WATCHED.into_iter().zip(tables) {
-            for event in ["insert", "update", "delete"] {
-                statements.push(format!("CREATE TRIGGER dw_child_summary_{name}_{event} AFTER {event} ON {table} FOR EACH ROW
-                    UPDATE dw_child_summary_checkpoints SET generation=generation+1"));
-            }
-        }
-        statements
-    }
-
-    /// A database of the previous schema. The upgrade tests with released
-    /// images cover the real ones.
+    /// A database of the previous schema. `scripts/ci/schema_upgrade.py`
+    /// upgrades one of a released image.
     async fn previous_database(db: &Database) -> (MySqlConnection, Flavor) {
         MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         let flavor = Flavor::detect(&mut connection).await.unwrap();
-        // The tables whose columns or indexes the step changes.
-        let mut tables = flavor.previous_catalog().unwrap();
-        connection.execute("SET FOREIGN_KEY_CHECKS=0").await.unwrap();
-        for (table, _) in UNUSED_INDEXES {
-            connection.execute(AssertSqlSafe(format!("DROP TABLE {table}"))).await.unwrap();
-            connection.execute(AssertSqlSafe(tables.remove(table).unwrap())).await.unwrap();
-        }
-        connection.execute("SET FOREIGN_KEY_CHECKS=1").await.unwrap();
-        for statement in child_summary_objects(flavor) {
-            connection.execute(AssertSqlSafe(statement)).await.unwrap();
+        for (table, indexes) in superfluous_indexes() {
+            let parts: Vec<String> = indexes.iter().map(|(index, columns)| format!("ADD INDEX {index} ({columns})")).collect();
+            connection.execute(AssertSqlSafe(format!("ALTER TABLE {table} {}", parts.join(",")))).await.unwrap();
         }
         let previous = flavor.previous();
-        // Without the first one, which drops the new column.
-        for statement in super::super::schema_upgrade::BLOCKED_RUNS.iter().skip(1).map(|statement| (*statement).to_owned()).chain([
+        for statement in [
+            "CREATE TABLE jobs (id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY)".to_owned(),
+            "CREATE TABLE failed_jobs (id bigint unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY)".to_owned(),
+            "INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before')".to_owned(),
+            "INSERT INTO dw_query_cache(`key`,value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999)".to_owned(),
             format!("UPDATE dw_server_schema SET version={},bootstrap_checksum=X'{}'", previous.version, previous.checksum),
             format!("UPDATE _sqlx_migrations SET version={},checksum=X'{}'", previous.version, previous.checksum),
-        ]) {
+        ] {
             connection.execute(AssertSqlSafe(statement)).await.unwrap();
         }
         (connection, flavor)
@@ -1909,11 +1762,10 @@ mod tests {
 
     async fn upgraded(db: &Database, connection: &mut MySqlConnection) {
         MySqlStorage::check(db.options.clone()).await.unwrap();
-        // The first maintenance pass writes the summary of every open run.
-        let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox ORDER BY run_id").fetch_all(&mut *connection).await.unwrap();
-        assert_eq!(queued, ["goes-on", "open", "update"]);
-        let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
-        assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut *connection).await.unwrap(), expected);
+        let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut *connection).await.unwrap();
+        assert_eq!(kept, ["from before"]);
+        let cached: Vec<String> = sqlx::query_scalar("SELECT `key` FROM dw_query_cache").fetch_all(&mut *connection).await.unwrap();
+        assert_eq!(cached, ["kept"]);
         assert_eq!(upgrade(db.options.clone()).await.unwrap().1, VERSION, "a second run only checks");
     }
 
@@ -1921,19 +1773,13 @@ mod tests {
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
         let last = changes().len();
-        // Before the first statement, among the triggers, before and after the
-        // removed table, and after each change of a table.
-        // `last + 1` also removes the view.
-        for stop in [0, 1, 27, 28, last - 4, last - 3, last - 2, last - 1, last, last + 1] {
+        for stop in [0, 1, last - 1, last] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
-            let view = (format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), &[][..]);
-            for (statement, done) in changes().into_iter().chain([view]).take(stop) {
-                if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
-                    assert!(database_error(&error).is_some_and(|number| done.contains(&number)), "{error}");
-                }
+            for statement in changes().into_iter().take(stop) {
+                connection.execute(AssertSqlSafe(statement)).await.unwrap();
             }
             refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_incomplete");
             // Three Servers start at once: one goes on, the others wait.
@@ -1953,47 +1799,34 @@ mod tests {
     async fn qualification_schema_upgrade_refuses_before_its_first_change() {
         for (mutation, reason) in [
             ("ALTER TABLE workflow_namespaces ADD COLUMN unexpected TEXT", "native_schema_catalog_mismatch"),
-            ("CREATE VIEW unexpected AS SELECT 1 AS value", "native_schema_catalog_mismatch"),
-            ("DROP TABLE dw_child_summary_checkpoints", "native_schema_catalog_mismatch"),
             ("UPDATE _sqlx_migrations SET checksum=X'00'", "native_migration_history_mismatch"),
             ("UPDATE dw_server_schema SET bootstrap_checksum=X'00'", "native_migration_history_mismatch"),
             ("UPDATE dw_server_schema SET version=31", "native_schema_too_old"),
             ("UPDATE dw_server_schema SET version=31,engine='rust-upgrading'", "native_schema_too_old"),
             ("UPDATE dw_server_schema SET version=99", "native_schema_newer_than_binary"),
-            ("UPDATE dw_server_schema SET version=8,engine='rust-takeover:php-2.11.8'", "database_of_php_server"),
-            ("DROP TABLE dw_server_schema", "database_of_php_server"),
+            ("UPDATE dw_server_schema SET version=8,engine='rust-takeover:php-2.11.8'", "native_schema_too_old"),
+            ("DROP TABLE dw_server_schema", "native_schema_too_old"),
         ] {
             let db = Database::new().await;
-            let (mut connection, _) = previous_database(&db).await;
+            let (mut connection, flavor) = previous_database(&db).await;
             connection.execute(mutation).await.unwrap();
-            let before = (catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap());
+            let before = tables(&mut connection, flavor).await.unwrap();
             upgrade_refused(upgrade(db.options.clone()).await, reason);
-            let after = (catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap());
+            let after = tables(&mut connection, flavor).await.unwrap();
             assert_eq!(after, before, "{mutation}");
             connection.close().await.unwrap();
             db.remove().await;
         }
     }
 
-    /// The triggers, the view and the function belong to an administrator,
-    /// because the Server once ran as one. The owner of the database upgrades
-    /// it all the same: MySQL doesn't let it drop the view and the function,
-    /// and they stay. A user without the right to triggers is refused before
-    /// the first change, and the former version still runs.
+    /// A user that may not change the tables is refused before the first
+    /// change, and the former version still runs.
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_without_the_rights_changes_nothing() {
-        let tables = "SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES";
-        for (rights, code) in [(tables, true), ("ALL PRIVILEGES", true), (tables, false)] {
+        for (rights, allowed) in [("SELECT,INSERT,UPDATE,DELETE", false), ("ALL PRIVILEGES", true)] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
-            if !code {
-                // Server #2105: 3.75.0 and 3.75.1 ran without the stored code.
-                let stored = [format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), format!("DROP FUNCTION {CHILD_SUMMARY_CATALOG}")];
-                for statement in stored.into_iter().chain(changes().into_iter().take(27).map(|(statement, _)| statement)) {
-                    connection.execute(AssertSqlSafe(statement)).await.unwrap();
-                }
-            }
             let database = db.options.get_database().unwrap();
             let user = format!("dw_up_{}", ulid::Ulid::new().to_string().to_lowercase());
             let mut secret = [0_u8; 32];
@@ -2006,22 +1839,17 @@ mod tests {
             ] {
                 admin.execute(AssertSqlSafe(statement)).await.unwrap();
             }
-            let before = (catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap());
+            let before = tables(&mut connection, flavor).await.unwrap();
             let result = upgrade(db.options.clone().username(&user).password(&password)).await;
             admin.execute(AssertSqlSafe(format!("DROP USER '{user}'@'%'"))).await.unwrap();
-            let mut left = Vec::new();
-            if code && rights == tables {
+            if allowed {
+                assert_eq!(result.unwrap().1, flavor.previous().version);
+            } else {
                 upgrade_refused(result, "native_schema_upgrade_rights_required");
-                assert_eq!((catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap()), before);
+                assert_eq!(tables(&mut connection, flavor).await.unwrap(), before);
                 assert_eq!(marker_of(&markers(&mut connection).await.unwrap(), flavor).unwrap(), Marker::Previous);
                 upgrade(db.options.clone()).await.unwrap();
-            } else {
-                assert_eq!(result.unwrap().1, flavor.previous().version, "{rights}");
-                if code && matches!(flavor, Flavor::MySql) {
-                    left = vec![CHILD_SUMMARY_CATALOG; 2];
-                }
             }
-            assert_eq!(stored_code(&mut connection).await.unwrap(), left);
             upgraded(&db, &mut connection).await;
             for open in [admin, connection] {
                 open.close().await.unwrap();

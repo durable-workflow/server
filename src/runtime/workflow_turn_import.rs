@@ -338,8 +338,8 @@ impl Projection {
             });
         }
         validate_sdk_behavior_flag_activations(history, &turns)?;
-        let digest = super::history_export::turn_projection_digest(bundle);
-        if !bundle["dedupe_key"].as_str().is_some_and(|key| key.ends_with(&format!(":turns:{digest}"))) {
+        let digest = bundle["dedupe_key"].as_str().and_then(|key| key.rsplit_once(":turns:"));
+        if !digest.is_some_and(|(_, digest)| super::history_export::is_turn_projection_digest(bundle, digest)) {
             return Err(invalid("turns.dedupe_mismatch", "The deduplication key must bind the logical turns and their input references."));
         }
         if bundle["redaction"]["applied"] == true || bundle["redaction"]["paths"].as_array().is_some_and(|paths| !paths.is_empty()) {

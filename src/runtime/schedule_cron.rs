@@ -1,11 +1,7 @@
-//! Cron occurrences exactly as published PHP Server computes them.
-//!
-//! PHP Server 2.5.14 uses `dragonmantank/cron-expression` 3.6.0 through
-//! `WorkflowSchedule::nextCronOccurrence` (`getNextRunDate($after, 0, false,
-//! $timezone)`). This is a direct port of that library's search, including its
-//! field quirks, its 1,000-step limit and PHP's wall-clock rules around
-//! daylight-saving changes. The differential corpus in the tests holds PHP's
-//! own answers. Zone rules come from the bundled IANA database, so a rule that
+//! Cron occurrences, found by the search of `dragonmantank/cron-expression`
+//! 3.6.0 with its 1,000-step limit and PHP's wall-clock rules around
+//! daylight-saving changes. The corpus in the tests holds that library's
+//! answers. Zone rules come from the bundled IANA database, so a rule that
 //! changed after PHP's bundled release can give a different instant.
 use jiff::{
     Timestamp,
@@ -13,7 +9,6 @@ use jiff::{
     tz::{AmbiguousOffset, TimeZone},
 };
 use super::schedule_zones::PhpZone;
-use std::cmp::Ordering;
 
 /// Why a cron expression has no next time. Each reason matches one exception
 /// of the PHP library whose results the test fixtures record.
@@ -95,7 +90,7 @@ impl Cron {
             .find(|(alias, _)| *alias == lower)
             .map_or(expression, |(_, value)| value);
         let parts: Vec<String> = expression
-            .split(is_pcre_space)
+            .split(is_space)
             .filter(|part| !part.is_empty())
             .map(str::to_owned)
             .collect();
@@ -137,7 +132,7 @@ impl Cron {
     }
 }
 
-fn is_pcre_space(character: char) -> bool {
+fn is_space(character: char) -> bool {
     matches!(character, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
@@ -400,8 +395,7 @@ impl Field {
                     let weekday = self.convert_literals(chunks.next().unwrap_or(""));
                     let nth = chunks.next().unwrap_or("");
                     if self.basic_validate(&weekday)
-                        && php_is_numeric(nth)
-                        && (1..=5).contains(&php_int(nth))
+                        && number(nth).is_some_and(|nth| (1..=5).contains(&nth))
                     {
                         return true;
                     }
@@ -428,10 +422,10 @@ impl Field {
             let mut chunks = value.split('/');
             let range = chunks.next().unwrap_or("");
             let step = chunks.next().unwrap_or("");
-            if php_is_numeric(range) {
+            if number(range).is_some() {
                 return false;
             }
-            return self.validate(range) && php_filter_int(step).is_some_and(|step| step != 0);
+            return self.validate(range) && number(step).is_some_and(|step| step != 0);
         }
         if value.contains('-') {
             if value.matches('-').count() > 1 {
@@ -445,11 +439,13 @@ impl Field {
             }
             return self.validate(&start) && self.validate(&end);
         }
-        if !php_is_numeric(&value) || value.contains('.') {
-            return false;
-        }
         let (low, high) = self.range();
-        (low..=high).contains(&php_int(&value))
+        number(&value).is_some_and(|value| (low..=high).contains(&value))
+    }
+
+    /// A checked number, or the number of a month's or weekday's name.
+    fn number(self, value: &str) -> i64 {
+        number(&self.convert_literals(value)).unwrap_or(0)
     }
 
     /// `isSatisfiedBy($date, $value, false)`.
@@ -488,7 +484,7 @@ impl Field {
                     return Ok(date.day() == date.days_in_month());
                 }
                 if let Some(position) = value.find('W').filter(|position| *position > 0) {
-                    let target = php_int(&value[..position]);
+                    let target = self.number(&value[..position]);
                     return match nearest_weekday(date.year(), date.month(), target) {
                         Some(day) => Ok(date.day() == day),
                         None => Err(CronError::Runtime),
@@ -502,7 +498,7 @@ impl Field {
 
     fn weekday_satisfied(self, date: &Moment<'_>, value: &str) -> Result<bool> {
         if let Some(position) = value.find('L').filter(|position| *position > 0) {
-            let weekday = php_int(&self.convert_literals(&value[..position])).rem_euclid(7);
+            let weekday = self.number(&value[..position]).rem_euclid(7);
             let remaining = date.days_in_month() - date.day();
             return Ok(weekday == date.weekday() && remaining < 7);
         }
@@ -510,12 +506,9 @@ impl Field {
             let mut chunks = value.split('#');
             let weekday = chunks.next().unwrap_or("");
             let nth = chunks.next().unwrap_or("");
-            if !php_is_numeric(nth) {
-                return Err(CronError::InvalidArgument);
-            }
-            let nth = php_int(nth);
+            let nth = self.number(nth);
             let weekday = if weekday == "0" { "7" } else { weekday };
-            let weekday = php_int(&self.convert_literals(weekday));
+            let weekday = self.number(weekday);
             if !(0..=7).contains(&weekday) || !(1..=5).contains(&nth) {
                 return Err(CronError::InvalidArgument);
             }
@@ -564,11 +557,11 @@ impl Field {
         }
         if value.contains('-') {
             let (start, end) = value.split_once('-').expect("one dash");
-            let start = php_int(&self.convert_literals(start.trim()));
-            let end = php_int(&self.convert_literals(end.trim()));
+            let start = self.number(start.trim());
+            let end = self.number(end.trim());
             return Ok(current >= start && current <= end);
         }
-        Ok(value == "*" || current == php_int(value))
+        Ok(value == "*" || current == self.number(value))
     }
 
     /// `isInIncrementsOfRanges`.
@@ -580,7 +573,7 @@ impl Field {
         if step == "0" {
             return Ok(false);
         }
-        let step = php_int(step);
+        let step = self.number(step);
         let (low, high) = self.range();
         let full;
         let range = if range == "*" {
@@ -590,8 +583,8 @@ impl Field {
             range
         };
         let (start, end) = match range.split_once('-') {
-            Some((start, end)) => (php_int(start), php_int(end)),
-            None => (php_int(range), php_int(range)),
+            Some((start, end)) => (self.number(start), self.number(end)),
+            None => (self.number(range), self.number(range)),
         };
         if start < low || start > high || start > end {
             return Err(CronError::OutOfRange);
@@ -617,26 +610,26 @@ impl Field {
     fn expand(self, expression: &str, max: i64) -> Result<Vec<i64>> {
         let expression = self.convert_literals(expression);
         if !expression.contains('-') && !expression.contains('/') {
-            return Ok(vec![php_int(&expression)]);
+            return Ok(vec![self.number(&expression)]);
         }
         let (low, high) = self.range();
         let (offset, to, step) = if !expression.contains('/') {
             let (offset, to) = expression.split_once('-').expect("a range");
             (
-                php_int(&self.convert_literals(offset)),
-                php_int(&self.convert_literals(to)),
+                self.number(offset),
+                self.number(to),
                 1,
             )
         } else {
             let (range, step) = expression.split_once('/').expect("a step");
-            let step = php_int(step.trim());
+            let step = self.number(step.trim());
             let range = range.trim();
             let (offset, to) = match range.split_once('-') {
                 Some((offset, to)) => (offset, Some(to)),
                 None => (range, None),
             };
-            let offset = if offset == "*" { low } else { php_int(offset) };
-            (offset, to.map_or(max, php_int), step)
+            let offset = if offset == "*" { low } else { self.number(offset) };
+            (offset, to.map_or(max, |to| self.number(to)), step)
         };
         if step >= high {
             let count = high - low + 1;
@@ -663,13 +656,11 @@ impl Field {
                 let Some(parts) = parts else {
                     return date.shift(60);
                 };
-                let mut items: Vec<&str> = parts.split(',').collect();
-                items.sort_by(|left, right| php_compare(left, right));
                 let mut minutes = Vec::new();
-                for item in items {
+                for item in parts.split(',') {
                     minutes.extend(self.expand(item, 59)?);
                 }
-                // An empty expansion reads PHP's missing key as zero.
+                minutes.sort_unstable();
                 let target = minutes
                     .get(position(&minutes, date.minute()))
                     .copied()
@@ -687,6 +678,7 @@ impl Field {
                 for item in parts.unwrap_or("*").split(',') {
                     hours.extend(self.expand(item, 23)?);
                 }
+                hours.sort_unstable();
                 let target = hours
                     .get(position(&hours, date.hour()))
                     .copied()
@@ -727,8 +719,7 @@ impl Field {
     }
 }
 
-/// The library's next-target position in an expanded list, which assumes the
-/// list is ascending even when it is not.
+/// The next target's position in an ascending list.
 fn position(values: &[i64], current: i64) -> usize {
     if values.len() > 1 {
         for index in 0..values.len() - 1 {
@@ -771,65 +762,9 @@ fn nearest_weekday(year: i16, month: i64, target: i64) -> Option<i64> {
     None
 }
 
-/// PHP 8's `is_numeric` for the short ASCII strings cron fields contain.
-pub(crate) fn php_is_numeric(value: &str) -> bool {
-    let trimmed = value.trim_start_matches(is_pcre_space).trim_end_matches(is_pcre_space);
-    let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-    let (mantissa, exponent) = match digits.find(['e', 'E']) {
-        Some(index) => (&digits[..index], Some(&digits[index + 1..])),
-        None => (digits, None),
-    };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mantissa_ok = (!whole.is_empty() || !fraction.is_empty())
-        && whole.bytes().all(|byte| byte.is_ascii_digit())
-        && fraction.bytes().all(|byte| byte.is_ascii_digit());
-    let exponent_ok = exponent.is_none_or(|exponent| {
-        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
-        !exponent.is_empty() && exponent.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    mantissa_ok && exponent_ok
-}
-
-/// PHP 8's `(int)` cast of a string: its leading number, or zero.
-pub(crate) fn php_int(value: &str) -> i64 {
-    let trimmed = value.trim_start_matches(is_pcre_space);
-    let end = trimmed
-        .char_indices()
-        .take_while(|(index, character)| {
-            character.is_ascii_digit() || (*index == 0 && matches!(character, '+' | '-'))
-        })
-        .last()
-        .map_or(0, |(index, character)| index + character.len_utf8());
-    let integer = &trimmed[..end];
-    // A numeric string with a fraction or exponent casts through a float.
-    let rest = &trimmed[end..];
-    if (rest.starts_with('.') || rest.starts_with(['e', 'E'])) && php_is_numeric(trimmed) {
-        return trimmed.parse::<f64>().map_or(0, |number| number as i64);
-    }
-    integer.parse().unwrap_or(0)
-}
-
-/// `filter_var($value, FILTER_VALIDATE_INT)`.
-fn php_filter_int(value: &str) -> Option<i64> {
-    let value = value.trim_matches(is_pcre_space);
-    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-    if digits.is_empty()
-        || !digits.bytes().all(|byte| byte.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-    {
-        return None;
-    }
-    value.parse().ok()
-}
-
-/// PHP 8's standard comparison of two strings, as `sort()` uses it.
-pub(crate) fn php_compare(left: &str, right: &str) -> Ordering {
-    if php_is_numeric(left) && php_is_numeric(right) {
-        let left: f64 = left.trim().parse().unwrap_or(0.0);
-        let right: f64 = right.trim().parse().unwrap_or(0.0);
-        return left.partial_cmp(&right).unwrap_or(Ordering::Equal);
-    }
-    left.as_bytes().cmp(right.as_bytes())
+/// A number in a cron field: ASCII digits only.
+pub(crate) fn number(text: &str) -> Option<i64> {
+    text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.parse().ok()).flatten()
 }
 
 #[cfg(test)]
@@ -872,17 +807,18 @@ mod tests {
         );
     }
 
+    /// A number is digits alone, and a list means the same in any order.
     #[test]
-    fn php_scalar_helpers_follow_php_8() {
-        assert!(php_is_numeric("007") && php_is_numeric("+5") && php_is_numeric("1e1"));
-        assert!(!php_is_numeric("5-10") && !php_is_numeric("*") && !php_is_numeric(""));
-        assert_eq!(php_int("1e1"), 10);
-        assert_eq!(php_int("12abc"), 12);
-        assert_eq!(php_int("MON"), 0);
-        assert_eq!(php_filter_int("+2"), Some(2));
-        assert_eq!(php_filter_int("02"), None);
-        assert_eq!(php_compare("10", "5"), Ordering::Greater);
-        assert_eq!(php_compare("30", "5-10"), Ordering::Less);
+    fn fields_take_digits_and_names() {
+        for refused in ["1e1 * * * *", "+5 * * * *", "5.0 * * * *", "*/1e1 * * * *"] {
+            assert!(!Cron::is_valid(refused), "{refused}");
+        }
+        let next = |cron: &str| Cron::parse(cron).unwrap().next_after("2026-12-23T10:12:00Z".parse().unwrap(), "UTC").unwrap().to_string();
+        assert_eq!(next("30,15-20 * * * *"), "2026-12-23T10:15:00Z");
+        assert_eq!(next("15-20,30 * * * *"), "2026-12-23T10:15:00Z");
+        assert_eq!(next("0 20,11 * * *"), "2026-12-23T11:00:00Z");
+        // Wednesday the 23rd: Monday, Wednesday and Friday.
+        assert_eq!(next("0 9 * * MON-FRI/2"), "2026-12-25T09:00:00Z");
     }
 
     #[test]
@@ -931,9 +867,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let _ = php_is_numeric(&expr);
-            let _ = php_int(&expr);
-            let _ = php_compare(&expr, rng.pick(&field_tokens));
+            let _ = number(&expr);
             if let Ok(cron) = Cron::parse(&expr) {
                 let after = *rng.pick(&instants);
                 let zone = *rng.pick(&zones);
@@ -947,7 +881,6 @@ mod tests {
         }
     }
 }
-
 
 #[cfg(test)]
 mod zone_tests {
@@ -1002,12 +935,12 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(7)]
-    fn php_is_numeric_never_panics_on_any_utf8() {
+    fn number_never_panics_on_any_utf8() {
         let bytes: [u8; 5] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
         if let Ok(text) = std::str::from_utf8(&bytes[..len]) {
-            let _ = php_is_numeric(text);
+            let _ = number(text);
         }
     }
 }

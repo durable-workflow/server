@@ -96,8 +96,7 @@ pub(super) fn requested(body: &Value) -> Result<Option<&'static str>> {
 }
 
 fn refusal(message: &'static str) -> RuntimeError {
-    super::laravel_validation::failure(vec![("accept_history_encoding", vec![message])])
-        .expect("one message")
+    super::validation::invalid("accept_history_encoding", message)
 }
 
 /// `HistoryPayloadCompression::compress` on a payload with `history_events`.

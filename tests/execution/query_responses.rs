@@ -70,8 +70,8 @@ async fn query_admission_follows_php() {
     assert_eq!(historical.1["reason"], "historical_run_command_rejected");
     assert_eq!(historical.1["control_plane"]["operation"], "query");
     let invalid = request_refused(&app, "POST", "/api/workflows/contractless/query/state", json!({"input":"x"}), "input not a list").await;
-    assert_refusal(&invalid, StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", "The input field must be an array.");
-    assert_eq!(invalid.1["validation_errors"], json!({"input":["The input field must be an array."]}));
+    assert_refusal(&invalid, StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", "The input field must be a list or an object.");
+    assert_eq!(invalid.1["validation_errors"], json!({"input":["The input field must be a list or an object."]}));
     let waiting = {
         let app = app.clone();
         tokio::spawn(async move { query(&app, "/api/workflows/contractless/query/undeclared", json!({})).await })

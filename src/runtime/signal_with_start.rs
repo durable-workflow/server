@@ -106,7 +106,7 @@ impl Intake {
 }
 
 fn invalid(field: &str, message: &str) -> RuntimeError {
-    super::laravel_validation::failure_messages(vec![(field.to_owned(), vec![message.to_owned()])]).expect("one message")
+    super::validation::invalid(field, message)
 }
 
 /// The prepared halves of one intake.
@@ -404,7 +404,7 @@ where
             "signal_name":name,"command_id":command_id,"command_sequence":sequence,
             "workflow_type":DB::optional_string(command, "workflow_type")?,"command_status":DB::string(command, "status")?,
             "command_source":"control_plane","target_scope":"instance","outcome":outcome,"reason":null,"rejection_reason":null,
-            "validation_errors":[],"start_command_id":DB::string(&start, "id")?,
+            "validation_errors":{},"start_command_id":DB::string(&start, "id")?,
             "start_command_sequence":DB::optional_number(&start, "command_sequence")?,"start_outcome":start_outcome,
             "start_command_status":DB::string(&start, "status")?,"intake_mode":MODE,"intake_group_id":context["intake"]["group_id"],
             "retained":true,"intent_verified":true});

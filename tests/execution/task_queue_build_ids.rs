@@ -101,7 +101,6 @@ async fn build_ids_group_workers_and_pending_tasks_as_php_does() {
     register_worker(&app, "default", "w-v2-b", json!({"build_id":"v2","sdk_version":"1.9.0","workflow_definition_fingerprints":{"Order":"fp-b","Ship":"fp-s"}})).await;
     register_worker(&app, "default", "w-v2-c", json!({"build_id":"v2","sdk_version":"1.9.0"})).await;
     register_worker(&app, "default", "w-v3", json!({"build_id":"v3","sdk_version":"2.0.0"})).await;
-    // Fingerprints keyed by an integer-like workflow type fail PHP's string check.
     register_worker(&app, "default", "w-z0", json!({"build_id":"v0","sdk_version":"2.0.0","workflow_definition_fingerprints":{"7":"fp-7"}})).await;
     register_worker(&app, "default", "w-unv-a", json!({"sdk_version":"10"})).await;
     register_worker(&app, "default", "w-unv-b", json!({"build_id":"   ","sdk_version":"9"})).await;
@@ -144,9 +143,9 @@ async fn build_ids_group_workers_and_pending_tasks_as_php_does() {
     let expected = json!({"namespace":"default","task_queue":"test","stale_after_seconds":600,"build_ids":[
         entry(Some("v3"), "active", [1, 0, 0, 1], json!(["php"]), json!(["2.0.0"]), (0, json!([])),
             (Some(&j1), Some(&v3)), idle()),
-        entry(Some("v0"), "active", [1, 0, 0, 1], json!(["php"]), json!(["2.0.0"]), (0, json!([])),
+        entry(Some("v0"), "active", [1, 0, 0, 1], json!(["php"]), json!(["2.0.0"]), (1, json!([])),
             (Some(&j1), Some(&v0)), idle()),
-        entry(None, "active", [2, 0, 0, 2], json!(["php"]), json!([9, 10]), (0, json!([])),
+        entry(None, "active", [2, 0, 0, 2], json!(["php"]), json!(["10", "9"]), (0, json!([])),
             (Some(&j2), Some(&unversioned)), pending("pending", 1, 1, 0)),
         entry(Some("v2"), "active_with_draining", [2, 1, 0, 3], json!(["php", "python"]), json!(["1.10.0", "1.9.0"]),
             (3, json!([{"workflow_type":"Order","fingerprint_count":2}])), (Some(&j1), Some(&v2)),

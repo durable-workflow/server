@@ -94,7 +94,7 @@ pub(super) fn command_context(call: &Call) -> Value {
             "caller_workflow_run_id": call.caller_run},
     });
     if let Some(subject) = &call.principal_subject {
-        context["principal"] = json!({"subject": subject, "method": call.principal_method, "roles": array_value(&call.principal_roles),
+        context["principal"] = json!({"subject": subject, "method": call.principal_method, "roles": if call.principal_roles.is_null() { json!([]) } else { call.principal_roles.clone() },
             "tenant": call.principal_tenant});
     }
     context
@@ -207,11 +207,11 @@ fn store_result(call: &mut Call, envelope: &Value) {
     let codec = at(envelope, "codec").as_str().unwrap_or("avro").to_owned();
     if let Some(blob) = at(envelope, "blob").as_str() {
         call.output_reference = None;
-        call.metadata = merge_policy(&[&array_value(&call.metadata), &json!({"nexus_result": {"codec": codec, "blob": blob}})]);
+        call.metadata = merged(&[&call.metadata, &json!({"nexus_result": {"codec": codec, "blob": blob}})]);
     } else if let Some(storage) = at(envelope, "external_storage").as_object() {
         let mut reference = storage.clone();
         call.output_reference = reference.remove("uri").and_then(|uri| uri.as_str().map(str::to_owned));
-        call.metadata = merge_policy(&[&array_value(&call.metadata), &json!({"nexus_result": {"codec": codec, "external_reference": reference}})]);
+        call.metadata = merged(&[&call.metadata, &json!({"nexus_result": {"codec": codec, "external_reference": reference}})]);
     }
     call.payload_codec = Some(codec);
 }
@@ -267,11 +267,11 @@ fn mark_started(call: &mut Call, kind: &str, reference: String, instance: Option
 
 /// The call's metadata without its deferred handler.
 fn without_dispatch(metadata: &Value) -> Value {
-    let mut metadata = array_value(metadata);
+    let mut metadata = metadata.clone();
     if let Value::Object(fields) = &mut metadata {
         fields.remove(DISPATCH);
     }
-    if values(&metadata).is_empty() { Value::Null } else { php_document(metadata) }
+    filled(metadata)
 }
 
 /// The call's metadata with a deferred handler's `fields` merged in. The
@@ -342,7 +342,7 @@ store_methods! {
     /// The instance and the command name a signal, update or query binding
     /// names (`dispatchWorkflowSignal` and its siblings).
     fn command_target(operation: &Operation, input: &HandlerInput<'_>, names: [&str; 2]) -> (Option<String>, String) {
-        let binding = array_value(operation.document("handler_binding"));
+        let binding = operation.document("handler_binding").clone();
         let instance = binding_string(&binding, &["workflow_instance_id", "instance_id", "target_instance_id"])
             .or_else(|| input.target_instance.and_then(|instance| string_from(&json!(instance))));
         let name = binding_string(&binding, &names)
@@ -362,7 +362,7 @@ store_methods! {
     /// `dispatchWorkflowRun`: one attempt to start the target run in the
     /// target namespace, recorded on the call. Returns the handler result.
     async fn start_target(&self, tx: &mut Transaction<'_, DB>, call: &mut Call, operation: &Operation, input: &HandlerInput<'_>) -> Result<Value> {
-        let binding = array_value(operation.document("handler_binding"));
+        let binding = operation.document("handler_binding").clone();
         let (attempt, max) = (input.attempt, input.max);
         let target = operation.target().and_then(|target| string_from(&json!(target)));
         let Some(workflow_type) = binding_string(&binding, &["workflow_type", "workflow_class", "type"]).or(target) else {
@@ -383,8 +383,8 @@ store_methods! {
         // request's. `return_existing_active` links a running instance the
         // binding names instead of refusing the duplicate.
         let option = |key: &str, requested: Option<&Value>| match at(&binding, key) {
-            Value::Null => requested.filter(|value| value.is_object() || value.is_array()).cloned(),
-            value => (value.is_object() || value.is_array()).then(|| value.clone()),
+            Value::Null => requested.cloned(),
+            value => Some(object(value.clone())).filter(Value::is_object),
         };
         let labels = option("labels", input.labels);
         let memo = option("memo", input.memo);
@@ -688,7 +688,7 @@ store_methods! {
         let mut renewed = dispatch.clone();
         renewed["attempts"] = json!(attempts);
         renewed["lease_expires_at"] = micros(Some(now + chrono::Duration::seconds(lease_seconds)));
-        call.metadata = merge_policy(&[&array_value(&call.metadata), &json!({DISPATCH: renewed})]);
+        call.metadata = merged(&[&call.metadata, &json!({DISPATCH: renewed})]);
         Self::save_service_call(&mut tx, &mut call).await?;
         tx.commit().await?;
         Ok(Some(Dispatch {
@@ -836,7 +836,7 @@ store_methods! {
             let row = Self::query("SELECT status FROM workflow_service_calls WHERE id=$1").bind(call_id).fetch_optional(&self.pool).await?;
             let open = row.map(|row| DB::string(&row, "status")).transpose()?
                 .is_some_and(|status| matches!(status.as_str(), "pending" | "accepted" | "started"));
-            if !open || tokio::time::Instant::now() >= deadline {
+            if !open || tokio::time::Instant::now() >= deadline || self.stopping() {
                 return Ok(());
             }
             tokio::select! {

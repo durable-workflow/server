@@ -23,9 +23,9 @@ const FAILURE_EVENTS: [&str; 10] = [
     "UpdateCompleted",
 ];
 
-/// `nonEmptyString`: a trimmed, non-empty string, or nothing.
+/// A text as it was recorded, or nothing for a blank one.
 fn text(value: &Value) -> Option<String> {
-    value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+    value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned)
 }
 
 #[derive(Clone, Copy)]

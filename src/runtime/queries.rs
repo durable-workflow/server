@@ -215,9 +215,7 @@ pub(super) async fn decode(
 /// A query's arguments as the server reads them: a list of values, or why
 /// they are not one. Only a declared query contract reads them
 /// (`validateContractedQueryArguments`); otherwise the worker receives the
-/// arguments as given. A string-keyed map decodes to a PHP array too, of
-/// named arguments (`WorkflowQueryContract::normalizeNamedArguments`); only a
-/// scalar is not an array.
+/// arguments as given. A map holds named arguments.
 pub(super) enum QueryArguments {
     Decoded(super::query_contract::Arguments),
     Undecodable,
@@ -313,7 +311,7 @@ fn history_unavailable(workflow_id: &str, run_id: &str, name: &str, status: &str
 
 /// `validateContractedQueryArguments`: a run that declares no queries leaves
 /// the name and arguments to the worker (`None`). A declared query's
-/// arguments must decode to a PHP array; `WorkflowQueryContract` then matches
+/// arguments must decode to a list or a map; `query_contract` then matches
 /// them to the query's parameter contract, and the worker receives the
 /// normalized positional list.
 fn check_query_contract(
@@ -351,13 +349,8 @@ fn check_query_contract(
         .and_then(|contracts| contracts.iter().find(|entry| entry["name"] == name));
     match super::query_contract::validate(parameters, name, arguments.clone()) {
         Ok(normalized) => Ok(Some(normalized)),
-        Err(super::query_contract::Refusal::Invalid(errors)) => Err(refused(
+        Err(errors) => Err(refused(
             format!("Workflow query [{name}] argument validation failed."), super::query_contract::errors_json(&errors))),
-        // Published PHP fails here with an uncaught Avro `invalid_map_key`
-        // (500). Native keeps the status and says which default failed.
-        Err(super::query_contract::Refusal::UnencodableDefault(parameter)) => Err(query_refusal(
-            StatusCode::INTERNAL_SERVER_ERROR, workflow_id, run_id, name, "query_default_unencodable",
-            &format!("Workflow query [{name}] parameter [{parameter}] has a registered default with an integer key outside a list, which the Avro Value codec cannot encode."))),
     }
 }
 
@@ -1021,7 +1014,7 @@ where
         // wait (DW_WORKER_POLL_TIMEOUT), capped by DW_QUERY_TASK_POLL_TIMEOUT.
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => u64::try_from(config.worker_poll_timeout_seconds).unwrap_or(0),
-            Some(value) => super::laravel_validation::integer(value)
+            Some(value) => value.as_i64()
                 .filter(|v| (0..=60).contains(v))
                 .and_then(|v| u64::try_from(v).ok())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_poll_timeout"))?,
@@ -1090,6 +1083,9 @@ where
         loop {
             let probe = self.poll_capacity.probe().await;
             let wake = self.wake.notified();
+            if self.stopping() {
+                return Ok(poll_result(None, if held { "workflow_task_leased" } else { "empty" }));
+            }
             // A later probe that cannot get a read slot by the poll's
             // deadline answers as at its deadline (Server #1355).
             let first_probe = std::mem::take(&mut first);

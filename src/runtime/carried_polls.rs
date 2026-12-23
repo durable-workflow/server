@@ -146,7 +146,7 @@ fn soft_refusal(error: &RuntimeError) -> bool {
 }
 
 fn activity_shape(poll: &Value, owner: &str) -> bool {
-    let normalized = super::laravel_rules::normalize(poll);
+    let normalized = super::validation::request_fields(poll.clone());
     poll.as_object().is_some_and(|fields| fields.keys().all(|key|
         matches!(key.as_str(), "worker_id" | "task_queue" | "build_id" | "poll_request_id" | "timeout_seconds")))
         && poll["worker_id"].as_str() == Some(owner)
@@ -154,11 +154,11 @@ fn activity_shape(poll: &Value, owner: &str) -> bool {
         && super::text(poll, "poll_request_id").is_ok()
         && poll["poll_request_id"].as_str().is_some_and(|id| id.chars().count() <= 255)
         && normalized["poll_request_id"].as_str().is_some_and(|id| !id.is_empty())
-        && super::laravel_rules::errors(&normalized, super::http::ACTIVITY_POLL_RULES).is_empty()
+        && super::validation::errors(&normalized, super::http::ACTIVITY_POLL_RULES).is_empty()
 }
 
 fn workflow_shape(poll: &Value, owner: &str) -> bool {
-    let normalized = super::laravel_rules::normalize(poll);
+    let normalized = super::validation::request_fields(poll.clone());
     poll.as_object().is_some_and(|fields| fields.keys().all(|key|
         matches!(key.as_str(), "worker_id" | "task_queue" | "build_id" | "poll_request_id" | "timeout_seconds"
             | "history_page_size" | "accept_history_encoding" | "task_kinds")))
@@ -166,7 +166,7 @@ fn workflow_shape(poll: &Value, owner: &str) -> bool {
         && super::text(poll, "task_queue").is_ok()
         && poll["poll_request_id"].as_str().is_some_and(|id| id.chars().count() <= 255)
         && normalized["poll_request_id"].as_str().is_some_and(|id| !id.is_empty())
-        && super::laravel_rules::errors(&normalized, super::http::WORKFLOW_POLL_RULES).is_empty()
+        && super::validation::errors(&normalized, super::http::WORKFLOW_POLL_RULES).is_empty()
         && (poll["task_kinds"].is_null() || poll["task_kinds"].as_array().is_some_and(|kinds| kinds.len() == 1 && kinds[0] == "workflow"))
         && super::history_pages::requested_size(poll).is_ok()
         && super::history_pages::requested(poll).is_ok()

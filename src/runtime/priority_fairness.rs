@@ -9,7 +9,7 @@
 //! the oldest ready task of the most urgent tier, as native's poll does. The
 //! reorder still decides which candidate a poll tries next when an earlier
 //! one cannot be claimed: [`fairness_order`] is that reorder.
-use super::{Result, backend::Backend, schedule_cron::php_compare, store::Store};
+use super::{Result, backend::Backend, store::Store};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
@@ -107,12 +107,11 @@ fn surface(rows: &[(Option<i64>, Option<String>, Option<i64>)]) -> Value {
             None => classes.push(Class { key, fairness_key, count: 1, weight: weight.filter(|weight| *weight >= 1).unwrap_or(1) }),
         }
     }
-    // `ksort`, for the tiers and for each tier's classes.
     tiers.sort_by_key(|(priority, _)| *priority);
     let tiers: Vec<Value> = tiers
         .into_iter()
         .map(|(priority, mut classes)| {
-            classes.sort_by(|left, right| php_compare(&left.key, &right.key));
+            classes.sort_by(|left, right| left.key.cmp(&right.key));
             let count: i64 = classes.iter().map(|class| class.count).sum();
             let classes: Vec<Value> = classes
                 .iter()

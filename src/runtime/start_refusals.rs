@@ -6,13 +6,9 @@ use std::error::Error;
 const BACKUP: &str = "Restore a backup from before the change, or start with an empty database.";
 
 /// Each reason for which opening the storage can refuse a start.
-const TEXTS: [(&str, &str); 16] = [
-    ("database_not_empty",
-     "The database already holds tables or other objects that this Server didn't create. Use an empty database."),
-    ("database_of_php_server",
-     "This is the database of the PHP Server. This version can't take it over, but 3.75.1 can: stop every Server, make a backup, \
-      and run upgrade-fingerprint and upgrade-takeover with the image durableworkflow/server:3.75.1, as the upgrade guide for the \
-      PHP Server shows. Then start this version."),
+const TEXTS: [(&str, &str); 15] = [
+    ("database_table_exists",
+     "The database already has a table with a name that this Server needs. The line before this one names it. Use another database."),
     ("invalid_development_configuration",
      "DB_DATABASE has to be the path of the SQLite file, without '?' or ':'."),
     ("native_initialization_busy",
@@ -22,23 +18,23 @@ const TEXTS: [(&str, &str); 16] = [
     ("native_migration_history_mismatch",
      "The table _sqlx_migrations doesn't match this Server's version. Somebody changed it, or a backup was restored in part."),
     ("native_schema_catalog_mismatch",
-     "The tables in this database differ from the ones that this Server created. Somebody changed a table, an index or a trigger, \
-      or a backup was restored in part."),
+     "A table, column, constraint or index of the Server is missing or changed. The line before this one names it. \
+      Undo the change, or restore a complete backup."),
     ("native_schema_newer_than_binary",
      "A newer Server has upgraded this database. Start that version or a later one. An older Server can't use it any more."),
     ("native_schema_not_initialized",
      "This database has no tables of the Server yet. Start the Server once, or run the command schema-bootstrap. \
       Also check that DB_CONNECTION and DB_DATABASE name the right database."),
     ("native_schema_too_old",
-     "This database belongs to Server 3.58 or older, and this version upgrades only from 3.59 on. Stop every Server, make a backup, and run \
-      the command schema-upgrade with the image durableworkflow/server:3.75.1. Then start this version."),
+     "This database is older than Server 3.76.0. Stop every Server, make a backup, and start the image durableworkflow/server:3.76.0 once. \
+      It upgrades the database, or says what has to come first. Then start this version."),
     ("native_schema_upgrade_incomplete",
      "An upgrade of this database was interrupted. Start the Server again. It goes on where it stopped."),
     ("native_schema_upgrade_required",
      "This database belongs to an earlier Server version. Start this version of the Server once, and it upgrades the database."),
     ("native_schema_upgrade_rights_required",
-     "This database user may not remove the triggers that 3.75.1 and older kept in the database. Nothing has changed. Give the user the rights \
-      TRIGGER and DROP on this database, and start again."),
+     "This database user may not change the tables. Nothing has changed. Give the user the rights ALTER, INDEX and DROP on this database, \
+      and start again."),
     ("postgres_public_schema_required",
      "The PostgreSQL user works in another schema than 'public'. Set its search_path to public, or use a user that has the default one."),
     ("unsupported_rust_schema",
@@ -59,7 +55,7 @@ pub fn explain(error: &(dyn Error + 'static)) -> String {
     match error.downcast_ref::<RuntimeError>() {
         Some(RuntimeError::Refused { reason, .. }) => {
             let backup = match *reason {
-                "native_migration_history_mismatch" | "native_schema_catalog_mismatch" | "unsupported_rust_schema" => format!(" {BACKUP}"),
+                "native_migration_history_mismatch" | "unsupported_rust_schema" => format!(" {BACKUP}"),
                 _ => String::new(),
             };
             match advice(reason) {
@@ -85,6 +81,7 @@ mod tests {
     /// Every reason in the code that opens a database has a text.
     #[test]
     fn every_reason_to_refuse_a_start_is_explained() {
+        let mut reasons = 0;
         for (file, source) in [
             ("mysql.rs", include_str!("mysql.rs")),
             ("postgres.rs", include_str!("postgres.rs")),
@@ -93,7 +90,6 @@ mod tests {
             ("sqlite.rs", include_str!("sqlite.rs")),
         ] {
             let production = source.split("#[cfg(test)]\nmod ").next().unwrap();
-            let mut reasons = 0;
             for quoted in production.split('"').skip(1).step_by(2) {
                 let reason = quoted.starts_with("native_") || quoted.starts_with("unsupported_") || quoted.starts_with("database_")
                     || quoted.starts_with("invalid_") || quoted.ends_with("_required");
@@ -102,8 +98,8 @@ mod tests {
                     reasons += 1;
                 }
             }
-            assert!(reasons > 0, "{file}: found no reason");
         }
+        assert!(reasons > 10, "found only {reasons} reasons");
     }
 
     #[test]

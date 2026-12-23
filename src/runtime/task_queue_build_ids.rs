@@ -11,7 +11,6 @@ use super::{
     Result,
     backend::Backend,
     query_authority::QueryTaskConfig,
-    schedule_cron::php_compare,
     store::{Store, now},
     task_queues::json_time,
 };
@@ -19,41 +18,18 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
-/// PHP's group key for workers without a build id.
+/// The group key for workers without a build id.
 const UNVERSIONED: &str = "__unversioned__";
 
-/// PHP's `trim`.
-fn php_trim(text: &str) -> &str {
-    text.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b'])
-}
-
-/// A trimmed, non-empty string, as PHP reads a build id, runtime or SDK version.
+/// A trimmed, non-empty string.
 fn non_empty(text: Option<String>) -> Option<String> {
-    text.map(|text| php_trim(&text).to_owned())
+    text.map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())
 }
 
-/// Whether a PHP array stores this string key as an integer.
-fn php_integer_key(key: &str) -> bool {
-    let digits = key.strip_prefix('-').unwrap_or(key);
-    !digits.is_empty()
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-        && (!digits.starts_with('0') || key == "0")
-        && key.parse::<i64>().is_ok()
-}
-
-/// `sort(array_keys($set))`: PHP 8's standard comparison, and integer-like
-/// keys come back as integers.
-fn php_sorted_keys(mut keys: Vec<String>) -> Value {
-    keys.sort_by(|left, right| php_compare(left, right));
-    Value::Array(
-        keys.into_iter()
-            .map(|key| match key.parse::<i64>() {
-                Ok(number) if php_integer_key(&key) => json!(number),
-                _ => json!(key),
-            })
-            .collect(),
-    )
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort_unstable();
+    names
 }
 
 fn insert_once(list: &mut Vec<String>, value: String) {
@@ -62,9 +38,7 @@ fn insert_once(list: &mut Vec<String>, value: String) {
     }
 }
 
-/// `workflowDefinitionFingerprints`: one worker's trimmed, non-empty type and
-/// fingerprint pairs. PHP decodes the column to an array, whose integer-like
-/// keys (and every key of a JSON list) are integers and fail its string check.
+/// One worker's trimmed, non-empty type and fingerprint pairs.
 fn worker_fingerprints(value: Option<Value>) -> Vec<(String, String)> {
     let Some(Value::Object(map)) = value else {
         return Vec::new();
@@ -74,10 +48,7 @@ fn worker_fingerprints(value: Option<Value>) -> Vec<(String, String)> {
         let Some(fingerprint) = fingerprint.as_str() else {
             continue;
         };
-        if php_integer_key(workflow_type) {
-            continue;
-        }
-        let (workflow_type, fingerprint) = (php_trim(workflow_type), php_trim(fingerprint));
+        let (workflow_type, fingerprint) = (workflow_type.trim(), fingerprint.trim());
         if workflow_type.is_empty() || fingerprint.is_empty() {
             continue;
         }
@@ -368,7 +339,7 @@ where
                     "new_start_selected":selected.as_deref() == Some(rollout_key),
                     "active_worker_count":cohort.active,"draining_worker_count":cohort.draining,
                     "stale_worker_count":cohort.stale,"total_worker_count":cohort.total,
-                    "runtimes":php_sorted_keys(cohort.runtimes),"sdk_versions":php_sorted_keys(cohort.sdk_versions),
+                    "runtimes":sorted(cohort.runtimes),"sdk_versions":sorted(cohort.sdk_versions),
                     "workflow_definition_fingerprint_count":fingerprint_count,
                     "workflow_definition_fingerprint_conflicts":conflicts,
                     "last_heartbeat_at":last_heartbeat,"first_seen_at":json_time(cohort.first_seen),
@@ -388,24 +359,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn php_array_keys_and_sorting() {
-        assert!(php_integer_key("0") && php_integer_key("7") && php_integer_key("-12"));
-        assert!(!php_integer_key("-0") && !php_integer_key("07") && !php_integer_key(" 7"));
-        assert!(!php_integer_key("1.0") && !php_integer_key("") && !php_integer_key("99999999999999999999"));
-        assert_eq!(
-            php_sorted_keys(vec!["python".into(), "10".into(), "php".into(), "9".into()]),
-            json!([9, 10, "php", "python"])
-        );
-        assert_eq!(php_sorted_keys(vec!["1.9.0".into(), "1.10.0".into()]), json!(["1.10.0", "1.9.0"]));
-        assert_eq!(php_sorted_keys(vec!["1.00".into(), "1.0".into()]), json!(["1.00", "1.0"]));
-    }
-
-    #[test]
-    fn fingerprints_follow_php_array_keys() {
-        let pairs = worker_fingerprints(Some(json!({" Order ":" a ","7":"x"," 8":"y","Blank":" ","Number":1})));
+    fn fingerprints_are_trimmed_pairs() {
+        let pairs = worker_fingerprints(Some(json!({" Order ":" a ","7":"x","Blank":" ","Number":1})));
         assert_eq!(
             pairs,
-            vec![("Order".to_owned(), "a".to_owned()), ("8".to_owned(), "y".to_owned())]
+            vec![("Order".to_owned(), "a".to_owned()), ("7".to_owned(), "x".to_owned())]
         );
         assert!(worker_fingerprints(Some(json!(["a", "b"]))).is_empty());
         assert!(worker_fingerprints(None).is_empty());

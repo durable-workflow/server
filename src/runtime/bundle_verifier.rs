@@ -7,7 +7,7 @@ use super::history_export::{Revision, SCHEMA, VALUE_FINGERPRINT};
 use super::php_value::{CANONICAL, Flags, Key, Php, PhpArray};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -39,7 +39,6 @@ struct Findings(Vec<Value>);
 
 impl Findings {
     fn add(&mut self, rule: &str, severity: &str, message: String, path: Option<String>, context: Value) {
-        let context = if context.as_object().is_some_and(Map::is_empty) { json!([]) } else { context };
         self.0.push(json!({"rule":rule,"severity":severity,"message":message,"path":path,"context":context}));
     }
 
@@ -104,7 +103,6 @@ pub(super) fn verify(bundle: &PhpArray, signing_key: Option<&str>, configured_ke
             _ => {}
         }
     }
-    let by_rule = if by_rule.is_empty() { json!([]) } else { json!(by_rule) };
     Verification {
         report: json!({
             "schema": "durable-workflow.v2.history-bundle-verification",
@@ -441,8 +439,16 @@ fn check_integrity(raw: Option<&Php>, unsigned: &PhpArray, key: Option<&str>, fi
             "integrity.checksum_algorithm");
         return report;
     }
-    let canonical = canonical_json(unsigned);
-    let recomputed = hex(&Sha256::digest(canonical.as_bytes()));
+    let checksum = |canonical: &str| hex(&Sha256::digest(canonical.as_bytes()));
+    let mut canonical = canonical_json(unsigned);
+    let recorded = |canonical: &str| expected.as_ref().is_some_and(|expected| equal(expected, &checksum(canonical)));
+    if !recorded(&canonical) {
+        let earlier = Php::Array(unsigned.clone()).canonical_until_3_76().encode(CANONICAL);
+        if recorded(&earlier) {
+            canonical = earlier;
+        }
+    }
+    let recomputed = checksum(&canonical);
     report["recomputed_checksum"] = json!(recomputed);
     match &expected {
         None => {
@@ -524,8 +530,8 @@ impl Decoded {
 
     /// `AvroValueJsonProjection::project`.
     pub(super) fn project(&self) -> Php {
-        let list = |items: Vec<Php>| Php::Array(PhpArray(items.into_iter().enumerate().map(|(index, value)| (Key::Int(index as i64), value)).collect()));
-        let map = |pairs: Vec<(&str, Php)>| Php::Array(PhpArray(pairs.into_iter().map(|(key, value)| (Key::of(key), value)).collect()));
+        let list = |items: Vec<Php>| Php::Array(PhpArray::list(items));
+        let map = |pairs: Vec<(&str, Php)>| Php::Array(PhpArray::object(pairs.into_iter().map(|(key, value)| (Key::of(key), value)).collect()));
         match self {
             Self::Null => Php::Null,
             Self::Bool(flag) => Php::Bool(*flag),
@@ -545,7 +551,7 @@ impl Decoded {
 
 /// The JSON-safe projection of decoded memo entries.
 pub(super) fn project_entries(entries: &[(String, Decoded)]) -> Php {
-    Php::Array(PhpArray(entries.iter().map(|(key, value)| (Key::of(key), value.project())).collect()))
+    Php::Array(PhpArray::object(entries.iter().map(|(key, value)| (Key::of(key), value.project())).collect()))
 }
 
 /// `MemoPayload::decodeEntries`: the entries of a `{codec, blob}` memo map,
@@ -755,7 +761,7 @@ mod tests {
     use super::*;
 
     fn bundle(text: &str) -> PhpArray {
-        super::super::php_value::request_body(text.as_bytes())
+        super::super::php_value::decode(text.as_bytes()).unwrap().array().unwrap().clone()
     }
 
     #[test]
@@ -768,6 +774,19 @@ mod tests {
             "workflow.memo_payload_missing", "integrity.missing"]);
         assert_eq!(verification.status, "failed");
         assert_eq!(verification.report["summary"]["findings_by_rule"]["bundle.section_missing"], 14);
+    }
+
+    #[test]
+    fn a_checksum_is_read_from_the_file_or_as_servers_up_to_3_76_wrote_it() {
+        for (hashed, matches) in [(r#"{"b":[],"m":{},"n":{"0":"x"}}"#, true), (r#"{"b":[],"m":[],"n":["x"]}"#, true),
+            (r#"{"b":[],"m":[],"n":{"0":"x"}}"#, false), (r#"{"b":{},"m":{},"n":{"0":"x"}}"#, false)]
+        {
+            let integrity = json!({"canonicalization":"json-recursive-ksort-v1","checksum_algorithm":"sha256",
+                "checksum":hex(&Sha256::digest(hashed.as_bytes()))}).to_string();
+            let integrity = super::super::php_value::decode(integrity.as_bytes());
+            let report = check_integrity(integrity.as_ref(), &bundle(r#"{"n":{"0":"x"},"m":{},"b":[]}"#), None, &mut Findings(Vec::new()));
+            assert_eq!(report["checksum_matches"], matches, "{hashed}");
+        }
     }
 
     #[test]

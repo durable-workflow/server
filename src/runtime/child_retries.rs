@@ -99,28 +99,15 @@ pub(super) fn non_retryable(policy: &Value, failure: Option<(bool, Option<String
     candidates.iter().any(|candidate| !candidate.is_empty() && types.contains(candidate))
 }
 
-/// `normalizeBackoff`: integers and numeric strings, at least zero.
+/// The policy's delays in seconds.
 fn backoff(value: &Value) -> Vec<i64> {
-    let Some(entries) = list(value) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| match entry {
-            Value::Number(number) if number.is_i64() => number.as_i64(),
-            Value::String(text) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.trunc() as i64),
-            _ => None,
-        })
-        .map(|seconds| seconds.max(0))
-        .collect()
+    value.as_array().into_iter().flatten().filter_map(Value::as_i64).map(|seconds| seconds.max(0)).collect()
 }
 
 /// `normalizeErrorTypes`: trimmed, non-empty, distinct strings.
 fn error_types(value: &Value) -> Vec<String> {
-    let Some(entries) = list(value) else {
-        return Vec::new();
-    };
     let mut types: Vec<String> = Vec::new();
-    for entry in entries {
+    for entry in value.as_array().into_iter().flatten() {
         let text = entry.as_str().map(str::trim).unwrap_or_default();
         if !text.is_empty() && !types.iter().any(|known| known == text) {
             types.push(text.to_owned());
@@ -129,26 +116,17 @@ fn error_types(value: &Value) -> Vec<String> {
     types
 }
 
-/// A PHP array's values: a list, or an object's values in order.
-pub(super) fn list(value: &Value) -> Option<Box<dyn Iterator<Item = &Value> + '_>> {
-    match value {
-        Value::Array(entries) => Some(Box::new(entries.iter())),
-        Value::Object(entries) => Some(Box::new(entries.values())),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_policy_is_recorded_as_php_snapshots_it() {
+    fn a_policy_is_recorded_as_a_snapshot() {
         assert_eq!(retry_snapshot(&json!({})), None);
         assert_eq!(retry_snapshot(&json!({"retry_policy": {}})), None);
         assert_eq!(retry_snapshot(&json!({"retry_policy": []})), None);
         assert_eq!(
-            retry_snapshot(&json!({"retry_policy": {"max_attempts": 3, "backoff_seconds": [2, "5", -1],
+            retry_snapshot(&json!({"retry_policy": {"max_attempts": 3, "backoff_seconds": [2, 5, -1],
                 "non_retryable_error_types": [" Fatal ", "Fatal", "", 7]}})),
             Some(json!({"snapshot_version": 1, "max_attempts": 3, "backoff_seconds": [2, 5, 0],
                 "non_retryable_error_types": ["Fatal"]}))

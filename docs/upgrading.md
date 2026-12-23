@@ -6,9 +6,10 @@ on.
 
 | Your database comes from | Steps |
 | --- | --- |
-| 3.59.0 or later | [Start the new version](#upgrade-the-database) |
-| 3.0.0 to 3.58.x | [One step with 3.75.1 first](#from-358-or-older) |
-| the PHP Server (2.x) | [The takeover with 3.75.1 first](#from-the-php-server) |
+| 3.76.0 or later | [Start the new version](#upgrade-the-database) |
+| 3.59.0 to 3.75.1 | [Start 3.76.0 once first](#from-3751-or-older) |
+| 3.0.0 to 3.58.x | [`schema-upgrade` with 3.75.1, then 3.76.0](#from-358-or-older) |
+| the PHP Server (2.x) | [The takeover with 3.75.1, then 3.76.0](#from-the-php-server) |
 
 The Server refuses a database that is too old without changing it, and its
 message names the next command.
@@ -45,16 +46,6 @@ The command `schema-upgrade` of the image does the same without starting a
 Server. The Helm chart runs it before it starts the new pods: see
 [Native schema upgrades](../k8s/helm/durable-workflow/README.md#native-schema-upgrades).
 
-On MySQL, the log can also hold a line like this one:
-
-```text
-This user may not remove the view and the function dw_child_summary_catalog. The Server doesn't use them, and they can stay. …
-```
-
-The upgrade is complete all the same. The line appears if the Server once ran
-as an administrator of the database, for example `root`, and now has an
-ordinary user.
-
 ## Backups
 
 Make the backup while every Server is stopped. If a namespace stores
@@ -66,7 +57,7 @@ directory as well.
 
 ```bash
 docker run --rm -v <database-volume>:/from:ro -v "$PWD":/to --user 0 \
-  --entrypoint sh durableworkflow/server:3.75.1 -c 'cp /from/database.sqlite* /to/'
+  --entrypoint sh durableworkflow/server:3.76.0 -c 'cp /from/database.sqlite* /to/'
 ```
 
 **MySQL:**
@@ -108,21 +99,26 @@ The command `schema-check` of the image that you will start checks a restored
 database without changing it. See
 [Back up and restore a self-hosted Server](self-hosted-backup-and-restore.md).
 
-## From 3.58 or older
+## From 3.75.1 or older
 
-Newer versions know only the tables of 3.59.0 and later. They refuse an older
-database with `native_schema_too_old`. 3.75.1 knows every version since 3.0.0, so
-it does the first half:
+This version knows only the tables of 3.76.0. It refuses an older database, and
+that of a PHP Server, with `native_schema_too_old`, and doesn't change it.
 
 1. Stop every Server and make a backup.
-2. Run `schema-upgrade` with the image `durableworkflow/server:3.75.1`:
+2. Start the image `durableworkflow/server:3.76.0` once, or run its command
+   `schema-upgrade`:
 
    ```bash
    docker run --rm --network "$NETWORK" -e DB_CONNECTION=pgsql -e DB_HOST \
-     -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD durableworkflow/server:3.75.1 schema-upgrade
+     -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD durableworkflow/server:3.76.0 schema-upgrade
    ```
 
 3. Start the new version.
+
+## From 3.58 or older
+
+Run `schema-upgrade` with the image `durableworkflow/server:3.75.1` first, then
+go on as [from 3.75.1](#from-3751-or-older).
 
 On MySQL with binary logging, 3.75.1 can print a warning about triggers that it
 may not create. That's fine here.
@@ -136,11 +132,10 @@ database over, with every open run:
    [guide for the PHP Server](https://github.com/durable-workflow/server/blob/3.75.1/docs/rust-server-upgrade-takeover.md)
    up to and including `upgrade-takeover`, with the image
    `durableworkflow/server:3.75.1` for each of its commands.
-2. Don't start 3.75.1. Start the new version.
+2. Don't start 3.75.1. Go on as [from 3.75.1](#from-3751-or-older).
 
-The new version refuses the database of a PHP Server with
-`database_of_php_server`. What the Server does differently from the PHP Server
-is listed in the same guide, under
+What the Server does differently from the PHP Server is listed in the same
+guide, under
 [Behavior that differs from PHP 2.x](https://github.com/durable-workflow/server/blob/3.75.1/docs/rust-server-upgrade-takeover.md#behavior-that-differs-from-php-2x).
 
 ## Refusals
@@ -148,11 +143,12 @@ is listed in the same guide, under
 | Reason | What to do |
 | --- | --- |
 | `native_schema_upgrade_required` | Only the commands `schema-check` and `backup-hold` say so. Start the Server once |
-| `native_schema_too_old` | [Upgrade with 3.75.1 first](#from-358-or-older) |
-| `database_of_php_server` | [Take the database over with 3.75.1 first](#from-the-php-server) |
+| `native_schema_too_old` | [Start 3.76.0 once first](#from-3751-or-older) |
 | `native_schema_upgrade_incomplete` | Start the new version again. It goes on where it stopped |
-| `native_schema_upgrade_rights_required` | Give the database user the rights `TRIGGER` and `DROP` on the database, and start again |
+| `native_schema_upgrade_rights_required` | Give the database user the rights `ALTER`, `INDEX` and `DROP` on the database, and start again |
 | `native_initialization_busy` | Another Server creates or upgrades the tables. Wait until it has finished |
 | `native_schema_newer_than_binary` | A newer version upgraded the database. Start that version, or [go back](#going-back) |
-| `native_schema_catalog_mismatch`, `native_migration_history_mismatch` | Somebody changed the tables, or a backup was restored in part. Restore a complete backup |
+| `native_schema_catalog_mismatch` | A table, column, constraint or index of the Server is missing or changed. The log names it. Undo the change, or restore a complete backup. What you add yourself, like an index, a table or an extension, isn't checked |
+| `database_table_exists` | The database already has a table with a name that the Server needs. The log names it. Use another database |
+| `native_migration_history_mismatch` | Somebody changed the table `_sqlx_migrations`, or a backup was restored in part. Restore a complete backup |
 | `native_schema_not_initialized` | The database is empty. Check `DB_CONNECTION` and `DB_DATABASE`, or start the Server to create the tables |

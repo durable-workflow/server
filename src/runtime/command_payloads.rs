@@ -5,7 +5,6 @@
 //! Avro value, sent as a string or as a `{codec, blob}` envelope with the Avro
 //! codec. A refusal is a Laravel validation failure naming the field.
 use super::input_envelope::codec_refusal;
-use super::laravel_validation::failure_messages;
 use super::RuntimeError;
 use serde_json::Value;
 
@@ -32,7 +31,7 @@ pub(super) const UNDECODABLE: &str =
     "The payload must contain one complete Avro Value encoded with the official codec. JSON is only the HTTP document transport.";
 
 pub(super) fn invalid(field: &str, message: &str) -> RuntimeError {
-    failure_messages(vec![(field.to_owned(), vec![message.to_owned()])]).expect("one message")
+    super::validation::invalid(field, message)
 }
 
 /// One check, in PHP's order: a blob to decode, or a refusal already known.

@@ -175,7 +175,7 @@ store_methods! {
         let plans = Self::plan_lines(sqlx::query::<DB>(explained)
             .bind(stamp.as_str()).bind(stamp.as_str()).fetch_all(&self.pool).await.unwrap());
         assert!(plans.iter().all(|line| !mysql_full_scan(&serde_json::from_str(line).unwrap())), "{plans:?}");
-        assert!(plans.iter().any(|line| line.contains("workflow_history_events_workflow_run_id_index")), "{plans:?}");
+        assert!(plans.iter().any(|line| line.contains("workflow_history_events_workflow_run_id_sequence_unique")), "{plans:?}");
         let selected = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str())
             .fetch_all(&self.pool).await.unwrap();
         let ids: Vec<_> = selected.iter().map(|row| DB::string(row, "id").unwrap()).collect();

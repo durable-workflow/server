@@ -164,7 +164,6 @@ async fn a_child_deadline_or_backoff_too_far_away_is_refused_not_overflowed() {
         (json!({"execution_timeout_seconds": i64::MAX}), "invalid_child_timeout"),
         (json!({"run_timeout_seconds": i64::MAX}), "invalid_child_timeout"),
         (json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": [1, i64::MAX]}}), "invalid_child_retry_policy"),
-        (json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": {"first": i64::MAX}}}), "invalid_child_retry_policy"),
     ] {
         let (status, body) = finish_task(&app, &task, json!([child(options.clone())])).await;
         assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!(reason)), "{options}: {body}");

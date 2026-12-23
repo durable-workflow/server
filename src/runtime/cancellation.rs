@@ -26,7 +26,7 @@ pub(super) const CLOSED_RUN_CANCELLATION: &str = "run_closed";
 // Pin its reviewed character set rather than a changing Unicode whitespace
 // predicate. Internal characters and the embedded API's reasons stay intact.
 pub(super) fn normalize_http_reason(reason: &str) -> &str {
-    super::laravel_validation::laravel_trim(reason)
+    super::validation::trimmed(reason)
 }
 
 /// The two immediate terminal commands. Published PHP runs both through one
@@ -287,7 +287,7 @@ where
         let response = json!({"workflow_id":workflow_id,"run_id":run_id,"requested_run_id":null,"resolved_run_id":run_id,
             "workflow_type":DB::string(&run,"workflow_type")?,"command_id":command_id,"command_sequence":command_sequence,
             "command_status":status,"command_source":"control_plane","target_scope":"instance","outcome":if closed {Some("rejected_not_active")} else {outcome},
-            "reason":if closed {rejection} else {reason.as_deref()},"rejection_reason":rejection,"validation_errors":[]});
+            "reason":if closed {rejection} else {reason.as_deref()},"rejection_reason":rejection,"validation_errors":{}});
         if closed {
             return Ok((StatusCode::CONFLICT, response));
         }
@@ -417,10 +417,7 @@ where
         let mut payload = json!({"timer_id":timer_id,"sequence":DB::number(timer,"sequence")?,
             "delay_seconds":DB::number(timer,"delay_seconds")?,"fire_at":DB::instant(timer,"fire_at")?,"cancelled_at":at});
         for key in ["sequence", "delay_seconds"] {
-            if let Some(value) = scheduled[key]
-                .as_i64()
-                .or_else(|| scheduled[key].as_str()?.parse().ok())
-            {
+            if let Some(value) = scheduled[key].as_i64() {
                 payload[key] = json!(value);
             }
         }

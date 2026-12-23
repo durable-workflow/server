@@ -57,7 +57,6 @@ async fn typed_upserts_store_rows_history_and_the_described_view() {
     assert_eq!(upserted.len(), 1, "{history}");
     let payload = &upserted[0]["payload"];
     let mut expected = initial.clone();
-    expected["SearchTags"] = json!(["urgent", "urgent"]);
     assert_eq!(payload["attributes"], expected);
     assert_eq!(payload["attribute_types"], types);
     assert_eq!(payload["merged"], expected);
