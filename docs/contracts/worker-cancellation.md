@@ -21,9 +21,10 @@ worker as it is: there is no setting to turn it on.
 Which call gets the cancellation: whatever ended before the request has passed.
 So has a condition that the worker found true, and the race that the condition
 won, even if the request arrived while the worker still had that task. You
-recognize such a `ConditionWaitSatisfied` by its `history_sequence`. The
-cancellation then goes to the next call. Any other step that ends behind the
-request gets the cancellation itself.
+recognize such a `ConditionWaitSatisfied` by its `history_sequence`. The same
+goes for a local activity, because it runs inside the task. The cancellation
+then goes to the next call. Any other step that ends behind the request gets the
+cancellation itself.
 
 ## Activities
 
