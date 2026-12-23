@@ -161,7 +161,6 @@ pub(super) struct ValidationNeeded {
     workflow_type: String,
     queue: Option<String>,
     compatibility: Option<String>,
-    fingerprint: Option<String>,
 }
 
 /// The request's own `wait_timeout_seconds`, as PHP echoes it.
@@ -547,7 +546,6 @@ where
                     workflow_type: &needed.workflow_type,
                     task_queue: needed.queue.as_deref().unwrap_or("default"),
                     compatibility: needed.compatibility.as_deref(),
-                    fingerprint: needed.fingerprint.as_deref(),
                     name,
                     request_id,
                     arguments: prepared.frame(),
@@ -814,7 +812,6 @@ where
                     return Ok(UpdateAdmitted::Validate(ValidationNeeded {
                         queue: DB::optional_string(&run, "queue")?.filter(|queue| !queue.trim().is_empty()),
                         compatibility: DB::optional_string(&run, "compatibility")?.filter(|build| !build.is_empty()),
-                        fingerprint: super::definition_routing::worker_fingerprint(&contract).map(str::to_owned),
                         workflow_type: DB::string(&run, "workflow_type")?,
                         run_id,
                     }));

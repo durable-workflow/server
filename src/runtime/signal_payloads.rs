@@ -47,7 +47,6 @@ pub struct ProtectedSignalValidation {
     pub(super) workflow_type: String,
     pub(super) task_queue: String,
     pub(super) compatibility: Option<String>,
-    pub(super) fingerprint: Option<String>,
     pub(super) contract: Value,
 }
 

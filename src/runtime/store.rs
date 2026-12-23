@@ -2157,7 +2157,6 @@ where
                 workflow_type: DB::string(&run, "workflow_type")?,
                 task_queue: DB::string(&run, "queue")?,
                 compatibility: DB::optional_string(&run, "compatibility")?.filter(|id| !id.is_empty()),
-                fingerprint: super::definition_routing::worker_fingerprint(&contract).map(str::to_owned),
                 contract: parameters.clone(),
             };
             match verified {
