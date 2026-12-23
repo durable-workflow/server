@@ -112,7 +112,7 @@ test.describe('operator commands', () => {
 
   test('retry a failed run by redriving it', async ({ page }) => {
     await openRun(page, 'py-payment-redrive');
-    const failedRun = (await page.locator('.page__header').getByText(/^run /).textContent())!.replace(/^run /, '').trim();
+    const failedRun = (await page.locator('dt', { hasText: /^Run ID$/ }).locator('xpath=following-sibling::dd[1]').textContent())!.trim();
     await confirm(page, 'Redrive', 'Redrive run?', 'Redrive run');
     await expect(announcements(page)).toContainText('Redrive started a new run');
     // The page moves to the new run, which the run navigation lists second.
