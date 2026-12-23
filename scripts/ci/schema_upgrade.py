@@ -123,7 +123,13 @@ class Database:
 
     def sqlite(self, sql):
         """The rows of the query, and the file with everything from its log."""
-        files = docker("run", "--rm", *self.volume(), "--entrypoint=tar", IMAGES[BRIDGE], "-C", "/app/database", "-c", ".").stdout
+        # A running Server can write while its files are copied. Then copy again.
+        for attempt in range(5):
+            copied = docker("run", "--rm", *self.volume(), "--entrypoint=tar", IMAGES[BRIDGE], "-C", "/app/database", "-c", ".",
+                            check=attempt == 4)
+            if copied.returncode == 0:
+                break
+        files = copied.stdout
         with tempfile.TemporaryDirectory() as copy, tarfile.open(fileobj=io.BytesIO(files)) as archive:
             archive.extractall(copy, filter="data")
             file = pathlib.Path(copy) / pathlib.Path(FILE).name
