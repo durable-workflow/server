@@ -36,9 +36,10 @@ inductive Step where
   | expireLeases
   /-- The Server's repair loop settles an expired activity lease. -/
   | repair
-  /-- An operator cancels the run directly. -/
+  /-- An operator cancels the run, and it closes before the workflow has
+  received the request. -/
   | cancelRun
-  /-- An operator requests cancellation, the workflow receives it and closes
+  /-- An operator cancels the run, the workflow receives the request and closes
   the run cancelled. -/
   | cancelRunCooperatively
   /-- An operator terminates the run. -/

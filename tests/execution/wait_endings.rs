@@ -505,7 +505,7 @@ impl<'a> Case<'a> {
     async fn cancelled(&mut self) -> Cell {
         let scope_request = self.arrives == Arrives::ScopeCancellation;
         if !scope_request {
-            let (status, body) = request(self.app, "POST", &format!("/api/workflows/{}/request-cancellation", self.workflow),
+            let (status, body) = request(self.app, "POST", &format!("/api/workflows/{}/cancel", self.workflow),
                 json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         }
@@ -888,7 +888,7 @@ async fn a_condition_met_before_a_cancellation_request_ends_its_wait() {
         let first = case.claim().await.unwrap();
         case.complete(&first, (0..case.members.len()).map(|index| case.command(index)).collect()).await.unwrap();
         case.signal().await;
-        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", case.workflow),
             json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let task = case.claim().await.unwrap();
@@ -924,7 +924,7 @@ async fn a_cancellation_requested_during_a_task_that_waits_on_gets_its_own() {
         case.signal().await;
         let held = case.claim().await.unwrap();
         assert!(held["cancellation_request"].is_null(), "{label}: {held}");
-        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", case.workflow),
             json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let (status, body) = worker_call(&app, &held, "fail", waits_on.clone()).await;
@@ -1098,7 +1098,7 @@ async fn a_cancellation_ends_a_group_whose_condition_3_76_0_opened_again() {
             at["request_id"] = of(&case.history().await, "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
             &[("cancellation-scopes/prepare", "prepared"), ("cancellation-scopes/deliver", "delivered")]
         } else {
-            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", case.workflow),
                 json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             at["request_id"] = body["cancellation_request"]["request_id"].clone();
@@ -1179,7 +1179,7 @@ async fn a_child_holds_the_cancellation_of_its_group_until_it_ends() {
                 command["cancellation_policy"] = json!("wait_cancellation_completed");
             }
             case.complete(&first, commands).await.unwrap();
-            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", case.workflow),
                 json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             let mut at = json!({"sequence": case.base, "call_kind": "parallel", "sequence_span": 2});
@@ -1229,7 +1229,7 @@ async fn an_activity_and_a_child_hold_the_cancellation_of_their_group_until_both
             commands[0]["start_to_close_timeout"] = json!(300);
             case.complete(&first, commands).await.unwrap();
             let activity = poll_queue(&app, "w", "test", "activity").await;
-            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", case.workflow),
                 json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 

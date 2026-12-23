@@ -13,7 +13,7 @@ const SUFFIXES: [&str; 6] = [
 fn history_budget_profiles_preserve_claim_and_cold_summary_contracts() {
     // Separate processes preserve immutable startup configuration without
     // racing the other integration tests over process-wide environment.
-    for profile in ["events", "clamp", "disabled", "bytes", "legacy", "primary"] {
+    for profile in ["events", "clamp", "disabled", "bytes"] {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args([
             "--ignored",
@@ -22,9 +22,7 @@ fn history_budget_profiles_preserve_claim_and_cold_summary_contracts() {
             "--nocapture",
         ]);
         for suffix in SUFFIXES {
-            command
-                .env_remove(format!("DW_V2_{suffix}"))
-                .env_remove(format!("WORKFLOW_V2_{suffix}"));
+            command.env_remove(format!("DW_V2_{suffix}"));
         }
         command
             .env("DW_TEST_HISTORY_BUDGET_PROFILE", profile)
@@ -42,15 +40,6 @@ fn history_budget_profiles_preserve_claim_and_cold_summary_contracts() {
             }
             "bytes" => {
                 command.env("DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD", "1");
-            }
-            "legacy" => {
-                command
-                    .env("DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD", "(null)")
-                    .env("WORKFLOW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD", "3")
-                    .env("WORKFLOW_V2_HISTORY_EVENT_WARNING_THRESHOLD", "2");
-            }
-            "primary" => {
-                command.env("WORKFLOW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD", "1");
             }
             _ => {}
         }
@@ -109,11 +98,9 @@ async fn export(database: &TestDatabase, summary: &Value, history: &Value) {
     let mut summary = summary.clone();
     let mut env = serde_json::Map::new();
     for suffix in SUFFIXES {
-        for prefix in ["DW_V2_", "WORKFLOW_V2_"] {
-            let name = format!("{prefix}{suffix}");
-            if let Ok(value) = std::env::var(&name) {
-                env.insert(name, json!(value));
-            }
+        let name = format!("DW_V2_{suffix}");
+        if let Ok(value) = std::env::var(&name) {
+            env.insert(name, json!(value));
         }
     }
     summary["budget_env"] = json!(env);
@@ -125,16 +112,16 @@ async fn export(database: &TestDatabase, summary: &Value, history: &Value) {
 async fn history_budget_profile_child() {
     let profile = std::env::var("DW_TEST_HISTORY_BUDGET_PROFILE").expect("configuration profile");
     let initial_pressure = match profile.as_str() {
-        "events" | "legacy" => "approaching",
+        "events" => "approaching",
         "bytes" => "continue_as_new_recommended",
         _ => "ok",
     };
     let final_pressure = match profile.as_str() {
-        "disabled" | "primary" => "ok",
+        "disabled" => "ok",
         _ => "continue_as_new_recommended",
     };
     let initial_dimensions = match profile.as_str() {
-        "events" | "legacy" => json!(["event_count"]),
+        "events" => json!(["event_count"]),
         "bytes" => json!(["size_bytes"]),
         _ => json!([]),
     };

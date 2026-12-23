@@ -2,11 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "durable-workflow.v2.cluster-info-envelope",
   "title": "Durable Workflow cluster-info envelope",
-  "description": "Normative JSON Schema for the response body of GET /api/cluster/info on the native Durable Workflow Server. The envelope advertises server identity and build, capability flags, request and structural limits, the request namespace's storage policy, discovery paths, and the nested protocol manifests it publishes (client_compatibility, control_plane, worker_protocol, auth_composition_contract, service_catalog_read_contract, message_streams_contract). Each nested manifest carries its own schema id and version; this envelope pins its key, identity and top-level shape, and per-manifest field shapes stay normative under the manifest's own schema id. Catalog 19 replaced the retired PHP Server 2.x envelope: topology, coordination_health and worker_fleet remain optional members that the native Server does not send, and task_repair, surface_stability_contract, platform_protocol_specs, platform_conformance_suite, sdk_neutrality_contract, bridge_adapter_outcome_contract, replay_verification_contract and package_provenance are no longer part of the envelope. Catalog 21 removed native_unqualified, principal_attribution_contract, nexus_contract, qualified_for_php_takeover and the capability flags that were always false. Unknown members are allowed so that additive members stay minor changes.",
+  "description": "Normative JSON Schema for the response body of GET /api/cluster/info on the native Durable Workflow Server. The envelope advertises server identity and build, capability flags, request and structural limits, the request namespace's storage policy, discovery paths, and the nested protocol manifests it publishes (client_compatibility, control_plane, worker_protocol, service_catalog_read_contract, message_streams_contract). Each nested manifest carries its own schema id and version; this envelope pins its key, identity and top-level shape, and per-manifest field shapes stay normative under the manifest's own schema id. Catalog 22 removed auth_composition_contract, and the optional members topology, coordination_health and worker_fleet, which no Server sends. Unknown members are allowed so that additive members stay minor changes.",
   "type": "object",
   "x-durable-workflow-catalog-entry": "cluster_info_envelope",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 21,
+  "x-durable-workflow-catalog-version": 22,
   "x-durable-workflow-evolution-rule": "additive_minor_breaking_major",
   "x-durable-workflow-object-families": [
     {
@@ -33,7 +33,6 @@
     "client_compatibility",
     "control_plane",
     "worker_protocol",
-    "auth_composition_contract",
     "service_catalog_read_contract",
     "message_streams_contract",
     "payload_codec"
@@ -410,7 +409,7 @@
           "additionalProperties": true,
           "properties": {
             "default_advertised_version": {"type": "string", "pattern": "^[1-9][0-9]*\\.(0|[1-9][0-9]*)$"},
-            "request_header_rule": {"type": "string", "const": "same_major_and_minor_less_than_or_equal_to_advertised"},
+            "request_header_rule": {"type": "string", "const": "equal_to_advertised"},
             "accepted_request_versions_by_default": {
               "type": "array",
               "items": {"type": "string", "pattern": "^[1-9][0-9]*\\.(0|[1-9][0-9]*)$"},
@@ -420,16 +419,6 @@
             "workflow_task_report_maximum_version": {"type": "string", "pattern": "^[1-9][0-9]*\\.(0|[1-9][0-9]*)$"}
           }
         }
-      }
-    },
-    "auth_composition_contract": {
-      "type": "object",
-      "description": "Auth composition manifest for external execution carriers. Full shape is normative under its own schema id.",
-      "required": ["schema", "version"],
-      "additionalProperties": true,
-      "properties": {
-        "schema": {"type": "string", "const": "durable-workflow.v2.auth-composition.contract"},
-        "version": {"type": "integer", "minimum": 1}
       }
     },
     "service_catalog_read_contract": {
@@ -456,50 +445,6 @@
       "type": "string",
       "const": "avro",
       "description": "The sole Durable Workflow 2.0 payload codec, the same value as capabilities.payload_codecs."
-    },
-    "worker_fleet": {
-      "type": "object",
-      "description": "Optional and not published by the native Server. Snapshot of the worker fleet for the request namespace, as the retired PHP Server 2.x published it. Kept optional because the CLI's server:info command still renders it when a server sends it; native lists workers through the worker and task-queue routes instead.",
-      "required": [
-        "namespace",
-        "active_workers",
-        "queues",
-        "build_ids",
-        "workers"
-      ],
-      "additionalProperties": true,
-      "properties": {
-        "namespace": {"type": "string"},
-        "active_workers": {"type": "integer", "minimum": 0},
-        "active_worker_scopes": {"type": "array"},
-        "queues": {"type": "array"},
-        "build_ids": {"type": "array"},
-        "workers": {"type": "array"}
-      }
-    },
-    "topology": {
-      "type": "object",
-      "description": "Optional and not published by the native Server, which runs one process role. The retired PHP Server 2.x topology manifest. Kept optional because the CLI's server:info command still renders it when a server sends it.",
-      "required": ["schema", "version", "supported_shapes", "current_shape"],
-      "additionalProperties": true,
-      "properties": {
-        "schema": {"type": "string"},
-        "version": {"type": "integer", "minimum": 1},
-        "supported_shapes": {"type": "array"},
-        "current_shape": {"type": "string"}
-      }
-    },
-    "coordination_health": {
-      "type": "object",
-      "description": "Optional and not published by the native Server. The retired PHP Server 2.x coordination-health manifest. Kept optional because the CLI's server:info command still renders it when a server sends it.",
-      "required": ["schema", "version", "status", "checks"],
-      "additionalProperties": true,
-      "properties": {
-        "schema": {"type": "string"},
-        "version": {"type": "integer", "minimum": 1},
-        "status": {"type": "string"},
-        "checks": {"type": ["array", "object"]}
-      }
     }
   }
 }

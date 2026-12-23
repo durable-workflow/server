@@ -1,12 +1,12 @@
 //! When a run's history is long enough to continue as new.
 
 const SETTINGS: [(&str, i64); 6] = [
-    ("CONTINUE_AS_NEW_EVENT_THRESHOLD", 10_000),
-    ("CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD", 5_242_880),
-    ("CONTINUE_AS_NEW_FAN_OUT_THRESHOLD", 200),
-    ("HISTORY_EVENT_WARNING_THRESHOLD", 8_000),
-    ("HISTORY_SIZE_BYTES_WARNING_THRESHOLD", 4_194_304),
-    ("HISTORY_FAN_OUT_WARNING_THRESHOLD", 160),
+    ("DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD", 10_000),
+    ("DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD", 5_242_880),
+    ("DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD", 200),
+    ("DW_V2_HISTORY_EVENT_WARNING_THRESHOLD", 8_000),
+    ("DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD", 4_194_304),
+    ("DW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD", 160),
 ];
 
 #[derive(Clone, Copy)]
@@ -45,36 +45,8 @@ impl Budget {
 }
 
 impl Config {
-    pub(super) fn from_env() -> super::Result<Self> {
-        Self::read(|key| match std::env::var(key) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err(super::refuse(
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_history_budget_configuration",
-            )),
-        })
-    }
-
-    fn read(mut read: impl FnMut(&str) -> super::Result<Option<String>>) -> super::Result<Self> {
-        let mut config = Self::default();
-        for (index, (suffix, default)) in SETTINGS.iter().enumerate() {
-            let primary = read(&format!("DW_V2_{suffix}"))?;
-            let value = match primary {
-                Some(value)
-                    if !matches!(value.to_ascii_lowercase().as_str(), "null" | "(null)") =>
-                {
-                    Some(value)
-                }
-                _ => read(&format!("WORKFLOW_V2_{suffix}"))?,
-            };
-            // The published package casts its Env::dw result before applying
-            // HistoryBudget's nonnegative thresholds. A nonnumeric value is 0.
-            config.thresholds[index] = value
-                .map_or(*default, |value| super::memo_limits::cast_integer(&value))
-                .max(0);
-        }
-        Ok(config)
+    pub(super) fn from_env() -> Self {
+        Self { thresholds: SETTINGS.map(|(name, default)| crate::settings::integer(name).unwrap_or(default)) }
     }
 
     /// The hard event, size and fan-out thresholds, then their warning thresholds.
@@ -132,7 +104,8 @@ mod tests {
         .unwrap();
         for case in cases {
             let config =
-                Config::read(|key| Ok(case["env"][key].as_str().map(str::to_owned))).unwrap();
+                Config { thresholds: SETTINGS.map(|(name, default)|
+                    case["env"][name].as_str().map_or(default, |value| value.parse().unwrap())) };
             let counters = case["counters"].as_array().unwrap();
             let budget = config.summarize(
                 counters[0].as_i64().unwrap(),

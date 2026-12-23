@@ -13,6 +13,8 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 /// The result of one trigger evaluation (`ScheduleTriggerResult`).
 pub(crate) enum Trigger {
@@ -25,23 +27,23 @@ pub(crate) enum Trigger {
 /// What the locked evaluation decided before any start.
 enum Decision {
     Start { policy: String },
-    /// Close the latest run first (`cancel_other`/`terminate_other`).
-    Close { policy: String, workflow: String },
+    /// Terminate the latest run first (`terminate_other`).
+    Terminate { workflow: String },
     Done(Trigger),
 }
 
 const BUFFER_FULL: &str = "Previous workflow is still running and buffer is at capacity.";
 
-fn close_reason(policy: &str) -> String {
-    let reason = format!("Schedule overlap: {policy} policy applied.");
-    crate::codec::ValueCodec::new()
-        .and_then(|codec| {
-            codec.encode(&crate::codec::Value::Map(std::collections::BTreeMap::from([(
-                "reason".into(),
-                crate::codec::Value::String(reason),
-            )])))
-        })
-        .unwrap_or_default()
+/// Why a waiting start of `cancel_other` never happened: only the start for the
+/// latest time waits.
+const REPLACED: &str = "replaced_by_later_start";
+
+fn overlap_reason(policy: &str) -> String {
+    format!("Schedule overlap: {policy} policy applied.")
+}
+
+fn occurrence_at(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text).ok().map(|time| time.with_timezone(&Utc))
 }
 
 impl<DB: Backend> Store<DB>
@@ -237,19 +239,16 @@ where
             {
                 Decision::Done(result) => {
                     tx.commit().await?;
+                    self.wake.notify_waiters();
                     return Ok(result);
                 }
-                Decision::Close { policy, workflow } => {
+                Decision::Terminate { workflow } => {
                     // PHP closes the other run best-effort before starting.
                     drop(tx);
-                    let command = if policy == "cancel_other" {
-                        super::cancellation::TerminalCommand::Cancel
-                    } else {
-                        super::cancellation::TerminalCommand::Terminate
-                    };
-                    let reason = format!("Schedule overlap: {policy} policy applied.");
+                    let reason = overlap_reason("terminate_other");
+                    let blob = super::cooperative::encode_command_now(json!({"reason": reason}))?;
                     let _ = store
-                        .close_workflow(command, &workflow, None, Some(reason), Some(close_reason(&policy)), None)
+                        .close_workflow(super::cancellation::TerminalCommand::Terminate, &workflow, None, Some(reason), Some(blob), None)
                         .await;
                     closed = true;
                 }
@@ -325,8 +324,22 @@ where
             .filter(|policy| schedules::OVERLAP_POLICIES.contains(policy))
             .unwrap_or("skip")
             .to_owned();
-        let running = self.running_workflow(tx, row).await?;
-        if policy.starts_with("buffer_") && running.is_some() {
+        let mut running = self.running_workflow(tx, row).await?;
+        let cancels = policy == "cancel_other";
+        if cancels && let Some(workflow) = &running {
+            // The other run may clean up, so this start waits until it has
+            // closed: the two never run side by side. A run that refuses the
+            // request goes on, and the start waits for its end as well.
+            let asked = self.request_cancellation_in(tx, workflow, None, Some(overlap_reason(&policy)),
+                super::cooperative::DEFAULT_CLEANUP_SECONDS, Arc::new(Semaphore::new(1)), Some(super::service_calls::cancellation::control_plane_context()), None).await;
+            match asked {
+                Ok(_) => running = self.running_workflow(tx, row).await?,
+                Err(RuntimeError::Refused { status, .. }) if status.is_client_error() => {}
+                Err(RuntimeError::Protocol { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if (cancels || policy.starts_with("buffer_")) && running.is_some() {
             let buffered = DB::optional_document_row(row, "buffered_actions")?
                 .and_then(|items| items.as_array().cloned())
                 .unwrap_or_default();
@@ -340,6 +353,19 @@ where
                 action["occurrence_time"] = json!(occurrence_text(occurrence));
             }
             let mut buffered = buffered;
+            if cancels {
+                // Only the start for the latest time waits.
+                let later = |waiting: &Value| action["occurrence_time"].as_str().zip(waiting["occurrence_time"].as_str())
+                    .is_some_and(|(this, waiting)| occurrence_at(waiting) > occurrence_at(this));
+                if buffered.iter().any(later) {
+                    Self::record_skip(tx, row, REPLACED, context, Some(buffered.len() as u64)).await?;
+                    Self::recompute_next(tx, row).await?;
+                    return Ok(skip(REPLACED));
+                }
+                for _ in buffered.drain(..) {
+                    Self::record_skip(tx, row, REPLACED, context, Some(0)).await?;
+                }
+            }
             buffered.push(action);
             Self::query("UPDATE workflow_schedules SET buffered_actions=$1,updated_at=$2 WHERE id=$3")
                 .bind(DB::document(&json!(buffered))).bind(DB::bind_time(now())).bind(DB::string(row, "id")?)
@@ -350,7 +376,7 @@ where
         }
         let allowed = policy == "allow_all"
             || running.is_none()
-            || matches!(policy.as_str(), "cancel_other" | "terminate_other");
+            || policy == "terminate_other";
         if !allowed {
             let reason = format!("overlap_policy_{policy}");
             Self::record_skip(tx, row, &reason, context, None).await?;
@@ -358,10 +384,10 @@ where
             return Ok(Decision::Done(Trigger::Skipped(reason)));
         }
         if !closed
-            && matches!(policy.as_str(), "cancel_other" | "terminate_other")
+            && policy == "terminate_other"
             && let Some(workflow) = DB::optional_string(row, "latest_workflow_instance_id")?
         {
-            return Ok(Decision::Close { policy, workflow });
+            return Ok(Decision::Terminate { workflow });
         }
         Ok(Decision::Start { policy })
     }
@@ -381,9 +407,7 @@ where
         let schedule = DB::string(row, "schedule_id")?;
         let stored_policy = DB::string(row, "overlap_policy")?;
         let spec = DB::optional_document_row(row, "spec")?.unwrap_or(Value::Null);
-        let action = schedules::normalize_action_timeouts(
-            &DB::optional_document_row(row, "action")?.unwrap_or(Value::Null),
-        );
+        let action = DB::optional_document_row(row, "action")?.map(super::previous_release::schedule_action).unwrap_or(Value::Null);
         // An occurrence's run is named for it (Server #599); a manual trigger
         // has no occurrence and keeps a generated id.
         let instance_id = occurrence.map(|occurrence| Self::occurrence_instance_id(row, occurrence)).transpose()?;
@@ -682,10 +706,7 @@ where
         Self::query("UPDATE workflow_schedules SET buffered_actions=$1,updated_at=$2 WHERE id=$3")
             .bind(rest).bind(DB::bind_time(now())).bind(key).execute(&mut *tx).await?;
         Self::update_dispatch_count(&mut tx, key, buffered.len() as u64).await?;
-        let occurrence = action["occurrence_time"]
-            .as_str()
-            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-            .map(|time| time.with_timezone(&Utc));
+        let occurrence = action["occurrence_time"].as_str().and_then(occurrence_at);
         if let Some(occurrence) = occurrence
             && store.has_fired(&mut tx, &row, occurrence).await?
         {

@@ -41,44 +41,30 @@ stored in the event.
   claimed.
 - **Value.** Where the history holds the event that applied the signal, the
   value equals that event's `sequence`: the `SignalApplied` with the same
-  `signal_id`, or the `ConditionWaitSatisfied` whose `workflow_signal_id` is
-  the signal's ID.
+  `signal_id`, or in an older history the `ConditionWaitSatisfied` that names
+  the signal.
 - **Stability.** Once present, the value never changes and the member never
   goes away.
 
 ## Why it stays in the payload
 
-- **PHP compatibility.** Published PHP Server 2.0 and later added the member
-  the same way (`WorkflowTaskPoller::historyEventsWithSignalArgumentEnvelopes`).
-  The Workflow engine's embedded bridge did too
-  (`DefaultWorkflowTaskBridge::workerHistoryEventPayload`). Neither stored it
-  in the event. Native ported that presentation on 2026-10-23.
-- **Query and validation history.** Published PHP Server also added the member
-  to query-task and update-validation-task history
-  (`WorkflowQueryTaskBroker::historyEventsWithSignalArgumentEnvelopes`, since
-  PHP Server #1196). It read the signal's record without checking the query's
-  history cutoff, so a query could show a signal as applied by a workflow task
-  that completed after the cutoff. Native added the member on 2026-12-18
-  (Server [#1922](https://github.com/durable-workflow/server/issues/1922)) and
-  shows it only where the delivered history holds the application. Before
-  that, Native's query and validation history showed `SignalReceived` as
-  recorded.
-- **Released SDKs read it.**
-  - The PHP SDK's `AppliedSignals` counts a signal as applied when its
-    `SignalReceived` carries the member. Its query handlers and update
-    validators read a `QueryContext`, which does not read the member.
-  - The Python SDK uses it to bind a received signal to a selection-group
-    condition wait. Its query and validation worker also fills the member from
-    the signal record in an attached `history_export`, and keeps an integer
-    the event already carries.
-  - The Rust SDK exposes it on `QuerySignal`, from query history or else from
-    an attached `history_export`.
-  - The Go SDK reads it only to compare a retained `SignalReceived` with a
-    fresh read.
+Released SDKs read it:
 
-  Moving the member to a page-level field would break the PHP and Python
-  readers. Writing it into the stored event at apply time would rewrite
-  recorded history. An event read before the apply would still lack it.
+- The PHP SDK's `AppliedSignals` counts a signal as applied when its
+  `SignalReceived` carries the member. Its query handlers and update
+  validators read a `QueryContext`, which does not read the member.
+- The Python SDK uses it to bind a received signal to a selection-group
+  condition wait. Its query and validation worker also fills the member from
+  the signal record in an attached `history_export`, and keeps an integer
+  the event already carries.
+- The Rust SDK exposes it on `QuerySignal`, from query history or else from
+  an attached `history_export`.
+- The Go SDK reads it only to compare a retained `SignalReceived` with a
+  fresh read.
+
+Moving the member to a page-level field would break the PHP and Python
+readers. Writing it into the stored event at apply time would rewrite
+recorded history. An event read before the apply would still lack it.
 
 ## What an SDK must do
 
@@ -91,6 +77,5 @@ later copy. Any other difference is still a changed history. The Go SDK's
 A sticky history suffix or a continuation tail starts after the events the
 worker already holds. A cached `SignalReceived` therefore keeps its earlier
 form after the signal is applied. An SDK that reads the member must fill in the
-cached copy, for example from the applying `SignalApplied` or
-`ConditionWaitSatisfied` when it arrives. Otherwise a sticky replay can
+cached copy, for example from the applying `SignalApplied` when it arrives. Otherwise a sticky replay can
 differ from a cold replay.

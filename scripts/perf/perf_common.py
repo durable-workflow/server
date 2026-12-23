@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 CONTROL_PLANE_VERSION = os.environ.get("DW_PERF_CONTROL_PLANE_VERSION", "2")
-WORKER_PROTOCOL_VERSION = os.environ.get("DW_PERF_WORKER_PROTOCOL_VERSION", "1.2")
+WORKER_PROTOCOL_VERSION = "1.20"
 
 
 def runner_environment() -> str:

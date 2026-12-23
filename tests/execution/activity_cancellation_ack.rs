@@ -37,7 +37,7 @@ async fn a_retried_activity_acknowledges_on_its_live_task() {
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
     let second = cooperative_poll(&app, "activity").await;
     assert_ne!(second["task_id"], first["task_id"], "the retry has its own task");
-    let requested = request(&app, "POST", "/api/workflows/retried-ack/request-cancellation",
+    let requested = request(&app, "POST", "/api/workflows/retried-ack/cancel",
         json!({"reason":"stop the retry","cleanup_timeout_seconds":60})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     let request_id = requested.1["cancellation_request"]["request_id"].clone();
@@ -109,7 +109,7 @@ async fn resolved_activity_then_timer(app: &Router, workflow: &str) -> (Value, V
     let resumed = cooperative_poll(app, "workflow").await;
     let timer = finish_task(app, &resumed, json!([{"type":"start_timer","delay_seconds":3600}])).await;
     assert_eq!(timer.0, StatusCode::OK, "{}", timer.1);
-    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"stop after the activity","cleanup_timeout_seconds":60})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     let claimed = cooperative_poll(app, "workflow").await;
@@ -148,7 +148,7 @@ async fn an_activity_delivery_is_refused_at_a_resolved_activity_or_another_calls
     assert_eq!(task_retry::rows(&database, undelivered).await, 1);
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_run_timers WHERE status='pending'").await, 1);
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM activity_executions WHERE status='completed'").await, 1);
-    let duplicate = request(&app, "POST", "/api/workflows/resolved-activity/request-cancellation", json!({})).await;
+    let duplicate = request(&app, "POST", "/api/workflows/resolved-activity/cancel", json!({})).await;
     assert_eq!((duplicate.0, duplicate.1["duplicate"].clone()), (StatusCode::OK, json!(true)), "{}", duplicate.1);
     assert_eq!((duplicate.1["cancellation_request"]["delivery_sequence"].clone(),
         duplicate.1["cancellation_request"]["delivered_at"].clone()), (Value::Null, Value::Null), "{}", duplicate.1);
@@ -213,7 +213,7 @@ pub(super) async fn cancel_with_policy(app: &Router, workflow: &str, options: Va
         completion(&task, json!([command])), "1.20").await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     let activity = cooperative_poll(app, "activity").await;
-    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     assert_eq!(activity["run_id"], started["run_id"], "{workflow}: the activity runs: {activity}");
@@ -310,7 +310,7 @@ async fn an_activity_between_two_attempts_has_no_stop_to_wait_for() {
                     "failure":{"message":"refused","type":"ConnectionError"}}), "1.20").await;
             assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
         }
-        let requested = request(&app, "POST", "/api/workflows/between-attempts/request-cancellation",
+        let requested = request(&app, "POST", "/api/workflows/between-attempts/cancel",
             json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
         assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
         let claimed = cooperative_poll(&app, "workflow").await;
@@ -376,10 +376,10 @@ async fn a_refused_result_is_the_stop_that_a_run_cancellation_waits_for() {
 
 // An explicit `abandon` is admitted with a finite schedule_to_close_timeout
 // (Server #971), and refused without one, as Core's normalizer refuses it.
-// An explicit policy on protocol 1.19, or from a claim without the
-// cooperative capability, is refused before anything else.
+// An explicit policy from a claim without the cooperative capability is
+// refused before anything else.
 #[tokio::test]
-async fn an_explicit_abandon_needs_a_deadline_and_a_1_20_cooperative_claim() {
+async fn an_explicit_abandon_needs_a_deadline_and_a_cooperative_claim() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -394,9 +394,6 @@ async fn an_explicit_abandon_needs_a_deadline_and_a_1_20_cooperative_claim() {
         }
         json!([command])
     };
-    let old = finish_task(&app, &task, abandon(json!(600))).await;
-    assert_eq!((old.0, old.1["reason"].clone(), old.1["unavailable"].clone()),
-        (StatusCode::CONFLICT, json!("activity_cancellation_policy_not_supported"), json!(["request_protocol"])), "{}", old.1);
     let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
     let unbounded = published_schemas::refusing("abandon without schedule_to_close_timeout",
         request_protocol(&app, "POST", &path, completion(&task, abandon(Value::Null)), "1.20")).await;

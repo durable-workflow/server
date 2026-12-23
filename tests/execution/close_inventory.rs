@@ -134,19 +134,20 @@ async fn a_cooperative_cancellation_completes_over_a_thousand_open_timers() {
     let app = router(runtime.clone());
     let started = start(&app, "crowded-cooperative").await;
     fill(&app, "worker", json!(["echo"]), "crowded-cooperative", &started["run_id"], Open::Timers).await;
-    let (status, requested) = request(&app, "POST", "/api/workflows/crowded-cooperative/request-cancellation",
+    let (status, requested) = request(&app, "POST", "/api/workflows/crowded-cooperative/cancel",
         json!({"reason":"close it all","cleanup_timeout_seconds":60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let pending = requested["cancellation_request"].clone();
+    // Read before the poll: a page of this history takes seconds, and the task's lease runs.
+    let history = full_history(&app, "crowded-cooperative", &started["run_id"]).await;
+    let wait = history.iter().rev().find(|event| event["event_type"] == "SignalWaitOpened").expect("an open signal wait");
+    let sequence = wait["payload"]["sequence"].as_i64().unwrap();
     renew(&app, "worker", json!(["echo"])).await;
     let (status, polled) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
         json!({"worker_id":"worker","task_queue":"test","timeout_seconds":0}), "1.20").await;
     assert_eq!(status, StatusCode::OK, "{polled}");
     let root = polled["task"].clone();
     assert_eq!(root["run_id"], started["run_id"], "{polled}");
-    let history = full_history(&app, "crowded-cooperative", &started["run_id"]).await;
-    let wait = history.iter().rev().find(|event| event["event_type"] == "SignalWaitOpened").expect("an open signal wait");
-    let sequence = wait["payload"]["sequence"].as_i64().unwrap();
     let delivered = super::cooperative_children::deliver(&app, &root, &pending, sequence, "signal").await;
     assert_eq!((delivered.0, delivered.1["delivered"].clone()), (StatusCode::OK, json!(true)), "{}", delivered.1);
     let (status, body) = finish_task(&app, &root, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;

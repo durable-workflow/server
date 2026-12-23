@@ -52,7 +52,7 @@ fn done() -> Value {
 }
 
 async fn request_cancellation(app: &Router, run: &Value, cleanup_timeout_seconds: i64) -> Value {
-    let (status, body) = request(app, "POST", &format!("/api/workflows/{}/runs/{}/request-cancellation",
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{}/runs/{}/cancel",
         run["workflow_id"].as_str().unwrap(), run["run_id"].as_str().unwrap()),
         json!({"reason": "customer withdrew", "cleanup_timeout_seconds": cleanup_timeout_seconds})).await;
     assert!(status.is_success(), "{status} {body}");

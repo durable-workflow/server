@@ -97,7 +97,7 @@ store_methods! {
         self.register(json!({"worker_id":name, "task_queue":name, "runtime":"php",
             "supported_workflow_types":["grouped"], "supported_activity_types":["activity"], "capabilities":["local_activities"],
             "capability_manifest":{"local_activities":{"supported":true}}}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         self.start(json!({"workflow_id":name, "workflow_type":"grouped", "task_queue":name, "input":empty}),
             BTreeMap::new(), None, None).await.unwrap();
         let task = self.poll(json!({"worker_id":name,"task_queue":name,"timeout_seconds":0}), "workflow", "1.20")
@@ -381,11 +381,4 @@ async fn sqlite_group_commit_qualifies() {
     let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(file.to_str().unwrap()).await.unwrap());
     store.qualify_group_commit().await;
     store.close().await;
-}
-
-#[test]
-fn the_switch_is_read_from_its_documented_name() {
-    let source = include_str!("group_commit.rs");
-    assert!(source.contains(r#"std::env::var("DW_MYSQL_GROUP_COMMIT")"#), "the paired harness looks for this read");
-    assert!(crate::config_audit::NATIVE_HONORED.iter().any(|setting| setting.name == "DW_MYSQL_GROUP_COMMIT"));
 }

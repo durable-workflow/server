@@ -435,11 +435,12 @@ async fn workflow_failure_yields_to_original_cooperative_cancellation() {
         "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["cooperative_cancellation"]}),"1.20").await;
     assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
     let run = start(&app, "workflow-failure-cancel").await;
+    picked_up(&database).await;
     let requested = request(
         &app,
         "POST",
         &format!(
-            "/api/workflows/{}/runs/{}/request-cancellation",
+            "/api/workflows/{}/runs/{}/cancel",
             run["workflow_id"].as_str().unwrap(),
             run["run_id"].as_str().unwrap()
         ),

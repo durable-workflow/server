@@ -220,53 +220,6 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         $this->assertNotContains('workflow_task_completion_activity_poll', $caps['required']);
     }
 
-    public function test_workflow_poll_normalization_pending_is_a_closed_retryable_refusal(): void
-    {
-        $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
-        $valid = self::normalizationPendingHttpExample();
-        $schema->assertReferenceMatches('#/components/schemas/WorkflowPollNormalizationPending', $valid);
-        $this->assertContains(
-            ['$ref' => '#/components/schemas/WorkflowPollNormalizationPending'],
-            $this->spec['components']['responses']['WorkerServiceUnavailable']['content']['application/json']['schema']['anyOf'],
-        );
-        $this->expectException(AssertionFailedError::class);
-        $schema->assertReferenceMatches('#/components/schemas/WorkflowPollNormalizationPending', (object) [...(array) $valid, 'claim_admitted' => true]);
-    }
-
-    public static function invalidNormalizationPendingEnvelope(): iterable
-    {
-        $valid = (array) self::normalizationPendingHttpExample();
-        foreach (['protocol_version', 'server_capabilities'] as $key) {
-            $missing = $valid;
-            unset($missing[$key]);
-            yield 'missing '.$key => [$missing];
-        }
-        yield 'unknown field' => [$valid + ['unknown' => true]];
-        yield 'wrong protocol' => [array_replace($valid, ['protocol_version' => 'v1.20'])];
-        yield 'wrong capabilities' => [array_replace($valid, ['server_capabilities' => true])];
-    }
-
-    #[DataProvider('invalidNormalizationPendingEnvelope')]
-    public function test_normalization_pending_wire_envelope_rejects_missing_or_unrelated_fields(array $value): void
-    {
-        $schema = OpenApiSchema::fromFile(dirname(__DIR__, 2).'/resources/platform-protocol-specs/worker-protocol-api.openapi.yaml');
-        $schema->assertReferenceMatches('#/components/schemas/WorkflowPollNormalizationPending', self::normalizationPendingHttpExample());
-        $this->expectException(AssertionFailedError::class);
-        $schema->assertReferenceMatches('#/components/schemas/WorkflowPollNormalizationPending', (object) $value);
-    }
-
-    private static function normalizationPendingHttpExample(): \stdClass
-    {
-        $vectors = json_decode((string) file_get_contents(dirname(__DIR__, 2).'/resources/platform-protocol-specs/carried-poll-v1-vectors.json'), flags: JSON_THROW_ON_ERROR);
-        if (!$vectors instanceof \stdClass
-            || !$vectors->normalization_refusal_contract instanceof \stdClass
-            || !$vectors->normalization_refusal_contract->http_example instanceof \stdClass) {
-            throw new \UnexpectedValueException('Invalid normalization refusal wire fixture.');
-        }
-
-        return $vectors->normalization_refusal_contract->http_example;
-    }
-
     public static function invalidCarriedActivityPoll(): iterable
     {
         $valid = ['worker_id' => 'owner', 'task_queue' => 'queue', 'poll_request_id' => 'original-request'];
@@ -459,7 +412,7 @@ class WorkerProtocolOpenApiContractTest extends TestCase
     {
         $negotiation = $this->spec['x-durable-workflow-worker-protocol-negotiation'];
         $version = $this->nativeAdvertisedVersion();
-        $acceptedVersions = self::acceptedVersions($version);
+        $acceptedVersions = [$version];
 
         $this->assertSame($version, $negotiation['default_advertised_version']);
         $this->assertSame($acceptedVersions, $negotiation['accepted_request_versions_by_default']);
@@ -593,15 +546,8 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             $contract['worker_capabilities'],
         );
         $this->assertSame('contiguous_one_based', $contract['local_activities']['attempt_sequence']);
-        $this->assertSame(
-            '1.19',
-            $contract['local_activities']['attempt_reports_required_from_protocol_version'],
-        );
-        $this->assertSame('ignore', $contract['local_activities']['retained_nested_object_unknown_fields']);
-        $this->assertSame(
-            '1.19',
-            $contract['local_activities']['strict_nested_object_shape_from_protocol_version'],
-        );
+        $this->assertSame('required', $contract['local_activities']['attempt_reports']);
+        $this->assertSame('refused', $contract['local_activities']['nested_object_unknown_fields']);
         $this->assertSame(100, $contract['local_activities']['maximum_attempts']);
         $this->assertSame(1000, $contract['local_activities']['maximum_total_heartbeats']);
         $this->assertSame('server', $contract['local_activities']['durable_attempt_id_authority']);
@@ -625,12 +571,6 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             $contract['worker_capabilities'],
             $this->spec['components']['schemas']['PortableWorkerCapabilityManifest']['required'],
         );
-        foreach ($contract['worker_capabilities'] as $capability) {
-            $this->assertSame(
-                '1.18',
-                $registration['properties']['capabilities']['x-durable-workflow-version-gated-values'][$capability],
-            );
-        }
 
         $completion = $this->spec['components']['schemas']['WorkflowTaskCompleteRequest'];
         $this->assertSame(
@@ -697,17 +637,6 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         $this->assertSame(1, preg_match('/^pub const WORKER_PROTOCOL_VERSION: &str = "([0-9]+\.[0-9]+)";$/m', $runtime, $match));
 
         return $match[1];
-    }
-
-    /** @return list<string> */
-    private static function acceptedVersions(string $version): array
-    {
-        [$major, $minor] = array_map('intval', explode('.', $version, 2));
-
-        return array_map(
-            static fn (int $acceptedMinor): string => sprintf('%d.%d', $major, $acceptedMinor),
-            range(0, $minor),
-        );
     }
 
     public function test_message_stream_completion_metadata_is_machine_described(): void
@@ -800,7 +729,6 @@ class WorkerProtocolOpenApiContractTest extends TestCase
             ['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime'],
             $contract['canonical_type_names'],
         );
-        $this->assertSame('typed_search_attributes_unavailable', $contract['version_gate']['rejection_reason']);
         $this->assertSame(
             ['sequence', 'attributes', 'attribute_types'],
             $contract['history']['replay_identity'],

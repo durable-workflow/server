@@ -57,9 +57,7 @@ async fn a_task_snapshot_comes_only_from_the_events_own_run() {
         .register(
             json!({"worker_id":"record-worker","task_queue":"test","runtime":"php",
                 "supported_workflow_types":["echo"],"supported_activity_types":[]}),
-            &crate::runtime::QueryTaskConfig::default(),
-            None,
-        )
+            &crate::runtime::QueryTaskConfig::default())
         .await
         .unwrap();
     let mut runs = Vec::new();

@@ -73,7 +73,7 @@ async fn abandon_then_cancel(app: &Router, workflow: &str, options: Value, ordin
             }
         }
     }
-    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     let request_id = requested.1["cancellation_request"]["request_id"].clone();
@@ -202,7 +202,7 @@ async fn an_abandoned_activity_is_refused_after_any_other_close_or_without_its_h
         completion(&task, json!([abandon])), "1.20").await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
     let activity = cooperative_poll(&app, "activity").await;
-    let requested = request(&app, "POST", "/api/workflows/abandon-terminated/request-cancellation",
+    let requested = request(&app, "POST", "/api/workflows/abandon-terminated/cancel",
         json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
     let resumed = cooperative_poll(&app, "workflow").await;
     let delivered = request_protocol(&app, "POST",

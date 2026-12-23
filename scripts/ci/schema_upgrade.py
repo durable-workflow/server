@@ -239,7 +239,7 @@ class Api:
     def call(self, method, path, body=None):
         headers = {"Authorization": f"Bearer {TOKEN}", "X-Namespace": "default", "Accept": "application/json",
                    "Content-Type": "application/json", "X-Durable-Workflow-Control-Plane-Version": "2",
-                   "X-Durable-Workflow-Protocol-Version": "1.0"}
+                   "X-Durable-Workflow-Protocol-Version": "1.20"}
         request = urllib.request.Request(self.url + path, None if body is None else json.dumps(body).encode(), headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=60) as answer:

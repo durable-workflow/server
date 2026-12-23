@@ -576,7 +576,7 @@ async fn same_worker_id_isolated_claims_completion_and_deregistration_by_namespa
             &app,
             "alpha",
             "DELETE",
-            "/api/worker/registrations/shared-worker",
+            "/api/workers/shared-worker",
             Value::Null
         )
         .await
@@ -906,7 +906,7 @@ async fn named_namespace_commands_like_php() {
 
     let (status, body) = scoped(&app, "gamma", "POST", "/api/workflows/named-commands/repair", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = scoped(&app, "gamma", "POST", "/api/workflows/named-commands/request-cancellation",
+    let (status, body) = scoped(&app, "gamma", "POST", "/api/workflows/named-commands/cancel",
         json!({"reason":"stop"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let history_path = format!("/api/workflows/named-commands/runs/{}/history", started["run_id"].as_str().unwrap());

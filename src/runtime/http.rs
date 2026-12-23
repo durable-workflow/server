@@ -30,9 +30,7 @@ pub(super) struct AuthenticatedPrincipal {
 }
 
 pub fn router(runtime: Runtime) -> Router {
-    let request_metrics = HttpRequestMetrics::new(matches!(
-        std::env::var("DW_HTTP_ACCESS_LOG").as_deref(), Ok("1" | "true"),
-    ));
+    let request_metrics = HttpRequestMetrics::new(crate::settings::flag("DW_HTTP_ACCESS_LOG", false));
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/ready", get(ready))
@@ -84,7 +82,6 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/workflow-version-usage", get(version_usage))
         .route("/api/bridge-adapters/webhook/{adapter}", post(bridge_webhook))
         .route("/api/workflows/import/embedded-v2", post(import_embedded_v2))
-        .route("/api/workflows/import/waterline-v1", post(import_waterline_v1))
         .route("/api/activities", get(list_activities).post(start_activity))
         .route("/api/activities/{activity_id}", get(show_activity))
         .route(
@@ -167,14 +164,6 @@ pub fn router(runtime: Runtime) -> Router {
             post(super::workflow_streams::close),
         )
         .route(
-            "/api/workflows/{workflow_id}/request-cancellation",
-            post(request_cancellation_current),
-        )
-        .route(
-            "/api/workflows/{workflow_id}/runs/{run_id}/request-cancellation",
-            post(request_cancellation_run),
-        )
-        .route(
             "/api/workflows/{workflow_id}/runs/{run_id}/cancel",
             post(cancel_run),
         )
@@ -248,7 +237,6 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/worker/sessions/{session_id}/heartbeat", post(heartbeat_worker_session))
         .route("/api/worker-sessions", get(list_worker_sessions))
         .route("/api/worker-sessions/{session_id}", get(show_worker_session))
-        .route("/api/worker/registrations/{worker_id}", delete(deregister))
         .route(
             "/api/worker/registrations/{worker_id}/deregister",
             post(deregister_fenced),
@@ -329,7 +317,6 @@ pub fn router(runtime: Runtime) -> Router {
             get(describe_worker).delete(remove_worker),
         )
         .route("/api/worker/workflow-tasks/poll", post(poll_workflow))
-        .route("/api/worker/workflow-tasks/offers", post(offer_workflow))
         .route(
             "/api/worker/workflow-tasks/{task_id}/deliver-cancellation",
             post(deliver_cancellation),
@@ -378,7 +365,6 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/worker/activity-tasks/poll", post(poll_activity))
         .route("/api/worker/activity-tasks/{task_id}/admit", post(admit_activity_delivery))
         .route("/api/worker/activity-tasks/{task_id}/release", post(release_activity_delivery))
-        .route("/api/worker/activity-tasks/offers", post(offer_activity))
         .route(
             "/api/worker/activity-tasks/{task_id}/status",
             post(activity_status),
@@ -416,7 +402,6 @@ pub fn router(runtime: Runtime) -> Router {
             post(complete_activity_continuation),
         )
         .route("/api/worker/query-tasks/poll", post(poll_query))
-        .route("/api/worker/query-tasks/offers", post(offer_query))
         .route(
             "/api/worker/query-tasks/{task_id}/status",
             get(query_status),
@@ -427,7 +412,6 @@ pub fn router(runtime: Runtime) -> Router {
         )
         .route("/api/worker/query-tasks/{task_id}/fail", post(fail_query))
         .route("/api/worker/update-validation-tasks/poll", post(poll_update_validation))
-        .route("/api/worker/update-validation-tasks/offers", post(offer_validation))
         .route(
             "/api/worker/update-validation-tasks/{task_id}/approve",
             post(approve_update_validation),
@@ -444,9 +428,9 @@ pub fn router(runtime: Runtime) -> Router {
         app
     };
     let api = app
-        .fallback(route_fallback)
-        .method_not_allowed_fallback(route_fallback)
-        .layer(middleware::from_fn(super::waterline_import::read_only_guard))
+        .fallback(route_not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn(super::v1_projection::read_only_guard))
         .layer(middleware::from_fn(empty_list_body))
         // `payload_limits` reads and bounds every body first.
         .layer(DefaultBodyLimit::disable())
@@ -772,21 +756,10 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
             // since v1.10.0 (Server #2096).
             || matches!(task_operation, Some("history" | "heartbeat" | "cancellation-scopes/checkpoint"))
             || path == "/api/worker/workflow-tasks/poll");
-    let maximum_worker_minor = if continuation_request {
-        super::continuations::TARGET_BUILD_PROTOCOL_MINOR
-    } else {
-        super::DEFAULT_WORKER_PROTOCOL_MAXIMUM_MINOR
-    };
     let compatible = if worker {
-        requested.is_some_and(|v| {
-            v.split_once('.').is_some_and(|(major, minor)| {
-                major == "1"
-                    && !minor.is_empty()
-                    && minor.bytes().all(|c| c.is_ascii_digit())
-                    && minor.parse::<u8>().is_ok_and(|n| n <= maximum_worker_minor
-                        || (turn_request && n == super::workflow_turns::PROTOCOL_MINOR && v == super::workflow_turns::PROTOCOL_VERSION))
-            })
-        })
+        requested.is_some_and(|version| version == super::WORKER_PROTOCOL_VERSION
+            || continuation_request && version == super::continuations::TARGET_BUILD_PROTOCOL_VERSION
+            || turn_request && version == super::workflow_turns::PROTOCOL_VERSION)
     } else {
         // A scraper cannot be relied on to send the control-plane header.
         requested == Some(version) || (path == "/api/cluster/info" || path == METRICS_PATH) && requested.is_none()
@@ -813,7 +786,7 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
             }
         } else if worker {
             format!(
-                "Worker requested protocol version {}; this server supports 1.20. Workers may target any 1.x version with x ≤ 20. Upgrade the worker to a release that targets a compatible version, or connect to a server that matches.",
+                "Worker requested protocol version {}; this server supports 1.20. Upgrade the worker to a release that sends 1.20, or connect to a server that matches.",
                 requested.unwrap()
             )
         } else {
@@ -859,18 +832,6 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
                 "remediation":"Register the namespace via POST /api/namespaces, or send an X-Namespace header naming an existing namespace."});
             return admission_error(request, worker, StatusCode::NOT_FOUND, body).await;
         }
-        if namespace != "default" && !named_namespace_operation(request.method().as_str(), &path) {
-            // A request PHP has no route for gets PHP's 404 or 405 in any
-            // namespace; only an operation PHP serves is refused here.
-            if !matches!(super::route_fallback::answer(request.method().as_str(), &path),
-                super::route_fallback::Answer::NotImplemented)
-            {
-                return route_fallback(request.method().clone(), request.uri().clone()).await;
-            }
-            return admission_error(request,worker,StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"reason":"development_namespace_operation_unqualified","namespace":namespace,
-                    "message":"This operation is not implemented for named namespaces in the unpublished execution slice."})).await;
-        }
         request
             .extensions_mut()
             .insert(runtime.in_namespace(&namespace));
@@ -902,7 +863,7 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
 /// Every answer on a plane carries its version header, and every worker
 /// answer its body envelope.
 pub(super) async fn finish_answer(mut response: Response, worker: bool, header: &'static str, version: &'static str) -> Response {
-    if worker && response.extensions().get::<ExactTaskOfferRefusal>().is_none() {
+    if worker {
         response = worker_protocol_envelope(response).await;
     }
     response.headers_mut().entry(header).or_insert(HeaderValue::from_static(version));
@@ -1039,202 +1000,6 @@ async fn typed_refusal_envelope(response: Response, route: Option<Request>, work
         response.headers_mut().insert("retry-after", retry.clone());
     }
     response
-}
-
-/// The methods a named namespace may use on a route.
-#[derive(Clone, Copy)]
-enum Allowed {
-    Any,
-    Only(&'static [&'static str]),
-}
-
-const READ: Allowed = Allowed::Only(&["GET"]);
-const WRITE: Allowed = Allowed::Only(&["POST"]);
-const READ_WRITE: Allowed = Allowed::Only(&["GET", "POST"]);
-
-/// What follows a family's prefix.
-#[derive(Clone, Copy)]
-enum Rest {
-    Anything,
-    NonEmpty,
-    OneSegment,
-}
-
-/// Route families a named namespace may use, by prefix.
-const NAMESPACE_FAMILIES: [(&str, Rest, Allowed); 10] = [
-    // Runtime credentials are server-wide; the namespace only scopes a tenant.
-    ("/api/runtime-credentials/", Rest::Anything, Allowed::Any),
-    ("/api/external-payloads/v1/", Rest::Anything, READ),
-    // The service catalog reads are namespace-scoped.
-    ("/api/service-catalog/", Rest::Anything, READ),
-    // Schedules are namespace-scoped rows, as in PHP.
-    ("/api/schedules/", Rest::Anything, Allowed::Any),
-    // Standalone activities are host runs in the requested namespace.
-    ("/api/activities/", Rest::OneSegment, READ),
-    // The registry is namespace-scoped state with no default-namespace selector.
-    ("/api/search-attributes/", Rest::OneSegment, Allowed::Only(&["DELETE"])),
-    // Deregistration deletes only the namespace's own registration.
-    ("/api/workers/", Rest::OneSegment, Allowed::Only(&["GET", "DELETE"])),
-    // Deployments are the namespace's own build-id rollouts.
-    ("/api/deployments/", Rest::NonEmpty, READ_WRITE),
-    // A bridge event acts on workflows of the requested namespace.
-    ("/api/bridge-adapters/webhook/", Rest::OneSegment, WRITE),
-    // Worker session visibility reads the namespace's own sessions.
-    ("/api/worker-sessions/", Rest::OneSegment, READ),
-];
-
-fn named_namespace_operation(method: &str, path: &str) -> bool {
-    match namespace_route(path) {
-        Some(Allowed::Any) => true,
-        Some(Allowed::Only(methods)) => methods.contains(&method),
-        None => false,
-    }
-}
-
-/// The methods a named namespace may use on `path`. Other routes are refused,
-/// so unimplemented families never reach default-namespace selectors; each
-/// further family needs its own shared namespace fixtures.
-fn namespace_route(path: &str) -> Option<Allowed> {
-    exact_namespace_route(path)
-        // The catalog routes act on the namespace's own rows and calls.
-        .or_else(|| (catalog_admin_route(path) || catalog_call_route(path)).then_some(Allowed::Any))
-        .or_else(|| {
-            NAMESPACE_FAMILIES.iter().find_map(|(prefix, shape, allowed)| {
-                let rest = path.strip_prefix(prefix)?;
-                let fits = match shape {
-                    Rest::Anything => true,
-                    Rest::NonEmpty => !rest.is_empty(),
-                    Rest::OneSegment => !rest.is_empty() && !rest.contains('/'),
-                };
-                fits.then_some(*allowed)
-            })
-        })
-        .or_else(|| path.strip_prefix("/api/task-queues/").and_then(task_queue_route))
-        .or_else(|| path.strip_prefix("/api/workflows/").and_then(workflow_route))
-        .or_else(|| path.strip_prefix("/api/worker/").and_then(worker_route))
-}
-
-fn exact_namespace_route(path: &str) -> Option<Allowed> {
-    Some(match path {
-        "/api/runtime-credentials" | "/api/schedules" => Allowed::Any,
-        "/api/workflow-version-usage" => READ,
-        "/api/workflows" | "/api/activities" | "/api/search-attributes" => READ_WRITE,
-        // The metrics describe the namespace's own state, read by GET or POST.
-        "/api/system/metrics" => READ_WRITE,
-        // The scrape exposition reads only the requested namespace (Server #534).
-        METRICS_PATH => READ,
-        // An import writes into the requested namespace.
-        "/api/external-payloads/v1" | "/api/storage/test" | "/api/workflows/import/embedded-v2"
-        | "/api/workflows/import/waterline-v1" | "/api/workflows/import/history" => WRITE,
-        "/api/task-queues"
-        | "/api/deployments"
-        | "/api/workers"
-        | "/api/worker-sessions"
-        | "/api/system/operator-metrics"
-        | "/api/system/health"
-        | "/api/system/operator-dashboard"
-        | "/api/system/operator-dashboard/bounded"
-        | "/api/system/operator-dashboard/bounded/workflow-types"
-        | "/api/system/prometheus-metrics"
-        | "/api/system/external-payload-cleanup"
-        // The online-backup hold is server-wide; like every system route it
-        // needs an admin, which native never binds to a tenant.
-        | "/api/system/external-payload-backup-hold"
-        // Retention reads and prunes the namespace's own runs; the activity
-        // timeout scan spans namespaces in PHP too.
-        | "/api/system/retention"
-        | "/api/system/activity-timeouts"
-        | "/api/system/repair" => READ,
-        // The repair pass is server-wide in PHP too. The cleanup pass reclaims
-        // only the namespace's own expired payloads.
-        "/api/system/retention/pass"
-        | "/api/system/activity-timeouts/pass"
-        | "/api/system/repair/pass"
-        | "/api/system/external-payload-cleanup/pass"
-        | "/api/system/external-payload-backup-hold/acquire"
-        | "/api/system/external-payload-backup-hold/renew"
-        | "/api/system/external-payload-backup-hold/release" => WRITE,
-        _ => return None,
-    })
-}
-
-/// Task queue views, build-id cohorts and fairness are namespace-scoped reads;
-/// rollout changes act on the namespace's own cohorts. An activity dispatch
-/// pause (Server #577) is a row keyed by the requested namespace.
-fn task_queue_route(rest: &str) -> Option<Allowed> {
-    match rest.split('/').collect::<Vec<_>>().as_slice() {
-        [queue, ..] if queue.is_empty() => None,
-        [_] | [_, "build-ids" | "priority-fairness" | "activity-dispatch"] => Some(READ),
-        [_, "staged-workflow-patches"] => Some(READ_WRITE),
-        [_, "staged-workflow-patches", "activate"] => Some(WRITE),
-        // Server #519: retirement inspection reads; the guarded action writes.
-        [_, "retirement"] => Some(READ),
-        [_, "build-ids", "promote" | "drain" | "resume"] | [_, "activity-dispatch", "pause" | "resume"] | [_, "retire"] => Some(WRITE),
-        _ => None,
-    }
-}
-
-fn workflow_route(rest: &str) -> Option<Allowed> {
-    match rest.split('/').collect::<Vec<_>>().as_slice() {
-        [_, "observation"]
-        | [_, "runs", _, "observation"]
-        | [_, "runs", _, "activities", _, "result"]
-        // Waterline's run detail: the run list, debug view and history export.
-        // Each reads the instance within the request's namespace first.
-        | [_, "runs"]
-        | [_, "debug"]
-        | [_, "runs", _, "debug"]
-        | [_, "runs", _, "history", "export"]
-        | [_, "runs", _, "streams"]
-        | [_, "runs", _, "streams", _]
-        | [_, "message-streams"]
-        | [_, "message-streams", _]
-        | [_, "nexus-operations"]
-        | [_, "runs", _, "nexus-operations"]
-        // A retained update's receipt, read in the request's namespace.
-        | [_, "updates", _]
-        | [_, "runs", _, "updates", _] => Some(READ),
-        // A run's durable streams are rows in the request's namespace.
-        [_, "runs", _, "streams", _, "items"] => Some(READ_WRITE),
-        [_, "runs", _, "streams", _, "close"] | [_, "message-streams", _, "messages"] => Some(WRITE),
-        [_, "signal" | "signal-with-start" | "query" | "update", _]
-        | [_, "runs", _, "signal" | "query" | "update", _]
-        | [_, "repair" | "request-cancellation"]
-        | [_, "runs", _, "repair" | "request-cancellation" | "redrive"] => Some(WRITE),
-        [_]
-        | [_, "cancel" | "terminate" | "archive"]
-        | [_, "runs", _]
-        | [_, "runs", _, "history" | "cancel" | "terminate" | "archive" | "activities"] => Some(Allowed::Any),
-        _ => None,
-    }
-}
-
-fn worker_route(rest: &str) -> Option<Allowed> {
-    matches!(
-        rest.split('/').collect::<Vec<_>>().as_slice(),
-        ["register" | "heartbeat"]
-            | ["registrations", _]
-            | ["registrations", _, "deregister"]
-            | ["sessions"]
-            | ["sessions", _]
-            | ["sessions", _, "heartbeat"]
-            | ["workflow-tasks" | "activity-tasks", "poll"]
-            | ["workflow-tasks" | "activity-tasks" | "query-tasks" | "update-validation-tasks", "offers"]
-            | ["query-tasks", "poll"]
-            | ["query-tasks", _, "complete" | "fail" | "status"]
-            | ["update-validation-tasks", "poll"]
-            | ["update-validation-tasks", _, "approve" | "reject"]
-            | ["workflow-tasks", _, "complete" | "fail" | "history" | "heartbeat" | "deliver-cancellation"]
-            | ["workflow-tasks", _, "cancellation-scopes", "open" | "prepare" | "deliver" | "checkpoint"]
-            | ["workflow-tasks", _, "local-activities", "prepare" | "recover" | "checkpoint" | "checkpoint-group"]
-            | ["workflow-tasks", _, "local-activities", _, "control" | "heartbeat" | "outcome" | "acknowledge-cancellation"]
-            | ["activity-tasks", _, "complete" | "fail" | "heartbeat" | "status" | "renew-lease" | "acknowledge-cancellation"]
-            // Provisional delivery and activity continuations act on the task
-            // through the namespace-scoped task row, like the routes above.
-            | ["activity-tasks", _, "admit" | "release"]
-            | ["activity-tasks", _, "continuation", "history" | "complete"]
-    )
-    .then_some(Allowed::Any)
 }
 
 async fn list_namespaces(
@@ -1565,8 +1330,6 @@ async fn cluster(
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Value>> {
-    let auth_composition: Value = serde_json::from_str(include_str!("auth-composition.v1.json"))
-        .expect("valid bundled carrier auth composition contract");
     // Server 2.11.1's service catalog read contract. Native serves its eight
     // reads; the SDK requires this advertisement before calling them.
     let service_catalog: Value =
@@ -1577,7 +1340,7 @@ async fn cluster(
     let limits = super::payload_discovery::limits()?;
     let structural_limits = runtime.cluster_structural_limits(&metrics_config(&runtime)).await?;
     let request_contract = super::visibility::request_contract();
-    let client_compatibility = super::cluster_info::client_compatibility(&auth_composition, &request_contract);
+    let client_compatibility = super::cluster_info::client_compatibility(&request_contract);
     let mut control_capabilities = super::cluster_info::capabilities();
     super::avro_json_ingress::advertise(&runtime, &mut control_capabilities);
     // Server #2017: every worker answer but a registration's carries the same
@@ -1619,7 +1382,6 @@ async fn cluster(
             "answer_capabilities": answer_capabilities, "answer_capabilities_digest": answer_capabilities_digest,
             "worker_runtimes": super::worker_admission::worker_runtimes(),
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
-        "auth_composition_contract": auth_composition,
         "service_catalog_read_contract": service_catalog,
         "message_streams_contract": super::message_streams::manifest(),
         "payload_codec": "avro"}),
@@ -1776,15 +1538,6 @@ async fn import_workflow_history(
     Ok((status, Json(answer)))
 }
 
-/// `POST /api/workflows/import/waterline-v1`.
-async fn import_waterline_v1(
-    Extension(runtime): Extension<Runtime>,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<Value>)> {
-    let (status, answer) = runtime.import_waterline_v1(&body).await?;
-    Ok((status, Json(answer)))
-}
-
 /// `POST /api/activities`: a standalone activity in its own host run.
 async fn start_activity(
     Extension(runtime): Extension<Runtime>,
@@ -1896,31 +1649,44 @@ async fn list_runs(
     Ok(Json(operation().response(runs)))
 }
 
-async fn close(
+/// `POST /api/workflows/{id}/cancel` and its run-targeted route: the workflow
+/// gets the time to clean up (Server #2183).
+async fn cancel(
     runtime: Runtime,
     request: CommandRequest,
-    command: TerminalCommand,
     workflow_id: &str,
     run_id: Option<&str>,
     mut body: Value,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let operation = || match command {
-        TerminalCommand::Cancel => super::control_plane::Operation::Cancel,
-        TerminalCommand::Terminate => super::control_plane::Operation::Terminate,
-    };
-    let name = match command {
-        TerminalCommand::Cancel => {
-            super::observability_context::take(&mut body);
-            "cancel"
-        }
-        TerminalCommand::Terminate => "terminate",
-    };
-    let context = request.context(&body, workflow_id, name, metadata(&[
+    let operation = || super::control_plane::Operation::Cancel;
+    let trace_parent = runtime.take_command_trace_parent(&mut body);
+    let context = request.context(&body, workflow_id, "cancel", metadata(&[
         ("request_id", present(&body, "request_id")),
         ("reason", present(&body, "reason")),
     ]));
     let (status, response) = runtime
-        .close_workflow(command, workflow_id, run_id, body, Some(context))
+        .request_cancellation(workflow_id, run_id, body, Some(context), trace_parent.as_deref())
+        .await
+        .map_err(|error| operation().refusal(error, workflow_id, run_id))?;
+    Ok((status, Json(operation().response(response))))
+}
+
+/// `POST /api/workflows/{id}/terminate` and its run-targeted route: the run
+/// closes at once.
+async fn terminate(
+    runtime: Runtime,
+    request: CommandRequest,
+    workflow_id: &str,
+    run_id: Option<&str>,
+    body: Value,
+) -> Result<(StatusCode, Json<Value>)> {
+    let operation = || super::control_plane::Operation::Terminate;
+    let context = request.context(&body, workflow_id, "terminate", metadata(&[
+        ("request_id", present(&body, "request_id")),
+        ("reason", present(&body, "reason")),
+    ]));
+    let (status, response) = runtime
+        .close_workflow(TerminalCommand::Terminate, workflow_id, run_id, body, Some(context))
         .await
         .map_err(|error| operation().refusal(error, workflow_id, run_id))?;
     Ok((status, Json(operation().response(response))))
@@ -1989,7 +1755,7 @@ async fn cancel_current(
     Path(workflow_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(runtime, request, TerminalCommand::Cancel, &workflow_id, None, body).await
+    cancel(runtime, request, &workflow_id, None, body).await
 }
 
 async fn terminate_current(
@@ -1998,15 +1764,7 @@ async fn terminate_current(
     Path(workflow_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(
-        runtime,
-        request,
-        TerminalCommand::Terminate,
-        &workflow_id,
-        None,
-        body,
-    )
-    .await
+    terminate(runtime, request, &workflow_id, None, body).await
 }
 
 async fn repair_current(
@@ -2084,15 +1842,7 @@ async fn cancel_run(
     Path((workflow_id, run_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(
-        runtime,
-        request,
-        TerminalCommand::Cancel,
-        &workflow_id,
-        Some(&run_id),
-        body,
-    )
-    .await
+    cancel(runtime, request, &workflow_id, Some(&run_id), body).await
 }
 
 async fn terminate_run(
@@ -2101,43 +1851,7 @@ async fn terminate_run(
     Path((workflow_id, run_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    close(
-        runtime,
-        request,
-        TerminalCommand::Terminate,
-        &workflow_id,
-        Some(&run_id),
-        body,
-    )
-    .await
-}
-
-async fn request_cancellation_current(
-    Extension(runtime): Extension<Runtime>,
-    request: CommandRequest,
-    Path(workflow_id): Path<String>,
-    Json(mut body): Json<Value>,
-) -> Result<(StatusCode, Json<Value>)> {
-    let trace_parent = runtime.take_command_trace_parent(&mut body);
-    let context = request.context(&body, &workflow_id, "request_cancellation", json!({}));
-    let (status, response) = runtime
-        .request_cancellation(&workflow_id, None, body, Some(context), trace_parent.as_deref())
-        .await?;
-    Ok((status, Json(response)))
-}
-
-async fn request_cancellation_run(
-    Extension(runtime): Extension<Runtime>,
-    request: CommandRequest,
-    Path((workflow_id, run_id)): Path<(String, String)>,
-    Json(mut body): Json<Value>,
-) -> Result<(StatusCode, Json<Value>)> {
-    let trace_parent = runtime.take_command_trace_parent(&mut body);
-    let context = request.context(&body, &workflow_id, "request_cancellation", json!({}));
-    let (status, response) = runtime
-        .request_cancellation(&workflow_id, Some(&run_id), body, Some(context), trace_parent.as_deref())
-        .await?;
-    Ok((status, Json(response)))
+    terminate(runtime, request, &workflow_id, Some(&run_id), body).await
 }
 
 async fn signal_current(
@@ -2440,7 +2154,7 @@ async fn register(
     let protocol = request_protocol(&headers)?;
     let mut body = super::worker_admission::normalize_registration(&raw, protocol.trim())
         .map_err(worker_refusal)?;
-    let turns = runtime.workflow_turn_negotiation() && protocol.trim() == super::WORKER_PROTOCOL_VERSION
+    let turns = runtime.workflow_turn_negotiation()
         && super::workflow_turns::supported(&raw["capability_manifest"]);
     let child_inputs = turns && super::workflow_turns::child_inputs_supported(&raw["capability_manifest"]);
     let group_inputs = turns && super::workflow_turns::group_inputs_supported(&raw["capability_manifest"]);
@@ -2487,8 +2201,6 @@ async fn register(
         .collect();
     let grouped_condition_replay = flags.iter().any(|flag| flag == "grouped_condition_wait_replay");
     body["capabilities"] = json!(flags);
-    let negotiate = protocol.trim() == "1.20"
-        && body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|flag| flag == "task_delivery_offers"));
     // Server #1598: a strict registration is refused, writing nothing,
     // unless this server can serve that worker without binary Avro.
     let strict = super::avro_json_strict::requested(&body["capabilities"]);
@@ -2500,15 +2212,10 @@ async fn register(
         return Err(worker_refusal(refusal));
     }
     let confirmation = super::avro_json_strict::confirmation(runtime.strict_phases(), &body);
-    let registered = runtime.register(body, Some(protocol)).await.map_err(worker_refusal)?;
+    let registered = runtime.register(body).await.map_err(worker_refusal)?;
     let mut response = worker_envelope(registered, capabilities());
     if strict {
         response["avro_json_strict"] = confirmation;
-    }
-    if negotiate && response["registration_token"].is_string()
-        && let Some(descriptor) = runtime.task_delivery_descriptor()
-    {
-        response["server_capabilities"]["task_delivery"] = descriptor;
     }
     // Earlier SDKs recognize this server flag but cannot replay a physical
     // reopen. Publish it only to workers that implement the replay contract.
@@ -2843,21 +2550,17 @@ fn session_answer(answer: super::worker_sessions::Answer) -> Response {
 
 async fn create_worker_session(
     Extension(runtime): Extension<Runtime>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    let protocol = request_protocol(&headers)?;
-    runtime.create_worker_session(body, protocol).await.map(session_answer).map_err(worker_refusal)
+    runtime.create_worker_session(body).await.map(session_answer).map_err(worker_refusal)
 }
 
 async fn heartbeat_worker_session(
     Extension(runtime): Extension<Runtime>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    let protocol = request_protocol(&headers)?;
-    runtime.heartbeat_worker_session(&session_id, body, protocol).await.map(session_answer).map_err(worker_refusal)
+    runtime.heartbeat_worker_session(&session_id, body).await.map(session_answer).map_err(worker_refusal)
 }
 
 /// The holder may name itself in the JSON body or as `?worker_id=`.
@@ -2865,10 +2568,8 @@ async fn close_worker_session(
     Extension(runtime): Extension<Runtime>,
     Path(session_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response> {
-    let protocol = request_protocol(&headers)?;
     let mut fields = if body.is_empty() {
         json!({})
     } else {
@@ -2879,7 +2580,7 @@ async fn close_worker_session(
     {
         fields["worker_id"] = json!(worker_id);
     }
-    runtime.close_worker_session(&session_id, fields, protocol).await.map(session_answer).map_err(worker_refusal)
+    runtime.close_worker_session(&session_id, fields).await.map(session_answer).map_err(worker_refusal)
 }
 
 async fn list_worker_sessions(Extension(runtime): Extension<Runtime>) -> Result<Json<Value>> {
@@ -2892,10 +2593,9 @@ async fn show_worker_session(Extension(runtime): Extension<Runtime>, Path(sessio
 
 async fn worker_heartbeat(
     Extension(runtime): Extension<Runtime>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
-    runtime.worker_heartbeat(body, Some(request_protocol(&headers)?)).await.map(Json)
+    runtime.worker_heartbeat(body).await.map(Json)
 }
 fn metrics_config(runtime: &Runtime) -> super::operator_metrics::MetricsConfig {
     super::operator_metrics::MetricsConfig {
@@ -3351,7 +3051,7 @@ async fn deployment_action(
         .rsplit_once('/')
         .and_then(|(name, action)| super::deployments::Action::named(action).map(|action| (name, action)))
     else {
-        return route_fallback(axum::http::Method::POST, uri).await;
+        return route_not_found(uri).await;
     };
     match runtime.deployment_action(name, action).await {
         Ok((status, body)) => (status, Json(body)).into_response(),
@@ -3363,12 +3063,6 @@ async fn describe_worker(
     Path(worker_id): Path<String>,
 ) -> Result<Json<Value>> {
     runtime.describe_worker(&worker_id).await.map(Json)
-}
-async fn deregister(
-    Extension(runtime): Extension<Runtime>,
-    Path(worker_id): Path<String>,
-) -> Result<Json<Value>> {
-    runtime.deregister(&worker_id).await.map(Json)
 }
 async fn remove_worker(
     Extension(runtime): Extension<Runtime>,
@@ -3434,73 +3128,11 @@ fn poll_rules(body: &Value, rules: &super::validation::Rules) -> Result<()> {
     super::validation::validate(&super::validation::request_fields(body.clone()), rules).map_err(worker_refusal)
 }
 
-#[derive(Clone)]
-struct ExactTaskOfferRefusal;
-
-async fn worker_offer(runtime: Runtime, headers: HeaderMap, body: Value, kind: &'static str) -> Result<Response> {
-    use super::task_offer_dispatch as delivery;
-    let protocol = request_protocol(&headers)?.trim();
-    if runtime.auth.anonymous {
-        return Err(refuse(StatusCode::UNAUTHORIZED, "task_offer_authentication_required"));
-    }
-    if protocol != "1.20"
-        || headers.get(delivery::DELIVERY_HEADER).and_then(|value| value.to_str().ok()) != Some(delivery::DELIVERY_PROTOCOL)
-        || headers.get_all(delivery::DELIVERY_HEADER).iter().count() != 1
-    {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_task_delivery_protocol"));
-    }
-    poll_rules(&body, if kind == "workflow" { WORKFLOW_POLL_RULES } else { ACTIVITY_POLL_RULES })?;
-    let (status, answer) = runtime.handle_task_offer(kind, &body, protocol).await?;
-    // Each definitive answer is decided under the transition lock after the
-    // logical poll's receipt was read. The worker releases only the selected
-    // packet (or, for authority loss, the old incarnation), so the body is
-    // exactly `task`, `poll_status` and `reason`, without the worker envelope.
-    let definitive = status == StatusCode::CONFLICT && matches!(answer["reason"].as_str(),
-        Some("task_offer_expired" | "task_offer_unclaimable" | "task_offer_lease_ended"
-            | "task_offer_conflict" | "worker_registration_lost_authority"));
-    if definitive {
-        let mut response = (status, Json(answer)).into_response();
-        response.extensions_mut().insert(ExactTaskOfferRefusal);
-        return Ok(response);
-    }
-    if kind == "activity" || !answer["task"].is_object() {
-        return Ok((status, Json(answer)).into_response());
-    }
-    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
-    let surface = match kind {
-        "query" => super::avro_json_workflow_egress::Surface::Query,
-        "update_validation" => super::avro_json_workflow_egress::Surface::UpdateValidation,
-        _ => poll_surface(&answer),
-    };
-    Ok(workflow_task_response(&runtime, &headers, &body, surface, status, answer, page).await)
-}
-
-macro_rules! task_offer_endpoint {
-    ($handler:ident, $kind:literal) => {
-        async fn $handler(Extension(runtime): Extension<Runtime>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Response> {
-            worker_offer(runtime, headers, body, $kind).await
-        }
-    };
-}
-
-task_offer_endpoint!(offer_workflow, "workflow");
-task_offer_endpoint!(offer_activity, "activity");
-task_offer_endpoint!(offer_query, "query");
-task_offer_endpoint!(offer_validation, "update_validation");
-
-fn require_legacy_poll(headers: &HeaderMap, body: &Value) -> Result<()> {
-    if headers.contains_key(super::task_offer_dispatch::DELIVERY_HEADER) || body.get("task_offer_token").is_some() {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "task_offer_endpoint_required"));
-    }
-    Ok(())
-}
-
 async fn poll_workflow(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, WORKFLOW_POLL_RULES)?;
     let registration = if runtime.observability_context_enabled() {
@@ -3529,7 +3161,6 @@ async fn poll_update_validation(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     if Box::pin(strict_poll_admission(&runtime, &body)).await? {
         let wait = runtime.worker_poll_wait();
@@ -3567,7 +3198,6 @@ async fn poll_activity(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, ACTIVITY_POLL_RULES)?;
     let trace = runtime.observability_context_enabled()
@@ -3743,11 +3373,10 @@ async fn heartbeat_task(
 async fn deliver_cancellation(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     runtime
-        .deliver_cancellation(&task_id, body, request_protocol(&headers)?)
+        .deliver_cancellation(&task_id, body)
         .await
         // `WorkerProtocol::json`: every answer carries the worker envelope,
         // the bridge's refused deliveries included.
@@ -3765,7 +3394,7 @@ async fn complete_workflow(
     // recursively normalize its identity as part of the authored completion.
     let activity_poll = body.as_object_mut().and_then(|fields| fields.remove("activity_poll"));
     let workflow_poll = body.as_object_mut().and_then(|fields| fields.remove("workflow_poll"));
-    let mut body = completion_checks(&task_id, &headers, body)?;
+    let mut body = completion_checks(&headers, body)?;
     if let Some(poll) = activity_poll { body["activity_poll"] = poll; }
     if let Some(poll) = workflow_poll { body["workflow_poll"] = poll; }
     let attempt = body["workflow_task_attempt"].clone();
@@ -3801,45 +3430,11 @@ async fn completion_response(runtime: &Runtime, headers: &HeaderMap, requester: 
 
 /// The completion request's checks before the runtime, shared by the
 /// completion and the cancellation scope checkpoint.
-fn completion_checks(task_id: &str, headers: &HeaderMap, body: Value) -> Result<Value> {
+fn completion_checks(headers: &HeaderMap, body: Value) -> Result<Value> {
     // PHP validates the message-stream fields first, then its transport
     // rules, before every guard, ownership included.
     super::message_streams::check_completion_fields(&body).map_err(worker_refusal)?;
-    let body = super::completion_rules::checked(body, Some(request_protocol(headers)?)).map_err(worker_refusal)?;
-    if body["commands"].as_array().is_some_and(|commands| {
-        commands
-            .iter()
-            .any(|command| command["type"] == "upsert_memo")
-    }) {
-        memo_protocol(headers)?;
-    }
-    // `guardTypedSearchAttributeCommandsAvailable`.
-    if body["commands"].as_array().is_some_and(|commands| {
-        commands.iter().any(|command| {
-            command["type"] == "upsert_search_attributes" && command.get("attribute_types").is_some()
-        })
-    }) && !protocol_at_least(headers, 16)?
-    {
-        let minimum = super::search_attribute_upserts::MINIMUM_PROTOCOL_VERSION;
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::CONFLICT,
-            response: json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],
-                "outcome":"rejected","recorded":false,"reason":"typed_search_attributes_unavailable",
-                "requested_version":request_protocol(headers)?,"minimum_protocol_version":minimum,
-                "remediation":format!("Complete typed search-attribute updates only through server nodes advertising worker protocol {minimum} or newer.")}),
-        });
-    }
-    if !super::message_streams::Completion::of(&body).is_empty() && !protocol_at_least(headers, 15)? {
-        let minimum = super::message_streams::MINIMUM_PROTOCOL_VERSION;
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::CONFLICT,
-            response: json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],
-                "outcome":"rejected","reason":"message_streams_unavailable",
-                "requested_version":request_protocol(headers)?,"minimum_protocol_version":minimum,
-                "remediation":format!("Send the X-Durable-Workflow-Protocol-Version header with worker protocol {minimum} or newer.")}),
-        });
-    }
-    Ok(body)
+    super::completion_rules::checked(body, Some(request_protocol(headers)?)).map_err(worker_refusal)
 }
 
 /// POST …/cancellation-scopes/checkpoint (`checkpointCancellationScopePrefix`):
@@ -3855,14 +3450,10 @@ async fn checkpoint_cancellation_scope(
     WorkflowWorkerBody(body, _, _): WorkflowWorkerBody<ScopeCheckpoint>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let protocol = request_protocol(&headers)?;
-    if !super::cancellation_scopes::protocol_supported(protocol) {
-        return Ok((StatusCode::CONFLICT, Json(worker_response(json!({"checkpointed": false,
-            "reason": "cancellation_scope_checkpoint_requires_protocol_1_20"})))));
-    }
     let normalized = super::validation::request_fields(body.clone());
     super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Scope);
-    let body = completion_checks(&task_id, &headers, body)?;
+    let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
     let mut response = runtime
         .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
@@ -3878,29 +3469,6 @@ async fn checkpoint_cancellation_scope(
     Ok((status, Json(worker_response(response))))
 }
 
-/// Whether the request's worker protocol is `1.<minor>` or newer.
-fn protocol_at_least(headers: &HeaderMap, minor: u32) -> Result<bool> {
-    Ok(request_protocol(headers)?
-        .strip_prefix("1.")
-        .and_then(|value| value.parse::<u32>().ok())
-        .is_some_and(|value| value >= minor))
-}
-
-fn memo_protocol(headers: &HeaderMap) -> Result<()> {
-    let version = request_protocol(headers)?;
-    if version
-        .strip_prefix("1.")
-        .and_then(|minor| minor.parse::<u32>().ok())
-        .is_none_or(|minor| minor < 14)
-    {
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::CONFLICT,
-            response: json!({"reason":"workflow_metadata_capability_protocol_mismatch",
-                "worker_capability":"memo_upserts","minimum_protocol_version":"1.14","recorded":false}),
-        });
-    }
-    Ok(())
-}
 async fn fail_workflow_task(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
@@ -4001,7 +3569,7 @@ async fn complete_activity_continuation(
             return Err(worker_refusal(super::refuse(StatusCode::UNPROCESSABLE_ENTITY, "continuation_requires_workflow_poll")));
         }
         let owner = super::text(&body, "lease_owner").map_err(worker_refusal)?.to_owned();
-        completion_checks(&task_id, &headers, json!({"lease_owner": owner, "workflow_task_attempt": 1,
+        completion_checks(&headers, json!({"lease_owner": owner, "workflow_task_attempt": 1,
             "commands": continuation.commands, "sticky_cache": continuation.sticky_cache}))?;
         let attempt = body["activity_attempt_id"].clone();
         let answer = runtime.complete_activity_continuation_v2(&task_id, body, continuation,
@@ -4014,7 +3582,7 @@ async fn complete_activity_continuation(
         return Err(worker_refusal(super::refuse(StatusCode::UNPROCESSABLE_ENTITY, "continuation_requires_workflow_poll")));
     }
     let owner = super::text(&body, "lease_owner").map_err(worker_refusal)?.to_owned();
-    completion_checks(&task_id, &headers, json!({"lease_owner": owner,
+    completion_checks(&headers, json!({"lease_owner": owner,
         "workflow_task_attempt": 1, "commands": continuation.commands}))?;
     let attempt = body["activity_attempt_id"].clone();
     let answer = runtime.complete_activity_continuation(&task_id, body, continuation,
@@ -4119,30 +3687,27 @@ async fn renew_activity_lease(
 async fn open_cancellation_scope(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.open_cancellation_scope(&task_id, body, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.open_cancellation_scope(&task_id, body).await?;
     Ok((status, Json(body)))
 }
 
 async fn prepare_cancellation_scope(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.prepare_cancellation_scope(&task_id, body, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.prepare_cancellation_scope(&task_id, body).await?;
     Ok((status, Json(body)))
 }
 
 async fn deliver_cancellation_scope(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.deliver_cancellation_scope(&task_id, body, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.deliver_cancellation_scope(&task_id, body).await?;
     Ok((status, Json(body)))
 }
 
@@ -4160,13 +3725,10 @@ async fn checkpoint_local_activities(
 ) -> Result<(StatusCode, Json<Value>)> {
     let body = request_json(&body)?;
     let protocol = request_protocol(&headers)?;
-    if let Some((status, response)) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
-        return Ok((status, Json(response)));
-    }
     let normalized = super::validation::request_fields(body.clone());
     super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Local);
-    let body = completion_checks(&task_id, &headers, body)?;
+    let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
     let mut response = runtime
         .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
@@ -4205,12 +3767,11 @@ async fn local_activity_operation(
     runtime: Runtime,
     task_id: String,
     attempt_id: String,
-    headers: HeaderMap,
     body: axum::body::Bytes,
     operation: super::prepared_local_attempts::Operation,
 ) -> Result<(StatusCode, Json<Value>)> {
     let (status, body) = runtime
-        .local_activity_operation(&task_id, &attempt_id, operation, request_json(&body)?, request_protocol(&headers)?)
+        .local_activity_operation(&task_id, &attempt_id, operation, request_json(&body)?)
         .await?;
     Ok((status, Json(body)))
 }
@@ -4219,40 +3780,36 @@ async fn local_activity_operation(
 async fn control_local_activity(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Control).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Control).await
 }
 
 /// POST …/local-activities/{attempt}/heartbeat.
 async fn heartbeat_local_activity(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Heartbeat).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Heartbeat).await
 }
 
 /// POST …/local-activities/{attempt}/outcome.
 async fn outcome_local_activity(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Outcome).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Outcome).await
 }
 
 /// POST …/local-activities/{attempt}/acknowledge-cancellation.
 async fn acknowledge_local_activity_cancellation(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Acknowledge).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Acknowledge).await
 }
 
 /// POST …/local-activities/checkpoint-group (`checkpointLocalActivityGroup`,
@@ -4270,9 +3827,6 @@ async fn checkpoint_local_group(
 ) -> Result<(StatusCode, Json<Value>)> {
     let mut body = request_json(&body)?;
     let protocol = request_protocol(&headers)?;
-    if let Some((status, response)) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
-        return Ok((status, Json(response)));
-    }
     let normalized = super::validation::request_fields(body.clone());
     super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let mut checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Group);
@@ -4295,7 +3849,7 @@ async fn checkpoint_local_group(
             "reason": "invalid_local_activity_checkpoint_commands", "history_refresh_page_token": "MA=="});
         return Ok((StatusCode::CONFLICT, Json(worker_response(refused))));
     }
-    let body = completion_checks(&task_id, &headers, body)?;
+    let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
     let mut response = runtime
         .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
@@ -4311,11 +3865,10 @@ async fn checkpoint_local_group(
 async fn acknowledge_activity_cancellation(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     runtime
-        .acknowledge_activity_cancellation(&task_id, body, request_protocol(&headers)?)
+        .acknowledge_activity_cancellation(&task_id, body)
         .await
         .map(Json)
 }
@@ -4323,11 +3876,10 @@ async fn acknowledge_activity_cancellation(
 async fn activity_status(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     runtime
-        .activity_status(&task_id, body, request_protocol(&headers)?)
+        .activity_status(&task_id, body)
         .await
         .map(Json)
 }
@@ -4384,7 +3936,6 @@ async fn poll_query(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     if Box::pin(strict_poll_admission(&runtime, &body)).await? {
         let wait = runtime.query_poll_wait();
         return Box::pin(strict_workflow_poll(&runtime, &headers, body, request_protocol(&headers)?, StrictPoll::Query, wait)).await;
@@ -4411,19 +3962,6 @@ async fn query_status(
     Path(task_id): Path<String>,
     request: Request,
 ) -> Result<Json<Value>> {
-    let minor = request
-        .headers()
-        .get("x-durable-workflow-protocol-version")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .and_then(|version| version.split_once('.'))
-        .and_then(|(_, minor)| minor.parse::<u8>().ok());
-    if minor.is_none_or(|minor| minor < 20) {
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            response: json!({"reason":"query_task_status_unavailable","error":"Query task observation requires worker protocol 1.20.","minimum_protocol_version":"1.20"}),
-        });
-    }
     let Query(claim) = Query::<QueryStatusRequest>::try_from_uri(request.uri())
         .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query_status"))?;
     if claim.lease_owner.is_empty() || claim.query_task_attempt < 1 {
@@ -4486,22 +4024,6 @@ fn catalog_admin_route(path: &str) -> bool {
         && matches!(
             segments.as_slice(),
             [_] | [_, "services"] | [_, "services", _] | [_, "services", _, "operations"] | [_, "services", _, "operations", _]
-        )
-}
-
-/// PHP's operator routes for an operation's calls: execute, and a call's
-/// show and cancel.
-fn catalog_call_route(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/api/service-endpoints/") else {
-        return false;
-    };
-    let segments: Vec<&str> = rest.split('/').collect();
-    segments.iter().all(|segment| !segment.is_empty())
-        && matches!(
-            segments.as_slice(),
-            [_, "services", _, "operations", _, "execute"]
-                | [_, "services", _, "operations", _, "service-calls", _]
-                | [_, "services", _, "operations", _, "service-calls", _, "cancel"]
         )
 }
 
@@ -4635,20 +4157,19 @@ async fn service_call_cancel(
     Ok((status, Json(body)))
 }
 
-/// A request no native route serves gets PHP's answer for it: 501 when PHP
-/// serves it and native does not yet, else PHP's 405 or 404.
-async fn route_fallback(method: axum::http::Method, uri: axum::http::Uri) -> Response {
-    let path = uri.path();
-    let (status, body) = match super::route_fallback::answer(method.as_str(), path) {
-        super::route_fallback::Answer::NotImplemented => return unavailable().await,
-        super::route_fallback::Answer::MethodNotAllowed(message) => {
-            (StatusCode::METHOD_NOT_ALLOWED, json!({"message":message,"reason":"method_not_allowed"}))
-        }
-        super::route_fallback::Answer::NotFound(message) => (StatusCode::NOT_FOUND, json!({"message":message,"reason":"not_found"})),
-    };
-    // PHP's worker plane adds its protocol fields to every answer.
-    let body = if path.starts_with("/api/worker/") { worker_response(body) } else { body };
-    (status, Json(body)).into_response()
+async fn route_not_found(uri: axum::http::Uri) -> Response {
+    route_refusal(StatusCode::NOT_FOUND, "not_found", uri.path(), format!("The route {} could not be found.", uri.path()))
+}
+
+async fn method_not_allowed(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let message = format!("The {method} method is not supported for route {}.", uri.path());
+    route_refusal(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", uri.path(), message)
+}
+
+/// Worker routes add the protocol fields to every answer.
+fn route_refusal(status: StatusCode, reason: &str, path: &str, message: String) -> Response {
+    let body = json!({"message":message,"reason":reason});
+    (status, Json(if path.starts_with("/api/worker/") { worker_response(body) } else { body })).into_response()
 }
 async fn unavailable() -> Response {
     refuse(
@@ -4735,50 +4256,6 @@ mod worker_envelope_tests {
     fn bodies_that_are_not_utf8_pass_through() {
         assert_eq!(complete_worker_envelope(b"{\"a\":\"\xff\"}"), None);
         assert_eq!(complete_worker_envelope(b"{\"\xc3\x28\":1}"), None);
-    }
-}
-
-#[cfg(test)]
-mod named_namespace_route_tests {
-    use super::*;
-
-    #[test]
-    fn named_namespaces_serve_provisional_delivery_and_continuations() {
-        for path in [
-            "/api/worker/activity-tasks/t-1/admit",
-            "/api/worker/activity-tasks/t-1/release",
-            "/api/worker/activity-tasks/t-1/continuation/history",
-            "/api/worker/activity-tasks/t-1/continuation/complete",
-            "/api/worker/activity-tasks/t-1/renew-lease",
-        ] {
-            assert!(named_namespace_operation("POST", path), "{path}");
-        }
-        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/continuation/other"));
-    }
-
-    /// Every worker route a worker in the default namespace can call is
-    /// also served in a named namespace; a new route that misses the
-    /// allowlist would otherwise answer route-not-found there.
-    #[test]
-    fn every_inventoried_worker_route_is_served_in_named_namespaces() {
-        let inventory: Value = serde_json::from_str(include_str!("route-authorization.v1.json")).unwrap();
-        let mut checked = 0;
-        for route in inventory["routes"].as_array().unwrap() {
-            let path = route["path"].as_str().unwrap();
-            if !path.starts_with("/api/worker/") {
-                continue;
-            }
-            let concrete: String = path
-                .split('/')
-                .map(|segment| if segment.starts_with('{') { "id-1" } else { segment })
-                .collect::<Vec<_>>()
-                .join("/");
-            let method = route["method"].as_str().unwrap();
-            assert!(named_namespace_operation(method, &concrete), "{method} {path}");
-            checked += 1;
-        }
-        assert!(checked >= 47, "only {checked} worker routes inventoried");
-        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/admit/extra"));
     }
 }
 

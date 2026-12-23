@@ -38,14 +38,10 @@ pub struct Settings {
 
 impl Settings {
     pub fn from_env() -> Self {
-        let lookup = |key: &str| std::env::var(key).ok();
-        let text = |name: &str| crate::config_audit::effective(lookup, name, None)
-            .map(|value| value.string().to_owned()).filter(|value| !value.is_empty());
         Self {
-            file: text("DW_STORAGE_ADMISSION_FILE"),
-            source: text("DW_STORAGE_ADMISSION_SOURCE"),
-            max_age_seconds: crate::config_audit::effective(lookup, "DW_STORAGE_ADMISSION_MAX_AGE_SECONDS", None)
-                .map_or(15, |value| value.int()),
+            file: crate::settings::text("DW_STORAGE_ADMISSION_FILE"),
+            source: crate::settings::text("DW_STORAGE_ADMISSION_SOURCE"),
+            max_age_seconds: crate::settings::integer("DW_STORAGE_ADMISSION_MAX_AGE_SECONDS").unwrap_or(15),
         }
     }
 }
@@ -248,9 +244,7 @@ pub(super) fn classify(method: &Method, path: &str) -> Admission {
         ["", "api", "worker", "workflow-tasks", _, "history"]
         | ["", "api", "worker", "activity-tasks", _, "status" | "continuation"]
         | ["", "api", "worker", "activity-tasks", _, "continuation", "history"] => Admission::Always,
-        ["", "api", "worker", "workflow-tasks" | "activity-tasks" | "query-tasks" | "update-validation-tasks", "poll" | "offers"] => {
-            Admission::Poll
-        }
+        ["", "api", "worker", "workflow-tasks" | "activity-tasks" | "query-tasks" | "update-validation-tasks", "poll"] => Admission::Poll,
         ["", "api", "worker", "heartbeat"]
         | ["", "api", "worker", "registrations", _, "deregister"]
         | ["", "api", "worker", "workflow-tasks", _, "heartbeat" | "complete" | "fail"]

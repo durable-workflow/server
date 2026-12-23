@@ -123,25 +123,8 @@ pub(super) fn refuse_reserved_key(body: &serde_json::Value) -> super::Result<()>
     Ok(())
 }
 
-/// How a retry's intent compares with the receipt its key retains.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Intent {
-    Same,
-    Different,
-    /// The receipt predates intent digests; nothing can prove equality.
-    Unverified,
-}
-
-pub(super) fn compare(retained: Option<&str>, candidate: &str) -> Intent {
-    match retained {
-        None => Intent::Unverified,
-        Some(retained) if retained == candidate => Intent::Same,
-        Some(_) => Intent::Different,
-    }
-}
-
-/// A raw legacy identity and a hashed identity cannot be selected safely.
-/// Refuse without exposing either key or inventing an intent comparison.
+/// The refusal for a key whose stored command can't be compared with this
+/// one, because its intent digest or a part of it is missing.
 pub(super) fn ambiguous_key(workflow_id: &str) -> super::RuntimeError {
     super::RuntimeError::Protocol {
         status: axum::http::StatusCode::CONFLICT,

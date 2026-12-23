@@ -586,7 +586,7 @@ fn summary(
             _ => "Repair accepted.".to_owned(),
         },
         "CancelRequested" => "Cancel requested.".to_owned(),
-        "CooperativeCancellationRequested" => "Cooperative cancellation requested.".to_owned(),
+        "CooperativeCancellationRequested" => "Cancellation requested.".to_owned(),
         "CooperativeCancellationDelivered" => "Cancellation delivered to workflow code.".to_owned(),
         "WorkflowCancelled" => match payload["cancellation_cleanup"]["outcome"].as_str() {
             Some("completed") => "Workflow cancelled after cleanup completed.".to_owned(),

@@ -30,26 +30,11 @@ struct Rollout {
     activation: Option<Audit>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum StoredPatch {
-    Managed(Rollout),
-    // Early qualification databases use a boolean for the activation state.
-    Legacy(bool),
-}
+type Patches = BTreeMap<String, Rollout>;
 
-type Patches = BTreeMap<String, StoredPatch>;
-
-impl StoredPatch {
-    fn active(&self) -> bool {
-        match self {
-            Self::Managed(rollout) => rollout.active,
-            Self::Legacy(active) => *active,
-        }
-    }
-
+impl Rollout {
     fn state(&self, ready: bool) -> &'static str {
-        match (ready, self.active()) {
+        match (ready, self.active) {
             (false, _) => "unready",
             (true, false) => "inactive",
             (true, true) => "active",
@@ -57,11 +42,7 @@ impl StoredPatch {
     }
 
     fn view(&self, change_id: &str, ready: bool) -> Value {
-        let (staged, activation) = match self {
-            Self::Managed(rollout) => (rollout.staged.as_ref(), rollout.activation.as_ref()),
-            Self::Legacy(_) => (None, None),
-        };
-        json!({"change_id":change_id,"state":self.state(ready),"active":self.active(),"staged":staged,"activation":activation})
+        json!({"change_id":change_id,"state":self.state(ready),"active":self.active,"staged":self.staged,"activation":self.activation})
     }
 }
 
@@ -163,20 +144,17 @@ store_methods! {
         let ready = ready(&cohort, change_id);
         let (outcome, mutation) = match (operation, patches.get(change_id)) {
             (Operation::Stage, Some(_)) => ("already_staged", None),
-            (Operation::Stage, None) => ("staged", Some(StoredPatch::Managed(Rollout {
+            (Operation::Stage, None) => ("staged", Some(Rollout {
                 active: false, staged: Some(Audit { actor, at: now() }), activation: None,
-            }))),
+            })),
             (Operation::Activate, None) => return Err(refuse(StatusCode::NOT_FOUND, "staged_workflow_patch_not_found")),
-            (Operation::Activate, Some(patch)) if patch.active() => ("already_active", None),
+            (Operation::Activate, Some(patch)) if patch.active => ("already_active", None),
             (Operation::Activate, Some(_)) if !ready => return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_unready")),
             (Operation::Activate, Some(_)) => {
-                let staged = match patches.remove(change_id) {
-                    Some(StoredPatch::Managed(rollout)) => rollout.staged,
-                    _ => None,
-                };
-                ("activated", Some(StoredPatch::Managed(Rollout {
+                let staged = patches.remove(change_id).and_then(|rollout| rollout.staged);
+                ("activated", Some(Rollout {
                     active: true, staged, activation: Some(Audit { actor, at: now() }),
-                })))
+                }))
             }
         };
         if let Some(patch) = mutation {

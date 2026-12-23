@@ -22,9 +22,8 @@ read `GET /api/worker/query-tasks/{queryTaskId}/status` with `lease_owner` and
 `query_task_attempt` query parameters. The response includes `query_task_status`,
 `can_continue`, a named `reason`, the original timestamps, lease expiry and
 fresh server time. It does not renew the claim, worker registration or receipt.
-Protocol 1.19 receives `422/query_task_status_unavailable`. New deliveries still
-include their actual timing fields on 1.19. Older Servers may provide neither
-the timing nor the status capability. Workers must not invent that authority.
+Older Servers may provide neither the timing nor the status capability. Workers
+must not invent that authority.
 
 At `now >= query_deadline_at` or `now >= lease_expires_at`, a new outcome is
 refused. Completion and failure recheck current authority under the query queue

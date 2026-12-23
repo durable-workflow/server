@@ -272,7 +272,7 @@ impl<'a> LeaseExtendedReplay<'a> {
         let (st, body) = request(
             &self.app,
             "POST",
-            &format!("/api/workflows/{}/request-cancellation", self.wf_id),
+            &format!("/api/workflows/{}/cancel", self.wf_id),
             json!({"reason":"formal lease extended","cleanup_timeout_seconds": timeout}),
         )
         .await;
@@ -351,7 +351,7 @@ impl<'a> LeaseExtendedReplay<'a> {
         let (st, body) = request(
             &self.app,
             "POST",
-            &format!("/api/workflows/{}/cancel", self.wf_id),
+            &format!("/api/workflows/{}/terminate", self.wf_id),
             json!({"reason":"direct cancel"}),
         )
         .await;
@@ -406,14 +406,12 @@ impl<'a> LeaseExtendedReplay<'a> {
     async fn op_close_session(&self, step: &Value, expect: &str, ctx: &str) {
         let w = step["worker"].as_u64().unwrap();
         let sid = step["session"].as_u64().unwrap();
-        // SDKs send the worker in the body; Native, like PHP's request
-        // input, also reads it from the query string.
-        let (st, body) = request_refused(
+        let (st, body) = request_protocol(
             &self.app,
             "DELETE",
-            &format!("/api/worker/sessions/s-{sid}?worker_id=w-{w}"),
-            Value::Null,
-            "a session close naming its worker in the query string",
+            &format!("/api/worker/sessions/s-{sid}"),
+            json!({"worker_id": format!("w-{w}")}),
+            PROTOCOL,
         )
         .await;
         match expect {

@@ -763,7 +763,7 @@ mod tests {
         Box::pin(store.qualify_carried_activity_polls()).await;
         Box::pin(store.qualify_carried_workflow_polls()).await;
         Box::pin(store.qualify_workflow_completion_carriers()).await;
-        Box::pin(store.qualify_retained_workflow_poll_keys()).await;
+        Box::pin(store.qualify_malformed_workflow_poll_receipts()).await;
         store.close().await;
         db.remove().await;
     }
@@ -787,15 +787,12 @@ mod tests {
         let store = super::super::store::Store::new(PostgresStorage::open(db.options.clone()).await.unwrap().into_pool());
         store.qualify_workflow_poll_transactions().await;
         store.qualify_first_candidate_batch().await;
-        store.qualify_same_run_offer_fence().await;
+        store.qualify_same_run_fence().await;
         store.qualify_claim_history_sequence().await;
         store.qualify_fenced_registration_reuse().await;
         store.qualify_poll_registration_reads().await;
         store.qualify_expired_binding_replaced_in_place().await;
         store.qualify_query_poll_transactions().await;
-        store.qualify_task_offer_key_usage().await;
-        store.qualify_exact_update_validation_claim().await;
-        store.qualify_execution_offer_receipts().await;
         store.close().await;
         db.remove().await;
     }

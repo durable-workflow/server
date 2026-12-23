@@ -28,7 +28,6 @@ fn applied_repair_pass_interval_can_be_disabled_and_is_shared_across_scopes() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "repair_pass::repair_pass_interval_child"])
             .env("DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS", seconds)
-            .env("WORKFLOW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS", "5")
             .output()
             .unwrap();
         assert!(

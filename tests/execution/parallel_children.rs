@@ -261,16 +261,16 @@ async fn failed_cancelled_and_terminated_members_wake_immediately_without_reopen
         );
         let first = child_poll(&app).await;
         let second = child_poll(&app).await;
-        let closed = if close == "fail" {
+        let path = format!("/api/workflows/{}", first["workflow_id"].as_str().unwrap());
+        let closed = if close == "cancel" {
+            (StatusCode::OK, cancel_without_cleanup(&app, &database, &path, "child closed λ").await)
+        } else if close == "fail" {
             finish_task(&app, &first, json!([{"type":"fail_workflow","message":"child failed λ","exception_type":"Boom","exception_class":"Boom"}])).await
         } else {
             request(
                 &app,
                 "POST",
-                &format!(
-                    "/api/workflows/{}/{close}",
-                    first["workflow_id"].as_str().unwrap()
-                ),
+                &format!("{path}/{close}"),
                 json!({"reason":"child closed λ"}),
             )
             .await
@@ -606,7 +606,7 @@ async fn the_server_needs_no_rights_beyond_tables() {
     database.execute(sqlx::AssertSqlSafe(format!("CREATE USER '{account}'@'%' IDENTIFIED BY '{password}'"))).await;
     database.execute(sqlx::AssertSqlSafe(format!("GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES,LOCK TABLES ON `{schema}`.* TO '{account}'@'%'"))).await;
     let limited = options.as_ref().clone().username(&account).password(&password);
-    let runtime = Runtime::open_mysql_with_worker_lease_credential(limited.clone(), "test-token".into(), WorkerLeaseCredential::Declared).await.unwrap();
+    let runtime = Runtime::open_mysql(limited.clone(), "test-token".into()).await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
     let run = start(&app, &format!("limited-{}", ulid::Ulid::new())).await;

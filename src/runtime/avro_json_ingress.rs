@@ -935,7 +935,7 @@ mod tests {
                 "updates":["revise"],"update_validators":[],
                 "update_contracts":[{"name":"revise","parameters":map_parameter}]
             }}
-        }), Some("1.20")).await.unwrap();
+        })).await.unwrap();
         runtime
     }
 

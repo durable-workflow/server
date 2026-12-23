@@ -5,7 +5,7 @@
     "Every route the Native Server registers, with the roles route_roles admits and the lease proof its handler verifies.",
     "roles [] means the route is served before authentication (health and readiness only).",
     "viewer is the read-only role (server#1691): every GET an operator may call, every /api/system/* GET, cluster discovery and workflow queries.",
-    "registration_token: the lease owner's current registration token, required from every worker by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down for declaring workers only.",
+    "registration_token: the lease owner's current registration token, required from every worker.",
     "Adding a route requires a reviewed row here; route_policy_tests fails otherwise.",
     "A principal bound to a tenant (a runtime credential) keeps every /api/system/* route admin-only, reads included, because some system reads span every namespace. The roles listed here are for unbound principals.",
     "waterline_routes (server#1691) are served under DW_WATERLINE_PATH only while DW_WATERLINE_ENABLED is on; paths are relative to that base. session routes authenticate with the session cookie and never accept an Authorization header on /api/*. roles_from names the /api/* route whose roles apply. csrf means the request must carry the session's X-DW-CSRF-Token."
@@ -874,14 +874,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/worker/activity-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
       "path": "/api/worker/activity-tasks/poll",
       "roles": [
         "worker"
@@ -978,14 +970,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/worker/query-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
       "path": "/api/worker/query-tasks/poll",
       "roles": [
         "worker"
@@ -1027,14 +1011,6 @@
       "lease_proof": "none"
     },
     {
-      "method": "DELETE",
-      "path": "/api/worker/registrations/{worker_id}",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
-    },
-    {
       "method": "POST",
       "path": "/api/worker/registrations/{worker_id}/deregister",
       "roles": [
@@ -1068,14 +1044,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/worker/update-validation-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
       "path": "/api/worker/update-validation-tasks/poll",
       "roles": [
         "worker"
@@ -1097,14 +1065,6 @@
         "worker"
       ],
       "lease_proof": "registration_token"
-    },
-    {
-      "method": "POST",
-      "path": "/api/worker/workflow-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
     },
     {
       "method": "POST",
@@ -1324,14 +1284,6 @@
       "lease_proof": "none"
     },
     {
-      "method": "POST",
-      "path": "/api/workflows/import/waterline-v1",
-      "roles": [
-        "admin"
-      ],
-      "lease_proof": "none"
-    },
-    {
       "method": "GET",
       "path": "/api/workflows/{workflow_id}",
       "roles": [
@@ -1431,15 +1383,6 @@
     {
       "method": "POST",
       "path": "/api/workflows/{workflow_id}/repair",
-      "roles": [
-        "operator",
-        "admin"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
-      "path": "/api/workflows/{workflow_id}/request-cancellation",
       "roles": [
         "operator",
         "admin"
@@ -1576,15 +1519,6 @@
     {
       "method": "POST",
       "path": "/api/workflows/{workflow_id}/runs/{run_id}/repair",
-      "roles": [
-        "operator",
-        "admin"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
-      "path": "/api/workflows/{workflow_id}/runs/{run_id}/request-cancellation",
       "roles": [
         "operator",
         "admin"

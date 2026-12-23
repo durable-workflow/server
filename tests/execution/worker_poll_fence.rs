@@ -150,20 +150,6 @@ async fn a_heartbeat_keeps_the_workers_own_held_polls() {
     assert_eq!(outcome(&answer(poll).await, "beat-other"), stale());
 }
 
-// A registration without a token, kept by a takeover from PHP, has only PHP's
-// checks: its held poll still ends at a heartbeat.
-#[tokio::test]
-async fn a_heartbeat_ends_a_held_poll_only_without_a_registration_token() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    register_on_own_queue(&app, "tokenless", None).await;
-    database.execute("DELETE FROM dw_worker_registration_incarnations WHERE worker_id='tokenless'").await;
-    let poll = held(&app, "tokenless", "workflow").await;
-    heartbeat(&app, "tokenless", None).await;
-    start_on(&app, "tokenless").await;
-    assert_eq!(outcome(&answer(poll).await, "tokenless"), stale());
-}
-
 #[tokio::test]
 async fn a_changed_group_policy_descriptor_leaves_the_next_task_for_the_replacement() {
     let database = TestDatabase::new().await;
@@ -175,12 +161,12 @@ async fn a_changed_group_policy_descriptor_leaves_the_next_task_for_the_replacem
     body["capability_manifest"] = json!({"parallel_group_policies": {
         "supported": true, "version": 1, "policies": ["propagate"]
     }, "local_activities": unadvertised, "worker_sessions": unadvertised, "sticky_execution": unadvertised});
-    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", body.clone(), "1.17").await;
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", body.clone(), "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{}", registered["reason"]);
     let poll = held(&app, worker, "workflow").await;
 
     body["capability_manifest"]["parallel_group_policies"]["policies"] = json!(["propagate", "settle"]);
-    let (status, replaced) = request_protocol(&app, "POST", "/api/worker/register", body, "1.17").await;
+    let (status, replaced) = request_protocol(&app, "POST", "/api/worker/register", body, "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{}", replaced["reason"]);
     assert_ne!(registered["registration_token"], replaced["registration_token"]);
     start_on(&app, worker).await;

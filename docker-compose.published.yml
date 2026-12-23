@@ -39,9 +39,8 @@ services:
       DW_SERVER_KEY: ${DW_SERVER_KEY:-}
       # Token auth. There is no default token: Compose refuses to start until
       # DW_AUTH_TOKEN is set. Native requires this shared token and accepts it
-      # for every role (it refuses DW_AUTH_BACKWARD_COMPATIBLE=false), so use a
-      # strong random value outside local testing. The role tokens add
-      # narrower worker, operator, admin and read-only viewer tokens.
+      # for every role, so use a strong random value outside local testing. The
+      # role tokens add narrower worker, operator, admin and read-only viewer tokens.
       DW_AUTH_DRIVER: ${DW_AUTH_DRIVER:-token}
       DW_AUTH_TOKEN: ${DW_AUTH_TOKEN:?Set DW_AUTH_TOKEN, for example export DW_AUTH_TOKEN=dev-token for local testing}
       DW_RUNTIME_CREDENTIALS_ENABLED: ${DW_RUNTIME_CREDENTIALS_ENABLED:-false}

@@ -27,8 +27,6 @@ use tokio::sync::Semaphore;
 pub(super) const COMMAND: &str = "record_local_activity";
 /// `WorkerProtocolVersion::PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION`.
 pub(super) const MINIMUM_PROTOCOL_VERSION: &str = "1.18";
-/// `LOCAL_ACTIVITY_ATTEMPT_REPORTS_MINIMUM_PROTOCOL_VERSION`.
-const ATTEMPT_REPORTS_PROTOCOL_VERSION: &str = "1.19";
 const MAX_ATTEMPTS: i64 = 100;
 const MAX_HEARTBEATS_PER_ATTEMPT: usize = 1000;
 const MAX_HEARTBEATS: usize = 1000;
@@ -72,7 +70,6 @@ pub(super) fn manifest() -> Value {
                 "shape": "ordered_attempt_reports",
                 "required_fields": ["attempt_number", "outcome"],
                 "maximum": MAX_ATTEMPTS,
-                "required_from_protocol_version": ATTEMPT_REPORTS_PROTOCOL_VERSION,
                 "worker_attempt_identity": {"report_field": "attempt_id", "persistence_field": "worker_attempt_id",
                     "history_field": "worker_attempt_id", "durable_field": "activity_attempt_id"}
             },
@@ -85,14 +82,7 @@ pub(super) fn manifest() -> Value {
                 "elapsed_ms_origin": "attempt_started_at",
                 "persisted_last_heartbeat_at": "attempt_started_at_plus_last_elapsed_ms"
             },
-            "failure_details": {"version": 1, "max_envelope_bytes": MAX_FAILURE_DETAILS_ENVELOPE_BYTES},
-            "rolling_upgrade": {
-                "retained_protocol_version": MINIMUM_PROTOCOL_VERSION,
-                "missing_attempts": "normalize_to_one_terminal_attempt_without_worker_identity_or_heartbeats",
-                "strict_shape_selected_by": "negotiated_worker_protocol_version",
-                "retained_nested_object_unknown_fields": "ignore",
-                "strict_nested_object_shape_from_protocol_version": ATTEMPT_REPORTS_PROTOCOL_VERSION
-            }
+            "failure_details": {"version": 1, "max_envelope_bytes": MAX_FAILURE_DETAILS_ENVELOPE_BYTES}
         },
         "api": {
             "functions": ["Workflow\\V2\\localActivity"],
@@ -146,28 +136,6 @@ pub(super) fn manifest() -> Value {
             "history_export": "same_activity_event_payloads_with_execution_mode_local"
         }
     })
-}
-
-/// `WorkerProtocolVersion::supportsFeatureVersion`: the same major version
-/// and at least the minimum minor version.
-fn supports(candidate: &str, minimum: &str) -> bool {
-    let parts = |version: &str| {
-        let (major, minor) = version.split_once('.')?;
-        let digits = |part: &str| (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())).then(|| part.parse::<u64>().ok()).flatten();
-        Some((digits(major)?, digits(minor)?))
-    };
-    matches!((parts(candidate), parts(minimum)), (Some((major, minor)), Some((least_major, least_minor)))
-        if major == least_major && minor >= least_minor)
-}
-
-/// `version_compare($requested, $minimum, '<')` for the guard's numeric
-/// `major.minor` versions; anything else is below the floor.
-fn below(requested: Option<&str>, minimum: &str) -> bool {
-    let parse = |version: &str| -> Option<Vec<u64>> { version.split('.').map(|part| part.parse().ok()).collect() };
-    match (requested.and_then(parse), parse(minimum)) {
-        (Some(requested), Some(minimum)) => requested < minimum,
-        _ => true,
-    }
 }
 
 /// The errors by field: a later message for a field replaces the earlier one.
@@ -290,14 +258,12 @@ fn unknown_fields(value: &Map<String, Value>, allowed: &[&str], path: &str, subj
 }
 
 /// `validateLocalActivityRetryPolicyShape`.
-fn retry_policy_shape(command: &Value, strict: bool, index: usize, errors: &mut Errors) {
+fn retry_policy_shape(command: &Value, index: usize, errors: &mut Errors) {
     let Some(raw) = command.get("retry_policy").and_then(Value::as_object) else {
         return;
     };
     let path = format!("commands.{index}.retry_policy");
-    if strict {
-        unknown_fields(raw, &RETRY_POLICY_FIELDS, &path, "local activity retry policy", errors);
-    }
+    unknown_fields(raw, &RETRY_POLICY_FIELDS, &path, "local activity retry policy", errors);
     if let Some(types) = raw.get("non_retryable_error_types").and_then(Value::as_array) {
         let mut unique: Vec<&Value> = Vec::new();
         for entry in types {
@@ -313,7 +279,7 @@ fn retry_policy_shape(command: &Value, strict: bool, index: usize, errors: &mut 
 }
 
 /// `normalizeLocalActivityHeartbeats`.
-fn heartbeats(value: Option<&Value>, attempt_path: &str, strict: bool, errors: &mut Errors) -> Vec<Value> {
+fn heartbeats(value: Option<&Value>, attempt_path: &str, errors: &mut Errors) -> Vec<Value> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Vec::new();
     };
@@ -333,9 +299,7 @@ fn heartbeats(value: Option<&Value>, attempt_path: &str, strict: bool, errors: &
             errors.set(path, "Each local activity heartbeat must be an object.");
             continue;
         };
-        if strict {
-            unknown_fields(fields, &HEARTBEAT_FIELDS, &path, "local activity heartbeat", errors);
-        }
+        unknown_fields(fields, &HEARTBEAT_FIELDS, &path, "local activity heartbeat", errors);
         let Some(elapsed) = fields.get("elapsed_ms").and_then(Value::as_i64).filter(|elapsed| *elapsed >= 0) else {
             errors.set(format!("{path}.elapsed_ms"), "Local activity heartbeat elapsed_ms must be a non-negative integer.");
             continue;
@@ -364,36 +328,15 @@ fn heartbeats(value: Option<&Value>, attempt_path: &str, strict: bool, errors: &
 
 /// `normalizeLocalActivityAttempts`.
 fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>, policy: Option<&Map<String, Value>>,
-    protocol: &str, index: usize, errors: &mut Errors) -> Option<Vec<Value>> {
-    let synthesized;
-    let mut raw = command.get("attempts");
-    // Protocol 1.18 workers may omit the list: one terminal attempt.
-    if raw.is_none() && supports(protocol, MINIMUM_PROTOCOL_VERSION) && !supports(protocol, ATTEMPT_REPORTS_PROTOCOL_VERSION) {
-        let mut attempt = json!({"attempt_number": 1, "outcome": outcome});
-        if let Some(message) = command.get("message").and_then(Value::as_str) {
-            attempt["message"] = json!(message);
-        }
-        if let Some(exception) = nested_string(command, "exception_type", &format!("commands.{index}"), errors) {
-            attempt["exception_type"] = json!(exception);
-        }
-        if let Some(non_retryable) = terminal_non_retryable {
-            attempt["non_retryable"] = json!(non_retryable);
-        }
-        if let Some(kind) = command.get("timeout_kind").and_then(Value::as_str) {
-            attempt["timeout_kind"] = json!(kind.trim());
-        }
-        attempt["heartbeats"] = json!([]);
-        synthesized = json!([attempt]);
-        raw = Some(&synthesized);
-    }
+    index: usize, errors: &mut Errors) -> Option<Vec<Value>> {
+    let raw = command.get("attempts");
     let Some(raw) = raw.and_then(Value::as_array).filter(|raw| !raw.is_empty()) else {
         errors.set(format!("commands.{index}.attempts"), "Local activity attempts must be a non-empty ordered list.");
         return None;
     };
     let count = raw.len() as i64;
-    let strict = supports(protocol, ATTEMPT_REPORTS_PROTOCOL_VERSION);
     let max_attempts = policy.and_then(|policy| policy.get("max_attempts")).and_then(Value::as_i64).unwrap_or(1);
-    retry_policy_shape(command, strict, index, errors);
+    retry_policy_shape(command, index, errors);
     if max_attempts > MAX_ATTEMPTS {
         errors.set(format!("commands.{index}.retry_policy.max_attempts"),
             format!("Local activity retry policy max_attempts must not exceed {MAX_ATTEMPTS}."));
@@ -420,9 +363,7 @@ fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>
             errors.set(path, "Each local activity attempt must be an object.");
             continue;
         };
-        if strict {
-            unknown_fields(fields, &ATTEMPT_FIELDS, &path, "local activity attempt", errors);
-        }
+        unknown_fields(fields, &ATTEMPT_FIELDS, &path, "local activity attempt", errors);
         let expected = position as i64 + 1;
         let number = fields.get("attempt_number").and_then(Value::as_i64);
         if number != Some(expected) {
@@ -529,7 +470,7 @@ fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>
         } else if retry_reason.is_some() || backoff.is_some() {
             errors.set(path.clone(), "The terminal local activity attempt cannot declare retry_reason or backoff_seconds.");
         }
-        let beats = heartbeats(fields.get("heartbeats"), &path, strict, errors);
+        let beats = heartbeats(fields.get("heartbeats"), &path, errors);
         heartbeat_count += beats.len();
         let mut entry = Map::new();
         let mut put = |key: &str, value: Option<Value>| {
@@ -708,10 +649,9 @@ impl Record {
 }
 
 /// `WorkflowCommandNormalizer::normalize` for each record in the batch, at
-/// the request's protocol version (1.20 without one), with its field scopes
+/// their field scopes
 /// and messages, collected across the batch.
-pub(super) fn normalize(commands: &[Value], protocol: Option<&str>, external: &PreparedCommands) -> Result<BTreeMap<usize, Record>> {
-    let protocol = protocol.unwrap_or(super::WORKER_PROTOCOL_VERSION);
+pub(super) fn normalize(commands: &[Value], external: &PreparedCommands) -> Result<BTreeMap<usize, Record>> {
     let mut errors = Errors::default();
     let mut records = BTreeMap::new();
     for (index, command) in commands.iter().enumerate().filter(|(_, command)| command["type"] == COMMAND) {
@@ -731,8 +671,6 @@ pub(super) fn normalize(commands: &[Value], protocol: Option<&str>, external: &P
         if let Some(scope) = command.get("cancellation_scope_id") {
             if !scope.as_str().is_some_and(|scope| !scope.trim().is_empty() && scope.len() <= 255) {
                 errors.set(format!("commands.{index}.cancellation_scope_id"), "Expected a nonempty canonical scope identity.");
-            } else if !supports(protocol, "1.20") {
-                errors.set(format!("commands.{index}.cancellation_scope_id"), "Operation scope membership requires candidate protocol 1.20.");
             }
         }
         let Some(activity_type) = command["activity_type"].as_str().map(str::trim).filter(|text| !text.is_empty()) else {
@@ -772,7 +710,7 @@ pub(super) fn normalize(commands: &[Value], protocol: Option<&str>, external: &P
                 None
             }
         };
-        let attempts = attempts(command, &outcome, non_retryable, policy.as_ref(), protocol, index, &mut errors);
+        let attempts = attempts(command, &outcome, non_retryable, policy.as_ref(), index, &mut errors);
         let timeout_kind = command_string(command, "timeout_kind", index, &mut errors);
         if timeout_kind.as_deref().is_some_and(|kind| !TIMEOUT_KINDS.contains(&kind)) {
             errors.set(format!("commands.{index}.timeout_kind"),
@@ -947,16 +885,12 @@ fn capability_rejection(task_id: &str, attempt: &Value, reason: &str, capability
 
 store_methods! {
     /// `guardPortableWorkerAffinityCompletion` for a batch with a local
-    /// activity record, after the ownership guard: protocol 1.18 or newer,
-    /// and a lease owner whose registration lists `local_activities` with a
+    /// activity record, after the ownership guard: a lease owner whose registration lists `local_activities` with a
     /// supported manifest entry.
     pub(super) async fn guard_local_activities(tx: &mut Transaction<'_, DB>, namespace: &str, task: &DB::Row, body: &Value,
         protocol: Option<&str>) -> Result<()> {
         let task_id = DB::string(task, "id")?;
         let attempt = body["workflow_task_attempt"].as_i64().map_or(Value::Null, Value::from);
-        if below(protocol, MINIMUM_PROTOCOL_VERSION) {
-            return Err(affinity_rejection(&task_id, &attempt, "portable_worker_affinity_protocol_floor_unavailable", protocol));
-        }
         let worker = Self::query("SELECT capabilities,capability_manifest FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
             .bind(namespace).bind(super::text(body, "lease_owner")?).fetch_optional(&mut **tx).await?;
         let (capabilities, manifest) = match &worker {
@@ -974,7 +908,7 @@ store_methods! {
     }
 
     /// `guardPortableWorkerAffinityCompletion` for a completion that claims
-    /// sticky execution (Server #1017): protocol 1.18 or newer, a lease owner
+    /// sticky execution (Server #1017): a lease owner
     /// whose registration lists and supports `sticky_execution`, and a claim
     /// naming exactly that worker, the task's run and workflow, and the
     /// registration's build (else its SDK version). Answers the
@@ -987,9 +921,6 @@ store_methods! {
         let task_id = DB::string(task, "id")?;
         let attempt = body["workflow_task_attempt"].as_i64().map_or(Value::Null, Value::from);
         let rejected = |reason| capability_rejection(&task_id, &attempt, reason, CAPABILITY, protocol);
-        if below(protocol, MINIMUM_PROTOCOL_VERSION) {
-            return Err(rejected("portable_worker_affinity_protocol_floor_unavailable"));
-        }
         let owner = super::text(body, "lease_owner")?;
         let worker = Self::registration_columns(tx, namespace, owner,
             "SELECT capabilities,capability_manifest,build_id,sdk_version,process_metrics FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2").await?;
@@ -1499,12 +1430,12 @@ mod tests {
     use super::*;
 
     /// The normalizer for a batch that carries no external reference.
-    fn normalize_inline(commands: &[Value], protocol: Option<&str>) -> Result<BTreeMap<usize, Record>> {
-        normalize(commands, protocol, &PreparedCommands::new())
+    fn normalize_inline(commands: &[Value]) -> Result<BTreeMap<usize, Record>> {
+        normalize(commands, &PreparedCommands::new())
     }
 
-    fn refusal(commands: Value, protocol: &str) -> Value {
-        match normalize_inline(commands.as_array().unwrap(), Some(protocol)) {
+    fn refusal(commands: Value) -> Value {
+        match normalize_inline(commands.as_array().unwrap()) {
             Err(RuntimeError::Protocol { response, .. }) => response,
             other => panic!("{other:?}"),
         }
@@ -1532,12 +1463,12 @@ mod tests {
                 {"attempt_number": 1, "outcome": "failed", "message": "retry", "retry_reason": "failure",
                     "duration_ms": duration, "backoff_seconds": backoff, "heartbeats": [{"elapsed_ms": elapsed}]},
                 {"attempt_number": 2, "outcome": "completed", "duration_ms": 25}]}));
-        assert!(normalize_inline(&[report(MAX_DURATION_MS, MAX_DURATION_MS, MAX_BACKOFF_SECONDS)], Some("1.20")).is_ok());
+        assert!(normalize_inline(&[report(MAX_DURATION_MS, MAX_DURATION_MS, MAX_BACKOFF_SECONDS)]).is_ok());
         for over in [1, i64::MAX] {
             for (index, (field, message)) in cases.iter().enumerate() {
                 let bump = |value: i64, own: usize| if index == own { value.saturating_add(over) } else { value };
                 let response = refusal(json!([report(bump(MAX_DURATION_MS, 0), bump(MAX_DURATION_MS, 1),
-                    bump(MAX_BACKOFF_SECONDS, 2))]), "1.20");
+                    bump(MAX_BACKOFF_SECONDS, 2))]));
                 let fields: Vec<&String> = response["errors"].as_object().unwrap().keys().collect();
                 assert_eq!(fields, [field], "{response}");
                 assert_eq!(response["errors"][field], json!([message]), "{response}");
@@ -1549,12 +1480,12 @@ mod tests {
     fn a_retried_attempt_needs_backoff_seconds_only_when_absent() {
         let response = refusal(json!([record(json!({"retry_policy": {"max_attempts": 2}, "attempts": [
             {"attempt_number": 1, "outcome": "failed", "message": "retry", "retry_reason": "failure"},
-            {"attempt_number": 2, "outcome": "completed"}]}))]), "1.20");
+            {"attempt_number": 2, "outcome": "completed"}]}))]));
         assert_eq!(response["errors"]["commands.0.attempts.0.backoff_seconds"],
             json!(["A retried local activity attempt requires backoff_seconds."]));
         let response = refusal(json!([record(json!({"retry_policy": {"max_attempts": 2}, "attempts": [
             {"attempt_number": 1, "outcome": "failed", "message": "retry", "retry_reason": "failure", "backoff_seconds": 86_401},
-            {"attempt_number": 2, "outcome": "completed"}]}))]), "1.20");
+            {"attempt_number": 2, "outcome": "completed"}]}))]));
         assert_eq!(response["errors"]["commands.0.attempts.0.backoff_seconds"],
             json!(["Local activity attempt backoff_seconds must not exceed 86400."]));
     }
@@ -1586,17 +1517,10 @@ mod tests {
     }
 
     #[test]
-    fn protocol_versions_compare_like_php() {
-        assert!(supports("1.18", "1.18") && supports("1.20", "1.19") && !supports("1.17", "1.18") && !supports("2.20", "1.18"));
-        assert!(!supports("1.x", "1.18") && !supports("1", "1.18"));
-        assert!(below(Some("1.17"), "1.18") && below(Some("1.9"), "1.18") && !below(Some("1.18"), "1.18") && below(None, "1.18"));
-    }
-
-    #[test]
     fn a_later_message_for_a_field_replaces_it_in_place() {
         // The published multi-error report: six fields, PHP's order.
         let response = refusal(json!([record(json!({"non_retryable": false, "result": null,
-            "attempts": [{"attempt_number": 2, "outcome": "failed", "extra": 1}]}))]), "1.20");
+            "attempts": [{"attempt_number": 2, "outcome": "failed", "extra": 1}]}))]));
         assert_eq!(response["message"], "Completed local activities cannot be marked non-retryable. (and 5 more errors)");
         let fields: Vec<&String> = response["errors"].as_object().unwrap().keys().collect();
         assert_eq!(fields.len(), 6);
@@ -1604,26 +1528,19 @@ mod tests {
             json!(["The final local activity attempt outcome must match the command outcome."]));
         // The timed out report: the timeout kind's second message wins.
         let response = refusal(json!([record(json!({"outcome": "timed_out", "result": null, "message": "late",
-            "timeout_kind": "bogus", "attempts": [{"attempt_number": 1, "outcome": "timed_out", "message": "x", "timeout_kind": "heartbeat"}]}))]), "1.20");
+            "timeout_kind": "bogus", "attempts": [{"attempt_number": 1, "outcome": "timed_out", "message": "x", "timeout_kind": "heartbeat"}]}))]));
         assert_eq!(response["errors"]["commands.0.timeout_kind"],
             json!(["Local activity timeout_kind must be start_to_close, schedule_to_close, or heartbeat."]));
     }
 
     #[test]
-    fn protocol_1_18_synthesizes_one_terminal_attempt_and_ignores_unknown_fields() {
-        let mut command = record(json!({"outcome": "failed", "result": null, "message": " no attempts ", "exception_type": "E"}));
+    fn a_report_needs_its_attempts_and_only_known_fields() {
+        let mut command = record(json!({}));
         command.as_object_mut().unwrap().remove("attempts");
-        let records = normalize_inline(&[command.clone()], Some("1.18")).unwrap();
-        assert_eq!(records[&0].attempts, vec![json!({"attempt_number": 1, "outcome": "failed", "message": " no attempts ",
-            "exception_type": "E", "heartbeats": []})]);
-        assert_eq!(refusal(json!([command]), "1.19")["message"], "Local activity attempts must be a non-empty ordered list.");
-        let lenient = record(json!({"retry_policy": {"max_attempts": 1, "jitter": 1},
-            "attempts": [{"attempt_number": 1, "outcome": "completed", "shard": "x", "heartbeats": [{"elapsed_ms": 5, "note": "x"}]}]}));
-        let records = normalize_inline(&[lenient.clone()], Some("1.18")).unwrap();
-        assert_eq!(records[&0].attempts[0]["heartbeats"], json!([{"elapsed_ms": 5}]));
-        assert_eq!(records[&0].retry_policy, Some(json!({"max_attempts": 1}).as_object().unwrap().clone()));
-        let strict = refusal(json!([lenient]), "1.20");
-        assert_eq!(strict["message"], "Field [jitter] is not supported in a local activity retry policy report. (and 2 more errors)");
+        assert_eq!(refusal(json!([command]))["message"], "Local activity attempts must be a non-empty ordered list.");
+        let unknown = refusal(json!([record(json!({"retry_policy": {"max_attempts": 1, "jitter": 1},
+            "attempts": [{"attempt_number": 1, "outcome": "completed", "shard": "x", "heartbeats": [{"elapsed_ms": 5, "note": "x"}]}]}))]));
+        assert_eq!(unknown["message"], "Field [jitter] is not supported in a local activity retry policy report. (and 2 more errors)");
     }
 
     #[test]
@@ -1631,19 +1548,19 @@ mod tests {
         // Published PHP reorders this report before its normalizer sees it.
         let response = refusal(json!([record(json!({"retry_policy": {"max_attempts": 2, "backoff_seconds": [0]},
             "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "one", "retry_reason": "failure", "backoff_seconds": 0},
-                {"attempt_id": "e-2", "attempt_number": 2, "outcome": "completed", "heartbeats": [{"elapsed_ms": 9}, {"elapsed_ms": 5, "details": {}}, "beat"]}]}))]), "1.20");
+                {"attempt_id": "e-2", "attempt_number": 2, "outcome": "completed", "heartbeats": [{"elapsed_ms": 9}, {"elapsed_ms": 5, "details": {}}, "beat"]}]}))]));
         assert_eq!(response["errors"], json!({
             "commands.0.attempts.1.heartbeats.1.elapsed_ms": ["Local activity heartbeat elapsed_ms values must be ordered monotonically."],
             "commands.0.attempts.1.heartbeats.2": ["Each local activity heartbeat must be an object."]}));
         let records = normalize_inline(&[record(json!({"attempts": [{"attempt_number": 1, "outcome": "completed",
-            "heartbeats": [{"elapsed_ms": 1, "details": {}}, {"elapsed_ms": 2, "details": {"a": {}}}]}]}))], Some("1.20")).unwrap();
+            "heartbeats": [{"elapsed_ms": 1, "details": {}}, {"elapsed_ms": 2, "details": {"a": {}}}]}]}))]).unwrap();
         assert_eq!(records[&0].attempts[0]["heartbeats"], json!([{"elapsed_ms": 1, "details": {}}, {"elapsed_ms": 2, "details": {"a": {}}}]));
     }
 
     #[test]
     fn errors_are_collected_across_the_batch_and_scopes_come_first() {
         let response = refusal(json!([record(json!({"schedule_to_start_timeout": 5, "activity_type": null})),
-            record(json!({"parallel_group_id": "g"})), {"type": "start_timer", "delay_seconds": 1}]), "1.20");
+            record(json!({"parallel_group_id": "g"})), {"type": "start_timer", "delay_seconds": 1}]));
         let fields: Vec<&String> = response["errors"].as_object().unwrap().keys().collect();
         assert_eq!(fields.len(), 3, "{response}");
         assert!(response["message"].as_str().unwrap().starts_with("Workflow task command field [schedule_to_start_timeout]"));
@@ -1652,7 +1569,7 @@ mod tests {
         // A local activity has no group admission, so a failure policy is
         // refused on it, a null one included.
         for policy in [json!("propagate"), Value::Null] {
-            let response = refusal(json!([record(json!({"parallel_group_policy": policy}))]), "1.20");
+            let response = refusal(json!([record(json!({"parallel_group_policy": policy}))]));
             assert_eq!(response["errors"]["commands.0.parallel_group_policy"],
                 json!(["parallel_group_policy is only supported for activity, timer, and child-workflow scheduling commands."]), "{response}");
         }
@@ -1660,21 +1577,21 @@ mod tests {
 
     #[test]
     fn payloads_follow_the_resolver() {
-        let records = normalize_inline(&[record(json!({"arguments": "wwHioz3/VYAiNwwA", "payload_codec": "avro"}))], None).unwrap();
+        let records = normalize_inline(&[record(json!({"arguments": "wwHioz3/VYAiNwwA", "payload_codec": "avro"}))]).unwrap();
         assert_eq!(records[&0].arguments.as_deref(), Some("wwHioz3/VYAiNwwA"));
         assert_eq!(records[&0].payload_codec.as_deref(), Some("avro"));
         // Plain arguments are no payload; a plain result is refused. For a
         // completed record PHP then replaces the resolver's message with the
         // missing-result one under the same key.
-        let records = normalize_inline(&[record(json!({"arguments": {"a": 1}}))], None).unwrap();
+        let records = normalize_inline(&[record(json!({"arguments": {"a": 1}}))]).unwrap();
         assert_eq!(records[&0].arguments, None);
-        assert_eq!(refusal(json!([record(json!({"result": [1]}))]), "1.20")["errors"]["commands.0.result"],
+        assert_eq!(refusal(json!([record(json!({"result": [1]}))]))["errors"]["commands.0.result"],
             json!(["Completed local activities require a result payload envelope."]));
         assert_eq!(refusal(json!([record(json!({"result": [1], "outcome": "failed", "message": "no",
-            "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "no"}]}))]), "1.20")["errors"]["commands.0.result"],
+            "attempts": [{"attempt_number": 1, "outcome": "failed", "message": "no"}]}))]))["errors"]["commands.0.result"],
             json!(["Workflow task command field [result] must be a string or a payload envelope when provided."]));
         let records = normalize_inline(&[record(json!({"outcome": "cancelled", "result": null, "message": "stop",
-            "attempts": [{"attempt_number": 1, "outcome": "cancelled", "message": "stop"}]}))], None).unwrap();
+            "attempts": [{"attempt_number": 1, "outcome": "cancelled", "message": "stop"}]}))]).unwrap();
         assert_eq!(records[&0].exception_message().as_deref(), Some("stop"));
     }
 
@@ -1684,7 +1601,7 @@ mod tests {
         // its arguments became no payload and its result the wrong refusal.
         let reference = json!({"codec": "avro", "external_payload": {"reference_id": "missing"}});
         for field in ["arguments", "result"] {
-            match normalize_inline(&[record(json!({field: reference}))], Some("1.20")) {
+            match normalize_inline(&[record(json!({field: reference}))]) {
                 Err(RuntimeError::Refused { status, reason }) => {
                     assert_eq!((status, reason), (StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable"), "{field}");
                 }
@@ -1692,7 +1609,7 @@ mod tests {
             }
         }
         let provider = json!({"codec": "avro", "external_storage": {"uri": "s3://bucket/key"}});
-        match normalize_inline(&[record(json!({"arguments": provider}))], Some("1.20")) {
+        match normalize_inline(&[record(json!({"arguments": provider}))]) {
             Err(RuntimeError::Protocol { response, .. }) => assert_eq!(response["reason"], "external_payload_unsupported"),
             other => panic!("{other:?}"),
         }

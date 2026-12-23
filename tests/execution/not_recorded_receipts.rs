@@ -119,12 +119,14 @@ async fn a_report_on_every_closed_run_status_is_run_closed_with_the_full_receipt
                 );
                 ("failed", "run_failed", "timed_out", "completed", false)
             }
+            "cancelled" => {
+                cancel_without_cleanup(&app, &database, &format!("/api/workflows/{workflow}/runs/{run_id}"), "operator").await;
+                (close, "run_cancelled", "cleanup_timed_out", "cancelled", true)
+            }
             _ => {
-                let path = format!("/api/workflows/{workflow}/runs/{run_id}/{}", if close == "cancelled" { "cancel" } else { "terminate" });
-                let closed = request(&app, "POST", &path, json!({"reason":"operator"})).await;
+                let closed = request(&app, "POST", &format!("/api/workflows/{workflow}/runs/{run_id}/terminate"), json!({"reason":"operator"})).await;
                 assert_eq!(closed.0, StatusCode::OK, "{close}: {}", closed.1);
-                let stop = if close == "cancelled" { "run_cancelled" } else { "run_terminated" };
-                (close, stop, close, "cancelled", true)
+                (close, "run_terminated", close, "cancelled", true)
             }
         };
         let before = durable(&database, &app, &started).await;

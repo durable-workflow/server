@@ -1420,7 +1420,7 @@ store_methods! {
             .map(|row| Ok((DB::string(row, "name")?, DB::string(row, "type")?)))
             .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
         let attributes = attributes.as_object().cloned().unwrap_or_default();
-        let limits = super::search_attribute_upserts::Limits::from_env()?;
+        let limits = super::search_attribute_upserts::Limits::from_env();
         super::search_attribute_upserts::validate(&definitions, &attributes, &Map::new(), &limits)
             .map(|_| ())
             .map_err(|messages| validation::failure(vec![("search_attributes".to_owned(), messages)]).expect("messages"))

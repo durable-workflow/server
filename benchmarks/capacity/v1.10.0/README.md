@@ -64,7 +64,7 @@ application account then verifies the schema. Binary logging stays enabled.
 Keep the deterministic 1,000-child shape with the versioned regression corpus.
 Use the control to check a new binding or profile before collecting the full
 cell. These measurements supplement the
-[standard workflow capacity suite](../v1/README.md).
+[standard workflow capacity suite](../v2/README.md).
 
 [Server 3.21.0 baseline](results/server-3.21.0-linux-amd64/summary.json) keeps
 the three pilot runs and their separate per-close CSV files. The traces

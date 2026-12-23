@@ -178,18 +178,13 @@ async fn a_prefix_schedules_operations_and_refuses_what_closes_a_turn() {
 }
 
 #[tokio::test]
-async fn the_route_checks_protocol_fields_and_claim_before_core() {
+async fn the_route_checks_fields_and_claim_before_core() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
     register(&app, "plain-worker", json!([])).await;
     start(&app, "scope-gates").await;
     let task = claim(&app, "scope-worker").await;
-
-    let (status, old) = checkpoint(&app, &task, json!({"checkpoint_id":"g","start_sequence":1,"commands":prefix()}), "1.19").await;
-    assert_eq!((status, old["checkpointed"].clone(), old["reason"].clone()),
-        (StatusCode::CONFLICT, json!(false), json!("cancellation_scope_checkpoint_requires_protocol_1_20")), "{old}");
-    assert!(old["server_capabilities"].is_object(), "{old}");
 
     let (status, invalid) = published_schemas::refusing("checkpoint without checkpoint_id and with start_sequence 0",
         checkpoint(&app, &task, json!({"start_sequence":0,"sticky_cache":{"ttl_seconds":1},"commands":prefix()}), "1.20")).await;
@@ -220,7 +215,8 @@ async fn after_a_root_cancellation_is_delivered_only_cleanup_is_checkpointed() {
     let app = router(database.open().await.unwrap());
     register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
     start(&app, "scope-cancelled").await;
-    let response = request(&app, "POST", "/api/workflows/scope-cancelled/request-cancellation",
+    picked_up(&database).await;
+    let response = request(&app, "POST", "/api/workflows/scope-cancelled/cancel",
         json!({"reason":"stop","cleanup_timeout_seconds":30})).await;
     assert_eq!(response.0, StatusCode::ACCEPTED, "{}", response.1);
     let pending = response.1["cancellation_request"].clone();
@@ -701,7 +697,7 @@ async fn a_local_report_joins_the_prefix_of_a_run_being_cancelled() {
     register(&app, "scope-worker", json!(["cooperative_cancellation", "local_activities"])).await;
     let run = start(&app, "local-then-cancelled-scope").await;
     let task = claim(&app, "scope-worker").await;
-    let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", run["workflow_id"].as_str().unwrap()),
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", run["workflow_id"].as_str().unwrap()),
         json!({"cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let (status, receipt) = checkpoint(&app, &task,

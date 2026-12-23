@@ -5,9 +5,8 @@ Suite version: `2.0.0`
 Suite 2.0.0 measures the native Server, `durableworkflow/server:3.53.0`, with
 PHP SDK 3.52.1, Python SDK 2.44.1, and Rust SDK 5.12.1. The Server runs the API
 and maintenance in one process on MySQL, so the profile has no Redis, queue
-worker, or scheduler. Its Server resource budget (5 CPU cores, 5 GiB) equals
-the three PHP Server processes of the historical [suite 1.9.0](../v1/README.md)
-combined. Native requires an authentication token, which the launcher passes to
+worker, or scheduler. Its Server resource budget is 5 CPU cores and
+5 GiB. Native requires an authentication token, which the launcher passes to
 the adapters, controller, and collector.
 
 This directory is immutable evidence input. A changed workload, artifact tuple,

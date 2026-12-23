@@ -28,7 +28,7 @@ async fn request(app: &Router, method: &str, path: &str, body: Value) -> (Status
 async fn a_signal_waits_for_the_result_commands_and_receipt_to_commit_together() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Runtime::open(directory.path().join("runtime.sqlite").to_str().unwrap(), "test-token".into()).await.unwrap();
-    runtime.register_unversioned(json!({"worker_id":"atomic-worker","task_queue":"test","runtime":"php",
+    runtime.register(json!({"worker_id":"atomic-worker","task_queue":"test","runtime":"php",
         "supported_workflow_types":["echo"],"supported_activity_types":["activity"]})).await.unwrap();
     let started = runtime.start(json!({"workflow_id":"atomic-race","workflow_type":"echo","task_queue":"test",
         "input":envelope(Payload::Array(vec![]))}), None).await.unwrap();
@@ -95,7 +95,7 @@ async fn a_signal_and_an_update_wait_for_the_whole_v2_continuation() {
             "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":entry,
             "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}},
         "workflow_command_contracts":{"echo":{"signals":["finish"],"signal_contracts":[{"name":"finish","parameters":int}],
-            "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":int}]}}}), Some("1.20")).await.unwrap();
+            "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":int}]}}})).await.unwrap();
     runtime.start(json!({"workflow_id":"atomic-v2","workflow_type":"echo","task_queue":"test",
         "input":envelope(Payload::Array(vec![]))}), None).await.unwrap();
     let workflow = runtime.poll(json!({"worker_id":"atomic-v2","task_queue":"test","timeout_seconds":0}), "workflow", "1.20").await.unwrap()["task"].clone();
@@ -173,7 +173,7 @@ pub(in crate::runtime) async fn qualify_registration_replaced_after_admission(ru
         "capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
             "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":entry,
             "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}}});
-    runtime.register(registration, Some("1.20")).await.unwrap();
+    runtime.register(registration).await.unwrap();
     runtime.start(json!({"workflow_id":"replaced-v2","workflow_type":"echo","task_queue":"test",
         "input":envelope(Payload::Array(vec![]))}), None).await.unwrap();
     let workflow = runtime.poll(json!({"worker_id":"replaced-v2","task_queue":"test","timeout_seconds":0}), "workflow", "1.20").await.unwrap()["task"].clone();

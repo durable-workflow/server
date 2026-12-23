@@ -2,7 +2,7 @@ asyncapi: 2.6.0
 id: durable-workflow.v2.worker-protocol-stream
 info:
   title: Durable Workflow worker-protocol long-poll stream semantics
-  version: "17"
+  version: "18"
   description: >
     Normative AsyncAPI description of the public worker-protocol stream
     semantics. Durable uses HTTP long-poll request/response rather than a
@@ -13,19 +13,19 @@ info:
 x-durable-workflow-worker-protocol-negotiation:
   advertised_version_path: worker_protocol.version
   default_advertised_version: "1.20"
-  request_header_rule: same_major_and_minor_less_than_or_equal_to_advertised
-  accepted_request_versions_by_default: ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20"]
+  request_header_rule: equal_to_advertised
+  accepted_request_versions_by_default: ["1.20"]
   response_version: advertised_version
-  fail_closed_on: [missing_header, malformed_version, different_major, minor_greater_than_advertised]
+  fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_stream
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 21
+x-durable-workflow-catalog-version: 22
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-cooperative-cancellation-contract:
   minimum_protocol_version: "1.20"
   worker_capability: cooperative_cancellation
   request:
-    path: /workflows/{workflowId}/request-cancellation
+    path: /workflows/{workflowId}/cancel
     run_remains_active: true
     duplicates: return_original_request_and_deadline
     incompatible_active_claim: reject_without_history_or_command
@@ -77,21 +77,11 @@ x-durable-workflow-message-streams-contract:
     field: payload_envelope
     worker_delivery: inline_avro_blob
     persistence: exact_inline_bytes_or_external_storage_reference
-  version_gate:
-    workers_below_minimum:
-      advertise_capability: forbidden
-      submit_completion_fields: forbidden
-    workers_at_or_above_minimum:
-      advertise_capability: allowed
-      submit_completion_fields: allowed
-    rejection_status: 409
-    rejection_reason: message_streams_unavailable
 x-durable-workflow-workflow-memo-update-contract:
   minimum_protocol_version: "1.14"
   worker_capability: memo_upserts
   command_type: upsert_memo
   history_event: MemoUpserted
-  registration_below_floor: { status: 409, reason: workflow_metadata_capability_protocol_mismatch }
   completion_without_capability: { status: 409, reason: workflow_metadata_capability_not_advertised, recorded: false }
   replay_routing: requires_active_lease_owner_registration_capability
 x-durable-workflow-typed-search-attributes-contract:
@@ -104,11 +94,7 @@ x-durable-workflow-typed-search-attributes-contract:
     payload_field: attribute_types
     replay_identity: [sequence, attributes, attribute_types]
     legacy_missing_metadata: unknown_type_identity_compare_value_only
-  version_gate:
-    rejection_status: 409
-    rejection_reason: typed_search_attributes_unavailable
   capability_enforcement:
-    registration_below_floor: { status: 409, reason: workflow_metadata_capability_protocol_mismatch }
     explicit_completion_without_capability: { status: 409, reason: workflow_metadata_capability_not_advertised, recorded: false }
     typed_history_routing: requires_active_lease_owner_registration_capability
     legacy_untyped_history_routing: capability_not_required

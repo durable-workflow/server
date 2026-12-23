@@ -50,7 +50,7 @@ hold.
 3. **Persisted registration capability.** For egress, the worker's
    registration row stores the gate's flag for the current incarnation. Every
    request that receives payloads carries that incarnation's
-   `registration_token`. That covers polls, offers, history pages and
+   `registration_token`. That covers polls, history pages and
    continuation requests. Ingress has no registration requirement. The attempt
    or lease fence decides who may write, as it does for activity-worker
    input.
@@ -65,13 +65,13 @@ again before it returns the response, as the activity-poll contract does.
 
 | Route | Payload members |
 | --- | --- |
-| `POST /api/worker/workflow-tasks/poll` and `…/offers` | `history_events[*]` (below) |
+| `POST /api/worker/workflow-tasks/poll` | `history_events[*]` (below) |
 | `POST /api/worker/workflow-tasks/{task_id}/history` | `history_events[*]` |
 | `POST /api/worker/activity-tasks/{task_id}/complete` with a carried workflow poll | `workflow_poll.answer.task`, as for a workflow poll |
 | `POST /api/worker/activity-tasks/{task_id}/continuation/history` (v1) | `history_events[*]` |
 | `POST /api/worker/activity-tasks/{task_id}/continuation/complete` (v1 and v2) | `continuation_tail.history_events[*]`, and on a decline the carried `workflow_poll.answer.task` |
-| `POST /api/worker/query-tasks/poll` and `…/offers` | `workflow_arguments`, `query_arguments`, `history_events[*]` |
-| `POST /api/worker/update-validation-tasks/poll` and `…/offers` | `workflow_arguments`, `update_arguments`, `history_events[*]` |
+| `POST /api/worker/query-tasks/poll` | `workflow_arguments`, `query_arguments`, `history_events[*]` |
+| `POST /api/worker/update-validation-tasks/poll` | `workflow_arguments`, `update_arguments`, `history_events[*]` |
 
 Within a history event, the members projected are exactly the ones
 `history_presentation::payload` presents as `{"codec":"avro","blob":…}`
@@ -267,7 +267,7 @@ are fixed now so that W1 and W2 do not preclude it:
 - **Continuation.** v2 adds the decline reason `avro_json_projection`, which
   is checked inside the write transaction before commit. The carried workflow
   poll then follows the strict workflow-poll rules. A strict registration
-  cannot negotiate offers or carried activity polls that would deliver
+  cannot negotiate carried activity polls that would deliver
   binary, as in phase 1.
 - **Until W3 ships,** a strict registration that lists workflow types is
   still refused with `workflow_phase_reserved`.

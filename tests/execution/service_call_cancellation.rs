@@ -145,7 +145,7 @@ async fn authored(app: &Router, workflow: &str, operation: &str, worker: &str) -
 }
 
 #[tokio::test]
-async fn an_operator_cancel_that_propagates_cancels_the_linked_target_and_resumes_the_caller_once() {
+async fn an_operator_cancel_that_propagates_asks_the_linked_target_and_resumes_the_caller_once() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -158,25 +158,26 @@ async fn an_operator_cancel_that_propagates_cancels_the_linked_target_and_resume
     let (status, body) = complete(&app, BILLING, &target, json!([{"type": "open_signal_wait", "signal_name": "approve"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // The cancel reaches the target, as `cancelCall` cancels the linked
-    // workflow before the call; the target's close cancels the call.
+    // The call is cancelled at once. The target is asked and can clean up.
     let (status, cancelled) = namespaces::scoped(&app, BILLING, "POST", &format!("{OPERATIONS}/invoice/service-calls/{}/cancel", call.call),
         json!({"reason": "customer withdrew"})).await;
     assert_eq!((status, cancelled["accepted"].clone(), cancelled["status"].clone(), cancelled["reason"].clone()),
         (StatusCode::OK, json!(true), json!("cancelled"), Value::Null), "{cancelled}");
     let target_history = scoped_history(&app, BILLING, &call.target_instance, &call.target_run).await;
-    let terminal = events(&target_history, "WorkflowCancelled");
-    assert_eq!(terminal.len(), 1, "{target_history}");
-    assert_eq!(terminal[0]["payload"]["reason"], "customer withdrew", "{target_history}");
+    let asked = events(&target_history, "CooperativeCancellationRequested");
+    assert_eq!(asked.len(), 1, "{target_history}");
+    assert_eq!(asked[0]["payload"]["cancellation"]["reason"], "customer withdrew", "{target_history}");
     let (status, described) = namespaces::scoped(&app, BILLING, "GET",
         &format!("/api/workflows/{}", call.target_instance.as_str().unwrap()), Value::Null).await;
-    assert_eq!((status, described["status"].clone()), (StatusCode::OK, json!("cancelled")), "{described}");
+    assert_eq!((status, described["is_terminal"].clone(), described["cancellation_request"]["request_id"].clone()),
+        (StatusCode::OK, json!(false), asked[0]["payload"]["workflow_command_id"].clone()), "{described}");
     let row = shown(&app, "invoice", &call.call).await;
     let linked = &row["metadata"]["linked_cancel"];
     assert_eq!((linked["accepted"].clone(), linked["workflow_instance_id"].clone(), linked["run_id"].clone(),
-        linked["command_status"].clone(), linked["status"].clone(), linked["reason"].clone()),
-        (json!(true), call.target_instance.clone(), call.target_run.clone(), json!("accepted"), json!(200), Value::Null), "{row}");
-    assert!(linked["workflow_command_id"].is_string() && linked.get("payload").is_none(), "{linked}");
+        linked["status"].clone(), linked["reason"].clone(), linked["workflow_command_id"].clone()),
+        (json!(true), call.target_instance.clone(), call.target_run.clone(), json!(202), Value::Null,
+            asked[0]["payload"]["workflow_command_id"].clone()), "{row}");
+    assert!(linked.get("payload").is_none(), "{linked}");
     assert_eq!(row["status"], "cancelled", "{row}");
 
     // The caller receives one ServiceCallCancelled and one task.
@@ -197,7 +198,7 @@ async fn an_operator_cancel_that_propagates_cancels_the_linked_target_and_resume
     assert_eq!((status, again["accepted"].clone(), again["reason"].clone()),
         (StatusCode::CONFLICT, json!(false), json!("service_call_terminal")), "{again}");
     let target_history = scoped_history(&app, BILLING, &call.target_instance, &call.target_run).await;
-    assert_eq!(events(&target_history, "CancelRequested").len(), 1, "{target_history}");
+    assert_eq!(events(&target_history, "CooperativeCancellationRequested").len(), 1, "{target_history}");
 
     // A call whose policy does not propagate leaves its target running.
     let plain = authored(&app, "plain-cancel", "plain", "caller-worker").await;
@@ -283,7 +284,7 @@ async fn an_open_call_follows_its_target_through_continue_as_new() {
     assert_eq!((completed["response_payload"].clone(), completed["service_call"]["linked_workflow_run_id"].clone()),
         (envelope(Payload::String("paid".into())), successor["run_id"].clone()), "{completed}");
 
-    // A propagating cancel after a continuation cancels the current run.
+    // A propagating cancel after a continuation asks the current run.
     let moved = authored(&app, "continued-cancel", "invoice", "caller-worker").await;
     let first = claim(&app, BILLING, "invoice-worker", "invoices").await;
     let (status, body) = complete(&app, BILLING, &first, json!([{"type": "continue_as_new"}])).await;
@@ -294,7 +295,7 @@ async fn an_open_call_follows_its_target_through_continue_as_new() {
         json!({})).await;
     assert_eq!((status, cancelled["status"].clone()), (StatusCode::OK, json!("cancelled")), "{cancelled}");
     let successor_history = scoped_history(&app, BILLING, &moved.target_instance, &successor).await;
-    assert_eq!(events(&successor_history, "WorkflowCancelled").len(), 1, "{successor_history}");
+    assert_eq!(events(&successor_history, "CooperativeCancellationRequested").len(), 1, "{successor_history}");
     runtime.close().await;
     database.remove().await;
 }
@@ -312,7 +313,7 @@ async fn a_cooperative_cancellation_reaches_the_target_and_the_caller_waits_for_
     let (status, body) = complete(&app, BILLING, &target, json!([{"type": "open_signal_wait", "signal_name": "approve"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let (status, requested) = request(&app, "POST", "/api/workflows/cooperative-caller/request-cancellation",
+    let (status, requested) = request(&app, "POST", "/api/workflows/cooperative-caller/cancel",
         json!({"reason": "shutting down", "cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let root = requested["cancellation_request"]["request_id"].clone();
@@ -385,7 +386,7 @@ async fn a_cooperative_cancellation_the_call_cannot_carry_is_refused_before_anyt
 
     // A call whose policy does not propagate to its target.
     let plain = authored(&app, "plain-caller", "plain", "caller-worker").await;
-    let (status, refused) = request(&app, "POST", "/api/workflows/plain-caller/request-cancellation", json!({})).await;
+    let (status, refused) = request(&app, "POST", "/api/workflows/plain-caller/cancel", json!({})).await;
     assert_eq!((status, refused["reason"].clone(), refused["call_kind"].clone(), refused["service_call"]["sequence"].clone(),
         refused["service_call"]["service_call_id"].clone(), refused["required_capabilities"].clone()),
         (StatusCode::CONFLICT, json!("nexus_cooperative_cancellation_not_supported"), json!("service_operation"), json!(1),
@@ -397,14 +398,14 @@ async fn a_cooperative_cancellation_the_call_cannot_carry_is_refused_before_anyt
 
     // A target with no worker that could take the request: retryable.
     let unattended = authored(&app, "unattended-caller", "invoice", "caller-worker").await;
-    let (status, refused) = request(&app, "POST", "/api/workflows/unattended-caller/request-cancellation", json!({})).await;
+    let (status, refused) = request(&app, "POST", "/api/workflows/unattended-caller/cancel", json!({})).await;
     assert_eq!((status, refused["reason"].clone(), refused["retryable"].clone(), refused["unavailable"].clone(),
         refused["target"]["run_id"].clone(), refused["call_kind"].clone()),
         (StatusCode::SERVICE_UNAVAILABLE, json!("nexus_cooperative_cancellation_temporarily_unavailable"), json!(true),
             json!(["target_matching_worker_unavailable"]), unattended.target_run.clone(), json!("service_operation")), "{refused}");
     // Target workers without cooperative cancellation: not retryable.
     register_worker(&app, BILLING, "plain-invoice-worker", "invoices", "invoice", json!([])).await;
-    let (status, refused) = request(&app, "POST", "/api/workflows/unattended-caller/request-cancellation", json!({})).await;
+    let (status, refused) = request(&app, "POST", "/api/workflows/unattended-caller/cancel", json!({})).await;
     assert_eq!((status, refused["reason"].clone(), refused["retryable"].clone(), refused["unavailable"].clone()),
         (StatusCode::CONFLICT, json!("nexus_cooperative_cancellation_not_supported"), json!(false),
             json!(["target_worker_cancellation_not_supported"])), "{refused}");
@@ -412,7 +413,7 @@ async fn a_cooperative_cancellation_the_call_cannot_carry_is_refused_before_anyt
     // A caller whose workers lack the Nexus capability.
     register_worker(&app, BILLING, "invoice-worker", "invoices", "invoice", nexus_capable()).await;
     register_worker(&app, "default", "caller-worker", "test", "echo", json!(["cooperative_cancellation"])).await;
-    let (status, refused) = request(&app, "POST", "/api/workflows/unattended-caller/request-cancellation", json!({})).await;
+    let (status, refused) = request(&app, "POST", "/api/workflows/unattended-caller/cancel", json!({})).await;
     assert_eq!((status, refused["reason"].clone(), refused["unavailable"].clone()),
         (StatusCode::CONFLICT, json!("nexus_cooperative_cancellation_not_supported"), json!(["capable_workflow_worker_unavailable"])),
         "{refused}");
@@ -426,7 +427,7 @@ async fn a_cooperative_cancellation_the_call_cannot_carry_is_refused_before_anyt
     // (`WorkflowReplayEligibility`, slice 6), so only a capable claim can
     // deliver it at the call.
     register_worker(&app, "default", "caller-worker", "test", "echo", nexus_capable()).await;
-    let (status, requested) = request(&app, "POST", "/api/workflows/unattended-caller/request-cancellation", json!({})).await;
+    let (status, requested) = request(&app, "POST", "/api/workflows/unattended-caller/cancel", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     register_worker(&app, "default", "cooperative-only", "test", "echo", json!(["cooperative_cancellation"])).await;
     assert!(poll_once(&app, "default", "cooperative-only", "test").await.is_null(), "the older worker claims nothing");
@@ -486,7 +487,7 @@ async fn a_cascaded_request_to_a_child_waiting_on_a_call_it_cannot_carry_is_reje
     // `recordCancellationRequest` runs `unsupportedReason` for a cascaded
     // request too: the child's call does not propagate, so its request is
     // recorded as rejected and the child is not asked to cancel.
-    let (status, requested) = request(&app, "POST", "/api/workflows/cascade-parent/request-cancellation", json!({})).await;
+    let (status, requested) = request(&app, "POST", "/api/workflows/cascade-parent/cancel", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let parent_task = claim(&app, "default", "parent-worker", "test").await;
     let (status, delivered) = deliver(&app, "default", &parent_task, &requested["cancellation_request"]["request_id"], 1, "child").await;
@@ -529,7 +530,7 @@ async fn a_selection_handle_over_a_call_waits_for_the_target_and_takes_the_deliv
     let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
     let (status, body) = complete(&app, BILLING, &target, json!([{"type": "open_signal_wait", "signal_name": "approve"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, requested) = request(&app, "POST", "/api/workflows/handle-caller/request-cancellation",
+    let (status, requested) = request(&app, "POST", "/api/workflows/handle-caller/cancel",
         json!({"reason": "shutting down", "cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let root = requested["cancellation_request"]["request_id"].clone();
@@ -633,7 +634,7 @@ async fn a_selection_handle_over_a_closed_call_is_delivered_at_once_and_a_call_i
     let started = service_events(&history)[0]["payload"].clone();
     let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
     assert_eq!(target["run_id"], started["linked_workflow_run_id"], "{target}");
-    let (status, requested) = request(&app, "POST", "/api/workflows/grouped-caller/request-cancellation", json!({})).await;
+    let (status, requested) = request(&app, "POST", "/api/workflows/grouped-caller/cancel", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let root = requested["cancellation_request"]["request_id"].clone();
     let (status, body) = complete(&app, BILLING, &target, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
@@ -661,7 +662,7 @@ async fn a_selection_handle_over_a_closed_call_is_delivered_at_once_and_a_call_i
     let resumed = claim(&app, "default", "caller-worker", "test").await;
     let (status, body) = complete(&app, "default", &resumed, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, requested) = request(&app, "POST", "/api/workflows/resolved-caller/request-cancellation", json!({})).await;
+    let (status, requested) = request(&app, "POST", "/api/workflows/resolved-caller/cancel", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let cleanup = claim(&app, "default", "caller-worker", "test").await;
     let (status, refused) = deliver_handle(&app, &cleanup, &requested["cancellation_request"]["request_id"], 3, 1, 1).await;

@@ -261,7 +261,7 @@ async fn promoted_continuation_moves_supervision_and_keeps_the_child_build() {
     super::continuations::register_target_worker(&app, "child-a", Some("build-a"), "child").await;
     let parent = start(&app, "promoted-parent").await;
     let first = poll(&app, "parent-a", "workflow").await;
-    let (status, result) = finish_task(&app, &first, json!([child_with("request_cancel", None)])).await;
+    let (status, result) = finish_task(&app, &first, json!([child_with("terminate", None)])).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let history = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;
     let scheduled = &events_of(&history, "ChildWorkflowScheduled")[0]["payload"];
@@ -281,7 +281,7 @@ async fn promoted_continuation_moves_supervision_and_keeps_the_child_build() {
     let successor = current(&app, "promoted-parent").await;
     assert_eq!(successor["compatibility"], "build-b");
     assert_eq!(supervisions(&database, &child_id).await, [((s(&successor["run_id"]), s(child_run)),
-        ("request_cancel".to_owned(), scheduled["sequence"].to_string()))]);
+        ("terminate".to_owned(), scheduled["sequence"].to_string()))]);
     let child = current(&app, &child_id).await;
     assert_eq!(child["run_id"], *child_run);
     assert_eq!(child["compatibility"], "build-a");
@@ -289,7 +289,7 @@ async fn promoted_continuation_moves_supervision_and_keeps_the_child_build() {
     let task = poll(&app, "parent-b", "workflow").await;
     assert_eq!(task["run_id"], successor["run_id"]);
     assert_eq!(finish_task(&app, &task, complete()).await.0, StatusCode::OK);
-    assert_eq!(current(&app, &child_id).await["status"], "cancelled");
+    assert_eq!(current(&app, &child_id).await["status"], "terminated");
     runtime.close().await;
     database.remove().await;
 }
@@ -298,7 +298,7 @@ async fn promoted_continuation_moves_supervision_and_keeps_the_child_build() {
 #[tokio::test]
 async fn continue_as_new_hands_an_open_child_to_the_continued_run_which_applies_its_policy() {
     for (policy, child_status, call_status) in
-        [("request_cancel", "cancelled", "cancelled"), ("terminate", "terminated", "terminated"), ("abandon", "pending", "started")]
+        [("request_cancellation", "cancelled", "cancelled"), ("terminate", "terminated", "terminated"), ("abandon", "pending", "started")]
     {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
@@ -367,6 +367,7 @@ async fn the_final_run_requests_a_handed_over_childs_cooperative_cancellation() 
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     let chain = chain(&app, &database, "cooperative-parent", child_with("request_cancellation", None), 1).await;
+    assert_eq!(poll(&app, "child-worker", "workflow").await["run_id"], chain.child_run);
     chain.complete(&app).await;
 
     let history = chain.history(&app, chain.last()).await;
@@ -397,12 +398,12 @@ async fn supervision_follows_every_continuation_to_the_final_run() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let chain = chain(&app, &database, "multi-hop", child_with("request_cancel", None), 2).await;
+    let chain = chain(&app, &database, "multi-hop", child_with("request_cancellation", None), 2).await;
     let (first, middle, last) = (chain.runs[0].clone(), chain.runs[1].clone(), chain.runs[2].clone());
     let sequence = chain.sequence.to_string();
     assert_eq!(supervisions(&database, &chain.child).await, [
-        ((s(&middle), s(&chain.child_run)), ("request_cancel".to_owned(), sequence.clone())),
-        ((s(&last), s(&chain.child_run)), ("request_cancel".to_owned(), sequence)),
+        ((s(&middle), s(&chain.child_run)), ("request_cancellation".to_owned(), sequence.clone())),
+        ((s(&last), s(&chain.child_run)), ("request_cancellation".to_owned(), sequence)),
     ]);
     chain.complete(&app).await;
     let (_, child) = request(&app, "GET", &format!("/api/workflows/{}", chain.child), Value::Null).await;
@@ -422,7 +423,7 @@ async fn a_child_completing_under_the_continued_run_appends_nothing_and_is_not_r
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let chain = chain(&app, &database, "quiet-parent", child_with("request_cancel", None), 1).await;
+    let chain = chain(&app, &database, "quiet-parent", child_with("request_cancellation", None), 1).await;
     let predecessor = chain.history(&app, chain.first()).await;
     let child_task = poll(&app, "child-worker", "workflow").await;
     assert_eq!(child_task["run_id"], chain.child_run, "{child_task}");
@@ -444,28 +445,25 @@ async fn a_child_completing_under_the_continued_run_appends_nothing_and_is_not_r
     database.remove().await;
 }
 
-// `testTerminatingTheContinuedRunEnforcesTheTransferredPolicy`, and the same
-// for an HTTP cancel.
+// `testTerminatingTheContinuedRunEnforcesTheTransferredPolicy`.
 #[tokio::test]
 async fn closing_the_continued_run_by_command_enforces_the_transferred_policy() {
-    for (verb, closed) in [("terminate", "terminated"), ("cancel", "cancelled")] {
-        let database = TestDatabase::new().await;
-        let runtime = database.open().await.unwrap();
-        let app = router(runtime.clone());
-        let chain = chain(&app, &database, "commanded-parent", child_with("request_cancel", None), 1).await;
-        let (status, body) = request(&app, "POST", &format!("/api/workflows/commanded-parent/{verb}"), json!({"reason":"operator"})).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (_, parent) = request(&app, "GET", "/api/workflows/commanded-parent", Value::Null).await;
-        assert_eq!((parent["run_id"].clone(), parent["status"].clone()), (chain.last().clone(), json!(closed)), "{parent}");
-        let (_, child) = request(&app, "GET", &format!("/api/workflows/{}", chain.child), Value::Null).await;
-        assert_eq!(child["status"], "cancelled", "{child}");
-        let applied = events_of(&chain.history(&app, chain.last()).await, "ParentClosePolicyApplied").into_iter().cloned().collect::<Vec<_>>();
-        assert_eq!(applied.len(), 1, "{verb}");
-        assert_eq!(applied[0]["payload"]["reason"], format!("Parent workflow closed ({closed}); parent-close policy: request_cancel."));
-        assert_ends_with_continued(&app, &chain, chain.first()).await;
-        runtime.close().await;
-        database.remove().await;
-    }
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let chain = chain(&app, &database, "commanded-parent", child_with("request_cancellation", None), 1).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/commanded-parent/terminate", json!({"reason":"operator"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, parent) = request(&app, "GET", "/api/workflows/commanded-parent", Value::Null).await;
+    assert_eq!((parent["run_id"].clone(), parent["status"].clone()), (chain.last().clone(), json!("terminated")), "{parent}");
+    let (_, child) = request(&app, "GET", &format!("/api/workflows/{}", chain.child), Value::Null).await;
+    assert_eq!(child["status"], "cancelled", "{child}");
+    let applied = events_of(&chain.history(&app, chain.last()).await, "ParentClosePolicyApplied").into_iter().cloned().collect::<Vec<_>>();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0]["payload"]["reason"], "Parent workflow closed (terminated); parent-close policy: request_cancellation.");
+    assert_ends_with_continued(&app, &chain, chain.first()).await;
+    runtime.close().await;
+    database.remove().await;
 }
 
 // A handed-over child that continues as new is followed to its current run.
@@ -497,7 +495,7 @@ async fn a_handed_over_child_failure_is_retried_under_the_recorded_retry_policy(
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
-        let chain = chain(&app, &database, "retry-parent", child_with("request_cancel", Some(3)), hops).await;
+        let chain = chain(&app, &database, "retry-parent", child_with("request_cancellation", Some(3)), hops).await;
         let first = chain.first().clone();
         let mut closed = Vec::new();
         for run in &chain.runs[..hops] {
@@ -514,7 +512,7 @@ async fn a_handed_over_child_failure_is_retried_under_the_recorded_retry_policy(
             &format!("SELECT CAST(child_workflow_run_id AS CHAR),CAST(parent_close_policy AS CHAR) FROM workflow_links WHERE parent_workflow_run_id='{}' AND link_type='child_workflow' ORDER BY created_at,id", s(&first))).await;
         assert_eq!(links.len(), 2, "{hops}: {links:?}");
         let retry = json!(links[1].0);
-        assert_eq!(links[1].1, "request_cancel");
+        assert_eq!(links[1].1, "request_cancellation");
         let retried = current(&app, &chain.child).await;
         assert_eq!((retried["run_id"].clone(), retried["status"].clone()), (retry.clone(), json!("pending")), "{retried}");
         // The retry keeps the original call identity and counts the attempt.
@@ -550,7 +548,7 @@ async fn a_handed_over_child_failure_is_final_once_its_attempts_are_spent() {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
-        let chain = chain(&app, &database, "spent-parent", child_with("request_cancel", Some(2)), hops).await;
+        let chain = chain(&app, &database, "spent-parent", child_with("request_cancellation", Some(2)), hops).await;
         for _ in 0..2 {
             let child_task = poll(&app, "child-worker", "workflow").await;
             assert_eq!(child_task["workflow_type"], "child", "{child_task}");
@@ -594,7 +592,7 @@ async fn a_chain_continued_without_supervision_leaves_its_children_as_before() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let chain = chain(&app, &database, "legacy-chain", child_with("request_cancel", Some(3)), 1).await;
+    let chain = chain(&app, &database, "legacy-chain", child_with("request_cancellation", Some(3)), 1).await;
     database.execute(sqlx::AssertSqlSafe("DELETE FROM dw_child_supervisions".to_owned())).await;
     let predecessor = chain.history(&app, chain.first()).await;
     chain.complete(&app).await;
@@ -625,6 +623,7 @@ async fn a_pruned_starting_run_keeps_the_handed_over_childs_identity() {
     assert_eq!(report["pruned"], 1, "{report}");
     assert_eq!(count(&database, format!("SELECT COUNT(*) FROM workflow_links WHERE parent_workflow_run_id='{}'", s(chain.first()))).await, 0);
     assert_eq!(supervisions(&database, &chain.child).await.len(), 1);
+    assert_eq!(poll(&app, "child-worker", "workflow").await["run_id"], chain.child_run);
     chain.complete(&app).await;
 
     let history = chain.history(&app, chain.last()).await;
@@ -641,4 +640,54 @@ async fn a_pruned_starting_run_keeps_the_handed_over_childs_identity() {
     assert!(supervisions(&database, &chain.child).await.is_empty());
     runtime.close().await;
     database.remove().await;
+}
+
+// A child can outlive the retention of the run that started it. It closes like
+// any other run: there is no parent left to tell.
+#[tokio::test]
+async fn a_child_closes_after_retention_removed_its_parents_details() {
+    for (policy, end) in [("abandon", "completed"), ("abandon", "continued"), ("abandon", "failed"), ("abandon", "cancelled"),
+        ("abandon", "terminated"), ("request_cancellation", "cancelled"), ("terminate", "terminated")]
+    {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        // With `abandon` the whole chain is closed and gone. The other policies
+        // reach the child from the last run, after the first one is gone.
+        let chain = chain(&app, &database, "gone-parent", child_with(policy, None), 1).await;
+        let mut gone = vec![chain.first().clone()];
+        if policy == "abandon" {
+            chain.complete(&app).await;
+            gone.push(chain.last().clone());
+        }
+        let (status, report) = request(&app, "POST", "/api/system/retention/pass", json!({"run_ids":gone})).await;
+        assert_eq!((status, &report["pruned"]), (StatusCode::OK, &json!(gone.len())), "{report}");
+        if policy != "abandon" {
+            chain.complete(&app).await;
+        } else if end == "cancelled" || end == "terminated" {
+            let route = if end == "cancelled" { "cancel" } else { "terminate" };
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/{route}", chain.child), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{end}: {body}");
+        } else {
+            let task = poll(&app, "child-worker", "workflow").await;
+            assert_eq!(task["run_id"], chain.child_run, "{task}");
+            let commands = match end {
+                "completed" => complete(),
+                "failed" => fail(),
+                _ => json!([{"type":"continue_as_new"}]),
+            };
+            let (status, body) = finish_task(&app, &task, commands).await;
+            assert_eq!(status, StatusCode::OK, "{end}: {body}");
+            if end == "continued" {
+                let task = poll(&app, "child-worker", "workflow").await;
+                assert_ne!(task["run_id"], chain.child_run, "{task}");
+                let (status, body) = finish_task(&app, &task, complete()).await;
+                assert_eq!(status, StatusCode::OK, "{end}: {body}");
+            }
+        }
+        let expected = if end == "continued" { "completed" } else { end };
+        assert_eq!(current(&app, &chain.child).await["status"], expected, "{policy} {end}");
+        runtime.close().await;
+        database.remove().await;
+    }
 }

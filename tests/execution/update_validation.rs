@@ -134,7 +134,7 @@ async fn staged_validators_replay_their_claim_cut_and_release_for_a_compatible_w
         registration
     };
     let writer = register("writer", json!(["rate"])).await;
-    database.execute("INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','validated-patches','{\"rate\":true}')").await;
+    database.execute("INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','validated-patches','{\"rate\":{\"active\":true}}')").await;
     let (status, started) = request(&app, "POST", "/api/workflows", json!({"workflow_id":workflow,"workflow_type":"echo",
         "task_queue":queue,"input":envelope(Payload::Array(vec![]))})).await;
     assert_eq!(status, StatusCode::CREATED, "{started}");
@@ -324,7 +324,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     let (status, retained) = request(&app, "POST", "/api/workflows/validated/update/reject_me", update_body(2, Some("r2"))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{retained}");
     assert_eq!(retained["reason"], "update_validator_rejected");
-    assert_eq!((retained["retained"].clone(), retained["intent_verified"].clone()), (json!(true), json!(false)), "{retained}");
+    assert_eq!((retained["retained"].clone(), retained["intent_verified"].clone()), (json!(true), json!(true)), "{retained}");
     assert_eq!(retained["validation_errors"], json!({"v":["too small"]}));
     let (status, plain) = request(&app, "POST", "/api/workflows/validated/update/plain", update_body(4, Some("p1"))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{plain}");
@@ -498,8 +498,7 @@ async fn closing_a_run_settles_its_open_validations() {
     let pending = send_update(&app, "cancelled-leased", "approve_me", update_body(2, Some("c1")));
     let task = poll_validation(&app, "closer", "q-close").await;
     let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
-    let (status, body) = request(&app, "POST", "/api/workflows/cancelled-leased/cancel", json!({"reason":"stop"})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    cancel_without_cleanup(&app, &database, "/api/workflows/cancelled-leased", "stop").await;
     let (status, closed) = tokio::time::timeout(Duration::from_secs(5), pending).await.expect("the caller wakes").unwrap();
     assert_closed_run_rejection(status, &closed);
     let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"closer","update_validation_attempt":1})).await;
@@ -584,9 +583,7 @@ async fn a_declaring_validator_proves_its_verdict_with_its_registration_token() 
         if verdict == "reject" {
             body["failure"] = json!({"message":"forged rejection","reason":"validator_error","type":"RuntimeError"});
         }
-        if let Some(presented) = presented {
-            body["registration_token"] = json!(presented);
-        }
+        body["registration_token"] = json!(presented);
         let (status, answer) = complete(&app, &id, verdict, body).await;
         assert_eq!((status, answer["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{verdict}: {answer}");
     }

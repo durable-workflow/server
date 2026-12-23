@@ -58,7 +58,7 @@ async fn a_waiting_child_policy_cancels_the_child_before_the_parent_resumes() {
     finish(&app, &child_task, json!([{"type":"open_signal_wait","signal_name":"child-finish"}])).await;
     let child = json!({"workflow_id": child_task["workflow_id"], "run_id": child_task["run_id"]});
 
-    let (status, root) = request(&app, "POST", "/api/workflows/cascade-parent/request-cancellation",
+    let (status, root) = request(&app, "POST", "/api/workflows/cascade-parent/cancel",
         json!({"reason":"cascade λ","cleanup_timeout_seconds":30})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{root}");
     let root = root["cancellation_request"].clone();
@@ -118,6 +118,12 @@ async fn a_waiting_child_policy_cancels_the_child_before_the_parent_resumes() {
         (json!("cancelled"), json!("WorkflowCancelled")), "{resolution}");
     let cancelled = &events(&parent_history, "WorkflowCancelled")[0]["payload"];
     assert_eq!(cancelled["cancellation_cleanup"]["outcome"], "completed", "{cancelled}");
+    // Both runs, and what the parent hears of its child, say why.
+    for closed in [cancelled, &events(&child_history, "WorkflowCancelled")[0]["payload"]] {
+        assert_eq!((&closed["reason"], &closed["message"]), (&json!("cascade λ"), &json!("Workflow cancelled: cascade λ")), "{closed}");
+    }
+    let heard = &events(&parent_history, "ChildRunCancelled")[0]["payload"];
+    assert_eq!(heard["message"], "Workflow cancelled: cascade λ", "{heard}");
 
     // Published PHP's CancellationCascadeView in run debug: either run shows
     // the same root request, both runs and their relation.
@@ -217,7 +223,7 @@ async fn a_try_cancel_parent_closes_first_and_applies_its_parent_close_policy() 
     let child_task = claim(&app, "try-child", "child-queue").await;
     finish(&app, &child_task, json!([{"type":"open_signal_wait","signal_name":"child-finish"}])).await;
 
-    let (status, root) = request(&app, "POST", "/api/workflows/try-parent/request-cancellation",
+    let (status, root) = request(&app, "POST", "/api/workflows/try-parent/cancel",
         json!({"reason":"try","cleanup_timeout_seconds":30})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{root}");
     let root = root["cancellation_request"].clone();

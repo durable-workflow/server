@@ -117,6 +117,7 @@ async fn beat(app: &Router) {
 
 struct Case<'a> {
     app: &'a Router,
+    database: &'a TestDatabase,
     step: &'static str,
     policy: &'static str,
     end: End,
@@ -232,6 +233,9 @@ impl Case<'_> {
                         let route = if end == End::Cancelled { "cancel" } else { "terminate" };
                         let (status, body) = request(app, "POST", &format!("/api/workflows/{}/{route}", leased["workflow_id"].as_str().unwrap()), json!({})).await;
                         ensure!(status.is_success(), "{route}: {status} {body}");
+                        if end == End::Cancelled {
+                            end_cleanup_time(app, self.database, &body).await;
+                        }
                         Ok(())
                     }
                     End::Failed => finish(app, leased, json!([{"type": "fail_workflow", "message": "failed", "exception_type": "Boom", "exception_class": "Boom", "non_retryable": true}])).await,
@@ -270,7 +274,7 @@ impl Case<'_> {
     }
 
     async fn request_run(&self) -> Check {
-        let (status, body) = request(self.app, "POST", &format!("/api/workflows/{}/request-cancellation", self.workflow), json!({"cleanup_timeout_seconds": 300})).await;
+        let (status, body) = request(self.app, "POST", &format!("/api/workflows/{}/cancel", self.workflow), json!({"cleanup_timeout_seconds": 300})).await;
         ensure!(status == StatusCode::ACCEPTED, "request: {status} {body}");
         Ok(())
     }
@@ -463,7 +467,7 @@ async fn table(step: &'static str, policies: &[&'static str], ends: &[End], mome
                     let workflow = format!("{step}-{cases}");
                     let run = start(&app, &workflow).await;
                     let began = std::time::Instant::now();
-                    let case = Case { app: &app, step, policy, end, cancel, when, workflow, run };
+                    let case = Case { app: &app, database: &database, step, policy, end, cancel, when, workflow, run };
                     let result = case.check().await;
                     eprintln!("{step} {policy} {end:?} {cancel:?} {when:?}: {:.1}s {}", began.elapsed().as_secs_f32(), result.as_ref().err().map_or("ok", String::as_str));
                     if let Err(error) = result {
@@ -559,7 +563,7 @@ async fn workers(app: &Router) {
 }
 
 async fn request_cancellation(app: &Router, path: &str) -> (StatusCode, Value) {
-    request(app, "POST", &format!("/api/workflows/{path}/request-cancellation"), json!({"cleanup_timeout_seconds": 300})).await
+    request(app, "POST", &format!("/api/workflows/{path}/cancel"), json!({"cleanup_timeout_seconds": 300})).await
 }
 
 fn waiting() -> Value {
@@ -685,7 +689,7 @@ async fn a_request_the_workflow_has_not_seen_moves_to_the_continued_run() {
     // a request that names the earlier run is refused.
     let run = start(&app, "late").await;
     finish(&app, &next(&app, "test", "workflow").await.unwrap(), json!([{"type": "continue_as_new"}])).await.unwrap();
-    let (status, body) = request(&app, "POST", &format!("/api/workflows/late/runs/{}/request-cancellation", run["run_id"].as_str().unwrap()), json!({})).await;
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/late/runs/{}/cancel", run["run_id"].as_str().unwrap()), json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let (status, body) = request_cancellation(&app, "late").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -706,7 +710,7 @@ async fn a_loop_without_any_wait_ends_at_the_cleanup_deadline() {
     workers(&app).await;
     start(&app, "loop").await;
     let mut task = next(&app, "test", "workflow").await.unwrap();
-    let (status, body) = request(&app, "POST", "/api/workflows/loop/request-cancellation", json!({"cleanup_timeout_seconds": 2})).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/loop/cancel", json!({"cleanup_timeout_seconds": 2})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let mut runs = 0;
     let mut last = task["run_id"].clone();

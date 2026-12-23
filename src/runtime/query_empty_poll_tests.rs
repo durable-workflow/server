@@ -2,9 +2,9 @@
 //! read snapshot, without the transition lock, only while every fact of that
 //! answer holds at once. Each other state takes the maintained locked path.
 // `now` is the query cache's clock: epoch seconds, as the bookkeeping rows use.
-use super::{CUTOVER_MARK, EXPIRY_MARK, key, now, read_arguments};
+use super::{EXPIRY_MARK, now, read_arguments};
 use crate::codec::{Value as Payload, ValueCodec};
-use crate::runtime::{QueryTaskConfig, RuntimeError, store::Store, transaction::ClaimTarget, worker_poll_fence::PollAdmission};
+use crate::runtime::{QueryTaskConfig, RuntimeError, store::Store, worker_poll_fence::PollAdmission};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::{Arc, atomic::Ordering}, time::{Duration, Instant}};
 use tokio::sync::{Semaphore, oneshot};
@@ -27,11 +27,11 @@ fn config() -> QueryTaskConfig {
 
 store_methods! {
     /// A query-capable worker and a closed run it can answer queries for.
-    async fn empty_fixture(&self) -> String {
-        let registration = self.register(json!({"worker_id":WORKER,"task_queue":QUEUE,"runtime":"php",
-            "supported_workflow_types":["probe"],"supported_activity_types":[],"capabilities":["query_tasks","task_delivery_offers"],
+    async fn empty_fixture(&self) {
+        self.register(json!({"worker_id":WORKER,"task_queue":QUEUE,"runtime":"php",
+            "supported_workflow_types":["probe"],"supported_activity_types":[],"capabilities":["query_tasks"],
             "workflow_command_contracts":{"probe":{"queries":["probe"],"query_contracts":[{"name":"probe","parameters":[]}]}}}),
-            &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &QueryTaskConfig::default()).await.unwrap();
         self.start(json!({"workflow_id":WORKFLOW,"workflow_type":"probe","task_queue":QUEUE,"input":input()}),
             BTreeMap::new(), None, None).await.unwrap();
         let task = self.poll(json!({"worker_id":WORKER,"task_queue":QUEUE,"timeout_seconds":0}), "workflow", "1.20").await.unwrap();
@@ -41,12 +41,10 @@ store_methods! {
             Arc::new(Semaphore::new(1)), Default::default(), None,
             crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
             Default::default(), None).await.unwrap();
-        // One locked poll finishes the cutover, starts the receipt sweep's
-        // mark and reserves the poll-row sweep.
+        // One locked poll starts the receipt sweep's mark and reserves the poll-row sweep.
         let warm = self.poll_query(body("warm"), &config(), "1.20").await.unwrap();
         assert!(warm["task"].is_null(), "{warm}");
         self.pin_expiry_mark().await;
-        registration["registration_token"].as_str().unwrap().to_owned()
     }
 
     /// Keep the receipt sweep idle across a minute boundary during a test.
@@ -179,13 +177,6 @@ store_methods! {
         self.assert_forced_lock("mark-missing", "receipt sweep never started").await;
         assert!(self.raw(EXPIRY_MARK).await.is_some(), "the locked path started the mark");
         self.pin_expiry_mark().await;
-        // An unfinished cutover: locked, and the locked path finishes it.
-        self.put_raw(CUTOVER_MARK, &json!({"after":"~","done":false}).to_string()).await;
-        self.assert_forced_lock("cutover", "cutover not done").await;
-        assert_eq!(self.raw(CUTOVER_MARK).await.unwrap()["done"], true);
-        self.put_raw(CUTOVER_MARK, "not json").await;
-        assert!(!self.peek("cutover-malformed", None).await, "an unreadable cutover marker proves nothing");
-        self.put_raw(CUTOVER_MARK, &json!({"after":"~","done":true}).to_string()).await;
         // Open-set rows this reader does not recognize exactly. The locked
         // path keeps its own reading of each.
         for (raw, why) in [
@@ -275,100 +266,17 @@ store_methods! {
     pub(in crate::runtime) async fn qualify_empty_query_poll(&mut self) {
         // The poll-row sweep stays reserved for the test once warmed.
         self.poll_sweep_config.interval = Duration::from_secs(3600);
-        let registration_token = self.empty_fixture().await;
+        self.empty_fixture().await;
         self.qualify_lock_free_empty_answer().await;
         self.qualify_bookkeeping_forces_lock().await;
         self.qualify_request_rows_force_lock().await;
         self.qualify_waiting_request_is_superseded().await;
         self.qualify_registration_mismatch_keeps_its_refusal().await;
         self.qualify_query_arrival_race().await;
-        self.qualify_exact_query_claim(&registration_token).await;
         // A due poll-row sweep is left to the locked path, which takes it.
         self.poll_sweeps = Arc::default();
         self.assert_forced_lock("sweep-due", "poll-row sweep due").await;
         self.assert_lock_free_empty("after-sweep", "sweep reserved again").await;
-    }
-
-    async fn qualify_exact_query_claim(&self, registration_token: &str) {
-        use crate::runtime::task_delivery_receipts::{Acceptance, OfferClaim, OfferScope, OpenedOffer};
-
-        let keys = crate::runtime::task_offer_key_usage::fixture_ring(&[("fixture-key", 7)]);
-        let window = self.reserve_task_offer_issuance(&keys).await.unwrap();
-        let original = self.submit_query();
-        let second = async {
-            self.wait_for_pending_query().await;
-            self.submit_query().await
-        };
-        let worker = async {
-            let ids = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Some(set) = self.raw(&Self::open_set_key(self.namespace.as_ref())).await {
-                        let ids = super::listed_ids(&set, self.namespace.as_ref());
-                        if ids.len() == 2 {
-                            break ids;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }).await.unwrap();
-            let (first, selected) = (&ids[0], &ids[1]);
-            let other_before = self.raw(&key(first).unwrap()).await.unwrap();
-            let (proof, fence, _) = self.proof_inputs("exact-query").await;
-            let (poll, config) = (body("exact-query"), config());
-            let before = self.cache_rows().await;
-            let offer = self.peek_query_offer(WORKER, QUEUE, &config, fence.as_ref().unwrap()).await.unwrap().unwrap();
-            assert_eq!((offer.task_id.as_str(), offer.kind, offer.observed_attempt), (first.as_str(), "query", Some(0)));
-            assert_eq!(self.cache_rows().await, before, "offer observation leaves the query and poll caches unchanged");
-            let scope = OfferScope { worker_id: WORKER, queue: QUEUE, endpoint: "query",
-                request_id: "exact-query", kinds: &["query"] };
-            let claim = OfferClaim { scope: &scope, fence: fence.as_ref().unwrap(), body: &poll,
-                protocol: "1.20", history_page: None, query_config: &config };
-            let mut offered = OpenedOffer {
-                target: ClaimTarget { task_id: selected.clone(), kind: "query", observed_attempt: Some(1), eligibility_digest: None },
-                registration_digest: proof, key_id: "fixture-key".to_owned(), packet_digest: [1; 32],
-                expires_at_ms: chrono::Utc::now().timestamp_millis() + 10_000,
-            };
-            assert!(matches!(self.accept_task_offer(&offered, &claim).await.unwrap(), Acceptance::Unclaimable));
-            assert_eq!(self.cache_rows().await, before, "a refused offer leaves no query or receipt write");
-            offered.target.observed_attempt = Some(0);
-            offered.packet_digest = [2; 32];
-            let Acceptance::Claimed(task) = self.accept_task_offer(&offered, &claim).await.unwrap()
-            else { panic!("exactly the selected query must be leased"); };
-            let Acceptance::Replayed(replay) = self.accept_task_offer(&offered, &claim).await.unwrap()
-            else { panic!("the same receipt must replay without another attempt"); };
-            for task in [&task, &replay] {
-                assert_eq!(task["query_task_id"], selected.as_str());
-                assert_eq!(task["query_task_attempt"], 1);
-                assert_eq!(task["lease_owner"], WORKER);
-            }
-            let mut competing = offered.clone();
-            competing.target.task_id = first.clone();
-            competing.packet_digest = [3; 32];
-            assert!(matches!(self.accept_task_offer(&competing, &claim).await.unwrap(), Acceptance::ConflictingOffer));
-            assert_eq!(self.raw(&key(first).unwrap()).await.unwrap(), other_before);
-            self.finish_query(selected, json!({"lease_owner":WORKER,"query_task_attempt":1,"result":7}), false, &config, None).await.unwrap();
-            assert!(matches!(self.accept_task_offer(&offered, &claim).await.unwrap(), Acceptance::LeaseEnded));
-            let mut other_body = body("exact-query-other");
-            other_body["registration_token"] = json!(registration_token);
-            let other_scope = OfferScope { request_id: "exact-query-other", ..scope };
-            let other_claim = OfferClaim { body: &other_body, scope: &other_scope, ..claim };
-            let stale = self.issue_task_offer(&other_claim, &keys, &window).await.unwrap().unwrap();
-            assert_eq!(stale.target.task_id, *first);
-            let first_key = key(first).unwrap();
-            let mut changed = self.raw(&first_key).await.unwrap();
-            changed["query_admitted_at"] = json!("2020-01-01T00:00:00.000000Z");
-            self.put_raw(&first_key, &changed.to_string()).await;
-            assert!(matches!(self.accept_sealed_task_offer(&other_claim, &keys, &stale.token).await.unwrap(),
-                Acceptance::Unclaimable));
-            let fresh = self.issue_task_offer(&other_claim, &keys, &window).await.unwrap().unwrap();
-            let Acceptance::Claimed(other) = self.accept_sealed_task_offer(&other_claim, &keys, &fresh.token).await.unwrap()
-            else { panic!("the signed offer must lease the remaining query"); };
-            assert_eq!(other["query_task_id"], first.as_str());
-            self.answer(&json!({"task":other})).await;
-        };
-        let (first, second, ()) = tokio::join!(original, second, worker);
-        assert_eq!(first.unwrap().1["result"], 7);
-        assert_eq!(second.unwrap().1["result"], 7);
     }
 
     /// The race the issue requires, in both commit orders, ordered by

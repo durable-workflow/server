@@ -101,10 +101,8 @@ jobs:
           python -m unittest tests/Unit/Support/composer_trust_test.py \
             tests/Unit/Support/release_composer_audit_test.py
 
-      - name: Check published PHP compatibility and recovery fixtures
+      - name: Check the recovery fixtures
         run: |
-          python scripts/ci/test_command_key_legacy_fixture.py
-          python -I scripts/ci/test_command_key_upgrade_seed.py
           python -m unittest discover -s tests/Unit/Support -p 'single_region_failover*test.py'
 
       - name: Check bounded Native SBOM components

@@ -49,26 +49,6 @@ ORDER BY t.priority,t._dw_available_order,t.id LIMIT "#, $limit, "\n")
     };
 }
 
-/// Counts every durable stream item, durable stream and inbound message that
-/// holds an external payload reference. The arguments name the JSON payload
-/// and metadata columns as the backend reads them as text.
-macro_rules! stream_references {
-    ($payload:literal, $metadata:literal) => {
-        concat!(
-            "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE payload_reference IS NOT NULL OR ",
-            super::retention::reference!($payload),
-            ")+(SELECT COUNT(*) FROM workflow_durable_streams WHERE ",
-            super::retention::reference!($metadata),
-            ")+(SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE ",
-            super::retention::reference!("payload_blob"),
-            ") AS n"
-        )
-    };
-}
-
-/// `STREAM_REFERENCES` for backends that store JSON as text.
-const PLAIN_STREAM_REFERENCES: &str = stream_references!("payload", "metadata");
-
 /// How long a pre-checkout ping waits for the database (Server #1355).
 pub(super) const CHECKOUT_PING_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -470,7 +450,6 @@ pub(super) trait Backend: Database {
     // `PreparedLocalActivityPolicy::canReplayRun`: the run's local activities
     // with an authored cancellation policy.
     const LOCAL_POLICY_EXECUTIONS: &str = "SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1 AND activity_options->>'execution_mode'='local' AND activity_options->>'cancellation_policy' IS NOT NULL";
-    const QUERY_CACHE_SCAN: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-query:%' AND value::jsonb->>'namespace'=$1 ORDER BY \"key\" LIMIT 65";
     const QUERY_CACHE_GET: &str =
         "SELECT value,expiration FROM dw_query_cache WHERE \"key\"=$1";
     const QUERY_CACHE_GET_PAIR: &str = "SELECT 0 AS cache_part,value,expiration FROM dw_query_cache WHERE \"key\"=$1 UNION ALL SELECT 1 AS cache_part,value,expiration FROM dw_query_cache WHERE \"key\"=$2";
@@ -484,18 +463,13 @@ pub(super) trait Backend: Database {
     const QUERY_CACHE_PUT_PAIR: &str = "INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ($1,$2,$3),($4,$5,$6) ON CONFLICT (\"key\") DO UPDATE SET value=excluded.value,expiration=excluded.expiration";
     const QUERY_CACHE_DELETE: &str = "DELETE FROM dw_query_cache WHERE \"key\"=$1";
     const QUERY_CACHE_DELETE_EXPIRED: &str = "DELETE FROM dw_query_cache WHERE \"key\"=$1 AND expiration<=$2";
-    const OFFER_RECEIPT_DUE: &str = "SELECT 1 FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-offer-receipt:%' AND expiration<=$1 LIMIT 1";
-    const OFFER_RECEIPT_DEFER: &str = "UPDATE dw_query_cache SET expiration=$1 WHERE \"key\"=$2";
-    const OFFER_RECEIPT_REVIEW: &str = "SELECT \"key\",value FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-offer-receipt:%' AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
-    const OFFER_REQUIRED_KEYS: &str = "SELECT \"key\",value FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-offer-key:%' AND expiration>=$1 ORDER BY expiration DESC LIMIT 5";
-    // One primary-key page of the whole cache table, for the one-time
-    // cutover of 3.0.1 query rows (Server #964).
+    // One primary-key page of the whole cache table.
+    #[cfg(test)]
     const QUERY_CACHE_PAGE: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\">$1 ORDER BY \"key\" LIMIT 64";
     // A bounded batch of expired per-request query poll rows.
     const ACTIVITY_RELEASE_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-activity-release:%' AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
     const QUERY_POLL_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-query-poll:%' AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
-    const WORKFLOW_POLL_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE (\"key\" LIKE 'dw-native-workflow-poll:%' OR \"key\" LIKE 'dw-native-workflow-poll-v2:%') AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
-    const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-workflow-poll:%' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";
+    const WORKFLOW_POLL_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-workflow-poll-v2:%' AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
     /// Add a cache row, or lock the existing one with a no-op update, so
     /// transactions over one poll request ID run one at a time.
     /// A worker session's running activity attempts held by its owner,
@@ -530,10 +504,6 @@ pub(super) trait Backend: Database {
     // reference, which native does not settle (Server #774). PostgreSQL
     // stores these payloads as `json`, matched through its text.
     const STREAM_ITEM_REFERENCES: &str = concat!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE stream_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload::text"), ")");
-    // Every stream item, durable stream and inbound message that holds an
-    // external payload reference, which takeover refuses as it refuses any
-    // other external payload.
-    const STREAM_REFERENCES: &str = stream_references!("payload::text", "metadata::text");
     const RUN_STREAM_REFERENCES: &str = concat!(
         "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload::text"), "))",
         "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE workflow_run_id=$2 AND ", super::retention::reference!("metadata::text"), ")"
@@ -671,13 +641,6 @@ SELECT id,ordinal FROM ordinals WHERE position IS NOT ordinal ORDER BY ordinal L
         AND json_type(payload,'$.progress.details')<>'null' ORDER BY sequence DESC LIMIT 1";
     const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("json_extract(h.payload,'$.result.external_payload.reference_id') COLLATE BINARY");
     const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (json_extract(payload,'$.activity_execution_id') COLLATE BINARY=$2 OR json_extract(payload,'$.activity.id') COLLATE BINARY=$3) ORDER BY sequence DESC LIMIT 1";
-    const QUERY_CACHE_SCAN: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-query:%' AND json_extract(value,'$.namespace')=$1 ORDER BY \"key\" LIMIT 65";
-    /// SQLite's `LIKE` is case-insensitive, so it cannot seek the BINARY
-    /// primary key and read every unexpired cache entry through the
-    /// expiration index on each workflow poll (Server #1671). The key range
-    /// seeks only legacy poll keys; native writes those keys in lowercase,
-    /// so the rows selected are the same.
-    const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE \"key\">='dw-native-workflow-poll:' AND \"key\"<'dw-native-workflow-poll;' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";
     const SESSION_RUNNING_ATTEMPTS: &str = "SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND json_extract(e.activity_options,'$.worker_session.session_id')=$4 AND p.workflow_task_id<>$5";
     const POLL_WAKE_TASKS_SQL: &str = r#"
 WITH utc_tasks AS (
@@ -699,7 +662,6 @@ ORDER BY t.available_order,t.id LIMIT 100
 "#;
     const SELECTION_RESOLUTION_SQL: &str = "SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionResolved' AND json_extract(payload,'$.selection_group_id')=$2 ORDER BY sequence LIMIT 1";
     const STREAM_ITEM_REFERENCES: &str = concat!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE stream_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), ")");
-    const STREAM_REFERENCES: &str = PLAIN_STREAM_REFERENCES;
     const RUN_STREAM_REFERENCES: &str = concat!(
         "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), "))",
         "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE workflow_run_id=$2 AND ", super::retention::reference!("metadata"), ")"
@@ -1057,7 +1019,6 @@ impl Backend for MySql {
     const STREAM_SWEEP_BOUNDARY: &str = "SELECT `offset` FROM workflow_durable_stream_items WHERE stream_id=$1 ORDER BY `offset` LIMIT 1 OFFSET $2";
     const STREAM_SWEEP_THROUGH: &str = "DELETE FROM workflow_durable_stream_items WHERE stream_id=$1 AND `offset`<=$2";
     const STREAM_ITEM_REFERENCES: &str = concat!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE stream_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), ")");
-    const STREAM_REFERENCES: &str = PLAIN_STREAM_REFERENCES;
     const RUN_STREAM_REFERENCES: &str = concat!(
         "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), "))",
         "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE workflow_run_id=$2 AND ", super::retention::reference!("metadata"), ")"
@@ -1107,7 +1068,6 @@ impl Backend for MySql {
         AND JSON_TYPE(JSON_EXTRACT(payload,'$.progress.details'))<>'NULL' ORDER BY sequence DESC LIMIT 1";
     const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("CAST(JSON_UNQUOTE(JSON_EXTRACT(h.payload,'$.result.external_payload.reference_id')) AS BINARY)");
     const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE CAST(workflow_run_id AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id')) AS BINARY)=CAST(? AS BINARY) OR CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity.id')) AS BINARY)=CAST(? AS BINARY)) ORDER BY sequence DESC LIMIT 1";
-    const QUERY_CACHE_SCAN: &str = "SELECT `key`,value,expiration FROM dw_query_cache WHERE `key` LIKE 'dw-native-query:%' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(value,'$.namespace'))=BINARY ? ORDER BY `key` LIMIT 65";
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS SIGNED) FROM runtime_external_payloads WHERE namespace=$1";
     const MEMO_UPSERT: &str = "INSERT INTO workflow_memos(workflow_run_id,workflow_instance_id,`key`,value,upserted_at_sequence,inherited_from_parent,created_at,updated_at,portable_value,portable_value_sequence) VALUES ($1,$2,$3,$4,$5,false,$6,$7,$8,$9) ON DUPLICATE KEY UPDATE value=VALUES(value),upserted_at_sequence=VALUES(upserted_at_sequence),inherited_from_parent=false,updated_at=VALUES(updated_at),portable_value=VALUES(portable_value),portable_value_sequence=VALUES(portable_value_sequence)";
     const MEMO_DELETE: &str =
@@ -1136,15 +1096,11 @@ impl Backend for MySql {
     const QUERY_CACHE_PUT_PAIR: &str = "INSERT INTO dw_query_cache(`key`,value,expiration) VALUES ($1,$2,$3),($4,$5,$6) ON DUPLICATE KEY UPDATE value=VALUES(value),expiration=VALUES(expiration)";
     const QUERY_CACHE_DELETE: &str = "DELETE FROM dw_query_cache WHERE `key`=$1";
     const QUERY_CACHE_DELETE_EXPIRED: &str = "DELETE FROM dw_query_cache WHERE `key`=$1 AND expiration<=$2";
-    const OFFER_RECEIPT_DUE: &str = "SELECT 1 FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-receipt:%' AND expiration<=$1 LIMIT 1";
-    const OFFER_RECEIPT_DEFER: &str = "UPDATE dw_query_cache SET expiration=$1 WHERE `key`=$2";
-    const OFFER_RECEIPT_REVIEW: &str = "SELECT `key`,value FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-receipt:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
-    const OFFER_REQUIRED_KEYS: &str = "SELECT `key`,value FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-key:%' AND expiration>=$1 ORDER BY expiration DESC LIMIT 5";
+    #[cfg(test)]
     const QUERY_CACHE_PAGE: &str = "SELECT `key`,value,expiration FROM dw_query_cache WHERE `key`>$1 ORDER BY `key` LIMIT 64";
     const ACTIVITY_RELEASE_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE `key` LIKE 'dw-native-activity-release:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const QUERY_POLL_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE `key` LIKE 'dw-native-query-poll:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
-    const WORKFLOW_POLL_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE (`key` LIKE 'dw-native-workflow-poll:%' OR `key` LIKE 'dw-native-workflow-poll-v2:%') AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
-    const WORKFLOW_POLL_LEGACY_ACTIVE: &str = "SELECT expiration FROM dw_query_cache WHERE `key` LIKE 'dw-native-workflow-poll:%' AND expiration>$1 ORDER BY expiration DESC LIMIT 1";
+    const WORKFLOW_POLL_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE `key` LIKE 'dw-native-workflow-poll-v2:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const QUERY_CACHE_LOCK: &str = "INSERT INTO dw_query_cache(`key`,value,expiration) VALUES ($1,$2,$3) ON DUPLICATE KEY UPDATE expiration=expiration";
     const SESSION_RUNNING_ATTEMPTS: &str = "SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=? AND p.status='running' AND p.lease_expires_at>? AND p.lease_owner=? AND JSON_UNQUOTE(JSON_EXTRACT(e.activity_options,'$.worker_session.session_id'))=? AND p.workflow_task_id<>?";
     const TASK_KIND_CURSOR_LOCK: &str = "INSERT INTO workflow_task_poll_cursors(namespace,task_queue,next_task_kind,created_at,updated_at) VALUES ($1,$2,'update_validation',$3,$4) ON DUPLICATE KEY UPDATE next_task_kind=next_task_kind";
@@ -1198,7 +1154,6 @@ impl Backend for MySql {
             || sql == Self::LOCAL_POLICY_EXECUTIONS
             || sql == Self::ACTIVITY_RESULT_EVENT_SQL
             || sql == Self::OBSERVATION_FAILURE_EVENT
-            || sql == Self::QUERY_CACHE_SCAN
             || sql == Self::SESSION_RUNNING_ATTEMPTS
         {
             return Cow::Borrowed(sql);

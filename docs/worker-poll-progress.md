@@ -2,7 +2,7 @@
 
 Server 2.11.3 includes this optional transport. Server 2.11.4 requires an
 explicit progress media type; wildcard Accept values retain ordinary JSON.
-Task-delivery recovery and first-party SDK integration remain part
+First-party SDK integration remains part
 of [Server #526](https://github.com/durable-workflow/server/issues/526).
 
 ## Negotiation
@@ -65,9 +65,8 @@ must produce a warning with the observed duration and requested wait.
 
 A completed socket write does not prove that an SDK received or started a
 task. A failed duplicate response must not revoke a lease delivered through
-another response. Authoritative task-delivery confirmation and recovery remain
-separate work: qualification must cover exact namespace, task, owner, attempt
-and poll-request identity, successful replay and concurrent response loss.
+another response. A worker that didn't receive the answer repeats its poll with
+the same `poll_request_id` and gets the same task.
 Wait-slot or cache hints do not authorize task revocation.
 
 ## Queue diagnostics

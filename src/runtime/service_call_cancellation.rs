@@ -75,7 +75,7 @@ pub(super) const CONTINUED_CALLS_SQL: &str = "SELECT c.*,d.call_deadline_at FROM
 
 /// The context a propagated cancel records on the target
 /// (`CommandContext::controlPlane`).
-fn control_plane_context() -> Value {
+pub(crate) fn control_plane_context() -> Value {
     json!({"caller": {"type": "control_plane", "label": "Control Plane"}, "auth": {"status": "not_applicable", "method": "none"}})
 }
 
@@ -158,9 +158,9 @@ fn ownership_failure(call: &Call, caller: (&str, &str, &str), target: (&str, &st
 }
 
 /// The Server's `NexusCooperativeCancellationPolicy::supports`: cooperative
-/// cancellation at protocol 1.20, and the Nexus capability.
-pub(crate) fn supports(capabilities: &Value, protocol: &str) -> bool {
-    crate::runtime::cooperative::supports(capabilities, protocol)
+/// cancellation and the Nexus capability.
+pub(crate) fn supports(capabilities: &Value) -> bool {
+    crate::runtime::cooperative::supports(capabilities)
         && capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == NEXUS_CAPABILITY))
 }
 
@@ -667,24 +667,24 @@ store_methods! {
     pub(crate) async fn cancel_linked_workflow(&self, tx: &mut Transaction<'_, DB>, call: &Call, reason: Option<&str>) -> Result<Value> {
         let instance = call.linked_instance.clone().unwrap_or_default();
         let reason = reason.unwrap_or("service_call_cancelled").to_owned();
-        let blob = crate::runtime::cooperative::encode_command_now(json!({"reason": reason}))?;
         let target = self.in_namespace(call.target_namespace.as_deref().unwrap_or("default"));
-        let answer = target.close_workflow_in(tx, crate::runtime::cancellation::TerminalCommand::Cancel, &instance, None,
-            Some(reason), Some(blob), Some(control_plane_context())).await;
+        let answer = target.request_cancellation_in(tx, &instance, None, Some(reason.clone()),
+            crate::runtime::cooperative::DEFAULT_CLEANUP_SECONDS, std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            Some(control_plane_context()), None).await;
         let (status, mut result) = match answer {
             Ok(answer) => answer,
             Err(RuntimeError::Refused { status, reason }) if status.is_client_error() => {
                 return Ok(json!({"accepted": false, "workflow_instance_id": instance, "workflow_id": instance,
                     "workflow_command_id": null, "reason": reason, "status": status.as_u16()}));
             }
-            Err(RuntimeError::Protocol { status, response }) if status.is_client_error() => (status, response),
+            Err(RuntimeError::Protocol { status, response }) => (status, response),
             Err(error) => return Err(error),
         };
-        let accepted = status == StatusCode::OK;
-        let command_reason = result["reason"].clone();
-        let rejection = result["rejection_reason"].clone();
+        let accepted = status.is_success();
+        let rejection = result["reason"].clone();
+        let request = result["cancellation_request"]["request_id"].clone();
         for (key, value) in [("accepted", json!(accepted)), ("workflow_instance_id", json!(instance)),
-            ("workflow_command_id", result["command_id"].clone()), ("command_reason", command_reason),
+            ("workflow_command_id", request), ("command_reason", json!(reason)),
             ("reason", if accepted { Value::Null } else { rejection }), ("status", json!(status.as_u16()))]
         {
             result[key] = value;
@@ -740,9 +740,8 @@ mod tests {
         assert!(requires_capability_for_replay(&[started(4, 1, "sync", "completed"), closed(5, 1), requested(6, "req"), delivered],
             "req", Some(1)));
         // The worker side: cooperative cancellation at 1.20 and the Nexus capability.
-        assert!(supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.20"));
-        assert!(!supports(&json!(["cooperative_cancellation"]), "1.20"));
-        assert!(!supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.19"));
+        assert!(supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY])));
+        assert!(!supports(&json!(["cooperative_cancellation"])));
     }
 
     #[test]

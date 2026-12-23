@@ -145,11 +145,9 @@ impl WaterlineSettings {
 }
 
 fn environment(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<WaterlineEnvironment>, String> {
-    // Waterline's own `WATERLINE_ENV_*` names are honored, deprecated, when
-    // the `DW_` name is unset; the environment audit warns about them.
-    let read = |name: &str, legacy: &str| lookup(name).or_else(|| lookup(legacy));
-    let name = read("DW_WATERLINE_ENV_NAME", "WATERLINE_ENV_NAME").map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
-    let color = read("DW_WATERLINE_ENV_COLOR", "WATERLINE_ENV_COLOR").map(|color| color.trim().to_ascii_lowercase()).filter(|color| !color.is_empty());
+    let read = |name: &str| lookup(name).map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
+    let name = read("DW_WATERLINE_ENV_NAME");
+    let color = read("DW_WATERLINE_ENV_COLOR").map(|color| color.to_ascii_lowercase());
     let Some(name) = name else {
         return match color {
             Some(_) => Err("DW_WATERLINE_ENV_COLOR needs DW_WATERLINE_ENV_NAME".to_owned()),
@@ -1017,9 +1015,7 @@ mod tests {
         assert_eq!(with(&[]), Ok(None));
         assert_eq!(with(&[("DW_WATERLINE_ENV_NAME", " production "), ("DW_WATERLINE_ENV_COLOR", "Red")]),
             Ok(Some(WaterlineEnvironment { name: "production".into(), color: "red".into() })));
-        assert_eq!(with(&[("WATERLINE_ENV_NAME", "legacy"), ("WATERLINE_ENV_COLOR", "blue")]),
-            Ok(Some(WaterlineEnvironment { name: "legacy".into(), color: "blue".into() })));
-        assert_eq!(with(&[("WATERLINE_ENV_NAME", "legacy"), ("DW_WATERLINE_ENV_NAME", "staging")]),
+        assert_eq!(with(&[("DW_WATERLINE_ENV_NAME", "staging")]),
             Ok(Some(WaterlineEnvironment { name: "staging".into(), color: "neutral".into() })));
         let long = "x".repeat(65);
         for pairs in [

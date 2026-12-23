@@ -102,8 +102,6 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
     for (body, detail) in [
         (strict_registration(flags.clone(), json!(["echo"])), "workflow_phase_reserved"),
         (strict_registration(json!([STRICT, DELIVERY]), json!([])), "missing_capability"),
-        (strict_registration(json!([DELIVERY, ARGUMENTS, STRICT, "task_delivery_offers"]), json!([])),
-            "task_delivery_offers_unsupported"),
     ] {
         let refused = worker(&app, "/api/worker/register", body).await;
         assert_eq!((refused.0, refused.1["detail"].as_str()), (StatusCode::CONFLICT, Some(detail)), "{}", refused.1);
@@ -138,11 +136,6 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
         json!({"worker_id":"strict","task_queue":"test","timeout_seconds":0})).await;
     assert_eq!((status, refused["reason"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("avro_json_strict_registration_token_required")), "{refused}");
-    // The offer route can deliver binary, so it is refused too.
-    let (status, refused) = worker(&app, "/api/worker/activity-tasks/offers",
-        json!({"worker_id":"strict","task_queue":"test","poll_request_id":"strict-offer","registration_token":token})).await;
-    assert_ne!(status, StatusCode::OK, "{refused}");
-    assert!(refused.get("offer").is_none() && refused.get("task").is_none_or(Value::is_null), "{refused}");
 
     let started = start(&app, WORKFLOW).await;
     let workflow = poll(&app, "binary", "workflow").await;

@@ -58,12 +58,7 @@ const MYSQL_MARKER: &str = "SELECT COUNT(*) FROM dw_server_schema WHERE engine='
 /// `DW_ASYNC_RUN_SUMMARY`: on only when `1` or `true`. Read once.
 pub(super) fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("DW_ASYNC_RUN_SUMMARY").map(|value| value.trim().to_ascii_lowercase()).as_deref(),
-            Ok("1" | "true")
-        )
-    })
+    *ON.get_or_init(|| crate::settings::flag("DW_ASYNC_RUN_SUMMARY", false))
 }
 
 /// What one run's projection did.

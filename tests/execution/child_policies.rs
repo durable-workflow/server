@@ -37,7 +37,7 @@ async fn child_policies_are_validated_and_recorded_like_php() {
         ("cancellation_policy", json!("never"), json!(["The selected commands.0.cancellation_policy is invalid."])),
         ("cancellation_policy", json!(1), json!(["The commands.0.cancellation_policy field must be a string."])),
         ("parent_close_policy", json!("orphan"),
-            json!(["The parent_close_policy must be one of: abandon, request_cancel, request_cancellation, terminate."])),
+            json!(["The parent_close_policy must be one of: abandon, request_cancellation, terminate."])),
     ] {
         let (status, refused) = published_schemas::refusing("invalid child policy vector",
             finish_cooperative(&app, &task, json!([with(json!({field: value}))]))).await;
@@ -61,16 +61,15 @@ async fn child_policies_are_validated_and_recorded_like_php() {
 
     // A parent whose child propagates its cancellation admits the request
     // (the cascade itself is in child_cascade.rs).
-    let (status, accepted) = request(&app, "POST", "/api/workflows/policy-parent/request-cancellation",
+    let (status, accepted) = request(&app, "POST", "/api/workflows/policy-parent/cancel",
         json!({"reason":"cascade","cleanup_timeout_seconds":30})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
 }
 
 // `childCancellationPolicyGuard`: a request-cancellation parent-close policy
-// or a propagating cancellation policy needs a cooperative claim and a
-// protocol 1.20 request.
+// or a propagating cancellation policy needs a cooperative claim.
 #[tokio::test]
-async fn cooperative_child_policies_need_a_cooperative_claim_on_protocol_1_20() {
+async fn cooperative_child_policies_need_a_cooperative_claim() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "plain-parent", json!(["echo"]), json!([])).await;
@@ -80,8 +79,8 @@ async fn cooperative_child_policies_need_a_cooperative_claim_on_protocol_1_20() 
         let (status, refused) = finish_task(&app, &task, json!([with(policies)])).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert_eq!(refused["reason"], "child_cancellation_policy_not_supported", "{refused}");
-        assert_eq!(refused["unavailable"], json!(["request_protocol", "worker_claim_capability"]), "{refused}");
-        assert_eq!((refused["requested_version"].clone(), refused["minimum_protocol_version"].clone()), (json!("1.19"), json!("1.20")));
+        assert_eq!(refused["unavailable"], json!(["worker_claim_capability"]), "{refused}");
+        assert_eq!((refused["requested_version"].clone(), refused["minimum_protocol_version"].clone()), (json!("1.20"), json!("1.20")));
         assert_eq!(refused["recorded"], false);
     }
     // Other policies need nothing more.

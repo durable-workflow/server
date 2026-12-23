@@ -26,6 +26,13 @@ goes for a local activity, because it runs inside the task. The cancellation
 then goes to the next call. Any other step that ends behind the request gets the
 cancellation itself.
 
+A worker reports a local activity only when its task ends, and may not know of
+the request by then. If the step after the activity can't follow the request,
+the Server answers `409 task_not_leased`, as for any such task. It still records
+the commands up to the last local activity. So the next task has the outcome,
+and the activity doesn't run again. A worker that knows of the request can also
+end the task right behind the activity.
+
 ## Activities
 
 Cancellation changes nothing about where and how an activity runs.

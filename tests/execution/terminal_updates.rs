@@ -213,12 +213,12 @@ async fn direct_cancel(leased: bool) {
     let cancel = request(
         &app,
         "POST",
-        "/api/workflows/terminal-update-cancel/cancel",
+        "/api/workflows/terminal-update-cancel/terminate",
         json!({"reason":"ordinary terminal update control"}),
     )
     .await;
     assert_eq!(cancel.0, StatusCode::OK, "{}", cancel.1);
-    let receipt = closed_receipt(&app, &run, &update, "cancelled").await;
+    let receipt = closed_receipt(&app, &run, &update, "terminated").await;
     reference_after(&database, &app, &run, before).await;
     assert_eq!(task_retry::rows(&database,"SELECT COUNT(*) FROM workflow_run_waits WHERE kind='update' AND status='resolved' AND sequence IS NULL AND source_status='failed' AND command_outcome='update_failed' AND task_backed=FALSE AND task_id IS NULL AND task_status IS NULL").await,1);
     assert_eq!(
@@ -236,7 +236,7 @@ async fn direct_cancel(leased: bool) {
     let app = router(cold.clone());
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert_eq!(
-        closed_receipt(&app, &run, &update, "cancelled").await,
+        closed_receipt(&app, &run, &update, "terminated").await,
         receipt
     );
     if leased {
@@ -354,7 +354,7 @@ async fn terminal_updates_sqlite_failure_rolls_back_run_tasks_history_and_origin
     let cancelled = request(
         &app,
         "POST",
-        "/api/workflows/atomic-terminal-update/cancel",
+        "/api/workflows/atomic-terminal-update/terminate",
         json!({}),
     )
     .await;
@@ -389,14 +389,14 @@ async fn terminal_updates_sqlite_failure_rolls_back_run_tasks_history_and_origin
         request(
             &app,
             "POST",
-            "/api/workflows/atomic-terminal-update/cancel",
+            "/api/workflows/atomic-terminal-update/terminate",
             json!({})
         )
         .await
         .0,
         StatusCode::OK
     );
-    closed_receipt(&app, &run, &update, "cancelled").await;
+    closed_receipt(&app, &run, &update, "terminated").await;
     assert_eq!(
         finish_task(
             &app,
@@ -447,7 +447,7 @@ async fn terminal_updates_preserve_completed_receipts_and_another_active_run() {
         request(
             &app,
             "POST",
-            "/api/workflows/closed-update-owner/cancel",
+            "/api/workflows/closed-update-owner/terminate",
             json!({})
         )
         .await
@@ -526,7 +526,7 @@ async fn terminal_updates_order_linked_then_legacy_unlinked_rows_without_inventi
         request(
             &app,
             "POST",
-            "/api/workflows/legacy-terminal-updates/cancel",
+            "/api/workflows/legacy-terminal-updates/terminate",
             json!({})
         )
         .await
@@ -571,7 +571,7 @@ async fn terminal_updates_competing_cancellation_pools_commit_one_original_outco
     let a = router(one.clone());
     let b = router(two.clone());
     let (run, update) = accepted(&a, "competing-terminal-updates").await;
-    let path = "/api/workflows/competing-terminal-updates/cancel";
+    let path = "/api/workflows/competing-terminal-updates/terminate";
     let (left, right) = tokio::join!(
         request(&a, "POST", path, json!({})),
         request(&b, "POST", path, json!({}))
@@ -583,9 +583,9 @@ async fn terminal_updates_competing_cancellation_pools_commit_one_original_outco
         ),
         "{left:?} {right:?}"
     );
-    let receipt = closed_receipt(&a, &run, &update, "cancelled").await;
+    let receipt = closed_receipt(&a, &run, &update, "terminated").await;
     assert_eq!(
-        closed_receipt(&b, &run, &update, "cancelled").await,
+        closed_receipt(&b, &run, &update, "terminated").await,
         receipt
     );
     assert_eq!(

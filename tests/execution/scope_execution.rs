@@ -248,10 +248,6 @@ async fn a_scope_request_is_refused_before_anything_is_written() {
         let (answered, body) = complete(&app, &task, json!([command])).await;
         assert_eq!((answered, body["reason"].as_str()), (status, Some(reason)), "{command} {body}");
     }
-    // An older protocol cannot request a scope.
-    let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
-        owned(&task, json!({"commands": [cancel(&scope)]})), "1.19").await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_scope_membership_unavailable")), "{body}");
     // A scope prefix checkpoint cannot carry one.
     let (status, body) = task_call(&app, &task, "cancellation-scopes/checkpoint",
         json!({"checkpoint_id": "with-request", "start_sequence": 2, "commands": [cancel(&scope)]})).await;
@@ -283,7 +279,7 @@ async fn a_cancelled_scope_keeps_its_request_and_records_a_competing_root() {
         (json!("existing"), steps[0]["payload"]["request_id"].clone()));
 
     // The run's request reaches the outer scope and conflicts at the inner.
-    let (status, body) = request(&app, "POST", &format!("/api/workflows/scope-conflict/runs/{}/request-cancellation",
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/scope-conflict/runs/{}/cancel",
         run["run_id"].as_str().unwrap()), json!({"reason": "shutting down", "cleanup_timeout_seconds": 300})).await;
     assert!(status.is_success(), "{status} {body}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
@@ -528,7 +524,7 @@ async fn run_cancellation_waits_out_a_shielded_scope(first: Member) {
     assert_eq!(status, StatusCode::OK, "{body}");
     let scheduled = std::time::Instant::now();
 
-    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason": "shutting down", "cleanup_timeout_seconds": 300})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let request_id = accepted["cancellation_request"]["request_id"].clone();

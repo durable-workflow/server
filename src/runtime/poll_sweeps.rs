@@ -15,26 +15,13 @@ impl Default for Config {
 }
 
 impl Config {
-    pub(super) fn from_env() -> super::Result<Self> {
-        fn read(name: &str, default: u64) -> super::Result<u64> {
-            match std::env::var(name) {
-                Ok(value) => positive(Some(&value), default),
-                Err(std::env::VarError::NotPresent) => positive(None, default),
-                Err(_) => Err(super::refuse(axum::http::StatusCode::BAD_REQUEST, "invalid_poll_sweep_configuration")),
-            }
+    pub(super) fn from_env() -> Self {
+        let default = Self::default();
+        Self {
+            interval: crate::settings::integer("DW_NATIVE_POLL_SWEEP_INTERVAL_MS")
+                .map_or(default.interval, |milliseconds| Duration::from_millis(milliseconds.unsigned_abs())),
+            batch: crate::settings::integer("DW_NATIVE_POLL_SWEEP_BATCH_SIZE").unwrap_or(default.batch),
         }
-        Ok(Self {
-            interval: Duration::from_millis(read("DW_NATIVE_POLL_SWEEP_INTERVAL_MS", 1000)?),
-            batch: read("DW_NATIVE_POLL_SWEEP_BATCH_SIZE", 256)? as i64,
-        })
-    }
-}
-
-fn positive(value: Option<&str>, default: u64) -> super::Result<u64> {
-    match value {
-        None => Ok(default),
-        Some(value) => value.parse::<u64>().ok().filter(|value| *value > 0 && *value <= i64::MAX as u64)
-            .ok_or_else(|| super::refuse(axum::http::StatusCode::BAD_REQUEST, "invalid_poll_sweep_configuration")),
     }
 }
 
@@ -102,18 +89,6 @@ store_methods! {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn defaults_and_strict_positive_configuration_are_bounded() {
-        let config = Config::default();
-        assert_eq!(config.interval, Duration::from_millis(1000));
-        assert_eq!(config.batch, 256);
-        assert_eq!(positive(None, 256).unwrap(), 256);
-        assert_eq!(positive(Some("17"), 256).unwrap(), 17);
-        for value in ["0", "-1", "false", "", "1.5", " 7", "9223372036854775808"] {
-            assert!(positive(Some(value), 256).is_err(), "{value}");
-        }
-    }
 
     #[test]
     fn each_sweep_has_an_independent_monotonic_interval() {

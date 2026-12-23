@@ -193,7 +193,7 @@ mod tests {
         ] {
             writer.register(json!({"worker_id":worker,"task_queue":worker,"runtime":"php",
                 "supported_workflow_types":["probe"],"supported_activity_types":["act"],"capabilities":capabilities}),
-                &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+                &QueryTaskConfig::default()).await.unwrap();
             let request = format!("probe-request-{}", ulid::Ulid::new());
             let first = pause_workflow_poll(&request, PollPoint::Waiting);
             let body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":60,"poll_request_id":request});
@@ -273,7 +273,7 @@ mod tests {
 
         // Admission, request replay and an activity poll's first claim
         // attempt: up to the poll's first wait.
-        writer.register(register("admitted", json!([])), &config, Some("1.20")).await.unwrap();
+        writer.register(register("admitted", json!([])), &config).await.unwrap();
         let request = format!("admitted-{}", ulid::Ulid::new());
         let waiting = pause_workflow_poll(&request, PollPoint::Waiting);
         let body = json!({"worker_id":"admitted","task_queue":"admitted","timeout_seconds":60,"poll_request_id":request});
@@ -286,7 +286,7 @@ mod tests {
 
         // A workflow poll's first probe under a request ID, which replays an
         // earlier answer or claims.
-        writer.register(register("claiming", json!([])), &config, Some("1.20")).await.unwrap();
+        writer.register(register("claiming", json!([])), &config).await.unwrap();
         writer.start(start("claiming"), Default::default(), None, None).await.unwrap();
         unbudgeted.store(0, Ordering::SeqCst);
         let answer = store.poll(json!({"worker_id":"claiming","task_queue":"claiming","timeout_seconds":1,
@@ -296,7 +296,7 @@ mod tests {
 
         // Query readiness reads, from one readiness check (after the poll's
         // first, unbudgeted query-task claim) to the next.
-        writer.register(register("querying", json!(["query_tasks"])), &config, Some("1.20")).await.unwrap();
+        writer.register(register("querying", json!(["query_tasks"])), &config).await.unwrap();
         let first = pause_workflow_poll("querying", PollPoint::QueryReadiness);
         let read = while_held(
             store.poll_query(json!({"worker_id":"querying","task_queue":"querying","timeout_seconds":60}), &config, "1.20"),
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(read, 0, "query readiness borrows only budgeted connections");
 
         // An update-validation poll's admission and probe transactions.
-        writer.register(register("validating", json!([])), &config, Some("1.20")).await.unwrap();
+        writer.register(register("validating", json!([])), &config).await.unwrap();
         writer.start(start("validating"), Default::default(), None, None).await.unwrap();
         unbudgeted.store(0, Ordering::SeqCst);
         let leased = store.poll_task_kinds(&json!({"worker_id":"validating","task_queue":"validating","timeout_seconds":1}),
@@ -344,7 +344,7 @@ mod tests {
                 "supported_workflow_types":["probe"],"supported_activity_types":["act"],
                 "capabilities": if kind == "query" { json!(["query_tasks"]) } else { json!([]) },
                 "workflow_command_contracts":{"probe":{"queries":["probe"],"query_contracts":[{"name":"probe","parameters":[]}]}}}),
-                &config, Some("1.20")).await.unwrap();
+                &config).await.unwrap();
             // A poll that a busy machine keeps from its stop until its
             // deadline shows nothing. The next one tries again.
             let (poll, release) = loop {
@@ -398,7 +398,7 @@ mod tests {
         let acquire = store.pool.options().get_acquire_timeout();
         assert_eq!(acquire, Duration::from_secs(2));
         writer.register(json!({"worker_id":"long-wait","task_queue":"long-wait","runtime":"php",
-            "supported_workflow_types":["probe"],"supported_activity_types":[]}), &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            "supported_workflow_types":["probe"],"supported_activity_types":[]}), &QueryTaskConfig::default()).await.unwrap();
         let request = format!("long-wait-{}", ulid::Ulid::new());
         let waiting = pause_workflow_poll(&request, PollPoint::Waiting);
         let reading = pause_workflow_poll(&request, PollPoint::WorkflowReadSlot);
@@ -456,7 +456,7 @@ mod tests {
         store.storage_admission.set(Settings { file: Some(observation.to_str().unwrap().into()),
             source: Some("probe-test".into()), max_age_seconds: 60 });
         writer.register(json!({"worker_id":"pressure-wait","task_queue":"pressure-wait","runtime":"php",
-            "supported_workflow_types":["probe"],"supported_activity_types":[]}), &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            "supported_workflow_types":["probe"],"supported_activity_types":[]}), &QueryTaskConfig::default()).await.unwrap();
 
         let request = format!("pressure-wait-{}", ulid::Ulid::new());
         let waiting = pause_workflow_poll(&request, PollPoint::Waiting);

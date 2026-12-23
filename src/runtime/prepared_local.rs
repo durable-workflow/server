@@ -33,13 +33,6 @@ pub(crate) enum Capability {
     Retry,
 }
 
-/// `PreparedLocalActivityController::unavailable` for a route native serves:
-/// only the request's protocol can be missing.
-pub(crate) fn protocol_refusal(body: &Value, protocol: Option<&str>) -> Option<(StatusCode, Value)> {
-    (!super::worker_admission::at_least(protocol, MINIMUM_PROTOCOL_VERSION))
-        .then(|| refused(body, &["request_protocol"], Capability::Prepared))
-}
-
 /// `PreparedLocalActivityController::refused`: PHP's 409 naming what is
 /// unavailable.
 pub(crate) fn refused(body: &Value, unavailable: &[&str], capability: Capability) -> (StatusCode, Value) {
@@ -111,12 +104,5 @@ mod tests {
         assert_eq!(body["reason"], "prepared_local_activity_groups_not_supported");
         assert_eq!(body["required_capability"], "prepared_local_activity_groups");
         assert_eq!(body["worker_id"], "");
-    }
-
-    #[test]
-    fn an_older_worker_is_refused_for_its_protocol() {
-        let (_, body) = protocol_refusal(&json!({}), Some("1.19")).expect("refused");
-        assert_eq!(body["unavailable"], json!(["request_protocol"]));
-        assert!(protocol_refusal(&json!({}), Some("1.20")).is_none());
     }
 }

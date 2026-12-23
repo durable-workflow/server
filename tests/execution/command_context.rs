@@ -33,7 +33,7 @@ async fn call(
         .header("x-namespace", "default")
         .header(
             if worker { "x-durable-workflow-protocol-version" } else { "x-durable-workflow-control-plane-version" },
-            if worker { "1.19" } else { "2" },
+            if worker { "1.20" } else { "2" },
         );
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));

@@ -143,37 +143,14 @@ async fn memo_capability_refusal_and_cold_replay_routing_preserve_original_histo
 }
 
 #[tokio::test]
-async fn memo_protocol_floor_preserves_original_and_capable_claim_can_upsert() {
+async fn a_capable_claim_can_upsert_a_memo() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     let registration = json!({"worker_id":"memo-floor-worker", "task_queue":"test", "runtime":"php",
         "supported_workflow_types":["echo"], "supported_activity_types":[], "capabilities":["memo_upserts"]});
-    let (status, refused) = published_schemas::refusing(
-        "registration below protocol 1.18 without a capability manifest",
-        request_protocol(
-            &app,
-            "POST",
-            "/api/worker/register",
-            registration.clone(),
-            "1.13",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(
-        refused["reason"],
-        "workflow_metadata_capability_protocol_mismatch"
-    );
-    assert_eq!(
-        published_schemas::refusing(
-            "registration below protocol 1.18 without a capability manifest",
-            request_protocol(&app, "POST", "/api/worker/register", registration, "1.14"),
-        )
-        .await
-        .0,
-        StatusCode::CREATED
-    );
+    let (status, registered) = request(&app, "POST", "/api/worker/register", registration).await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
     let original = start(&app, "memo-floor-original").await;
     let task = poll(&app, "memo-floor-worker", "workflow").await;
     let body = json!({"lease_owner":task["lease_owner"], "workflow_task_attempt":task["workflow_task_attempt"],
@@ -188,18 +165,7 @@ async fn memo_protocol_floor_preserves_original_and_capable_claim_can_upsert() {
         "/api/workflows/memo-floor-original/runs/{}/history",
         original["run_id"].as_str().unwrap()
     );
-    let before = request(&app, "GET", &history_path, Value::Null).await;
-    let (status, floor) = request_protocol(&app, "POST", &path, body.clone(), "1.13").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(
-        floor["reason"],
-        "workflow_metadata_capability_protocol_mismatch"
-    );
-    assert_eq!(
-        request(&app, "GET", &history_path, Value::Null).await,
-        before
-    );
-    let (status, completed) = request_protocol(&app, "POST", &path, body, "1.14").await;
+    let (status, completed) = request_protocol(&app, "POST", &path, body, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     assert_eq!(completed["task_id"], task["task_id"]);
     assert_eq!(completed["recorded"], true);

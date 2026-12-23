@@ -51,7 +51,7 @@ store_methods! {
         let capabilities = if enabled { json!([CAPABILITY]) } else { json!([]) };
         self.register(json!({"worker_id":worker,"task_queue":queue,"runtime":"rust",
             "supported_workflow_types":["delivery"],"supported_activity_types":["delivery"],
-            "capabilities":capabilities}), &QueryTaskConfig::default(), Some("1.20")).await.unwrap()
+            "capabilities":capabilities}), &QueryTaskConfig::default()).await.unwrap()
     }
 
     async fn delivery_test_workflow(&self, name: &str, task: &Value, command: Value) {
@@ -205,7 +205,7 @@ store_methods! {
         assert_eq!(self.delivery_test_event_count(&case, "ActivityFailed").await, 0);
 
         let case = self.delivery_test_case("legacy-deregistration").await;
-        self.deregister("original").await.unwrap();
+        self.remove_worker("original").await.unwrap();
         assert_eq!(self.delivery_test_state(&case).await, ("leased".to_owned(), 0));
         assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 0);
     }
@@ -224,7 +224,7 @@ store_methods! {
         assert!(self.release_activity_delivery(case.task_id(), case.fence.clone()).await.is_err());
         assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 1);
 
-        self.deregister("original").await.unwrap();
+        self.remove_worker("original").await.unwrap();
         assert_eq!(self.delivery_test_event_count(&case, "ActivityRetryScheduled").await, 1);
     }
 

@@ -360,7 +360,7 @@ async fn named_signal_timeout_projection_failure_rolls_back_original_transition(
         namespace,
         "POST",
         &format!(
-            "/api/workflows/{}/runs/{}/cancel",
+            "/api/workflows/{}/runs/{}/terminate",
             run["workflow_id"].as_str().unwrap(),
             run["run_id"].as_str().unwrap()
         ),

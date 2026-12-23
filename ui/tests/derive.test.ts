@@ -44,6 +44,17 @@ describe('runDiagnostics', () => {
     );
   });
 
+  it('says until when a cancelled run may clean up', () => {
+    const request = { requested_at: '2026-12-11T10:00:00Z', cleanup_deadline_at: '2026-12-11T10:10:00Z', delivered_at: null as string | null };
+    const shown = () => runDiagnostics({
+      describe: { cancellation_request: request } as unknown as WorkflowDescribe, observation: null, debug: null, activities: [],
+    })[0]!;
+    const end = `The run closes when its cleanup is done, at ${formatTimestamp('2026-12-11T10:10:00Z')} at the latest. Terminate closes it now.`;
+    expect(shown()).toMatchObject({ title: 'Cancellation requested', detail: `No worker has taken the request yet. ${end}` });
+    request.delivered_at = '2026-12-11T10:00:01Z';
+    expect(shown()).toMatchObject({ title: 'Cleaning up', detail: end });
+  });
+
   it('does not call an ordinary failure a replay failure', () => {
     const debug = { latest_workflow_task_failure: { attempt_count: 1, replay_blocked: false }, pending_workflow_tasks: [] } as unknown as RunDebug;
     expect(runDiagnostics({ describe: null, observation: null, debug, activities: [] })).toEqual([]);

@@ -1031,7 +1031,7 @@ class VariantSourceTest(unittest.TestCase):
                 self.assertIn(f"{name}:", compose.read_text())
 
     def test_accepts_only_a_source_that_reads_the_selected_switch(self):
-        reads = self.source({"src/runtime/store.rs": 'let on = std::env::var("DW_MYSQL_GROUP_COMMIT").as_deref() == Ok("1");\n'})
+        reads = self.source({"src/runtime/store.rs": 'let on = crate::settings::flag("DW_MYSQL_GROUP_COMMIT", false);\n'})
         self.assertEqual([], tc.variant_switch_errors(reads, "group-commit"))
         self.assertEqual(["src/runtime/store.rs"], tc.variant_switch_readers(reads, "DW_MYSQL_GROUP_COMMIT"))
         errors = tc.variant_switch_errors(reads, "instance-transitions")
@@ -1039,9 +1039,9 @@ class VariantSourceTest(unittest.TestCase):
         self.assertIn("never reads DW_NATIVE_INSTANCE_TRANSITIONS", errors[0])
 
     def test_a_name_registered_or_mentioned_without_a_read_is_refused(self):
-        # The audit's registration, a comment and a test's set_var are not reads.
+        # The list of settings, a comment and a test's set_var are not reads.
         mentioned = self.source({
-            "src/config_audit.rs": 'Setting { name: "DW_NATIVE_INSTANCE_TRANSITIONS", legacy: None, disposition: Honored },\n',
+            "src/settings.rs": '("DW_NATIVE_INSTANCE_TRANSITIONS", Flag),\n',
             "src/runtime/mod.rs": '// DW_NATIVE_INSTANCE_TRANSITIONS=1 enables it.\nstd::env::set_var("DW_NATIVE_INSTANCE_TRANSITIONS", "1");\n',
             "docs/locking.md": 'std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS")\n',
         })
@@ -1090,7 +1090,7 @@ class ControllerTest(unittest.TestCase):
             "src/runtime/scoped_transitions.rs": 'std::env::var("DW_NATIVE_INSTANCE_TRANSITIONS")\n',
         }, "variants")
         cls.MAIN_SHA = commit_native_source(repository, {
-            "src/config_audit.rs": '"DW_MYSQL_GROUP_COMMIT"\n',
+            "src/settings.rs": '"DW_MYSQL_GROUP_COMMIT"\n',
             "README.md": "main\n",
         }, "main")
         cls.REPOSITORY = repository

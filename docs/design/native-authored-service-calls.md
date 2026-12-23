@@ -780,8 +780,7 @@ them, and each is a place where a checked address could be swapped.
 
 **Not advertised.** `invocable_carrier_contract` stays `false` in cluster
 info. That manifest describes the PHP Server's external-executor mappings on
-activity polls (`DW_EXTERNAL_EXECUTOR_CONFIG_PATH`), which Native still
-refuses. `capabilities.nexus` and the Nexus contract are unchanged.
+activity polls, which Native doesn't have. `capabilities.nexus` and the Nexus contract are unchanged.
 
 ### What runs
 
@@ -961,7 +960,7 @@ completion and started its target as a new run under a policy that allows
 cancel and propagates it (`ServiceCallCancellationOrigin`). Native does the
 same.
 
-**Request** (`POST /api/workflows/{id}/request-cancellation`). Before any
+**Request** (`POST /api/workflows/{id}/cancel`). Before any
 write, after the run-not-active check, the Server's
 `NexusCooperativeCancellationPolicy::requestUnavailable` runs for a caller
 with an open sync call that waits for completion (a `ServiceCallStarted`

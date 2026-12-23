@@ -66,17 +66,14 @@ async fn an_unpinned_run_goes_to_any_worker_and_workers_record_their_protocol() 
     let task = poll(&app, "fingerprinted", "workflow").await;
     assert_eq!(task["run_id"], started["run_id"], "not_worker_pinned: {task}");
 
-    // `WorkflowReplayEligibility::PROTOCOL_METRIC`: each registration and
-    // heartbeat records its protocol version with the process metrics.
     let (status, described) = request(&app, "GET", "/api/workers/plain", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{described}");
-    assert_eq!(described["process_metrics"], json!({"_worker_protocol_version": "1.19"}), "{described}");
+    assert_eq!(described["process_metrics"], json!({}), "{described}");
     let (status, beat) = request(&app, "POST", "/api/worker/heartbeat",
         json!({"worker_id":"plain","process_metrics":{"host":"worker-host"}})).await;
     assert_eq!(status, StatusCode::OK, "{beat}");
     let (_, described) = request(&app, "GET", "/api/workers/plain", Value::Null).await;
     assert_eq!(described["process_metrics"]["host"], "worker-host", "{described}");
-    assert_eq!(described["process_metrics"]["_worker_protocol_version"], "1.19", "{described}");
 }
 
 // Describe, repair, debug and the task queue report the route of a pinned

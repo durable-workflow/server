@@ -16,24 +16,10 @@ use super::{
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::sync::OnceLock;
 
 /// A run's `WorkflowStarted` payload.
 pub(super) const STARTED_PAYLOAD_SQL: &str =
     "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1";
-
-/// `server.limits.max_payload_bytes`, which describe reports and uses to
-/// omit oversized previews.
-fn max_payload_bytes() -> i64 {
-    static LIMIT: OnceLock<i64> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        ["DW_MAX_PAYLOAD_BYTES", "WORKFLOW_MAX_PAYLOAD_BYTES"]
-            .iter()
-            .find_map(|name| std::env::var(name).ok())
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(2 * 1024 * 1024)
-    })
-}
 
 /// `oversizedPayloadPreview`: an external payload larger than the limit.
 /// PHP's stored envelope names its reference `external_storage`; native's
@@ -41,7 +27,7 @@ fn max_payload_bytes() -> i64 {
 pub(super) fn oversized(envelope: &Value) -> bool {
     ["external_storage", "external_payload"]
         .iter()
-        .any(|key| envelope[key]["size_bytes"].as_i64().is_some_and(|size| size > max_payload_bytes()))
+        .any(|key| envelope[key]["size_bytes"].as_i64().is_some_and(|size| size > super::payload_limits::max_payload_bytes() as i64))
 }
 
 /// Carbon's `toIso8601String()`, which PHP's run description uses.
@@ -357,14 +343,14 @@ where
         // `ServerWorkflowControlPlane::withDefinitionRouting`.
         // A Waterline v1 projection has no standalone routing, and may have
         // no task queue at all.
-        let routing = if DB::optional_string(run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
+        let routing = if DB::optional_string(run, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
             Value::Null
         } else {
             self.definition_inspect(tx, run, None, Some(&started)).await?
         };
         fields.insert("definition_routing".into(), routing);
         fields.insert("payload_previews".into(), json!({"input_omitted":input_omitted,"output_omitted":output_omitted,
-            "max_encoded_bytes":max_payload_bytes()}));
+            "max_encoded_bytes":super::payload_limits::max_payload_bytes()}));
         fields.insert("last_progress_at".into(), iso8601(DB::optional_instant(run, "last_progress_at")?));
         fields.insert("wait_kind".into(), json!(wait_kind));
         fields.insert("wait_reason".into(), json!(wait_reason));
@@ -422,6 +408,13 @@ where
         let failure = Self::terminal_failure_describe(tx, &run_id, DB::string(run, "status")?.as_str()).await?;
         for (key, value) in failure.into_iter().flatten() {
             fields.insert(key.into(), value);
+        }
+        if matches!(DB::string(run, "status")?.as_str(), "cancelled" | "terminated")
+            && let Some(closed) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCancelled','WorkflowTerminated') ORDER BY sequence DESC LIMIT 1")
+                .bind(&run_id).fetch_optional(&mut **tx).await?
+            && let Some(reason) = DB::document_row(&closed, "payload")?["reason"].as_str()
+        {
+            fields.insert("stop_reason".into(), json!(reason));
         }
         Ok(fields)
     }

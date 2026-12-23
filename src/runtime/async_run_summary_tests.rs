@@ -41,7 +41,7 @@ store_methods! {
             "capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
                 "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":entry,
                 "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}}}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let task = self.poll(json!({"worker_id":workflow,"task_queue":workflow,"timeout_seconds":0}), "workflow", "1.20")
             .await.unwrap()["task"].clone();
         assert_eq!(task["workflow_id"], workflow);
@@ -349,7 +349,4 @@ fn async_run_summary_is_off_by_default_and_ignored_by_sqlite() {
     assert!(<sqlx::Postgres as Backend>::ASYNC_SUMMARY_BEGIN.unwrap().contains("READ COMMITTED"));
     assert!(<sqlx::MySql as Backend>::ASYNC_SUMMARY_BEGIN.unwrap().contains("READ COMMITTED"));
     assert!(!RunSummaries::<sqlx::Sqlite>::new(false).enabled());
-    assert!(crate::config_audit::NATIVE_HONORED.iter().any(|setting| setting.name == "DW_ASYNC_RUN_SUMMARY"));
-    let source = include_str!("async_run_summary.rs");
-    assert!(source.contains(r#"std::env::var("DW_ASYNC_RUN_SUMMARY")"#), "the paired harness looks for this read");
 }

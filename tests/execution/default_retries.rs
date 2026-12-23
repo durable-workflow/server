@@ -354,7 +354,7 @@ async fn a_cancellation_ends_the_wait_for_the_next_attempt() {
             let task = cooperative_poll(&case.app, "activity").await;
             case.fail(&task, json!({})).await;
         }
-        let (status, body) = request(&case.app, "POST", "/api/workflows/stop/request-cancellation", json!({"cleanup_timeout_seconds":60})).await;
+        let (status, body) = request(&case.app, "POST", "/api/workflows/stop/cancel", json!({"cleanup_timeout_seconds":60})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let request_id = body["cancellation_request"]["request_id"].clone();
         let resumed = cooperative_poll(&case.app, "workflow").await;

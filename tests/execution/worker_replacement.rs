@@ -90,9 +90,7 @@ impl<'a> Process<'a> {
     }
 
     async fn send(&self, kind: &str, task: &Value, route: &str, mut body: Value) -> (StatusCode, Value) {
-        if !self.token.is_null() {
-            body["registration_token"] = self.token.clone();
-        }
+        body["registration_token"] = self.token.clone();
         body["lease_owner"] = json!(self.id);
         if kind == "activity" {
             body["activity_attempt_id"] = task["activity_attempt_id"].clone();
@@ -575,8 +573,12 @@ async fn a_closed_run_fences_both_tokens() {
         let old = Process::start(&app).await;
         let (started, task) = old.begin("closed", retries(5)).await;
         let new = Process::start(&app).await;
-        let (status, body) = request(&app, "POST", &format!("/api/workflows/closed/{route}"), json!({"reason":"done"})).await;
-        assert!(status.is_success(), "{body}");
+        if route == "cancel" {
+            cancel_without_cleanup(&app, &database, "/api/workflows/closed", "done").await;
+        } else {
+            let (status, body) = request(&app, "POST", "/api/workflows/closed/terminate", json!({"reason":"done"})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
         let before = history(&app, &started).await;
         for process in [&old, &new] {
             for report_route in REPORTS {
@@ -603,7 +605,7 @@ async fn either_token_acknowledges_a_cancellation() {
             json!({"start_to_close_timeout":300,"cancellation_policy":"wait_cancellation_completed"})).await;
         old.admit(&task).await;
         let new = Process::register(&app, "worker", true, cooperative).await;
-        let (status, requested) = request(&app, "POST", "/api/workflows/stopped/request-cancellation",
+        let (status, requested) = request(&app, "POST", "/api/workflows/stopped/cancel",
             json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
         let request_id = requested["cancellation_request"]["request_id"].clone();

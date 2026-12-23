@@ -25,8 +25,9 @@ async fn claim(app: &Router, run: &Value) -> Value {
     task
 }
 
-async fn cancel(app: &Router, workflow: &str) -> Value {
-    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+async fn cancel(app: &Router, database: &TestDatabase, workflow: &str) -> Value {
+    picked_up(database).await;
+    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"stop","cleanup_timeout_seconds":300})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     requested.1["cancellation_request"]["request_id"].clone()
@@ -116,7 +117,7 @@ async fn cleanup_starts_where_each_runtime_replays_an_unscheduled_group() {
         for span in [1, 2, 40] {
             let workflow = format!("early-{language}-{span}");
             let run = start(&app, &workflow).await["run_id"].clone();
-            let request_id = cancel(&app, &workflow).await;
+            let request_id = cancel(&app, &database, &workflow).await;
             let task = claim(&app, &run).await;
             deliver(&app, &task, &request_id, 1, span).await;
             cleans_up_after(&app, &workflow, &run, task, counted(language, span)).await;
@@ -127,7 +128,7 @@ async fn cleanup_starts_where_each_runtime_replays_an_unscheduled_group() {
         let task = claim(&app, &run).await;
         assert_eq!(finish_task(&app, &task, json!([clean()])).await.0, StatusCode::OK);
         finish_clean(&app).await;
-        let request_id = cancel(&app, &workflow).await;
+        let request_id = cancel(&app, &database, &workflow).await;
         let task = claim(&app, &run).await;
         deliver(&app, &task, &request_id, 2, 3).await;
         cleans_up_after(&app, &workflow, &run, task, 1 + counted(language, 3)).await;
@@ -148,7 +149,7 @@ async fn cleanup_after_a_scheduled_group_keeps_its_sequence() {
         let task = claim(&app, &run).await;
         let scheduled = finish_task(&app, &task, json!([timer(1, 3, 0), timer(1, 3, 1), timer(1, 3, 2)])).await;
         assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
-        let request_id = cancel(&app, &workflow).await;
+        let request_id = cancel(&app, &database, &workflow).await;
         let task = claim(&app, &run).await;
         deliver(&app, &task, &request_id, 1, 3).await;
         cleans_up_after(&app, &workflow, &run, task, 3).await;
@@ -185,7 +186,7 @@ async fn a_recorded_delivery_continues_under_whichever_worker_holds_the_task() {
             let mut app = router(runtime.clone());
             register_as(&app, "cleanup-worker", language).await;
             let run = start(&app, "handover").await["run_id"].clone();
-            let request_id = cancel(&app, "handover").await;
+            let request_id = cancel(&app, &database, "handover").await;
             let first = poll_as(&app, "cleanup-worker", &run).await;
             deliver(&app, &first, &request_id, 1, 3).await;
             let task = match change {
@@ -234,7 +235,7 @@ async fn a_step_recorded_inside_the_span_does_not_move_the_count_back() {
     let app = router(runtime.clone());
     worker(&app, "python").await;
     let run = start(&app, "stuck-group").await["run_id"].clone();
-    let request_id = cancel(&app, "stuck-group").await;
+    let request_id = cancel(&app, &database, "stuck-group").await;
     let task = claim(&app, &run).await;
     deliver(&app, &task, &request_id, 1, 1).await;
     assert_eq!(finish_task(&app, &task, json!([clean()])).await.0, StatusCode::OK);
@@ -260,7 +261,7 @@ async fn a_scope_and_its_run_each_consume_their_own_group() {
     let scope = call(&app, &first, "cancellation-scopes/open", json!({"sequence":1,"parent_scope_id":"root"})).await["scope_id"].clone();
     assert_eq!(finish_task(&app, &first, json!([clean()])).await.0, StatusCode::OK);
     finish_clean(&app).await;
-    let request_id = cancel(&app, "scope-early").await;
+    let request_id = cancel(&app, &database, "scope-early").await;
     let history = run_history(&app, &json!("scope-early"), &run).await;
     let scope_request = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested")
         .unwrap_or_else(|| panic!("{history}"))["payload"]["request_id"].clone();
@@ -301,7 +302,7 @@ async fn recorded_histories_keep_their_cleanup_sequences() {
         worker(&app, language).await;
         let workflow = format!("recorded-{language}");
         let run = start(&app, &workflow).await["run_id"].clone();
-        let request_id = cancel(&app, &workflow).await;
+        let request_id = cancel(&app, &database, &workflow).await;
         let mut task = claim(&app, &run).await;
         deliver(&app, &task, &request_id, recorded[0].1.as_i64().unwrap(), recorded[0].2.as_i64().unwrap()).await;
         for (kind, _, _) in &recorded[1..] {

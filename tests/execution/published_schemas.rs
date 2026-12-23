@@ -148,9 +148,6 @@ pub(crate) const ALLOWANCES: &[Allowance] = &[
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/private-path", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
     Allowance { kind: Kind::Unpublished, method: "*", route: "/waterline*", status: 0, detail: "", reason: "Waterline UI pages, assets and cookie session under its configurable mount; not part of the published HTTP protocol" },
     Allowance { kind: Kind::Unpublished, method: "GET", route: "/workflows", status: 0, detail: "", reason: "deliberately unrouted path; the test checks the refusal" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/local_activities: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/sticky_execution: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
-    Allowance { kind: Kind::Response, method: "POST", route: "/api/worker/register", status: 201, detail: "/capability_manifest/worker_sessions: required, but missing", reason: "a registration requested below protocol 1.18 needs no manifest, and Native echoes the manifest it was sent; the spec describes 1.18 registrations" },
 ];
 
 pub(crate) struct Specs {

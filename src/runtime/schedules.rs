@@ -32,8 +32,6 @@ const STORE_RULES: &Rules = &[
     ("action.input", &[Rule::Nullable, Rule::ListOrObject]),
     ("action.execution_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("action.run_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_execution_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_run_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("overlap_policy", &[Rule::Nullable, Rule::String, Rule::In(OVERLAP_POLICIES)]),
     ("jitter_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(3600)]),
     ("max_runs", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
@@ -60,8 +58,6 @@ const UPDATE_RULES: &Rules = &[
     ("action.input", &[Rule::Nullable, Rule::ListOrObject]),
     ("action.execution_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("action.run_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_execution_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_run_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("overlap_policy", &[Rule::Nullable, Rule::String, Rule::In(OVERLAP_POLICIES)]),
     ("jitter_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(3600)]),
     ("max_runs", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
@@ -141,34 +137,9 @@ fn empty(value: &Value) -> bool {
     }
 }
 
-/// An action with its timeouts under their current names. An action that
-/// 3.76.0 stored may hold one as text.
-pub(crate) fn normalize_action_timeouts(action: &Value) -> Value {
-    let mut action = action.clone();
-    let Some(fields) = action.as_object_mut() else {
-        return action;
-    };
-    for (canonical, alias) in [
-        ("execution_timeout_seconds", "workflow_execution_timeout"),
-        ("run_timeout_seconds", "workflow_run_timeout"),
-    ] {
-        let aliased = fields.shift_remove(alias).unwrap_or(Value::Null);
-        let seconds = Some(fields.get(canonical).unwrap_or(&Value::Null)).filter(|value| !value.is_null()).unwrap_or(&aliased);
-        let seconds = seconds.as_str().and_then(|text| text.trim().parse::<i64>().ok()).map_or_else(|| seconds.clone(), Value::from);
-        if !seconds.is_null() {
-            fields.insert(canonical.to_owned(), seconds);
-        }
-    }
-    action
-}
-
 /// `server.limits.max_memo_bytes`.
 pub(super) fn max_memo_bytes() -> i64 {
-    std::env::var("DW_MAX_MEMO_BYTES")
-        .or_else(|_| std::env::var("WORKFLOW_MAX_MEMO_BYTES"))
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(256 * 1024)
+    crate::settings::integer("DW_MAX_MEMO_BYTES").unwrap_or(256 * 1024)
 }
 
 /// `ScheduleController::validateMemoSize`.
@@ -227,7 +198,7 @@ pub(crate) fn definition(body: &Value) -> Result<Definition> {
     validate(&body, STORE_RULES)?;
     let validated = validated(&body, STORE_RULES);
     memo_size(&validated["memo"])?;
-    let action = normalize_action_timeouts(&validated["action"]);
+    let action = validated["action"].clone();
     if action
         .get("input")
         .is_some_and(|input| !input.is_null())
@@ -309,7 +280,7 @@ mod tests {
     #[test]
     fn creation_is_validated_and_normalized() {
         let created = definition(&json!({"schedule_id":" nightly ","spec":{"cron_expressions":["0 3 * * *"],"timezone":"Europe/Budapest"},
-            "action":{"workflow_type":"echo","workflow_execution_timeout":90,"workflow_run_timeout":30},
+            "action":{"workflow_type":"echo","execution_timeout_seconds":90,"run_timeout_seconds":30},
             "overlap_policy":"buffer_one","jitter_seconds":5,"max_runs":3,"memo":{},"paused":true,"note":"  "}))
         .unwrap();
         assert_eq!(created.schedule_id.as_deref(), Some("nightly"));
@@ -356,12 +327,5 @@ mod tests {
             Some("Invalid cron expression: [0 3 * *].")
         );
         assert_eq!(spec_problem(&json!({"intervals":[{"every":"PT1H"}]})), None);
-    }
-
-    /// 3.76.0 accepted a timeout as text and stored it that way.
-    #[test]
-    fn a_stored_text_timeout_is_a_number() {
-        let read = normalize_action_timeouts(&json!({"workflow_type":"echo","execution_timeout_seconds":"90","workflow_run_timeout":30}));
-        assert_eq!(read, json!({"workflow_type":"echo","execution_timeout_seconds":90,"run_timeout_seconds":30}));
     }
 }

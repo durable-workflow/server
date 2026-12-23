@@ -13,7 +13,7 @@ store_methods! {
             let worker = format!("snapshot-worker-{legacy}");
             self.register(json!({"worker_id":worker,"task_queue":queue,"runtime":"php",
                 "supported_workflow_types":["snapshot"],"supported_activity_types":["snapshot"]}),
-                &super::QueryTaskConfig::default(),Some("1.20")).await.unwrap();
+                &super::QueryTaskConfig::default()).await.unwrap();
             let run = self.start(json!({"workflow_id":queue,"workflow_type":"snapshot","task_queue":queue,
                 "input":{"codec":"avro","blob":input}}), BTreeMap::new(), None, None).await.unwrap();
             let run_id = run["run_id"].as_str().unwrap();
@@ -159,7 +159,7 @@ store_methods! {
             .encode(&crate::codec::Value::Array(vec![])).unwrap();
         self.register(json!({"worker_id":"waiting-status-worker","task_queue":"waiting-status",
             "runtime":"php","supported_workflow_types":["waiting-status"],"supported_activity_types":["waiting-status"]}),
-            &super::QueryTaskConfig::default(),Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let cases = [
             ("terminal",vec![json!({"type":"complete_workflow","result":{"codec":"avro","blob":input}})],false,"completed",0_usize),
             ("activity",vec![json!({"type":"schedule_activity","activity_type":"waiting-status",
@@ -223,7 +223,7 @@ store_methods! {
             "capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
                 "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
                 "sticky_execution":{"supported":true,"minimum_protocol_version":"1.18"}}}),
-            &super::QueryTaskConfig::default(),Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let cases = [
             ("open",json!({"type":"schedule_activity","activity_type":"sticky-statements",
                 "arguments":{"codec":"avro","blob":input}}),"waiting",true),
@@ -301,7 +301,7 @@ store_methods! {
             let queue = format!("replay-clock-statements-{redriven}");
             self.register(json!({"worker_id":queue,"task_queue":queue,"runtime":"php",
                 "supported_workflow_types":["replay-clock-statements"],"supported_activity_types":[]}),
-                &super::QueryTaskConfig::default(),Some("1.20")).await.unwrap();
+                &super::QueryTaskConfig::default()).await.unwrap();
             let run = self.start(json!({"workflow_id":queue,"workflow_type":"replay-clock-statements","task_queue":queue,
                 "input":{"codec":"avro","blob":input}}),BTreeMap::new(),None,None).await.unwrap();
             let run_id = run["run_id"].as_str().unwrap();
@@ -416,7 +416,7 @@ store_methods! {
             if runtime != "gone" {
                 self.register(json!({"worker_id":format!("authored-{runtime}"),"task_queue":"authored-counter","runtime":runtime,
                     "supported_workflow_types":["authored-counter"],"supported_activity_types":[]}),
-                    &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+                    &super::QueryTaskConfig::default()).await.unwrap();
             }
             for (activities, delivered, payload, expected) in [
                 (vec![], 5, span(5, json!(3)), 4 + members),

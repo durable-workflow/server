@@ -137,8 +137,6 @@ fn soft_refusal(error: &RuntimeError) -> bool {
     match error {
         RuntimeError::Refused { status: StatusCode::CONFLICT,
             reason: "worker_not_registered" | "task_queue_mismatch" | "poll_cached_task_expired", .. } => true,
-        RuntimeError::Protocol { status: StatusCode::SERVICE_UNAVAILABLE, response } =>
-            super::workflow_poll_requests::is_normalization_pending_response(response),
         RuntimeError::Protocol { status: StatusCode::CONFLICT, response } =>
             matches!(response["reason"].as_str(), Some("worker_draining" | "poll_request_task_kinds_conflict")),
         _ => false,
@@ -318,7 +316,7 @@ store_methods! {
                 },
             };
             let previous = tx.claim_only.replace(super::transaction::ClaimTarget {
-                task_id: task_id.clone(), kind: "activity", observed_attempt: None, eligibility_digest: None });
+                task_id: task_id.clone(), kind: "activity" });
             let claimed = self.claim_with_registration(tx, &poll.body, "activity", &poll.protocol, None, None, Some(registration)).await;
             tx.claim_only = previous;
             if let Some(task) = claimed? {
@@ -348,7 +346,7 @@ store_methods! {
         let PollAdmission::Fenced(fence) = self.admit_carried_worker_poll(owner, queue).await? else { return Ok(None); };
         let request = self.workflow_poll_request(owner, queue,
             super::workflow_poll_requests::request_id(&poll).expect("validated poll request identity"),
-            poll.get("poll_request_id").and_then(Value::as_str), config.default_wait, &["workflow"]).await?;
+            config.default_wait, &["workflow"]).await?;
         let encoding = super::history_pages::requested(&poll)?;
         let page = config.pages.poll(super::history_pages::requested_size(&poll)?, encoding);
         Ok(Some(WorkflowPoll { body: poll, fence, protocol: protocol.to_owned(), page, encoding, request }))
@@ -443,31 +441,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_normalization_pending_faults_are_not_soft() {
-        let RuntimeError::Protocol { response: valid, .. } = super::super::workflow_poll_requests::normalization_pending("original-id") else { unreachable!() };
-        let admitted = |response| soft_refusal(&RuntimeError::Protocol { status: StatusCode::SERVICE_UNAVAILABLE, response });
-        assert!(admitted(valid.clone()));
-        for key in valid.as_object().unwrap().keys() {
-            let mut missing = valid.clone();
-            missing.as_object_mut().unwrap().remove(key);
-            assert!(!admitted(missing), "missing {key} must propagate as a fault");
-        }
-        for (key, value) in [
-            ("task", json!({"task_id":"unrelated-grant"})), ("message", json!("different")),
-            ("retry_after_seconds", json!(0)), ("retry_after_seconds", json!(2)),
-            ("retry_after_seconds", json!(1.0)), ("poll_request_id", json!("")),
-            ("poll_request_id", json!(" \t")), ("poll_request_id", json!(" padded ")),
-            ("poll_request_id", json!("x".repeat(256))), ("poll_request_id", json!(true)),
-            ("retry_same_poll_request_id", json!(false)), ("retryable", json!(false)),
-            ("claim_admitted", json!(true)), ("protocol_version", json!("1.20")),
-        ] {
-            let mut malformed = valid.clone();
-            malformed[key] = value;
-            assert!(!admitted(malformed), "malformed {key} must not become a successful decline");
-        }
-    }
-
-    #[test]
     fn request_mismatch_is_declined_and_internal_claim_errors_are_not_soft() {
         let poll = json!({"worker_id":"owner","task_queue":"queue","poll_request_id":"request","timeout_seconds":0});
         assert!(activity_shape(&poll, "owner"));
@@ -494,11 +467,6 @@ mod tests {
             assert!(!soft_refusal(&super::super::refuse(StatusCode::CONFLICT, reason)));
         }
         assert!(soft_refusal(&super::super::refuse(StatusCode::CONFLICT, "poll_cached_task_expired")));
-        assert!(soft_refusal(&super::super::workflow_poll_requests::normalization_pending("original-id")));
-        assert!(!soft_refusal(&super::super::refuse(StatusCode::CONFLICT, "workflow_poll_normalization_pending")));
-        assert!(!soft_refusal(&super::super::refuse(StatusCode::INTERNAL_SERVER_ERROR, "workflow_poll_normalization_pending")));
-        assert!(!soft_refusal(&RuntimeError::Protocol { status: StatusCode::SERVICE_UNAVAILABLE,
-            response: json!({"reason":"workflow_poll_normalization_pending"}) }));
         assert!(!soft_refusal(&super::super::refuse(StatusCode::INTERNAL_SERVER_ERROR, "poll_cached_task_expired")));
     }
 }

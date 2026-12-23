@@ -52,7 +52,6 @@ the unmet condition in `detail`:
 | `identity_required` | The `none` auth driver. |
 | `workflow_phase_reserved` | The registration lists workflow types and phase 2 is off. |
 | `missing_capability` | The registration needs phase 1 and its flags omit `activity_delivery_release_v1` or both versions of the activity-argument flag, `avro_json_activity_arguments_v1` and `_v2` (strict delivery uses the provisional-delivery projection only), or it lists workflow types and its flags omit both `avro_json_workflow_task_responses_v1` and `_v2`. |
-| `task_delivery_offers_unsupported` | The flags include `task_delivery_offers`. Offer delivery sends binary. |
 | `worker_sessions_unsupported` | The manifest declares `worker_sessions` supported. Session-bound delivery has no Avro JSON projection. |
 
 The ingress requirement is checked at startup, not per registration: the
@@ -165,10 +164,8 @@ at least one binary-capable worker on each queue that strict workers serve.
 
 ### Routes a strict worker cannot use
 
-- `POST /api/worker/activity-tasks/offers` delivers binary, so a strict
-  registration cannot negotiate offers. Any claim for a strict registration
-  that does not come from a strict activity poll, such as an offer or a
-  carried poll, is refused with `409 avro_json_strict_route_unsupported`, and
+- Any claim for a strict registration that does not come from a strict activity
+  poll, such as a carried poll, is refused with `409 avro_json_strict_route_unsupported`, and
   nothing is delivered.
 - A strict poll without the registration's `registration_token` is refused
   with `422 avro_json_strict_registration_token_required` before any claim.
@@ -330,7 +327,7 @@ the workflow task:
   tail it cached. Before a v2 continuation it reads `history_through_sequence`
   and `history_last_event_id` from the continuation history, which is sent as
   Avro JSON. A v2 request with the cached boundary declines `history_changed`.
-- **Offers and sessions** are refused at registration, as in phase 1.
+- **Sessions** are refused at registration, as in phase 1.
 
 ### Visibility
 

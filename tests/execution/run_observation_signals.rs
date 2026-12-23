@@ -521,17 +521,7 @@ async fn run_observation_signals_cancellation_closes_the_stored_wait() {
         finish(&app, "default", &task, open_commands()).await.0,
         StatusCode::OK
     );
-    let cancelled = request(
-        &app,
-        "POST",
-        &format!(
-            "/api/workflows/signal-cancel/runs/{}/cancel",
-            run["run_id"].as_str().unwrap()
-        ),
-        json!({"reason":"stop signal"}),
-    )
-    .await;
-    assert_eq!(cancelled.0, StatusCode::OK, "{}", cancelled.1);
+    cancel_without_cleanup(&app, &database, "/api/workflows/signal-cancel", "stop signal").await;
     if let TestDatabase::Sqlite(dir) = &database {
         let pool = sqlx::SqlitePool::connect(&format!(
             "sqlite://{}",

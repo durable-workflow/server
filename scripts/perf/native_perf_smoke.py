@@ -121,6 +121,7 @@ class Worker(threading.Thread):
         status, body = self.call("/api/worker/register", {
             "worker_id": self.worker_id, "task_queue": self.queue, "runtime": "python",
             "sdk_version": "native-perf-smoke", "supported_workflow_types": [WORKFLOW_TYPE],
+            "capability_manifest": {name: {"supported": False} for name in ("local_activities", "worker_sessions", "sticky_execution")},
         })
         if status not in (200, 201):
             raise RuntimeError(f"register {self.worker_id}: HTTP {status}: {body}")

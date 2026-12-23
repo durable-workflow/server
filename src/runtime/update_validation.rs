@@ -8,7 +8,7 @@
 //! for `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` seconds and approves or rejects it.
 //! Every outcome stays on the task row, so a retry with the same `request_id`
 //! and arguments gets the same answer.
-use super::transaction::{ClaimTarget, Transaction};
+use super::transaction::Transaction;
 use super::validation::{self, Rule, Rules};
 use super::workflow_poll_requests::WorkflowPollRequest;
 use super::workflow_turns::{self, UNSUPPORTED_PATCH};
@@ -39,7 +39,10 @@ const NOT_ADVERTISED: &str = "Worker registration does not advertise synchronous
 /// how long a worker's claim lasts.
 pub(super) fn timeouts() -> (i64, i64) {
     static TIMEOUTS: OnceLock<(i64, i64)> = OnceLock::new();
-    *TIMEOUTS.get_or_init(|| crate::config_audit::update_validation_timeouts(|key| std::env::var(key).ok()))
+    *TIMEOUTS.get_or_init(|| (
+        crate::settings::integer("DW_UPDATE_VALIDATION_TIMEOUT").unwrap_or(10),
+        crate::settings::integer("DW_UPDATE_VALIDATION_LEASE_TIMEOUT").unwrap_or(5),
+    ))
 }
 
 /// `WorkerProtocol::serverCapabilities()['synchronous_update_validation']`.
@@ -683,18 +686,12 @@ where
 
     async fn validation_claim_candidates(
         &self, tx: &mut Transaction<'_, DB>, queue: &str, at: chrono::DateTime<chrono::Utc>, supports_signal: bool,
-        task_id: Option<&str>,
     ) -> Result<Vec<DB::Row>> {
         let signals = i64::from(supports_signal);
         let cutoff = DB::bind_time(at - chrono::Duration::seconds(timeouts().0));
-        Ok(match task_id {
-            Some(id) => Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) AND (update_name<>'' OR ($4=1 AND created_at>$5)) AND id=$6")
-                .bind(self.namespace.as_ref()).bind(queue).bind(DB::bind_time(at))
-                .bind(signals).bind(cutoff).bind(id).fetch_all(&mut **tx).await?,
-            None => Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) AND (update_name<>'' OR ($4=1 AND created_at>$5)) ORDER BY created_at,id LIMIT 25")
-                .bind(self.namespace.as_ref()).bind(queue).bind(DB::bind_time(at))
-                .bind(signals).bind(cutoff).fetch_all(&mut **tx).await?,
-        })
+        Ok(Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) AND (update_name<>'' OR ($4=1 AND created_at>$5)) ORDER BY created_at,id LIMIT 25")
+            .bind(self.namespace.as_ref()).bind(queue).bind(DB::bind_time(at))
+            .bind(signals).bind(cutoff).fetch_all(&mut **tx).await?)
     }
 
     fn validator_matches_task(worker: &Registration, task: &DB::Row) -> Result<bool> {
@@ -841,45 +838,6 @@ where
         Ok(true)
     }
 
-    fn validation_offer_digest(task: &DB::Row) -> Result<[u8; 32]> {
-        super::task_offer_seal::authority_digest("validation_eligibility", &(
-            DB::string(task, "id")?, DB::string(task, "workflow_run_id")?, DB::string(task, "status")?,
-            DB::number(task, "attempt_count")?, DB::optional_string(task, "lease_owner")?,
-            DB::optional_instant(task, "lease_expires_at")?, DB::optional_string(task, "compatibility")?,
-            DB::string(task, "workflow_type")?,
-            DB::string(task, "update_name")?, DB::string(task, "input_hash")?,
-        ))
-    }
-
-    pub(super) async fn peek_validation_offer(
-        &self, worker_id: &str, queue: &str, fence: &super::worker_poll_fence::WorkerPollFence,
-    ) -> Result<Option<ClaimTarget>> {
-        let mut read = self.begin_repeatable_read().await?;
-        let row = self.fenced_claim_registration(&mut read, fence, worker_id).await?
-            .ok_or_else(super::worker_poll_fence::stale_claim)?;
-        if DB::string(&row, "task_queue")? != queue {
-            return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
-        }
-        let worker = self.registration(&row)?;
-        if worker.fresh && worker.capable {
-            for task in self.validation_claim_candidates(&mut read, queue, now(), worker.protected_signals, None).await? {
-                if self.validation_candidate_replay(&mut read, &worker, &row, &task, super::WORKER_PROTOCOL_VERSION).await?.is_none()
-                {
-                    continue;
-                }
-                let observed = DB::number(&task, "attempt_count")?;
-                if observed.checked_add(1).is_some() {
-                    let task_id = DB::string(&task, "id")?;
-                    let eligibility_digest = Some(Self::validation_offer_digest(&task)?);
-                    read.commit().await?;
-                    return Ok(Some(ClaimTarget { task_id, kind: "update_validation", observed_attempt: Some(observed), eligibility_digest }));
-                }
-            }
-        }
-        read.commit().await?;
-        Ok(None)
-    }
-
     /// `claim` inside the caller's transaction, which commits it.
     async fn claim_update_validation_in(
         &self,
@@ -888,7 +846,7 @@ where
         task_queue: &str,
         protocol: &str,
     ) -> Result<Option<ValidationClaim>> {
-        if tx.claim_only.as_ref().is_some_and(|target| target.kind != "update_validation") {
+        if tx.claim_only.is_some() {
             return Ok(None);
         }
         let registration = if self.workflow_turn_mode.negotiates() {
@@ -906,9 +864,7 @@ where
             return Ok(None);
         }
         let at = now();
-        let target = tx.claim_only.clone();
-        let tasks = self.validation_claim_candidates(tx, task_queue, at, worker.protected_signals,
-            target.as_ref().map(|scope| scope.task_id.as_str())).await?;
+        let tasks = self.validation_claim_candidates(tx, task_queue, at, worker.protected_signals).await?;
         // Server #1598 (W3): a strict worker is offered only a validation
         // whose history and arguments it can read as Avro JSON.
         let Ok(strict) = self.strict_workflow_claim(DB::optional_document_row(&row, "capabilities")?.as_ref()) else {
@@ -935,16 +891,6 @@ where
                 }
             }
             let attempt = DB::number(&task, "attempt_count")?;
-            if let Some(observed) = target.as_ref().and_then(|target| target.observed_attempt)
-                && observed != attempt
-            {
-                return Ok(None);
-            }
-            if let Some(expected) = target.as_ref().and_then(|value| value.eligibility_digest)
-                && Self::validation_offer_digest(&task)? != expected
-            {
-                return Ok(None);
-            }
             let task_id = DB::string(&task, "id")?;
             let run_id = DB::string(&task, "workflow_run_id")?;
             if !self.freeze_validation_replay(tx, &task_id, &run_id, replay).await? {
@@ -968,105 +914,6 @@ where
             return Ok(Some(ValidationClaim { task_id, attempt, expires }));
         }
         Ok(None)
-    }
-
-    pub(super) async fn claim_validation_offer_in(
-        &self, tx: &mut Transaction<'_, DB>, worker_id: &str, task_queue: &str,
-    ) -> Result<Option<Value>> {
-        let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue, super::WORKER_PROTOCOL_VERSION).await? else {
-            return Ok(None);
-        };
-        self.update_validation_payload_in(tx, &claim.task_id, claim.attempt, self.workflow_turn_mode.negotiates()).await.map(Some)
-    }
-
-    #[cfg(test)]
-    pub(super) async fn qualify_exact_update_validation_claim(&self) {
-        use super::task_delivery_receipts::{Acceptance, OfferClaim, OfferScope, OpenedOffer};
-
-        let keys = super::task_offer_key_usage::fixture_ring(&[("fixture-key", 7)]);
-        let window = self.reserve_task_offer_issuance(&keys).await.unwrap();
-        let config = super::QueryTaskConfig::default();
-        let queue = "scoped-validator";
-        let workflow = "scoped-validation-workflow";
-        let arguments = crate::codec::ValueCodec::new().unwrap()
-            .encode(&crate::codec::Value::Array(vec![])).unwrap();
-        let registration = self.register(json!({"worker_id":queue,"task_queue":queue,"runtime":"php",
-            "supported_workflow_types":[workflow],"supported_activity_types":[],
-            "capabilities":[CAPABILITY, "task_delivery_offers"],
-            "workflow_command_contracts":{(workflow):{"update_validators":["validate"]}}}),
-            &config, Some("1.20")).await.unwrap();
-        let started = self.start(json!({"workflow_id":workflow,"workflow_type":workflow,"task_queue":queue,
-            "input":{"codec":"avro","blob":arguments}}), Default::default(), None, None).await.unwrap();
-        let run = started["run_id"].as_str().unwrap();
-        let at = now();
-        let (first, selected) = (id(), id());
-        for (task, created) in [(&first, at - chrono::Duration::seconds(1)), (&selected, at)] {
-            Self::query("INSERT INTO workflow_update_validation_tasks(id,idempotency_key,namespace,workflow_instance_id,workflow_run_id,workflow_type,task_queue,update_name,request_id,input_hash,payload_codec,arguments,status,attempt_count,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,'validate',$8,$9,'avro',$10,'pending',0,$11,$12)")
-                .bind(task).bind(task).bind(self.namespace.as_ref()).bind(workflow).bind(run).bind(workflow).bind(queue)
-                .bind(task).bind("a".repeat(64)).bind(&arguments).bind(DB::bind_time(created)).bind(DB::bind_time(created))
-                .execute(&self.pool).await.unwrap();
-        }
-        let super::worker_poll_fence::PollAdmission::Fenced(fence) = self.admit_worker_poll(queue, queue).await.unwrap()
-        else { panic!("the validator must have an active registration"); };
-        let offer = self.peek_validation_offer(queue, queue, &fence).await.unwrap().unwrap();
-        assert_eq!((offer.task_id.as_str(), offer.kind, offer.observed_attempt), (first.as_str(), "update_validation", Some(0)));
-        let scope = OfferScope { worker_id: queue, queue, endpoint: "workflow", request_id: "mixed",
-            kinds: &["workflow", "update_validation"] };
-        let body = json!({"worker_id":queue,"task_queue":queue,"poll_request_id":"mixed"});
-        let claim = OfferClaim { scope: &scope, fence: &fence, body: &body, protocol: "1.20",
-            history_page: None, query_config: &config };
-        let mut offered = OpenedOffer {
-            target: ClaimTarget { task_id: selected.clone(), kind: "update_validation", observed_attempt: Some(1), eligibility_digest: None },
-            registration_digest: super::worker_sessions::incarnation_digest(registration["registration_token"].as_str().unwrap()),
-            key_id: "fixture-key".to_owned(), packet_digest: [1; 32], expires_at_ms: at.timestamp_millis() + 10_000,
-        };
-        assert!(matches!(self.accept_task_offer(&offered, &claim).await.unwrap(), Acceptance::Unclaimable));
-        offered.target.observed_attempt = Some(0);
-        offered.packet_digest = [2; 32];
-        let Acceptance::Claimed(task) = self.accept_task_offer(&offered, &claim).await.unwrap()
-        else { panic!("exactly the selected validation task must be leased"); };
-        let Acceptance::Replayed(replay) = self.accept_task_offer(&offered, &claim).await.unwrap()
-        else { panic!("the same validation receipt must replay"); };
-        assert_eq!(replay, task);
-        assert_eq!(task["update_validation_task_id"], selected.as_str());
-        assert_eq!(task["update_validation_attempt"], 1);
-        assert_eq!(task["task_kind"], "update_validation");
-        assert!(task["history_events"].is_array());
-
-        let mut competing = offered.clone();
-        competing.target = self.peek_execution_offer(queue, queue, "workflow", "1.20", &fence)
-            .await.unwrap().unwrap();
-        competing.packet_digest = [3; 32];
-        assert!(matches!(self.accept_task_offer(&competing, &claim).await.unwrap(), Acceptance::ConflictingOffer));
-        let untouched_workflow = Self::query("SELECT status,attempt_count FROM workflow_tasks WHERE id=$1")
-            .bind(&competing.target.task_id).fetch_one(&self.pool).await.unwrap();
-        assert_eq!(DB::string(&untouched_workflow, "status").unwrap(), "ready");
-        assert_eq!(DB::number(&untouched_workflow, "attempt_count").unwrap(), 0);
-        Self::query("UPDATE workflow_update_validation_tasks SET status='timed_out' WHERE id=$1")
-            .bind(&selected).execute(&self.pool).await.unwrap();
-        assert!(matches!(self.accept_task_offer(&offered, &claim).await.unwrap(), Acceptance::LeaseEnded));
-        let untouched = Self::query("SELECT status,attempt_count,lease_owner FROM workflow_update_validation_tasks WHERE id=$1")
-            .bind(&first).fetch_one(&self.pool).await.unwrap();
-        assert_eq!(DB::string(&untouched, "status").unwrap(), "pending");
-        assert_eq!(DB::number(&untouched, "attempt_count").unwrap(), 0);
-        assert!(DB::optional_string(&untouched, "lease_owner").unwrap().is_none());
-
-        let scope = OfferScope { worker_id: queue, queue, endpoint: "update_validation", request_id: "validation-signed",
-            kinds: &["update_validation"] };
-        let body = json!({"worker_id":queue,"task_queue":queue,"poll_request_id":"validation-signed",
-            "registration_token":registration["registration_token"],"timeout_seconds":0});
-        let claim = OfferClaim { scope: &scope, body: &body, ..claim };
-        let stale = self.issue_task_offer(&claim, &keys, &window).await.unwrap().unwrap();
-        assert_eq!(stale.target.task_id, first);
-        Self::query("UPDATE workflow_update_validation_tasks SET input_hash=$1 WHERE id=$2")
-            .bind("b".repeat(64)).bind(&first).execute(&self.pool).await.unwrap();
-        assert!(matches!(self.accept_sealed_task_offer(&claim, &keys, &stale.token).await.unwrap(),
-            Acceptance::Unclaimable));
-        let fresh = self.issue_task_offer(&claim, &keys, &window).await.unwrap().unwrap();
-        let Acceptance::Claimed(task) = self.accept_sealed_task_offer(&claim, &keys, &fresh.token).await.unwrap()
-        else { panic!("the signed offer must lease the current validation task"); };
-        assert_eq!(task["update_validation_task_id"], first);
-        assert_eq!(task["update_validation_attempt"], 1);
     }
 
     /// `taskPayload` without the separate export used by the legacy route.
@@ -1589,17 +1436,6 @@ where
         DB::string(&cursor, "next_task_kind")
     }
 
-    pub(super) async fn peek_task_kind_cursor(&self, task_queue: &str) -> Result<String> {
-        let cursor = Self::query("SELECT next_task_kind FROM workflow_task_poll_cursors WHERE namespace=$1 AND task_queue=$2")
-            .bind(self.namespace.as_ref()).bind(task_queue).fetch_optional(&self.pool).await?;
-        cursor.as_ref().map_or_else(|| Ok("update_validation".to_owned()), |row| DB::string(row, "next_task_kind"))
-    }
-
-    pub(super) async fn turn_accepted_task_kind(&self, tx: &mut Transaction<'_, DB>, queue: &str, kind: &str) -> Result<()> {
-        self.lock_task_kind_cursor(tx, queue).await?;
-        self.turn_task_kind(tx, queue, kind).await
-    }
-
     /// After a lease, the queue tries the other kind first.
     async fn turn_task_kind(&self, tx: &mut Transaction<'_, DB>, task_queue: &str, leased: &str) -> Result<()> {
         let next = if leased == "workflow" { "update_validation" } else { "workflow" };
@@ -1665,8 +1501,7 @@ where
             super::worker_poll_fence::PollAdmission::Unregistered => None,
         };
         let request = match super::workflow_poll_requests::request_id(body) {
-            Some(id) => Some(self.workflow_poll_request_on(admission.get(), &worker_id, &task_queue, id,
-                body.get("poll_request_id").and_then(Value::as_str), default_wait, kinds).await?),
+            Some(id) => Some(self.workflow_poll_request_on(admission.get(), &worker_id, &task_queue, id, default_wait, kinds).await?),
             None => None,
         };
         admission.finish().await;
