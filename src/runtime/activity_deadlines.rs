@@ -135,15 +135,22 @@ pub(super) fn deadlines_view<DB: Backend>(
     Ok(if deadlines.is_empty() { Value::Null } else { Value::Object(deadlines) })
 }
 
-/// PHP's message for an expired deadline.
+/// What happened to the worker that ran the activity, and what makes another
+/// one try again when the activity has only one attempt.
+fn lost_worker_message(label: &str, lease: &Value, attempt: i64, attempts: i64) -> String {
+    let happened = if lease["failure_reason"] == "worker_deregistered" {
+        format!("The worker that ran activity {label} shut down or was deregistered before the activity finished (attempt {attempt} of {attempts}).")
+    } else {
+        format!("The Server lost contact with the worker that ran activity {label} (attempt {attempt} of {attempts}).")
+    };
+    if attempts > 1 { happened } else { format!("{happened} Set a retry policy so that another worker can try again.") }
+}
+
+/// The message for an expired deadline.
 fn timeout_message<DB: Backend>(activity: &DB::Row, kind: &str) -> Result<String>
 where
     usize: ColumnIndex<DB::Row>,
 {
-    if kind == "lease" {
-        let label = DB::string(activity, "activity_type")?;
-        return Ok(format!("Activity {label} lost its original task lease before the attempt settled."));
-    }
     let deadline_field = match kind {
         "schedule_to_close" => "schedule_to_close_deadline_at",
         "schedule_to_start" => "schedule_deadline_at",
@@ -623,7 +630,10 @@ where
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=$1 WHERE id=$2")
                 .bind(error).bind(task_id).execute(&mut **tx).await?;
         }
-        let message = timeout_message::<DB>(activity, kind)?;
+        let message = match lease {
+            Some(lease) => lost_worker_message(&DB::string(activity, "activity_type")?, lease, count, max.max(1)),
+            None => timeout_message::<DB>(activity, kind)?,
+        };
         // A lease loss names itself by its metadata and retry reason, not a
         // timeout kind.
         let lease_fields = |payload: &mut Value, retry_reason: bool| {

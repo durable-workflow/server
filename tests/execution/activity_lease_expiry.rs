@@ -69,7 +69,7 @@ async fn an_expired_activity_lease_consumes_the_retry_policy_like_php() {
     );
     assert_eq!(payload["lease_expires_at"], "2020-01-02T03:04:05.000000Z", "{retry}");
     assert!(payload.get("timeout_kind").is_none(), "{retry}");
-    assert_eq!(payload["message"], "Activity act lost its original task lease before the attempt settled.");
+    assert_eq!(payload["message"], "The Server lost contact with the worker that ran activity act (attempt 1 of 2).");
     assert_eq!(payload["retry_after_attempt"], 1);
     assert_eq!(
         count(&database, format!("SELECT COUNT(*) FROM workflow_tasks WHERE id='{first_id}' AND status='cancelled' AND last_error='lease_expired'")).await,
@@ -114,6 +114,12 @@ async fn an_expired_activity_lease_without_retries_fails_the_activity_like_php()
             "{failed}"
         );
         assert!(payload.get("timeout_kind").is_none() && payload.get("close_deadline_at").is_none(), "{failed}");
+        let message = if flag {
+            "The Server lost contact with the worker that ran activity act (attempt 1 of 3)."
+        } else {
+            "The Server lost contact with the worker that ran activity act (attempt 1 of 1). Set a retry policy so that another worker can try again."
+        };
+        assert_eq!(payload["message"], message);
         let run = started["run_id"].as_str().unwrap();
         let expected = if flag { "TRUE" } else { "FALSE" };
         assert_eq!(
@@ -192,5 +198,7 @@ async fn fenced_deregistration_fails_an_activity_without_retries_like_php() {
         "{failed}"
     );
     assert!(failed["lease_revoked_at"].is_string(), "{failed}");
+    assert_eq!(failed["message"],
+        "The worker that ran activity act shut down or was deregistered before the activity finished (attempt 1 of 1). Set a retry policy so that another worker can try again.");
     assert!(!events.iter().any(|event| event["event_type"] == "ActivityRetryScheduled"));
 }
