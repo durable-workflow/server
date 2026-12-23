@@ -1944,12 +1944,6 @@ CREATE INDEX wf_services_namespace_idx ON public.workflow_services USING btree (
 
 CREATE INDEX wf_services_namespace_name_idx ON public.workflow_services USING btree (namespace, service_name);
 
-CREATE INDEX wfrs_decl_contract_source_idx ON public.workflow_run_summaries USING btree (declared_contract_source);
-
-CREATE INDEX wfrs_decl_entry_mode_idx ON public.workflow_run_summaries USING btree (declared_entry_mode);
-
-CREATE INDEX wfrs_namespace_sort_idx ON public.workflow_run_summaries USING btree (namespace, sort_timestamp, id);
-
 CREATE INDEX wfrs_namespace_status_sort_idx ON public.workflow_run_summaries USING btree (namespace, status_bucket, sort_timestamp, id);
 
 CREATE INDEX wfrs_namespace_type_sort_idx ON public.workflow_run_summaries USING btree (namespace, workflow_type, sort_timestamp, id);
@@ -2108,33 +2102,11 @@ CREATE INDEX workflow_run_lineage_instance_direction_type_index ON public.workfl
 
 CREATE INDEX workflow_run_lineage_run_direction_position_index ON public.workflow_run_lineage_entries USING btree (workflow_run_id, direction, "position");
 
-CREATE INDEX workflow_run_summaries_archive_command_id_index ON public.workflow_run_summaries USING btree (archive_command_id);
-
-CREATE INDEX workflow_run_summaries_archived_at_index ON public.workflow_run_summaries USING btree (archived_at);
-
-CREATE INDEX workflow_run_summaries_business_key_index ON public.workflow_run_summaries USING btree (business_key);
-
 CREATE INDEX workflow_run_summaries_continue_as_new_recommended_index ON public.workflow_run_summaries USING btree (continue_as_new_recommended);
 
 CREATE INDEX workflow_run_summaries_history_budget_pressure_index ON public.workflow_run_summaries USING btree (history_budget_pressure);
 
-CREATE INDEX workflow_run_summaries_is_current_run_index ON public.workflow_run_summaries USING btree (is_current_run);
-
-CREATE INDEX workflow_run_summaries_namespace_index ON public.workflow_run_summaries USING btree (namespace);
-
 CREATE INDEX workflow_run_summaries_projection_schema_version_index ON public.workflow_run_summaries USING btree (projection_schema_version);
-
-CREATE INDEX workflow_run_summaries_repair_attention_index ON public.workflow_run_summaries USING btree (repair_attention);
-
-CREATE INDEX workflow_run_summaries_repair_blocked_reason_index ON public.workflow_run_summaries USING btree (repair_blocked_reason);
-
-CREATE INDEX workflow_run_summaries_sort_key_index ON public.workflow_run_summaries USING btree (sort_key);
-
-CREATE INDEX workflow_run_summaries_sort_order_index ON public.workflow_run_summaries USING btree (sort_timestamp, id);
-
-CREATE INDEX workflow_run_summaries_status_bucket_index ON public.workflow_run_summaries USING btree (status_bucket);
-
-CREATE INDEX workflow_run_summaries_status_bucket_started_at_index ON public.workflow_run_summaries USING btree (status_bucket, started_at);
 
 CREATE INDEX workflow_run_summaries_status_index ON public.workflow_run_summaries USING btree (status);
 
@@ -2310,27 +2282,13 @@ CREATE INDEX workflow_signal_records_workflow_run_id_index ON public.workflow_si
 
 CREATE INDEX workflow_signal_records_workflow_sequence_index ON public.workflow_signal_records USING btree (workflow_sequence);
 
-CREATE INDEX workflow_tasks_dispatch_order_index ON public.workflow_tasks USING btree (queue, status, priority, available_at);
-
 CREATE INDEX workflow_tasks_fairness_class_index ON public.workflow_tasks USING btree (queue, status, fairness_key);
 
 CREATE INDEX workflow_tasks_namespace_index ON public.workflow_tasks USING btree (namespace);
 
 CREATE INDEX workflow_tasks_namespace_queue_status_idx ON public.workflow_tasks USING btree (namespace, queue, status);
 
-CREATE INDEX workflow_tasks_prom_metrics_queue_idx ON public.workflow_tasks USING btree (namespace, queue);
-
 CREATE INDEX workflow_tasks_status_available_at_index ON public.workflow_tasks USING btree (status, available_at);
-
-CREATE INDEX workflow_tasks_sticky_claimed_at_index ON public.workflow_tasks USING btree (sticky_claimed_at);
-
-CREATE INDEX workflow_tasks_sticky_replay_mode_index ON public.workflow_tasks USING btree (sticky_replay_mode);
-
-CREATE INDEX workflow_tasks_sticky_until_index ON public.workflow_tasks USING btree (sticky_until);
-
-CREATE INDEX workflow_tasks_sticky_worker_id_index ON public.workflow_tasks USING btree (sticky_worker_id);
-
-CREATE INDEX workflow_tasks_workflow_run_id_index ON public.workflow_tasks USING btree (workflow_run_id);
 
 CREATE INDEX workflow_update_validation_poll_index ON public.workflow_update_validation_tasks USING btree (namespace, task_queue, status, created_at);
 

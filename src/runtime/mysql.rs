@@ -378,22 +378,50 @@ WHERE id IN (
     ) blocked WHERE place=1
 )";
 
-/// The statements that change the schema, each with the error for a change
+/// The indexes that no query needs (Server #2118), by table. Each change of a
+/// summary or a task had to write them.
+const UNUSED_INDEXES: [(&str, &[&str]); 2] = [
+    ("workflow_run_summaries", &[
+        "wfrs_decl_contract_source_idx", "wfrs_decl_entry_mode_idx", "wfrs_namespace_sort_idx",
+        "workflow_run_summaries_archive_command_id_index", "workflow_run_summaries_archived_at_index",
+        "workflow_run_summaries_business_key_index", "workflow_run_summaries_is_current_run_index",
+        "workflow_run_summaries_namespace_index", "workflow_run_summaries_repair_attention_index",
+        "workflow_run_summaries_repair_blocked_reason_index", "workflow_run_summaries_sort_key_index",
+        "workflow_run_summaries_sort_order_index", "workflow_run_summaries_status_bucket_index",
+        "workflow_run_summaries_status_bucket_started_at_index",
+    ]),
+    ("workflow_tasks", &[
+        "workflow_tasks_dispatch_order_index", "workflow_tasks_prom_metrics_queue_idx",
+        "workflow_tasks_sticky_claimed_at_index", "workflow_tasks_sticky_replay_mode_index",
+        "workflow_tasks_sticky_until_index", "workflow_tasks_sticky_worker_id_index",
+        "workflow_tasks_workflow_run_id_index",
+    ]),
+];
+
+/// The statements that change the schema, each with the errors for a change
 /// that is already made. They remove [`CHILD_SUMMARY_TABLE`] and its triggers,
 /// the table after them: a trigger without it would make every write to the
 /// trigger's table fail.
-fn changes() -> Vec<(String, Option<u16>)> {
+fn changes() -> Vec<(String, &'static [u16])> {
     let mut statements = Vec::new();
     // 3.75.1 and older replaced a trigger by way of a second one, `_repair`.
     for suffix in ["", "_repair"] {
         for table in CHILD_SUMMARY_WATCHED {
             for event in ["insert", "update", "delete"] {
-                statements.push((format!("DROP TRIGGER {CHILD_SUMMARY_PREFIX}{table}_{event}{suffix}"), Some(1360)));
+                statements.push((format!("DROP TRIGGER {CHILD_SUMMARY_PREFIX}{table}_{event}{suffix}"), &[1360][..]));
             }
         }
     }
-    statements.push((format!("DROP TABLE IF EXISTS {CHILD_SUMMARY_TABLE}"), None));
-    statements.push(("ALTER TABLE workflow_tasks ADD COLUMN blocked_since datetime(6) DEFAULT NULL".into(), Some(1060)));
+    statements.push((format!("DROP TABLE IF EXISTS {CHILD_SUMMARY_TABLE}"), &[]));
+    // One statement for each table, so an interruption leaves it as it was or
+    // as it has to be.
+    for (table, indexes) in UNUSED_INDEXES {
+        let mut parts: Vec<String> = indexes.iter().map(|index| format!("DROP INDEX {index}")).collect();
+        if table == "workflow_tasks" {
+            parts.push("ADD COLUMN blocked_since datetime(6) DEFAULT NULL".into());
+        }
+        statements.push((format!("ALTER TABLE {table} {}", parts.join(",")), &[1060, 1091]));
+    }
     statements
 }
 
@@ -423,8 +451,10 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     if resumed && !actual.contains_key(CHILD_SUMMARY_TABLE) {
         expected.remove(CHILD_SUMMARY_TABLE);
         let changed = flavor.expected();
-        if actual.get("workflow_tasks") == changed.get("workflow_tasks") {
-            expected.extend(changed.get_key_value("workflow_tasks").map(|(name, ddl)| (name.clone(), ddl.clone())));
+        for (table, _) in UNUSED_INDEXES {
+            if actual.get(table) == changed.get(table) {
+                expected.extend(changed.get_key_value(table).map(|(name, ddl)| (name.clone(), ddl.clone())));
+            }
         }
     }
     if actual != expected || stored_code(connection).await?.iter().any(|name| !name.starts_with(CHILD_SUMMARY_PREFIX)) {
@@ -436,10 +466,10 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
 /// Makes [`changes`], and removes the stored code that this schema no longer
 /// has.
 async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
-    for (statement, absent) in changes() {
+    for (statement, done) in changes() {
         match connection.execute(AssertSqlSafe(statement)).await {
             Ok(_) => changed = true,
-            Err(error) if absent.is_some() && database_error(&error) == absent => {}
+            Err(error) if database_error(&error).is_some_and(|number| done.contains(&number)) => {}
             Err(error) if missing_right(&error) => {
                 // Nothing has changed yet, so the former version still runs.
                 if !changed {
@@ -1839,11 +1869,18 @@ mod tests {
         MySqlStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         let flavor = Flavor::detect(&mut connection).await.unwrap();
+        // The tables whose columns or indexes the step changes.
+        let mut tables = flavor.previous_catalog().unwrap();
+        for (table, _) in UNUSED_INDEXES {
+            connection.execute(AssertSqlSafe(format!("DROP TABLE {table}"))).await.unwrap();
+            connection.execute(AssertSqlSafe(tables.remove(table).unwrap())).await.unwrap();
+        }
         for statement in child_summary_objects(flavor) {
             connection.execute(AssertSqlSafe(statement)).await.unwrap();
         }
         let previous = flavor.previous();
-        for statement in super::super::schema_upgrade::BLOCKED_RUNS.iter().map(|statement| (*statement).to_owned()).chain([
+        // Without the first one, which drops the new column.
+        for statement in super::super::schema_upgrade::BLOCKED_RUNS.iter().skip(1).map(|statement| (*statement).to_owned()).chain([
             format!("UPDATE dw_server_schema SET version={},bootstrap_checksum=X'{}'", previous.version, previous.checksum),
             format!("UPDATE _sqlx_migrations SET version={},checksum=X'{}'", previous.version, previous.checksum),
         ]) {
@@ -1873,18 +1910,18 @@ mod tests {
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
         let last = changes().len();
-        // Before the first statement, among the triggers, before the table,
-        // between it and the new column, and after both. `last + 1` also
-        // removes the view.
-        for stop in [0, 1, 27, 28, last - 2, last - 1, last, last + 1] {
+        // Before the first statement, among the triggers, before and after the
+        // removed table, between the two changed ones, and after both.
+        // `last + 1` also removes the view.
+        for stop in [0, 1, 27, 28, last - 3, last - 2, last - 1, last, last + 1] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
-            let view = (format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), None);
-            for (statement, absent) in changes().into_iter().chain([view]).take(stop) {
+            let view = (format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), &[][..]);
+            for (statement, done) in changes().into_iter().chain([view]).take(stop) {
                 if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
-                    assert_eq!(database_error(&error), absent);
+                    assert!(database_error(&error).is_some_and(|number| done.contains(&number)), "{error}");
                 }
             }
             refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_incomplete");

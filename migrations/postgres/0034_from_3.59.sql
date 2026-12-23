@@ -32,6 +32,30 @@ WHERE id IN (
     ) blocked WHERE place=1
 );
 
+-- Every change to a summary or a task wrote these, and no query needs them (#2118).
+-- Four others serve counts for the metrics here, and stay.
+DROP INDEX IF EXISTS public.wfrs_decl_contract_source_idx;
+DROP INDEX IF EXISTS public.wfrs_decl_entry_mode_idx;
+DROP INDEX IF EXISTS public.wfrs_namespace_sort_idx;
+DROP INDEX IF EXISTS public.workflow_run_summaries_archive_command_id_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_archived_at_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_business_key_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_is_current_run_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_namespace_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_repair_attention_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_repair_blocked_reason_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_sort_key_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_sort_order_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_status_bucket_index;
+DROP INDEX IF EXISTS public.workflow_run_summaries_status_bucket_started_at_index;
+DROP INDEX IF EXISTS public.workflow_tasks_dispatch_order_index;
+DROP INDEX IF EXISTS public.workflow_tasks_prom_metrics_queue_idx;
+DROP INDEX IF EXISTS public.workflow_tasks_sticky_claimed_at_index;
+DROP INDEX IF EXISTS public.workflow_tasks_sticky_replay_mode_index;
+DROP INDEX IF EXISTS public.workflow_tasks_sticky_until_index;
+DROP INDEX IF EXISTS public.workflow_tasks_sticky_worker_id_index;
+DROP INDEX IF EXISTS public.workflow_tasks_workflow_run_id_index;
+
 -- The first maintenance pass writes the summary of every open run (#2069).
 INSERT INTO public.dw_run_summary_outbox(run_id) SELECT id FROM public.workflow_runs WHERE closed_at IS NULL;
 

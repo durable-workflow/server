@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
 
 fn status_index(line: &str) -> bool {
     ["dw_workflow_tasks_poll", "workflow_tasks_namespace_queue_status_idx",
-        "workflow_tasks_fairness_class_index", "workflow_tasks_dispatch_order_index",
+        "workflow_tasks_fairness_class_index",
         "workflow_tasks_status_available_at_index", "dw_workflow_tasks_scoped_dispatch"].iter().any(|name| line.contains(name))
 }
 
@@ -27,7 +27,7 @@ fn postgres_live_status_seek(plan: &[String]) -> bool {
             found = true;
         }
     }
-    found && !plan.iter().any(|line| line.contains("Seq Scan on workflow_tasks") || line.contains("Index Only Scan using workflow_tasks_workflow_run_id_index"))
+    found && !plan.iter().any(|line| line.contains("Seq Scan on workflow_tasks"))
 }
 
 fn mysql_live_status_seek(plan: &serde_json::Value) -> bool {
@@ -341,9 +341,9 @@ store_methods! {
                         "SQLite" => {
                             let probe = format!("INDEX {FENCE_INDEX} (workflow_run_id=? AND task_type=? AND status=?)");
                             assert!(plan.iter().any(|line| line.starts_with("SEARCH o USING ") && line.ends_with(&probe)), "{plan:?}");
-                            assert!(!plan.iter().any(|line| line.contains("workflow_tasks_workflow_run_id_index") || line == "SCAN o"), "{plan:?}");
+                            assert!(!plan.iter().any(|line| line == "SCAN o"), "{plan:?}");
                         }
-                        "PostgreSQL" => assert!(!plan.iter().any(|line| line.contains("workflow_tasks_workflow_run_id_index")), "{plan:?}"),
+                        "PostgreSQL" => {}
                         _ => {
                             let mut keys = Vec::new();
                             for line in &plan { mysql_fence_keys(&serde_json::from_str(line).unwrap(), &mut keys); }

@@ -497,12 +497,6 @@ CREATE INDEX "wf_services_namespace_idx" on "workflow_services" ("namespace");
 
 CREATE INDEX "wf_services_namespace_name_idx" on "workflow_services" ("namespace", "service_name");
 
-CREATE INDEX "wfrs_decl_contract_source_idx" on "workflow_run_summaries" ("declared_contract_source");
-
-CREATE INDEX "wfrs_decl_entry_mode_idx" on "workflow_run_summaries" ("declared_entry_mode");
-
-CREATE INDEX "wfrs_namespace_sort_idx" on "workflow_run_summaries" ("namespace", "sort_timestamp", "id");
-
 CREATE INDEX "wfrs_namespace_status_sort_idx" on "workflow_run_summaries" ("namespace", "status_bucket", "sort_timestamp", "id");
 
 CREATE INDEX "wfrs_namespace_type_sort_idx" on "workflow_run_summaries" ("namespace", "workflow_type", "sort_timestamp", "id");
@@ -674,34 +668,6 @@ CREATE INDEX "workflow_run_lineage_instance_direction_type_index" on "workflow_r
 CREATE UNIQUE INDEX "workflow_run_lineage_run_direction_lineage_unique" on "workflow_run_lineage_entries" ("workflow_run_id", "direction", "lineage_id");
 
 CREATE INDEX "workflow_run_lineage_run_direction_position_index" on "workflow_run_lineage_entries" ("workflow_run_id", "direction", "position");
-
-CREATE INDEX "workflow_run_summaries_archive_command_id_index" on "workflow_run_summaries" ("archive_command_id");
-
-CREATE INDEX "workflow_run_summaries_archived_at_index" on "workflow_run_summaries" ("archived_at");
-
-CREATE INDEX "workflow_run_summaries_business_key_index" on "workflow_run_summaries" ("business_key");
-
-CREATE INDEX "workflow_run_summaries_continue_as_new_recommended_index" on "workflow_run_summaries" ("continue_as_new_recommended");
-
-CREATE INDEX "workflow_run_summaries_history_budget_pressure_index" on "workflow_run_summaries" ("history_budget_pressure");
-
-CREATE INDEX "workflow_run_summaries_is_current_run_index" on "workflow_run_summaries" ("is_current_run");
-
-CREATE INDEX "workflow_run_summaries_namespace_index" on "workflow_run_summaries" ("namespace");
-
-CREATE INDEX "workflow_run_summaries_projection_schema_version_index" on "workflow_run_summaries" ("projection_schema_version");
-
-CREATE INDEX "workflow_run_summaries_repair_attention_index" on "workflow_run_summaries" ("repair_attention");
-
-CREATE INDEX "workflow_run_summaries_repair_blocked_reason_index" on "workflow_run_summaries" ("repair_blocked_reason");
-
-CREATE INDEX "workflow_run_summaries_sort_key_index" on "workflow_run_summaries" ("sort_key");
-
-CREATE INDEX "workflow_run_summaries_sort_order_index" on "workflow_run_summaries" ("sort_timestamp", "id");
-
-CREATE INDEX "workflow_run_summaries_status_bucket_index" on "workflow_run_summaries" ("status_bucket");
-
-CREATE INDEX "workflow_run_summaries_status_bucket_started_at_index" on "workflow_run_summaries" ("status_bucket", "started_at");
 
 CREATE INDEX "workflow_run_summaries_status_index" on "workflow_run_summaries" ("status");
 
@@ -893,27 +859,11 @@ CREATE INDEX "workflow_signal_records_workflow_run_id_index" on "workflow_signal
 
 CREATE INDEX "workflow_signal_records_workflow_sequence_index" on "workflow_signal_records" ("workflow_sequence");
 
-CREATE INDEX "workflow_tasks_dispatch_order_index" on "workflow_tasks" ("queue", "status", "priority", "available_at");
-
 CREATE INDEX "workflow_tasks_fairness_class_index" on "workflow_tasks" ("queue", "status", "fairness_key");
-
-CREATE INDEX "workflow_tasks_namespace_index" on "workflow_tasks" ("namespace");
 
 CREATE INDEX "workflow_tasks_namespace_queue_status_idx" on "workflow_tasks" ("namespace", "queue", "status");
 
-CREATE INDEX "workflow_tasks_prom_metrics_queue_idx" on "workflow_tasks" ("namespace", "queue");
-
 CREATE INDEX "workflow_tasks_status_available_at_index" on "workflow_tasks" ("status", "available_at");
-
-CREATE INDEX "workflow_tasks_sticky_claimed_at_index" on "workflow_tasks" ("sticky_claimed_at");
-
-CREATE INDEX "workflow_tasks_sticky_replay_mode_index" on "workflow_tasks" ("sticky_replay_mode");
-
-CREATE INDEX "workflow_tasks_sticky_until_index" on "workflow_tasks" ("sticky_until");
-
-CREATE INDEX "workflow_tasks_sticky_worker_id_index" on "workflow_tasks" ("sticky_worker_id");
-
-CREATE INDEX "workflow_tasks_workflow_run_id_index" on "workflow_tasks" ("workflow_run_id");
 
 CREATE INDEX "workflow_update_validation_poll_index" on "workflow_update_validation_tasks" ("namespace", "task_queue", "status", "created_at");
 
