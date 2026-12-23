@@ -641,29 +641,6 @@ paths:
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
         "4XX": { $ref: "#/components/responses/WorkerError" }
         "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/registrations/{workerId}:
-    delete:
-      operationId: deregisterWorker
-      summary: Gracefully deregister a worker
-      description: >
-        Removes the named worker registration in the resolved namespace and
-        recovers its outstanding workflow-task leases for replacement workers.
-        This worker-plane lifecycle operation requires the worker role; it is
-        distinct from the administrator-only worker-management endpoint.
-      tags: [worker-lifecycle]
-      x-durable-workflow-required-role: worker
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/WorkerIdPath"
-      responses:
-        "200": { $ref: "#/components/responses/WorkerDeregistrationEnvelope" }
-        "400": { $ref: "#/components/responses/WorkerError" }
-        "401": { $ref: "#/components/responses/WorkerError" }
-        "403": { $ref: "#/components/responses/WorkerError" }
-        "404": { $ref: "#/components/responses/WorkerError" }
-        "409": { $ref: "#/components/responses/WorkerError" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/heartbeat:
     post:
       operationId: heartbeatWorker
@@ -2256,17 +2233,6 @@ components:
             allOf:
               - $ref: "#/components/schemas/WorkerEnvelope"
               - $ref: "./worker-sessions-runtime.schema.json#/$defs/workerSessionOperationResult"
-    WorkerDeregistrationEnvelope:
-      description: Graceful worker-deregistration result in the WorkerProtocol success envelope.
-      headers:
-        X-Durable-Workflow-Protocol-Version:
-          schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
-      content:
-        application/json:
-          schema:
-            allOf:
-              - $ref: "#/components/schemas/WorkerEnvelope"
-              - $ref: "#/components/schemas/WorkerDeregistrationResult"
   schemas:
     AcceptedWorkerProtocolRequestVersion:
       type: string

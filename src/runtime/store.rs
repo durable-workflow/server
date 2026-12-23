@@ -2864,24 +2864,10 @@ where
         Ok(receipt)
     }
 
-    /// The worker-plane unfenced deregistration.
-    pub(crate) async fn deregister(&self, worker_id: &str) -> Result<Value> {
-        self.remove_registration(worker_id, false).await
-    }
-
     /// An administrator's removal (`DELETE /api/workers/{worker_id}`). The
     /// admin role is the authority, so it needs no worker's registration token.
     pub(crate) async fn remove_worker(&self, worker_id: &str) -> Result<Value> {
-        self.remove_registration(worker_id, true).await
-    }
-
-    async fn remove_registration(&self, worker_id: &str, administrator: bool) -> Result<Value> {
         let mut tx = self.begin().await?;
-        // A worker whose requests carry its registration token is released
-        // only through the fenced route that checks it.
-        if !administrator && super::lease_credentials::TOKEN_REQUIRED {
-            return Err(refuse(StatusCode::CONFLICT, "worker_deregistration_requires_registration_token"));
-        }
         let deleted = Self::query(
             "DELETE FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
         )

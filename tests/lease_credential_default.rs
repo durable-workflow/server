@@ -117,22 +117,6 @@ async fn every_worker_proves_its_registration() {
 
     let (status, body) = request(
         &app,
-        "DELETE",
-        "/api/worker/registrations/default-required-worker",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(
-        (status, body["reason"].as_str()),
-        (
-            StatusCode::CONFLICT,
-            Some("worker_deregistration_requires_registration_token")
-        ),
-        "{body}"
-    );
-
-    let (status, body) = request(
-        &app,
         "POST",
         "/api/worker/heartbeat",
         json!({"worker_id": "default-required-worker", "registration_token": token}),

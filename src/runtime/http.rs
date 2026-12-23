@@ -245,7 +245,6 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/worker/sessions/{session_id}/heartbeat", post(heartbeat_worker_session))
         .route("/api/worker-sessions", get(list_worker_sessions))
         .route("/api/worker-sessions/{session_id}", get(show_worker_session))
-        .route("/api/worker/registrations/{worker_id}", delete(deregister))
         .route(
             "/api/worker/registrations/{worker_id}/deregister",
             post(deregister_fenced),
@@ -3158,12 +3157,6 @@ async fn describe_worker(
     Path(worker_id): Path<String>,
 ) -> Result<Json<Value>> {
     runtime.describe_worker(&worker_id).await.map(Json)
-}
-async fn deregister(
-    Extension(runtime): Extension<Runtime>,
-    Path(worker_id): Path<String>,
-) -> Result<Json<Value>> {
-    runtime.deregister(&worker_id).await.map(Json)
 }
 async fn remove_worker(
     Extension(runtime): Extension<Runtime>,

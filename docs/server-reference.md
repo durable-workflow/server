@@ -1826,8 +1826,7 @@ resume, drain or rollback) makes every such waiting retry in the namespace
 available at once, so a promotion doesn't wait out the backoff. A retry that
 is refused again backs off for longer.
 - `POST /api/worker/register` — Register a worker
-- `DELETE /api/worker/registrations/{workerId}` — Legacy worker self-deregistration
-- `POST /api/worker/registrations/{workerId}/deregister` — Fenced worker self-deregistration when advertised by the server. See [the retry and authority contract](worker-deregistration-contract.md).
+- `POST /api/worker/registrations/{workerId}/deregister` — Worker self-deregistration. See [the retry and authority contract](worker-deregistration-contract.md).
 - `POST /api/worker/heartbeat` — Worker fleet heartbeat (free task slots, basic process metrics)
 - `POST /api/worker/workflow-tasks/poll` — Long-poll for workflow tasks
 - `POST /api/worker/workflow-tasks/{id}/heartbeat` — Workflow task heartbeat

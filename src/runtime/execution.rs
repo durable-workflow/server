@@ -2863,7 +2863,6 @@ impl Runtime {
             Storage::MySql(store) => store.describe_worker(worker_id, &self.queries).await,
         }
     }
-    delegate!(deregister(worker_id: &str) -> Result<Value>);
     delegate!(remove_worker(worker_id: &str) -> Result<Value>);
     pub(crate) async fn deregister_fenced(&self, worker_id: &str, body: Value) -> Result<Value> {
         let codec = self.transition_codec.clone();

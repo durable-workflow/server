@@ -73,19 +73,6 @@ async fn a_replaced_registration_token_no_longer_proves_the_lease() {
     database.remove().await;
 }
 
-#[tokio::test]
-async fn a_declaring_worker_is_released_only_through_the_fenced_deregistration() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    register_with(&app, "fenced-worker", json!(["lease_registration_token"])).await;
-    let (status, body) = request(&app, "DELETE", "/api/worker/registrations/fenced-worker", Value::Null).await;
-    assert_eq!((status, body["reason"].as_str()),
-        (StatusCode::CONFLICT, Some("worker_deregistration_requires_registration_token")), "{body}");
-    runtime.close().await;
-    database.remove().await;
-}
-
 /// Ordinary rotation: a worker that registers again (a restart) gets a new
 /// token, its replaced lease is released, and the next claim settles with
 /// the new token only, also when the worker didn't declare that it sends it.
@@ -232,10 +219,6 @@ async fn an_administrator_removes_a_declaring_worker_without_its_token() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     register_with(&app, "removed-worker", json!(["lease_registration_token"])).await;
-    // The worker plane's unfenced route still refuses a declaring worker.
-    let (status, body) = request(&app, "DELETE", "/api/worker/registrations/removed-worker", Value::Null).await;
-    assert_eq!((status, body["reason"].as_str()),
-        (StatusCode::CONFLICT, Some("worker_deregistration_requires_registration_token")), "{body}");
     let (status, body) = request(&app, "DELETE", "/api/workers/removed-worker", Value::Null).await;
     assert_eq!((status, body["outcome"].as_str()), (StatusCode::OK, Some("deregistered")), "{body}");
     let (status, body) = request(&app, "DELETE", "/api/workers/never-registered", Value::Null).await;

@@ -205,7 +205,7 @@ store_methods! {
         assert_eq!(self.delivery_test_event_count(&case, "ActivityFailed").await, 0);
 
         let case = self.delivery_test_case("legacy-deregistration").await;
-        self.deregister("original").await.unwrap();
+        self.remove_worker("original").await.unwrap();
         assert_eq!(self.delivery_test_state(&case).await, ("leased".to_owned(), 0));
         assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 0);
     }
@@ -224,7 +224,7 @@ store_methods! {
         assert!(self.release_activity_delivery(case.task_id(), case.fence.clone()).await.is_err());
         assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 1);
 
-        self.deregister("original").await.unwrap();
+        self.remove_worker("original").await.unwrap();
         assert_eq!(self.delivery_test_event_count(&case, "ActivityFailed").await, 1);
     }
 

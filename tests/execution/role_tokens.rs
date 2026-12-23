@@ -176,6 +176,7 @@ async fn configured_worker_completes_original_lease_without_legacy_poll_bypass()
     let run = call(&app, "operator-token", "GET", &path, Value::Null).await;
     assert_eq!(run.0, StatusCode::OK, "{}", run.1);
     assert_eq!(run.1["status"], "completed");
+    let mut deregistration = json!({});
     for token in ["worker-token", "operator-token", "admin-token"] {
         let registered = call(
             &app,
@@ -189,31 +190,13 @@ async fn configured_worker_completes_original_lease_without_legacy_poll_bypass()
         )
         .await;
         assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+        deregistration = json!({"registration_token": registered.1["registration_token"]});
     }
-    assert_eq!(
-        call(
-            &app,
-            "admin-token",
-            "DELETE",
-            "/api/worker/registrations/diagnostic-registration",
-            json!({})
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        call(
-            &app,
-            "worker-token",
-            "DELETE",
-            "/api/worker/registrations/diagnostic-registration",
-            json!({})
-        )
-        .await
-        .1["reason"],
-        "worker_deregistration_requires_registration_token"
-    );
+    for (token, expected) in [("admin-token", StatusCode::FORBIDDEN), ("worker-token", StatusCode::OK)] {
+        let path = "/api/worker/registrations/diagnostic-registration/deregister";
+        let (status, body) = call(&app, token, "POST", path, deregistration.clone()).await;
+        assert_eq!(status, expected, "{token}: {body}");
+    }
     runtime.close().await;
     database.remove().await;
 }

@@ -1,8 +1,7 @@
 # Fenced worker deregistration
 
 Fenced deregistration lets a worker safely retry shutdown without deleting a
-replacement registration. Clients discover support through the capability
-below. The legacy DELETE remains available for clients without negotiated fencing.
+replacement registration. Clients discover it through the capability below.
 
 ## Discovery and identity
 
@@ -18,17 +17,12 @@ successful registration rotates the token. Heartbeats never rotate it.
 Clients must capture the token returned by the registration they accepted.
 The token is a fence, not an authentication credential.
 
-Fencing is advertised only when registrations and workflow tasks use the same
-database connection. Independent connections cannot commit one atomic receipt.
-Such deployments advertise `supported: false`, omit the token and preserve the
-legacy lifecycle. A direct fenced request returns `412 /
-worker_registration_transaction_boundary_unavailable` before any mutation.
-
 ## Completion and replay
 
 `POST /api/worker/registrations/{workerId}/deregister` accepts exactly the
 registration token in its JSON body and requires the existing worker role.
-There is no fallback to DELETE when this route is unsupported.
+There is no other route for a worker. An administrator removes any worker with
+`DELETE /api/workers/{workerId}`.
 
 The operation checks a completed original receipt before inspecting a current
 registration. A valid original receipt returns the original worker ID, token,
@@ -68,9 +62,8 @@ credentials, worker ID and token, polls no new work, and never renews the
 budget. Persistent failure remains visible. If the worker already failed,
 that original failure retains precedence.
 
-Automatic retries require both the negotiated fence and a transport supporting
-bounded I/O. Without bounded transport, make one fenced call and report that
-retry is unavailable. Without negotiated fencing, preserve one legacy DELETE.
+Automatic retries require a transport supporting bounded I/O. Without it, make
+one call and report that retry is unavailable.
 Authorization, protocol, unknown-token, expired-receipt and lost-authority
 errors are terminal. A generic 404 is never success.
 
