@@ -145,7 +145,6 @@ mod constant_time;
 mod deployments;
 mod priority_fairness;
 mod response_compression;
-mod route_fallback;
 mod redrive;
 mod redrive_plan;
 mod replay_clock;

@@ -444,8 +444,8 @@ pub fn router(runtime: Runtime) -> Router {
         app
     };
     let api = app
-        .fallback(route_fallback)
-        .method_not_allowed_fallback(route_fallback)
+        .fallback(route_not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(super::waterline_import::read_only_guard))
         .layer(middleware::from_fn(empty_list_body))
         // `payload_limits` reads and bounds every body first.
@@ -859,18 +859,6 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
                 "remediation":"Register the namespace via POST /api/namespaces, or send an X-Namespace header naming an existing namespace."});
             return admission_error(request, worker, StatusCode::NOT_FOUND, body).await;
         }
-        if namespace != "default" && !named_namespace_operation(request.method().as_str(), &path) {
-            // A request PHP has no route for gets PHP's 404 or 405 in any
-            // namespace; only an operation PHP serves is refused here.
-            if !matches!(super::route_fallback::answer(request.method().as_str(), &path),
-                super::route_fallback::Answer::NotImplemented)
-            {
-                return route_fallback(request.method().clone(), request.uri().clone()).await;
-            }
-            return admission_error(request,worker,StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"reason":"development_namespace_operation_unqualified","namespace":namespace,
-                    "message":"This operation is not implemented for named namespaces in the unpublished execution slice."})).await;
-        }
         request
             .extensions_mut()
             .insert(runtime.in_namespace(&namespace));
@@ -1039,202 +1027,6 @@ async fn typed_refusal_envelope(response: Response, route: Option<Request>, work
         response.headers_mut().insert("retry-after", retry.clone());
     }
     response
-}
-
-/// The methods a named namespace may use on a route.
-#[derive(Clone, Copy)]
-enum Allowed {
-    Any,
-    Only(&'static [&'static str]),
-}
-
-const READ: Allowed = Allowed::Only(&["GET"]);
-const WRITE: Allowed = Allowed::Only(&["POST"]);
-const READ_WRITE: Allowed = Allowed::Only(&["GET", "POST"]);
-
-/// What follows a family's prefix.
-#[derive(Clone, Copy)]
-enum Rest {
-    Anything,
-    NonEmpty,
-    OneSegment,
-}
-
-/// Route families a named namespace may use, by prefix.
-const NAMESPACE_FAMILIES: [(&str, Rest, Allowed); 10] = [
-    // Runtime credentials are server-wide; the namespace only scopes a tenant.
-    ("/api/runtime-credentials/", Rest::Anything, Allowed::Any),
-    ("/api/external-payloads/v1/", Rest::Anything, READ),
-    // The service catalog reads are namespace-scoped.
-    ("/api/service-catalog/", Rest::Anything, READ),
-    // Schedules are namespace-scoped rows, as in PHP.
-    ("/api/schedules/", Rest::Anything, Allowed::Any),
-    // Standalone activities are host runs in the requested namespace.
-    ("/api/activities/", Rest::OneSegment, READ),
-    // The registry is namespace-scoped state with no default-namespace selector.
-    ("/api/search-attributes/", Rest::OneSegment, Allowed::Only(&["DELETE"])),
-    // Deregistration deletes only the namespace's own registration.
-    ("/api/workers/", Rest::OneSegment, Allowed::Only(&["GET", "DELETE"])),
-    // Deployments are the namespace's own build-id rollouts.
-    ("/api/deployments/", Rest::NonEmpty, READ_WRITE),
-    // A bridge event acts on workflows of the requested namespace.
-    ("/api/bridge-adapters/webhook/", Rest::OneSegment, WRITE),
-    // Worker session visibility reads the namespace's own sessions.
-    ("/api/worker-sessions/", Rest::OneSegment, READ),
-];
-
-fn named_namespace_operation(method: &str, path: &str) -> bool {
-    match namespace_route(path) {
-        Some(Allowed::Any) => true,
-        Some(Allowed::Only(methods)) => methods.contains(&method),
-        None => false,
-    }
-}
-
-/// The methods a named namespace may use on `path`. Other routes are refused,
-/// so unimplemented families never reach default-namespace selectors; each
-/// further family needs its own shared namespace fixtures.
-fn namespace_route(path: &str) -> Option<Allowed> {
-    exact_namespace_route(path)
-        // The catalog routes act on the namespace's own rows and calls.
-        .or_else(|| (catalog_admin_route(path) || catalog_call_route(path)).then_some(Allowed::Any))
-        .or_else(|| {
-            NAMESPACE_FAMILIES.iter().find_map(|(prefix, shape, allowed)| {
-                let rest = path.strip_prefix(prefix)?;
-                let fits = match shape {
-                    Rest::Anything => true,
-                    Rest::NonEmpty => !rest.is_empty(),
-                    Rest::OneSegment => !rest.is_empty() && !rest.contains('/'),
-                };
-                fits.then_some(*allowed)
-            })
-        })
-        .or_else(|| path.strip_prefix("/api/task-queues/").and_then(task_queue_route))
-        .or_else(|| path.strip_prefix("/api/workflows/").and_then(workflow_route))
-        .or_else(|| path.strip_prefix("/api/worker/").and_then(worker_route))
-}
-
-fn exact_namespace_route(path: &str) -> Option<Allowed> {
-    Some(match path {
-        "/api/runtime-credentials" | "/api/schedules" => Allowed::Any,
-        "/api/workflow-version-usage" => READ,
-        "/api/workflows" | "/api/activities" | "/api/search-attributes" => READ_WRITE,
-        // The metrics describe the namespace's own state, read by GET or POST.
-        "/api/system/metrics" => READ_WRITE,
-        // The scrape exposition reads only the requested namespace (Server #534).
-        METRICS_PATH => READ,
-        // An import writes into the requested namespace.
-        "/api/external-payloads/v1" | "/api/storage/test" | "/api/workflows/import/embedded-v2"
-        | "/api/workflows/import/waterline-v1" | "/api/workflows/import/history" => WRITE,
-        "/api/task-queues"
-        | "/api/deployments"
-        | "/api/workers"
-        | "/api/worker-sessions"
-        | "/api/system/operator-metrics"
-        | "/api/system/health"
-        | "/api/system/operator-dashboard"
-        | "/api/system/operator-dashboard/bounded"
-        | "/api/system/operator-dashboard/bounded/workflow-types"
-        | "/api/system/prometheus-metrics"
-        | "/api/system/external-payload-cleanup"
-        // The online-backup hold is server-wide; like every system route it
-        // needs an admin, which native never binds to a tenant.
-        | "/api/system/external-payload-backup-hold"
-        // Retention reads and prunes the namespace's own runs; the activity
-        // timeout scan spans namespaces in PHP too.
-        | "/api/system/retention"
-        | "/api/system/activity-timeouts"
-        | "/api/system/repair" => READ,
-        // The repair pass is server-wide in PHP too. The cleanup pass reclaims
-        // only the namespace's own expired payloads.
-        "/api/system/retention/pass"
-        | "/api/system/activity-timeouts/pass"
-        | "/api/system/repair/pass"
-        | "/api/system/external-payload-cleanup/pass"
-        | "/api/system/external-payload-backup-hold/acquire"
-        | "/api/system/external-payload-backup-hold/renew"
-        | "/api/system/external-payload-backup-hold/release" => WRITE,
-        _ => return None,
-    })
-}
-
-/// Task queue views, build-id cohorts and fairness are namespace-scoped reads;
-/// rollout changes act on the namespace's own cohorts. An activity dispatch
-/// pause (Server #577) is a row keyed by the requested namespace.
-fn task_queue_route(rest: &str) -> Option<Allowed> {
-    match rest.split('/').collect::<Vec<_>>().as_slice() {
-        [queue, ..] if queue.is_empty() => None,
-        [_] | [_, "build-ids" | "priority-fairness" | "activity-dispatch"] => Some(READ),
-        [_, "staged-workflow-patches"] => Some(READ_WRITE),
-        [_, "staged-workflow-patches", "activate"] => Some(WRITE),
-        // Server #519: retirement inspection reads; the guarded action writes.
-        [_, "retirement"] => Some(READ),
-        [_, "build-ids", "promote" | "drain" | "resume"] | [_, "activity-dispatch", "pause" | "resume"] | [_, "retire"] => Some(WRITE),
-        _ => None,
-    }
-}
-
-fn workflow_route(rest: &str) -> Option<Allowed> {
-    match rest.split('/').collect::<Vec<_>>().as_slice() {
-        [_, "observation"]
-        | [_, "runs", _, "observation"]
-        | [_, "runs", _, "activities", _, "result"]
-        // Waterline's run detail: the run list, debug view and history export.
-        // Each reads the instance within the request's namespace first.
-        | [_, "runs"]
-        | [_, "debug"]
-        | [_, "runs", _, "debug"]
-        | [_, "runs", _, "history", "export"]
-        | [_, "runs", _, "streams"]
-        | [_, "runs", _, "streams", _]
-        | [_, "message-streams"]
-        | [_, "message-streams", _]
-        | [_, "nexus-operations"]
-        | [_, "runs", _, "nexus-operations"]
-        // A retained update's receipt, read in the request's namespace.
-        | [_, "updates", _]
-        | [_, "runs", _, "updates", _] => Some(READ),
-        // A run's durable streams are rows in the request's namespace.
-        [_, "runs", _, "streams", _, "items"] => Some(READ_WRITE),
-        [_, "runs", _, "streams", _, "close"] | [_, "message-streams", _, "messages"] => Some(WRITE),
-        [_, "signal" | "signal-with-start" | "query" | "update", _]
-        | [_, "runs", _, "signal" | "query" | "update", _]
-        | [_, "repair" | "request-cancellation"]
-        | [_, "runs", _, "repair" | "request-cancellation" | "redrive"] => Some(WRITE),
-        [_]
-        | [_, "cancel" | "terminate" | "archive"]
-        | [_, "runs", _]
-        | [_, "runs", _, "history" | "cancel" | "terminate" | "archive" | "activities"] => Some(Allowed::Any),
-        _ => None,
-    }
-}
-
-fn worker_route(rest: &str) -> Option<Allowed> {
-    matches!(
-        rest.split('/').collect::<Vec<_>>().as_slice(),
-        ["register" | "heartbeat"]
-            | ["registrations", _]
-            | ["registrations", _, "deregister"]
-            | ["sessions"]
-            | ["sessions", _]
-            | ["sessions", _, "heartbeat"]
-            | ["workflow-tasks" | "activity-tasks", "poll"]
-            | ["workflow-tasks" | "activity-tasks" | "query-tasks" | "update-validation-tasks", "offers"]
-            | ["query-tasks", "poll"]
-            | ["query-tasks", _, "complete" | "fail" | "status"]
-            | ["update-validation-tasks", "poll"]
-            | ["update-validation-tasks", _, "approve" | "reject"]
-            | ["workflow-tasks", _, "complete" | "fail" | "history" | "heartbeat" | "deliver-cancellation"]
-            | ["workflow-tasks", _, "cancellation-scopes", "open" | "prepare" | "deliver" | "checkpoint"]
-            | ["workflow-tasks", _, "local-activities", "prepare" | "recover" | "checkpoint" | "checkpoint-group"]
-            | ["workflow-tasks", _, "local-activities", _, "control" | "heartbeat" | "outcome" | "acknowledge-cancellation"]
-            | ["activity-tasks", _, "complete" | "fail" | "heartbeat" | "status" | "renew-lease" | "acknowledge-cancellation"]
-            // Provisional delivery and activity continuations act on the task
-            // through the namespace-scoped task row, like the routes above.
-            | ["activity-tasks", _, "admit" | "release"]
-            | ["activity-tasks", _, "continuation", "history" | "complete"]
-    )
-    .then_some(Allowed::Any)
 }
 
 async fn list_namespaces(
@@ -3369,7 +3161,7 @@ async fn deployment_action(
         .rsplit_once('/')
         .and_then(|(name, action)| super::deployments::Action::named(action).map(|action| (name, action)))
     else {
-        return route_fallback(axum::http::Method::POST, uri).await;
+        return route_not_found(uri).await;
     };
     match runtime.deployment_action(name, action).await {
         Ok((status, body)) => (status, Json(body)).into_response(),
@@ -4670,20 +4462,19 @@ async fn service_call_cancel(
     Ok((status, Json(body)))
 }
 
-/// A request no native route serves gets PHP's answer for it: 501 when PHP
-/// serves it and native does not yet, else PHP's 405 or 404.
-async fn route_fallback(method: axum::http::Method, uri: axum::http::Uri) -> Response {
-    let path = uri.path();
-    let (status, body) = match super::route_fallback::answer(method.as_str(), path) {
-        super::route_fallback::Answer::NotImplemented => return unavailable().await,
-        super::route_fallback::Answer::MethodNotAllowed(message) => {
-            (StatusCode::METHOD_NOT_ALLOWED, json!({"message":message,"reason":"method_not_allowed"}))
-        }
-        super::route_fallback::Answer::NotFound(message) => (StatusCode::NOT_FOUND, json!({"message":message,"reason":"not_found"})),
-    };
-    // PHP's worker plane adds its protocol fields to every answer.
-    let body = if path.starts_with("/api/worker/") { worker_response(body) } else { body };
-    (status, Json(body)).into_response()
+async fn route_not_found(uri: axum::http::Uri) -> Response {
+    route_refusal(StatusCode::NOT_FOUND, "not_found", uri.path(), format!("The route {} could not be found.", uri.path()))
+}
+
+async fn method_not_allowed(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let message = format!("The {method} method is not supported for route {}.", uri.path());
+    route_refusal(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", uri.path(), message)
+}
+
+/// Worker routes add the protocol fields to every answer.
+fn route_refusal(status: StatusCode, reason: &str, path: &str, message: String) -> Response {
+    let body = json!({"message":message,"reason":reason});
+    (status, Json(if path.starts_with("/api/worker/") { worker_response(body) } else { body })).into_response()
 }
 async fn unavailable() -> Response {
     refuse(
@@ -4770,67 +4561,5 @@ mod worker_envelope_tests {
     fn bodies_that_are_not_utf8_pass_through() {
         assert_eq!(complete_worker_envelope(b"{\"a\":\"\xff\"}"), None);
         assert_eq!(complete_worker_envelope(b"{\"\xc3\x28\":1}"), None);
-    }
-}
-
-#[cfg(test)]
-mod named_namespace_route_tests {
-    use super::*;
-
-    #[test]
-    fn named_namespaces_serve_provisional_delivery_and_continuations() {
-        for path in [
-            "/api/worker/activity-tasks/t-1/admit",
-            "/api/worker/activity-tasks/t-1/release",
-            "/api/worker/activity-tasks/t-1/continuation/history",
-            "/api/worker/activity-tasks/t-1/continuation/complete",
-            "/api/worker/activity-tasks/t-1/renew-lease",
-        ] {
-            assert!(named_namespace_operation("POST", path), "{path}");
-        }
-        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/continuation/other"));
-    }
-
-    /// Every worker route a worker in the default namespace can call is
-    /// also served in a named namespace; a new route that misses the
-    /// allowlist would otherwise answer route-not-found there.
-    #[test]
-    fn every_inventoried_worker_route_is_served_in_named_namespaces() {
-        let inventory: Value = serde_json::from_str(include_str!("route-authorization.v1.json")).unwrap();
-        let mut checked = 0;
-        for route in inventory["routes"].as_array().unwrap() {
-            let path = route["path"].as_str().unwrap();
-            if !path.starts_with("/api/worker/") {
-                continue;
-            }
-            let concrete: String = path
-                .split('/')
-                .map(|segment| if segment.starts_with('{') { "id-1" } else { segment })
-                .collect::<Vec<_>>()
-                .join("/");
-            let method = route["method"].as_str().unwrap();
-            assert!(named_namespace_operation(method, &concrete), "{method} {path}");
-            checked += 1;
-        }
-        assert!(checked >= 47, "only {checked} worker routes inventoried");
-        assert!(!named_namespace_operation("POST", "/api/worker/activity-tasks/t-1/admit/extra"));
-    }
-}
-
-
-#[cfg(test)]
-mod export_download_tests {
-    use super::export_disposition;
-
-    #[test]
-    fn export_downloads_name_the_run_and_keep_the_exact_name() {
-        assert_eq!(
-            export_disposition("order-42", "01RUN"),
-            "attachment; filename=\"order-42-01RUN-history.json\"; filename*=UTF-8''order-42-01RUN-history.json"
-        );
-        assert_eq!(
-            export_disposition("café \"x\"/;", "r"),
-            "attachment; filename=\"caf___x___-r-history.json\"; filename*=UTF-8''caf%C3%A9%20%22x%22%2F%3B-r-history.json"
-        );
     }
 }

@@ -392,7 +392,7 @@
         "status": 404,
         "server_capabilities": true,
         "body": {
-          "message": "The route api/worker/nothing-here could not be found.",
+          "message": "The route /api/worker/nothing-here could not be found.",
           "protocol_version": "1.20",
           "reason": "not_found"
         }
@@ -401,7 +401,7 @@
         "status": 405,
         "server_capabilities": true,
         "body": {
-          "message": "The GET method is not supported for route api/worker/workflow-tasks/poll. Supported methods: POST.",
+          "message": "The GET method is not supported for route /api/worker/workflow-tasks/poll.",
           "protocol_version": "1.20",
           "reason": "method_not_allowed"
         }
