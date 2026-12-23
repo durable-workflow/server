@@ -295,8 +295,7 @@ async fn run_observation_conditions_missing_projection_is_not_recreated() {
     signal(&app, "default", &run).await;
     assert!(stored(&database).await.is_empty());
     let missing = read(&app, "default", &run, "observation").await;
-    assert_eq!(missing["summary_state"], "unavailable");
-    assert!(missing["liveness_state"].is_null());
+    assert_eq!(missing["liveness_state"], "workflow_task_ready", "{missing}");
     let task = claim(&app, "default").await;
     assert_eq!(
         finish(&app, "default", &task, open("next")).await.0,
@@ -399,7 +398,7 @@ async fn run_observation_conditions_cancellation_closes_the_persisted_wait() {
 }
 
 #[tokio::test]
-async fn run_observation_conditions_summary_does_not_trust_inconsistent_projection() {
+async fn run_observation_conditions_summary_shows_the_stored_wait() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -420,8 +419,7 @@ async fn run_observation_conditions_summary_does_not_trust_inconsistent_projecti
     signal(&app, "default", &run).await;
     for _ in 0..2 {
         let observation = read(&app, "default", &run, "observation").await;
-        assert_eq!(observation["summary_state"], "unavailable");
-        assert!(observation["liveness_state"].is_null());
+        assert_eq!(observation["liveness_state"], "waiting_for_condition", "{observation}");
     }
     assert_eq!(stored(&database).await.len(), 1);
     runtime.close().await;

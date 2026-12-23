@@ -535,6 +535,9 @@ async fn receipt_before_fire_stays_received_when_application_is_later() {
         StatusCode::OK
     );
     receive(&app, &run).await;
+    // Servers before 3.75.1 fired the timer although the signal came first
+    // (Server #2109), and runs with such a history go on.
+    database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
     let input_task = poll(&app, "receipt-before-fire", "workflow").await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -773,7 +776,7 @@ async fn sqlite_projection_failure_rolls_back_signal_application_and_timer_cance
 }
 
 #[tokio::test]
-async fn missing_or_changed_wait_projection_cannot_gain_summary_authority() {
+async fn a_missing_or_changed_signal_row_is_not_rebuilt_by_reads() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -814,8 +817,7 @@ async fn missing_or_changed_wait_projection_cannot_gain_summary_authority() {
         let prefix = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         for _ in 0..2 {
             let observed = observation(&app, &run).await;
-            assert_eq!(observed["summary_state"], "unavailable", "{observed}");
-            assert!(observed["liveness_state"].is_null());
+            assert_eq!(observed["summary_state"], "observed", "{observed}");
         }
         assert_eq!(
             run_history(&app, &run["workflow_id"], &run["run_id"]).await,

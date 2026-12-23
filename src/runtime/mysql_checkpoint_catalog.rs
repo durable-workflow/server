@@ -24,7 +24,8 @@ type View = (String, String, String, String, i64);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct CheckpointCode {
-    pub(super) triggers: usize,
+    /// One bit for each of [`definitions`] that is installed.
+    triggers: u32,
     /// The catalog function with the current body.
     pub(super) routine: bool,
     /// The catalog function with the schema MySQL 21-22 / MariaDB 20-21 body.
@@ -34,7 +35,14 @@ pub(super) struct CheckpointCode {
 
 impl CheckpointCode {
     pub(super) fn complete(self) -> bool {
-        self.routine && self.view && self.triggers == definitions().len()
+        self.routine && self.view && self.triggers == all_triggers()
+    }
+
+    /// Whether a Server can run on this database: with the whole code, or
+    /// without a part that its database user may not create (Server #2105).
+    /// A view without its function is broken, and breaks a dump as well.
+    pub(super) fn usable(self) -> bool {
+        !self.predecessor_routine && (!self.view || self.routine)
     }
 
     pub(super) fn empty(self) -> bool {
@@ -45,7 +53,7 @@ impl CheckpointCode {
     /// still need its current body: a schema MySQL 21-22 / MariaDB 20-21 database,
     /// or one whose replacement stopped after dropping the predecessor.
     pub(super) fn awaiting_routine(self) -> bool {
-        self.view && self.triggers == definitions().len()
+        self.view && self.triggers == all_triggers()
     }
 
     pub(super) fn missing_ddl(self) -> Vec<String> {
@@ -71,7 +79,8 @@ fn missing_ddl(code: CheckpointCode, body: &str) -> Vec<String> {
     if !code.view {
         statements.push(VIEW_SQL.to_owned());
     }
-    statements.extend(definitions()[code.triggers..].iter().map(|trigger| trigger.statement()));
+    statements.extend(definitions().iter().enumerate()
+        .filter(|(index, _)| code.triggers & (1 << index) == 0).map(|(_, trigger)| trigger.statement()));
     statements
 }
 
@@ -164,10 +173,10 @@ pub(super) fn interrupted_repair_ddl(installed: &[String]) -> Vec<String> {
     statements
 }
 
-/// Every trigger installed in this database, by name.
+/// Every trigger of this database whose definition the user may see, by name.
 pub(super) async fn installed_triggers(connection: &mut MySqlConnection) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() AND ACTION_STATEMENT IS NOT NULL
          ORDER BY TRIGGER_NAME LIMIT 64")
         .fetch_all(connection).await?)
 }
@@ -185,7 +194,7 @@ pub(super) async fn repair_state_valid(connection: &mut MySqlConnection, shadows
     type Row = (String, String, String, String, String, i64, String, i64);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORIENTATION,
-         CAST(ACTION_ORDER AS SIGNED),ACTION_STATEMENT,CAST(BINARY DEFINER=BINARY CURRENT_USER() AS SIGNED)
+         CAST(ACTION_ORDER AS SIGNED),COALESCE(ACTION_STATEMENT,''),COALESCE(CAST(BINARY DEFINER=BINARY CURRENT_USER() AS SIGNED),0)
          FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 64")
         .fetch_all(&mut *connection).await?;
     let mut matched = 0;
@@ -315,14 +324,20 @@ fn matches_view((security, option, updatable, hash, owner): &View) -> bool {
         && *hash == digest(VIEW_DEFINITION) && *owner == 1
 }
 
-fn matches_triggers(rows: &[Trigger]) -> bool {
-    let Some(prefix) = definitions().get(..rows.len()) else { return false; };
-    rows.iter().all(|(name, table, event, timing, orientation, order, hash, owner)| {
-        prefix.iter().any(|expected| {
+fn all_triggers() -> u32 {
+    (1 << definitions().len()) - 1
+}
+
+/// The bits of the installed triggers, if each is exactly one of the
+/// [`definitions`]. A trigger name exists once in a database.
+fn matches_triggers(rows: &[Trigger]) -> Option<u32> {
+    rows.iter().try_fold(0, |found, (name, table, event, timing, orientation, order, hash, owner)| {
+        let index = definitions().iter().position(|expected| {
             name == &expected.name && table == expected.table && event == expected.event
                 && timing == "AFTER" && orientation == "ROW" && *order == 1
                 && hash == &expected.hash && *owner == 1
-        })
+        })?;
+        Some(found | 1 << index)
     })
 }
 
@@ -347,10 +362,12 @@ pub(super) async fn direct(
     // the rows TRIGGER_SCHEMA=DATABASE() did. MariaDB looks up only
     // EVENT_OBJECT_SCHEMA; filtering on TRIGGER_SCHEMA read every database's
     // tables and waited behind other databases' DDL (Server #1204).
+    // Without the TRIGGER right, MySQL lists no trigger, and MariaDB lists it
+    // with neither body nor definer: a mismatch here, which the view settles.
     let triggers: Vec<Trigger> = sqlx::query_as(
         "SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORIENTATION,
-         CAST(ACTION_ORDER AS SIGNED), SHA2(TRIM(TRAILING ';' FROM TRIM(ACTION_STATEMENT)),256),
-         CAST(BINARY DEFINER=BINARY COALESCE(?,CURRENT_USER()) AS SIGNED)
+         CAST(ACTION_ORDER AS SIGNED), COALESCE(SHA2(TRIM(TRAILING ';' FROM TRIM(ACTION_STATEMENT)),256),''),
+         COALESCE(CAST(BINARY DEFINER=BINARY COALESCE(?,CURRENT_USER()) AS SIGNED),0)
          FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 28")
         .bind(observer_definer)
         .fetch_all(&mut *connection).await?;
@@ -388,25 +405,24 @@ pub(super) async fn direct(
             return Err(mismatch());
         }
     }
-    if !matches_triggers(&triggers) || (!triggers.is_empty() && !view_present) {
+    let Some(triggers) = matches_triggers(&triggers) else { return Err(mismatch()) };
+    if triggers != 0 && !view_present {
         return Err(mismatch());
     }
-    Ok(CheckpointCode { triggers: triggers.len(), routine, predecessor_routine, view: view_present })
+    Ok(CheckpointCode { triggers, routine, predecessor_routine, view: view_present })
 }
 
 /// MySQL hides trigger definitions from SELECT-only accounts. This fixed
 /// definer query returns only catalog metadata and definition digests.
-pub(super) async fn read_only(connection: &mut MySqlConnection) -> Result<()> {
+pub(super) async fn read_only(connection: &mut MySqlConnection) -> Result<CheckpointCode> {
     let json: String = sqlx::query_scalar("SELECT catalog FROM dw_child_summary_catalog")
         .fetch_one(connection).await?;
     let catalog: ReadOnlyCatalog = serde_json::from_str(&json)?;
-    if catalog.routines != 1 || catalog.events != 0 || catalog.triggers.len() != definitions().len()
-        || !matches_routine(&catalog.routine) || !matches_view(&catalog.view)
-        || !matches_triggers(&catalog.triggers)
-    {
+    let triggers = matches_triggers(&catalog.triggers);
+    if catalog.routines != 1 || catalog.events != 0 || !matches_routine(&catalog.routine) || !matches_view(&catalog.view) {
         return Err(mismatch());
     }
-    Ok(())
+    Ok(CheckpointCode { triggers: triggers.ok_or_else(mismatch)?, routine: true, predecessor_routine: false, view: true })
 }
 
 #[cfg(test)]

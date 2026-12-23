@@ -66,6 +66,40 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.23.0 / Server 3.75.1 (native)
+
+Chart 6.23.0 selects [native Server 3.75.1](../../../../docs/releases/3.75.1.md).
+It uses the same database schema as 3.75.0, so an upgrade from chart 6.22.0
+needs no schema step, and the chart's values are unchanged.
+
+- **Signals and updates before a time limit now count,** even when no worker runs
+  at that time (#2109). Without a worker, such a wait stays open past its time
+  limit and ends when a worker is back.
+- **After you roll back a deploy, repair the runs that it blocked.** They don't
+  go on by themselves.
+- **MySQL and MariaDB with binary logging:** the Server starts without extra
+  database rights (#2105). If a script expects `schema-bootstrap` to fail there,
+  look for `"child_summary_triggers":"missing"` in its output instead.
+
+### Chart 6.22.0 / Server 3.75.0 (native)
+
+Chart 6.22.0 selects [native Server 3.75.0](../../../../docs/releases/3.75.0.md).
+It uses the same database schema as 3.74.0, so an upgrade from chart 6.21.0
+needs no schema step, and the chart's values are unchanged. Read the start of
+the release notes before you upgrade.
+
+- **Check workers that use a fixed `worker_id`,** Go workers first. An activity
+  that a crash interrupts now waits for its lease, up to 5 minutes by default,
+  and then follows its retry policy. Without a retry policy it fails (#2033).
+- **Cancelled runs:** many that got stuck or closed without their cleanup now
+  clean up. Upgrade before the cleanup time of a stuck run is over. The release
+  notes list the SDK versions to use and the cases that are still open.
+- A run no longer waits forever because an update was waiting (#2063). Runs that
+  stopped this way continue by themselves.
+- Go workflows with a local activity finish again (#2096).
+- More blocked runs can be repaired (#2057, #2060). After a deploy that you
+  rolled back, repair the runs it blocked before their time limits are over.
+
 ### Chart 6.21.0 / Server 3.74.0 (native)
 
 Chart 6.21.0 selects [native Server 3.74.0](../../../../docs/releases/3.74.0.md).
@@ -867,7 +901,7 @@ To return to the earlier Server after the schema changes, restore its
 pre-upgrade database backup before starting it.
 
 For a new native install using a binlogged MySQL or MariaDB instance, follow
-the [database preparation procedure](../README.md#prepare-mysql-or-mariadb-with-binary-logging).
+the [database preparation procedure](../README.md#mysql-or-mariadb-with-binary-logging).
 
 ### Chart 5.3.0 / Server 3.17.1 (native)
 

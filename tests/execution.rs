@@ -440,6 +440,8 @@ mod run_observation_updates;
 #[path = "execution/waiting_history.rs"]
 mod waiting_history;
 
+#[path = "execution/inputs_in_time.rs"]
+mod inputs_in_time;
 #[path = "execution/task_retry.rs"]
 mod task_retry;
 
@@ -603,6 +605,8 @@ mod update_deadlocks;
 mod same_run_workflow_claims;
 #[path = "execution/condition_update_signals.rs"]
 mod condition_update_signals;
+#[path = "execution/open_run_summaries.rs"]
+mod open_run_summaries;
 
 /// The Server's wall-clock windows that a test can outlast on a slow runner,
 /// with the value this binary opens its runtimes with. A registration counts

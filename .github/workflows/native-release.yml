@@ -204,6 +204,12 @@ jobs:
         if: always()
         run: |
           docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-waterline" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" || true
+          for version in mysql-8-4 postgres-18 postgres-17; do
+            first="$RESOURCE_SCOPE-first-$version"
+            docker rm -f -v "$first-server" "$first-${version%%-*}" || true
+            docker volume rm "$first-${version%%-*}" || true
+            docker network rm "$first" || true
+          done
           docker network rm "$RESOURCE_SCOPE" || true
 
       - name: Keep the linux/amd64 smoke receipt
@@ -297,6 +303,12 @@ jobs:
         if: always()
         run: |
           docker rm -f "$RESOURCE_SCOPE-native-sqlite" "$RESOURCE_SCOPE-native-waterline" "$RESOURCE_SCOPE-native-pgsql" "$RESOURCE_SCOPE-native-mysql" "$RESOURCE_SCOPE-postgres" "$RESOURCE_SCOPE-mysql" || true
+          for version in mysql-8-4 postgres-18 postgres-17; do
+            first="$RESOURCE_SCOPE-first-$version"
+            docker rm -f -v "$first-server" "$first-${version%%-*}" || true
+            docker volume rm "$first-${version%%-*}" || true
+            docker network rm "$first" || true
+          done
           docker network rm "$RESOURCE_SCOPE" || true
 
       - name: Keep the linux/arm64 smoke receipt

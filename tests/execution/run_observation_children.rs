@@ -179,7 +179,7 @@ async fn run_observation_children_missing_wait_is_not_repaired_by_reads_or_resol
         StatusCode::OK
     );
     let after = observe(&app, &run).await;
-    assert_eq!(after["summary_state"], "unavailable", "{after}");
+    assert_eq!(after["liveness_state"], "workflow_task_ready", "{after}");
     assert_eq!(after["current_waits"]["returned_count"], 0);
     let resumed = poll(&app, "parent-observer", "workflow").await;
     assert_eq!(
@@ -287,11 +287,8 @@ async fn run_observation_children_sequential_outcomes_keep_published_precedence(
         assert_eq!(second["summary_state"], "observed", "{second}");
         assert_eq!(
             second["liveness_state"],
-            if cancelled {
-                "repair_needed"
-            } else {
-                "waiting_for_child"
-            }
+            "waiting_for_child",
+            "the parent goes on after its first child, cancelled or not"
         );
         assert_eq!(second["current_waits"]["returned_count"], 1);
         assert_ne!(
@@ -318,7 +315,7 @@ async fn run_observation_children_sequential_outcomes_keep_published_precedence(
 }
 
 #[tokio::test]
-async fn run_observation_children_mismatched_projection_loses_summary_without_affecting_resume() {
+async fn run_observation_children_changed_wait_row_does_not_affect_resume() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -341,7 +338,7 @@ async fn run_observation_children_mismatched_projection_loses_summary_without_af
         finish_task(&app, &child, completed()).await.0,
         StatusCode::OK
     );
-    assert_eq!(observe(&app, &run).await["summary_state"], "unavailable");
+    assert_eq!(observe(&app, &run).await["liveness_state"], "workflow_task_ready");
     assert_eq!(
         poll(&app, "parent-observer", "workflow").await["run_id"],
         run["run_id"]

@@ -208,9 +208,10 @@ where
         let task = match (recovered_turn, &summary) {
             (Some(task), _) => Some(task),
             (None, Some(summary)) if liveness.as_deref() == Some("repair_needed") => Self::recover_task(&mut tx, &run, summary).await?,
-            // Without a summary, or with one that sees nothing wrong, the
-            // run's own tasks and history decide (Server #2063).
-            (None, _) => match Self::recover_lost_wake(&mut tx, &run, summary.is_none()).await? {
+            // Where the summary sees nothing wrong, the run's own tasks and
+            // history decide (Server #2063). A cancelled run whose steps have
+            // all stopped gets its turn even without an outcome.
+            (None, _) => match Self::recover_lost_wake(&mut tx, &run, liveness.as_deref().is_none_or(|state| state == "waiting_for_cancellation")).await? {
                 Some(task_id) => Some(Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?),
                 None => None,
             },
@@ -767,6 +768,23 @@ where
         Self::query("UPDATE workflow_tasks SET last_dispatch_attempt_at=$1,last_dispatched_at=$2,last_dispatch_error=NULL,repair_available_at=NULL WHERE id=$3 AND status='ready'")
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&task_id).execute(&mut **tx).await?;
         Ok(response)
+    }
+
+    /// Server #2109: a blocked run's time limit passed while an input that
+    /// arrived in time still waits. The blocked task gets one more turn, as
+    /// the timer's own task used to give the run.
+    pub(super) async fn offer_blocked_task(tx: &mut Transaction<'_, DB>, run_id: &str, task: &DB::Row) -> Result<()> {
+        let run = Self::query("SELECT id,namespace FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        let kept = Self::retire_other_blocked_tasks(tx, &run, task).await?;
+        let task = kept.as_ref().unwrap_or(task);
+        let mut payload = DB::document_row(task, "payload")?;
+        payload.as_object_mut().ok_or_else(|| refuse(StatusCode::CONFLICT, "invalid_workflow_task_payload"))?
+            .retain(|key, _| !key.starts_with("replay_blocked"));
+        let at = now();
+        Self::query("UPDATE workflow_tasks SET status='ready',payload=$1,leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_available_at=NULL,last_error=NULL,updated_at=$2,ready_origin_at=$3 WHERE id=$4")
+            .bind(DB::document(&payload)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::string(task, "id")?).execute(&mut **tx).await?;
+        tx.summary_changed(run_id);
+        Ok(())
     }
 
     /// Leaves one blocked task to repair, because a run has one open task that

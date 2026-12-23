@@ -63,11 +63,12 @@ cell on a host shared with other work, so absolute times are approximate:
 
 ## What lengthens lock hold time
 
-- **Summary projection at commit.** `Transaction::commit` reorders open waits
-  and re-projects the run summary for each touched run (`transaction.rs`).
-  `summary_history` pages through the run's entire history to do so
-  (`terminal_summary.rs`). Every heartbeat and claim therefore costs time
-  proportional to history length while holding the lock.
+- **Summary projection at commit.** `Transaction::commit` writes the run summary
+  of each touched run. For an open run that takes one read of its tasks and one
+  of its wait rows (`open_run_summary.rs`), so it grows with the number of steps
+  that the run has ever waited for. The history's size comes from a cached count
+  once the run has 32 events; then only new events are read. The positions of the
+  waits are worked out again only when a wait opened or an activity started.
 - **Codec work inside transactions.** Five paths run Avro work on the blocking
   pool while the transaction is open: the rejected-signal command, signal
   arguments applied by a resumed workflow task, cooperative cancellation
@@ -120,8 +121,7 @@ These are correct only because of the global lock today:
 ## Order of work
 
 1. Shorten hold times without changing locking. Move codec work out of
-   transactions, and bound or make incremental the commit-time summary
-   projection, with the existing projection corpus as its control.
+   transactions. (The commit-time summary no longer reads the whole history.)
 2. Add compare-and-set guards to task and query leasing, split the 50-run
    batches into per-run transactions, and move poll-receipt cleanup to
    maintenance. These remain correct under the global lock.

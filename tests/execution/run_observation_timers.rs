@@ -315,7 +315,7 @@ async fn run_observation_timers_do_not_recreate_a_missing_projection() {
 }
 
 #[tokio::test]
-async fn run_observation_timer_summary_refresh_requires_retained_matching_wait() {
+async fn run_observation_timer_summary_outlives_a_damaged_wait_row() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -377,9 +377,8 @@ async fn run_observation_timer_summary_refresh_requires_retained_matching_wait()
         let before = history(&app, "default", &run).await;
         for _ in 0..2 {
             let unknown = observe(&app, "default", &run).await;
-            assert_eq!(unknown["summary_state"], "unavailable");
-            assert!(unknown["liveness_state"].is_null());
-            assert!(unknown["history_event_count"].is_null());
+            assert_eq!(unknown["liveness_state"], if missing { "workflow_task_ready" } else { "timer_scheduled" }, "{unknown}");
+            assert!(unknown["history_event_count"].is_i64());
         }
         assert_eq!(history(&app, "default", &run).await, before);
     }

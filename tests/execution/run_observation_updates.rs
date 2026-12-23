@@ -167,7 +167,7 @@ async fn run_observation_updates_missing_wait_is_not_rebuilt_by_reads_claim_or_r
         0
     );
     let task = poll(&app, "missing-update-observer", "workflow").await;
-    assert_eq!(observe(&app, &run).await["summary_state"], "unavailable");
+    assert_eq!(observe(&app, &run).await["summary_state"], "observed");
     assert_eq!(
         run_history(&app, &run["workflow_id"], &run["run_id"]).await,
         before
@@ -178,7 +178,7 @@ async fn run_observation_updates_missing_wait_is_not_rebuilt_by_reads_claim_or_r
             .0,
         StatusCode::OK
     );
-    assert_eq!(observe(&app, &run).await["summary_state"], "unavailable");
+    assert_eq!(observe(&app, &run).await["summary_state"], "observed");
     assert_eq!(
         task_retry::rows(
             &database,
@@ -282,7 +282,7 @@ async fn run_observation_updates_validate_retained_command_and_task_identity() {
         assert_eq!(task["workflow_update_id"], accepted.1["update_id"]);
         let observed = observe(&app, &run).await;
         assert_eq!(
-            observed["summary_state"], "unavailable",
+            observed["summary_state"], "observed",
             "{mutation}: {observed}"
         );
         assert_eq!(

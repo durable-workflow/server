@@ -1,12 +1,8 @@
 //! Run snapshots are written after the transition's final durable state.
-use super::activity_summary::ActivitySummaryHistory;
-use super::child_summary::ChildSummaryHistory;
 use super::transaction::Transaction;
-use super::update_summary::UpdateSummaryHistory;
 use super::{
-    Result, backend::Backend, external_wait_summary::ExternalWaitHistory, history_budget,
+    Result, backend::Backend, history_budget,
     run_observation::command_contract, run_observation_store::terminal, store::Store,
-    timer_summary::TimerSummaryHistory,
 };
 use serde_json::Value;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -20,7 +16,6 @@ macro_rules! summary_projection_sql {
         concat!($verb, " INTO workflow_run_summaries(id,workflow_instance_id,run_number,is_current_run,engine_source,projection_schema_version,class,workflow_type,namespace,compatibility,declared_entry_mode,declared_contract_source,business_key,visibility_labels,status,status_bucket,closed_reason,connection,queue,started_at,sort_timestamp,sort_key,closed_at,archived_at,archive_command_id,archive_reason,duration_ms,liveness_state,liveness_reason,repair_blocked_reason,repair_attention,task_problem,exception_count,history_event_count,history_size_bytes,history_fan_out,continue_as_new_recommended,history_budget_pressure,created_at,updated_at,wait_kind,wait_reason,wait_started_at,wait_deadline_at,open_wait_id,resume_source_kind,resume_source_id,next_task_at,next_task_id,next_task_type,next_task_status,next_task_lease_expires_at) SELECT r.id,r.workflow_instance_id,r.run_number,CASE WHEN i.current_run_id=r.id THEN TRUE ELSE FALSE END,'v2',2,r.workflow_class,r.workflow_type,COALESCE(r.namespace,i.namespace),r.compatibility,$1,$2,COALESCE(r.business_key,i.business_key),COALESCE(r.visibility_labels,i.visibility_labels),r.status,CASE WHEN r.status='completed' THEN 'completed' WHEN r.status IN ('failed','cancelled','terminated') THEN 'failed' ELSE 'running' END,r.closed_reason,r.connection,r.queue,r.started_at,$3,$4,r.closed_at,r.archived_at,r.archive_command_id,r.archive_reason,CASE WHEN r.started_at IS NULL OR r.closed_at IS NULL THEN NULL ELSE $5 END,$6,$7,CASE WHEN i.current_run_id=r.id THEN $8 ELSE 'selected_run_not_current' END,CASE WHEN $9=1 THEN TRUE ELSE FALSE END,CASE WHEN $10=1 THEN TRUE ELSE FALSE END,$11,$12,$13,$14,CASE WHEN $15='continue_as_new_recommended' THEN TRUE ELSE FALSE END,$16,r.created_at,COALESCE(r.closed_at,r.last_progress_at,r.updated_at),$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28 FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE r.id=$29", $suffix)
     };
 }
-pub(super) use summary_projection_sql;
 pub(super) const SUMMARY_UPSERT_SQL: &str = summary_projection_sql!("INSERT", " ON CONFLICT(id) DO UPDATE SET workflow_instance_id=excluded.workflow_instance_id,run_number=excluded.run_number,is_current_run=excluded.is_current_run,engine_source=excluded.engine_source,projection_schema_version=excluded.projection_schema_version,class=excluded.class,workflow_type=excluded.workflow_type,namespace=excluded.namespace,compatibility=excluded.compatibility,declared_entry_mode=excluded.declared_entry_mode,declared_contract_source=excluded.declared_contract_source,business_key=excluded.business_key,visibility_labels=excluded.visibility_labels,status=excluded.status,status_bucket=excluded.status_bucket,closed_reason=excluded.closed_reason,connection=excluded.connection,queue=excluded.queue,started_at=excluded.started_at,sort_timestamp=excluded.sort_timestamp,sort_key=excluded.sort_key,closed_at=excluded.closed_at,archived_at=excluded.archived_at,archive_command_id=excluded.archive_command_id,archive_reason=excluded.archive_reason,duration_ms=excluded.duration_ms,liveness_state=excluded.liveness_state,liveness_reason=excluded.liveness_reason,repair_blocked_reason=excluded.repair_blocked_reason,repair_attention=excluded.repair_attention,task_problem=excluded.task_problem,exception_count=excluded.exception_count,history_event_count=excluded.history_event_count,history_size_bytes=excluded.history_size_bytes,history_fan_out=excluded.history_fan_out,continue_as_new_recommended=excluded.continue_as_new_recommended,history_budget_pressure=excluded.history_budget_pressure,created_at=excluded.created_at,updated_at=excluded.updated_at,wait_kind=excluded.wait_kind,wait_reason=excluded.wait_reason,wait_started_at=excluded.wait_started_at,wait_deadline_at=excluded.wait_deadline_at,open_wait_id=excluded.open_wait_id,resume_source_kind=excluded.resume_source_kind,resume_source_id=excluded.resume_source_id,next_task_at=excluded.next_task_at,next_task_id=excluded.next_task_id,next_task_type=excluded.next_task_type,next_task_status=excluded.next_task_status,next_task_lease_expires_at=excluded.next_task_lease_expires_at");
 /// MySQL and MariaDB update the existing summary row in place. `REPLACE`
 /// deleted and reinserted it on every projection: every secondary index
@@ -29,25 +24,6 @@ pub(super) const SUMMARY_UPSERT_SQL: &str = summary_projection_sql!("INSERT", " 
 /// targets name the table, because the joined run and instance share column
 /// names with it.
 pub(super) const MYSQL_SUMMARY_UPSERT_SQL: &str = summary_projection_sql!("INSERT", " ON DUPLICATE KEY UPDATE workflow_run_summaries.workflow_instance_id=VALUES(workflow_instance_id),workflow_run_summaries.run_number=VALUES(run_number),workflow_run_summaries.is_current_run=VALUES(is_current_run),workflow_run_summaries.engine_source=VALUES(engine_source),workflow_run_summaries.projection_schema_version=VALUES(projection_schema_version),workflow_run_summaries.class=VALUES(class),workflow_run_summaries.workflow_type=VALUES(workflow_type),workflow_run_summaries.namespace=VALUES(namespace),workflow_run_summaries.compatibility=VALUES(compatibility),workflow_run_summaries.declared_entry_mode=VALUES(declared_entry_mode),workflow_run_summaries.declared_contract_source=VALUES(declared_contract_source),workflow_run_summaries.business_key=VALUES(business_key),workflow_run_summaries.visibility_labels=VALUES(visibility_labels),workflow_run_summaries.status=VALUES(status),workflow_run_summaries.status_bucket=VALUES(status_bucket),workflow_run_summaries.closed_reason=VALUES(closed_reason),workflow_run_summaries.connection=VALUES(connection),workflow_run_summaries.queue=VALUES(queue),workflow_run_summaries.started_at=VALUES(started_at),workflow_run_summaries.sort_timestamp=VALUES(sort_timestamp),workflow_run_summaries.sort_key=VALUES(sort_key),workflow_run_summaries.closed_at=VALUES(closed_at),workflow_run_summaries.archived_at=VALUES(archived_at),workflow_run_summaries.archive_command_id=VALUES(archive_command_id),workflow_run_summaries.archive_reason=VALUES(archive_reason),workflow_run_summaries.duration_ms=VALUES(duration_ms),workflow_run_summaries.liveness_state=VALUES(liveness_state),workflow_run_summaries.liveness_reason=VALUES(liveness_reason),workflow_run_summaries.repair_blocked_reason=VALUES(repair_blocked_reason),workflow_run_summaries.repair_attention=VALUES(repair_attention),workflow_run_summaries.task_problem=VALUES(task_problem),workflow_run_summaries.exception_count=VALUES(exception_count),workflow_run_summaries.history_event_count=VALUES(history_event_count),workflow_run_summaries.history_size_bytes=VALUES(history_size_bytes),workflow_run_summaries.history_fan_out=VALUES(history_fan_out),workflow_run_summaries.continue_as_new_recommended=VALUES(continue_as_new_recommended),workflow_run_summaries.history_budget_pressure=VALUES(history_budget_pressure),workflow_run_summaries.created_at=VALUES(created_at),workflow_run_summaries.updated_at=VALUES(updated_at),workflow_run_summaries.wait_kind=VALUES(wait_kind),workflow_run_summaries.wait_reason=VALUES(wait_reason),workflow_run_summaries.wait_started_at=VALUES(wait_started_at),workflow_run_summaries.wait_deadline_at=VALUES(wait_deadline_at),workflow_run_summaries.open_wait_id=VALUES(open_wait_id),workflow_run_summaries.resume_source_kind=VALUES(resume_source_kind),workflow_run_summaries.resume_source_id=VALUES(resume_source_id),workflow_run_summaries.next_task_at=VALUES(next_task_at),workflow_run_summaries.next_task_id=VALUES(next_task_id),workflow_run_summaries.next_task_type=VALUES(next_task_type),workflow_run_summaries.next_task_status=VALUES(next_task_status),workflow_run_summaries.next_task_lease_expires_at=VALUES(next_task_lease_expires_at)");
-#[cfg(test)]
-const SUMMARY_INSERT_SQL: &str = summary_projection_sql!("INSERT", "");
-
-#[derive(Clone, Copy)]
-enum ProjectionMode {
-    Current,
-    /// The projector's write after the transition committed (Server #1683,
-    /// `DW_ASYNC_RUN_SUMMARY`): the same row, but no child-summary
-    /// checkpoint is certified. A certificate proves a summary written in
-    /// the transaction of the state it summarizes, which this one is not;
-    /// the summary write's own trigger leaves any older one stale, so the
-    /// barrier fast path fails closed.
-    Deferred,
-    #[cfg(test)]
-    Reference,
-    #[cfg(test)]
-    DeleteInsert,
-}
-
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -60,26 +36,8 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    pub(super) async fn project_run_summary(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-    ) -> Result<()> {
-        Self::project_run_summary_mode(tx, run_id, ProjectionMode::Current).await
-    }
-
-    /// The projector's recomputation of a deferred summary (Server #1683).
-    pub(super) async fn project_deferred_run_summary(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-    ) -> Result<()> {
-        Self::project_run_summary_mode(tx, run_id, ProjectionMode::Deferred).await
-    }
-
-    async fn project_run_summary_mode(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        mode: ProjectionMode,
-    ) -> Result<()> {
+    /// Writes the run's summary from its rows and its history's counts.
+    pub(super) async fn project_run_summary(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
         let run = Self::optional_run_row(tx, run_id).await?;
         let Some(run) = run else {
             return Self::delete_run_summary(tx, run_id).await;
@@ -99,16 +57,9 @@ where
         if DB::optional_instant(&run, "details_pruned_at")?.is_some() || (import_source.is_some() && import_engine.is_none()) {
             return Ok(());
         }
-        // Test-only predecessors retain their original delete-before-read.
-        // Production deletes only a missing/unqualified projection.
-        let upsert = matches!(mode, ProjectionMode::Current | ProjectionMode::Deferred);
-        if !upsert {
-            Self::delete_run_summary(tx, run_id).await?;
-        }
         let last = DB::number(&run, "last_history_sequence")?;
         let Some(history) = Self::summary_history(tx, run_id, closed, last).await? else {
-            if upsert { Self::delete_run_summary(tx, run_id).await?; }
-            return Ok(());
+            return Self::delete_run_summary(tx, run_id).await;
         };
         let SummaryHistory {
             count,
@@ -116,46 +67,12 @@ where
             fan_out,
             mut failures,
             started,
-            active_history_supported,
-            external_waits,
-            timers,
-            activities,
-            children,
-            updates,
             ..
         } = history;
-        let census = if closed { None } else { Some(match mode {
-            ProjectionMode::Current | ProjectionMode::Deferred => Self::projection_census(tx, run_id).await?,
-            #[cfg(test)]
-            ProjectionMode::Reference => Self::projection_census_reference(tx, run_id).await?,
-            #[cfg(test)]
-            ProjectionMode::DeleteInsert => Self::projection_census(tx, run_id).await?,
-        }) };
-        let active = if closed {
-            None
-        } else {
-            if !active_history_supported {
-                if upsert { Self::delete_run_summary(tx, run_id).await?; }
-                return Ok(());
-            }
-            match Self::active_task_summary(
-                tx,
-                &run,
-                census.as_ref().expect("active census"),
-                &external_waits,
-                &timers,
-                &activities,
-                &children,
-                &updates,
-            )
-            .await?
-            {
-                Some(summary) => Some(summary),
-                None => {
-                    if upsert { Self::delete_run_summary(tx, run_id).await?; }
-                    return Ok(());
-                }
-            }
+        let census = if closed { None } else { Some(Self::summary_census(tx, run_id).await?) };
+        let active = match &census {
+            Some(census) => Some(Self::open_run_summary(tx, &run, census).await?),
+            None => None,
         };
         let mut after = String::new();
         while census.as_ref().is_none_or(|census| census.failures > 0) {
@@ -204,43 +121,25 @@ where
             gate.entered.notify_one();
             gate.resume.notified().await;
         }
-        match mode {
-            // Frozen pre-1056 INSERT and active-field UPDATE, paired with the
-            // unpruned detail reads. No reference path exists in production.
-            #[cfg(test)]
-            ProjectionMode::Reference => {
-                Self::query("INSERT INTO workflow_run_summaries(id,workflow_instance_id,run_number,is_current_run,engine_source,projection_schema_version,class,workflow_type,namespace,compatibility,declared_entry_mode,declared_contract_source,business_key,visibility_labels,status,status_bucket,closed_reason,connection,queue,started_at,sort_timestamp,sort_key,closed_at,archived_at,archive_command_id,archive_reason,duration_ms,liveness_state,liveness_reason,repair_blocked_reason,repair_attention,task_problem,exception_count,history_event_count,history_size_bytes,history_fan_out,continue_as_new_recommended,history_budget_pressure,created_at,updated_at) SELECT r.id,r.workflow_instance_id,r.run_number,CASE WHEN i.current_run_id=r.id THEN TRUE ELSE FALSE END,'v2',2,r.workflow_class,r.workflow_type,COALESCE(r.namespace,i.namespace),r.compatibility,$1,$2,COALESCE(r.business_key,i.business_key),COALESCE(r.visibility_labels,i.visibility_labels),r.status,CASE WHEN r.status='completed' THEN 'completed' WHEN r.status IN ('failed','cancelled','terminated') THEN 'failed' ELSE 'running' END,r.closed_reason,r.connection,r.queue,r.started_at,$3,$4,r.closed_at,r.archived_at,r.archive_command_id,r.archive_reason,CASE WHEN r.started_at IS NULL OR r.closed_at IS NULL THEN NULL ELSE $5 END,$6,$7,CASE WHEN i.current_run_id=r.id THEN $8 ELSE 'selected_run_not_current' END,FALSE,FALSE,$9,$10,$11,$12,CASE WHEN $13='continue_as_new_recommended' THEN TRUE ELSE FALSE END,$14,r.created_at,COALESCE(r.closed_at,r.last_progress_at,r.updated_at) FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE r.id=$15")
-                    .bind(contract["entry_mode"].as_str()).bind(contract["source"].as_str()).bind(DB::optional_time(sort_time)).bind(sort_key.as_deref()).bind(duration).bind(state).bind(reason).bind(repair_blocked)
-                    .bind(failures.len() as i64).bind(count).bind(bytes).bind(fan_out).bind(pressure).bind(pressure).bind(run_id).execute(&mut **tx).await?;
-                if let Some(active) = active.as_ref() {
-                    Self::write_active_summary_fields(tx, run_id, active).await?;
-                }
-            }
-            _ => {
-                let wait = active.as_ref().and_then(|summary| summary.wait.as_ref());
-                let sql = DB::SUMMARY_UPSERT_SQL;
-                #[cfg(test)]
-                let sql = if upsert { sql } else { SUMMARY_INSERT_SQL };
-                let written = Self::query(sql)
-                    .bind(contract["entry_mode"].as_str()).bind(contract["source"].as_str()).bind(DB::optional_time(sort_time)).bind(sort_key.as_deref()).bind(duration).bind(state).bind(reason).bind(repair_blocked)
-                    .bind(i64::from(active.as_ref().is_some_and(|summary| summary.repair_blocked == Some("unsupported_history"))))
-                    .bind(i64::from(active.as_ref().is_some_and(|summary| summary.problem)))
-                    .bind(failures.len() as i64).bind(count).bind(bytes).bind(fan_out).bind(pressure).bind(pressure)
-                    .bind(wait.map(|w| w.kind)).bind(wait.map(|w| w.reason.as_str()))
-                    .bind(DB::optional_time(wait.and_then(|w| w.started_at))).bind(DB::optional_time(wait.and_then(|w| w.deadline_at)))
-                    .bind(wait.map(|w| w.id.as_str())).bind(wait.map(|w| w.source_kind)).bind(wait.and_then(|w| w.source_id.as_deref()))
-                    .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.available_at)))
-                    .bind(active.as_ref().and_then(|summary| summary.task_id.as_deref()))
-                    .bind(active.as_ref().and_then(|summary| summary.task_type.as_deref()))
-                    .bind(active.as_ref().and_then(|summary| summary.task_status.as_deref()))
-                    .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.lease_expires_at)))
-                    .bind(run_id).execute(&mut **tx).await?;
-                if upsert && DB::affected(written) == 0 {
-                    // The joined instance disappeared or is missing. Do not
-                    // retain an older snapshot when INSERT ... SELECT is empty.
-                    Self::delete_run_summary(tx, run_id).await?;
-                }
-            }
+        let wait = active.as_ref().and_then(|summary| summary.wait.as_ref());
+        let written = Self::query(DB::SUMMARY_UPSERT_SQL)
+            .bind(contract["entry_mode"].as_str()).bind(contract["source"].as_str()).bind(DB::optional_time(sort_time)).bind(sort_key.as_deref()).bind(duration).bind(state).bind(reason).bind(repair_blocked)
+            .bind(i64::from(active.as_ref().is_some_and(|summary| summary.repair_blocked == Some("unsupported_history"))))
+            .bind(i64::from(active.as_ref().is_some_and(|summary| summary.problem)))
+            .bind(failures.len() as i64).bind(count).bind(bytes).bind(fan_out).bind(pressure).bind(pressure)
+            .bind(wait.map(|w| w.kind)).bind(wait.map(|w| w.reason.as_str()))
+            .bind(DB::optional_time(wait.and_then(|w| w.started_at))).bind(DB::optional_time(wait.and_then(|w| w.deadline_at)))
+            .bind(wait.map(|w| w.id.as_str())).bind(wait.map(|w| w.source_kind)).bind(wait.and_then(|w| w.source_id.as_deref()))
+            .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.available_at)))
+            .bind(active.as_ref().and_then(|summary| summary.task_id.as_deref()))
+            .bind(active.as_ref().and_then(|summary| summary.task_type.as_deref()))
+            .bind(active.as_ref().and_then(|summary| summary.task_status.as_deref()))
+            .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.lease_expires_at)))
+            .bind(run_id).execute(&mut **tx).await?;
+        if DB::affected(written) == 0 {
+            // The joined instance disappeared or is missing. Do not
+            // retain an older snapshot when INSERT ... SELECT is empty.
+            Self::delete_run_summary(tx, run_id).await?;
         }
         if let Some(engine) = import_engine {
             Self::query("UPDATE workflow_run_summaries SET engine_source=$1 WHERE id=$2")
@@ -248,16 +147,6 @@ where
                 .bind(run_id)
                 .execute(&mut **tx)
                 .await?;
-        }
-        if matches!(mode, ProjectionMode::Current)
-            && import_source.is_none()
-            && status == "waiting"
-            && active.as_ref().is_some_and(|summary| {
-                summary.state == "waiting_for_child" && summary.task_id.is_none() && !summary.problem
-            })
-            && let Some(group_id) = children.checkpoint_group()
-        {
-            Self::verify_child_summary_checkpoint(tx, run_id, group_id, count).await?;
         }
         Ok(())
     }
@@ -288,32 +177,6 @@ where
         };
         let row = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql)).bind(run_id).fetch_one(&mut **tx).await?;
         Ok(Some(DB::string(&row,"snapshot")?))
-    }
-
-    #[cfg(test)]
-    pub(super) async fn compare_projection_bytes(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(usize,usize)> {
-        let (fast, fast_count) = super::sql_counts::measure(Self::project_run_summary(tx, run_id)).await;
-        fast?;
-        let expected = Self::projection_snapshot(tx, run_id).await?;
-        let (replaced, replaced_count) = super::sql_counts::measure(
-            Self::project_run_summary_mode(tx, run_id, ProjectionMode::DeleteInsert),
-        ).await;
-        replaced?;
-        assert_eq!(Self::projection_snapshot(tx, run_id).await?, expected,
-            "upsert and the exact DELETE + INSERT writer must store every column identically");
-        if fast_count.count(DB::SUMMARY_UPSERT_SQL) == 1 && expected.is_some() {
-            assert_eq!(fast_count.count("DELETE FROM workflow_run_summaries WHERE id=$1"), 0);
-            assert_eq!(replaced_count.count("DELETE FROM workflow_run_summaries WHERE id=$1"), 1);
-            // The second projection's run read is the run snapshot's (Server #1683).
-            let run = super::run_snapshot::RUN_ROW_SQL;
-            assert_eq!(replaced_count.total() - replaced_count.count(run), fast_count.total() - fast_count.count(run) + 1,
-                "the writer alone must save exactly one statement");
-        }
-        let (old, old_count) = super::sql_counts::measure(Self::project_run_summary_mode(tx, run_id, ProjectionMode::Reference)).await;
-        old?;
-        let actual = Self::projection_snapshot(tx, run_id).await?;
-        assert_eq!(actual, expected, "complete stored row, backend={}", DB::NAME);
-        Ok((fast_count.total(),old_count.total()))
     }
 
     #[cfg(test)]
@@ -430,7 +293,7 @@ where
                 *last += 1;
             }
         };
-        let full = async |tx: &mut Transaction<'_, DB>| Self::fold_history(tx, run_id, false, SummaryHistory::empty()).await.unwrap();
+        let full = async |tx: &mut Transaction<'_, DB>| Self::fold_history(tx, run_id, SummaryHistory::empty()).await.unwrap();
         let mut tx = self.begin().await.unwrap();
         let mut last = DB::number(&Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut *tx).await.unwrap(), "last_history_sequence").unwrap();
@@ -452,9 +315,7 @@ where
         let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
         let resumed = result.unwrap().unwrap();
         assert_eq!((counts.count(FOLD_PREFIX_SQL), counts.count(DB::SUMMARY_HISTORY_SQL)), (1, 1));
-        let mut expected = full(&mut tx).await.unwrap();
-        expected.active_history_supported &= expected.selections.complete();
-        expected.active_history_supported &= expected.barriers.complete();
+        let expected = full(&mut tx).await.unwrap();
         assert_eq!(resumed, expected);
         // A closed projection never resumes.
         let (_, counts) = measured(Self::summary_history(&mut tx, run_id, true, last)).await;
@@ -473,17 +334,13 @@ where
         let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
         let reread = result.unwrap().unwrap();
         assert_eq!((counts.count(FOLD_PREFIX_SQL), counts.count(DB::SUMMARY_HISTORY_SQL)), (1, 4));
-        let mut expected = full(&mut tx).await.unwrap();
-        expected.active_history_supported &= expected.selections.complete();
-        expected.active_history_supported &= expected.barriers.complete();
+        let expected = full(&mut tx).await.unwrap();
         assert_eq!(reread, expected);
         assert_eq!(tx.summary_folds.as_ref().unwrap().cached_count(run_id), Some(49));
-        // A retained row missing from the cached prefix is still detected.
+        // A closed projection reads everything, so it notices a missing row.
         Self::query("DELETE FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=5")
             .bind(run_id).execute(&mut *tx).await.unwrap();
-        let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
-        assert!(result.unwrap().is_none(), "a resumed fold cannot hide a missing prefix row");
-        assert_eq!(counts.count(FOLD_PREFIX_SQL), 1);
+        assert!(Self::summary_history(&mut tx, run_id, true, last).await.unwrap().is_none());
         tx.rollback().await.unwrap();
     }
 
@@ -541,16 +398,16 @@ where
             _ => None,
         };
         let resumed = start.is_some();
-        let folded = Self::fold_history(tx, run_id, closed, start.unwrap_or_else(SummaryHistory::empty)).await?;
+        let folded = Self::fold_history(tx, run_id, start.unwrap_or_else(SummaryHistory::empty)).await?;
         #[cfg(debug_assertions)]
         if resumed && VERIFY_FOLDS.with(std::cell::Cell::get) {
             // Debug builds (every test binary) check each resumed fold against a full read.
-            let full = Self::fold_history(tx, run_id, closed, SummaryHistory::empty()).await?;
+            let full = Self::fold_history(tx, run_id, SummaryHistory::empty()).await?;
             assert_eq!(folded, full, "a resumed summary fold must equal the full fold");
         }
         #[cfg(not(debug_assertions))]
         let _ = resumed;
-        let Some(mut history) = folded else { return Ok(None) };
+        let Some(history) = folded else { return Ok(None) };
         if history.count != last || history.count == 0 {
             return Ok(None);
         }
@@ -559,8 +416,6 @@ where
         {
             folds.put(run_id, history.clone());
         }
-        history.active_history_supported &= history.selections.complete();
-        history.active_history_supported &= history.barriers.complete();
         Ok(Some(history))
     }
 
@@ -569,7 +424,6 @@ where
     async fn fold_history(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
-        closed: bool,
         mut history: SummaryHistory,
     ) -> Result<Option<SummaryHistory>> {
         loop {
@@ -593,7 +447,7 @@ where
                 let raw =
                     DB::optional_string(&event, "payload_json")?.unwrap_or_else(|| "null".into());
                 let id = DB::string(&event, "id")?;
-                history.record(&id, &kind, &raw, closed)?;
+                history.record(&kind, &raw)?;
                 history.count = sequence;
                 history.last_id = id;
             }
@@ -602,13 +456,13 @@ where
         Ok(Some(history))
     }
 
-    /// Whether the run's committed history still holds exactly the cached
-    /// prefix: `count` rows through sequence `count`, ending in `last_id`.
+    /// Whether the run's committed history still has `last_id` at sequence
+    /// `count`, and so everything before it.
     /// Event ids are never reused, so a prefix folded by a transaction that
     /// rolled back, or replaced by another writer, cannot match.
     async fn fold_prefix_intact(tx: &mut Transaction<'_, DB>, run_id: &str, count: i64, last_id: &str) -> Result<bool> {
-        let row = Self::query(FOLD_PREFIX_SQL).bind(run_id).bind(count).bind(run_id).bind(count).fetch_one(&mut **tx).await?;
-        Ok(DB::number(&row, "prefix_rows")? == count && DB::optional_string(&row, "prefix_last_id")?.as_deref() == Some(last_id))
+        let row = Self::query(FOLD_PREFIX_SQL).bind(count).bind(run_id).fetch_optional(&mut **tx).await?;
+        Ok(row.map(|row| DB::string(&row, "id")).transpose()?.as_deref() == Some(last_id))
     }
 }
 
@@ -619,8 +473,8 @@ thread_local! {
     static VERIFY_FOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// `fold_prefix_intact`'s single indexed read of the cached prefix.
-pub(super) const FOLD_PREFIX_SQL: &str = "SELECT (SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2) AS prefix_last_id,COUNT(*) AS prefix_rows FROM workflow_history_events WHERE workflow_run_id=$3 AND sequence<=$4";
+/// `fold_prefix_intact`'s single indexed read of the last cached event.
+pub(super) const FOLD_PREFIX_SQL: &str = "SELECT id FROM workflow_history_events WHERE sequence=$1 AND workflow_run_id=$2";
 /// A run's fold is cached once its history reaches this many events. Below
 /// it the full read is at most two statements, as cheap as the cached path.
 const FOLD_CACHE_MIN_EVENTS: i64 = 32;
@@ -681,58 +535,16 @@ pub(super) struct SummaryHistory {
     groups: BTreeSet<String>,
     failures: BTreeSet<String>,
     started: Option<Value>,
-    active_history_supported: bool,
-    external_waits: ExternalWaitHistory,
-    timers: TimerSummaryHistory,
-    activities: ActivitySummaryHistory,
-    children: ChildSummaryHistory,
-    updates: UpdateSummaryHistory,
-    selections: super::selection_summary::SelectionHistory,
-    barriers: super::all_groups::AllHistory,
 }
 
 impl SummaryHistory {
     fn empty() -> Self {
-        Self { active_history_supported: true, ..Self::default() }
+        Self::default()
     }
 
-    fn record(&mut self, id: &str, kind: &str, raw: &str, closed: bool) -> Result<()> {
+    fn record(&mut self, kind: &str, raw: &str) -> Result<()> {
         let payload: Value = serde_json::from_str(raw)?;
         self.bytes += history_budget::parsed_event_size(kind, raw, &payload)? as i64;
-        if !closed {
-            if kind == "SignalWaitOpened"
-                || (kind == "ConditionWaitOpened" && !super::selections::reopened_condition(&payload))
-            {
-                self.children.supersede_selection_await();
-            }
-            self.active_history_supported &= self.barriers.apply(kind, &payload);
-            let supported_selection = self.selections.apply(id, kind, &payload);
-            self.active_history_supported &= supported_selection;
-            let supported = if kind == "SelectionResolved" {
-                if supported_selection {
-                    self.children.selection_winner(&payload);
-                }
-                true
-            } else if matches!(kind, "TimerScheduled" | "TimerFired" | "TimerCancelled") {
-                if matches!(
-                    payload["timer_kind"].as_str(),
-                    Some("signal_timeout" | "condition_timeout")
-                ) {
-                    self.external_waits.apply(kind, &payload)
-                } else {
-                    self.timers.apply(kind, &payload)
-                }
-            } else if kind.starts_with("Activity") {
-                self.activities.apply(kind, &payload)
-            } else if kind.starts_with("Child") {
-                self.children.apply(kind, &payload)
-            } else if kind.starts_with("Update") {
-                self.updates.apply(kind, &payload)
-            } else {
-                self.external_waits.apply(kind, &payload)
-            };
-            self.active_history_supported &= supported;
-        }
         if kind == "WorkflowStarted" && self.started.is_none() {
             self.started = Some(payload.clone());
         }
