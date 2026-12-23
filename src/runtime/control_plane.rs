@@ -73,6 +73,20 @@ impl Operation<'_> {
                 }
                 (status, response)
             }
+            super::RuntimeError::Protocol { status, mut response } if matches!(self, Self::Cancel) => {
+                if response.get("workflow_id").is_none() {
+                    response["workflow_id"] = json!(workflow_id);
+                }
+                (status, response)
+            }
+            super::RuntimeError::Refused { status, reason } if matches!(self, Self::Cancel) => {
+                let message = match reason {
+                    "invalid_cleanup_timeout" => "cleanup_timeout_seconds must be a whole number from 1 to 3600.",
+                    "invalid_cancellation_reason" => "The reason must be text of at most 1000 characters.",
+                    other => other,
+                };
+                (status, json!({"reason":reason,"message":message,"workflow_id":workflow_id}))
+            }
             super::RuntimeError::Protocol { status, response }
                 if matches!(self, Self::Signal(_) | Self::SignalWithStart(_) | Self::Query(_)) =>
             {

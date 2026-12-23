@@ -144,6 +144,56 @@ async fn a_run_says_when_its_cleanup_time_was_over() {
     database.remove().await;
 }
 
+// Every refusal names the operation and the run, and says why in words. A
+// missing permission is in `role_tokens`.
+#[tokio::test]
+async fn a_refused_cancel_says_what_it_refuses() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app, "cleanup-worker", json!(["cooperative_cancellation"])).await;
+    let closed = start(&app, "closed").await;
+    assert_eq!(cancel(&app, "closed", json!({})).await.0, StatusCode::OK);
+    let first = start(&app, "goes-on").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    assert_eq!(task["run_id"], first["run_id"], "{task}");
+    finish(&app, &task, json!([{"type": "continue_as_new"}])).await;
+    let (closed, first) = (closed["run_id"].as_str().unwrap(), first["run_id"].as_str().unwrap());
+    for (workflow, run, body, status, reason, message) in [
+        ("nowhere", None, json!({}), 404, "instance_not_found", "Workflow not found."),
+        ("nowhere", Some(closed), json!({}), 404, "instance_not_found", "Workflow not found."),
+        ("goes-on", Some(closed), json!({}), 404, "run_not_found", "Workflow run not found."),
+        ("goes-on", Some(first), json!({}), 409, "selected_run_not_current", "The workflow goes on in a later run."),
+        ("closed", None, json!({}), 409, "run_not_active", "The workflow is already closed."),
+        ("closed", Some(closed), json!({}), 409, "run_not_active", "The workflow is already closed."),
+        ("goes-on", None, json!({"cleanup_timeout_seconds": 0}), 422, "invalid_cleanup_timeout",
+            "cleanup_timeout_seconds must be a whole number from 1 to 3600."),
+        ("goes-on", None, json!({"cleanup_timeout_seconds": "60"}), 422, "invalid_cleanup_timeout",
+            "cleanup_timeout_seconds must be a whole number from 1 to 3600."),
+        ("goes-on", None, json!({"reason": 7}), 422, "invalid_cancellation_reason",
+            "The reason must be text of at most 1000 characters."),
+    ] {
+        let path = match run {
+            Some(run) => format!("/api/workflows/{workflow}/runs/{run}/cancel"),
+            None => format!("/api/workflows/{workflow}/cancel"),
+        };
+        let call = request(&app, "POST", &path, body);
+        let (answered, refused) = match status {
+            422 => published_schemas::refusing("a time limit or reason the specification forbids", call).await,
+            _ => call.await,
+        };
+        assert_eq!((answered.as_u16(), &refused["reason"], &refused["message"]), (status, &json!(reason), &json!(message)), "{refused}");
+        let block = &refused["control_plane"];
+        assert_eq!((&refused["workflow_id"], &block["workflow_id"], &block["operation"]),
+            (&json!(workflow), &json!(workflow), &json!("cancel")), "{refused}");
+        if let Some(run) = run {
+            assert_eq!((&refused["run_id"], &block["run_id"]), (&json!(run), &json!(run)), "{refused}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 // The caller's reason stays, however the cleanup ends.
 #[tokio::test]
 async fn a_cancelled_run_keeps_the_reason_of_the_caller() {
