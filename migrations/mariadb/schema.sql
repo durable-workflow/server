@@ -284,6 +284,7 @@ CREATE TABLE IF NOT EXISTS `workflow_tasks` (
   `ready_origin_at` datetime(6) DEFAULT NULL,
   `lost_lease_count` bigint(20) NOT NULL DEFAULT 0,
   `last_lease_lost_at` datetime(6) DEFAULT NULL,
+  `blocked_since` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `workflow_tasks_status_available_at_index` (`status`,`available_at`),
   KEY `workflow_tasks_workflow_run_id_index` (`workflow_run_id`),

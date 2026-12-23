@@ -182,6 +182,31 @@ pub async fn upgrade_mysql(options: MySqlConnectOptions) -> Result<Value> {
     Ok(report(backend, from))
 }
 
+/// Rows of the previous schema for the upgrade tests of each database: runs
+/// that no worker could replay (Server #2109).
+#[cfg(test)]
+pub(super) const BLOCKED_RUNS: &[&str] = &[
+    "ALTER TABLE workflow_tasks DROP COLUMN blocked_since",
+    "INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,closed_at) VALUES \
+        ('open','a',1,'echo','echo','waiting',NULL),('update','b',1,'echo','echo','waiting',NULL),\
+        ('goes-on','c',1,'echo','echo','waiting',NULL),('closed','d',1,'echo','echo','completed',CURRENT_TIMESTAMP)",
+    "INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,available_at,created_at,updated_at) VALUES \
+        ('open-update','open','workflow','failed','{\"replay_blocked\":true,\"workflow_update_id\":\"u\"}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
+        ('open-late','open','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:02','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
+        ('open-first','open','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:01','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
+        ('open-fault','open','workflow','failed','{}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
+        ('update-only','update','workflow','failed','{\"replay_blocked\":true,\"workflow_update_id\":\"u\"}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
+        ('goes-on-blocked','goes-on','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
+        ('goes-on-next','goes-on','workflow','ready','{}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
+        ('closed-blocked','closed','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00')",
+];
+/// What the upgrade makes of [`BLOCKED_RUNS`]: the tasks that are tried again.
+#[cfg(test)]
+pub(super) const TRIED_AGAIN: (&str, [&str; 2]) = (
+    "SELECT id FROM workflow_tasks WHERE status='ready' AND blocked_since='2026-12-02 00:00:00' AND available_at>updated_at ORDER BY id",
+    ["open-first", "update-only"],
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

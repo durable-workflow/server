@@ -58,7 +58,7 @@ this proposal adds no pause semantics.
 | Production boundary | Origin treatment |
 | --- | --- |
 | `store::create_task_dispatched` and `create_task` | New workflow/activity admission sample. Helper callers include start, continuation, redrive, child, update and cooperative resume paths. |
-| `store::fail_workflow_task` direct `INSERT ... SELECT` | New row's admission sample, independently of the copied attempt count and the failed row's origin. |
+| `store::fail_workflow_task` | New sample when the failed task is offered again. |
 | `activity_failures::fail_activity` and `activity_deadlines::time_out_activity` | Exact new retry availability, committed with the retry task/history. |
 | `children::start_child_retry` | Its post-create availability override also sets the new workflow task origin. |
 | `store::register` workflow lease release | Canonical release sample, respecting later availability; never old creation or previous lease start. |
@@ -66,8 +66,7 @@ this proposal adds no pause semantics.
 | `worker_incarnations::repair_abandoned_task` | Canonical fenced repair-ready sample. A closed/historical branch that merely expires a lease invents no ready transition. |
 | `store::deregister` and direct expired workflow reclaim | Retain the canonical expiry before claim overwrites it; the new lease samples that new episode. |
 | `repair_pass::recover_task_row`, already ready | Preserve origin while updating dispatch/repair bookkeeping. |
-| `repair_pass::recover_task_row`, leased or replay-blocked failed to ready | New canonical repair-ready sample. Running activity lease loss still goes through its existing timeout/retry owner. |
-| `task_repair::repair_replay_blocked` | New canonical failed-to-ready sample; its already-ready dispatch stamp preserves origin. |
+| `repair_pass::recover_task_row`, leased | New canonical repair-ready sample. Running activity lease loss still goes through its existing timeout/retry owner. |
 | `task_repair::create_missing_task` and `create_missing_timeout_task` | New workflow resume admission, or separately provable reconstructed activity availability. Timer rows themselves are excluded. |
 | `wait_timeouts::schedule_wait_timeout`, `store::apply_non_terminal`, `store::fire_due_timers` | Timer availability/internal leases produce no metric; the resulting workflow resume has its own ordinary admission. |
 | `workflow_import::import_rows` | Historical imported ready/lease state has unknown origin unless a separately versioned verified origin exists. Parsing old availability/creation timestamps does not establish lineage. |

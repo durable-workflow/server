@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "22"
+  version: "23"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -480,6 +480,11 @@ paths:
         active poller or whose exact type no active poller advertises.
         A pending workflow-task fault retry includes workflow_task_retry with
         task_id, available_at, and consecutive_fault_count.
+        task_attention is null or says what needs a look. With the reason
+        workflow_replay_blocked, no worker could replay the run, and the Server
+        offers it again at next_try_at. The other members are message,
+        failure_type, blocked_since, consecutive, workflow_task_id and
+        next_step.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -762,6 +767,11 @@ paths:
         queue has no active poller or whose exact type no active poller advertises.
         A pending workflow-task fault retry includes workflow_task_retry with
         task_id, available_at, and consecutive_fault_count.
+        task_attention is null or says what needs a look. With the reason
+        workflow_replay_blocked, no worker could replay the run, and the Server
+        offers it again at next_try_at. The other members are message,
+        failure_type, blocked_since, consecutive, workflow_task_id and
+        next_step.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"

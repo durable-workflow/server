@@ -353,13 +353,20 @@ database must understand the marker. Rolling back past the compatible
 version requires a pre-activation database restore under the normal data
 recovery process.
 
-## Workflow task lease loss
+## Runs that need attention
 
-Run descriptions, observations and lists expose `task_attention` when an
-open workflow task loses its lease repeatedly before completing. The
-diagnostic shows its task ID, consecutive losses, threshold and the most
-recent loss time. Operator metrics include the affected run and task counts
-and the maximum consecutive losses among open workflow tasks.
+Run descriptions, observations and lists have a `task_attention` when an open
+workflow task needs somebody to look at it:
+
+- `workflow_replay_blocked`: no worker can replay the run. The
+  [Server reference](server-reference.md#a-run-that-no-worker-can-replay) lists
+  its fields.
+- `workflow_task_lease_lost`: the task has lost its lease several times in a row.
+  The diagnostic shows the task ID, the consecutive losses, the threshold and the
+  latest loss.
+
+Operator metrics count the affected runs, and the tasks and consecutive losses of
+the second kind.
 
 `DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` sets the threshold and
 defaults to 3. Losses are counted when repair or a subsequent worker claim

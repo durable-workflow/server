@@ -890,6 +890,7 @@
   ["column", "workflow_tasks.7", {"name": "payload", "type": "json", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_tasks.8", {"name": "connection", "type": "character varying(255)", "default": null, "identity": "", "not_null": false, "collation": "default", "generated": ""}],
   ["column", "workflow_tasks.9", {"name": "queue", "type": "character varying(255)", "default": null, "identity": "", "not_null": false, "collation": "default", "generated": ""}],
+  ["column", "workflow_tasks.blocked_since", {"name": "blocked_since", "type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_tasks.last_lease_lost_at", {"name": "last_lease_lost_at", "type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_tasks.lost_lease_count", {"name": "lost_lease_count", "type": "bigint", "default": "0", "identity": "", "not_null": true, "collation": null, "generated": ""}],
   ["column", "workflow_tasks.ready_origin_at", {"name": "ready_origin_at", "type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],

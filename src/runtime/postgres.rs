@@ -1483,10 +1483,10 @@ mod tests {
             CREATE TABLE public.dw_child_summary_checkpoints (run_id varchar(26) PRIMARY KEY);
             CREATE FUNCTION public.dw_track_child_summary_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;
             CREATE TRIGGER dw_child_summary_task AFTER INSERT ON public.workflow_tasks FOR EACH ROW EXECUTE FUNCTION public.dw_track_child_summary_change();
-            INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,closed_at) VALUES
-                ('open','a',1,'echo','echo','waiting',NULL),('closed','b',1,'echo','echo','completed',CURRENT_TIMESTAMP);
+            {};
             UPDATE dw_server_schema SET version={version};
-            UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')", PREVIOUS.checksum, version=PREVIOUS.version)))
+            UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')",
+            super::super::schema_upgrade::BLOCKED_RUNS.join(";"), PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection
     }
@@ -1500,8 +1500,10 @@ mod tests {
         assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), PREVIOUS.version);
         PostgresStorage::check(db.options.clone()).await.unwrap();
         // The first maintenance pass writes the summary of every open run.
-        let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox").fetch_all(&mut connection).await.unwrap();
-        assert_eq!(queued, ["open"]);
+        let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox ORDER BY run_id").fetch_all(&mut connection).await.unwrap();
+        assert_eq!(queued, ["goes-on", "open", "update"]);
+        let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
+        assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut connection).await.unwrap(), expected);
         assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), VERSION, "a second run only checks");
         connection.close().await.unwrap();
         db.remove().await;

@@ -451,9 +451,10 @@ mod tests {
             &SqliteConnectOptions::new().filename(path).create_if_missing(true).journal_mode(mode),
         ).await.unwrap();
         bootstrap(&mut connection).await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before'); {};
             UPDATE dw_server_schema SET version={version};
-            UPDATE _sqlx_migrations SET version={version},checksum=X'{}';", PREVIOUS.checksum, version=PREVIOUS.version)))
+            UPDATE _sqlx_migrations SET version={version},checksum=X'{}';",
+            super::super::schema_upgrade::BLOCKED_RUNS.join(";"), PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection.close().await.unwrap();
     }
@@ -571,5 +572,9 @@ mod tests {
         let report = super::super::schema_upgrade::upgrade_sqlite(upgraded.to_str().unwrap()).await.unwrap();
         assert_eq!(report["status"], "upgraded");
         assert_eq!(journal_and_bytes(&upgraded).await.0, "delete");
+        let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&upgraded)).await.unwrap();
+        let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
+        assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut connection).await.unwrap(), expected);
+        connection.close().await.unwrap();
     }
 }

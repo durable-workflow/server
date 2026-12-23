@@ -200,13 +200,6 @@ store_methods! {
             if Self::open_workflow_task(tx, &run_id).await? {
                 return Ok(false);
             }
-            let namespace = DB::string(timer, "run_namespace")?;
-            if let Some(blocked) = Self::query(DB::RANGE_REPAIR_TASK_SQL).bind(&run_id).bind(&namespace).fetch_optional(&mut **tx).await? {
-                if DB::optional_instant(&blocked, "updated_at")?.is_none_or(|at| at < DB::instant(timer, "fire_at").unwrap_or(at)) {
-                    Self::offer_blocked_task(tx, &run_id, &blocked).await?;
-                }
-                return Ok(false);
-            }
         }
         Self::fire_timer(tx, timer, now()).await?;
         Ok(true)

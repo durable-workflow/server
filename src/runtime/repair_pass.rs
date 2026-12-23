@@ -697,7 +697,7 @@ store_methods! {
         };
         match DB::string(task, "status")?.as_str() {
             "ready" => {
-                Self::query("UPDATE workflow_tasks SET repair_count=$1,repair_available_at=NULL,last_error=NULL,updated_at=$2 WHERE id=$3")
+                Self::query("UPDATE workflow_tasks SET repair_count=$1,repair_available_at=NULL,updated_at=$2 WHERE id=$3")
                     .bind(repair_count()?).bind(DB::bind_time(at)).bind(&task_id).execute(&mut **tx).await?;
             }
             "leased" => {
@@ -714,18 +714,8 @@ store_methods! {
                 if task_type == "workflow" {
                     Self::record_workflow_lease_loss(tx, &task_id, at).await?;
                 }
-                Self::query("UPDATE workflow_tasks SET status='ready',leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_count=$1,repair_available_at=NULL,last_error=NULL,updated_at=$2,ready_origin_at=$3 WHERE id=$4")
+                Self::query("UPDATE workflow_tasks SET status='ready',leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_count=$1,repair_available_at=NULL,updated_at=$2,ready_origin_at=$3 WHERE id=$4")
                     .bind(repair_count).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&task_id).execute(&mut **tx).await?;
-            }
-            "failed" if super::task_repair::replay_blocked::<DB>(task)? => {
-                // `recoverFailedReplayTask`.
-                let repair_count = repair_count()?;
-                let mut payload = DB::document_row(task, "payload")?;
-                if let Some(fields) = payload.as_object_mut() {
-                    fields.retain(|key, _| !key.starts_with("replay_blocked"));
-                }
-                Self::query("UPDATE workflow_tasks SET status='ready',payload=$1,leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_count=$2,repair_available_at=NULL,last_error=NULL,updated_at=$3,ready_origin_at=$4 WHERE id=$5")
-                    .bind(DB::document(&payload)).bind(repair_count).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&task_id).execute(&mut **tx).await?;
             }
             _ => return Ok(Recovered::Nothing),
         }
@@ -784,16 +774,15 @@ store_methods! {
             return Ok(Recovered::Nothing);
         }
         let at = now();
-        // `recoverableTask`: a replay-blocked task first, then the earliest.
+        // `recoverableTask`: the earliest.
         let mut recoverable = Vec::new();
-        for task in Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased','failed')")
+        for task in Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased')")
             .bind(run_id)
             .fetch_all(&mut *tx)
             .await?
         {
-            let blocked = super::task_repair::replay_blocked::<DB>(&task)?;
-            if blocked || super::task_repair::needs_recovery::<DB>(&task, at)? {
-                recoverable.push(((!blocked, super::task_repair::recovery_order::<DB>(&task)?), task));
+            if super::task_repair::needs_recovery::<DB>(&task, at)? {
+                recoverable.push((super::task_repair::recovery_order::<DB>(&task)?, task));
             }
         }
         recoverable.sort_by(|left, right| left.0.cmp(&right.0));

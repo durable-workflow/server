@@ -5,9 +5,9 @@ usage: schema_upgrade.py {sqlite|mysql|mariadb|pgsql} [SOURCE...]
 
 It writes its report and the Servers' logs to `upgrade-evidence`.
 
-Each source release starts on an empty database and starts five runs. One
+Each source release starts on an empty database and starts six runs. One
 completes, the others stay open: before their first task, on an activity, on a
-timer and on a signal. Then
+timer, on a signal, and blocked because the worker couldn't replay it. Then
 
 - this build refuses the database on start, and refuses `schema-upgrade` for
   one that 3.75.1 has to upgrade first, without changing it;
@@ -18,7 +18,8 @@ timer and on a signal. Then
 - a backup from before the upgrade is restored, and the source still accepts it;
 - 3.75.1 refuses the upgraded database without changing it;
 - a dump of the upgraded database restores into one that this build accepts;
-- the open runs finish on this build, and each run has its summary.
+- the open runs finish on this build, the blocked one without a repair, and each
+  run has its summary.
 
 Environment: SERVER_BIN, a Server executable, and NATIVE_RUST_IMAGE, the image
 it runs in; DATABASE_IMAGE, the database server's image; SCHEMA_UPGRADE_SCOPE,
@@ -287,6 +288,12 @@ class Api:
         self.ok("POST", f"/api/worker/workflow-tasks/{task['task_id']}/complete", {
             **self.lease, "workflow_task_attempt": task["workflow_task_attempt"], "commands": commands})
 
+    def block(self, task):
+        self.ok("POST", f"/api/worker/workflow-tasks/{task['task_id']}/fail", {
+            **self.lease, "workflow_task_attempt": task["workflow_task_attempt"],
+            "failure": {"type": "NonDeterministicReplayError", "message": "the workflow's code is another one",
+                        "reason": "condition_wait_key_mismatch", "sequence": 1}})
+
     def status(self, workflow):
         return self.ok("GET", f"/api/workflows/{workflow}")["status"]
 
@@ -297,6 +304,7 @@ STEPS = {
     "activity": [{"type": "schedule_activity", "activity_type": "step", "arguments": EMPTY}],
     "timer": [{"type": "start_timer", "delay_seconds": 5}],
     "signal": [{"type": "open_signal_wait", "signal_name": "go"}],
+    "blocked": None,
 }
 
 
@@ -305,7 +313,10 @@ def seed(api):
     for workflow, commands in STEPS.items():
         api.ok("POST", "/api/workflows", {"workflow_id": workflow, "workflow_type": "sample", "task_queue": "upgrade", "input": EMPTY})
         task = until(f"the task of {workflow}", lambda: api.poll("workflow"))
-        api.finish(task, commands)
+        if commands:
+            api.finish(task, commands)
+        else:
+            api.block(task)
     api.ok("POST", "/api/workflows", {"workflow_id": "untouched", "workflow_type": "sample", "task_queue": "upgrade", "input": EMPTY})
 
 
@@ -411,8 +422,8 @@ def upgrade(database, version):
     api = build.start(database)
     until("every open run has its summary", lambda: database.rows("SELECT COUNT(*) FROM dw_run_summary_outbox") == [["0"]])
     summaries = database.rows("SELECT COUNT(*) FROM workflow_runs r JOIN workflow_run_summaries s ON s.id=r.id")
-    if summaries != [["5"]]:
-        sys.exit(f"summaries for {summaries} of 5 runs")
+    if summaries != [["6"]]:
+        sys.exit(f"summaries for {summaries} of 6 runs")
     finish(api)
     build.stop()
     return report

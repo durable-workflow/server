@@ -1065,7 +1065,7 @@ async fn timer_winner_and_pending_activity_survive_original_task_repair_and_rest
     let repair = &repaired_history[7]["payload"];
     assert_eq!(repair["task_id"], blocked["task_id"]);
     assert_eq!(repair["task_type"], "workflow");
-    assert_eq!(repair["wait_kind"], "activity");
+    assert_eq!(repair["wait_kind"], Value::Null);
     let decoded = ValueCodec::new()
         .unwrap()
         .decode(repair["command"]["payload"]["blob"].as_str().unwrap())
@@ -1077,7 +1077,7 @@ async fn timer_winner_and_pending_activity_survive_original_task_repair_and_rest
                 "liveness_state".into(),
                 Payload::String("workflow_replay_blocked".into())
             ),
-            ("wait_kind".into(), Payload::String("activity".into())),
+            ("wait_kind".into(), Payload::Null),
             (
                 "task_id".into(),
                 Payload::String(blocked["task_id"].as_str().unwrap().into())

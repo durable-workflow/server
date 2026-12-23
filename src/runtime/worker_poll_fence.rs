@@ -100,7 +100,7 @@ fn array_value(value: Option<Value>) -> Value {
 
 /// `workerProcessIdentity`: host and process start as trimmed, non-empty
 /// strings, and the process ID as an integer.
-fn process_identity(metrics: Option<Value>) -> BTreeMap<&'static str, Value> {
+pub(super) fn process_identity(metrics: Option<Value>) -> BTreeMap<&'static str, Value> {
     let mut identity = BTreeMap::new();
     let Some(Value::Object(metrics)) = metrics else {
         return identity;

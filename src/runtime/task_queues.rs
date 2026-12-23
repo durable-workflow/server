@@ -11,7 +11,7 @@
 //! theirs.
 use super::{
     Result,
-    task_attention::{attention_rows, open_tasks},
+    task_attention::{attention_columns, attention_rows, needs_attention, open_tasks},
     backend::Backend,
     query_authority::QueryTaskConfig,
     store::{Store, now},
@@ -134,16 +134,16 @@ macro_rules! page_decorations {
     ($ready:expr, $attention:expr, $order:literal) => {
         concat!(
             "SELECT * FROM (SELECT 'ready' AS row_kind, run_id, task_queue, task_kind, type_name, queue_unregistered, ",
-            "NULL AS task_id, NULL AS lost_lease_count, NULL AS last_lease_lost_at FROM (", $ready, ") ready_rows ",
+            "NULL AS task_id, NULL AS lost_lease_count, NULL AS last_lease_lost_at, NULL AS blocked_since, NULL AS last_error, NULL AS available_at, NULL AS status, NULL AS payload FROM (", $ready, ") ready_rows ",
             "UNION ALL ", $attention, ") decorations ORDER BY row_kind, run_id, ", $order,
         )
     };
 }
 
-macro_rules! page_lease_losses {
+macro_rules! page_attention {
     ($namespace:literal, $threshold:literal, $members:expr) => {
         attention_rows!(
-            "'attention' AS row_kind, t.workflow_run_id AS run_id, NULL AS task_queue, NULL AS task_kind, NULL AS type_name, NULL AS queue_unregistered, t.id AS task_id, t.lost_lease_count, t.last_lease_lost_at",
+            concat!("'attention' AS row_kind, t.workflow_run_id AS run_id, NULL AS task_queue, NULL AS task_kind, NULL AS type_name, NULL AS queue_unregistered, t.id AS task_id, ", attention_columns!()),
             $namespace, $threshold, $members
         )
     };
@@ -155,8 +155,8 @@ pub(super) const SQLITE_PAGE_TASK_DECORATIONS: &str = page_decorations!(
         "json_each($3) AS ids CROSS JOIN workflow_tasks t ON t.workflow_run_id=ids.value", "",
         "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")
     ),
-    page_lease_losses!("$4", "$5", "SELECT value FROM json_each($6)"),
-    "task_queue, task_kind, type_name, lost_lease_count DESC, task_id"
+    page_attention!("$4", "$5", "SELECT value FROM json_each($6)"),
+    "task_queue, task_kind, type_name, CASE WHEN blocked_since IS NULL THEN 1 ELSE 0 END, lost_lease_count DESC, task_id"
 );
 
 #[derive(Default)]
@@ -530,8 +530,8 @@ where
                     ready_types_mysql!(concat!(" AND BINARY t.namespace=BINARY $3 AND t.workflow_run_id IN (",
                         mysql_page_ids!("$4"), ")"), "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered",
                         queue_registration_check!(" AND BINARY w.namespace=BINARY t.namespace AND BINARY w.task_queue=BINARY t.queue")),
-                    page_lease_losses!("$5", "$6", mysql_page_ids!("$7")),
-                    "BINARY task_queue, task_kind, BINARY type_name, lost_lease_count DESC, task_id"
+                    page_attention!("$5", "$6", mysql_page_ids!("$7")),
+                    "BINARY task_queue, task_kind, BINARY type_name, CASE WHEN blocked_since IS NULL THEN 1 ELSE 0 END, lost_lease_count DESC, task_id"
                 ),
             ),
             _ => (
@@ -539,8 +539,8 @@ where
                 page_decorations!(
                     ready_types_postgres!(concat!(" AND t.workflow_run_id IN (", postgres_page_ids!("$3"), ")"),
                         "run_id, ", ", MIN(queue_unregistered) AS queue_unregistered", queue_registration_check!("")),
-                    page_lease_losses!("$4", "$5", postgres_page_ids!("$6")),
-                    "task_queue, task_kind, type_name, lost_lease_count DESC, task_id"
+                    page_attention!("$4", "$5", postgres_page_ids!("$6")),
+                    "task_queue, task_kind, type_name, CASE WHEN blocked_since IS NULL THEN 1 ELSE 0 END, lost_lease_count DESC, task_id"
                 ),
             ),
         };

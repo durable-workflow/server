@@ -1333,24 +1333,6 @@ where
         Ok(())
     }
 
-    pub(super) async fn transfer_workflow_turn(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        ordinal: i64,
-        task_id: &str,
-        replacement_id: &str,
-    ) -> Result<()> {
-        let changed = Self::query("UPDATE dw_workflow_turns SET writing_task_id=$1 WHERE workflow_run_id=$2 AND turn_sequence=$3 AND writing_task_id=$4 AND open_guard=1")
-            .bind(replacement_id).bind(run_id).bind(ordinal).bind(task_id).execute(&mut **tx).await?;
-        if DB::affected(changed) != 1 {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                "workflow_turn_writer_mismatch",
-            ));
-        }
-        Ok(())
-    }
-
     /// Close after applying the completion and before claiming any carried
     /// successor. The task's existing attempt receipt fences exact retries.
     pub(super) async fn advance_workflow_turn(

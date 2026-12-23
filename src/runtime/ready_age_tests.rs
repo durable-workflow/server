@@ -74,7 +74,7 @@ store_methods! {
         // Ordinary workflow faults schedule a new readiness episode. Move
         // each verified availability into the past to exercise the next
         // real claim without waiting through the full backoff.
-        let mut retry = self.ready_age_task("workflow").await;
+        let retry = self.ready_age_task("workflow").await;
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/Fixtures/workflow-task-fault-backoff-v1.json"
         )).unwrap();
@@ -86,16 +86,15 @@ store_methods! {
         for (index, reference) in delays.iter().enumerate() {
             let leased = self.poll(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0}), "workflow", "1.20").await.unwrap();
             assert_eq!(leased["task"]["task_id"], retry);
-            let old_origin = self.ready_age_origin(&retry).await;
             let failed = self.fail_workflow_task(&retry, json!({"lease_owner":"ready-age-worker",
                 "workflow_task_attempt":leased["task"]["workflow_task_attempt"],
                 "failure":{"message":"retry source control","type":"RuntimeException"}}),
                 Arc::new(Semaphore::new(1)), None).await.unwrap();
-            let next = failed["next_task_id"].as_str().unwrap();
-            let row = self.ready_age_row(next).await;
-            let created = DB::instant(&row, "created_at").unwrap();
+            assert_eq!(failed["next_task_id"], retry, "the same task is offered again");
+            let row = self.ready_age_row(&retry).await;
+            let failed_at = DB::instant(&row, "updated_at").unwrap();
             let available = DB::instant(&row, "available_at").unwrap();
-            let delay = (available - created).num_milliseconds();
+            let delay = (available - failed_at).num_milliseconds();
             let reference = reference.as_i64().unwrap();
             assert_eq!(DB::document_row(&row, "payload").unwrap()[super::task_failures::CONSECUTIVE_FAULTS], index + 1);
             assert!(delay >= previous_delay);
@@ -105,30 +104,20 @@ store_methods! {
                 let base = reference - reference_jitter;
                 assert!((base..=base + 255).contains(&delay), "fault {} had {delay} ms", index + 1);
             }
-            assert_eq!(self.ready_age_origin(&retry).await, old_origin);
-            assert_eq!(DB::optional_instant(&row, "ready_origin_at").unwrap(), Some(created));
+            assert_eq!(DB::optional_instant(&row, "ready_origin_at").unwrap(), Some(failed_at));
             assert_eq!(super::ready_age::origin::<DB>(&row, "workflow"), Some(available));
             previous_delay = delay;
             Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(now())).bind(next).execute(&self.pool).await.unwrap();
-            retry = next.to_owned();
+                .bind(DB::bind_time(now())).bind(&retry).execute(&self.pool).await.unwrap();
         }
         self.ready_age_retire(&retry).await;
 
-        // Repair's already-ready branch preserves its episode. Leased and
-        // replay-blocked branches commit a new origin with the repair sample.
-        for state in ["ready","leased","failed"] {
+        // Repair's already-ready branch preserves its episode. The leased one
+        // commits a new origin with the repair sample.
+        for state in ["ready","leased"] {
             let task=self.ready_age_task("workflow").await;
-            if state!="ready" {
-                let leased=self.poll(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0}),"workflow","1.20").await.unwrap();
-                if state=="failed" {
-                    self.fail_workflow_task(&task,json!({"lease_owner":"ready-age-worker",
-                        "workflow_task_attempt":leased["task"]["workflow_task_attempt"],
-                        "failure":{"message":"Recorded version 1 is outside supported range 2..2.",
-                            "type":"DurableWorkflow\\Exception\\NonDeterministicWorkflow",
-                            "reason":"version_marker_incompatible_range","sequence":1}}),
-                        Arc::new(Semaphore::new(1)),None).await.unwrap();
-                }
+            if state=="leased" {
+                self.poll(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0}),"workflow","1.20").await.unwrap();
             }
             Self::query("UPDATE workflow_tasks SET ready_origin_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(legacy)).bind(&task).execute(&self.pool).await.unwrap();

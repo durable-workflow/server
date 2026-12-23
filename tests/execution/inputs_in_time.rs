@@ -1,6 +1,6 @@
 //! Server #2109: a signal or an update that arrives before a wait's time
 //! limit wins against it, also when no worker runs until after the limit.
-use super::task_retry::{block, blocked_tasks, completes_run, event_count, open_tasks, repair, repair_worker, rows, send_message, timed_wait, unsafe_poll, wait_for_event};
+use super::task_retry::{block, completes_run, event_count, hold, open_tasks, repair, repair_worker, rows, send_message, timed_wait, unsafe_poll, wait_for_event};
 use super::*;
 
 async fn setup() -> (TestDatabase, Runtime, Router) {
@@ -184,31 +184,29 @@ async fn an_update_in_time_wins_while_no_worker_runs() {
     }
 }
 
-// The new code can't replay the run. Its blocked task gets one more turn when
-// the time limit is over, and a repair still finds the signal in time.
+// The new code can't replay the run. The time limit waits as long as the signal
+// that arrived in time does, and the next try still finds the signal.
 #[tokio::test]
-async fn a_signal_in_time_wins_after_the_repair_of_a_blocked_run() {
-    for blocked_again in [false, true] {
+async fn a_signal_in_time_wins_after_a_blocked_run_goes_on() {
+    for repaired in [false, true] {
         let (database, runtime, app) = setup().await;
         let started = waiting(&app, "blocked", json!([occurrence(2)])).await;
         send_message(&app, "blocked", "signal").await;
         let turn = unsafe_poll(&app, "workflow").await;
         block(&app, &turn).await;
-        assert_eq!(open_tasks(&app, "blocked").await, 0);
+        if repaired {
+            hold(&database).await;
+        }
         past_the_limit().await;
         assert_eq!(event_count(&events(&app, &started).await, "TimerFired"), 0);
-        let mut turn = unsafe_poll(&app, "workflow").await;
-        assert!(turn["workflow_signal_id"].is_string(), "offered once more: {turn}");
-        if blocked_again {
-            block(&app, &turn).await;
-            past_the_limit().await;
-            assert!(blocked_tasks(&database, &app, "blocked").await, "only once");
+        if repaired {
             assert_eq!(unsafe_poll(&app, "workflow").await, Value::Null);
-            let repaired = repair(&app, "blocked").await;
-            assert_eq!((repaired.0, &repaired.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", repaired.1);
-            turn = unsafe_poll(&app, "workflow").await;
+            let answer = repair(&app, "blocked").await;
+            assert_eq!((answer.0, &answer.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", answer.1);
         }
-        let finished = finish_task(&app, &turn, completes_run()).await;
+        let next = unsafe_poll(&app, "workflow").await;
+        assert_eq!((&next["task_id"], next["workflow_signal_id"].is_string()), (&turn["task_id"], true), "{next}");
+        let finished = finish_task(&app, &next, completes_run()).await;
         assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
         let history = events(&app, &started).await;
         assert_eq!((event_count(&history, "SignalApplied"), event_count(&history, "TimerFired")), (1, 0), "{history}");

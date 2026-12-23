@@ -1244,28 +1244,39 @@ successor. The repair closes the old turn at the recorded release and
 redispatches that same task so it can claim a new turn. The active cancellation
 deadline still applies.
 
-#### Recovering a replay-blocked run
+#### A run that no worker can replay
 
-When a worker reports that it cannot replay a run's history, for example after
-a deployment changed a condition key or a recorded command, the workflow task
-stays failed. The run and its history are kept. Workers are not offered that
-task again until an operator repairs the run. Deploy a compatible worker first, then
-send `POST /api/workflows/{id}/repair`. Repair makes the same task ready again
-on the same run with a higher attempt number. A signal or update that arrived
-before the failure is kept, and the replacement worker receives and consumes it.
+A changed workflow can fail to replay the history of a run that started with the
+old code, for example because a condition key or a recorded command is different.
+The run is then blocked. It stays open and keeps its history, and the Server tries
+it again by itself, for as long as it takes. The pause between two tries grows from
+a second to at most five minutes.
 
-A pending timer, a pending or running activity, an open child workflow and a
-waiting update don't stop a repair. They go on, and the repaired run sees their
-outcome. If more than one task of the run is blocked, one repair makes them all
-ready again. A run whose
-cancellation is requested can be repaired until its cleanup time is over. The
-task carries the request if it wasn't delivered yet, and the cleanup deadline
-stays the same.
+**What to do:** run a worker that can replay the history, for example by rolling
+back the change. That is all. When a new worker process registers on the task
+queue, the Server tries the blocked runs of that queue within about a minute.
 
-| Answer | Meaning | What to do |
-| --- | --- | --- |
-| `422 development_workflow_task_repair_active_work_unqualified` | The run has another ready or leased workflow task, for example because a timer fired or a signal arrived. `blocking_task_id` names it, and nothing changed | Let a worker that can replay the history run that task. If it's blocked too, repair the run then |
-| `409 cancellation_deadline_expired` | The run was cancelled and its cleanup time is over, so the Server is closing it | Nothing. The run can't be repaired |
+To see blocked runs, list the workflows with `task_attention=true` or look at
+`task_attention` in the run's description:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | `workflow_replay_blocked` |
+| `message`, `failure_type` | What the worker reported last |
+| `blocked_since` | The first of the failed tries in a row |
+| `consecutive` | How many tries in a row have failed |
+| `next_try_at` | When the Server offers the run again. `null` while a worker has it |
+| `workflow_task_id` | The task that is offered again |
+| `next_step` | What helps, in one sentence |
+
+`POST /api/workflows/{id}/repair` tries a blocked run now instead of at
+`next_try_at`. It changes nothing else, so a run that is repaired without a worker
+that can replay it is blocked again after the next try.
+
+Signals and updates that arrive meanwhile are kept. Timers, activities and child
+workflows go on, and when one of them ends, the run gets another try at once. A
+cancelled run can go on until its cleanup time is over; after that a repair answers
+`409 cancellation_deadline_expired`.
 
 #### Signal-with-start
 
@@ -1796,8 +1807,11 @@ each consecutive accepted fault, and includes up to 255 milliseconds of
 stable per-run jitter, capped at 60 seconds. A task created after successful
 progress begins with a fresh count. Run describe exposes the selected pending
 retry in `workflow_task_retry`. That view and run diagnostics show its
-`consecutive_fault_count` and `available_at`. Replay holds
-and waiting-for-history acknowledgements use their own paths.
+`consecutive_fault_count` and `available_at`. The retry is the same task with a
+higher attempt number. If the worker can't replay the run's history, the pause
+grows up to five minutes, see
+[A run that no worker can replay](#a-run-that-no-worker-can-replay). A
+waiting-for-history acknowledgement isn't a fault.
 
 A continue-as-new refused as `promoted_build_unavailable` and reported with
 that failure reason backs off on the same schedule. An accepted build-id or

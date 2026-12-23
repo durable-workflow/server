@@ -39,7 +39,8 @@ The explorer interleaves these steps:
 | `register-again` | the worker holding the activity registers its ID again, as after an outage, and reports the activity with its new token |
 | `overlapping-worker` | another process registers the ID, and the one holding the activity goes on with its first token |
 | `restart-worker` | the worker holding the activity dies and its ID registers again: nobody reports the activity |
-| `advance-clock` | moves the clock to the next timer or scheduled retry |
+| `block-replay`, `repair` | the worker reports that it can't replay the turn; an operator repairs the run during the pause |
+| `advance-clock` | moves the clock to the next timer, scheduled retry or end of a blocked task's pause |
 
 After its explicit steps, every execution drains. It sends the events not yet
 sent. The worker then takes every task it can without moving the clock. Then
@@ -64,6 +65,7 @@ until the run closes or nothing changes.
 | `turn-accepted` | the Server accepts a turn the script built from the task's own history |
 | `attempts-within-policy` | no activity attempt is delivered beyond what its retry policy allows (Server #2033) |
 | `attempt-survives-registration` | registering again adds no history, and the old and new tokens can both renew the held attempt exactly when it could be renewed before (Server #2033) |
+| `replay-blocks`, `blocked-run-shows`, `repair-tries-now` | after a worker couldn't replay a turn, the same task is offered again by itself; the run says that it's blocked for as long; a repair offers the task at once and changes nothing else (Server #2109) |
 | `published-spec` | every request and response validates against the published specs |
 | `server-error` | there is no 5xx response and no failed maintenance tick |
 
@@ -98,11 +100,11 @@ allow these, and nothing else:
   (`src/runtime/selections.rs`). A task that stayed ready while another
   turn ran may therefore name a wake that turn already consumed. The
   resume-context check accepts that wake, provided the history records it.
-- **The repaired first task.** A run's first task names no source. When it is
-  blocked, a later task can take its turn before a repair makes it ready
-  again, and then its history holds events that woke other tasks. The check
-  accepts that, provided the task named no source before either. Every task
-  that is leased again must name the source it named the last time.
+- **The first task tried again.** A run's first task names no source. When a
+  worker couldn't replay it, a later task can take its turn before the first is
+  offered again, and then its history holds events that woke other tasks. The
+  check accepts that, provided the task named no source before either. Every
+  task that is leased again must name the source it named the last time.
 
 ## Exploration
 

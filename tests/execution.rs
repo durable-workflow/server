@@ -444,6 +444,8 @@ mod waiting_history;
 mod inputs_in_time;
 #[path = "execution/task_retry.rs"]
 mod task_retry;
+#[path = "execution/blocked_runs.rs"]
+mod blocked_runs;
 
 #[path = "execution/selections.rs"]
 mod selections;

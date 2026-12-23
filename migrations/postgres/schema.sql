@@ -1238,7 +1238,8 @@ CREATE TABLE public.workflow_tasks (
     fairness_weight smallint DEFAULT '1'::smallint NOT NULL,
     ready_origin_at timestamp(6) without time zone,
     lost_lease_count bigint DEFAULT 0 NOT NULL,
-    last_lease_lost_at timestamp(6) without time zone
+    last_lease_lost_at timestamp(6) without time zone,
+    blocked_since timestamp(6) without time zone
 );
 
 CREATE TABLE public.workflow_update_validation_tasks (

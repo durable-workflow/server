@@ -363,10 +363,26 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
     }
 }
 
-/// The statements that remove [`CHILD_SUMMARY_TABLE`] and its triggers, each
-/// with the error for an object that isn't there. The table goes last: a
-/// trigger without it would make every write to the trigger's table fail.
-fn removals() -> Vec<(String, Option<u16>)> {
+/// Server #2109: a run that no worker could replay is tried again by itself
+/// now. Of the runs that are blocked, one task each becomes an open one: one
+/// that runs the workflow, before an update's.
+const OPEN_BLOCKED_TASKS: &str = "UPDATE workflow_tasks SET status='ready',blocked_since=COALESCE(updated_at,leased_at,created_at),
+    available_at=UTC_TIMESTAMP(6)+INTERVAL 1 MINUTE,ready_origin_at=UTC_TIMESTAMP(6),
+    leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_available_at=NULL
+WHERE id IN (
+    SELECT id FROM (
+        SELECT t.id AS id,ROW_NUMBER() OVER (PARTITION BY t.workflow_run_id ORDER BY CASE WHEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.workflow_update_id')),'null') IS NULL THEN 0 ELSE 1 END,t.available_at,t.created_at,t.id) AS place
+        FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id
+        WHERE t.task_type='workflow' AND t.status='failed' AND JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.replay_blocked'))='true' AND r.status IN ('pending','running','waiting')
+            AND NOT EXISTS (SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status IN ('ready','leased') AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(o.payload,'$.workflow_update_id')),'null') IS NULL)
+    ) blocked WHERE place=1
+)";
+
+/// The statements that change the schema, each with the error for a change
+/// that is already made. They remove [`CHILD_SUMMARY_TABLE`] and its triggers,
+/// the table after them: a trigger without it would make every write to the
+/// trigger's table fail.
+fn changes() -> Vec<(String, Option<u16>)> {
     let mut statements = Vec::new();
     // 3.75.1 and older replaced a trigger by way of a second one, `_repair`.
     for suffix in ["", "_repair"] {
@@ -377,6 +393,7 @@ fn removals() -> Vec<(String, Option<u16>)> {
         }
     }
     statements.push((format!("DROP TABLE IF EXISTS {CHILD_SUMMARY_TABLE}"), None));
+    statements.push(("ALTER TABLE workflow_tasks ADD COLUMN blocked_since datetime(6) DEFAULT NULL".into(), Some(1060)));
     statements
 }
 
@@ -405,6 +422,10 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     let actual = catalog(connection).await?;
     if resumed && !actual.contains_key(CHILD_SUMMARY_TABLE) {
         expected.remove(CHILD_SUMMARY_TABLE);
+        let changed = flavor.expected();
+        if actual.get("workflow_tasks") == changed.get("workflow_tasks") {
+            expected.extend(changed.get_key_value("workflow_tasks").map(|(name, ddl)| (name.clone(), ddl.clone())));
+        }
     }
     if actual != expected || stored_code(connection).await?.iter().any(|name| !name.starts_with(CHILD_SUMMARY_PREFIX)) {
         return Err(mismatch());
@@ -412,10 +433,10 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     Ok(resumed)
 }
 
-/// Removes the table, the triggers and the stored code that this schema no
-/// longer has.
-async fn remove(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
-    for (statement, absent) in removals() {
+/// Makes [`changes`], and removes the stored code that this schema no longer
+/// has.
+async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
+    for (statement, absent) in changes() {
         match connection.execute(AssertSqlSafe(statement)).await {
             Ok(_) => changed = true,
             Err(error) if absent.is_some() && database_error(&error) == absent => {}
@@ -475,12 +496,13 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
         if !resumed {
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await?;
         }
-        remove(&mut connection, flavor, resumed).await?;
+        change(&mut connection, flavor, resumed).await?;
         if catalog(&mut connection).await? != flavor.expected() {
             return Err(mismatch());
         }
         let migration = flavor.migration();
         let mut tx = connection.begin().await?;
+        sqlx::query(OPEN_BLOCKED_TASKS).execute(&mut *tx).await?;
         // The first maintenance pass writes the summary of every open run (#2069).
         sqlx::query("INSERT INTO dw_run_summary_outbox(run_id) SELECT id FROM workflow_runs WHERE closed_at IS NULL")
             .execute(&mut *tx).await?;
@@ -1821,12 +1843,10 @@ mod tests {
             connection.execute(AssertSqlSafe(statement)).await.unwrap();
         }
         let previous = flavor.previous();
-        for statement in [
-            "INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,closed_at) VALUES
-                ('open','a',1,'echo','echo','waiting',NULL),('closed','b',1,'echo','echo','completed',CURRENT_TIMESTAMP)".to_owned(),
+        for statement in super::super::schema_upgrade::BLOCKED_RUNS.iter().map(|statement| (*statement).to_owned()).chain([
             format!("UPDATE dw_server_schema SET version={},bootstrap_checksum=X'{}'", previous.version, previous.checksum),
             format!("UPDATE _sqlx_migrations SET version={},checksum=X'{}'", previous.version, previous.checksum),
-        ] {
+        ]) {
             connection.execute(AssertSqlSafe(statement)).await.unwrap();
         }
         (connection, flavor)
@@ -1842,24 +1862,27 @@ mod tests {
     async fn upgraded(db: &Database, connection: &mut MySqlConnection) {
         MySqlStorage::check(db.options.clone()).await.unwrap();
         // The first maintenance pass writes the summary of every open run.
-        let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox").fetch_all(&mut *connection).await.unwrap();
-        assert_eq!(queued, ["open"]);
+        let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox ORDER BY run_id").fetch_all(&mut *connection).await.unwrap();
+        assert_eq!(queued, ["goes-on", "open", "update"]);
+        let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
+        assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut *connection).await.unwrap(), expected);
         assert_eq!(upgrade(db.options.clone()).await.unwrap().1, VERSION, "a second run only checks");
     }
 
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
-        let last = removals().len();
-        // Before the first statement, among the triggers, before the table, and
-        // after it. `last + 1` also removes the view.
-        for stop in [0, 1, 27, 28, last - 1, last, last + 1] {
+        let last = changes().len();
+        // Before the first statement, among the triggers, before the table,
+        // between it and the new column, and after both. `last + 1` also
+        // removes the view.
+        for stop in [0, 1, 27, 28, last - 2, last - 1, last, last + 1] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
             let view = (format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), None);
-            for (statement, absent) in removals().into_iter().chain([view]).take(stop) {
+            for (statement, absent) in changes().into_iter().chain([view]).take(stop) {
                 if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
                     assert_eq!(database_error(&error), absent);
                 }
@@ -1914,7 +1937,7 @@ mod tests {
             if !code {
                 // Server #2105: 3.75.0 and 3.75.1 ran without the stored code.
                 let stored = [format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), format!("DROP FUNCTION {CHILD_SUMMARY_CATALOG}")];
-                for statement in stored.into_iter().chain(removals().into_iter().take(27).map(|(statement, _)| statement)) {
+                for statement in stored.into_iter().chain(changes().into_iter().take(27).map(|(statement, _)| statement)) {
                     connection.execute(AssertSqlSafe(statement)).await.unwrap();
                 }
             }
