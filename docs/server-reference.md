@@ -2239,7 +2239,9 @@ closure state that stopped their leased task.
 
 For a two-member activity/timer selection, a worker can send
 `cancel_selection_operation` with the recorded selection group, losing member
-coordinates, and durable operation identity. Native preserves the recorded
+coordinates, and durable operation identity. The identity may be left out, for
+example for a loser that the same completion starts. `SelectionOperationCancelled`
+records it. A completion can start any number of selections. Native preserves the recorded
 `SelectionResolved` winner. If the loser is still open, Native cancels it and
 records `SelectionOperationCancelled` in the same fenced completion. A losing
 operation that already settled keeps its outcome. The command applies during

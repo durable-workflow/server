@@ -1159,3 +1159,42 @@ async fn a_child_holds_the_cancellation_of_its_group_until_it_ends() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// A workflow starts two races in one task, and their conditions come true in
+/// it. Both are decided there, and it cancels both losers, whose IDs only the
+/// Server knows so far. An ID that names another step is refused.
+#[tokio::test]
+async fn one_completion_starts_and_decides_two_races_and_cancels_their_losers() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    let mut case = Case::new(&app, &database, "two-races", Race, false, Arrives::Signal).await;
+    let task = case.claim().await.unwrap();
+    let mut commands = Vec::new();
+    for base in [1, 3] {
+        case.base = base;
+        commands.extend([case.command(0), case.command(1)]);
+    }
+    commands.push(json!({"type": "record_side_effect", "result": envelope(Payload::Null)}));
+    for base in [1, 3] {
+        commands.push(resolve(&json!(base + 1)));
+        commands.push(json!({"type": "cancel_selection_operation", "selection_group_id": format!("select-calls:{base}:2"), "member_key": "step",
+            "member_index": 0, "member_base_sequence": base, "member_size": 1, "operation_kind": "timer"}));
+    }
+    let mut wrong = commands.clone();
+    wrong.last_mut().unwrap()["operation_identity"] = json!("another");
+    let refused = case.complete(&task, wrong).await.unwrap_err();
+    assert!(refused.contains("409 \"selection_cancellation_member_mismatch\""), "{refused}");
+    commands.push(json!({"type": "complete_workflow", "result": envelope(Payload::Null)}));
+    let body = case.complete(&task, commands).await.unwrap();
+    assert_eq!(body["run_status"], "completed", "{body}");
+    let history = case.history().await;
+    let timers: Vec<_> = of(&history, "TimerScheduled").iter().map(|event| event["payload"]["timer_id"].clone()).collect();
+    let cancelled: Vec<_> = of(&history, "SelectionOperationCancelled").iter().map(|event| event["payload"]["operation_identity"].clone()).collect();
+    assert_eq!((timers.len(), &cancelled), (2, &timers), "{}", names(&history));
+    let winners: Vec<_> = of(&history, "SelectionResolved").iter().map(|event| event["payload"]["member_key"].clone()).collect();
+    assert_eq!(winners, [json!("a"), json!("a")], "{}", names(&history));
+    runtime.close().await;
+    database.remove().await;
+}

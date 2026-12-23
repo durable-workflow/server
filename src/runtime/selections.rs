@@ -309,14 +309,12 @@ pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
         let group = selection(&leaf).unwrap()["parallel_group_id"].as_str().unwrap();
         groups.entry(group.to_owned()).or_default().push((offset, leaf));
     }
-    let mut new_selection = false;
     for members in groups.into_values() {
         let (first_offset, first_leaf) = &members[0];
         let first = selection(first_leaf).unwrap();
-        if first["parallel_group_size"] != members.len() || new_selection {
+        if first["parallel_group_size"] != members.len() {
             return Err(unqualified());
         }
-        new_selection = true;
         let mut previous = None;
         for (index, (offset, leaf)) in members.iter().enumerate() {
             let entry = selection(leaf).unwrap();

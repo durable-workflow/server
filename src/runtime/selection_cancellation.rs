@@ -25,7 +25,9 @@ struct Member<'a> {
     base: i64,
     size: i64,
     kind: &'a str,
-    identity: &'a str,
+    /// The worker doesn't know the ID of a step that the same completion
+    /// started. The group and the sequence name it.
+    identity: Option<&'a str>,
 }
 
 fn invalid() -> RuntimeError {
@@ -59,10 +61,10 @@ impl<'a> Member<'a> {
             .as_str()
             .filter(|kind| matches!(*kind, "activity" | "timer"))
             .ok_or_else(invalid)?;
-        let identity = command["operation_identity"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(invalid)?;
+        let identity = match &command["operation_identity"] {
+            Value::Null => None,
+            identity => Some(identity.as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?),
+        };
         // `select-calls:{base}:{size}`, in its canonical spelling. Member 0
         // opens the selection and member 1 closes it.
         let (base, size) = group
@@ -92,8 +94,8 @@ impl<'a> Member<'a> {
         })
     }
 
-    fn matches_schedule(&self, physical_sequence: i64, metadata: &Value) -> bool {
-        physical_sequence == self.sequence
+    fn matches_schedule(&self, id: &str, metadata: &Value) -> bool {
+        self.identity.is_none_or(|identity| identity == id)
             && metadata["parallel_group_id"] == self.group
             && metadata["parallel_group_kind"] == "mixed"
             && metadata["parallel_group_mode"] == "select"
@@ -142,13 +144,13 @@ store_methods! {
             return Err(mismatch());
         }
         let at = now();
+        let identity;
         if member.kind == "activity" {
-            let execution = Self::query("SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND id=$2")
-                .bind(run_id).bind(member.identity).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
+            let execution = Self::query("SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND sequence=$2")
+                .bind(run_id).bind(member.sequence).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
             let metadata = selections::activity_metadata(DB::optional_document_row(&execution, "parallel_group_path")?)?;
-            if DB::string(&execution, "id")? != member.identity
-                || !member.matches_schedule(DB::number(&execution, "sequence")?, &metadata)
-            {
+            identity = DB::string(&execution, "id")?;
+            if !member.matches_schedule(&identity, &metadata) {
                 return Err(mismatch());
             }
             if !matches!(DB::string(&execution, "status")?.as_str(), "pending" | "running") {
@@ -156,7 +158,7 @@ store_methods! {
             }
             let attempt = if let Some(id) = DB::optional_string(&execution, "current_attempt_id")? {
                 Some(Self::query("SELECT * FROM activity_attempts WHERE workflow_run_id=$1 AND activity_execution_id=$2 AND id=$3")
-                    .bind(run_id).bind(member.identity).bind(&id).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?)
+                    .bind(run_id).bind(&identity).bind(&id).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?)
             } else {
                 None
             };
@@ -166,24 +168,23 @@ store_methods! {
             let (payload, activity_task) = Self::cancel_activity_execution(tx, run_id, &execution, attempt.as_ref(), at, None, None).await?;
             Self::append(tx, run_id, "ActivityCancelled", payload, Some(&activity_task), None).await?;
         } else {
-            let timer = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND id=$2")
-                .bind(run_id).bind(member.identity).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
+            let timer = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence=$2")
+                .bind(run_id).bind(member.sequence).fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
             let payload = Self::timer_cancellation_payload(tx, run_id, &timer, at).await?;
-            if DB::string(&timer, "id")? != member.identity
-                || !member.matches_schedule(DB::number(&timer, "sequence")?, &payload)
-            {
+            identity = DB::string(&timer, "id")?;
+            if !member.matches_schedule(&identity, &payload) {
                 return Err(mismatch());
             }
             if DB::string(&timer, "status")? != "pending" {
                 return Ok(());
             }
             tx.charge_rows(2)?;
-            Self::record_timer_cancellation(tx, run_id, member.identity, payload, Some(task_id)).await?;
+            Self::record_timer_cancellation(tx, run_id, &identity, payload, Some(task_id)).await?;
         }
         let receipt = json!({
             "selection_group_id": member.group, "member_key": member.key, "member_index": member.index,
             "member_base_sequence": member.sequence, "member_size": 1, "operation_kind": member.kind,
-            "operation_identity": member.identity, "cancelled_at": super::cancellation_scopes::iso(at),
+            "operation_identity": identity, "cancelled_at": super::cancellation_scopes::iso(at),
         });
         Self::append(tx, run_id, "SelectionOperationCancelled", receipt, Some(task_id), None).await
     }
