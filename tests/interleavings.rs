@@ -152,7 +152,7 @@ fn ordering(spec: &str) -> (&'static model::Scenario, Vec<model::Action>) {
 /// Orderings that broke an invariant once and that the fast tier's search
 /// doesn't reach.
 const FOUND: [(&str, &str); 1] = [
-    ("Server #2165", "cancel-child-update:start,register[u],poll-workflow,turn-step,fail-child,poll-workflow,request-cancellation,\
+    ("Server #2165", "cancel-child-update:start,register[u],poll-workflow,turn-step,fail-child,poll-workflow,cancel,\
         turn-step,poll-workflow,poll-activity,turn-step,complete-activity"),
 ];
 

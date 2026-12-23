@@ -960,7 +960,7 @@ completion and started its target as a new run under a policy that allows
 cancel and propagates it (`ServiceCallCancellationOrigin`). Native does the
 same.
 
-**Request** (`POST /api/workflows/{id}/request-cancellation`). Before any
+**Request** (`POST /api/workflows/{id}/cancel`). Before any
 write, after the run-not-active check, the Server's
 `NexusCooperativeCancellationPolicy::requestUnavailable` runs for a caller
 with an open sync call that waits for completion (a `ServiceCallStarted`

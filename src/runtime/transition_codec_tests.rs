@@ -68,6 +68,7 @@ async fn cancellation_request_does_not_wait_for_read_codec_capacity() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = runtime(&directory).await;
     start(&runtime, "codec-cancel").await;
+    poll(&runtime).await;
     let _held = runtime.signal_codec.clone().acquire_owned().await.unwrap();
     let (status, accepted) = tokio::time::timeout(
         DECISIVE,

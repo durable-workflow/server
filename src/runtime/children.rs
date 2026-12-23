@@ -132,12 +132,7 @@ pub(super) fn validate_child(command: &Value, protected_arguments: bool) -> Resu
     Ok(())
 }
 
-const PARENT_CLOSE_POLICIES: [&str; 4] = [
-    "abandon",
-    "request_cancel",
-    "request_cancellation",
-    "terminate",
-];
+const PARENT_CLOSE_POLICIES: [&str; 3] = ["abandon", "request_cancellation", "terminate"];
 const CANCELLATION_POLICIES: [&str; 3] = ["try_cancel", "wait_cancellation_completed", "abandon"];
 
 /// A child's parent-close and cancellation policies.
@@ -187,7 +182,7 @@ pub(super) fn policies(command: &Value) -> Result<ChildPolicies> {
         return Err(error);
     }
     if parent_close.as_deref().is_some_and(|value| !PARENT_CLOSE_POLICIES.contains(&value)) {
-        let message = "The parent_close_policy must be one of: abandon, request_cancel, request_cancellation, terminate.";
+        let message = "The parent_close_policy must be one of: abandon, request_cancellation, terminate.";
         return Err(super::validation::invalid("commands.0.parent_close_policy", message));
     }
     Ok(ChildPolicies {
@@ -547,6 +542,20 @@ where
         Self::resolve_child(tx, child, ChildResolution::Completed(output), closed_at).await
     }
 
+    /// Whether the run's or a scope's cancellation asked this child to stop
+    /// and is held until it has.
+    async fn cancellation_awaits_child(tx: &mut Transaction<'_, DB>, parent_run: &str, sequence: i64) -> Result<bool> {
+        for request in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ChildCancellationRequested'")
+            .bind(parent_run).fetch_all(&mut **tx).await?
+        {
+            let request = DB::document_row(&request, "payload")?;
+            if request["sequence"] == sequence && request["policy"] == "wait_cancellation_completed" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn resolve_child(
         tx: &mut Transaction<'_, DB>,
         child: &DB::Row,
@@ -717,7 +726,10 @@ where
         }
         super::selections::merge(&mut payload, &parallel);
         let event_id = Self::append_returning(tx, &parent_run, event_type, payload, None, None).await?;
-        if Self::cancel_remaining_siblings(
+        // A cancellation that waits for this child goes on now. Its group or
+        // race has ended with it, and gets no outcome of its own.
+        let cancelled = parallel.get("parallel_group_id").is_some() && Self::cancellation_awaits_child(tx, &parent_run, sequence).await?;
+        if !cancelled && Self::cancel_remaining_siblings(
             tx, &parent_run, &parallel, matches!(resolution, ChildResolution::Completed(_)),
         ).await? {
             return Ok(());
@@ -726,12 +738,12 @@ where
         // last successful member observes every committed call under the same
         // parent transition lock; any failed member wakes the parent at once,
         // except in a `settle` group, which waits for every outcome.
-        if (matches!(resolution, ChildResolution::Completed(_)) || super::all_groups::settles(&parallel))
+        if !cancelled && (matches!(resolution, ChildResolution::Completed(_)) || super::all_groups::settles(&parallel))
             && !Self::all_groups_closed(tx, &parent_run, &parallel).await?
         {
             return Ok(());
         }
-        if super::selections::is_selection(&parallel) {
+        if !cancelled && super::selections::is_selection(&parallel) {
             let first_child_run = if link_id == call_id {
                 child_run.clone()
             } else {

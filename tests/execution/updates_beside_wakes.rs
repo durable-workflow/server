@@ -209,7 +209,7 @@ async fn own_turn(app: &Router) -> Value {
 }
 
 async fn cancel(app: &Router, workflow: &str) -> Value {
-    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"), json!({"cleanup_timeout_seconds":300})).await;
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"), json!({"cleanup_timeout_seconds":300})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     body["cancellation_request"]["request_id"].clone()
 }

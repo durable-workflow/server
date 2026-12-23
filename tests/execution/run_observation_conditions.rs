@@ -376,7 +376,7 @@ async fn run_observation_conditions_cancellation_closes_the_persisted_wait() {
         &app,
         "POST",
         &format!(
-            "/api/workflows/condition-cancel/runs/{}/cancel",
+            "/api/workflows/condition-cancel/runs/{}/terminate",
             run["run_id"].as_str().unwrap()
         ),
         json!({"reason":"stop condition"}),

@@ -134,7 +134,7 @@ async fn a_cooperative_cancellation_completes_over_a_thousand_open_timers() {
     let app = router(runtime.clone());
     let started = start(&app, "crowded-cooperative").await;
     fill(&app, "worker", json!(["echo"]), "crowded-cooperative", &started["run_id"], Open::Timers).await;
-    let (status, requested) = request(&app, "POST", "/api/workflows/crowded-cooperative/request-cancellation",
+    let (status, requested) = request(&app, "POST", "/api/workflows/crowded-cooperative/cancel",
         json!({"reason":"close it all","cleanup_timeout_seconds":60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let pending = requested["cancellation_request"].clone();

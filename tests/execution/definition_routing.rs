@@ -128,3 +128,46 @@ async fn reads_report_a_blocked_definition_route() {
     assert_eq!(described["definition_routing"]["status"], "replay_required", "{described}");
     assert_eq!(described["definition_routing"]["blocked"], false);
 }
+
+// Server #2181: an edit of the workflow left every query of the runs that
+// started before it without a worker, while the runs themselves went on.
+#[tokio::test]
+async fn a_worker_with_an_edited_workflow_answers_queries_of_runs_that_started_before() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let queries = json!(["query_tasks", super::ENTRY_VALIDATION]);
+    worker(&app, "original", Some("sha256:original"), queries.clone()).await;
+    start(&app, "edited").await;
+    let task = poll(&app, "original", "workflow").await;
+    let waits = json!([{"type":"open_signal_wait","signal_name":"finish"}]);
+    assert_eq!(finish_task(&app, &task, waits).await.0, StatusCode::OK);
+    deregister(&app, "original").await;
+    worker(&app, "edited", Some("sha256:edited"), queries).await;
+
+    let ask = || {
+        let app = app.clone();
+        tokio::spawn(async move { request(&app, "POST", "/api/workflows/edited/query/state", json!({})).await })
+    };
+    let answer = |query: &Value, kind: &str, mut body: Value| {
+        body["lease_owner"] = query["lease_owner"].clone();
+        body["query_task_attempt"] = query["query_task_attempt"].clone();
+        let (app, path) = (app.clone(), format!("/api/worker/query-tasks/{}/{kind}", query["query_task_id"].as_str().unwrap()));
+        async move { request(&app, "POST", &path, body).await }
+    };
+    let asked = ask();
+    let query = await_query(&app, "edited").await;
+    let (status, body) = answer(&query, "complete", json!({"result_envelope":envelope(Payload::Long(7))})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = asked.await.unwrap();
+    assert_eq!((status, &body["result_envelope"]), (StatusCode::OK, &envelope(Payload::Long(7))), "{body}");
+
+    // An edit that no longer fits the history: the caller reads why.
+    let asked = ask();
+    let query = await_query(&app, "edited").await;
+    let (status, body) = answer(&query, "fail", json!({"failure":{"reason":"query_rejected",
+        "message":"The workflow no longer matches its history.","type":"NonDeterministicWorkflow"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = asked.await.unwrap();
+    assert_eq!((status, &body["reason"], &body["message"]), (StatusCode::CONFLICT, &json!("query_rejected"),
+        &json!("The workflow no longer matches its history.")), "{body}");
+}

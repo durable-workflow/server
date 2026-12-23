@@ -377,7 +377,7 @@ async fn an_applied_update_is_answered_after_the_runs_cancellation() {
     let lab = Lab::new(condition(None)).await;
     let update = lab.update("set").await;
     let task = lab.claim("w").await;
-    let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/request-cancellation", json!({"cleanup_timeout_seconds": 60})).await;
+    let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 60})).await;
     assert!(status.is_success(), "{body}");
     lab.completes(&task, json!([answered(&update)])).await;
     assert_eq!(lab.answer(&update).await["update_status"], "completed");

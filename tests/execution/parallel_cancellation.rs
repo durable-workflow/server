@@ -33,7 +33,7 @@ async fn a_parallel_timer_group_is_cancelled_by_one_delivery() {
     let task = cooperative_poll(&app, "workflow").await;
     let scheduled = finish_task(&app, &task, json!([parallel_timer(0), parallel_timer(1), parallel_timer(2)])).await;
     assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
-    let requested = request(&app, "POST", "/api/workflows/parallel-cancel/request-cancellation",
+    let requested = request(&app, "POST", "/api/workflows/parallel-cancel/cancel",
         json!({"reason":"stop the group","cleanup_timeout_seconds":30})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     let request_id = requested.1["cancellation_request"]["request_id"].clone();
@@ -115,7 +115,7 @@ async fn activity_groups_and_selection_handles_take_one_delivery() {
         let task = cooperative_poll(&app, "workflow").await;
         let scheduled = finish_task(&app, &task, commands).await;
         assert_eq!(scheduled.0, StatusCode::OK, "{name}: {}", scheduled.1);
-        let requested = request(&app, "POST", "/api/workflows/group-cancel/request-cancellation",
+        let requested = request(&app, "POST", "/api/workflows/group-cancel/cancel",
             json!({"reason":"stop the group","cleanup_timeout_seconds":30})).await;
         assert_eq!(requested.0, StatusCode::ACCEPTED, "{name}: {}", requested.1);
         let request_id = requested.1["cancellation_request"]["request_id"].clone();

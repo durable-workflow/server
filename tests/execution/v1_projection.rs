@@ -26,7 +26,5 @@ async fn a_run_copied_from_waterline_1_is_read_only() {
         let (status, refusal) = request(&app, "POST", &path, body).await;
         assert_eq!((status, &refusal["reason"]), (StatusCode::CONFLICT, &json!("v1_projection_read_only")), "{path}: {refusal}");
     }
-    let (status, refusal) = request(&app, "POST", &format!("{base}/request-cancellation"), json!({})).await;
-    assert_eq!((status, &refusal["reason"]), (StatusCode::CONFLICT, &json!("legacy_v1_operation_not_supported")), "{refusal}");
     assert_eq!(table_counts(&database).await, before);
 }

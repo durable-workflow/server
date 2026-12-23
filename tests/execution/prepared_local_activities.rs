@@ -486,7 +486,7 @@ async fn run_cancellation_fences_the_prepared_attempt_once_and_keeps_the_claim()
     let task = claim(&app, "fenced-worker").await;
     let (_, prepared) = prepare(&app, &task, 1, "first", descriptor(json!({"start_to_close_timeout":60}))).await;
     let attempt = prepared["activity_attempt_id"].clone();
-    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-cancel/request-cancellation", json!({})).await;
+    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-cancel/cancel", json!({})).await;
     assert!(status.is_success(), "{requested}");
 
     let (status, fenced) = operate(&app, &task, &attempt, "control", json!({"renew_lease":true})).await;
@@ -541,7 +541,7 @@ async fn cleanup_proving_the_delivered_request_runs_under_it() {
     let task = claim(&app, "cleanup-worker").await;
     let (status, timer) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
     assert_eq!(status, StatusCode::OK, "{timer}");
-    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-cleanup/request-cancellation",
+    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-cleanup/cancel",
         json!({"reason":"stop","cleanup_timeout_seconds":60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let request_id = requested["cancellation_request"]["request_id"].clone();
@@ -603,7 +603,7 @@ async fn a_waiting_local_policy_holds_delivery_until_the_stop_receipt() {
     let scheduled = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityScheduled").unwrap();
     assert_eq!(scheduled["payload"]["activity"]["cancellation_policy"], "wait_cancellation_completed", "{scheduled}");
 
-    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-policy/request-cancellation", json!({"cleanup_timeout_seconds":60})).await;
+    let (status, requested) = request(&app, "POST", "/api/workflows/prepared-policy/cancel", json!({"cleanup_timeout_seconds":60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let request_id = requested["cancellation_request"]["request_id"].clone();
     let (_, fenced) = operate(&app, &task, &attempt, "control", json!({})).await;
@@ -637,7 +637,7 @@ async fn a_local_prefix_is_accepted_before_a_cancellation_is_delivered() {
     register(&app, "local-worker", json!(["cooperative_cancellation", PREPARED])).await;
     let run = start(&app, "local-cancelled").await;
     let task = claim(&app, "local-worker").await;
-    let (status, body) = request(&app, "POST", "/api/workflows/local-cancelled/request-cancellation", json!({})).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/local-cancelled/cancel", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let commands = json!([{"type":"record_side_effect","result":envelope(Payload::Long(7))}, marker("before-local")]);
     let (status, receipt) = checkpoint(&app, &task, json!({"checkpoint_id":"local-1","start_sequence":1,"commands":commands}), "1.20").await;

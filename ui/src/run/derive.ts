@@ -169,6 +169,19 @@ export function runDiagnostics(input: {
     });
   }
 
+  const cancellation = describe?.cancellation_request;
+  if (cancellation) {
+    results.push({
+      id: 'cleaning-up',
+      severity: 'info',
+      title: cancellation.delivered_at ? 'Cleaning up' : 'Cancellation requested',
+      detail: [
+        cancellation.delivered_at ? null : 'No worker has taken the request yet.',
+        `The run closes when its cleanup is done, at ${formatTimestamp(cancellation.cleanup_deadline_at)} at the latest. Terminate closes it now.`,
+      ].filter(Boolean).join(' '),
+    });
+  }
+
   const pressure = describe?.history_budget_pressure ?? str(observation?.history_budget_pressure as Json | undefined);
   if (pressure && pressure !== 'ok') {
     results.push({

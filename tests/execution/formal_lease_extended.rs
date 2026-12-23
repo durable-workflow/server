@@ -272,7 +272,7 @@ impl<'a> LeaseExtendedReplay<'a> {
         let (st, body) = request(
             &self.app,
             "POST",
-            &format!("/api/workflows/{}/request-cancellation", self.wf_id),
+            &format!("/api/workflows/{}/cancel", self.wf_id),
             json!({"reason":"formal lease extended","cleanup_timeout_seconds": timeout}),
         )
         .await;
@@ -351,7 +351,7 @@ impl<'a> LeaseExtendedReplay<'a> {
         let (st, body) = request(
             &self.app,
             "POST",
-            &format!("/api/workflows/{}/cancel", self.wf_id),
+            &format!("/api/workflows/{}/terminate", self.wf_id),
             json!({"reason":"direct cancel"}),
         )
         .await;

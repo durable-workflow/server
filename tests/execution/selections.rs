@@ -30,7 +30,7 @@ async fn cancellation_retains_original_timer_selection_metadata_across_reopen() 
         &app,
         "POST",
         &format!(
-            "/api/workflows/{}/cancel",
+            "/api/workflows/{}/terminate",
             started["workflow_id"].as_str().unwrap()
         ),
         json!({"reason":"retain authored timer identity"}),

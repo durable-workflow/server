@@ -871,3 +871,28 @@ mod terminal_races {
         }
     }
 }
+
+// Server #2181: a validator decides updates of a run that started before its
+// workflow was edited.
+#[tokio::test]
+async fn a_validator_of_an_edited_workflow_decides_updates_of_an_older_run() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for (worker, fingerprint) in [("original", "sha256:original"), ("edited", "sha256:edited")] {
+        let mut registration = validating_registration(worker, "eq", Some(json!(["approve_me"])), true);
+        registration["workflow_definition_fingerprints"] = json!({"echo":fingerprint});
+        let (status, body) = request(&app, "POST", "/api/worker/register", registration).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        if worker == "original" {
+            waiting_run(&app, "edited-validated", "eq", worker).await;
+            let (status, body) = request(&app, "DELETE", "/api/workers/original", Value::Null).await;
+            assert!(status.is_success(), "{body}");
+        }
+    }
+    let pending = send_update(&app, "edited-validated", "approve_me", update_body(1, Some("edited-1")));
+    let task = poll_validation(&app, "edited", "eq").await;
+    let id = task["update_validation_task_id"].as_str().unwrap();
+    let (status, body) = complete(&app, id, "approve", json!({"lease_owner":"edited","update_validation_attempt":1})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pending.abort();
+}

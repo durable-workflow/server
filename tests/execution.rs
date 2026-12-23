@@ -30,6 +30,8 @@ mod published_schemas;
 /// A whole run of this binary reaches every route an allowance names.
 const AUDIT_SCHEMA_ALLOWANCES: bool = true;
 
+#[path = "execution/one_cancel.rs"]
+mod one_cancel;
 #[path = "execution/schedules.rs"]
 mod schedules;
 
@@ -4025,7 +4027,7 @@ async fn cooperative_root_request_preserves_original_context_across_duplicates_a
     let workflow = json!("cooperative-root");
     let run = started["run_id"].clone();
     let path = format!(
-        "/api/workflows/cooperative-root/runs/{}/request-cancellation",
+        "/api/workflows/cooperative-root/runs/{}/cancel",
         run.as_str().unwrap()
     );
     let prefix = run_history(&app_b, &workflow, &run).await;
@@ -4171,7 +4173,7 @@ async fn cooperative_root_request_requires_original_capable_claim_not_later_flee
             &app,
             "POST",
             &format!(
-                "/api/workflows/immutable-claim/runs/{}/request-cancellation",
+                "/api/workflows/immutable-claim/runs/{}/cancel",
                 started["run_id"].as_str().unwrap()
             ),
             json!({"reason":"original","cleanup_timeout_seconds":30}),
@@ -4208,7 +4210,7 @@ async fn cooperative_requested_root_requires_capable_poll() {
     let app = router(runtime.clone());
     let started = start(&app, "requested-root").await;
     let path = format!(
-        "/api/workflows/requested-root/runs/{}/request-cancellation",
+        "/api/workflows/requested-root/runs/{}/cancel",
         started["run_id"].as_str().unwrap()
     );
     let accepted = request(
@@ -4288,7 +4290,7 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
     let workflow = json!("concurrent-root");
     let run = &started["run_id"];
     let path = format!(
-        "/api/workflows/concurrent-root/runs/{}/request-cancellation",
+        "/api/workflows/concurrent-root/runs/{}/cancel",
         run.as_str().unwrap()
     );
     let prefix = run_history(&app_a, &workflow, run).await;
@@ -4296,7 +4298,7 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
         request(
             &app_a,
             "POST",
-            "/api/workflows/concurrent-root/runs/missing/request-cancellation",
+            "/api/workflows/concurrent-root/runs/missing/cancel",
             json!({})
         )
         .await
@@ -4386,7 +4388,7 @@ async fn cancellation_received_during_a_claim_resumes_after_the_ordinary_prefix_
     assert!(!task.is_null());
     let prefix = run_history(&app, &workflow, &run).await;
     let control = format!(
-        "/api/workflows/claimed-prefix/runs/{}/request-cancellation",
+        "/api/workflows/claimed-prefix/runs/{}/cancel",
         run.as_str().unwrap()
     );
     let requested = request(
@@ -4511,7 +4513,7 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
         let timer_tasks = database.timer_task_states(&run).await;
         assert_eq!(timer_tasks.len(), usize::from(phase == "pending_timer"));
         let control = format!(
-            "/api/workflows/cleanup-root/runs/{}/request-cancellation",
+            "/api/workflows/cleanup-root/runs/{}/cancel",
             run.as_str().unwrap()
         );
         let accepted = request(
@@ -5136,7 +5138,7 @@ async fn nul_cancellation_preserves_reason_and_complete_durable_diagnostic() {
             assert_eq!(event["payload"]["reason"], normalized);
             assert_eq!(
                 event["payload"]["workflow_command_id"],
-                receipt.1["command_id"]
+                events[2]["payload"]["workflow_command_id"]
             );
         }
         let diagnostic = format!("Workflow cancelled: {normalized}");

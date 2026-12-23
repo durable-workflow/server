@@ -20,7 +20,7 @@ async fn claim(app: &Router, run: &Value) -> Value {
 }
 
 async fn cancel(app: &Router, workflow: &str) -> Value {
-    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"stop","cleanup_timeout_seconds":300})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     requested.1["cancellation_request"]["request_id"].clone()
@@ -195,6 +195,60 @@ fn in_group(mut command: Value, index: i64, select: bool) -> Value {
     command
 }
 
+// A condition that is already true waits for nothing, so it can precede the
+// cancellation's delivery and stand in the cleanup. A wait that stays open can't.
+#[tokio::test]
+async fn a_condition_that_is_already_true_is_recorded_beside_a_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let ends = |sequence: i64| json!({"type":"resolve_condition_wait","sequence":sequence});
+    let mut limited = condition();
+    limited["timeout_seconds"] = json!(3600);
+    for way in ["before the claim", "during the claim", "checkpoint", "scope"] {
+        let workflow = format!("already-true {way}").replace(' ', "-");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let (request_id, mut task) = if way == "during the claim" {
+            let task = claim(&app, &run).await;
+            (cancel(&app, &workflow).await, task)
+        } else {
+            (cancel(&app, &workflow).await, claim(&app, &run).await)
+        };
+        let mut next = 1;
+        let mut first = limited.clone();
+        if way == "scope" {
+            first["cancellation_scope_id"] = json!(opens(&app, &task, 1, "root", true).await);
+            next = 2;
+        }
+        let commands = json!([first, ends(next)]);
+        if way == "checkpoint" {
+            checkpoints(&app, &task, "c", next, &commands).await;
+        } else {
+            completes(&app, &task, commands).await;
+            task = claim(&app, &run).await;
+        }
+        delivers(&app, &task, &request_id, next + 1).await;
+        // Neither a wait that stays open nor one beside the end of an older one.
+        for refused in [json!([condition()]), json!([condition(), ends(next)]), json!([condition(), clean(), ends(next + 2)])] {
+            let (status, body) = call(&app, &task, "complete", json!({"commands":refused})).await;
+            assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("cancellation_cleanup_command_not_available")),
+                "{workflow}: {refused}: {body}");
+        }
+        completes(&app, &task, json!([limited, ends(next + 2), clean()])).await;
+        finish_clean(&app).await;
+        closes_cancelled(&app, &claim(&app, &run).await).await;
+        let history = run_history(&app, &json!(workflow), &run).await;
+        for event in ["ConditionWaitOpened", "ConditionWaitSatisfied"] {
+            let sequences: Vec<_> = payloads(&history, event).iter().map(|payload| payload["sequence"].as_i64().unwrap()).collect();
+            assert_eq!(sequences, [next, next + 2], "{workflow}, {event}: {history}");
+        }
+        assert!(payloads(&history, "TimerScheduled").is_empty(), "{workflow}: {history}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// What a task can end in that no worker may write once the run holds a
 /// cancellation request, with the reason of its refusal.
 fn refused_endings() -> Vec<(&'static str, Value, &'static str)> {
@@ -240,9 +294,6 @@ async fn a_task_that_ends_in_a_refused_step_is_delivered_again_with_the_cancella
         clean(),
         json!({"type":"record_side_effect","result":envelope(Payload::Long(1))}),
         json!({"type":"record_version_marker","change_id":"rate","version":1,"min_supported":-1,"max_supported":1}),
-        json!({"type":"record_local_activity","activity_type":"local","arguments":envelope(Payload::Array(vec![])),
-            "result":envelope(Payload::Long(1)),"outcome":"completed",
-            "attempts":[{"attempt_id":"local-1","attempt_number":1,"outcome":"completed","duration_ms":5}]}),
     ];
     for (name, ending, reason) in refused_endings() {
         for with_steps in [false, true] {
@@ -291,6 +342,92 @@ async fn a_task_that_ends_in_a_refused_step_is_delivered_again_with_the_cancella
             for kind in ["SideEffectRecorded", "VersionMarkerRecorded"] {
                 assert!(payloads(&history, kind).is_empty(), "{workflow}, {kind}: {history}");
             }
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// A local activity has run when its task's completion arrives. The request can
+// still rule out the step after it, and the worker may not have known of the
+// request. So the outcome is recorded with the steps before it, and only the
+// rest is refused. The cancellation is delivered at the next call.
+#[tokio::test]
+async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let effect = json!({"type":"record_side_effect","result":envelope(Payload::Long(1))});
+    let local = |name: &str| json!({"type":"record_local_activity","activity_type":"local","arguments":envelope(Payload::Array(vec![])),
+        "result":envelope(Payload::Long(1)),"outcome":"completed",
+        "attempts":[{"attempt_id":name,"attempt_number":1,"outcome":"completed","duration_ms":5}]});
+    let failed = |name: &str| json!({"type":"record_local_activity","activity_type":"local","arguments":envelope(Payload::Array(vec![])),
+        "outcome":"failed","message":"declined","exception_type":"CardDeclined","non_retryable":true,
+        "attempts":[{"attempt_id":name,"attempt_number":1,"outcome":"failed","duration_ms":5,"message":"declined",
+            "exception_type":"CardDeclined","non_retryable":true}]});
+    for (name, ending, reason) in refused_endings() {
+        // A group's own commands start at its base sequence.
+        if matches!(name, "group" | "selection") {
+            continue;
+        }
+        for (started, expired) in [(false, false), (true, false), (true, true)] {
+            let workflow = format!("local-{name}-{started}-{expired}");
+            let run = start(&app, &workflow).await["run_id"].clone();
+            let mut before = 0;
+            if started {
+                completes(&app, &claim(&app, &run).await, json!([clean()])).await;
+                finish_clean(&app).await;
+                before = 1;
+            }
+            let stale = claim(&app, &run).await;
+            let request_id = cancel(&app, &workflow).await;
+            let mut commands = vec![effect.clone(), local(&format!("{workflow}-1")), failed(&format!("{workflow}-2")),
+                local(&format!("{workflow}-3")), effect.clone()];
+            commands.extend(ending.as_array().unwrap().iter().cloned());
+            let sent = json!({"commands":commands});
+            // A worker whose lease has ended records nothing.
+            if expired {
+                let untouched = run_history(&app, &json!(workflow), &run).await;
+                database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+                    stale["task_id"].as_str().unwrap()))).await;
+                let refused = call(&app, &stale, "complete", sent.clone()).await;
+                assert_eq!((refused.0, refused.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", refused.1);
+                assert_eq!(run_history(&app, &json!(workflow), &run).await, untouched, "{workflow}: an ended lease records nothing");
+                let next = claim(&app, &run).await;
+                assert_eq!(next["cancellation_request"]["request_id"], request_id, "{workflow}: {next}");
+                let late = call(&app, &stale, "complete", sent).await;
+                assert_eq!((late.0, late.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", late.1);
+                assert_eq!(run_history(&app, &json!(workflow), &run).await, untouched, "{workflow}: nor when another claim has the task");
+                delivers(&app, &next, &request_id, before + 1).await;
+                closes_cancelled(&app, &next).await;
+                continue;
+            }
+            claim_is_over(&stale, &call(&app, &stale, "complete", sent.clone()).await, reason);
+            let recorded = run_history(&app, &json!(workflow), &run).await;
+            let sequences = |history: &Value, kind: &str| payloads(history, kind).iter()
+                .map(|payload| payload["sequence"].as_i64().unwrap()).filter(|sequence| *sequence > before).collect::<Vec<_>>();
+            assert_eq!(sequences(&recorded, "SideEffectRecorded"), [before + 1], "{workflow}: {recorded}");
+            assert_eq!(sequences(&recorded, "ActivityCompleted"), [before + 2, before + 4], "{workflow}: {recorded}");
+            assert_eq!(sequences(&recorded, "ActivityFailed"), [before + 3], "{workflow}: {recorded}");
+            for outcome in ["ActivityCompleted", "ActivityFailed"].iter().flat_map(|kind| payloads(&recorded, kind))
+                .filter(|payload| payload["sequence"].as_i64() > Some(before)) {
+                assert_eq!(outcome["execution_mode"], "local", "{workflow}: a worker recognizes by it that the step has passed");
+            }
+            // The worker repeats its completion, for example after a lost answer.
+            let late = call(&app, &stale, "complete", sent).await;
+            assert_eq!((late.0, late.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", late.1);
+            assert_eq!(run_history(&app, &json!(workflow), &run).await, recorded, "{workflow}: the repeat records nothing");
+
+            let task = claim(&app, &run).await;
+            assert_eq!((&task["cancellation_request"]["request_id"], &task["cancellation_request"]["delivered_at"]),
+                (&request_id, &Value::Null), "{workflow}: {task}");
+            delivers(&app, &task, &request_id, before + 5).await;
+            completes(&app, &task, json!([clean()])).await;
+            finish_clean(&app).await;
+            closes_cancelled(&app, &claim(&app, &run).await).await;
+            let history = run_history(&app, &json!(workflow), &run).await;
+            assert_eq!(sequences(&history, "ActivityCompleted"), [before + 2, before + 4, before + 6], "{workflow}: {history}");
         }
     }
     runtime.close().await;

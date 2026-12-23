@@ -41,6 +41,16 @@ pub(super) fn resolved_waits(commands: &[Value]) -> BTreeSet<i64> {
     commands.iter().filter(|command| command["type"] == RESOLVE).filter_map(|command| command["sequence"].as_i64()).collect()
 }
 
+/// Whether the command at `index` opens a wait that the next one ends, because
+/// its condition was already true. Nothing waits then. `authored` is the run's
+/// last sequence before these commands: a lower one names an older wait.
+pub(super) fn opens_already_true(commands: &[Value], index: usize, authored: i64) -> bool {
+    commands[index]["type"] == "open_condition_wait"
+        && commands.get(index + 1).is_some_and(|next| {
+            next["type"] == RESOLVE && next["sequence"].as_i64().is_some_and(|sequence| sequence > authored)
+        })
+}
+
 /// The payload of `ConditionWaitOpened`: an optional key and fingerprint are
 /// trimmed, and left out when empty.
 pub(super) fn normalize_opening(payload: &mut Value) {

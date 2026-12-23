@@ -114,7 +114,7 @@ where
         let workflow_type = DB::optional_string(run, "workflow_type")?;
         let compatibility = DB::optional_string(run, "compatibility")?;
         let fresh_after = now() - chrono::Duration::seconds(stale_after.max(1));
-        let rows = Self::query("SELECT capabilities,supported_workflow_types,build_id,workflow_definition_fingerprints,last_heartbeat_at FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active' ORDER BY worker_id")
+        let rows = Self::query("SELECT capabilities,supported_workflow_types,build_id,last_heartbeat_at FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND status='active' ORDER BY worker_id")
             .bind(self.namespace.as_ref())
             .bind(task_queue.as_str())
             .fetch_all(&mut *connection)
@@ -133,7 +133,6 @@ where
                 capabilities: super::query_route::strings(&capabilities),
                 workflow_types: super::query_route::strings(&DB::optional_document_row(&row, "supported_workflow_types")?.unwrap_or(Value::Null)),
                 build_id: super::query_route::trimmed(DB::optional_string(&row, "build_id")?.as_deref()).map(str::to_owned),
-                fingerprints: DB::optional_document_row(&row, "workflow_definition_fingerprints")?.unwrap_or_else(|| json!({})),
             });
         }
         let route = |workers: &[super::query_route::Worker]| super::query_route::route(

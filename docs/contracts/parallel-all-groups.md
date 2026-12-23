@@ -68,9 +68,19 @@ the barrier rules above: a completed child resumes the parent only once every
 member of every enclosing group has closed successfully, a failed, cancelled or
 terminated child resumes it at once (after every outcome under `settle`), and
 `cancel_remaining` requests cancellation of an open child sibling whose
-`cancellation_policy` is `try_cancel`. Cooperative cancellation delivery at a
-`parallel` boundary that contains a child member is still refused with
-`cancellation_delivery_boundary_not_available`.
+`cancellation_policy` is `try_cancel`.
+
+Cancellation of a run at a group (Server #2049). A cancellation is delivered at a
+group or a race as at a lone step, and with the same check as in a cancellation
+scope. It ends everything there that is still open, whatever its kind: timers,
+activities, child workflows, and condition and signal waits with their time
+limits. A race that ends this way has no winner, and history has no
+`SelectionResolved` for it. A member with the `cancellation_policy`
+`wait_cancellation_completed` holds the delivery until it has ended. A child
+workflow's end then wakes the workflow at once, also if the child completed. The
+delivery is refused with `cancellation_delivery_not_eligible` if the group was
+decided before the cancellation was requested. Steps outside the group stay open
+until the run closes.
 
 Cancellation before the group is scheduled (Server #2050). A run can be
 cancelled before it schedules a group. The delivery then names the whole group

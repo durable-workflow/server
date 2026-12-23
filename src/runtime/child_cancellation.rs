@@ -25,6 +25,13 @@ const MAX_POLICY_DEPTH: u8 = 32;
 /// `ParentCloseCancellation::CLEANUP_TIMEOUT_SECONDS`.
 const PARENT_CLOSE_CLEANUP_SECONDS: i64 = 600;
 
+/// The policy a closing parent applies. A child started before 3.77.0 can hold
+/// `request_cancel`, which closed it at once. It now gets the time to clean up
+/// as well.
+fn close_policy(stored: &str) -> &str {
+    if stored == "request_cancel" { "request_cancellation" } else { stored }
+}
+
 /// Who asks a child to cancel: the command context, scope and source its
 /// request records, and the run it names when it targets one.
 struct Caller {
@@ -280,12 +287,12 @@ where
     /// still open under a policy other than `abandon` is handled in link
     /// order, and the parent records `ParentClosePolicyApplied` or
     /// `ParentClosePolicyFailed`:
-    /// - `request_cancel` and `terminate` cancel or terminate the child as
-    ///   PHP's `attemptCancel` and `attemptTerminate` do, which applies the
-    ///   child's own policies in turn;
+    /// - `terminate` terminates the child, which applies the child's own
+    ///   policies in turn;
     /// - `request_cancellation` asks the child to cancel under the parent's
     ///   cooperative request, once. A parent without one first records its
-    ///   own policy-owned root (`ParentCloseCancellation::ensureOrigin`).
+    ///   own policy-owned root (`ParentCloseCancellation::ensureOrigin`). A
+    ///   child that has nothing to clean up closes as cancelled at once.
     ///
     /// The children the run started come first, then those an earlier run
     /// of its continue-as-new chain handed to it (`ChildSupervision`).
@@ -298,7 +305,7 @@ where
             targets.push(PolicyTarget {
                 link_id: DB::string(link, "id")?,
                 sequence: DB::optional_number(link, "sequence")?,
-                policy: DB::string(link, "parent_close_policy")?,
+                policy: close_policy(&DB::string(link, "parent_close_policy")?).to_owned(),
                 child_instance: DB::string(link, "child_workflow_instance_id")?,
                 child_run: DB::string(link, "child_workflow_run_id")?,
                 origin_run: parent_run.clone(),
@@ -313,7 +320,7 @@ where
             targets.push(PolicyTarget {
                 link_id: child.link_id,
                 sequence: child.sequence,
-                policy: child.policy,
+                policy: close_policy(&child.policy).to_owned(),
                 child_instance: child.child_instance,
                 child_run: child.child_run,
                 origin_run: child.origin_run,
@@ -344,12 +351,14 @@ where
                 policy: policy.clone(),
             };
             let reason = format!("Parent workflow closed ({closed_reason}); parent-close policy: {policy}.");
-            if policy != "request_cancellation" {
-                let command = if policy == "terminate" {
-                    super::cancellation::TerminalCommand::Terminate
-                } else {
-                    super::cancellation::TerminalCommand::Cancel
-                };
+            let command = if policy == "terminate" {
+                Some(super::cancellation::TerminalCommand::Terminate)
+            } else if DB::optional_string(&child, "cancellation_request_command_id")?.is_none() && Self::nothing_to_clean_up(tx, &child).await? {
+                Some(super::cancellation::TerminalCommand::Cancel)
+            } else {
+                None
+            };
+            if let Some(command) = command {
                 let error = Box::pin(Self::close_child_for_policy(tx, &child, command, &reason, depth)).await?;
                 let mut payload = json!({"child_instance_id": boundary.child_instance, "child_run_id": boundary.child_run,
                     "policy": policy, "reason": reason});

@@ -54,8 +54,7 @@ fn decoded(segment: &str) -> Option<String> {
 }
 
 /// Refuses every command on a projection, also one that names its run. A query
-/// first gets its `input` checked. Cooperative cancellation refuses in its own
-/// transaction.
+/// first gets its `input` checked.
 pub(super) async fn read_only_guard(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::response::IntoResponse;
     use super::control_plane::Operation;

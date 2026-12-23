@@ -191,6 +191,49 @@ store_methods! {
             }))
     }
 
+    /// A completion that can't follow the run's cancellation is refused, but
+    /// its local activities have run: the commands up to the last outcome are
+    /// recorded, so the next worker's history has it. Returns the task as they
+    /// left it, or `None` when there is nothing to keep.
+    pub(super) async fn record_finished_local_activities(
+        &self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, attempt: &Value, commands: &[Value],
+        recorded: &super::store::RecordedCommands<'_>,
+    ) -> Result<Option<DB::Row>> {
+        let run_id = DB::string(run, "id")?;
+        let task_id = DB::string(task, "id")?;
+        let mut sequence = Self::authored_sequence(tx, &run_id).await?;
+        let Some(end) = (1..=commands.len()).rev().find(|end| commands[end - 1]["type"] == super::local_activities::COMMAND
+            && super::store::refused_under_request(&commands[..*end], false, sequence).is_none())
+        else {
+            return Ok(None);
+        };
+        let commands = &commands[..end];
+        // Another run's signal gets its turn from the completion alone.
+        if commands.iter().any(|command| command["type"] == super::external_signals::COMMAND)
+            || Self::condition_ended_since_claim(tx, &run_id, task, commands).await?.is_some()
+            || Self::cancellation_scope_completion_refusal(tx, &run_id, &commands.iter().collect::<Vec<_>>(), Some(sequence)).await?.0.is_some()
+        {
+            return Ok(None);
+        }
+        Self::validate_update_commands(tx, &run_id, commands).await?;
+        tx.meter = Some(super::history_meter::Meter::new(recorded.limits, &task_id, attempt));
+        Self::record_task_inputs(tx, &run_id, &task_id, &DB::document_row(task, "payload")?).await?;
+        let apply = super::store::Apply {
+            codec: recorded.codec, run, task, task_id: &task_id, run_id: &run_id, attempt, limits: recorded.limits,
+            external: recorded.external, local: recorded.local, exceptions: recorded.exceptions,
+            start_turn: &std::sync::Mutex::new(None), resolved_waits: &super::condition_waits::resolved_waits(commands), worker: None,
+        };
+        let mut created = Vec::new();
+        for (index, command) in commands.iter().enumerate() {
+            if command["type"] != super::local_activities::COMMAND {
+                Self::write_local_activities(tx).await?;
+            }
+            self.apply_non_terminal(tx, &apply, index, command, &mut sequence, &mut created).await?;
+        }
+        Self::write_local_activities(tx).await?;
+        Ok(Some(self.task_row(tx, &task_id).await?))
+    }
+
     /// Core's `checkpointCommands` for a cancellation scope prefix, after
     /// Server's guards: refusals answer Core's refused checkpoint and change
     /// nothing; an accepted prefix commits its commands and the receipt.
@@ -308,7 +351,7 @@ store_methods! {
             // workflow sees the cancellation are recorded as a completion
             // records them (Server #2085). Afterwards only cleanup is.
             let admitted = if DB::optional_number(&run, "cancellation_delivery_sequence")?.is_none() {
-                super::store::refused_under_request(commands, false).is_none()
+                super::store::refused_under_request(commands, false, checkpoint.start_sequence - 1).is_none()
             } else {
                 Self::root_cleanup_proved(&mut tx, &run, checkpoint.start_sequence).await?
             };

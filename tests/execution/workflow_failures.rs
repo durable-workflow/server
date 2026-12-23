@@ -439,7 +439,7 @@ async fn workflow_failure_yields_to_original_cooperative_cancellation() {
         &app,
         "POST",
         &format!(
-            "/api/workflows/{}/runs/{}/request-cancellation",
+            "/api/workflows/{}/runs/{}/cancel",
             run["workflow_id"].as_str().unwrap(),
             run["run_id"].as_str().unwrap()
         ),

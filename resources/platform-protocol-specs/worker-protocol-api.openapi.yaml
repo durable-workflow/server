@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "121"
+  version: "125"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -333,7 +333,7 @@ x-durable-workflow-cooperative-cancellation-contract:
   minimum_protocol_version: "1.20"
   worker_capability: cooperative_cancellation
   tracked_claim_release_capability: workflow_cancellation_turn_release
-  request_operation: POST /workflows/{workflowId}/request-cancellation
+  request_operation: POST /workflows/{workflowId}/cancel
   observation_field: cancellation_request
   observation_surfaces: [workflow_task_claim, successful_workflow_task_heartbeat]
   delivery_operation: POST /worker/workflow-tasks/{taskId}/deliver-cancellation
@@ -389,7 +389,6 @@ x-durable-workflow-cooperative-cancellation-contract:
   nexus_cooperative_cancellation: { minimum_protocol_version: "1.20", required_worker_capabilities: [cooperative_cancellation, nexus_cooperative_cancellation], discovery_flag: nexus_cooperative_cancellation, discovery_binding_kinds: [workflow_run], owned_start_outcome: started_new, returned_existing_active_owned: false, cleanup_deadline_immutable: true, call_deadline_unchanged: true }
   child_operation_policies: [try_cancel, wait_cancellation_completed, abandon]
   cooperative_parent_close_policy: request_cancellation
-  legacy_terminal_parent_close_policy: request_cancel
   child_policy_admission: [server_protocol, request_protocol, immutable_worker_claim_capability, installed_runtime_child_policy]
   unsupported_child_policy: { status: 409, reason: child_cancellation_policy_not_supported, recorded: false }
   remote_activity_operation_policies: [try_cancel, wait_cancellation_completed, abandon]
@@ -4800,7 +4799,7 @@ components:
           description: Original scope, request and committed delivery references for a shielded scoped start_timer or prepared local cleanup operation. The installed runtime derives immutable deadline authority from canonical history. A timer at or beyond the remaining authority ceiling is refused. This unfrozen candidate field never grants a new cleanup budget.
         parent_close_policy:
           type: [string, "null"]
-          description: Child parent-close policy. request_cancel cancels the child at once. request_cancellation requests cooperative cleanup within the original shared budget.
+          description: What happens to the child when its parent closes. abandon, the default, leaves it running. request_cancellation lets it clean up and close as cancelled. terminate closes it at once.
         cancellation_policy:
           type: [string, "null"]
           enum: [try_cancel, wait_cancellation_completed, abandon, null]
@@ -4947,8 +4946,8 @@ components:
               type: { const: cancel_selection_operation }
             required: [type]
           then:
-            description: Cancels the exact losing activity or timer of a recorded two-member Native selection. A timer loses to an activity, a child, a group of children or a condition wait; an activity loses to a timer. Member 0 is at the selection's first sequence and member 1 at its last. A terminal loser keeps its existing outcome. A successful cancellation records SelectionOperationCancelled on the applying workflow task.
-            required: [selection_group_id, member_key, member_index, member_base_sequence, member_size, operation_kind, operation_identity]
+            description: Cancels the exact losing activity or timer of a recorded two-member Native selection. A timer loses to an activity, a child, a group of children or a condition wait; an activity loses to a timer. Member 0 is at the selection's first sequence and member 1 at its last. A terminal loser keeps its existing outcome. A successful cancellation records SelectionOperationCancelled, with the loser's ID, on the applying workflow task.
+            required: [selection_group_id, member_key, member_index, member_base_sequence, member_size, operation_kind]
             properties:
               selection_group_id: { type: string, pattern: "^select-calls:[1-9][0-9]*:[1-9][0-9]*$" }
               member_key:
@@ -4959,7 +4958,7 @@ components:
               member_base_sequence: { type: integer, minimum: 1 }
               member_size: { type: integer, const: 1 }
               operation_kind: { type: string, enum: [activity, timer] }
-              operation_identity: { type: string, minLength: 1 }
+              operation_identity: { type: string, minLength: 1, description: The loser's activity execution or timer ID. It may be left out; the Server then finds the loser by its group and sequence. }
     LocalActivityAttemptReport:
       type: object
       additionalProperties: false

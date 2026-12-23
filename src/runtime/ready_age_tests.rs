@@ -56,6 +56,8 @@ store_methods! {
         for (cancelled, lease) in [(false, 1), (true, 10)] {
             let task = self.ready_age_task("workflow").await;
             if cancelled {
+                // A worker had the task before, so the run gets the request.
+                Self::query("UPDATE workflow_tasks SET leased_at=created_at WHERE id=$1").bind(&task).execute(&self.pool).await.unwrap();
                 let run = Self::query("SELECT r.workflow_instance_id FROM workflow_runs r JOIN workflow_tasks t ON t.workflow_run_id=r.id WHERE t.id=$1")
                     .bind(&task).fetch_one(&self.pool).await.unwrap();
                 self.request_cancellation(&DB::string(&run, "workflow_instance_id").unwrap(), None, None, 600,

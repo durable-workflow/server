@@ -74,7 +74,7 @@ async fn scoped_repair_recovers_retained_activity_and_child_cancellation_release
         let (status, cancellation) = request(
             &app,
             "POST",
-            "/api/workflows/retained-cancellation-release/request-cancellation",
+            "/api/workflows/retained-cancellation-release/cancel",
             json!({"reason":"stop retained wait","cleanup_timeout_seconds":120}),
         )
         .await;

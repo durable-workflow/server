@@ -734,7 +734,7 @@ async fn random_lease_traces_match_the_model_and_invariants() {
                     let (status, _) = request(
                         &app,
                         "POST",
-                        &format!("/api/workflows/{workflow_id}/cancel"),
+                        &format!("/api/workflows/{workflow_id}/terminate"),
                         json!({"reason":"prop direct cancel"}),
                     )
                     .await;
@@ -744,7 +744,7 @@ async fn random_lease_traces_match_the_model_and_invariants() {
                     let (status, requested) = request(
                         &app,
                         "POST",
-                        &format!("/api/workflows/{workflow_id}/request-cancellation"),
+                        &format!("/api/workflows/{workflow_id}/cancel"),
                         json!({"reason":"prop coop cancel","cleanup_timeout_seconds":60}),
                     )
                     .await;

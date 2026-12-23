@@ -98,8 +98,8 @@ test.describe('operator commands', () => {
   test('cancel a run with a reason', async ({ page }) => {
     await openRun(page, 'py-approval-cancel');
     await confirm(page, 'Cancel', 'Cancel run?', 'Cancel run', 'cancelled by the end-to-end tests');
-    await expect(announcements(page)).toContainText('Cancel recorded.');
-    await expect(status(page)).toHaveText(/Cancelled/);
+    await expect(announcements(page)).toContainText('Cancellation requested.');
+    await refreshUntil(page, /Cancelled/);
     await expect(page.getByRole('group', { name: 'Run commands' }).getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(0);
   });
 

@@ -56,7 +56,7 @@ async fn delivered_scope(database: &TestDatabase, capabilities: Value) -> Delive
         json!({"commands": [{"type": "start_timer", "delay_seconds": 3600, "cancellation_scope_id": scope}]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-cleanup/request-cancellation", json!({"cleanup_timeout_seconds": 60})).await;
+    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-cleanup/cancel", json!({"cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let root = accepted["cancellation_request"].clone();
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
