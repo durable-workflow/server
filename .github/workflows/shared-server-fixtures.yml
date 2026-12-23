@@ -635,8 +635,10 @@ jobs:
           docker network create "$RESOURCE_SCOPE"
           # PostgreSQL 18 images default PGDATA to /var/lib/postgresql/18/docker
           # and refuse a mount at the older path unless PGDATA names it.
+          # The database's files are in memory and count towards its limit. The tests
+          # with histories of 10,000 events need more than 512 MB.
           docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=fixture-pg \
-            --user="$(id -u):$(id -g)" --cpus=2 --memory=512m --memory-swap=512m \
+            --user="$(id -u):$(id -g)" --cpus=2 --memory=1g --memory-swap=1g \
             -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD=fixture-disposable-password -e POSTGRES_DB=native_tests \
             -e PGDATA=/var/lib/postgresql/data \
             --tmpfs="/var/lib/postgresql/data:rw,nosuid,nodev,size=448m,uid=$(id -u),gid=$(id -g),mode=0700" \
