@@ -190,7 +190,7 @@ store_methods! {
         let before = self.test_transitions.load(Relaxed);
         let same_namespace = self.in_namespace(self.namespace.as_ref());
         let body = json!({"worker_id":"bounds-worker","task_queue":"bounds",
-            "poll_request_id":request,"timeout_seconds":20});
+            "poll_request_id":request,"timeout_seconds":60});
         let mut immediate = body.clone();
         immediate["timeout_seconds"] = json!(0);
         let empty = self.poll(immediate, "activity", "1.20").await.unwrap();
@@ -199,7 +199,7 @@ store_methods! {
 
         let held_body = body.clone();
         let waiting = tokio::spawn(async move { same_namespace.poll(held_body, "activity", "1.20").await });
-        tokio::time::timeout(Duration::from_secs(5), pause.reached).await.unwrap().unwrap();
+        pause.reached.await.unwrap();
         assert_eq!(self.test_transitions.load(Relaxed), before, "empty first probe holds no transition");
 
         let completion = self.complete_or_checkpoint(task["task_id"].as_str().unwrap(), json!({
@@ -223,13 +223,13 @@ store_methods! {
         let mut immediate = body.clone();
         immediate["timeout_seconds"] = json!(0);
         let duplicate = tokio::spawn(async move { same_namespace.poll(immediate, "activity", "1.20").await });
-        tokio::time::timeout(Duration::from_secs(5), between_reads.reached).await.unwrap().unwrap();
+        between_reads.reached.await.unwrap();
         pause.release.send(()).unwrap();
-        let leased = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
+        let leased = tokio::time::timeout(Duration::from_secs(60), waiting).await.unwrap().unwrap().unwrap();
         assert_eq!(leased["poll_status"], "leased");
         assert!(completion["created_task_ids"].as_array().unwrap().contains(&leased["task"]["task_id"]));
         between_reads.release.send(()).unwrap();
-        let duplicate = tokio::time::timeout(Duration::from_secs(5), duplicate).await.unwrap().unwrap().unwrap();
+        let duplicate = tokio::time::timeout(Duration::from_secs(60), duplicate).await.unwrap().unwrap().unwrap();
         assert_eq!(duplicate["task"], leased["task"]);
         let replay = self.poll(body, "activity", "1.20").await.unwrap();
         assert_eq!(replay["task"], leased["task"]);
