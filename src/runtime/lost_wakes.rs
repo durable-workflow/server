@@ -175,6 +175,16 @@ store_methods! {
         Ok(false)
     }
 
+    /// Whether the run has no open turn although an outcome since the last one
+    /// should have started it.
+    pub(super) async fn wake_was_lost(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+        let turns = Self::turns(tx, run_id).await?;
+        match turns.last.filter(|_| turns.open.is_empty() && !turns.held) {
+            Some((since, last_turn)) => Self::wake_lost(tx, run_id, since, &last_turn).await,
+            None => Ok(false),
+        }
+    }
+
     /// Whether the workflow opened a condition after the event, and so
     /// evaluated it with what the event changed.
     async fn condition_opened_after(tx: &mut Transaction<'_, DB>, run_id: &str, event_id: &str) -> Result<bool> {

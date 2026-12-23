@@ -32,7 +32,6 @@ mod avro_json_strict_workflow;
 mod avro_json_workflow_egress;
 #[cfg(test)]
 mod avro_json_activity_poll_tests;
-mod active_summary;
 mod async_run_summary;
 #[cfg(test)]
 mod async_run_summary_tests;
@@ -49,7 +48,6 @@ mod activity_metadata;
 mod activity_metadata_read;
 mod activity_registrations;
 mod activity_results;
-mod activity_summary;
 mod all_groups;
 mod avro_json_ingress;
 mod group_cancellation;
@@ -67,7 +65,6 @@ mod json_order;
 mod scope_checkpoint;
 mod sdk_behavior_flags;
 mod child_retries;
-mod child_summary;
 mod child_cancellation;
 mod child_supervision;
 mod children;
@@ -108,7 +105,6 @@ pub mod invocable_http;
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub mod simulation;
-mod external_wait_summary;
 mod failure_causes;
 mod failure_commands;
 mod failure_describe;
@@ -155,6 +151,7 @@ mod namespace_cleanup;
 mod namespaces;
 mod nexus_operations;
 mod operator_dashboard;
+mod open_run_summary;
 mod operator_metrics;
 mod payload_cleanup;
 mod payload_deletions;
@@ -262,7 +259,6 @@ mod schema;
 pub mod schema_upgrade;
 mod search_attribute_upserts;
 mod search_attributes;
-mod selection_summary;
 mod selection_cancellation;
 mod selections;
 mod service_catalog;
@@ -289,7 +285,6 @@ mod terminal_updates;
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub mod timer_holds;
-mod timer_summary;
 mod transaction;
 mod writer_queue;
 mod group_commit;
@@ -297,7 +292,6 @@ mod group_commit;
 mod group_commit_tests;
 mod sticky_execution;
 mod update_contracts;
-mod update_summary;
 mod update_validation;
 mod updates;
 pub mod upgrade;

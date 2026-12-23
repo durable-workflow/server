@@ -2654,7 +2654,7 @@ where
     /// in Core's order, that can advance the run. With the signal a task
     /// just attempted, only one that follows it (`signalFollows`); none
     /// otherwise, so a signal the task left received is not offered again.
-    async fn next_eligible_signal(
+    pub(super) async fn next_eligible_signal(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         attempted: Option<&str>,

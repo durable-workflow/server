@@ -77,16 +77,10 @@ impl RunTags {
 }
 
 pub(super) struct PollSavepoint {
-    summaries: BTreeMap<String, Option<ChildSummaryChange>>,
+    summaries: std::collections::BTreeSet<String>,
     workflow_poll_replayed: Option<String>,
     history_sequences: BTreeMap<String, i64>,
     remembered_events: Option<Vec<(String, serde_json::Value)>>,
-}
-
-#[derive(Clone)]
-pub(super) struct ChildSummaryChange {
-    pub(super) previous_sequence: i64,
-    pub(super) event_id: String,
 }
 
 #[derive(Clone)]
@@ -104,7 +98,7 @@ pub(super) struct ClaimTarget {
 /// The database rollback and this restoration are one fallible operation.
 pub(super) struct ContinuationSavepoint<DB: Backend> {
     run_tags: BTreeMap<String, RunTags>,
-    summaries: BTreeMap<String, Option<ChildSummaryChange>>,
+    summaries: std::collections::BTreeSet<String>,
     workflow_poll_replayed: Option<String>,
     history_budget: super::history_budget::Config,
     meter: Option<super::history_meter::Meter>,
@@ -119,7 +113,7 @@ pub(super) struct ContinuationSavepoint<DB: Backend> {
 pub(super) struct Transaction<'a, DB: Backend> {
     inner: sqlx::Transaction<'a, DB>,
     pub(super) run_tags: BTreeMap<String,RunTags>,
-    summaries: BTreeMap<String, Option<ChildSummaryChange>>,
+    summaries: std::collections::BTreeSet<String>,
     pub(super) workflow_poll_replayed: Option<String>,
     /// Whether a former-spelling workflow poll row was live when this
     /// transaction last looked; `Some(false)` is final (Server #1683).
@@ -199,7 +193,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         Self {
             inner,
             run_tags: BTreeMap::new(),
-            summaries: BTreeMap::new(),
+            summaries: std::collections::BTreeSet::new(),
             workflow_poll_replayed: None,
             legacy_workflow_polls_live: None,
             history_budget,
@@ -265,17 +259,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
     }
 
     pub(super) fn summary_changed(&mut self, run_id: &str) {
-        self.summaries.insert(run_id.to_owned(), None);
-    }
-
-    pub(super) fn summary_is_unchanged(&self, run_id: &str) -> bool {
-        !self.summaries.contains_key(run_id)
-    }
-
-    /// A single successful child close changes the parent's history and one
-    /// wait's status. Any later change replaces this hint with a full refresh.
-    pub(super) fn summary_child_completed(&mut self, run_id: &str, change: ChildSummaryChange) {
-        self.summaries.insert(run_id.to_owned(), Some(change));
+        self.summaries.insert(run_id.to_owned());
     }
 
     /// Rows the next statement will write, charged to a metered completion.
@@ -458,19 +442,12 @@ where
         Store::<DB>::write_local_activities(&mut self).await?;
         let changed_runs = std::mem::take(&mut self.summaries);
         let deferred = self.summary_projector.take();
-        for (run_id, change) in &changed_runs {
+        for run_id in &changed_runs {
             if deferred.is_some() {
                 // Server #1683: wait order stays with the transition; the
                 // summary becomes one outbox row, projected after COMMIT.
-                // The barrier fast path needs a summary written with the
-                // state it proves, so it is not used.
                 Store::<DB>::order_waits(&mut self, run_id).await?;
                 Store::<DB>::defer_run_summary(&mut self, run_id).await?;
-                continue;
-            }
-            if let Some(change) = change
-                && Store::<DB>::project_completed_barrier_member(&mut self, run_id, change).await?
-            {
                 continue;
             }
             Store::<DB>::order_waits(&mut self, run_id).await?;
@@ -492,11 +469,11 @@ where
         // change. A group member's commit only released its savepoint, so
         // its wakes wait for the group's commit.
         let summaries: Vec<String> = match &deferred {
-            Some(_) => changed_runs.keys().cloned().collect(),
+            Some(_) => changed_runs.iter().cloned().collect(),
             None => Vec::new(),
         };
         if let Some(group) = &self.group {
-            let woken = changed_runs.into_keys().chain(self.history_sequences.keys().cloned()).collect();
+            let woken = changed_runs.into_iter().chain(self.history_sequences.keys().cloned()).collect();
             group.record(woken, std::mem::take(&mut self.history_sequences), summaries);
             return Ok(());
         }
@@ -508,8 +485,8 @@ where
         if let Some(wakes) = self.history_wakes
             && (!changed_runs.is_empty() || !self.history_sequences.is_empty())
         {
-            let grown = self.history_sequences.keys().filter(|run_id| !changed_runs.contains_key(*run_id));
-            wakes.committed(changed_runs.keys().chain(grown), &self.history_sequences);
+            let grown = self.history_sequences.keys().filter(|run_id| !changed_runs.contains(*run_id));
+            wakes.committed(changed_runs.iter().chain(grown), &self.history_sequences);
         }
         Ok(())
     }

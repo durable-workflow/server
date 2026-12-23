@@ -158,6 +158,7 @@ fn repair_blocked(code: Option<&str>) -> Value {
         Some("waiting_for_compatible_worker") => ("Compat Blocked", "Repair is blocked because the task is waiting for a compatible worker.", "warning", true),
         Some("selected_run_not_current") => ("Historical Run", "Repair is blocked because the selected run is no longer current.", "secondary", false),
         Some("run_closed") => ("Run Closed", "Repair is blocked because the selected run is already closed.", "secondary", false),
+        Some("repair_had_no_effect") => ("Repair Had No Effect", "The last repair changed nothing, so the Server doesn't repeat it. You can still repair the run by hand.", "warning", true),
         Some("repair_not_needed") => ("Repair Not Needed", "Repair is blocked because the run already has a healthy durable resume path.", "secondary", false),
         _ => return Value::Null,
     };
