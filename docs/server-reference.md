@@ -1915,9 +1915,20 @@ never removed, nor is a silent registration that still holds an unexpired
 task lease. Removal retires the registration like deregistration; the
 worker's runs, pinned build ids, rollouts and pending tasks stay, so
 `GET /api/task-queues/{name}/build-ids` still reports a pinned build with
-pending tasks as `no_compatible_worker` after its last worker is removed. To
-remove a worker by hand at any time, call `DELETE /api/workers/{workerId}`
-with an admin token, or let the worker deregister itself on shutdown.
+pending tasks as `no_compatible_worker` after its last worker is removed.
+
+**To take work away from a worker**, choose by what you want:
+
+| You want | Do this |
+| --- | --- |
+| One worker to stop | Stop its process, for example with `SIGTERM`. The SDKs then deregister the worker. |
+| All workers of one build to take no new tasks | [Drain the build](https://durable-workflow.com/docs/polyglot/worker-build-id-rollout/): `dw task-queue:drain QUEUE --build-id=BUILD`. Their processes keep running, and `dw task-queue:resume` lets them go on. |
+| A dead worker to leave the list | `DELETE /api/workers/{workerId}` with an admin token, or `dw worker:deregister` |
+
+Deleting only removes the Server's record. It doesn't stop the process, and
+the tasks that the worker holds go to other workers. A worker that still runs
+gets `worker_not_registered` on its next request. Depending on its SDK version,
+it registers again and goes on, or it ends.
 
 The current server advertises worker protocol `1.20` by default. Worker-plane
 requests should send the highest `X-Durable-Workflow-Protocol-Version` their SDK
