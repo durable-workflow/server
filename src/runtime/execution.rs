@@ -691,18 +691,6 @@ impl Runtime {
             Storage::MySql(store) => store.workflow_turn_mode,
         }
     }
-    /// How many attempts an activity gets when its policy names no number;
-    /// none means no limit.
-    pub fn with_activity_default_attempts(mut self, attempts: Option<i64>) -> Self {
-        let storage = match &*self.storage {
-            Storage::Sqlite(store) => Storage::Sqlite(store.with_activity_default_attempts(attempts)),
-            Storage::Postgres(store) => Storage::Postgres(store.with_activity_default_attempts(attempts)),
-            Storage::MySql(store) => Storage::MySql(store.with_activity_default_attempts(attempts)),
-        };
-        self.storage = Arc::new(storage);
-        self
-    }
-
     /// Server #1477: admit the v1 cause chain on remote activity failure
     /// reports. Off by default; reader restrictions on any retained chain
     /// apply whether or not new chains are admitted.
@@ -1075,7 +1063,6 @@ impl Runtime {
                 store.history_budget = history_budget;
                 store.workflow_task_lease_seconds = queries.workflow_task_lease_seconds;
                 store.activity_task_lease_seconds = queries.activity_task_lease_seconds;
-                store.activity_default_attempts = queries.activity_default_attempts;
                 store.update_wait_seconds = queries.update_wait_completion_timeout_seconds;
                 store.worker_stale_after_seconds = queries.worker_stale_after_seconds;
                 store.worker_registration_retention_seconds = queries.worker_registration_retention_seconds;

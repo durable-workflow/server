@@ -313,11 +313,8 @@ fn event_activity(event: &Value) -> Option<Value> {
     if nested.get("execution_mode").is_some() || nested.get("local_activity").is_some() {
         snapshot["local_activity"] = json!(local(nested));
     }
-    // `retry_policy` may name only a part of the policy in force.
-    for field in ["retry_policy", super::activity_attempts::IN_FORCE] {
-        if array(&nested[field]) {
-            snapshot["retry_policy"] = nested[field].clone();
-        }
+    if array(&nested["retry_policy"]) {
+        snapshot["retry_policy"] = nested["retry_policy"].clone();
     }
     if payload["last_failure"].is_object() {
         snapshot["last_failure"] = payload["last_failure"].clone();

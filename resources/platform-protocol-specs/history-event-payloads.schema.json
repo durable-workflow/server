@@ -1268,11 +1268,7 @@
             "properties": {
               "retry_policy": {
                 "type": ["object", "null"],
-                "description": "What the workflow code named. Compare a replayed command with this one."
-              },
-              "effective_retry_policy": {
-                "type": "object",
-                "description": "The policy in force, if the code left a part of it to the Server. max_attempts null means no limit.",
+                "description": "The policy that applies: what the schedule command named, and the default for the rest. max_attempts null means no limit. A replay doesn't compare it.",
                 "additionalProperties": true,
                 "properties": {
                   "max_attempts": { "type": ["integer", "null"], "minimum": 1 }

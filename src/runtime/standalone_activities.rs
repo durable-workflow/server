@@ -55,8 +55,7 @@ pub(super) struct StartRequest {
     pub(super) task_queue: String,
     pub(super) business_key: Option<String>,
     /// The worker-facing retry and timeout snapshot.
-    /// The retry policy and timeouts, as a workflow's schedule command names them.
-    pub(super) command: Value,
+    pub(super) policy: Value,
     /// `duplicate_policy: use-existing`: a start whose id is still running
     /// returns that activity instead of the default 409 (Server #590).
     pub(super) use_existing: bool,
@@ -83,11 +82,10 @@ pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
     let policy = &body["retry_policy"];
     // `StandaloneActivityStartService`: only integers and non-empty strings
     // reach the snapshot; anything else falls back to its default.
-    let backoff: Vec<Value> = policy["backoff_seconds"]
+    let backoff: Option<Vec<Value>> = policy["backoff_seconds"]
         .as_array()
         .map(|values| values.iter().filter_map(int).map(Value::from).collect())
-        .or_else(|| int(&policy["backoff_seconds"]).map(|value| vec![json!(value)]))
-        .unwrap_or_default();
+        .or_else(|| int(&policy["backoff_seconds"]).map(|value| vec![json!(value)]));
     let types: Vec<Value> = policy["non_retryable_error_types"]
         .as_array()
         .map(|values| {
@@ -107,9 +105,7 @@ pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
         "schedule_to_close_timeout": int(&body["schedule_to_close_timeout_seconds"]),
         "heartbeat_timeout": int(&body["heartbeat_timeout_seconds"]),
     });
-    // Refuses an invalid policy before anything is written. The start puts
-    // the operator's default in force.
-    super::activity_failures::retry_policy(&command)?;
+    let policy = super::activity_failures::retry_policy(&command)?;
     Ok(StartRequest {
         activity_id: text("activity_id"),
         activity_class: text("activity_class").unwrap_or_else(|| activity_type.clone()),
@@ -117,7 +113,7 @@ pub(super) fn start_request(body: &Value) -> Result<StartRequest> {
         // PHP's default queue is the database connection's queue.
         task_queue: text("task_queue").unwrap_or_else(|| "default".into()),
         business_key: text("business_key"),
-        command,
+        policy,
         use_existing: body["duplicate_policy"] == "use-existing",
     })
 }
@@ -330,15 +326,12 @@ where
         Self::append(tx, &run_id, "WorkflowStarted", identity, None, Some(&command_id)).await?;
         let execution_id = id();
         let mut options = None;
-        let scheduled = super::activity_attempts::scheduled_policy(&request.command, super::activity_failures::retry_policy(&request.command)?, self.activity_default_attempts);
-        let policy = scheduled.policy.clone().unwrap_or(Value::Null);
-        self.capture_activity_timeout_fallback(tx, &policy, &mut options).await?;
-        scheduled.open_record(&mut options);
-        let schedule_deadline = super::activity_deadlines::deadline(&policy, "schedule_to_start_timeout", started_at)?;
-        let close_deadline = super::activity_deadlines::deadline(&policy, "schedule_to_close_timeout", started_at)?;
+        self.capture_activity_timeout_fallback(tx, &request.policy, &mut options).await?;
+        let schedule_deadline = super::activity_deadlines::deadline(&request.policy, "schedule_to_start_timeout", started_at)?;
+        let close_deadline = super::activity_deadlines::deadline(&request.policy, "schedule_to_close_timeout", started_at)?;
         Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_type,activity_class,status,attempt_count,payload_codec,arguments,queue,retry_policy,schedule_deadline_at,schedule_to_close_deadline_at,activity_options) VALUES ($1,$2,1,$3,$4,'pending',0,'avro',$5,$6,$7,$8,$9,$10)")
             .bind(&execution_id).bind(&run_id).bind(&request.activity_type).bind(&request.activity_class)
-            .bind(arguments.as_deref()).bind(queue).bind(scheduled.policy.as_ref().map(DB::document))
+            .bind(arguments.as_deref()).bind(queue).bind(DB::document(&request.policy))
             .bind(DB::optional_time(schedule_deadline)).bind(DB::optional_time(close_deadline))
             .bind(options.as_ref().map(DB::document))
             .execute(&mut **tx).await?;

@@ -58,18 +58,11 @@ pub(super) fn validate_policy(policy: &Value) -> Result<()> {
     if policy.is_null() {
         return Ok(());
     }
-    // No limit is stored as null, which a command can't ask for.
-    let unlimited = super::activity_attempts::max_attempts(policy).is_none();
-    let attempts = if unlimited { json!(1) } else { policy["max_attempts"].clone() };
-    let mut command = json!({"retry_policy":{"max_attempts":attempts, "backoff_seconds":policy["backoff_seconds"], "non_retryable_error_types":policy["non_retryable_error_types"]}});
+    let mut command = json!({"retry_policy":{"max_attempts":policy["max_attempts"], "backoff_seconds":policy["backoff_seconds"], "non_retryable_error_types":policy["non_retryable_error_types"]}});
     for field in TIMEOUT_FIELDS {
         command[field] = policy[field].clone();
     }
-    let mut normalized = super::activity_failures::retry_policy(&command)?;
-    if unlimited && let Some(normalized) = &mut normalized {
-        normalized["max_attempts"] = Value::Null;
-    }
-    if normalized.as_ref() != Some(policy) {
+    if super::activity_failures::retry_policy(&command)? != *policy {
         return Err(refuse(
             StatusCode::CONFLICT,
             "invalid_stored_activity_retry_policy",
@@ -594,8 +587,7 @@ where
                 .is_some_and(|types| types.contains(&json!(failure_commands::ACTIVITY_LEASE_EXPIRED)));
         // No worker took the task in the time the code allows. Another wait of
         // the same length uses up no attempt, so it could go on for ever.
-        let unclaimed = kind == "schedule_to_start"
-            && DB::optional_document_row(activity, "activity_options")?.is_some_and(|options| super::activity_attempts::has_record(&options));
+        let unclaimed = kind == "schedule_to_start";
         let retried = !super::activity_attempts::exhausted(&policy, count) && kind != "schedule_to_close" && !unclaimed && !non_retryable;
         // `LocalActivityRuntime::isExecution`: a prepared local execution
         // retries and resumes on a workflow task of its run, never an
@@ -860,9 +852,7 @@ mod tests {
     #[test]
     fn supplied_timeouts_preserve_the_full_policy_and_refuse_invalid_bounds() {
         let command = json!({"retry_policy":{"max_attempts":1,"backoff_seconds":[1,2,5,10,15,30,60,120]},"start_to_close_timeout":120,"schedule_to_close_timeout":600});
-        let policy = super::super::activity_failures::retry_policy(&command)
-            .unwrap()
-            .unwrap();
+        let policy = super::super::activity_failures::retry_policy(&command).unwrap();
         assert_eq!(
             policy["backoff_seconds"],
             command["retry_policy"]["backoff_seconds"]
@@ -877,15 +867,8 @@ mod tests {
                 assert!(super::super::activity_failures::retry_policy(&bad).is_err());
             }
         }
-        assert!(
-            super::super::activity_failures::retry_policy(&json!({}))
-                .unwrap()
-                .is_none()
-        );
-        let policy = super::super::activity_failures::retry_policy(&json!({"heartbeat_timeout":1}))
-            .unwrap()
-            .unwrap();
-        assert_eq!(policy["max_attempts"], 1);
+        let policy = super::super::activity_failures::retry_policy(&json!({"heartbeat_timeout":1})).unwrap();
+        assert_eq!(policy["max_attempts"], Value::Null);
         assert_eq!(policy["heartbeat_timeout"], 1);
     }
 

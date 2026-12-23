@@ -17,18 +17,28 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
+/// The policy that applies to an activity: what its command names, and the
+/// default for the rest. Without a number it has no limit on attempts
+/// (Server #2106).
+pub(super) fn retry_policy(command: &Value) -> Result<Value> {
+    policy_with(command, None, &activity_attempts::DEFAULT_WAITS)
+}
+
+/// The policy of a local activity, which has one attempt unless it names more.
+pub(super) fn local_retry_policy(command: &Value) -> Result<Option<Value>> {
+    let empty = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty);
+    let unnamed = command.get("retry_policy").is_none_or(empty)
+        && super::activity_deadlines::timeout_options(command)?.iter().all(Option::is_none);
+    if unnamed { Ok(None) } else { policy_with(command, Some(1), &[]).map(Some) }
+}
+
+fn policy_with(command: &Value, attempts: Option<i64>, waits: &[i64]) -> Result<Value> {
     let empty = json!({});
     let supplied = command.get("retry_policy").filter(|v| !v.is_null());
     let policy = supplied
         .filter(|value| !value.as_array().is_some_and(Vec::is_empty))
         .unwrap_or(&empty);
     let timeouts = super::activity_deadlines::timeout_options(command)?;
-    if policy.as_object().is_some_and(|value| value.is_empty())
-        && timeouts.iter().all(Option::is_none)
-    {
-        return Ok(None);
-    }
     reject_fields(
         policy,
         &[
@@ -38,7 +48,7 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
         ],
     )?;
     let max = match policy.get("max_attempts").filter(|v| !v.is_null()) {
-        Some(value) => value
+        Some(value) => Some(value
             .as_i64()
             .filter(|n| *n > 0 && *n <= i32::MAX as i64)
             .ok_or_else(|| {
@@ -46,8 +56,8 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "invalid_activity_retry_policy",
                 )
-            })?,
-        None => 1,
+            })?),
+        None => attempts,
     };
     let backoff = match policy.get("backoff_seconds").filter(|v| !v.is_null()) {
         Some(value) => value
@@ -60,7 +70,7 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
                 )
             })?
             .clone(),
-        None => vec![],
+        None => waits.iter().map(|wait| json!(wait)).collect(),
     };
     for value in &backoff {
         value
@@ -110,11 +120,11 @@ pub(super) fn retry_policy(command: &Value) -> Result<Option<Value>> {
             }
         }
     }
-    Ok(Some(
+    Ok(
         json!({"snapshot_version":1,"max_attempts":max,"backoff_seconds":backoff,
         "non_retryable_error_types":filters,"start_to_close_timeout":timeouts[0],"schedule_to_start_timeout":timeouts[1],
         "schedule_to_close_timeout":timeouts[2],"heartbeat_timeout":timeouts[3]}),
-    ))
+    )
 }
 
 const FAILURE_KINDS: &[&str] = &[
@@ -373,6 +383,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_policy_takes_the_default_for_what_it_does_not_name() {
+        let policy = |named: Value| {
+            let policy = retry_policy(&json!({"retry_policy": named})).unwrap();
+            super::super::activity_deadlines::validate_policy(&policy).unwrap();
+            (policy["max_attempts"].clone(), policy["backoff_seconds"].clone())
+        };
+        let waits = json!(activity_attempts::DEFAULT_WAITS);
+        for unnamed in [Value::Null, json!([]), json!({}), json!({"non_retryable_error_types": ["CardDeclined"]})] {
+            assert_eq!(policy(unnamed), (Value::Null, waits.clone()));
+        }
+        assert_eq!(policy(json!({"max_attempts": 3})), (json!(3), waits));
+        assert_eq!(policy(json!({"backoff_seconds": [5]})), (Value::Null, json!([5])));
+        assert_eq!(policy(json!({"max_attempts": 3, "backoff_seconds": []})), (json!(3), json!([])));
+        assert_eq!(local_retry_policy(&json!({"retry_policy": {}})).unwrap(), None);
+        let local = local_retry_policy(&json!({"start_to_close_timeout": 5})).unwrap().unwrap();
+        assert_eq!((&local["max_attempts"], &local["backoff_seconds"]), (&json!(1), &json!([])));
+    }
+
+    #[test]
     fn php_error_filter_normalization_preserves_unicode_and_strips_nul() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../../tests/Fixtures/Normalization/error-filter-types.json"
@@ -381,7 +410,6 @@ mod tests {
         let normalized = retry_policy(&json!({"retry_policy": {
             "max_attempts":2,"backoff_seconds":[1],"non_retryable_error_types":fixture["input"]
         }}))
-        .unwrap()
         .unwrap();
         assert_eq!(normalized["non_retryable_error_types"], fixture["expected"]);
         for rejected in fixture["rejected"].as_array().unwrap() {
@@ -716,10 +744,11 @@ store_methods! {
         else {
             return Ok(false);
         };
-        let Some(mut options) = DB::optional_document_row(&row, "activity_options")?.filter(|options| options[activity_attempts::RECORD].is_object()) else {
-            return Ok(false);
-        };
+        let mut options = DB::optional_document_row(&row, "activity_options")?.unwrap_or_else(|| json!({}));
         let mut record = options[activity_attempts::RECORD].take();
+        if !record.is_object() {
+            record = json!({});
+        }
         let count = payload["activity"]["attempt_count"].as_i64().unwrap_or(0);
         let late = count > activity_attempts::IN_HISTORY;
         match step {
@@ -735,7 +764,12 @@ store_methods! {
                     }
                     let kept = json!({"event_type": event_type, "payload": kept, "task_id": task_id});
                     match event_type {
-                        "ActivityStarted" => record["attempt"] = json!([kept]),
+                        "ActivityStarted" => {
+                            if record["first_left_out"].is_null() {
+                                record["first_left_out"] = json!(count);
+                            }
+                            record["attempt"] = json!([kept]);
+                        }
                         _ => {
                             if event_type == "ActivityHeartbeatRecorded" && !payload["progress"]["details"].is_null() {
                                 record["heartbeat"] = json!({"details": payload["progress"]["details"], "heartbeat_at": payload["heartbeat_at"]});
@@ -752,8 +786,9 @@ store_methods! {
             activity_attempts::Step::End => {
                 if let Some(Value::Array(events)) = record.as_object_mut().and_then(|record| record.remove("attempt")) {
                     let arguments = DB::optional_string(&row, "arguments")?.map(|arguments| super::wire(&arguments));
+                    let first = record["first_left_out"].as_i64().unwrap_or(count);
                     for event in events {
-                        Self::attempt_into_history(tx, run_id, event, arguments.as_ref(), count).await?;
+                        Self::attempt_into_history(tx, run_id, event, arguments.as_ref(), first..count).await?;
                     }
                 }
                 if let Some(mut failure) = record.get("last_failure").filter(|failure| failure.is_object()).cloned() {
@@ -776,7 +811,7 @@ store_methods! {
     }
 
     async fn attempt_into_history(
-        tx: &mut Transaction<'_, DB>, run_id: &str, mut event: Value, arguments: Option<&Value>, count: i64,
+        tx: &mut Transaction<'_, DB>, run_id: &str, mut event: Value, arguments: Option<&Value>, left_out: std::ops::Range<i64>,
     ) -> Result<()> {
         let kind = event["event_type"].as_str().unwrap_or_default().to_owned();
         let task = event["task_id"].as_str().map(str::to_owned);
@@ -785,8 +820,8 @@ store_methods! {
             payload["activity"]["arguments"] = arguments.clone();
         }
         // The attempts between the tenth and this one are counted, not kept.
-        if kind == "ActivityStarted" && count > activity_attempts::IN_HISTORY + 1 {
-            payload["attempts_not_recorded"] = json!({"first": activity_attempts::IN_HISTORY + 1, "last": count - 1});
+        if kind == "ActivityStarted" && !left_out.is_empty() {
+            payload["attempts_not_recorded"] = json!({"first": left_out.start, "last": left_out.end - 1});
         }
         let sequence = Self::allocate_history_sequence(tx, run_id).await?;
         Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, None, false).await?;
@@ -797,9 +832,7 @@ store_methods! {
     /// attempt that is now neither one of the first nor of the latest ones.
     pub(super) async fn drop_old_attempt(tx: &mut Transaction<'_, DB>, activity: &DB::Row, count: i64) -> Result<()> {
         let old = count - activity_attempts::LATEST_KEPT;
-        if old <= activity_attempts::IN_HISTORY
-            || DB::optional_document_row(activity, "activity_options")?.is_none_or(|options| !options[activity_attempts::RECORD].is_object())
-        {
+        if old <= activity_attempts::IN_HISTORY {
             return Ok(());
         }
         let execution = DB::string(activity, "id")?;

@@ -27,9 +27,6 @@ pub struct QueryTaskConfig {
     /// How long a claimed activity task stays leased, as PHP's
     /// `ActivityTaskLeaseConfiguration` (DW_ACTIVITY_TASK_TIMEOUT).
     pub activity_task_lease_seconds: i64,
-    /// How many attempts an activity gets when its policy names no number
-    /// (DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS); none means no limit.
-    pub activity_default_attempts: Option<i64>,
     /// `UpdateWaitPolicy::completionTimeoutSeconds`
     /// (DW_V2_UPDATE_WAIT_COMPLETION_TIMEOUT_SECONDS).
     pub update_wait_completion_timeout_seconds: i64,
@@ -54,7 +51,6 @@ impl Default for QueryTaskConfig {
             worker_heartbeat_interval_seconds: 10,
             workflow_task_lease_seconds: 60,
             activity_task_lease_seconds: 300,
-            activity_default_attempts: None,
             update_wait_completion_timeout_seconds: 10,
             history_page_size_default: 500,
             history_page_size_max: 1000,
@@ -151,8 +147,6 @@ impl QueryTaskConfig {
             workflow_task_lease_seconds: lease.max(1),
             activity_task_lease_seconds: crate::config_audit::activity_task_lease_seconds(|key| env::var(key).ok())
                 .map_err(|_| refuse(StatusCode::BAD_REQUEST, "invalid_activity_task_timeout"))?,
-            activity_default_attempts: crate::config_audit::activity_default_attempts(|key| env::var(key).ok())
-                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "invalid_activity_default_max_attempts"))?,
             update_wait_completion_timeout_seconds: crate::config_audit::update_wait_completion_timeout_seconds(|key| env::var(key).ok()),
             history_page_size_default: crate::config_audit::history_page_sizes(|key| env::var(key).ok()).0,
             history_page_size_max: crate::config_audit::history_page_sizes(|key| env::var(key).ok()).1,

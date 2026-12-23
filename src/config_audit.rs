@@ -210,22 +210,6 @@ where
     }
 }
 
-/// What the refusal of an unusable default says.
-pub const ACTIVITY_DEFAULT_MAX_ATTEMPTS_MESSAGE: &str =
-    "DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS must be an integer between 1 and 2147483647, or unset for no limit.";
-
-/// How many attempts an activity gets when its policy names no number. Unset
-/// or blank means no limit; 1 is the default of Server 3.76 and earlier.
-pub fn activity_default_attempts<F>(lookup: F) -> Result<Option<i64>, &'static str>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    match lookup("DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS").as_deref().map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(value) => filter_int(value, 1, i64::from(i32::MAX)).map(Some).ok_or(ACTIVITY_DEFAULT_MAX_ATTEMPTS_MESSAGE),
-    }
-}
-
 pub const DEFAULT_HISTORY_RETENTION_DAYS: i64 = 30;
 
 pub fn history_retention_days<F>(lookup: F) -> Result<i64, &'static str>
@@ -546,9 +530,6 @@ pub fn audit(environment: &BTreeMap<String, String>) -> Report {
     if let Err(message) = activity_task_lease_seconds(lookup) {
         report.refusals.push(message.into());
     }
-    if let Err(message) = activity_default_attempts(lookup) {
-        report.refusals.push(message.into());
-    }
     if let Err(message) = history_retention_days(lookup) {
         report.refusals.push(message.into());
     }
@@ -596,7 +577,7 @@ const NATIVE_ONLY: &[&str] = &[
     "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED", "DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED",
     "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED",
     "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED", "DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED",
-    "DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS", "DW_ACTIVITY_FAILURE_CAUSES_ENABLED", "DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD",
+    "DW_ACTIVITY_FAILURE_CAUSES_ENABLED", "DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD",
 ];
 
 fn native_only(name: &str) -> bool {
@@ -1170,8 +1151,6 @@ mod tests {
             &[("DW_ACTIVITY_TASK_TIMEOUT", "300")],
             &[("DW_ACTIVITY_TASK_TIMEOUT", " 30 ")],
             &[("ACTIVITY_TASK_TIMEOUT", "86400")],
-            &[("DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS", "1")],
-            &[("DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS", "")],
             &[("DW_METRICS_PROMETHEUS_ACTIVITY_SERIES_LIMIT", "\"100\"")],
             // PHP's `?? true` keeps an unrecognized value on.
             &[("DW_AUTH_BACKWARD_COMPATIBLE", "maybe")],
@@ -1207,8 +1186,6 @@ mod tests {
             (&[("DW_ACTIVITY_TASK_TIMEOUT", "true")], ACTIVITY_TASK_TIMEOUT_MESSAGE),
             (&[("DW_ACTIVITY_TASK_TIMEOUT", "")], ACTIVITY_TASK_TIMEOUT_MESSAGE),
             (&[("ACTIVITY_TASK_TIMEOUT", "5m")], ACTIVITY_TASK_TIMEOUT_MESSAGE),
-            (&[("DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS", "0")], ACTIVITY_DEFAULT_MAX_ATTEMPTS_MESSAGE),
-            (&[("DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS", "unlimited")], ACTIVITY_DEFAULT_MAX_ATTEMPTS_MESSAGE),
             (&[("DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS", "(true)")], "DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS"),
             (&[("DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS", " On ")], "DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS"),
             (&[("DW_AUTH_BACKWARD_COMPATIBLE", "")], AUTH),

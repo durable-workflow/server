@@ -785,12 +785,10 @@ worker is lost or an attempt runs into its `start_to_close_timeout` or
 - `schedule_to_start_timeout`, if no worker takes the activity in time;
 - a cancellation.
 
-A policy may name only a part. Without `max_attempts` there is no limit, and
-without `backoff_seconds` the waits above apply. A policy with `max_attempts`
-and no `backoff_seconds` tries again at once. `DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS`
-gives the whole Server another default. The Server applies the default when it
-schedules the activity: `retry_policy` in `ActivityScheduled` holds what the code
-named, and `effective_retry_policy` beside it what applies. `max_attempts: null`
+A policy may name only a part, and the defaults apply to the rest. Without
+`max_attempts` there is no limit, and without `backoff_seconds` the waits above
+apply. `backoff_seconds: []` tries again at once. `retry_policy` in
+`ActivityScheduled` holds the policy that applies, where `max_attempts: null`
 means no limit. A local activity runs inside the workflow task and has one
 attempt unless its policy says otherwise.
 
@@ -3841,7 +3839,6 @@ replace every Server process that uses it.
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |
 | `DW_QUERY_TASK_TTL_SECONDS` | `180` | Retention floor for query-task result rows. Effective retention is `max(60, DW_QUERY_TASK_TTL_SECONDS, DW_QUERY_TASK_TIMEOUT + max(1, DW_QUERY_TASK_LEASE_TIMEOUT) + 60)` seconds. Retention does not extend query execution authority. |
 | `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). |
-| `DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS` | (unset) | How many attempts an activity gets when its retry policy names no `max_attempts`. Unset, there is no limit. `1` is the default of Server 3.76 and earlier. Applies to activities scheduled from then on. See [Activity attempts](#activity-attempts). |
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, an integer from 1 to 86400 seconds; any other value refuses startup. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |

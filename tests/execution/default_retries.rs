@@ -103,9 +103,8 @@ async fn an_activity_without_a_policy_is_retried_with_growing_waits() {
     let case = Case::with("no-policy", json!([act(json!({}))])).await;
     let history = case.history().await;
     let scheduled = &events(&history, "ActivityScheduled")[0]["activity"];
-    assert!(scheduled.get("retry_policy").is_none(), "{scheduled}");
-    assert_eq!(scheduled["effective_retry_policy"]["max_attempts"], Value::Null, "{scheduled}");
-    assert_eq!(scheduled["effective_retry_policy"]["backoff_seconds"], json!(WAITS), "{scheduled}");
+    assert_eq!(scheduled["retry_policy"]["max_attempts"], Value::Null, "{scheduled}");
+    assert_eq!(scheduled["retry_policy"]["backoff_seconds"], json!(WAITS), "{scheduled}");
     for attempt in 1..=10 {
         let task = case.claim().await;
         assert_eq!(task["attempt_number"], attempt);
@@ -182,7 +181,7 @@ async fn a_written_policy_keeps_its_number_and_the_same_history() {
     let case = Case::with("written", json!([act(json!({"retry_policy":{"max_attempts":12,"backoff_seconds":[0]}}))])).await;
     let scheduled = case.history().await;
     let scheduled = &events(&scheduled, "ActivityScheduled")[0]["activity"];
-    assert_eq!((scheduled["retry_policy"]["max_attempts"].clone(), scheduled.get("effective_retry_policy")), (json!(12), None));
+    assert_eq!(scheduled["retry_policy"]["max_attempts"], 12);
     case.fail_through(1, 12).await;
     let history = case.history().await;
     let failed = events(&history, "ActivityFailed")[0];
@@ -213,7 +212,7 @@ async fn a_policy_without_a_number_has_no_limit() {
     let scheduled = case.history().await;
     let named = &events(&scheduled, "ActivityScheduled")[0]["activity"]["retry_policy"];
     assert_eq!((&named["non_retryable_error_types"], &named["start_to_close_timeout"]), (&json!(["CardDeclined"]), &json!(30)));
-    assert!(named.get("max_attempts").is_none() && named.get("backoff_seconds").is_none(), "{named}");
+    assert_eq!((named.get("max_attempts"), &named["backoff_seconds"]), (Some(&Value::Null), &json!(WAITS)), "{named}");
     case.fail_through(1, 3).await;
     let task = case.claim().await;
     case.fail(&task, json!({"type":"CardDeclined"})).await;
@@ -399,15 +398,10 @@ async fn heartbeat_details_survive_after_the_tenth_attempt() {
     case.complete(&next).await;
 }
 
-// What was scheduled before the upgrade keeps its one attempt, or its
-// number, and its whole history.
+// Server 3.76 recorded no policy for an activity that named none. Such an
+// activity that is open during the upgrade keeps its one attempt.
 #[tokio::test]
-async fn an_activity_scheduled_before_the_upgrade_keeps_its_policy() {
-    let case = Case::with("older", json!([act(json!({"retry_policy":{"max_attempts":13,"backoff_seconds":[0]}}))])).await;
-    case.database.execute("UPDATE activity_executions SET activity_options=NULL").await;
-    case.fail_through(1, 13).await;
-    let history = case.history().await;
-    assert_eq!((events(&history, "ActivityStarted").len(), events(&history, "ActivityFailed").len()), (13, 1));
+async fn an_activity_scheduled_before_the_upgrade_keeps_its_attempt() {
     let case = Case::with("oldest", json!([act(json!({}))])).await;
     case.database.execute("UPDATE activity_executions SET activity_options=NULL,retry_policy=NULL").await;
     let task = case.claim().await;
@@ -446,26 +440,4 @@ async fn a_redrive_keeps_a_step_that_took_more_than_ten_attempts() {
     let resumed = poll(&case.app, "worker", "workflow").await;
     let kept = resumed["history_events"].as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityCompleted").count();
     assert_eq!(kept, 1, "{resumed}");
-}
-
-// The operator's default for the whole Server. One attempt is recorded as it
-// was before: without a policy.
-#[tokio::test]
-async fn the_operator_can_set_the_default() {
-    for (default, attempts) in [(1, 1), (3, 3)] {
-        let database = TestDatabase::new().await;
-        let app = router(database.open().await.unwrap().with_activity_default_attempts(Some(default)));
-        register(&app, "worker", json!(["echo"]), json!(["act"])).await;
-        let started = start(&app, "default").await;
-        let task = poll(&app, "worker", "workflow").await;
-        let (status, body) = finish_task(&app, &task, json!([act(json!({}))])).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let case = Case { database, app, started };
-        case.fail_through(1, attempts).await;
-        let history = case.history().await;
-        assert_eq!((events(&history, "ActivityRetryScheduled").len() as i64, events(&history, "ActivityFailed").len()), (attempts - 1, 1), "{history}");
-        let recorded = &events(&history, "ActivityScheduled")[0]["activity"];
-        assert!(recorded.get("retry_policy").is_none_or(Value::is_null), "{recorded}");
-        assert_eq!(recorded.get("effective_retry_policy").is_some(), default > 1, "{recorded}");
-    }
 }

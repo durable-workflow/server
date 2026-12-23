@@ -417,9 +417,6 @@ pub(super) struct Store<DB: Backend> {
     pub(super) workflow_task_lost_lease_attention_threshold: i64,
     /// How long a claimed activity task stays leased (DW_ACTIVITY_TASK_TIMEOUT).
     pub(super) activity_task_lease_seconds: i64,
-    /// How many attempts an activity gets when its policy names no number
-    /// (DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS); none means no limit.
-    pub(super) activity_default_attempts: Option<i64>,
     /// How long a completion wait for an update lasts by default.
     pub(super) update_wait_seconds: i64,
     pub(super) search_attribute_limit: i64,
@@ -804,7 +801,6 @@ where
                 .filter(|threshold| *threshold > 0)
                 .unwrap_or(super::task_attention::DEFAULT_THRESHOLD),
             activity_task_lease_seconds: 300,
-            activity_default_attempts: None,
             update_wait_seconds: 10,
             search_attribute_limit: 100,
             worker_stale_after_seconds: 30,
@@ -865,7 +861,6 @@ where
             workflow_task_lease_seconds: self.workflow_task_lease_seconds,
             workflow_task_lost_lease_attention_threshold: self.workflow_task_lost_lease_attention_threshold,
             activity_task_lease_seconds: self.activity_task_lease_seconds,
-            activity_default_attempts: self.activity_default_attempts,
             update_wait_seconds: self.update_wait_seconds,
             search_attribute_limit: self.search_attribute_limit,
             worker_stale_after_seconds: self.worker_stale_after_seconds,
@@ -906,12 +901,6 @@ where
     pub(super) fn with_strict_workflow(&self, config: Option<super::avro_json_strict_workflow::Config>) -> Self {
         let mut store = self.in_namespace(&self.namespace);
         store.strict_workflow = config;
-        store
-    }
-
-    pub(super) fn with_activity_default_attempts(&self, attempts: Option<i64>) -> Self {
-        let mut store = self.in_namespace(&self.namespace);
-        store.activity_default_attempts = attempts;
         store
     }
 
@@ -6901,16 +6890,15 @@ where
                 }
                 None => envelope(command, "arguments")?,
             };
-            let scheduled = super::activity_attempts::scheduled_policy(command, super::activity_failures::retry_policy(command)?, self.activity_default_attempts);
-            let policy = scheduled.policy.clone();
+            let policy = super::activity_failures::retry_policy(command)?;
             let scheduled_at = now();
             let schedule_deadline = super::activity_deadlines::deadline(
-                policy.as_ref().unwrap_or(&Value::Null),
+                &policy,
                 "schedule_to_start_timeout",
                 scheduled_at,
             )?;
             let lifecycle_deadline = super::activity_deadlines::deadline(
-                policy.as_ref().unwrap_or(&Value::Null),
+                &policy,
                 "schedule_to_close_timeout",
                 scheduled_at,
             )?;
@@ -6918,8 +6906,7 @@ where
             // worker session; its snapshot and the scope's members read it
             // from there.
             let mut activity_options = activity_options;
-            scheduled.open_record(&mut activity_options);
-            self.capture_activity_timeout_fallback(tx, policy.as_ref().unwrap_or(&Value::Null), &mut activity_options).await?;
+            self.capture_activity_timeout_fallback(tx, &policy, &mut activity_options).await?;
             if let Some(policy) = command.get("cancellation_policy").filter(|policy| !policy.is_null()) {
                 activity_options.get_or_insert_with(|| json!({}))["cancellation_policy"] = policy.clone();
             }
@@ -6931,7 +6918,7 @@ where
             // only the original worker claim consumes its first attempt.
             Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_type,activity_class,status,attempt_count,payload_codec,arguments,queue,retry_policy,parallel_group_path,schedule_deadline_at,schedule_to_close_deadline_at,connection,activity_options) VALUES ($1,$2,$3,$4,$5,'pending',0,'avro',$6,$7,$8,$9,$10,$11,$12,$13)")
                 .bind(&activity_id).bind(&run_id).bind(sequence).bind(activity_type).bind(activity_type)
-                .bind(&arguments).bind(&queue).bind(policy.as_ref().map(DB::document))
+                .bind(&arguments).bind(&queue).bind(DB::document(&policy))
                 .bind(DB::optional_document(&metadata["parallel_group_path"]))
                 .bind(DB::optional_time(schedule_deadline)).bind(DB::optional_time(lifecycle_deadline))
                 .bind(connection.as_deref()).bind(activity_options.as_ref().map(DB::document)).execute(&mut **tx).await?;
@@ -8687,16 +8674,6 @@ where
         if payload["activity"]["arguments"].is_null() {
             payload["activity"].as_object_mut().unwrap().remove("arguments");
         }
-        // History names what the code named; the policy in force stands
-        // beside it (Server #2106).
-        let (named, in_force) = super::activity_attempts::recorded_policy(
-            DB::optional_document_row(activity, "retry_policy")?,
-            DB::optional_document_row(activity, "activity_options")?.as_ref(),
-        );
-        payload["activity"]["retry_policy"] = named;
-        if let Some(in_force) = in_force {
-            payload["activity"][super::activity_attempts::IN_FORCE] = in_force;
-        }
         if payload["activity"]["retry_policy"].is_null() {
             // A legacy absent snapshot stays absent in its durable history.
             // The activity claim may still advertise a nullable policy.
@@ -9483,8 +9460,6 @@ fn capabilities_template() -> Value {
     value[super::worker_admission::PARALLEL_GROUP_POLICIES] = json!({
         "supported": true, "version": 1, "policies": super::all_groups::ADMITTED_POLICIES,
     });
-    // Server #2106: a policy may leave out the number of attempts.
-    value[super::activity_attempts::CAPABILITY] = json!(true);
     // Deadline-triggered timeout cleanup, version 1 (Server #1201).
     if let Some(advertised) = super::timeout_cleanup::advertisement() {
         value[super::timeout_cleanup::CAPABILITY] = advertised;
