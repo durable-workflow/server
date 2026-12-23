@@ -162,14 +162,10 @@ where
 
     #[cfg(test)]
     pub(super) async fn projection_snapshot(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<String>> {
-        // A plain read on MySQL and MariaDB doesn't see a row that the projector
-        // committed after this transaction's first read, when this transaction
-        // then wrote the same values (Server #2146). A locking read does.
-        let lock = if DB::NAME == "MySQL" { " FOR UPDATE" } else { "" };
-        let placeholder = if DB::NAME == "MySQL" { "?" } else { "$1" };
-        let sql = format!("SELECT * FROM workflow_run_summaries WHERE id={placeholder}{lock}");
-        let row = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql)).bind(run_id).fetch_optional(&mut **tx).await?;
+        let row = Self::query("SELECT * FROM workflow_run_summaries WHERE id=$1")
+            .bind(run_id).fetch_optional(&mut **tx).await?;
         let Some(row) = row else { return Ok(None); };
+        let placeholder = if DB::NAME == "MySQL" { "?" } else { "$1" };
         let sql = if DB::NAME == "PostgreSQL" {
             format!("SELECT row_to_json(s)::text AS snapshot FROM workflow_run_summaries s WHERE id={placeholder}")
         } else {
@@ -181,7 +177,7 @@ where
             }).collect::<Vec<_>>().join(",");
             let object = format!("JSON_OBJECT({columns})");
             let object = if DB::NAME == "MySQL" { format!("CAST({object} AS CHAR)") } else { object };
-            format!("SELECT {object} AS snapshot FROM workflow_run_summaries WHERE id={placeholder}{lock}")
+            format!("SELECT {object} AS snapshot FROM workflow_run_summaries WHERE id={placeholder}")
         };
         let row = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql)).bind(run_id).fetch_one(&mut **tx).await?;
         Ok(Some(DB::string(&row,"snapshot")?))
