@@ -31,12 +31,9 @@ pub(super) struct SignalWait {
 }
 
 /// The first `SignalWaitOpened` / `ConditionWaitOpened` that named a wait's
-/// id explicitly, as `recordAppliedSignalForSignalResume` and
-/// `recordSatisfiedConditionWaitForSignalResume` find it.
+/// id explicitly.
 #[derive(Debug)]
 pub(super) struct Opening {
-    /// Its `sequence` when that is an integer (Core's `is_int`).
-    pub(super) sequence: Option<i64>,
     pub(super) payload: Value,
 }
 
@@ -142,7 +139,7 @@ fn condition_id(payload: &Value) -> Option<String> {
 }
 
 fn opening(payload: &Value) -> Opening {
-    Opening { sequence: payload["sequence"].as_i64(), payload: payload.clone() }
+    Opening { payload: payload.clone() }
 }
 
 impl Waits {
@@ -687,7 +684,6 @@ mod tests {
             ("ConditionWaitOpened", json!({"condition_wait_id":"c","sequence":5,"condition_key":"second"})),
         ]);
         let opening = waits.signal_opening("go", "a").unwrap();
-        assert_eq!(opening.sequence, None, "a numeric string is not an integer sequence");
         assert_eq!(waits.signal("a").unwrap().sequence, Some(2), "the fold keeps the latest opening's state");
         assert!(waits.condition_opening("k").is_none());
         assert_eq!(waits.condition_opening("c").unwrap().payload["condition_key"], "first");

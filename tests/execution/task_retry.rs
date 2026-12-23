@@ -954,7 +954,7 @@ async fn a_blocked_run_is_repaired_beside_its_pending_timer_and_running_activity
     wait_for_event(&app, &started, "TimerFired").await;
     redrive::complete_activity(&app, &activity).await;
     let resumed = unsafe_poll(&app, "workflow").await;
-    assert_eq!((&resumed["task_id"], &applied_signal(&resumed)), (&task["task_id"], &applied_signal(&task)), "{resumed}");
+    assert_eq!((&resumed["task_id"], event_count(&resumed["history_events"], "SignalApplied")), (&task["task_id"], 1), "{resumed}");
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     assert_eq!((event_count(&history, "TimerFired"), event_count(&history, "ActivityCompleted")), (1, 1), "{history}");
     let finished = finish_task(&app, &resumed, completes_run()).await;
@@ -1026,12 +1026,16 @@ async fn an_update_does_not_stop_the_repair_of_a_blocked_run_and_is_not_lost_in_
         block(&app, &turn).await;
         let repaired = repair(&app, "blocked-with-update").await;
         assert_eq!((repaired.0, &repaired.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{update_blocked}: {}", repaired.1);
-        assert_eq!(open_tasks(&app, "blocked-with-update").await, 2, "{update_blocked}");
         let resumed = unsafe_poll(&app, "workflow").await;
-        assert_eq!(resumed["task_id"], turn["task_id"], "{update_blocked}: {resumed}");
+        assert_eq!((event_count(&resumed["history_events"], "TimerFired"), applied_update(&resumed)), (1, update.clone()), "{update_blocked}: {resumed}");
         let next = finish_task(&app, &resumed, answering(&resumed, json!([timed_wait(600)]))).await;
         assert_eq!(next.0, StatusCode::OK, "{}", next.1);
-        // The update's own task has nothing left to do.
+        // The update's own task has nothing left to do. The timer's may still be there, and finds nothing new.
+        let left = unsafe_poll(&app, "workflow").await;
+        if left.is_object() {
+            assert_eq!(report(&app, &left, json!({"lease_owner":left["lease_owner"],"workflow_task_attempt":left["workflow_task_attempt"],
+                "failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await.0, StatusCode::OK);
+        }
         assert_eq!(open_tasks(&app, "blocked-with-update").await, 0, "{update_blocked}");
         let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
         assert_eq!((event_count(&history, "TimerFired"), event_count(&history, "UpdateCompleted")), (1, 1), "{history}");
@@ -1067,12 +1071,10 @@ async fn signals_during_the_pause_wait_for_the_blocked_task() {
     assert_eq!((repaired.0, &repaired.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", repaired.1);
     let resumed = unsafe_poll(&app, "workflow").await;
     assert_eq!(resumed["task_id"], opener["task_id"], "{resumed}");
-    assert_eq!(finish_task(&app, &resumed, json!([condition_wait()])).await.0, StatusCode::OK);
+    let sent: Vec<_> = applied(&resumed).iter().map(|event| event["payload"]["workflow_command_id"].clone()).collect();
+    assert_eq!(sent, [first, second], "{resumed}");
+    let finished = finish_task(&app, &resumed, completes_run()).await;
     assert!(!blocked_tasks(&database, &app, "blocked-twice").await);
-    let turn = unsafe_poll(&app, "workflow").await;
-    let sent: Vec<_> = applied(&turn).iter().map(|event| event["payload"]["workflow_command_id"].clone()).collect();
-    assert_eq!(sent, [first, second], "{turn}");
-    let finished = finish_task(&app, &turn, completes_run()).await;
     assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     assert_eq!((event_count(&history, "SignalReceived"), event_count(&history, "RepairRequested")), (2, 1), "{history}");

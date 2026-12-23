@@ -606,7 +606,7 @@ where
             }
             "signal" => {
                 let signal = match resume_id.filter(|_| resume_kind == Some("workflow_signal")) {
-                    Some(id) => Self::query("SELECT id,signal_name,signal_wait_id,workflow_command_id FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
+                    Some(id) => Self::query("SELECT id,signal_name,workflow_command_id FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
                         .bind(id).bind(run_id).fetch_optional(&mut **tx).await?,
                     None => None,
                 };
@@ -620,7 +620,6 @@ where
                             ("resume_source_id", Some(id.clone())),
                             ("workflow_signal_id", Some(id)),
                             ("signal_name", DB::optional_string(&signal, "signal_name")?),
-                            ("signal_wait_id", DB::optional_string(&signal, "signal_wait_id")?),
                             ("workflow_command_id", DB::optional_string(&signal, "workflow_command_id")?),
                         ])
                     }

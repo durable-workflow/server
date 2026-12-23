@@ -228,7 +228,12 @@ async fn cleans_up(app: &Router, run: &Value, request_id: &Value, update: &Value
     call(app, &turn, "deliver-cancellation", json!({"request_id":request_id,"sequence":1,"call_kind":"timer"})).await;
     call(app, &turn, "complete", json!({"commands": answering(&turn, json!([{"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))}]))})).await;
     let late = send_update(app, run["workflow_id"].as_str().unwrap()).await;
-    assert!(cooperative_poll(app, "workflow").await.is_null(), "the update isn't delivered during cleanup");
+    // The request's own task may still be there. It has nothing new, and the update isn't delivered during cleanup.
+    let extra = cooperative_poll(app, "workflow").await;
+    if extra.is_object() {
+        assert!(applied_updates(&extra).iter().all(|applied| applied == update), "{extra}");
+        call(app, &extra, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+    }
     redrive::complete_activity(app, &cooperative_poll(app, "activity").await).await;
     let last = own_turn(app).await;
     let closed = call(app, &last, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;

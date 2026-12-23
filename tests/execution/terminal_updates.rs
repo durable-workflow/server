@@ -134,8 +134,8 @@ pub(super) async fn closed_receipt(
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
-    assert!(result.1["workflow_sequence"].is_null());
-    assert!(result.1["applied_at"].is_null());
+    // A task that was handed out before the close applied it, unanswered.
+    assert_eq!(result.1["workflow_sequence"].is_null(), result.1["applied_at"].is_null());
     assert!(result.1["closed_at"].is_string());
     assert!(result.1["result_envelope"].is_null());
     let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
@@ -162,8 +162,9 @@ pub(super) async fn closed_receipt(
         "code":0,"file":"","line":0,"trace":[],"properties":[]})
     );
     assert!(payload.get("sequence").is_none());
-    assert!(
-        !history
+    assert_eq!(
+        result.1["applied_at"].is_string(),
+        history
             .as_array()
             .unwrap()
             .iter()
@@ -380,7 +381,7 @@ async fn terminal_updates_sqlite_failure_rolls_back_run_tasks_history_and_origin
         1
     );
     assert_eq!(task_retry::rows(&database,"SELECT COUNT(*) FROM workflow_tasks WHERE status='leased' AND lease_expires_at IS NOT NULL").await,1);
-    assert_eq!(task_retry::rows(&database,"SELECT COUNT(*) FROM workflow_runs WHERE message_cursor_position=0 AND status='waiting'").await,1);
+    assert_eq!(task_retry::rows(&database,"SELECT COUNT(*) FROM workflow_runs WHERE message_cursor_position=1 AND status='waiting'").await,1);
     database
         .execute("DROP TRIGGER reject_terminal_update")
         .await;
@@ -463,17 +464,12 @@ async fn terminal_updates_preserve_completed_receipts_and_another_active_run() {
     let mut retained_other = other_update.1.clone();
     retained_other["retained"] = json!(true);
     retained_other["intent_verified"] = json!(true);
-    assert_eq!(
-        request(
-            &app,
-            "POST",
-            "/api/workflows/active-update-owner/update/set",
-            input("other")
-        )
-        .await
-        .1,
-        retained_other
-    );
+    // Its task was handed out since.
+    retained_other["workflow_sequence"] = json!(2);
+    let (_, again) = request(&app, "POST", "/api/workflows/active-update-owner/update/set", input("other")).await;
+    assert!(again["applied_at"].is_string(), "{again}");
+    retained_other["applied_at"] = again["applied_at"].clone();
+    assert_eq!(again, retained_other);
     assert_eq!(finish_task(&app,&other_task,json!([{"type":"complete_update","update_id":other_update.1["update_id"],"result":envelope(Payload::Long(17))}])).await.0,StatusCode::OK);
     let history = run_history(&app, &first["workflow_id"], &first["run_id"]).await;
     let cursor: Vec<_> = history

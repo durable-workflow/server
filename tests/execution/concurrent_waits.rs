@@ -545,33 +545,35 @@ async fn a_signal_whose_wait_was_cancelled_goes_to_whatever_takes_it() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    for declared in [true, false] {
+    // The worker with the handler registers second: a run takes the handlers that are registered when it starts.
+    for declared in [false, true] {
+        let worker = if declared { "declared" } else { "undeclared" };
         if declared {
-            register_declared(&app, "worker", &["go"]).await;
+            register_declared(&app, worker, &["go"]).await;
         } else {
-            register(&app, "worker", json!(["echo"]), json!([])).await;
+            register(&app, worker, json!(["echo"]), json!([])).await;
         }
         let workflow = format!("cancelled-{declared}");
         let run = start(&app, &workflow).await;
-        let task = poll(&app, "worker", "workflow").await;
+        let task = poll(&app, worker, "workflow").await;
         let (status, body) = finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"go"}])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         signal(&app, &workflow, "go").await;
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         let wait = ids(&history, "SignalWaitOpened")[0].clone();
         append_event(&database, &run, "SignalWaitCancelled", json!({"signal_name":"go","signal_wait_id":wait,"sequence":1})).await;
-        let delivered = poll(&app, "worker", "workflow").await;
+        let delivered = poll(&app, worker, "workflow").await;
         assert_eq!(applied(&delivered).len(), usize::from(declared), "{delivered}");
         let (status, body) = finish_task(&app, &delivered, json!([{"type":"open_signal_wait","signal_name":"other"}])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["created_task_ids"], json!([]), "{body}");
-        assert!(poll(&app, "worker", "workflow").await.is_null());
+        assert!(poll(&app, worker, "workflow").await.is_null());
         signal(&app, &workflow, if declared { "go" } else { "other" }).await;
-        let delivered = poll(&app, "worker", "workflow").await;
+        let delivered = poll(&app, worker, "workflow").await;
         assert_eq!(applied(&delivered).len(), 1, "{delivered}");
         let (status, body) = finish_task(&app, &delivered, json!([{"type":"open_condition_wait","condition_key":"again"}])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let last = poll(&app, "worker", "workflow").await;
+        let last = poll(&app, worker, "workflow").await;
         assert_eq!(last.is_null(), declared, "{last}");
         if !declared {
             assert_eq!((applied(&last).len(), &applied(&last)[0]["payload"]["signal_name"]), (1, &json!("go")), "{last}");

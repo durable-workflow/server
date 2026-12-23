@@ -1888,7 +1888,7 @@ async fn finish_task(app: &Router, task: &Value, commands: Value) -> (StatusCode
 fn applied(task: &Value) -> Vec<&Value> {
     let mut messages: Vec<_> = task["history_events"].as_array().into_iter().flatten().rev()
         .take_while(|event| matches!(event["event_type"].as_str(), Some("SignalReceived" | "SignalApplied" | "UpdateAccepted"
-            | "UpdateApplied" | "MessageCursorAdvanced")))
+            | "UpdateApplied" | "MessageCursorAdvanced" | "SelectionResolved" | "TimerCancelled" | "RepairRequested")))
         .filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).collect();
     messages.reverse();
     messages

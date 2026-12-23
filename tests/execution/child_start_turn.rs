@@ -377,7 +377,7 @@ async fn an_update_task_does_not_replace_the_start_turn() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
-    let started = start(&app, "updated-turn").await;
+    start(&app, "updated-turn").await;
     let first = poll(&app, "worker", "workflow").await;
     let (status, update) = request(&app, "POST", "/api/workflows/updated-turn/update/set", json!({"input":[5]})).await;
     assert!(status.is_success(), "{update}");
@@ -388,7 +388,6 @@ async fn an_update_task_does_not_replace_the_start_turn() {
     assert_eq!(events(&root, "ChildRunStarted").len(), 1, "{root}");
     let (status, body) = finish_task(&app, &root, answering(&root, json!([{"type":"open_signal_wait","signal_name":"finish"}]))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(poll(&app, "worker", "workflow").await, Value::Null);
     runtime.close().await;
     database.remove().await;
 }

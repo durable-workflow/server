@@ -31,14 +31,11 @@ stored in the event.
   update-validation tasks.
 - **When.** It is absent until the view holds the signal's application. On a
   tracked turn page, the application must be a turn input at or before the
-  page's snapshot. A refresh after a checkpoint that applied the signal can
-  therefore add it within one claim. In query and update-validation task
+  page's snapshot. In query and update-validation task
   history, the application must be among the events the task delivers: the
-  `SignalApplied` naming the signal, the `ConditionWaitSatisfied` naming it,
-  or the `MessageCursorAdvanced` that moved the instance's message cursor to
-  the signal's position. The transaction that applies a signal always writes
-  that cursor advance. Depending on what took the signal, it can also write
-  `SignalApplied` or `ConditionWaitSatisfied`. A query
+  `SignalApplied` naming the signal, or, in a history from before Server 3.77.0,
+  the `ConditionWaitSatisfied` naming it or the `MessageCursorAdvanced` that
+  moved the instance's message cursor to the signal's position. A query
   whose history cutoff comes before that transaction therefore shows no
   member, even when the signal has been applied by the time the query is
   claimed.

@@ -162,13 +162,13 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     assert_eq!(status, StatusCode::OK, "{receipt}");
     let successor = &receipt["workflow_poll"]["answer"]["task"];
     assert_eq!(successor["run_id"], run["run_id"], "{receipt}");
-    assert_eq!(applied_update(&successor), admitted["update_id"]);
     assert_eq!(successor[EFFECTIVE], json!(["go.selector-order"]));
     assert_eq!(successor["workflow_task_turn"]["turn_sequence"], 2);
     assert_eq!(receipt["carried_workflow_task_turn"][EFFECTIVE], successor[EFFECTIVE]);
     assert_eq!(claim(&app, carrier).await, *successor);
     let (events, turns) = task_history(&app, successor, successor["next_history_page_token"].clone()).await;
     assert_eq!(turns, [successor["workflow_task_turn"].clone()]);
+    assert!(events.iter().any(|event| event["event_type"] == "UpdateApplied" && event["payload"]["update_id"] == admitted["update_id"]));
     let paged = events.iter().find(|event| event["event_type"] == ACTIVATED).expect("activation on the carried claim's history pages");
     assert_eq!(paged["payload"], receipt[ACTIVATION]);
     assert_eq!(paged["sequence"], receipt[ACTIVATION]["effective_history_sequence"]);
@@ -177,7 +177,9 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     assert_eq!(event["payload"], receipt[ACTIVATION]);
     assert_eq!(event["payload"]["effective_history_sequence"], event["sequence"]);
     assert_eq!(event["payload"]["turn_sequence"], 1);
-    assert_eq!(bundle["workflow_task_turns"][0]["history_end_sequence"], successor["workflow_task_turn"]["history_start_sequence"]);
+    // The first turn ends before what the next one was handed out with.
+    let applied_at = events.iter().find(|event| event["event_type"] == "UpdateApplied").unwrap()["sequence"].as_i64().unwrap();
+    assert_eq!(bundle["workflow_task_turns"][0]["history_end_sequence"], applied_at - 1);
 
     let (status, advanced) = request_protocol(&app, "POST", &complete_path(successor), completion(successor,
         json!([{"type":"complete_update","update_id":admitted["update_id"],"result":envelope(Payload::Long(7))}])), PROTOCOL).await;

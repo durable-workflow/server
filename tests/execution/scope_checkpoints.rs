@@ -431,7 +431,7 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
     assert_eq!(applications.len(), 1, "{checkpointed}");
     let application = applications[0];
     if declared {
-        assert_eq!(application["payload"]["signal_id"], applied_signal(&task));
+        assert_eq!(application["payload"]["signal_id"], events_of(&history, "SignalReceived")[0]["payload"]["signal_id"]);
     }
     if let Some(parked_cut) = parked_cut {
         let turns = text_rows(&database,
@@ -462,10 +462,10 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
         assert_eq!(same["history_refresh_page_token"], receipt["history_refresh_page_token"]);
         assert_ne!(second["history_refresh_page_token"], receipt["history_refresh_page_token"]);
         let old_cut = history.as_array().unwrap().last().unwrap()["sequence"].clone();
-        let (mut old_events, mut old_turns, old_inputs) = snapshot_pages(&app, &task, task["next_history_page_token"].clone(), &old_cut).await;
+        let (mut old_events, mut old_turns, mut old_inputs) = snapshot_pages(&app, &task, task["next_history_page_token"].clone(), &old_cut).await;
         old_events.insert(0, task["history_events"][0].clone());
         old_turns.insert(0, task["workflow_task_turns"][0].clone());
-        assert!(old_inputs.is_empty(), "{old_inputs:?}");
+        old_inputs.splice(0..0, task["workflow_task_turn_inputs"].as_array().unwrap().clone());
         assert_eq!(old_events.last().unwrap()["sequence"], old_cut);
         assert_eq!(old_events.len(), history.as_array().unwrap().len());
         assert_eq!(old_turns.len(), 2);
@@ -477,12 +477,11 @@ async fn assert_signal_checkpoint(declared: bool, track_turns: bool) {
         assert_eq!(new_events.last().unwrap()["sequence"], new_cut);
         assert_eq!(new_turns, old_turns);
         assert_eq!(new_inputs, [json!({"history_sequence":application["sequence"],"turn_sequence":2})]);
+        assert_eq!(new_inputs, old_inputs);
         let old_received = old_events.iter().find(|event| event["event_type"] == "SignalReceived").unwrap();
         let new_received = new_events.iter().find(|event| event["event_type"] == "SignalReceived").unwrap();
-        assert!(old_received["payload"]["workflow_sequence"].is_null());
-        if declared {
-            assert_eq!(new_received["payload"]["workflow_sequence"], application["payload"]["sequence"]);
-        }
+        assert_eq!(old_received["payload"]["workflow_sequence"], application["payload"]["sequence"]);
+        assert_eq!(new_received["payload"], old_received["payload"]);
         let (status, opened) = request_protocol(&app, "POST",
             &format!("/api/worker/workflow-tasks/{}/cancellation-scopes/open", task["task_id"].as_str().unwrap()),
             json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":4}), "1.20").await;

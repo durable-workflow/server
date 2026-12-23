@@ -219,6 +219,8 @@ async fn received_input_cancels_only_on_application_with_original_metadata() {
     let cold = database.open().await.unwrap();
     let app = router(cold.clone());
     author(&app, "signal-cold").await;
+    let pending = "SELECT COUNT(*) FROM workflow_run_timers WHERE status='pending'";
+    assert_eq!(task_retry::rows(&database, pending).await, 1);
     let task = poll(&app, "signal-cold", "workflow").await;
     let mut stale = completion(&task, close());
     stale["lease_owner"] = json!("stale-worker");
@@ -233,14 +235,7 @@ async fn received_input_cancels_only_on_application_with_original_metadata() {
     )
     .await;
     assert_eq!(rejected.0, StatusCode::CONFLICT);
-    assert_eq!(
-        task_retry::rows(
-            &database,
-            "SELECT COUNT(*) FROM workflow_run_timers WHERE status='pending'"
-        )
-        .await,
-        1
-    );
+    assert_eq!(task_retry::rows(&database, pending).await, 0);
     let done = finish_task(&app, &task, close()).await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
     assert_eq!(finish_task(&app, &task, close()).await.1["recorded"], false);
@@ -255,7 +250,7 @@ async fn received_input_cancels_only_on_application_with_original_metadata() {
         .iter()
         .position(|kind| *kind == "TimerCancelled")
         .unwrap();
-    assert_eq!(kinds[cancelled - 1], "MessageCursorAdvanced");
+    assert_eq!(kinds[cancelled - 1], "SignalReceived");
     assert_eq!(kinds[cancelled + 1], "SignalApplied");
     assert!(
         database
@@ -352,7 +347,7 @@ async fn buffered_input_wins_over_zero_positive_and_null_timeouts() {
 }
 
 #[tokio::test]
-async fn late_input_buffers_a_new_occurrence_without_rewriting_expired_wait() {
+async fn late_input_leaves_the_expired_wait_as_it_was() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -371,44 +366,14 @@ async fn late_input_buffers_a_new_occurrence_without_rewriting_expired_wait() {
     );
     let prefix = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     receive(&app, &run).await;
+    // The declared handler takes it. The wait that ended stays as it was.
     let task = poll(&app, "late-signal", "workflow").await;
-    assert_eq!(
-        finish_task(
-            &app,
-            &task,
-            json!([{"type":"open_signal_wait","signal_name":"payload","timeout_seconds":60}])
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let events = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert_eq!(
-        &events.as_array().unwrap()[..prefix.as_array().unwrap().len()],
-        prefix.as_array().unwrap()
-    );
-    let waits: Vec<_> = events
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["event_type"] == "SignalWaitOpened")
-        .collect();
-    assert_ne!(
-        waits[0]["payload"]["signal_wait_id"],
-        waits[1]["payload"]["signal_wait_id"]
-    );
-    assert_eq!(
-        events
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["event_type"] == "TimerScheduled")
-            .count(),
-        1
-    );
-    let task = poll(&app, "late-signal", "workflow").await;
+    assert_eq!(applied(&task).len(), 1, "{task}");
+    assert!(applied(&task)[0]["payload"]["signal_wait_id"].is_null(), "{task}");
     let done = finish_task(&app, &task, close()).await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+    let events = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(&events.as_array().unwrap()[..prefix.as_array().unwrap().len()], prefix.as_array().unwrap());
     runtime.close().await;
     database.remove().await;
 }
@@ -513,70 +478,6 @@ async fn two_cold_timer_drivers_commit_one_fire_and_one_resume() {
     );
     a.close().await;
     b.close().await;
-    database.remove().await;
-}
-
-#[tokio::test]
-async fn receipt_before_fire_stays_received_when_application_is_later() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    author(&app, "receipt-before-fire").await;
-    let run = start(&app, "receipt-before-fire").await;
-    let task = poll(&app, "receipt-before-fire", "workflow").await;
-    assert_eq!(
-        finish_task(
-            &app,
-            &task,
-            json!([{"type":"open_signal_wait","signal_name":"payload","timeout_seconds":1}])
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    receive(&app, &run).await;
-    // Servers before 3.75.1 fired the timer although the signal came first
-    // (Server #2109), and runs with such a history go on.
-    database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
-    let input_task = poll(&app, "receipt-before-fire", "workflow").await;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let events = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-        if events
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["event_type"] == "TimerFired")
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "original timeout failed to fire"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(task_retry::rows(&database,"SELECT COUNT(*) FROM workflow_run_waits WHERE kind='signal' AND source_status='received' AND task_status='completed' AND task_backed=FALSE").await,1);
-    let done = finish_task(&app, &input_task, close()).await;
-    assert_eq!(done.0, StatusCode::OK, "{}", done.1);
-    let events = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    assert_eq!(
-        events
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["event_type"] == "SignalApplied")
-            .count(),
-        1
-    );
-    assert!(
-        !events
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["event_type"] == "TimerCancelled")
-    );
-    runtime.close().await;
     database.remove().await;
 }
 

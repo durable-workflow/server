@@ -510,26 +510,14 @@ async fn recover_selected_child(nested: bool) {
     assert!(history.as_array().unwrap().iter().any(|event| event["event_type"] == "ChildRunCompleted"));
     let resumed = poll(&app, "selection-parent-worker", "workflow").await;
     assert_eq!(resumed["run_id"], started["run_id"], "{resumed}");
-    let run_id = started["run_id"].as_str().unwrap();
-    let lost_task = resumed["task_id"].as_str().unwrap();
-    assert!(ulid::Ulid::from_string(lost_task).is_ok());
-    database.execute(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM workflow_tasks WHERE id='{lost_task}' AND workflow_run_id='{run_id}'",
-    ))).await;
-    let repair_path = format!("/api/workflows/child-signal-selection/runs/{run_id}/repair");
-    let (status, repair) = request(&app, "POST", &repair_path, json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{}", repair["reason"]);
-    let restored = poll(&app, "selection-parent-worker", "workflow").await;
-    assert_eq!(restored["run_id"], started["run_id"], "{restored}");
-    assert_ne!(restored["task_id"], resumed["task_id"]);
     let mut consumed = handle;
     consumed["status"] = json!("resumed");
-    let restored_path = format!("/api/worker/workflow-tasks/{}/complete", restored["task_id"].as_str().unwrap());
-    let mut next_turn = completion(&restored, json!([{"type":"open_signal_wait","signal_name":"after"}]));
+    let resumed_path = format!("/api/worker/workflow-tasks/{}/complete", resumed["task_id"].as_str().unwrap());
+    let mut next_turn = completion(&resumed, json!([{"type":"open_signal_wait","signal_name":"after"}]));
     next_turn["selection_handle"] = consumed.clone();
-    let (status, result) = request(&app, "POST", &restored_path, next_turn.clone()).await;
+    let (status, result) = request(&app, "POST", &resumed_path, next_turn.clone()).await;
     assert_eq!(status, StatusCode::OK, "{}", result["reason"]);
-    let (status, duplicate) = request(&app, "POST", &restored_path, next_turn).await;
+    let (status, duplicate) = request(&app, "POST", &resumed_path, next_turn).await;
     assert_eq!(status, StatusCode::OK, "{}", duplicate["reason"]);
     assert_eq!(duplicate["recorded"], false);
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;

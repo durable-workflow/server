@@ -79,7 +79,7 @@ async fn signal_continued_run(app: &Router, run: &Value, name: &str) -> Value {
 async fn acknowledge_continued_signal(app: &Router, run: &Value, receipt: &Value) {
     let delivery = poll_signal_successor(app).await;
     assert_eq!(delivery["run_id"], *run, "{delivery}");
-    assert_eq!(applied(&delivery)[0]["payload"]["workflow_command_id"], receipt["command_id"], "{delivery}");
+    assert_eq!(applied(&delivery).last().unwrap()["payload"]["workflow_command_id"], receipt["command_id"], "{delivery}");
     let (status, body) = request(app, "POST",
         &format!("/api/worker/workflow-tasks/{}/fail", delivery["task_id"].as_str().unwrap()),
         json!({"lease_owner":delivery["lease_owner"],"workflow_task_attempt":delivery["workflow_task_attempt"],

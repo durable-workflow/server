@@ -164,7 +164,7 @@ async fn one_task_holds_everything_that_arrived_before_it() {
     }
     let done = lab.completes(&task, json!([answered(&first), answered(&second), completes_run()])).await;
     assert_eq!(done["run_status"], "completed", "{done}");
-    assert_eq!(lab.open_tasks().await, 0);
+    assert!(lab.poll("w", "workflow").await.is_null());
     lab.close().await;
 }
 
@@ -361,5 +361,29 @@ async fn an_applied_update_is_answered_after_the_runs_cancellation() {
     assert_eq!(lab.answer(&update).await["update_status"], "completed");
     let task = lab.claim("w").await;
     assert!(task["cancellation_request"].is_object(), "{task}");
+    lab.close().await;
+}
+
+// Upgrade the Server first, then the workers: until its worker is replaced, a
+// run waits. The old worker gets no workflow task any more, and what it still
+// sends for one it already had is refused.
+#[tokio::test]
+async fn a_worker_of_the_previous_release_gets_no_workflow_task() {
+    let lab = Lab::new(condition(None)).await;
+    lab.signal("go").await;
+    let task = lab.claim("w").await;
+    lab.database.execute("UPDATE workflow_worker_registrations SET sdk_version='durable-workflow-php/3.69.1' WHERE worker_id='w'").await;
+    let (status, body) = lab.call(&task, "complete", json!({"commands": [completes_run()]})).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("stale_worker_registration")), "{body}");
+    let update = lab.update("set").await;
+    let (status, body) = request_protocol(&lab.app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id": "w", "task_queue": "test", "timeout_seconds": 0}), PROTOCOL).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("worker_not_registered")), "{body}");
+    // Its replacement finds everything that arrived.
+    worker(&lab.app, "new", json!(["set", "refuse", "throw"])).await;
+    lab.database.execute("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00' WHERE status='leased'").await;
+    let task = lab.claim("new").await;
+    assert_eq!(seen(&task["history_events"]), ["signal go", "update set"], "{task}");
+    lab.completes(&task, json!([answered(&update), completes_run()])).await;
     lab.close().await;
 }

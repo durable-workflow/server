@@ -356,10 +356,9 @@ x-durable-workflow-cooperative-cancellation-contract:
       cooperative cancellation request, before and after its delivery. A
       workflow can take one of these steps before the wait at which it sees the
       cancellation. Any other command is refused with
-      cancellation_cleanup_command_not_available. An update task's
-      complete_update or fail_update is answered with 409
-      update_queued_behind_wake instead: nothing is recorded, and the update is
-      delivered again or closes with the run.
+      cancellation_cleanup_command_not_available. complete_update and
+      fail_update stay allowed: a task answers every update that its history
+      applies, also beside a cancellation.
     refused_command_ends_the_claim:
       description: >
         When the request came while a worker ran the task, the claim didn't
@@ -3606,28 +3605,16 @@ components:
         history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
         workflow_wait_kind:
           type: [string, "null"]
-          description: The wait this task applies, such as update, signal, activity, child, condition or timer. Null for a start or ordinary replay task.
+          description: The wait this task applies, such as activity, child, condition or timer. Null for a start, for an ordinary replay task, and for a task that a signal or an update woke, whose history applies the message.
         open_wait_id:
           type: [string, "null"]
-          description: Stable wait identity, such as update:{id}, signal-application:{id}, activity:{activity_execution_id} or timer:{timer_id}.
+          description: Stable wait identity, such as activity:{activity_execution_id} or timer:{timer_id}.
         resume_source_kind:
           type: [string, "null"]
-          description: The durable source that woke the task, such as workflow_update, workflow_signal, activity_execution, timer or child_workflow_run.
+          description: The durable source that woke the task, such as activity_execution, timer or child_workflow_run.
         resume_source_id:
           type: [string, "null"]
-          description: The identity of that source, such as the update, signal, activity execution, timer or child run id.
-        workflow_update_id:
-          type: [string, "null"]
-          description: The accepted update this task delivers. Requires the workflow_updates worker capability.
-        workflow_signal_id:
-          type: [string, "null"]
-          description: The accepted signal this task delivers.
-        signal_name:
-          type: [string, "null"]
-          description: The signal target when the task applies a signal or a timer-backed signal wait.
-        signal_wait_id:
-          type: [string, "null"]
-          description: The signal wait identity when the task applies a signal or a timer-backed signal wait.
+          description: The identity of that source, such as the activity execution, timer or child run id.
         workflow_command_id:
           type: [string, "null"]
           description: The control-plane command that produced the task, when there is one.
@@ -3661,12 +3648,6 @@ components:
         condition_definition_fingerprint:
           type: [string, "null"]
           description: The predicate fingerprint a keyed condition wait recorded.
-        signal_arguments:
-          description: The delivered signal's argument envelope, or null.
-          oneOf:
-            - type: object
-              additionalProperties: true
-            - type: "null"
         workflow_sequence:
           type: [integer, "null"]
           minimum: 1

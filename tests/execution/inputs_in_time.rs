@@ -168,6 +168,13 @@ async fn an_update_in_time_wins_while_no_worker_runs() {
         }
         past_due_tick().await;
         let turn = unsafe_poll(&app, "workflow").await;
+        if satisfies && !late {
+            // The workflow went on in the update's task.
+            assert!(turn.is_null(), "{turn}");
+            runtime.close().await;
+            database.remove().await;
+            continue;
+        }
         assert!(turn["task_id"].is_string() && applied_update(&turn).is_null() && applied_signal(&turn).is_string() == late, "{turn}");
         let history = events(&app, &started).await;
         assert_eq!((event_count(&history, "UpdateCompleted"), event_count(&history, "ConditionWaitSatisfied"),
@@ -203,7 +210,7 @@ async fn a_signal_in_time_wins_after_a_blocked_run_goes_on() {
             assert_eq!((answer.0, &answer.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", answer.1);
         }
         let next = unsafe_poll(&app, "workflow").await;
-        assert_eq!((&next["task_id"], applied_signal(&next).is_string()), (&turn["task_id"], true), "{next}");
+        assert_eq!((&next["task_id"], event_count(&next["history_events"], "SignalApplied")), (&turn["task_id"], 1), "{next}");
         let finished = finish_task(&app, &next, completes_run()).await;
         assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
         let history = events(&app, &started).await;

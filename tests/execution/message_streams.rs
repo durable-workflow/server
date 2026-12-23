@@ -157,7 +157,7 @@ async fn appended_messages_reach_the_run_and_follow_it_when_it_continues() {
     let cursors: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "MessageCursorAdvanced").collect();
     assert_eq!(cursors.len(), 2, "{history}");
     assert_eq!(cursors[0]["payload"]["stream_key"], "instance:streams-flow");
-    assert_eq!(cursors[0]["payload"]["task"]["status"], "leased");
+    assert_eq!(cursors[0]["payload"]["task"]["status"], "ready", "applied as the task is handed out");
     assert_eq!((&cursors[1]["payload"]["stream_key"], &cursors[1]["payload"]["new_position"]), (&json!("orders"), &json!(1)));
     assert_eq!(cursors[1]["payload"]["task"]["status"], "completed");
     assert_eq!(streams(&app, "streams-flow").await["streams"][0]["cursor_position"], 1);

@@ -167,7 +167,8 @@ impl Turn {
     pub(crate) fn next_sequence(&self) -> i64 {
         self.history
             .iter()
-            .filter(|event| !matches!(event["event_type"].as_str(), Some("StartAccepted" | "WorkflowStarted")))
+            // An update names the step before which it is seen and takes none.
+            .filter(|event| !matches!(event["event_type"].as_str(), Some("StartAccepted" | "WorkflowStarted" | "UpdateApplied" | "UpdateCompleted")))
             .filter_map(|event| event["payload"]["sequence"].as_i64())
             .max()
             .unwrap_or(0)
@@ -1341,7 +1342,7 @@ impl World {
                 continue;
             }
             let signal = event["event_type"] == "SignalReceived";
-            if at(&event["timestamp"]).is_some_and(|time| limits.iter().any(|limit| *limit <= time)) {
+            if at(&event["recorded_at"]).is_some_and(|time| limits.iter().any(|limit| *limit <= time)) {
                 break;
             }
             if signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {

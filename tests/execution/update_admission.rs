@@ -184,8 +184,9 @@ async fn tracked_waiting_acknowledgement_preserves_distinct_turns_at_equal_cuts(
     let second = poll(&app, worker, "workflow").await;
     assert_eq!(second["task_id"], acknowledged["next_task_id"]);
     assert_eq!(applied_update(&second), accepted["update_id"]);
-    assert_eq!(second["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
     let applied = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let start = &applied.as_array().unwrap().last().unwrap()["sequence"];
+    assert_eq!(second["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":start,"history_end_sequence":null}));
     let kinds = event_types(&applied);
     assert_eq!(kinds[prefix.as_array().unwrap().len()..], ["UpdateApplied", "MessageCursorAdvanced"], "{applied}");
     let path = format!("/api/worker/workflow-tasks/{}/history", second["task_id"].as_str().unwrap());

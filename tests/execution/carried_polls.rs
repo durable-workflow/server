@@ -1210,9 +1210,8 @@ async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numberin
     assert_eq!(carried["run_id"], run["run_id"]);
     assert_eq!(applied_update(&carried), admitted["update_id"]);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    // The turn begins with the history before the update's application.
-    let applied_at = history.as_array().unwrap().iter().position(|event| event["event_type"] == "UpdateApplied").unwrap();
-    let cut = &history[applied_at - 1]["sequence"];
+    // The turn begins with the history that its task was handed out with.
+    let cut = &history.as_array().unwrap().last().unwrap()["sequence"];
     assert_eq!(carried["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
     let retained = json!({"run_id":run["run_id"],"workflow_task_turn":carried["workflow_task_turn"]});
     assert_eq!(original_receipt["carried_workflow_task_turn"], retained);
@@ -1220,7 +1219,9 @@ async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numberin
         "SELECT CAST(turn_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=1",
         "SELECT turn_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=1",
         "SELECT CAST(turn_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=1").await;
-    assert_eq!(predecessor, [("1".into(), cut.to_string())]);
+    // The first turn ends before what the next one was handed out with.
+    let applied_at = history.as_array().unwrap().iter().find(|event| event["event_type"] == "UpdateApplied").unwrap()["sequence"].as_i64().unwrap();
+    assert_eq!(predecessor, [("1".into(), (applied_at - 1).to_string())]);
     let (status, replay) = request(&app, "POST", "/api/worker/workflow-tasks/poll", carrier).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(&replay["task"], carried);

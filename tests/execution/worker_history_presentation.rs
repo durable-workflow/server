@@ -33,7 +33,7 @@ async fn a_worker_reads_the_sequence_that_consumed_a_signal() {
     let (status, body) = request(&app, "POST", "/api/workflows/presented-signals/signal/go", json!([])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let task = poll(&app, "presenter", "workflow").await;
-    assert!(received(&task["history_events"])[0].get("workflow_sequence").is_none(), "not consumed yet: {task}");
+    assert_eq!(received(&task["history_events"])[0]["workflow_sequence"], sequence, "{task}");
     assert_eq!(finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"again"}])).await.0, StatusCode::OK);
 
     let (status, body) = request(&app, "POST", "/api/workflows/presented-signals/signal/again", json!([])).await;
@@ -41,7 +41,7 @@ async fn a_worker_reads_the_sequence_that_consumed_a_signal() {
     let task = poll(&app, "presenter", "workflow").await;
     let signals = received(&task["history_events"]);
     assert_eq!(signals[0]["workflow_sequence"], sequence, "the consuming wait's sequence: {signals:?}");
-    assert!(signals[1].get("workflow_sequence").is_none(), "{signals:?}");
+    assert_ne!(signals[1]["workflow_sequence"], sequence, "{signals:?}");
     // A history page reads the same.
     let (status, page) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/history", task["task_id"].as_str().unwrap()),
         json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]})).await;
@@ -177,10 +177,13 @@ async fn small_history_pages_hydrate_only_their_own_signals() {
         let (status, body) = request(&app, "POST", &format!("/api/workflows/paged-signals/signal/s{index}"), json!([])).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     }
-    // Give every recorded signal its own consuming sequence.
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let ids: Vec<String> = received(&history).iter().map(|payload| payload["signal_id"].as_str().unwrap().to_owned()).collect();
     assert_eq!(ids.len(), 40);
+    let (status, first) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"pager","task_queue":"test","timeout_seconds":0,"history_page_size":1})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // Give every recorded signal its own consuming sequence.
     for (index, id) in ids.iter().enumerate() {
         database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_signal_records SET workflow_sequence={} WHERE id='{id}'", 1000 + index))).await;
     }
@@ -188,10 +191,6 @@ async fn small_history_pages_hydrate_only_their_own_signals() {
     let moved = &ids[7];
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_signal_records SET workflow_run_id='{}' WHERE id='{moved}'",
         other["run_id"].as_str().unwrap()))).await;
-
-    let (status, first) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
-        json!({"worker_id":"pager","task_queue":"test","timeout_seconds":0,"history_page_size":1})).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
     let task = first["task"].clone();
     assert_eq!(task["run_id"], started["run_id"], "{task}");
     let mut pages = vec![task["history_events"].clone()];
@@ -254,11 +253,10 @@ async fn a_signal_applied_to_its_wait_gains_the_applied_sequence_and_nothing_els
     let delivering = poll(&app, "applied-reader", "workflow").await;
     let before = signal_events(&delivering["history_events"]);
     assert_eq!(before.len(), 1, "{delivering}");
-    assert_eq!(before[0]["payload"], recorded[0]["payload"], "the worker reads the recorded event");
-
-    assert_eq!(finish_task(&app, &delivering, open).await.0, StatusCode::OK);
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let applied = only_event(&history, "SignalApplied");
+    assert_eq!(before[0]["payload"], with_late_sequence(&recorded[0]["payload"], &applied["payload"]["sequence"]), "{before:?}");
+    assert_eq!(finish_task(&app, &delivering, open).await.0, StatusCode::OK);
     assert_eq!(applied["payload"]["signal_id"], before[0]["payload"]["signal_id"], "{applied}");
     assert!(applied["payload"]["sequence"].is_i64(), "{applied}");
     assert_eq!(signal_events(&history), recorded, "the run's history keeps the recorded event");
@@ -268,8 +266,8 @@ async fn a_signal_applied_to_its_wait_gains_the_applied_sequence_and_nothing_els
     let next = poll(&app, "applied-reader", "workflow").await;
     let after = signal_events(&next["history_events"]);
     assert_eq!(after.len(), 2, "{next}");
-    assert_eq!(after[0]["payload"], with_late_sequence(&before[0]["payload"], &applied["payload"]["sequence"]), "{after:?}");
-    assert!(after[1]["payload"].get("workflow_sequence").is_none(), "{after:?}");
+    assert_eq!(after[0]["payload"], before[0]["payload"], "{after:?}");
+    assert!(after[1]["payload"]["workflow_sequence"].as_i64() > applied["payload"]["sequence"].as_i64(), "{after:?}");
 }
 
 /// Server #1878: the published worker spec states the rule the tests above

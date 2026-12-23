@@ -725,7 +725,8 @@ fn cancelled_wait(turn: &Turn) -> Step {
     let timed_out = turn.has("TimerFired");
     let signalled = !turn.delivered("stop").is_empty();
     if let Some(request_id) = request["request_id"].as_str().filter(|_| turn.calls.is_empty() && !timed_out) {
-        let (sequence, kind) = if signalled { (2, "condition") } else { (1, "signal") };
+        // A signal that came before the first task has no wait, and its handler takes it.
+        let (sequence, kind) = if signalled { (1 + turn.of("SignalWaitOpened").count(), "condition") } else { (1, "signal") };
         return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": sequence, "call_kind": kind}));
     }
     Step::Complete(if timed_out {
@@ -836,8 +837,11 @@ fn condition_race(turn: &Turn) -> Step {
     if turn.has("SelectionResolved") {
         return pass(true, vec![]);
     }
-    let mut commands = condition_commands(turn, &[Condition { key: "one", needs: 1, extra: frame(0, "input", "condition") }]);
-    if !turn.has("TimerScheduled") {
+    // A race that is decided when it begins opens only the condition that is true, by itself.
+    let decided = seen_inputs(turn) > 0 && !turn.has("TimerScheduled");
+    let race = if decided { json!({}) } else { frame(0, "input", "condition") };
+    let mut commands = condition_commands(turn, &[Condition { key: "one", needs: 1, extra: race }]);
+    if !decided && !turn.has("TimerScheduled") {
         let mut timer = json!({"type": "start_timer", "delay_seconds": 600});
         timer.as_object_mut().unwrap().extend(frame(1, "timer", "timer").as_object().unwrap().clone());
         commands.push(timer);

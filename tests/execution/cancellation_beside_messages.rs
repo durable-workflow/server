@@ -424,16 +424,11 @@ async fn a_failed_turn_and_an_update_of_an_ordinary_run_each_run_once_in_order()
 
     let failed = parent_turn(&app).await;
     assert!(applied_update(&failed).is_string(), "{failed}");
-    let answer = ok(&app, &failed, "fail", json!({"failure":{"type":"RuntimeException","message":"not now"}})).await;
-    assert!(answer["next_task_id"].is_string(), "the turn is tried again: {answer}");
+    ok(&app, &failed, "fail", json!({"failure":{"type":"RuntimeException","message":"not now"}})).await;
+    // The child's end made a task of its own, and that one is the next try.
     let again = parent_turn(&app).await;
-    assert_eq!(again["task_id"], answer["next_task_id"], "{again}");
+    assert_eq!(applied_update(&again), applied_update(&failed), "{again}");
     ok(&app, &again, "complete", json!({"commands": answering(&again, json!([{"type":"start_timer","delay_seconds":3600}]))})).await;
-
-    // The child's end made a task of its own, which finds nothing left to do.
-    while let task @ Value::Object(_) = cooperative_poll(&app, "workflow").await {
-        waits(&app, &task).await;
-    }
     assert_eq!(open_tasks(&database).await, 0);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let steps = history.as_array().unwrap().iter().filter_map(|event| event["event_type"].as_str())

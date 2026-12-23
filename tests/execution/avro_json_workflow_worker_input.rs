@@ -622,7 +622,7 @@ async fn avro_json_workflow_worker_input_stores_what_a_binary_worker_stores_and_
     let rolled = targets(&app, "rollback").await;
     assert_refused_when_off(&app, &database, &rolled, "after rollback").await;
     let (status, body) = post(&app, &task_path(&refused.workflow, "complete"), completion(&refused.workflow,
-        json!([{"type":"complete_workflow","result":envelope(Payload::Long(5))}]))).await;
+        answering(&refused.workflow, json!([{"type":"complete_workflow","result":envelope(Payload::Long(5))}])))).await;
     assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "binary completion after rollback: {body}");
     drop(app);
     runtime.close().await;

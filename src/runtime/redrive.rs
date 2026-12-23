@@ -416,9 +416,13 @@ where
     ) -> Result<String> {
         // Core's redrive writer copies each reused step in step
         // order. A step reused more than once keeps the time it first ran.
-        let position = reused.iter().flat_map(|step| &step.lifecycle).filter_map(|event| event.payload["new_position"].as_i64()).max();
-        if let Some(position) = position {
-            // The run has consumed the messages its copied signal waits took.
+        // The run has consumed the messages that its copied steps took.
+        let mut position = 0;
+        for event in reused.iter().flat_map(|step| &step.lifecycle).filter(|event| event.kind == "SignalApplied") {
+            position = position.max(Self::scalar("SELECT COALESCE(MAX(message_sequence),0) FROM workflow_commands WHERE id=$1")
+                .bind(event.payload["workflow_command_id"].as_str()).fetch_one(&mut **tx).await?);
+        }
+        if position > 0 {
             Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
                 .bind(position).bind(run_id).execute(&mut **tx).await?;
         }

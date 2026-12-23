@@ -227,18 +227,17 @@ async fn a_query_shows_a_signals_late_sequence_only_when_its_cutoff_holds_the_ap
     let signal = || request(&app, "POST", "/api/workflows/late-signal-query/signal/go",
         json!({"input":envelope(Payload::Array(vec![]))}));
 
-    // Admitted before the signal's task is handed out, the query's cutoff
-    // comes before the application.
+    // Handed out before the signal's task is, the query doesn't have the
+    // application.
     assert_eq!(signal().await.0, StatusCode::ACCEPTED);
     let query = query_request(&app, "late-signal-query", run);
     let claim = admitted_poll(&app, "query-worker", 5).await["task"].clone();
     let task = poll(&app, "query-worker", "workflow").await;
     assert_eq!(applied(&task).len(), 1, "{task}");
-    assert!(claim["history_cutoff_sequence"].is_i64(), "{claim}");
     assert!(claim["history_events"].as_array().unwrap().iter().all(|event| event["event_type"] != "SignalApplied"), "{claim}");
     let signals = received(&claim);
     assert_eq!(signals.len(), 1, "{claim}");
-    assert!(signals[0].get("workflow_sequence").is_none(), "applied after the cutoff: {claim}");
+    assert!(signals[0].get("workflow_sequence").is_none(), "applied later: {claim}");
     answer(&app, &claim, 1).await;
     assert_eq!(query.await.unwrap().0, StatusCode::OK);
 

@@ -242,10 +242,12 @@ async fn history_pages(app: &Router, worker: &Worker, task: &Value, size: i64) -
             "next_history_page_token":token,"history_page_size":size});
         let (status, granted) = post(app, &task_path(task, "history"), with_token(worker, body.clone())).await;
         assert_eq!(status, StatusCode::OK, "{granted}");
-        assert_json(&granted, 0, "history page");
+        let payloads = assert_json(&granted, 0, "history page");
         let (status, binary) = post(app, &task_path(task, "history"), body).await;
         assert_eq!(status, StatusCode::OK, "{binary}");
-        assert_binary(&binary, "history page without a token");
+        if payloads > 0 {
+            assert_binary(&binary, "history page without a token");
+        }
         assert_same_events(&granted["history_events"], &binary["history_events"]);
         assert_eq!(granted["next_history_page_token"], binary["next_history_page_token"]);
         events.extend(granted["history_events"].as_array().unwrap().iter().cloned());

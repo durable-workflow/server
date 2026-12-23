@@ -72,32 +72,19 @@ async fn next(app: &Router, kind: &str, token: &Value) -> Value {
     reply["task"].clone()
 }
 
-/// Completes the updates whose tasks are waiting, then the run.
-pub(super) async fn finish_after_updates(app: &Router, name: &str, token: &Value) -> usize {
+/// Answers the updates that the next task holds, and completes the run.
+async fn finish_after_updates(app: &Router, name: &str, token: &Value) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut updates = 0;
     loop {
         let task = next(app, "workflow", token).await;
         if task.is_null() {
-            assert!(tokio::time::Instant::now() < deadline, "{name} has no workflow task after {updates} updates");
+            assert!(tokio::time::Instant::now() < deadline, "{name} has no workflow task");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         }
-        let update = applied_update(&task).is_string();
-        let commands = if update {
-            json!([{"type":"complete_update","update_id":applied_update(&task),"result":envelope(Payload::Boolean(true))}])
-        } else {
-            complete()
-        };
-        let (status, reply) = finish_task(app, &task, commands).await;
-        if update && reply["reason"] == "update_queued_behind_wake" {
-            continue; // Something ended the wait meanwhile, so the update comes again after it.
-        }
+        let (status, reply) = finish_task(app, &task, answering(&task, complete())).await;
         assert_eq!(status, StatusCode::OK, "{name}: {reply}");
-        if !update {
-            return updates;
-        }
-        updates += 1;
+        return;
     }
 }
 
@@ -224,10 +211,10 @@ async fn an_imported_run_that_waits_for_a_signal_finishes() {
 #[tokio::test]
 async fn an_imported_run_takes_a_signal_it_received_before_the_export() {
     // It arrived during an activity, or before the ready task saw it.
-    continues("signal-early", false, vec![wait(), complete()]).await;
+    continues("signal-early", false, vec![complete()]).await;
     continues("signal-received", false, vec![complete()]).await;
-    // Two arrived at one wait. The second stays for the next wait.
-    continues("signals-two", false, vec![wait(), complete()]).await;
+    // Two arrived at one wait.
+    continues("signals-two", false, vec![complete()]).await;
 }
 
 #[tokio::test]
