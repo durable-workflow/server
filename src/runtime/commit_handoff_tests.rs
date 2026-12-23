@@ -287,8 +287,7 @@ store_methods! {
                 "commands":[{"type":"complete_workflow","result":input}]}),
             Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
             super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
-            Default::default(), None, None,
-        )).await;
+            Default::default(), None)).await;
         assert_eq!(result.unwrap()["recorded"], true);
         assert_eq!(statements.count(super::store::AUTHORED_RUN_SQL), 1,
             "scope validation and command application share one authored-sequence scan");

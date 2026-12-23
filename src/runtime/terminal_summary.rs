@@ -74,13 +74,16 @@ where
             Some(census) => Some(Self::open_run_summary(tx, &run, census).await?),
             None => None,
         };
+        // Large pages: PostgreSQL has no index on a run's failures in ID order,
+        // so each page can sort all the IDs after the last one.
+        const FAILURE_PAGE: usize = 10_000;
         let mut after = String::new();
         while census.as_ref().is_none_or(|census| census.failures > 0) {
-            let page = Self::query("SELECT id FROM workflow_failures WHERE workflow_run_id=$1 AND id>$2 ORDER BY id LIMIT 100").bind(run_id).bind(&after).fetch_all(&mut **tx).await?;
+            let page = Self::query("SELECT id FROM workflow_failures WHERE workflow_run_id=$1 AND id>$2 ORDER BY id LIMIT 10000").bind(run_id).bind(&after).fetch_all(&mut **tx).await?;
             if page.is_empty() {
                 break;
             }
-            let short = page.len() < 100;
+            let short = page.len() < FAILURE_PAGE;
             for row in page {
                 after = DB::string(&row, "id")?;
                 failures.insert(after.clone());

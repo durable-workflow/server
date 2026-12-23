@@ -278,9 +278,9 @@ async fn signals_across_cold_nodes(namespace: &str) {
         assert_eq!(
             ValueCodec::new()
                 .unwrap()
-                .decode(applied["value"]["blob"].as_str().unwrap())
+                .decode(received["arguments"]["blob"].as_str().unwrap())
                 .unwrap(),
-            signal_value()
+            Payload::Array(vec![signal_value()])
         );
         assert_eq!(
             read(&app_b, namespace, &run, "observation").await["current_waits"]["returned_count"],

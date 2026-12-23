@@ -16,10 +16,7 @@
 //! A run whose only workflow task is blocked keeps its timer waiting too, or
 //! a repair would find the time limit over. The due time used to give such a
 //! run another turn, and still does: its blocked task is offered once more.
-//!
-//! Conditions with `condition_wait_input_order` don't need this. Their
-//! outcome is decided over the inputs recorded before `TimerFired`.
-use super::store::{SignalOrder, now};
+use super::store::now;
 use super::transaction::Transaction;
 use super::{Result, RuntimeError};
 use chrono::{DateTime, Utc};
@@ -31,33 +28,10 @@ const RUN_DUE: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM work
 /// Whether a run has a due timer that hasn't fired. The follow-up census
 /// holds the same predicate.
 pub(super) const OVERDUE_TIMERS_SQL: &str = "SELECT id FROM workflow_run_timers WHERE workflow_run_id=$1 AND status='pending' AND fire_at<=$2 ORDER BY id LIMIT 1";
-const EARLY_UPDATE_SQL: &str = "SELECT id FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' AND accepted_at<$2 ORDER BY id LIMIT 1";
-/// When the latest update that arrived in time was applied.
-const EARLY_APPLICATION_SQL: &str = "SELECT applied.recorded_at FROM workflow_updates u JOIN workflow_history_events applied ON applied.workflow_run_id=u.workflow_run_id AND applied.workflow_command_id=u.workflow_command_id WHERE u.workflow_run_id=$1 AND u.accepted_at<$2 AND applied.event_type='UpdateApplied' ORDER BY applied.sequence DESC LIMIT 1";
-const FINISHED_TURNS: &str = "SELECT payload,leased_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' AND leased_at>$2";
-
-/// Why a due timer waits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Undecided {
-    /// A signal or an update that arrived in time has no result yet.
-    Input,
-    /// An update that arrived in time was applied, and the workflow hasn't
-    /// had a turn since.
-    Evaluation,
-}
-
-/// What a completion found when it settled the run's due timers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Settled {
-    /// No due timer waits any more, and none of them opened a workflow task.
-    Clear,
-    /// A timer fired and opened a workflow task.
-    Fired,
-    /// A timer waits for the run's next message.
-    Input,
-    /// A timer waits for a turn that evaluates an applied update.
-    Evaluation,
-}
+/// An applied one first: it is certain to get its answer.
+const EARLY_UPDATE_SQL: &str = "SELECT id,applied_at FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' AND accepted_at<$2 ORDER BY CASE WHEN applied_at IS NULL THEN 1 ELSE 0 END,id LIMIT 1";
+/// A signal that the run's open workflow task has applied.
+const EARLY_APPLIED_SIGNAL_SQL: &str = "SELECT s.id FROM workflow_tasks t JOIN workflow_history_events e ON e.workflow_task_id=t.id AND e.workflow_run_id=t.workflow_run_id AND e.event_type='SignalApplied' JOIN workflow_signal_records s ON s.workflow_command_id=e.workflow_command_id AND s.workflow_run_id=t.workflow_run_id WHERE t.workflow_run_id=$1 AND t.task_type='workflow' AND t.status IN ('ready','leased') AND s.received_at<$2 LIMIT 1";
 
 /// Timers this process found waiting. The maintenance loop skips them for a
 /// while, so that they neither take the transition lock on each tick nor
@@ -96,7 +70,7 @@ store_methods! {
         Ok(Self::query(OVERDUE_TIMERS_SQL).bind(run_id).bind(DB::bind_time(at)).fetch_optional(&mut **tx).await?.is_some())
     }
 
-    async fn due_timers(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>) -> Result<Vec<DB::Row>> {
+    pub(super) async fn due_timers(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>) -> Result<Vec<DB::Row>> {
         let due = Self::query(RUN_DUE).bind(run_id).bind(DB::bind_time(at)).fetch_all(&mut **tx).await?;
         if due.is_empty() {
             return Ok(due);
@@ -129,16 +103,16 @@ store_methods! {
     }
 
     /// Whether an input recorded before `timer` was due can still end its
-    /// wait. `attempted` is the signal a completing task just tried: it and
-    /// the ones before it aren't offered again.
-    async fn undecided(tx: &mut Transaction<'_, DB>, timer: &DB::Row, attempted: Option<&str>) -> Result<Option<Undecided>> {
+    /// wait: one that waits for a task, or one that the run's open task has
+    /// applied, since only its completion says what the workflow made of it.
+    async fn undecided(tx: &mut Transaction<'_, DB>, timer: &DB::Row) -> Result<bool> {
         let run_id = DB::string(timer, "workflow_run_id")?;
         let fire_at = DB::instant(timer, "fire_at")?;
-        let Some(task) = Self::timer_task(tx, timer).await? else { return Ok(None) };
+        let Some(task) = Self::timer_task(tx, timer).await? else { return Ok(false) };
         let (signal, condition) = (task["signal_wait_id"].as_str(), task["condition_wait_id"].as_str());
         let selection = super::selections::selection(&task).and_then(|entry| entry["parallel_group_id"].as_str());
         if signal.is_none() && condition.is_none() && selection.is_none() {
-            return Ok(None);
+            return Ok(false);
         }
         let mut signals = Vec::new();
         for row in Self::query(super::follow_up_census::RECEIVED_SIGNALS_SQL).bind(&run_id).fetch_all(&mut **tx).await? {
@@ -146,45 +120,28 @@ store_methods! {
                 signals.push(row);
             }
         }
-        let update = Self::query(EARLY_UPDATE_SQL).bind(&run_id).bind(DB::bind_time(fire_at)).fetch_optional(&mut **tx).await?.is_some();
-        let applied = Self::query(EARLY_APPLICATION_SQL).bind(&run_id).bind(DB::bind_time(fire_at)).fetch_optional(&mut **tx).await?;
-        if signals.is_empty() && !update && applied.is_none() {
-            return Ok(None);
+        let update = Self::query(EARLY_UPDATE_SQL).bind(&run_id).bind(DB::bind_time(fire_at)).fetch_optional(&mut **tx).await?;
+        let applied = Self::query(EARLY_APPLIED_SIGNAL_SQL).bind(&run_id).bind(DB::bind_time(fire_at)).fetch_optional(&mut **tx).await?;
+        if signals.is_empty() && update.is_none() && applied.is_none() {
+            return Ok(false);
         }
         let waits = Self::waits(tx, &run_id).await?;
-        if condition.and_then(|id| waits.condition_opening(id))
-            .is_some_and(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload))
-        {
-            return Ok(None);
-        }
         let takes = waits.takers(signal, condition, selection);
-        let attempted = match attempted {
-            Some(signal) => Self::signal_order(tx, &run_id, signal).await?,
-            None => None,
-        };
         for row in &signals {
-            if attempted.as_ref().is_some_and(|attempted| !SignalOrder::read::<DB>(row).is_ok_and(|order| order.follows(attempted))) {
-                continue;
-            }
             if takes.signal(&DB::string(row, "signal_name")?, DB::optional_string(row, "signal_wait_id")?.as_deref()) {
-                return Ok(Some(Undecided::Input));
+                return Ok(true);
             }
         }
         if !takes.condition {
-            return Ok(None);
+            return Ok(false);
         }
-        // A cancelled run's held updates never get a task (Server #2063).
-        if update && !Self::updates_held(&mut **tx, &run_id).await? {
-            return Ok(Some(Undecided::Input));
-        }
-        let Some(applied) = applied.map(|row| DB::optional_instant(&row, "recorded_at")).transpose()?.flatten() else { return Ok(None) };
-        // An update's task runs its handler, not the workflow.
-        for turn in Self::query(FINISHED_TURNS).bind(&run_id).bind(DB::bind_time(applied)).fetch_all(&mut **tx).await? {
-            if !super::updates::carries_update(&DB::optional_document_row(&turn, "payload")?.unwrap_or(Value::Null)) {
-                return Ok(None);
-            }
-        }
-        Ok(Some(Undecided::Evaluation))
+        Ok(match update {
+            _ if applied.is_some() => true,
+            Some(update) if DB::optional_instant(&update, "applied_at")?.is_some() => true,
+            // A cancelled run's held updates never get a task (Server #2063).
+            Some(_) => !Self::updates_held(&mut **tx, &run_id).await?,
+            None => false,
+        })
     }
 
     async fn open_workflow_task(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
@@ -195,7 +152,7 @@ store_methods! {
     /// workflow task to come. Returns whether it fired. Without such a task
     /// nothing would decide the wait, so the timer fires.
     pub(super) async fn settle_due_timer(tx: &mut Transaction<'_, DB>, timer: &DB::Row) -> Result<bool> {
-        if Self::undecided(tx, timer, None).await?.is_some() {
+        if Self::undecided(tx, timer).await? {
             let run_id = DB::string(timer, "workflow_run_id")?;
             if Self::open_workflow_task(tx, &run_id).await? {
                 return Ok(false);
@@ -224,23 +181,14 @@ store_methods! {
 
     /// When a run without an open workflow task chooses its next message:
     /// each due timer whose wait nothing can decide any more fires now.
-    pub(super) async fn settle_due_timers(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>, attempted: Option<&str>) -> Result<Settled> {
-        let mut settled = Settled::Clear;
+    /// Returns whether one of them opened a workflow task.
+    pub(super) async fn settle_due_timers(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>) -> Result<bool> {
         for timer in Self::due_timers(tx, run_id, at).await? {
-            if !Self::still_pending(tx, &timer).await? {
-                continue;
-            }
-            match Self::undecided(tx, &timer, attempted).await? {
-                Some(Undecided::Evaluation) => settled = Settled::Evaluation,
-                Some(Undecided::Input) if settled == Settled::Clear => settled = Settled::Input,
-                Some(Undecided::Input) => {}
-                None => Self::fire_timer(tx, &timer, now()).await?,
+            if Self::still_pending(tx, &timer).await? && !Self::undecided(tx, &timer).await? {
+                Self::fire_timer(tx, &timer, now()).await?;
             }
         }
-        if Self::open_workflow_task(tx, run_id).await? {
-            settled = Settled::Fired;
-        }
-        Ok(settled)
+        Self::open_workflow_task(tx, run_id).await
     }
 }
 

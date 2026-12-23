@@ -36,28 +36,19 @@ pub(super) fn protected_update_arguments(arguments: &str) -> bool {
 
 const PROTECTED_UPDATE_FAILURE_TYPES: [&str; 1] = ["update_argument_decode_failed"];
 
-/// Server #1811: the history an update task was delivered, as the run's last
-/// history sequence when the task was leased. Kept in the task's claim.
-pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequence";
-/// Server #1811: an update completion refused because a wait resolved after
-/// the history its task was delivered, as `update_queued_behind_signal` is
-/// refused for an earlier signal.
-pub(super) const QUEUED_BEHIND_WAKE: &str = "update_queued_behind_wake";
-/// The wait resolutions other writers recorded after a claim's history cut.
-/// The event types are `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
-pub(super) const RESOLUTION_AFTER_CUT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type IN ('ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','TimerFired','TimerCancelled','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
-
-/// Server #1875: a signal task's completion refused because a selection
-/// resolved after the history the task was delivered. Its worker applied
-/// the signal to a member of a selection another member had already won.
-pub(super) const SIGNAL_BEHIND_SELECTION: &str = "signal_queued_behind_selection";
-/// The selection resolutions other writers recorded after a claim's history
-/// cut: a child or child group wins without a workflow task.
-const SELECTION_AFTER_CUT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type='SelectionResolved' ORDER BY sequence";
-
-/// The task runs an update's handler and doesn't advance the workflow.
+/// The task was made for an update, so only a worker with its handler gets it.
 pub(super) fn carries_update(payload: &Value) -> bool {
     payload["resume_source_kind"] == "workflow_update"
+}
+
+fn answers_update(command: &Value) -> bool {
+    matches!(command["type"].as_str(), Some("complete_update" | "fail_update"))
+}
+
+/// The task was made for a signal or an update. Its worker isn't told which:
+/// the history holds everything that the task applied.
+pub(super) fn carries_message(payload: &Value) -> bool {
+    carries_update(payload) || payload["resume_source_kind"] == "workflow_signal"
 }
 
 fn protected_update_failure_type(exception_type: Option<&str>) -> Option<&str> {
@@ -930,14 +921,6 @@ where
             }
             let accepted_at = now();
             Box::pin(Self::settle_timers_before(tx, &run_id, accepted_at)).await?;
-            // Published PHP admits an update whenever its run is active. It is
-            // queued behind an earlier signal that is not applied yet
-            // (`UpdateCommandGate::blockingSignal`).
-            let blocking = Self::blocking_signal(tx, &run_id, None, None).await
-                .map_err(|error| at_update_lookup(error, UpdateLookup::Inventory))?;
-            let open_tasks = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
-                .bind(&run_id).fetch_one(&mut **tx).await
-                .map_err(|error| at_update_lookup(error.into(), UpdateLookup::Inventory))?;
             let command_id = id();
             // `WorkflowUpdateValidationObserver`: an approved update keeps
             // its validation task's id.
@@ -972,16 +955,9 @@ where
                 .bind(workflow_id)
                 .execute(&mut **tx)
                 .await?;
-            let (queued_id, queued_sequence) = match &blocking {
-                Some(command) => (json!(DB::string(command, "id")?), json!(DB::number(command, "command_sequence")?)),
-                None => (Value::Null, Value::Null),
-            };
             let mut accepted = json!({
                 "workflow_command_id":command_id,"update_id":update_id,"workflow_instance_id":workflow_id,
                 "workflow_run_id":run_id,"update_name":name,"arguments":wire(prepared.arguments()),
-                "ordering_state":if blocking.is_some() {"queued"} else {"ready"},
-                "queued_behind_command_id":queued_id,"queued_behind_command_sequence":queued_sequence,
-                "queued_behind_command_type":if blocking.is_some() {json!("signal")} else {Value::Null},
             });
             // PHP adds the request id only when the request named one.
             if let Some(request_id) = request_id {
@@ -989,13 +965,10 @@ where
             }
             Self::append(tx, &run_id, "UpdateAccepted", accepted, None, Some(&command_id)).await
                 .map_err(|error| at_update_lookup(error, UpdateLookup::HistoryAppend))?;
-            // A ready update is delivered now when the run has no open
-            // workflow task. Otherwise the open task's completion delivers
-            // the run's next message. PHP instead merges it into a ready task.
-            if blocking.is_none() && open_tasks == 0 {
-                Self::enqueue_next_message(tx, &run_id, &DB::string(&run, "queue")?, super::wait_history::HeldWaits::Included).await
-                    .map_err(|error| at_update_lookup(error, UpdateLookup::TaskEnqueue))?;
-            }
+            // An open workflow task applies the update when it is handed out,
+            // or its completion creates the next one.
+            Self::enqueue_next_message(tx, &run_id, &DB::string(&run, "queue")?, None, false).await
+                .map_err(|error| at_update_lookup(error, UpdateLookup::TaskEnqueue))?;
             update_id
         };
         Ok(UpdateAdmitted::Accepted { update_id, retained: keyed.is_some(),
@@ -1449,92 +1422,40 @@ where
         update_id: &str,
         command_id: &str,
     ) -> Result<String> {
-        let task_id = Self::create_condition_input_task(tx, run_id, queue,
+        let task_id = Self::create_task(tx, run_id, queue, "workflow",
             json!({"resume_source_kind":"workflow_update","workflow_update_id":update_id,"workflow_command_id":command_id})).await?;
         Self::query("UPDATE workflow_run_waits SET task_id=$1,task_type='workflow',task_status='ready',task_backed=TRUE WHERE workflow_run_id=$2 AND wait_id=$3 AND kind='update' AND status='open'")
             .bind(&task_id).bind(run_id).bind(format!("update:{update_id}")).execute(&mut **tx).await?;
         Ok(task_id)
     }
 
-    pub(super) async fn apply_update(
+    /// Records a worker's answer to an update that its task applied.
+    pub(super) async fn answer_update(
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
         task: &DB::Row,
         command: &Value,
-        sequence: i64,
         external: Option<&super::external_resolution::PreparedExternal>,
     ) -> Result<()> {
-        let failure = (command["type"] == "fail_update")
-            .then(|| update_failure(command))
-            .transpose()?;
+        let failure = (command["type"] == "fail_update").then(|| update_failure(command)).transpose()?;
         let update_id = match &failure {
             Some(failure) => failure.update_id,
             None => text(command, "update_id")?,
         };
-        let run_id = DB::string(run, "id")?;
-        let update = Self::query(UPDATE_ROW)
-            .bind(update_id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or_else(|| refuse(StatusCode::CONFLICT, "update_command_unavailable"))?;
-        if DB::string(&update, "workflow_run_id")? != run_id
-            || DB::string(&update, "status")? != "accepted"
-        {
-            return Err(refuse(StatusCode::CONFLICT, "update_not_pending"));
-        }
-        let name = DB::string(&update, "update_name")?;
-        let worker = Self::query("SELECT status,last_heartbeat_at,supported_workflow_types,capabilities,workflow_command_contracts FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
-            .bind(DB::string(task, "namespace")?).bind(DB::string(task,"lease_owner")?).fetch_optional(&mut **tx).await?
-            .ok_or_else(|| refuse(StatusCode::CONFLICT, "update_worker_unavailable"))?;
-        let arguments = DB::string(&update, "arguments")?;
-        let protected = protected_update_arguments(&arguments);
-        if !Self::update_worker_supported(&worker, &DB::string(run, "workflow_type")?, &name, protected)? {
-            return Err(refuse(StatusCode::CONFLICT, "update_worker_unavailable"));
-        }
-        let workflow_id = DB::string(run, "workflow_instance_id")?;
+        let (run_id, workflow_id, task_id) = (DB::string(run, "id")?, DB::string(run, "workflow_instance_id")?, DB::string(task, "id")?);
+        // The completion was checked to answer only what is applied and open.
+        let update = Self::query(UPDATE_ROW).bind(update_id).fetch_one(&mut **tx).await?;
+        let protected = protected_update_arguments(&DB::string(&update, "arguments")?);
         let command_id = DB::string(&update, "workflow_command_id")?;
-        let task_id = DB::string(task, "id")?;
-        let message_sequence = DB::number(&update, "message_sequence")?;
-        // `validateUpdateCommands`: an update applies only after every
-        // earlier signal, except the one this task itself carries.
-        let task_payload = DB::document_row(task, "payload")?;
-        let carried = task_payload["workflow_command_id"].as_str();
-        let turn = task_payload[super::workflow_turns::CLAIM_ORDINAL].as_i64();
-        if Self::blocking_signal(
-            tx,
-            &run_id,
-            DB::optional_number(&update, "command_sequence")?,
-            carried,
-        )
-        .await?
-        .is_some()
-        {
-            return Err(refuse(StatusCode::CONFLICT, "update_queued_behind_signal"));
-        }
-        // Server #1811: nor after a wait that resolved since the history its
-        // task was delivered. The completion path releases such a task
-        // first; this covers every other path that applies an update.
-        if failure.is_none() && Self::update_behind_wake(tx, &run_id, task).await?.is_some() {
-            return Err(refuse(StatusCode::CONFLICT, QUEUED_BEHIND_WAKE));
-        }
-        // Read the cursor here: a signal applied earlier in this completion
-        // may have moved it.
-        let previous = DB::number(
-            &Self::query("SELECT message_cursor_position FROM workflow_runs WHERE id=$1")
-                .bind(&run_id)
-                .fetch_one(&mut **tx)
-                .await?,
-            "message_cursor_position",
-        )?;
-        let payload = json!({
+        let mut completed = json!({
             "workflow_command_id":command_id,"update_id":update_id,"workflow_instance_id":workflow_id,
-            "workflow_run_id":run_id,"update_name":name,"sequence":sequence
+            "workflow_run_id":run_id,"update_name":DB::string(&update, "update_name")?,"sequence":DB::optional_number(&update, "workflow_sequence")?
         });
         // Server #1746: a service call's update closes its call with it.
         let context = DB::optional_document_row(&update, "command_context")?;
         let service_call = super::service_calls::handlers::context_call(context.as_ref()).is_some();
-        let closed;
-        if let Some(failure) = failure {
+        let closed_at = now();
+        let (outcome, result, failure_id, message) = if let Some(failure) = failure {
             let failure = if protected {
                 UpdateFailure { message: "Protected update execution failed.", exception_class: Some("ProtectedUpdateFailed"),
                     exception_type: protected_update_failure_type(failure.exception_type), ..failure }
@@ -1542,12 +1463,10 @@ where
                 failure
             };
             let failure_id = id();
-            let closed_at = now();
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_command',$3,'update',$4,$5,$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,'',$8,$9)")
                 .bind(&failure_id).bind(&run_id).bind(&command_id).bind(failure.category)
                 .bind(failure.exception_class.unwrap_or_default()).bind(super::workflow_failures::stored_message(failure.message).as_ref()).bind(if failure.non_retryable {"true"} else {"false"})
                 .bind(DB::bind_time(closed_at)).bind(DB::bind_time(closed_at)).execute(&mut **tx).await?;
-            let mut completed = payload;
             completed["failure_id"] = json!(failure_id);
             completed["failure_category"] = json!(failure.category);
             completed["non_retryable"] = json!(failure.non_retryable);
@@ -1557,28 +1476,7 @@ where
             completed["code"] = json!(0);
             completed["exception"] = json!({"class":failure.exception_class,"type":failure.exception_type,
                 "message":failure.message,"code":0,"file":"","line":0,"trace":[],"properties":[]});
-            closed = service_call.then(|| completed.clone());
-            Self::append_turn_application(
-                tx,
-                &run_id,
-                &task_id,
-                turn,
-                "UpdateCompleted",
-                completed,
-                Some(&command_id),
-            )
-            .await?;
-            Self::query("UPDATE workflow_updates SET status='failed',outcome='update_failed',workflow_sequence=$1,failure_id=$2,failure_message=$3,applied_at=$4,closed_at=$5 WHERE id=$6")
-                .bind(sequence).bind(&failure_id).bind(failure.message).bind(DB::bind_time(closed_at))
-                .bind(DB::bind_time(closed_at)).bind(update_id).execute(&mut **tx).await?;
-            Self::query(
-                "UPDATE workflow_commands SET outcome='update_failed',applied_at=$1 WHERE id=$2 AND workflow_instance_id=$3",
-            )
-            .bind(DB::bind_time(closed_at))
-            .bind(&command_id)
-            .bind(&workflow_id)
-            .execute(&mut **tx)
-            .await?;
+            ("failed", None, Some(failure_id), Some(failure.message))
         } else {
             let result = if let Some(external) = external {
                 // A protected update's result stays protected, by reference
@@ -1595,173 +1493,21 @@ where
                 }
                 result
             };
-            let mut applied = payload.clone();
-            applied["arguments"] = wire(&arguments);
-            Self::append_turn_application(
-                tx,
-                &run_id,
-                &task_id,
-                turn,
-                "UpdateApplied",
-                applied,
-                Some(&command_id),
-            )
-            .await?;
-            let mut completed = payload;
             completed["result"] = wire(&result);
-            closed = service_call.then(|| completed.clone());
-            Self::append(
-                tx,
-                &run_id,
-                "UpdateCompleted",
-                completed,
-                Some(&task_id),
-                Some(&command_id),
-            )
-            .await?;
-            let applied_at = now();
-            Self::query("UPDATE workflow_updates SET status='completed',outcome='update_completed',workflow_sequence=$1,result=$2,applied_at=$3,closed_at=$4 WHERE id=$5")
-            .bind(sequence).bind(result).bind(DB::bind_time(applied_at)).bind(DB::bind_time(applied_at)).bind(update_id).execute(&mut **tx).await?;
-            Self::query(
-                "UPDATE workflow_commands SET outcome='update_completed',applied_at=$1 WHERE id=$2 AND workflow_instance_id=$3",
-            )
-            .bind(DB::bind_time(applied_at))
-            .bind(&command_id)
-            .bind(&workflow_id)
-            .execute(&mut **tx)
-            .await?;
-        }
+            ("completed", Some(result), None, None)
+        };
+        let closed = service_call.then(|| completed.clone());
+        Self::append(tx, &run_id, "UpdateCompleted", completed, Some(&task_id), Some(&command_id)).await?;
+        let command_outcome = format!("update_{outcome}");
+        Self::query("UPDATE workflow_updates SET status=$1,outcome=$2,result=$3,failure_id=$4,failure_message=$5,closed_at=$6 WHERE id=$7")
+            .bind(outcome).bind(&command_outcome).bind(result.as_deref()).bind(failure_id.as_deref()).bind(message)
+            .bind(DB::bind_time(closed_at)).bind(update_id).execute(&mut **tx).await?;
+        Self::query("UPDATE workflow_commands SET outcome=$1 WHERE id=$2 AND workflow_instance_id=$3")
+            .bind(&command_outcome).bind(&command_id).bind(&workflow_id).execute(&mut **tx).await?;
         if let Some(closed) = closed {
             Self::close_update_service_call(tx, context.as_ref(), update_id, &run_id, &closed).await?;
         }
-        // `MessageStreamCursor::advanceCursor` only moves forward.
-        if message_sequence > previous {
-            Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
-                .bind(message_sequence)
-                .bind(&run_id)
-                .execute(&mut **tx)
-                .await?;
-            Self::append(tx, &run_id, "MessageCursorAdvanced", json!({
-                "stream_key":format!("instance:{workflow_id}"),"previous_position":previous,"new_position":message_sequence
-            }), Some(&task_id), None).await?;
-        }
         Ok(())
-    }
-
-    /// Server #1811: the first wait resolution recorded after the history an
-    /// update task was delivered, by any writer but the task itself. Its
-    /// worker applied the update at a wait open in that history. Recording
-    /// the application after the resolution would say the update ran after
-    /// the wait closed, and replay (Go's `bindWorkflowUpdates`) refuses that
-    /// history. A claim from before the cut was recorded is not fenced.
-    pub(super) async fn update_behind_wake(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        task: &DB::Row,
-    ) -> Result<Option<i64>> {
-        let payload = DB::document_row(task, "payload")?;
-        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
-            return Ok(None);
-        };
-        if !carries_update(&payload) {
-            return Ok(None);
-        }
-        let events = Self::query(RESOLUTION_AFTER_CUT_SQL)
-            .bind(run_id)
-            .bind(cut)
-            .bind(DB::string(task, "id")?)
-            .fetch_all(&mut **tx)
-            .await?;
-        for event in &events {
-            // A receipt-ordered condition's timer fire leaves its wait open
-            // until a workflow task decides the outcome.
-            if DB::string(event, "event_type")? == "TimerFired"
-                && super::wait_timeouts::uses_condition_input_order(&DB::document_row(event, "payload")?)
-            {
-                continue;
-            }
-            return Ok(Some(DB::number(event, "sequence")?));
-        }
-        Ok(None)
-    }
-
-    /// Server #1875: the first selection resolution recorded after the
-    /// history a signal task was delivered, by any writer but the task
-    /// itself, while the task's signal is still unapplied. Its worker
-    /// decided the selection from that history: a signal member, or a
-    /// condition the signal wakes, won. Recording the signal after another
-    /// member's win would leave commands that don't follow from the
-    /// recorded winner. A claim from before the cut was recorded is not
-    /// fenced.
-    pub(super) async fn signal_behind_selection(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        task: &DB::Row,
-    ) -> Result<Option<i64>> {
-        let payload = DB::document_row(task, "payload")?;
-        if payload["resume_source_kind"] != "workflow_signal" {
-            return Ok(None);
-        }
-        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
-            return Ok(None);
-        };
-        let Some(signal_id) = payload["workflow_signal_id"].as_str() else {
-            return Ok(None);
-        };
-        let status = Self::query("SELECT status FROM workflow_signal_records WHERE id=$1 AND workflow_run_id=$2")
-            .bind(signal_id)
-            .bind(run_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-        if status.map(|row| DB::string(&row, "status")).transpose()?.as_deref() != Some("received") {
-            return Ok(None);
-        }
-        let resolved = Self::query(SELECTION_AFTER_CUT_SQL)
-            .bind(run_id)
-            .bind(cut)
-            .bind(DB::string(task, "id")?)
-            .fetch_optional(&mut **tx)
-            .await?;
-        resolved.map(|row| DB::number(&row, "sequence")).transpose()
-    }
-
-    /// Server #1811: whether an update task waits behind another workflow
-    /// task of its run. That is a task holding a lease, which may record a
-    /// wait's resolution, or a ready task that resumes a resolution already
-    /// in history. A ready signal task does not count: its signal is not
-    /// applied yet, so the wait it resumes is still open in history. Nor does
-    /// the timer of a receipt-ordered condition, whose wait stays open. An
-    /// update claimed before such a task ran would see a resolved wait that
-    /// no workflow task has consumed, and could not apply at an open wait.
-    /// A lease without an expiry never fences, as in Server #1282.
-    ///
-    /// Server #2063: an update also waits from the workflow's first turn
-    /// after the run's cancellation was requested. Cleanup can't complete it,
-    /// and it closes with the run (`docs/contracts/terminal-update-closure.md`).
-    /// Without such a turn, which only an earlier Server leaves out, the
-    /// update's completion creates it (`release_update_behind_cancellation`).
-    pub(super) async fn update_waits_behind_wake(executor: &mut DB::Connection, run_id: &str, task_id: &str) -> Result<bool> {
-        if Self::updates_held(&mut *executor, run_id).await? {
-            return Ok(true);
-        }
-        let tasks = Self::query("SELECT status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND id<>$2")
-            .bind(run_id).bind(task_id).fetch_all(&mut *executor).await?;
-        for task in &tasks {
-            let payload = DB::optional_document_row(task, "payload")?.unwrap_or(Value::Null);
-            if carries_update(&payload) {
-                continue;
-            }
-            let waits = if DB::string(task, "status")? == "leased" {
-                DB::optional_instant(task, "lease_expires_at")?.is_some()
-            } else {
-                payload["resume_source_kind"] != "workflow_signal"
-                    && !super::wait_timeouts::uses_condition_input_order(&payload)
-            };
-            if waits {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Whether the run's accepted updates can no longer be delivered: its
@@ -1776,93 +1522,31 @@ where
     }
 
     /// Closes the ready update tasks of a run whose updates are held. The
-    /// updates stay accepted and close with the run, which needs no task.
-    ///
-    /// This is the one place that decides it. A held task must not stay open:
-    /// everything that asks whether a run has an open workflow task would
-    /// count one that no worker ever gets. Signals would wait behind it,
-    /// queries too, and a lost wake-up wouldn't be found. A task that a worker
-    /// still holds follows when it comes back or its lease runs out. Then the
-    /// signals that waited behind it get their turn.
+    /// updates stay accepted and close with the run, which needs no task. What
+    /// asks whether a run has an open workflow task would count one that no
+    /// worker ever gets. An update that a task has applied still gets its
+    /// answer, so its task stays.
     pub(super) async fn retire_held_updates(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
         if !Self::updates_held(tx, run_id).await? {
             return Ok(());
         }
-        let (mut retired, at) = (false, now());
-        for task in Self::query("SELECT id,status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
+        for update in Self::query("SELECT id FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' AND applied_at IS NULL")
             .bind(run_id).fetch_all(&mut **tx).await?
         {
-            let held = DB::string(&task, "status")? == "leased" && DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires > at);
-            if held || !carries_update(&DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null)) {
+            let wait = format!("update:{}", DB::string(&update, "id")?);
+            let Some(task) = Self::query("SELECT t.id FROM workflow_run_waits w JOIN workflow_tasks t ON t.id=w.task_id WHERE w.workflow_run_id=$1 AND w.wait_id=$2 AND w.kind='update' AND w.status='open' AND t.status='ready'")
+                .bind(run_id).bind(&wait).fetch_optional(&mut **tx).await?
+            else {
                 continue;
-            }
-            let task_id = DB::string(&task, "id")?;
-            Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,updated_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(now())).bind(&task_id).execute(&mut **tx).await?;
-            Self::query("UPDATE workflow_run_waits SET task_backed=FALSE,task_id=NULL,task_type=NULL,task_status=NULL,updated_at=$1 WHERE workflow_run_id=$2 AND task_id=$3 AND kind='update' AND status='open'")
-                .bind(DB::bind_time(now())).bind(run_id).bind(&task_id).execute(&mut **tx).await?;
-            retired = true;
-        }
-        if retired {
-            let run = Self::query("SELECT queue FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
-            Self::enqueue_next_message(tx, run_id, &DB::string(&run, "queue")?, super::wait_history::HeldWaits::Scoped).await?;
+            };
+            let at = now();
+            Self::query("UPDATE workflow_tasks SET status='cancelled',updated_at=$1 WHERE id=$2")
+                .bind(DB::bind_time(at)).bind(DB::string(&task, "id")?).execute(&mut **tx).await?;
+            Self::query("UPDATE workflow_run_waits SET task_backed=FALSE,task_id=NULL,task_type=NULL,task_status=NULL,updated_at=$1 WHERE workflow_run_id=$2 AND wait_id=$3 AND kind='update' AND status='open'")
+                .bind(DB::bind_time(at)).bind(run_id).bind(&wait).execute(&mut **tx).await?;
             tx.summary_changed(run_id);
         }
         Ok(())
-    }
-
-    /// Server #1811: whether the task writes the run's open logical turn.
-    pub(super) async fn writes_open_turn<'e, E>(executor: E, run_id: &str, task_id: &str) -> Result<bool>
-    where
-        E: Executor<'e, Database = DB>,
-    {
-        Ok(Self::query("SELECT turn_sequence FROM dw_workflow_turns WHERE workflow_run_id=$1 AND writing_task_id=$2 AND open_guard=1")
-            .bind(run_id).bind(task_id).fetch_optional(executor).await?.is_some())
-    }
-
-    /// Server #1811: returns an update task whose completion came after a
-    /// wait resolved to polling, unchanged, with no failure recorded, and
-    /// closes the logical turn it opened, which recorded nothing. The run's
-    /// pending workflow task then takes the next turn, and the update is
-    /// delivered again after it with the resolution in its history.
-    /// Answers the refusal its worker gets: nothing was recorded.
-    pub(super) async fn release_update_behind_wake(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        task: &DB::Row,
-        attempt: &Value,
-        resolved: i64,
-    ) -> Result<Value> {
-        Self::release_behind_resolution(tx, run_id, task, attempt, resolved, QUEUED_BEHIND_WAKE,
-            "A wait resolved after the history this update task was delivered. The update is delivered again after that resolution.").await
-    }
-
-    /// Server #2063: returns an update task whose completion came after the
-    /// run's cancellation was requested, which no longer accepts one. The
-    /// cancellation gets its turn first. The update is delivered again if the
-    /// workflow hasn't seen the cancellation by then, and closes with the run
-    /// otherwise. `None` when the task or its commands are something else.
-    pub(super) async fn release_update_behind_cancellation(
-        tx: &mut Transaction<'_, DB>,
-        run: &DB::Row,
-        task: &DB::Row,
-        attempt: &Value,
-        commands: &[Value],
-    ) -> Result<Option<Value>> {
-        if Self::cancellation_request(run)?.is_none()
-            || !carries_update(&DB::document_row(task, "payload")?)
-            || !commands.iter().any(|command| matches!(command["type"].as_str(), Some("complete_update" | "fail_update")))
-        {
-            return Ok(None);
-        }
-        let run_id = DB::string(run, "id")?;
-        let requested = Self::query("SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationRequested' ORDER BY sequence DESC LIMIT 1")
-            .bind(&run_id).fetch_optional(&mut **tx).await?;
-        let Some(requested) = requested else { return Ok(None) };
-        let response = Self::release_behind_resolution(tx, &run_id, task, attempt, DB::number(&requested, "sequence")?, QUEUED_BEHIND_WAKE,
-            "The run's cancellation was requested. The workflow sees the cancellation before the update is delivered again.").await?;
-        Self::resume_undelivered_cancellation(tx, &run_id, task, &DB::string(run, "queue")?).await?;
-        Ok(Some(response))
     }
 
     /// Returns a task whose commands can't follow the cancellation that was
@@ -1880,23 +1564,7 @@ where
         Ok(response)
     }
 
-    /// Server #1875: returns a signal task whose completion came after a
-    /// selection resolved to polling, unchanged, as an update behind a wake
-    /// is returned. Its signal stays received, and the task is delivered
-    /// again with the resolution in its history, where the signal reaches
-    /// the losing member.
-    pub(super) async fn release_signal_behind_selection(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        task: &DB::Row,
-        attempt: &Value,
-        resolved: i64,
-    ) -> Result<Value> {
-        Self::release_behind_resolution(tx, run_id, task, attempt, resolved, SIGNAL_BEHIND_SELECTION,
-            "A selection resolved after the history this signal task was delivered. The signal is delivered again after that resolution.").await
-    }
-
-    async fn release_behind_resolution(
+    pub(super) async fn release_behind_resolution(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         task: &DB::Row,
@@ -1920,7 +1588,6 @@ where
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(tx, run_id, ordinal, &task_id).await?;
         }
-        Self::retire_held_updates(tx, run_id).await?;
         Ok(json!({"task_id":task_id,"workflow_task_attempt":attempt.as_i64().map_or(Value::Null, Value::from),
             "error":error,
             "reason":reason,"protocol_version":super::WORKER_PROTOCOL_VERSION,
@@ -1928,40 +1595,16 @@ where
             "resolved_sequence":resolved}))
     }
 
-    /// `validateUpdateCommands`: each update command in a completion names a
-    /// different update accepted on this run, the task's own update when the
-    /// task carries one, with no earlier signal still to apply. A task may
-    /// complete its update together with other commands, or leave it for a
-    /// later task, and any task may complete an accepted update.
-    pub(super) async fn validate_update_commands(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        task: &DB::Row,
-        commands: &[Value],
-    ) -> Result<()> {
-        let payload = DB::document_row(task, "payload")?;
-        let own = payload["workflow_update_id"].as_str().filter(|id| !id.is_empty());
-        let carried = payload["workflow_command_id"].as_str().filter(|id| !id.is_empty());
+    /// Each update command answers another update that a task of this run has
+    /// applied and that has no answer yet.
+    pub(super) async fn validate_update_commands(tx: &mut Transaction<'_, DB>, run_id: &str, commands: &[Value]) -> Result<()> {
         let invalid = || refuse(StatusCode::CONFLICT, "invalid_commands");
         let mut seen = std::collections::BTreeSet::new();
-        for command in commands
-            .iter()
-            .filter(|command| matches!(command["type"].as_str(), Some("complete_update" | "fail_update")))
-        {
+        for command in commands.iter().filter(|command| answers_update(command)) {
             let update_id = command["update_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?;
-            if !seen.insert(update_id) || own.is_some_and(|own| own != update_id) {
-                return Err(invalid());
-            }
-            let update = Self::query("SELECT status,command_sequence FROM workflow_updates WHERE id=$1 AND workflow_run_id=$2")
-                .bind(update_id)
-                .bind(run_id)
-                .fetch_optional(&mut **tx)
-                .await?
-                .ok_or_else(invalid)?;
-            if DB::string(&update, "status")? != "accepted"
-                || Self::blocking_signal(tx, run_id, DB::optional_number(&update, "command_sequence")?, carried)
-                    .await?
-                    .is_some()
+            if !seen.insert(update_id)
+                || Self::query("SELECT id FROM workflow_updates WHERE id=$1 AND workflow_run_id=$2 AND status='accepted' AND applied_at IS NOT NULL")
+                    .bind(update_id).bind(run_id).fetch_optional(&mut **tx).await?.is_none()
             {
                 return Err(invalid());
             }
@@ -1969,24 +1612,21 @@ where
         Ok(())
     }
 
-    /// `UpdateCommandGate::blockingSignal`: the earliest accepted signal not
-    /// yet applied, optionally only one before `before` and other than
-    /// `ignored`.
-    pub(super) async fn blocking_signal(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        before: Option<i64>,
-        ignored: Option<&str>,
-    ) -> Result<Option<DB::Row>> {
-        let query = match (before, ignored) {
-            (None, None) => Self::query("SELECT id,command_sequence FROM workflow_commands WHERE workflow_run_id=$1 AND command_type='signal' AND status='accepted' AND applied_at IS NULL ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,created_at,id LIMIT 1").bind(run_id),
-            (Some(before), None) => Self::query("SELECT id,command_sequence FROM workflow_commands WHERE workflow_run_id=$1 AND command_type='signal' AND status='accepted' AND applied_at IS NULL AND command_sequence<$2 ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,created_at,id LIMIT 1")
-                .bind(run_id).bind(before),
-            (None, Some(ignored)) => Self::query("SELECT id,command_sequence FROM workflow_commands WHERE workflow_run_id=$1 AND command_type='signal' AND status='accepted' AND applied_at IS NULL AND id<>$2 ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,created_at,id LIMIT 1")
-                .bind(run_id).bind(ignored.to_owned()),
-            (Some(before), Some(ignored)) => Self::query("SELECT id,command_sequence FROM workflow_commands WHERE workflow_run_id=$1 AND command_type='signal' AND status='accepted' AND applied_at IS NULL AND command_sequence<$2 AND id<>$3 ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,created_at,id LIMIT 1")
-                .bind(run_id).bind(before).bind(ignored.to_owned()),
-        };
-        Ok(query.fetch_optional(&mut **tx).await?)
+    /// A completion answers every update that its task has applied. Without
+    /// that, a caller would wait for an answer that nobody gives. A workflow
+    /// that fails has none to give: its open updates close with the run.
+    pub(super) async fn every_update_answered(tx: &mut Transaction<'_, DB>, run_id: &str, commands: &[Value]) -> Result<()> {
+        if commands.iter().any(|command| command["type"] == "fail_workflow") {
+            return Ok(());
+        }
+        for update in Self::query("SELECT id FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' AND applied_at IS NOT NULL")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let id = DB::string(&update, "id")?;
+            if !commands.iter().any(|command| answers_update(command) && command["update_id"] == id) {
+                return Err(refuse(StatusCode::CONFLICT, "update_not_answered"));
+            }
+        }
+        Ok(())
     }
 }

@@ -96,6 +96,9 @@ mod external_registry;
 mod external_storage_binding;
 mod external_resolution;
 mod follow_up_census;
+mod arrivals;
+#[cfg(test)]
+mod arrivals_tests;
 mod external_signals;
 mod signal_payloads;
 mod signal_with_start;
@@ -135,7 +138,8 @@ mod archive;
 mod auth_guard;
 pub mod backup_hold;
 mod command_payloads;
-mod condition_resolution_clock;
+mod condition_waits;
+mod previous_release;
 mod completion_rules;
 mod constant_time;
 mod deployments;
@@ -152,6 +156,7 @@ mod namespaces;
 mod nexus_operations;
 mod operator_dashboard;
 mod open_run_summary;
+mod open_turns;
 mod operator_metrics;
 mod payload_cleanup;
 mod payload_deletions;
@@ -176,7 +181,6 @@ mod queries;
 mod query_authority;
 mod query_contract;
 mod due_timeouts;
-mod lost_wakes;
 mod repair_candidates;
 mod repair_pass;
 mod retention;
@@ -236,8 +240,6 @@ mod mysql_candidate_tests;
 mod postgres_candidate_tests;
 #[cfg(test)]
 mod poll_transaction_tests;
-#[cfg(test)]
-mod signal_resume_task_tests;
 #[cfg(test)]
 mod transition_queue_tests;
 #[cfg(test)]

@@ -43,7 +43,7 @@ async fn an_update_is_read_later_by_id_without_admitting_another() {
         tokio::spawn(async move { request(&app, "GET", &path, Value::Null).await })
     };
     let task = poll(&app, "reader-worker", "workflow").await;
-    assert_eq!(task["workflow_update_id"], json!(id), "{task}");
+    assert_eq!(applied_update(&task), json!(id), "{task}");
     let (status, body) = finish_task(&app, &task,
         json!([{"type":"complete_update","update_id":id,"result":envelope(Payload::Null)}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -122,7 +122,7 @@ async fn every_update_read_projects_the_result_envelope_to_json() {
             })
         };
         let task = poll_with_timeout(&app, "projecting-worker", "workflow", 5).await;
-        let id = task["workflow_update_id"].as_str().unwrap_or_else(|| panic!("{case}: {task}")).to_owned();
+        let id = applied_update(&task).as_str().unwrap_or_else(|| panic!("{case}: {task}")).to_owned();
         let (status, body) = finish_task(&app, &task,
             json!([{"type":"complete_update","update_id":id,"result":result}])).await;
         assert_eq!(status, StatusCode::OK, "{case}: {body}");

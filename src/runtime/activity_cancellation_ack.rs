@@ -156,15 +156,7 @@ store_methods! {
         let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
             .bind(&run_id).fetch_one(&mut *tx).await?;
         let event = DB::string(&event, "id")?;
-        // A whole-run delivery held for this stop resumes (Server #958), and
-        // so does a scope's (Server #1946), or once its authority has
-        // expired, the boundary that will refuse it (Server #1991).
-        let resumed = if facts.request_id.as_deref() == Some(request_id) {
-            Self::resume_activity_cancellation_wait(&mut tx, &run_id, request_id, &execution_id, &event).await?
-        } else {
-            Self::resume_scope_activity_wait(&mut tx, &run_row, &facts, request_id, &execution_id, &event).await?
-                || Self::resume_expired_scope_delivery(&mut tx, &run_id).await?.0
-        };
+        let resumed = Self::resume_after_stop(&mut tx, &run_row, &facts, request_id, &execution_id, &event).await?;
         tx.summary_changed(&run_id);
         tx.commit().await?;
         if resumed {
@@ -173,14 +165,27 @@ store_methods! {
         Ok(with_protocol(outcome(true, false, None, Some(event))))
     }
 
-    /// Server #1991: a `complete` or `fail` that the attempt's original
-    /// owner reports after a scope fence cancelled the attempt under
-    /// `wait_cancellation_completed` shows that the activity has stopped. The
-    /// result itself stays refused (409 `stale_attempt`), but the stop is
-    /// recorded once, as `ActivityCancellationAcknowledged` with
+    /// A whole-run delivery held for this stop resumes (Server #958), and so
+    /// does a scope's (Server #1946), or once its authority has expired, the
+    /// boundary that will refuse it (Server #1991).
+    async fn resume_after_stop(tx: &mut Transaction<'_, DB>, run: &DB::Row, facts: &super::cancellation_scopes::RunFacts, request_id: &str,
+        execution_id: &str, event: &str) -> Result<bool>
+    {
+        if facts.request_id.as_deref() == Some(request_id) {
+            return Self::resume_activity_cancellation_wait(tx, &DB::string(run, "id")?, request_id, execution_id, event).await;
+        }
+        Ok(Self::resume_scope_activity_wait(tx, run, facts, request_id, execution_id, event).await?
+            || Self::resume_expired_scope_delivery(tx, &DB::string(run, "id")?).await?.0)
+    }
+
+    /// Server #1991, #2165: a `complete` or `fail` that the attempt's original
+    /// owner reports after the run's or a scope's cancellation cancelled the
+    /// attempt under `wait_cancellation_completed` shows that the activity
+    /// has stopped. The result itself stays refused (409 `stale_attempt`),
+    /// but the stop is recorded once, as `ActivityCancellationAcknowledged` with
     /// `evidence_source: activity_result`, and wakes the held delivery as a
     /// late acknowledgement does. A worker that never observed the
-    /// cancellation, or cannot acknowledge one, still releases its scope. A
+    /// cancellation, or cannot acknowledge one, still releases the workflow. A
     /// later acknowledgement or a repeated result finds this receipt and
     /// records nothing. Returns whether a workflow task was left.
     pub(crate) async fn acknowledge_cancellation_by_result(&self, task_id: &str, body: &Value) -> Result<bool> {
@@ -199,7 +204,7 @@ store_methods! {
     }
 
     /// The fenced checks and the receipt for `acknowledge_cancellation_by_result`;
-    /// `None` when the result is not a scope stop to record.
+    /// `None` when the result is not a stop to record.
     async fn record_result_stop(&self, tx: &mut Transaction<'_, DB>, task_id: &str, attempt_id: &str, owner: &str, body: &Value)
         -> Result<Option<bool>>
     {
@@ -235,7 +240,7 @@ store_methods! {
             return Ok(None);
         }
         let events = Self::stop_events(tx, &run_id, &execution_id).await?;
-        // A scope fence of a remote attempt, under `wait_cancellation_completed`.
+        // A remote attempt, under `wait_cancellation_completed`.
         let Some(cancelled) = events.iter().find(|event| event.kind == "ActivityCancelled"
             && event.payload["activity_execution_id"] == execution_id.as_str() && event.payload["activity_attempt_id"] == attempt_id)
         else {
@@ -244,9 +249,7 @@ store_methods! {
         let policy = events.iter()
             .find(|event| event.kind == "ActivityScheduled" && event.payload["activity_execution_id"] == execution_id.as_str())
             .and_then(|event| event.payload["activity"]["cancellation_policy"].as_str());
-        if cancelled.payload.get("cancellation_scope").is_none() || cancelled.payload["local_activity"] == true
-            || policy != Some("wait_cancellation_completed")
-        {
+        if cancelled.payload["local_activity"] == true || policy != Some("wait_cancellation_completed") {
             return Ok(None);
         }
         let Some((request_id, root_request_id, deadline)) = super::cancellation_scopes::cancellation_facts(&events, &facts, cancelled) else {
@@ -277,8 +280,7 @@ store_methods! {
         let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
             .bind(&run_id).fetch_one(&mut **tx).await?;
         let event = DB::string(&event, "id")?;
-        let resumed = Self::resume_scope_activity_wait(tx, &run_row, &facts, &request_id, &execution_id, &event).await?
-            || Self::resume_expired_scope_delivery(tx, &run_id).await?.0;
+        let resumed = Self::resume_after_stop(tx, &run_row, &facts, &request_id, &execution_id, &event).await?;
         tx.summary_changed(&run_id);
         Ok(Some(resumed))
     }

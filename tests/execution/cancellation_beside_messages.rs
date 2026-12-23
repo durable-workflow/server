@@ -35,8 +35,13 @@ async fn ok(app: &Router, task: &Value, route: &str, extra: Value) -> Value {
     body
 }
 
+/// The worker answers the task's updates. With none, it hands the task back.
 async fn waits(app: &Router, task: &Value) {
-    ok(app, task, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+    if applied_updates(task).is_empty() {
+        ok(app, task, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+    } else {
+        ok(app, task, "complete", json!({"commands": answering(task, json!([]))})).await;
+    }
 }
 
 /// The next workflow task on `queue`, if one comes within three seconds.
@@ -101,9 +106,8 @@ impl Wait {
         assert!(matches!(status, StatusCode::OK | StatusCode::CONFLICT), "{answer}");
         let delivered = status == StatusCode::OK && answer["delivered"] == true;
         if !delivered {
-            // The worker still has the task and hands it back. One that
-            // carries a message may not wait. Its lease ends it.
-            let _ = call(app, task, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+            // The worker still has the task and hands it back.
+            waits(app, task).await;
         }
         delivered
     }
@@ -116,8 +120,8 @@ impl Wait {
                 return "no turn after the stop";
             }
             if self.deliver(app, &task).await {
-                let (status, _) = call(app, &task, "complete", json!({"commands":[{"type":"schedule_activity","activity_type":"act",
-                    "arguments":envelope(Payload::Array(vec![]))}]})).await;
+                let (status, _) = call(app, &task, "complete", json!({"commands": answering(&task, json!([{"type":"schedule_activity","activity_type":"act",
+                    "arguments":envelope(Payload::Array(vec![]))}]))})).await;
                 if status != StatusCode::OK {
                     return "the cleanup's first step is refused";
                 }
@@ -193,8 +197,10 @@ async fn case(app: &Router, workflow: &str, kind: &'static str, scoped: bool, be
         let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
         let of = |kind: &str| history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind)
             .map(|event| event["payload"]["update_id"].clone()).collect::<Vec<_>>();
-        let sent = before.iter().chain(after).filter(|message| **message == "update").count();
-        assert_eq!((of("UpdateAccepted").len(), of("UpdateApplied").len()), (sent, 0), "{workflow}: {history}");
+        // One from before the cancellation is applied in the next task. A
+        // later one isn't, because the workflow is on its way out.
+        let sent = |messages: &[&str]| messages.iter().filter(|message| **message == "update").count();
+        assert_eq!((of("UpdateAccepted").len(), of("UpdateApplied").len()), (sent(before) + sent(after), sent(before)), "{workflow}: {history}");
         assert_eq!(of("UpdateAccepted"), of("UpdateCompleted"), "{workflow}: {history}");
     } else {
         let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({"reason":"next case"})).await;
@@ -242,11 +248,11 @@ async fn a_cancelled_run_cleans_up_when_a_message_arrives_before_its_child_or_ac
     database.remove().await;
 }
 
-/// A worker holds the update's task when the cancellation is requested, and
-/// longer than the child runs. The parent gets its turn anyway, and the
-/// update's task doesn't come back.
+/// A worker holds a task with an update when the cancellation is requested. The
+/// caller gets its answer, from this worker or from the next one, and the
+/// parent goes on.
 #[tokio::test]
-async fn a_cancelled_run_cleans_up_while_a_worker_holds_an_updates_task() {
+async fn a_cancelled_run_cleans_up_after_a_worker_held_a_task_with_an_update() {
     for answers in [true, false] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
@@ -259,27 +265,25 @@ async fn a_cancelled_run_cleans_up_while_a_worker_holds_an_updates_task() {
         ok(&app, &parent_turn(&app).await, "complete", json!({"commands":[child]})).await;
         let child = turn(&app, "child-worker", "children").await;
         send(&app, "held-task", "update").await;
-        let update = parent_turn(&app).await;
-        assert!(update["workflow_update_id"].is_string(), "{update}");
+        let held = parent_turn(&app).await;
+        assert!(applied_update(&held).is_string(), "{held}");
         let wait = Wait { kind: "child", scope: Value::Null, request: cancel(&app, "held-task").await };
-        assert!(!wait.deliver(&app, &parent_turn(&app).await).await, "the delivery waits");
-        ok(&app, &child, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
-        let task = parent_turn(&app).await;
-        assert!(task.is_object() && !task["workflow_update_id"].is_string(), "the parent has its own turn: {task}");
+        assert!(cooperative_poll(&app, "workflow").await.is_null(), "one worker runs the workflow at a time");
         if answers {
-            let (status, refused) = call(&app, &update, "complete", json!({"commands":[{"type":"complete_update",
-                "update_id":update["workflow_update_id"],"result":envelope(Payload::Null)}]})).await;
-            assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("update_queued_behind_wake")), "{refused}");
+            ok(&app, &held, "complete", json!({"commands": answering(&held, json!([]))})).await;
         } else {
             database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00' WHERE id='{}'",
-                update["task_id"].as_str().unwrap()))).await;
-            assert!(cooperative_poll(&app, "workflow").await.is_null(), "the update isn't delivered again");
+                held["task_id"].as_str().unwrap()))).await;
         }
-        assert_eq!(open_tasks(&database).await, 1, "only the parent's turn is open");
-        assert!(wait.deliver(&app, &task).await);
-        ok(&app, &task, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
+        let task = parent_turn(&app).await;
+        assert_eq!(applied_update(&task).is_null(), answers, "{task}");
+        assert!(!wait.deliver(&app, &task).await, "the delivery waits");
+        ok(&app, &child, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
+        assert_eq!(wait.finish(&app, "held-task").await, CLEANED_UP);
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-        assert_eq!(history.as_array().unwrap().iter().filter(|event| event["event_type"] == "UpdateCompleted").count(), 1, "{history}");
+        for kind in ["UpdateApplied", "UpdateCompleted"] {
+            assert_eq!(history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).count(), 1, "{kind}: {history}");
+        }
         runtime.close().await;
         database.remove().await;
     }
@@ -364,12 +368,11 @@ async fn a_shielded_signal_wait_of_a_cancelled_run_gets_its_signal_after_an_upda
     let mut kinds = Vec::new();
     for _ in 0..4 {
         let task = parent_turn(&app).await;
-        kinds.push(json!([task["workflow_signal_id"].is_string(), task["workflow_update_id"].is_string(), task["resume_source_kind"]]));
-        if task.is_null() || task["workflow_signal_id"].is_string() {
+        kinds.push(json!([applied_signal(&task).is_string(), applied_update(&task).is_string(), task["resume_source_kind"]]));
+        if task.is_null() || applied_signal(&task).is_string() {
             break;
         }
-        let commands = json!([{"type":"complete_update","update_id":task["workflow_update_id"],"result":envelope(Payload::Null)}]);
-        let _ = call(&app, &task, "complete", json!({"commands":commands})).await;
+        waits(&app, &task).await;
     }
     assert!(kinds.last().unwrap()[0] == true, "the signal reaches the wait: {kinds:?}");
     runtime.close().await;
@@ -398,51 +401,13 @@ async fn a_shielded_condition_of_a_cancelled_run_times_out_beside_an_update() {
             break;
         }
     }
-    assert!(task.is_object() && task["workflow_update_id"].is_null(), "the workflow gets its turn: {task}");
+    assert!(task.is_object() && applied_update(&task).is_null(), "the workflow gets its turn: {task}");
     runtime.close().await;
     database.remove().await;
 }
 
-/// Server 3.74.0 left the update's task open and lost the parent's wake-up.
-/// After an upgrade, the first poll closes that task, and the repair pass then
-/// finds the run.
-#[tokio::test]
-async fn a_run_that_an_earlier_server_left_behind_an_update_cleans_up() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    workers(&app).await;
-    let run = start(&app, "left-behind").await;
-    let first = parent_turn(&app).await;
-    let scope = ok(&app, &first, "cancellation-scopes/open", json!({"sequence":1,"parent_scope_id":"root"})).await["scope_id"].clone();
-    let mut child = child_command(1);
-    child["queue"] = json!("children");
-    child["cancellation_policy"] = json!("wait_cancellation_completed");
-    child["cancellation_scope_id"] = scope.clone();
-    ok(&app, &first, "complete", json!({"commands":[child]})).await;
-    let child = turn(&app, "child-worker", "children").await;
-    send(&app, "left-behind", "update").await;
-    let (_, debug) = request(&app, "GET", "/api/workflows/left-behind/debug", Value::Null).await;
-    let update = debug["pending_workflow_tasks"][0]["task_id"].clone();
-    let wait = Wait { kind: "child", scope, request: cancel(&app, "left-behind").await };
-    assert!(!wait.deliver(&app, &parent_turn(&app).await).await, "the delivery waits");
-    ok(&app, &child, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
-    database.execute(sqlx::AssertSqlSafe(format!("DELETE FROM workflow_tasks WHERE workflow_run_id='{}' AND task_type='workflow' AND status='ready'",
-        run["run_id"].as_str().unwrap()))).await;
-    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET status='ready' WHERE id='{}'", update.as_str().unwrap()))).await;
-    assert_eq!(open_tasks(&database).await, 1);
-
-    assert!(cooperative_poll(&app, "workflow").await.is_null(), "no worker gets the update's task");
-    assert_eq!(open_tasks(&database).await, 0);
-    let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{report}");
-    assert_eq!(wait.finish(&app, "left-behind").await, CLEANED_UP);
-    runtime.close().await;
-    database.remove().await;
-}
-
-/// A run that nobody cancels: a turn that fails beside an update's open task is
-/// tried again, before the update. Each of the two runs once.
+/// A run that nobody cancels: a task that fails beside an update is tried
+/// again with the step's result and the update.
 #[tokio::test]
 async fn a_failed_turn_and_an_update_of_an_ordinary_run_each_run_once_in_order() {
     let database = TestDatabase::new().await;
@@ -456,26 +421,19 @@ async fn a_failed_turn_and_an_update_of_an_ordinary_run_each_run_once_in_order()
     let child = turn(&app, "child-worker", "children").await;
     send(&app, "ordinary", "update").await;
     ok(&app, &child, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
-    assert_eq!(open_tasks(&database).await, 2, "the parent's turn is ready beside the update's task");
 
     let failed = parent_turn(&app).await;
-    assert!(failed["workflow_update_id"].is_null(), "{failed}");
-    let answer = ok(&app, &failed, "fail", json!({"failure":{"type":"RuntimeException","message":"not now"}})).await;
-    assert!(answer["next_task_id"].is_string(), "the turn is tried again: {answer}");
-    assert_eq!(open_tasks(&database).await, 2);
+    assert!(applied_update(&failed).is_string(), "{failed}");
+    ok(&app, &failed, "fail", json!({"failure":{"type":"RuntimeException","message":"not now"}})).await;
+    // The child's end made a task of its own, and that one is the next try.
     let again = parent_turn(&app).await;
-    assert_eq!(again["task_id"], answer["next_task_id"], "the turn comes before the update: {again}");
-    ok(&app, &again, "complete", json!({"commands":[{"type":"start_timer","delay_seconds":3600}]})).await;
-
-    let update = parent_turn(&app).await;
-    assert!(update["workflow_update_id"].is_string(), "{update}");
-    ok(&app, &update, "complete", json!({"commands":[{"type":"complete_update","update_id":update["workflow_update_id"],"result":envelope(Payload::Null)}]})).await;
-    assert!(cooperative_poll(&app, "workflow").await.is_null(), "nothing runs twice");
+    assert_eq!(applied_update(&again), applied_update(&failed), "{again}");
+    ok(&app, &again, "complete", json!({"commands": answering(&again, json!([{"type":"start_timer","delay_seconds":3600}]))})).await;
     assert_eq!(open_tasks(&database).await, 0);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let steps = history.as_array().unwrap().iter().filter_map(|event| event["event_type"].as_str())
         .filter(|kind| matches!(*kind, "ChildRunCompleted" | "TimerScheduled" | "UpdateAccepted" | "UpdateApplied" | "UpdateCompleted")).collect::<Vec<_>>();
-    assert_eq!(steps, ["UpdateAccepted", "ChildRunCompleted", "TimerScheduled", "UpdateApplied", "UpdateCompleted"], "{history}");
+    assert_eq!(steps, ["UpdateAccepted", "ChildRunCompleted", "UpdateApplied", "UpdateCompleted", "TimerScheduled"], "{history}");
     runtime.close().await;
     database.remove().await;
 }

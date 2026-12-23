@@ -42,10 +42,9 @@ WHERE (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND 
     AND (t.status='ready' OR (t.status='leased' AND t.task_type='workflow' AND t._dw_lease_order<=rtrim(rtrim($4,'0'),'.')))
     AND (t.available_at IS NULL OR t._dw_available_order<=rtrim(rtrim($5,'0'),'.'))
     AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6)
-    AND (t.task_type<>'workflow' OR COALESCE(json_extract(t.payload,'$.resume_source_kind'),'')='workflow_update' OR NOT EXISTS (
+    AND (t.task_type<>'workflow' OR NOT EXISTS (
         SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' AND o.id<>t.id
-            AND rtrim(rtrim(CASE WHEN length(replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00',''))=19 THEN replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00','')||'.0' ELSE replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00','') END,'0'),'.')>rtrim(rtrim($7,'0'),'.')
-            AND COALESCE(json_extract(o.payload,'$.resume_source_kind'),'')<>'workflow_update'))
+            AND rtrim(rtrim(CASE WHEN length(replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00',''))=19 THEN replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00','')||'.0' ELSE replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00','') END,'0'),'.')>rtrim(rtrim($7,'0'),'.')))
 ORDER BY t.priority,t._dw_available_order,t.id LIMIT "#, $limit, "\n")
     };
 }
@@ -448,8 +447,6 @@ pub(super) trait Backend: Database {
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND payload->>'timer_id'=$2";
     /// The history sequence of a signal's `SignalReceived` event.
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND payload->>'signal_id'=$2 ORDER BY sequence LIMIT 1";
-    const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ConditionWaitOpened' AND payload->>'condition_wait_input_order'='durable_receipt_order' LIMIT 1";
-    const UNSUPPORTED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ConditionWaitOpened','ConditionWaitSatisfied') AND (($2=0 AND event_type='ConditionWaitOpened' AND payload->>'condition_wait_input_order'='durable_receipt_order') OR ($3=0 AND ((event_type='ConditionWaitOpened' AND payload->>'condition_wait_resolution_clock_policy'='task_start_v1') OR (event_type='ConditionWaitSatisfied' AND (payload->'condition_wait_resolution_clock') IS NOT NULL)))) LIMIT 1";
     /// .github#232: whether a run's history records an explicit group
     /// policy outside the three bound names (a worker's supported policies,
     /// padded with an impossible empty name). A member's opening carries its
@@ -467,7 +464,6 @@ pub(super) trait Backend: Database {
         "substr(c.payload,1,23)='dw-external-payload:v1:'"
     );
     const SELECTION_RESOLUTION_SQL: &str = "SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionResolved' AND payload->>'selection_group_id'=$2 ORDER BY sequence LIMIT 1";
-    const SELECTION_CANDIDATE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionCandidateReady' AND payload->>'selection_group_id'=$2 ORDER BY sequence LIMIT 1";
     // Frozen run command/task repair counters use each backend's actual width.
     const REPAIR_COUNTER_MAX: i64 = i32::MAX as i64;
     const ACTIVITY_OPEN_TASK_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status IN ('ready','leased') AND payload->>'activity_execution_id'=$2 ORDER BY id LIMIT 1";
@@ -705,7 +701,6 @@ WHERE (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND 
 ORDER BY t.available_order,t.id LIMIT 100
 "#;
     const SELECTION_RESOLUTION_SQL: &str = "SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionResolved' AND json_extract(payload,'$.selection_group_id')=$2 ORDER BY sequence LIMIT 1";
-    const SELECTION_CANDIDATE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionCandidateReady' AND json_extract(payload,'$.selection_group_id')=$2 ORDER BY sequence LIMIT 1";
     const STREAM_ITEM_REFERENCES: &str = concat!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE stream_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), ")");
     const STREAM_REFERENCES: &str = PLAIN_STREAM_REFERENCES;
     const RUN_STREAM_REFERENCES: &str = concat!(
@@ -735,8 +730,6 @@ ORDER BY t.available_order,t.id LIMIT 100
     const REPLAY_CENSUS_SQL: &str = replay_census_sql!(sqlite);
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND json_extract(payload,'$.timer_id')=$2";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND json_extract(payload,'$.signal_id')=$2 ORDER BY sequence LIMIT 1";
-    const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ConditionWaitOpened' AND json_extract(payload,'$.condition_wait_input_order')='durable_receipt_order' LIMIT 1";
-    const UNSUPPORTED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ConditionWaitOpened','ConditionWaitSatisfied') AND (($2=0 AND event_type='ConditionWaitOpened' AND json_extract(payload,'$.condition_wait_input_order')='durable_receipt_order') OR ($3=0 AND ((event_type='ConditionWaitOpened' AND json_extract(payload,'$.condition_wait_resolution_clock_policy')='task_start_v1') OR (event_type='ConditionWaitSatisfied' AND json_type(payload,'$.condition_wait_resolution_clock') IS NOT NULL)))) LIMIT 1";
     const UNSUPPORTED_GROUP_POLICY_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND json_extract(payload,'$.parallel_group_policy') IS NOT NULL AND json_extract(payload,'$.parallel_group_policy') NOT IN ($2,$3,$4) LIMIT 1";
     const RECORDED_GROUP_POLICIES: &str = "SELECT DISTINCT json_extract(payload,'$.parallel_group_policy') AS policy FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND json_extract(payload,'$.parallel_group_policy') IS NOT NULL";
     const PARALLEL_GROUP_HISTORY_SQL: &str = "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<$2 AND json_extract(payload,'$.parallel_group_path[0].parallel_group_id')=$3 ORDER BY sequence";
@@ -979,9 +972,9 @@ macro_rules! mysql_status_candidates {
             "AND (t.status='ready' OR (t.task_type='workflow' AND t.lease_expires_at<=", $lease_at, ")) ",
             "AND (t.available_at IS NULL OR t.available_at<=", $ready_at, ") ",
             "AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=", $build, ") ",
-            "AND (t.task_type<>'workflow' OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.resume_source_kind')),'')='workflow_update' OR NOT EXISTS (",
+            "AND (t.task_type<>'workflow' OR NOT EXISTS (",
             "SELECT 1 FROM workflow_tasks o FORCE INDEX (dw_workflow_tasks_run_fence) WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' AND o.id<>t.id ",
-            "AND o.lease_expires_at>", $fence_at, " AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(o.payload,'$.resume_source_kind')),'')<>'workflow_update')) ",
+            "AND o.lease_expires_at>", $fence_at, ")) ",
             "ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit, ")")
     };
 }
@@ -1126,7 +1119,6 @@ impl Backend for MySql {
     const MEMO_INHERIT_INSERT: &str = "INSERT INTO workflow_memos(workflow_run_id,workflow_instance_id,`key`,value,upserted_at_sequence,inherited_from_parent,created_at,updated_at,portable_value,portable_value_sequence) VALUES ($1,$2,$3,$4,1,true,$5,$6,$7,1)";
     const MEMO_READ: &str = "SELECT `key`,value,portable_value,portable_value_sequence,upserted_at_sequence FROM workflow_memos WHERE workflow_run_id=$1 ORDER BY `key`,id LIMIT 101";
     const SELECTION_RESOLUTION_SQL: &str = "SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=? AND event_type='SelectionResolved' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.selection_group_id'))=? ORDER BY sequence LIMIT 1";
-    const SELECTION_CANDIDATE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=? AND event_type='SelectionCandidateReady' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.selection_group_id'))=? ORDER BY sequence LIMIT 1";
     const BRIDGE_COMMAND: &str = "SELECT workflow_run_id,resolved_workflow_run_id FROM workflow_commands WHERE workflow_instance_id=? AND command_type=? AND status='accepted' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(context,'$.server.metadata.adapter'))=BINARY ? AND BINARY JSON_UNQUOTE(JSON_EXTRACT(context,'$.server.metadata.action'))=BINARY ? AND BINARY JSON_UNQUOTE(JSON_EXTRACT(context,'$.server.metadata.idempotency_key'))=BINARY ? AND BINARY JSON_UNQUOTE(JSON_EXTRACT(context,CONCAT('$.server.metadata.',?)))=BINARY ? AND (request_id IS NULL OR BINARY request_id=BINARY ?) ORDER BY accepted_at DESC,command_sequence DESC LIMIT 1";
     const REPAIR_COUNTER_MAX: i64 = u32::MAX as i64;
     const ACTIVITY_OPEN_TASK_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=? AND task_type='activity' AND status IN ('ready','leased') AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id'))=? ORDER BY id LIMIT 1";
@@ -1170,8 +1162,6 @@ impl Backend for MySql {
     const REPLAY_CENSUS_SQL: &str = replay_census_sql!(mysql);
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=? AND task_type='timer' AND status IN ('ready','leased') AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=BINARY ?";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=? AND event_type='SignalReceived' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.signal_id'))=? ORDER BY sequence LIMIT 1";
-    const ORDERED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND event_type='ConditionWaitOpened' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.condition_wait_input_order'))='durable_receipt_order' LIMIT 1";
-    const UNSUPPORTED_CONDITION_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND event_type IN ('ConditionWaitOpened','ConditionWaitSatisfied') AND ((?=0 AND event_type='ConditionWaitOpened' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.condition_wait_input_order'))='durable_receipt_order') OR (?=0 AND ((event_type='ConditionWaitOpened' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.condition_wait_resolution_clock_policy'))='task_start_v1') OR (event_type='ConditionWaitSatisfied' AND JSON_CONTAINS_PATH(payload,'one','$.condition_wait_resolution_clock')=1)))) LIMIT 1";
     const UNSUPPORTED_GROUP_POLICY_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.parallel_group_policy')) IS NOT NULL AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.parallel_group_policy')) NOT IN (?,?,?) LIMIT 1";
     const RECORDED_GROUP_POLICIES: &str = "SELECT DISTINCT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.parallel_group_policy')) AS policy FROM workflow_history_events WHERE workflow_run_id=? AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.parallel_group_policy')) IS NOT NULL";
     const PARALLEL_GROUP_HISTORY_SQL: &str = "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=? AND sequence<? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.parallel_group_path[0].parallel_group_id'))=? ORDER BY sequence";
@@ -1204,7 +1194,6 @@ impl Backend for MySql {
             || sql == Self::FAILURE_CAUSE_READER_SQL
             || sql == Self::SIGNAL_RECEIVED_SEQUENCE_SQL
             || sql == Self::SELECTION_RESOLUTION_SQL
-            || sql == Self::SELECTION_CANDIDATE_SQL
             || sql == Self::BRIDGE_COMMAND
             || sql == Self::ACTIVITY_OPEN_TASK_SQL
             || sql == Self::LOCAL_ACTIVITY_EXECUTIONS

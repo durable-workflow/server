@@ -190,6 +190,10 @@ pub(super) fn child_closure(event_type: &str) -> Option<(&'static str, &'static 
     })
 }
 
+/// The wait resolutions other writers recorded after a claim's history cut.
+/// The event types are `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
+pub(super) const RESOLUTION_AFTER_CUT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type IN ('ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','TimerFired','TimerCancelled','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,18 +223,6 @@ mod tests {
     #[test]
     fn statements_name_every_way_to_end() {
         assert_eq!(listed(RUN_CLOSURE_SQL), names(|event| matches!(event.ending(), Ending::Closes(_))));
-        assert_eq!(listed(crate::runtime::updates::RESOLUTION_AFTER_CUT_SQL), names(|event| resolves_call(event.name())));
-        // A lost wake follows an outcome the Server recorded by itself. A
-        // cancellation is recorded by the turn that delivers it, and a signal
-        // and a wait's timeout wake the run with a task of their own.
-        let own = names(|event| match event.ending() {
-            Ending::Ends(Step::Activity, end) => end != End::Cancelled,
-            Ending::Ends(Step::Timer | Step::Condition | Step::Selection, end) => end == End::Completed,
-            Ending::Ends(Step::Child, _) => true,
-            _ => event == HistoryEvent::UpdateApplied,
-        });
-        assert_eq!(listed(crate::runtime::lost_wakes::OUTCOMES), own);
-        let latest = own.into_iter().chain(["ActivityCancellationAcknowledged"]).collect();
-        assert_eq!(listed(crate::runtime::lost_wakes::LATEST_OUTCOME), latest);
+        assert_eq!(listed(RESOLUTION_AFTER_CUT_SQL), names(|event| resolves_call(event.name())));
     }
 }

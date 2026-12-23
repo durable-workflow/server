@@ -53,13 +53,15 @@ until the run closes or nothing changes.
 | --- | --- |
 | `liveness` | a waiting run always has a workflow task, activity, child, timer or scheduled retry that can wake it |
 | `signal-delivered` | an accepted signal that the bound contract declares has a task to deliver it, once the worker has drained |
+| `arrivals` | a task's history applies every message that arrived before it was handed out, in the order in which they arrived; see [which stay for a later one](contracts/workflow-messages.md) |
+| `message-once` | a signal or an update is applied once, and each update gets one answer, its own |
 | `update-closes` | every accepted update completes or fails; once the workflow has seen the run's cancellation, it closes with the run and needs no task |
 | `cleanup-runs` | a cancelled run whose worker takes every task never runs into the end of its cleanup time |
 | `admission` | an open, bound run accepts a signal or update that its contract declares |
 | `history-sequence`, `history-append-only` | history has no gaps and is never rewritten |
 | `one-terminal-event` | there is exactly one terminal event, and it comes last (see below for the only events allowed after it) |
 | `status-matches-history`, `expected-outcome` | the run's status agrees with its terminal event and with what the script decided |
-| `resume-context` | a leased task carries every resume field, and the source it names is something that woke it |
+| `resume-context` | a leased task carries every resume field, and the source it names is something that woke it. A task that applies messages names none |
 | `query-answers`, `query-clock` | a query returns what the worker answered, and the query task's `server_time` is the Server's simulated clock (Server #1989) |
 | `idempotent-retry` | repeating a request with the same identity returns the same outcome and adds no history. An accepted signal or update returns the same command. A refused signal's repeat is refused the same way with a new command, because only an accepted command reserves its key (Server #934) |
 | `turn-accepted` | the Server accepts a turn the script built from the task's own history |

@@ -1140,8 +1140,10 @@ async fn negotiated_claims_present_only_the_pending_resume_input() {
         json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{signal}");
     let signalled = claim("signal", 2).await;
-    assert_pending(&signalled, "SignalReceived", 3);
-    assert_eq!(signalled[inputs], json!([timer_reference]));
+    // The task has applied the signal already.
+    assert!(signalled.get(pending).is_none(), "{signalled}");
+    assert_eq!(signalled[inputs], json!([timer_reference,
+        {"history_sequence":applied(&signalled)[0]["sequence"],"turn_sequence":3}]));
     finish(signalled, json!([{
         "type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![])),
     }])).await;
@@ -1206,8 +1208,9 @@ async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numberin
     assert_eq!(status, StatusCode::OK, "{original_receipt}");
     let carried = &assert_granted(&original_receipt["workflow_poll"])["task"];
     assert_eq!(carried["run_id"], run["run_id"]);
-    assert_eq!(carried["workflow_update_id"], admitted["update_id"]);
+    assert_eq!(applied_update(&carried), admitted["update_id"]);
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    // The turn begins with the history that its task was handed out with.
     let cut = &history.as_array().unwrap().last().unwrap()["sequence"];
     assert_eq!(carried["workflow_task_turn"], json!({"turn_sequence":2,"history_start_sequence":cut,"history_end_sequence":null}));
     let retained = json!({"run_id":run["run_id"],"workflow_task_turn":carried["workflow_task_turn"]});
@@ -1216,7 +1219,9 @@ async fn carried_claims_take_the_next_turn_and_continue_as_new_restarts_numberin
         "SELECT CAST(turn_sequence AS TEXT),CAST(history_end_sequence AS TEXT) FROM dw_workflow_turns WHERE turn_sequence=1",
         "SELECT turn_sequence::text,history_end_sequence::text FROM dw_workflow_turns WHERE turn_sequence=1",
         "SELECT CAST(turn_sequence AS CHAR),CAST(history_end_sequence AS CHAR) FROM dw_workflow_turns WHERE turn_sequence=1").await;
-    assert_eq!(predecessor, [("1".into(), cut.to_string())]);
+    // The first turn ends before what the next one was handed out with.
+    let applied_at = history.as_array().unwrap().iter().find(|event| event["event_type"] == "UpdateApplied").unwrap()["sequence"].as_i64().unwrap();
+    assert_eq!(predecessor, [("1".into(), (applied_at - 1).to_string())]);
     let (status, replay) = request(&app, "POST", "/api/worker/workflow-tasks/poll", carrier).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(&replay["task"], carried);

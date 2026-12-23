@@ -13,12 +13,14 @@ pub(super) const POLL_HEADER: &str = "x-durable-workflow-observability-context";
 const SCHEMA: &str = "durable-workflow.trace-context";
 const LINKS_SCHEMA: &str = "durable-workflow.trace-links";
 const MAX_CONTEXT_BYTES: usize = 4096;
+const MAX_LINKS: usize = 32;
+const MAX_LINKS_BYTES: usize = 4096;
 
 pub(super) fn capability() -> Value {
     json!({"supported": true, "schema": SCHEMA, "version": 1,
         "max_context_bytes": MAX_CONTEXT_BYTES, "carrier_fields": ["traceparent"],
         "operations": ["start", "signal", "update", "cancel"], "claim_types": ["workflow", "activity"], "poll_header": POLL_HEADER,
-        "links_schema": LINKS_SCHEMA, "link_kinds": ["command"], "max_links": 1, "max_links_bytes": MAX_CONTEXT_BYTES,
+        "links_schema": LINKS_SCHEMA, "link_kinds": ["command"], "max_links": MAX_LINKS, "max_links_bytes": MAX_LINKS_BYTES,
         "poll_header_value": "1", "registration_token_required": true})
 }
 
@@ -108,27 +110,21 @@ pub(super) fn granting_incarnation_digest(
     fence?.owns_incarnation(registration).then(|| incarnation_digest(registration))
 }
 
-pub(super) fn command_link(lease: &WorkflowLease<'_>, namespace: &str, command: &str, parent: &str) -> Value {
-    json!({"schema": LINKS_SCHEMA, "version": 1, "task_id": lease.task_id, "run_id": lease.run_id,
-        "namespace": namespace, "links": [{"kind": "command", "command_id": command, "context": envelope(parent)}]})
+/// One link for each `(command, trace parent)`, as many as the advertised
+/// limits allow.
+pub(super) fn command_links(lease: &WorkflowLease<'_>, namespace: &str, commands: &[(String, String)]) -> Value {
+    let links = |commands: &[(String, String)]| json!({"schema": LINKS_SCHEMA, "version": 1, "task_id": lease.task_id, "run_id": lease.run_id,
+        "namespace": namespace, "links": commands.iter()
+            .map(|(command, parent)| json!({"kind": "command", "command_id": command, "context": envelope(parent)})).collect::<Vec<_>>()});
+    let mut commands = &commands[..commands.len().min(MAX_LINKS)];
+    while commands.len() > 1 && links(commands).to_string().len() > MAX_LINKS_BYTES {
+        commands = &commands[..commands.len() - 1];
+    }
+    links(commands)
 }
 
 pub(super) fn pending_cancellation_command(cancellation: &Value) -> Option<&str> {
     cancellation["request_id"].as_str().filter(|_| cancellation["delivered_at"].is_null())
-}
-
-macro_rules! grant_command_sql {
-    ($table:literal, $kind:literal, $status:literal) => {
-        concat!("UPDATE dw_command_trace_parents SET grant_task_id=$1,grant_attempt=$2,grant_incarnation_digest=$3 ",
-            "WHERE command_id=$4 AND EXISTS (SELECT 1 FROM ", $table, " i JOIN workflow_commands c ",
-            "ON c.id=i.workflow_command_id AND c.workflow_run_id=i.workflow_run_id ",
-            "AND c.workflow_instance_id=i.workflow_instance_id WHERE i.id=$5 AND i.workflow_run_id=$6 ",
-            "AND i.workflow_instance_id=$7 AND c.id=dw_command_trace_parents.command_id ",
-            "AND c.resolved_workflow_run_id=i.workflow_run_id ",
-            "AND i.resolved_workflow_run_id=i.workflow_run_id AND c.command_type='", $kind, "' ",
-            "AND c.status='accepted' AND c.accepted_at IS NOT NULL AND c.rejected_at IS NULL ",
-            "AND i.status='", $status, "' AND i.closed_at IS NULL)")
-    };
 }
 
 store_methods! {
@@ -138,57 +134,52 @@ store_methods! {
         Ok(())
     }
 
-    /// Save a grant for the retained command on this newly leased task.
-    pub(super) async fn grant_command_trace(
-        tx: &mut super::transaction::Transaction<'_, DB>, task_id: &str, attempt: i64,
-        run_id: &str, workflow_id: &str, payload: &Value, cancellation: Option<&Value>,
+    /// Grants this lease the links of its commands: of the signals and updates
+    /// that its task has applied, and of a cancellation that still waits for
+    /// its delivery.
+    pub(super) async fn grant_command_traces(
+        tx: &mut super::transaction::Transaction<'_, DB>, task_id: &str, attempt: i64, run_id: &str, cancellation: Option<&Value>,
     ) -> super::Result<()> {
         let Some(digest) = tx.trace_grant.clone() else { return Ok(()); };
-        // A pending cancellation takes priority when another command already
-        // supplied the task. The claim can carry one command link.
+        let mut commands = Vec::new();
         if let Some(command) = cancellation.and_then(pending_cancellation_command) {
-            let result = Self::query("UPDATE dw_command_trace_parents
-                SET grant_task_id=$1,grant_attempt=$2,grant_incarnation_digest=$3
-                WHERE command_id=$4 AND EXISTS (SELECT 1 FROM workflow_runs r JOIN workflow_commands c
-                    ON c.id=r.cancellation_request_command_id AND c.workflow_run_id=r.id
-                    AND c.workflow_instance_id=r.workflow_instance_id
-                    WHERE r.id=$5 AND r.workflow_instance_id=$6 AND r.cancellation_delivered_at IS NULL
-                      AND c.id=dw_command_trace_parents.command_id AND c.resolved_workflow_run_id=r.id
-                      AND c.command_type='request_cancellation' AND c.source='control_plane'
-                      AND c.status='accepted' AND c.accepted_at IS NOT NULL AND c.rejected_at IS NULL)")
-                .bind(task_id).bind(attempt).bind(&digest).bind(command).bind(run_id).bind(workflow_id)
-                .execute(&mut **tx).await?;
-            if DB::affected(result) != 0 {
-                return Ok(());
-            }
+            commands.push(command.to_owned());
         }
-        let (identity, grant) = match payload["resume_source_kind"].as_str() {
-            Some("workflow_signal") => ("workflow_signal_id", grant_command_sql!("workflow_signal_records", "signal", "received")),
-            Some("workflow_update") => ("workflow_update_id", grant_command_sql!("workflow_updates", "update", "accepted")),
-            _ => return Ok(()),
-        };
-        if let (Some(input), Some(command)) = (payload[identity].as_str(), payload["workflow_command_id"].as_str()) {
-            Self::query(grant).bind(task_id).bind(attempt).bind(digest).bind(command)
-                .bind(input).bind(run_id).bind(workflow_id).execute(&mut **tx).await?;
+        for event in Self::query("SELECT workflow_command_id FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_task_id=$2
+            AND event_type IN ('SignalApplied','UpdateApplied') ORDER BY sequence LIMIT 32")
+            .bind(run_id).bind(task_id).fetch_all(&mut **tx).await?
+        {
+            commands.extend(DB::optional_string(&event, "workflow_command_id")?);
+        }
+        for command in commands {
+            Self::query("UPDATE dw_command_trace_parents SET grant_task_id=$1,grant_attempt=$2,grant_incarnation_digest=$3 WHERE command_id=$4")
+                .bind(task_id).bind(attempt).bind(&digest).bind(command).execute(&mut **tx).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn trace_parent_for_command_lease(
-        &self, lease: &WorkflowLease<'_>, registration: &str, command: &str,
-    ) -> super::Result<Option<String>> {
-        let row = Self::query("SELECT p.trace_parent,t.lease_expires_at FROM dw_command_trace_parents p
-            JOIN workflow_tasks t ON t.id=p.grant_task_id AND t.attempt_count=p.grant_attempt
-            JOIN workflow_commands c ON c.id=p.command_id AND c.workflow_run_id=t.workflow_run_id
+    /// The granted commands with their trace parents, a cancellation first.
+    pub(super) async fn command_traces_for_lease(&self, lease: &WorkflowLease<'_>, registration: &str) -> super::Result<Vec<(String, String)>> {
+        let rows = Self::query("SELECT p.command_id,p.trace_parent,t.lease_expires_at FROM workflow_commands c
+            JOIN dw_command_trace_parents p ON p.command_id=c.id
+            JOIN workflow_tasks t ON t.id=p.grant_task_id AND t.attempt_count=p.grant_attempt AND t.workflow_run_id=c.workflow_run_id
             JOIN workflow_runs r ON r.id=t.workflow_run_id AND r.namespace=t.namespace
-            WHERE p.command_id=$1 AND p.grant_incarnation_digest=$2 AND t.namespace=$3 AND t.id=$4
-              AND r.id=$5 AND t.lease_owner=$6 AND t.attempt_count=$7 AND t.status='leased' AND t.task_type='workflow'
+            WHERE c.workflow_run_id=$1 AND p.grant_incarnation_digest=$2 AND t.namespace=$3 AND t.id=$4
+              AND t.lease_owner=$5 AND t.attempt_count=$6 AND t.status='leased' AND t.task_type='workflow'
               AND EXISTS (SELECT 1 FROM dw_worker_registration_incarnations w
-                WHERE w.namespace=t.namespace AND w.worker_id=t.lease_owner AND w.token=$8 AND w.status='active')")
-            .bind(command).bind(incarnation_digest(registration)).bind(self.namespace.as_ref())
-            .bind(lease.task_id).bind(lease.run_id).bind(lease.owner).bind(lease.attempt).bind(registration)
-            .fetch_optional(&self.pool).await?;
-        Self::live_trace_parent(row, lease)
+                WHERE w.namespace=t.namespace AND w.worker_id=t.lease_owner AND w.token=$7 AND w.status='active')
+            ORDER BY CASE WHEN c.command_type='request_cancellation' THEN 0 ELSE 1 END,c.command_sequence LIMIT 32")
+            .bind(lease.run_id).bind(incarnation_digest(registration)).bind(self.namespace.as_ref())
+            .bind(lease.task_id).bind(lease.owner).bind(lease.attempt).bind(registration)
+            .fetch_all(&self.pool).await?;
+        let mut commands = Vec::new();
+        for row in rows {
+            let command = DB::string(&row, "command_id")?;
+            if let Some(parent) = Self::live_trace_parent(Some(row), lease)? {
+                commands.push((command, parent));
+            }
+        }
+        Ok(commands)
     }
 
     pub(super) async fn trace_parent_for_lease(&self, lease: &WorkflowLease<'_>, registration: &str) -> super::Result<Option<String>> {

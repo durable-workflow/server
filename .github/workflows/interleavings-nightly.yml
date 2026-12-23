@@ -64,6 +64,10 @@ jobs:
             scale: 100
             scenarios: signal-handler,update,group-update,cancel-terminate,timer-signal,time-limit,time-limit-update
           - database: sqlite
+            part: conditions
+            scale: 100
+            scenarios: conditions-together,condition-race,older-condition
+          - database: sqlite
             part: repair
             scale: 100
             scenarios: repair-timer,repair-cancel,cancel-in-turn,time-limit-cancel
@@ -103,11 +107,16 @@ jobs:
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
             scale: 25
             scenarios: cancel-child-update,cancel-in-turn,update,time-limit-cancel
+          - database: postgres
+            part: conditions
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+            scale: 25
+            scenarios: conditions-together,condition-race,older-condition
           - database: mysql
             image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
             part: all
             scale: 5
-            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,cancel-terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,scope-policy,cancel-before-scope,cancel-child-update,time-limit,time-limit-update,time-limit-cancel,mixed
+            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,cancel-terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,scope-policy,cancel-before-scope,cancel-child-update,time-limit,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,mixed
     env:
       RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}-${{ matrix.part }}
       DATABASE: ${{ matrix.database }}

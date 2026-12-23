@@ -489,7 +489,7 @@ store_methods! {
                 // The carried claim just fenced this owner's registration.
                 tx.fresh_lease_owner = Some(owner.clone());
                 let (held, mut completed) = self.complete_or_checkpoint_in(workflow_task, completion, transition_codec,
-                    command_external, worker, polling, limits, None, None, Some(tx), Some(continuation.through), false, nested_carriers).await?;
+                    command_external, worker, polling, limits, None, Some(tx), Some(continuation.through), false, nested_carriers).await?;
                 tx = held.expect("nested completion retains its transition");
                 tx.fresh_lease_owner = None;
                 tx.remembered_events = None;

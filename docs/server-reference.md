@@ -812,19 +812,18 @@ While a run holds a cooperative cancellation request, a workflow task
 completion may carry only these commands: `schedule_activity`,
 `start_timer`, `record_local_activity`, `record_side_effect`,
 `record_version_marker`, `upsert_memo`, `upsert_search_attributes`,
-`signal_external_workflow`, `complete_workflow` and `fail_workflow`. They are
-accepted both before the cancellation is delivered and during cleanup, because
-a workflow can take such a step before the wait at which it sees the
-cancellation. Any other command is refused with
+`signal_external_workflow`, `resolve_condition_wait`, `complete_workflow` and
+`fail_workflow`. They are accepted both before the cancellation is delivered
+and during cleanup, because a workflow can take such a step before the wait at
+which it sees the cancellation. Any other command is refused with
 `422 cancellation_cleanup_command_not_available`, and nothing is recorded.
 If the cancellation was requested while the worker ran the task, the refusal
 also ends that claim: the answer is `409 task_not_leased` with the reason in
 `refused_reason`, and the task is offered again at once with the cancellation.
 The worker drops the task and reports no failure for it.
-An update's completion is answered with `409 update_queued_behind_wake`
-instead: the update goes back to the queue, and the workflow gets a turn to see
-the cancellation first. From that turn on, open updates are not delivered to
-workers any more and close with the run.
+`complete_update` and `fail_update` stay allowed: a task answers every update it
+applied, also beside a cancellation. An update that arrives after the workflow
+was given its cancellation isn't delivered any more and closes with the run.
 A workflow can also open a cancellation scope until the cancellation is
 delivered. The scope takes the run's request at once unless it is shielded,
 so the workflow sees the cancellation at the first wait inside the scope.
@@ -1904,10 +1903,16 @@ heartbeat and close carry it too; a session request without it is refused with
 workflow task with the token the activity request carried. An administrator
 can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
 no worker's token.
-This proof applies to every worker by default. Workers need the PHP SDK 3.49.0,
-the Python SDK 2.42.0 or the Rust SDK 5.11.1, or later. An older one is refused when it
-registers, with `409 worker_sdk_too_old` and the version it needs. Programs that only
+This proof applies to every worker by default.
+
+Workers need the Go SDK 1.27.0, the PHP SDK 3.70.0, the Python SDK 2.64.0, the
+Rust SDK 6.17.0 or the TypeScript SDK 0.7.0, or later. An older one is refused
+when it registers, with `409 worker_sdk_too_old` and the version it needs. One
+that registered before the Server was updated gets no more workflow tasks: its
+poll answers `409 worker_not_registered`, and a workflow task that it still
+holds goes to another worker. It can finish its activities. Programs that only
 start workflows or ask about them can use older versions.
+
 `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
 compatibility opt-down that requires the token only from declaring workers;
 non-declaring workers retain the cross-worker authorization exposure while it
@@ -1987,12 +1992,8 @@ in discovery and their registration receipt before accepting cooperative
 cancellation. A Go worker that also serves activities requires
 `activity_cancellation_acknowledgement` on both responses.
 Memo upserts and explicit typed search-attribute updates additionally require
-the matching registered worker capability. Durable condition-wait occurrence
-identity requires protocol `1.17`; older workers remain eligible for workflows
-whose replay history does not contain that identity.
-Native additionally advertises `condition_wait_idempotent_reopen` when opening
-an already-unresolved occurrence preserves its existing wait and deadline.
-See [idempotent condition-wait opens](contracts/condition-wait-occurrences.md).
+the matching registered worker capability. A worker ends each condition wait
+whose condition is true: see [condition waits](contracts/condition-waits.md).
 Native advertises `activity_workflow_continuation` for activity completions
 that also complete the run's resumed workflow task with worker-computed
 commands. Its top-level fields describe version 1 and keep `version: 1` for
@@ -2107,9 +2108,7 @@ Each committed input in `workflow_task_turn_inputs`, and the claim's
 `{"history_sequence": <event>, "turn_sequence": <turn>}`. The event at
 `history_sequence` is the outcome or application the turn applies:
 `ActivityCompleted`, `ActivityFailed`, `ActivityTimedOut`, `TimerFired`,
-`SignalApplied` (or `SignalReceived` as a pending input),
-`ConditionWaitSatisfied`, `ConditionWaitTimedOut`, `UpdateApplied` or
-`UpdateCompleted`. Plain child results, grouped outcomes and command outcomes
+`SignalApplied`, `ConditionWaitSatisfied`, `UpdateApplied` or `UpdateCompleted`. Plain child results, grouped outcomes and command outcomes
 are inputs only for workers that negotiate the capabilities below.
 
 Workers can also negotiate `command_outcome_turn_inputs` at protocol 1.24.
@@ -2203,29 +2202,24 @@ must echo both `workflow_task_attempt` and `lease_owner` on workflow-task
 non-terminal commands such as `schedule_activity`, `start_timer`,
 `start_child_workflow`, `cancel_selection_operation`, `complete_update`, and `fail_update`,
 plus terminal `complete_workflow`, `fail_workflow`, and `continue_as_new` commands. Workers
-use `complete_update` with `update_id` and an optional encoded `result`
-after applying an accepted update, or `fail_update` with `update_id`,
-`message`, and optional exception metadata when the update handler fails. Poll
+use `complete_update` with `update_id` and an optional encoded `result` to
+answer an update that the task's history applies, or `fail_update` with
+`update_id`, `message`, and optional exception metadata when its handler fails.
+[Signals and updates in workflow tasks](contracts/workflow-messages.md) describes
+how a task delivers them. Poll
 responses also expose stable resume
 context fields from the durable task payload: `workflow_wait_kind`,
 `open_wait_id`, `resume_source_kind`, `resume_source_id`,
-`workflow_update_id`, `workflow_signal_id`, `workflow_command_id`,
-`signal_name`, `signal_wait_id`, `activity_execution_id`,
+`workflow_command_id`, `activity_execution_id`,
 `activity_attempt_id`, `activity_type`,
 `child_call_id`, `child_workflow_run_id`, `workflow_sequence`,
 `workflow_event_type`, `timer_id`, `condition_wait_id`, `condition_key`, and
-`condition_definition_fingerprint`. Signal-backed tasks also expose
-`signal_arguments` as the same codec-tagged payload envelope used by workflow
-start and activity inputs. Fields that do not apply to the leased task are
+`condition_definition_fingerprint`. Fields that do not apply to the leased task are
 `null`; pure timer resumes set
 `workflow_wait_kind: "timer"`, `open_wait_id: "timer:{timer_id}"`, and
-`timer_id` so SDK workers can apply timer-fired history directly. Update-backed
-tasks set
-`workflow_wait_kind: "update"` and `workflow_update_id` so SDK workers can tie
-the task to the accepted update they are applying. Signal-backed tasks set
-`workflow_wait_kind: "signal"`, `workflow_signal_id`, `signal_name`, and
-`signal_wait_id` so SDK workers can tie the task to the accepted signal or
-timer-backed signal wait they are applying, while activity-backed resume tasks
+`timer_id` so SDK workers can apply timer-fired history directly. A task that a
+signal or an update woke sets none of them, because its history shows every
+message. Activity-backed resume tasks
 set `workflow_wait_kind: "activity"` and `activity_execution_id` so workers can
 apply completed or failed activity history without scanning the full event
 stream. Timer-backed condition resumes set `workflow_wait_kind: "condition"`,
@@ -2263,10 +2257,7 @@ group and timer, and timer and condition. A group is an `all()` group of
 children. Any other pair is refused with `422
 development_selection_shape_unqualified`. A worker that finds no list
 assumes the first six. A timer that loses to a child, a group or a
-condition can be cancelled with `cancel_selection_operation` as above. A
-timer that fires while a receipt-ordered condition member is still open is
-recorded as `SelectionCandidateReady`, as a child's close is, and the
-condition decides first.
+condition can be cancelled with `cancel_selection_operation` as above.
 
 Start-boundary command ordering is part of the worker replay contract. When a
 signal or update is accepted after the run is persisted but before the first
@@ -3772,7 +3763,6 @@ replace every Server process that uses it.
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |
 | `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](workflow-tasks.md#staged-patches). |
 | `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING` | `false` | Let tracked claims author grouped workflow-turn inputs. Requires `DW_WORKFLOW_TURN_ENROLLMENT`. Accepts `true`, `false`, `1` or `0`; other values, or the setting on without enrollment, refuse startup. |
-| `DW_ORDERED_CONDITION_WAIT_AUTHORING` | (unset) | `1` or `true` lets new workflow leases open timed waits with durable input ordering. Enable only after every Server that can process the database understands ordered waits. See [rolling out durable input ordering](workflow-tasks.md#ordered-waits). |
 | `DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` | `3` | Lost leases after which an open workflow task is flagged for attention in task diagnostics and the workflow list. A value that is not a positive integer uses the default. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
 | `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |

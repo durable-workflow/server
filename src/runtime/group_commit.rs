@@ -264,7 +264,7 @@ store_methods! {
             Turn::V2(turn) => Box::pin(self.run_v2_alone(turn, polling.config())),
             Turn::WorkflowTask(turn) => Box::pin(async move {
                 self.complete_or_checkpoint_in(&turn.task_id, turn.body, turn.transition_codec, Default::default(),
-                    turn.worker, polling.config(), turn.limits, None, None, None, None, false, Some(turn.carriers))
+                    turn.worker, polling.config(), turn.limits, None, None, None, false, Some(turn.carriers))
                     .await.map(|(_, answer)| answer)
             }),
             Turn::Activity(turn) => Box::pin(async move {
@@ -293,7 +293,7 @@ store_methods! {
             }),
             Turn::WorkflowTask(turn) => Box::pin(async move {
                 let (tx, answer) = self.complete_or_checkpoint_in(&turn.task_id, turn.body, turn.transition_codec,
-                    Default::default(), turn.worker, polling.config(), turn.limits, None, None, Some(tx), None, true,
+                    Default::default(), turn.worker, polling.config(), turn.limits, None, Some(tx), None, true,
                     Some(turn.carriers)).await?;
                 Ok((tx, Staged::WorkflowTask(answer)))
             }),

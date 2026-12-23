@@ -43,9 +43,7 @@ The [contracts](contracts/) explain single parts of it.
   [command declarations](worker-command-contracts.md),
   [leaving](worker-deregistration-contract.md)
 - **Waits:** [signals with a time limit](contracts/timed-signal-waits.md),
-  [conditions with a time limit](contracts/timed-condition-waits.md),
-  [repeated conditions](contracts/condition-wait-occurrences.md),
-  [the clock after a condition](contracts/condition-wait-resolution-clock.md),
+  [conditions](contracts/condition-waits.md),
   [late signals](contracts/signal-received-late-sequence.md),
   [parallel groups](contracts/parallel-all-groups.md)
 - **Activities:** [delivery](contracts/activity-delivery-admission.md),
