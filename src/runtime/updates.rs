@@ -928,6 +928,8 @@ where
                 .await?;
                 return Ok(UpdateAdmitted::Rejected { update_id, outcome });
             }
+            let accepted_at = now();
+            Box::pin(Self::settle_timers_before(tx, &run_id, accepted_at)).await?;
             // Published PHP admits an update whenever its run is active. It is
             // queued behind an earlier signal that is not applied yet
             // (`UpdateCommandGate::blockingSignal`).
@@ -946,7 +948,6 @@ where
             let message_sequence = DB::number(&instance, "last_message_sequence")?
                 .checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "message_sequence_exhausted"))?;
-            let accepted_at = now();
             Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,workflow_type,payload_codec,payload,command_sequence,message_sequence,accepted_at,context,request_id) VALUES ($1,$2,$3,$4,'update','control_plane','accepted',$5,'avro',$6,$7,$8,$9,$10,$11)")
                 .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(DB::string(&run, "workflow_type")?)
                 .bind(prepared.command()).bind(command_sequence).bind(message_sequence).bind(DB::bind_time(accepted_at))

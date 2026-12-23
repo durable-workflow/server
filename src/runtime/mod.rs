@@ -178,6 +178,7 @@ mod prometheus_metrics;
 mod queries;
 mod query_authority;
 mod query_contract;
+mod due_timeouts;
 mod lost_wakes;
 mod repair_candidates;
 mod repair_pass;

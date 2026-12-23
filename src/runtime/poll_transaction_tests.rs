@@ -482,6 +482,7 @@ store_methods! {
             "SELECT task_queue,build_id FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
         ];
         use super::worker_poll_fence::{FENCE_REGISTRATION, FENCE_ROW};
+        use super::poll_sweeps::Kind;
         self.register(json!({"worker_id":"reads-worker","task_queue":"reads","runtime":"php",
             "supported_workflow_types":["reads"],"supported_activity_types":["reads"]}),
             &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
@@ -491,7 +492,13 @@ store_methods! {
             ("workflow", json!({"worker_id":"reads-worker","task_queue":"reads","poll_request_id":"reads-empty","timeout_seconds":0})),
             ("activity", json!({"worker_id":"reads-worker","task_queue":"reads","timeout_seconds":0})),
         ] {
+            // When the periodic receipt sweep is due, an empty activity poll
+            // also takes the locked claim path, which reads once more. Keep the
+            // sweep out of the measured poll.
+            let held = std::time::Instant::now() + Duration::from_secs(3600);
+            let previous = self.poll_sweeps.swap_last_for_test(Kind::Receipts, Some(held));
             let (answer, reads) = super::sql_counts::measure(self.poll(body.clone(), kind, "1.20")).await;
+            self.poll_sweeps.swap_last_for_test(Kind::Receipts, previous);
             let answer = answer.unwrap();
             assert!(answer["task"].is_null(), "{kind}: {answer}");
             for narrow in NARROW {
