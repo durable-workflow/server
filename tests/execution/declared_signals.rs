@@ -177,16 +177,12 @@ async fn pre_registration_false_wakes_record_only_the_declared_handler() {
         let app = router(runtime.clone());
         let workflow = "started-before-registration";
         let run = start(&app, workflow).await;
-        let mut worker = declaring_worker("declaring");
-        worker["capabilities"] = json!(["condition_wait_resolution_clock"]);
+        let worker = declaring_worker("declaring");
         let (status, registered) = request(&app, "POST", "/api/worker/register", worker).await;
         assert_eq!(status, StatusCode::CREATED, "{registered}");
-        let reopen = json!([{"type":"open_condition_wait","condition_key":"ready",
-            "condition_wait_occurrence_id":"ready:0","condition_wait_resolution_clock_policy":"task_start_v1"}]);
         let first = poll(&app, "declaring", "workflow").await;
         assert_eq!(first["workflow_task_turn"].is_object(), tracked, "{first}");
-        assert!(first.get("condition_wait_input_order_authoring").is_none(), "{first}");
-        let (status, result) = finish_task(&app, &first, reopen.clone()).await;
+        let (status, result) = finish_task(&app, &first, json!([{"type":"open_condition_wait","condition_key":"ready"}])).await;
         assert_eq!(status, StatusCode::OK, "{result}");
         let initial = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         assert!(events(&initial, "WorkflowStarted")[0]["payload"]["declared_signals"].is_null(), "{initial}");
@@ -198,7 +194,7 @@ async fn pre_registration_false_wakes_record_only_the_declared_handler() {
             assert_eq!(task["signal_name"], name, "{task}");
             let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
             assert!(events(&before, "SignalApplied").is_empty(), "{before}");
-            let (status, result) = finish_task(&app, &task, reopen.clone()).await;
+            let (status, result) = finish_task(&app, &task, json!([])).await;
             assert_eq!(status, StatusCode::OK, "{result}");
             let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
             assert!(events(&history, "ConditionWaitSatisfied").is_empty(), "{history}");
@@ -242,15 +238,13 @@ async fn a_pre_registration_signal_settles_the_condition_with_one_tracked_input(
     let workflow = "settles-after-registration";
     let run = start(&app, workflow).await;
     let (workflow_id, run_id) = (&run["workflow_id"], &run["run_id"]);
-    let mut worker = declaring_worker("declaring");
-    worker["capabilities"] = json!(["condition_wait_resolution_clock"]);
+    let worker = declaring_worker("declaring");
     let (status, registered) = request(&app, "POST", "/api/worker/register", worker).await;
     assert_eq!(status, StatusCode::CREATED, "{registered}");
 
     let first = poll(&app, "declaring", "workflow").await;
     let (status, result) = finish_task(&app, &first, json!([
-        {"type":"open_condition_wait","condition_key":"ready","condition_wait_occurrence_id":"ready:0",
-            "condition_wait_resolution_clock_policy":"task_start_v1"},
+        {"type":"open_condition_wait","condition_key":"ready"},
     ])).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let history = run_history(&app, workflow_id, run_id).await;
@@ -261,9 +255,8 @@ async fn a_pre_registration_signal_settles_the_condition_with_one_tracked_input(
     signal(&app, workflow, "note").await;
     let wake = poll(&app, "declaring", "workflow").await;
     assert_eq!(wake["resume_source_kind"], "workflow_signal", "{wake}");
-    assert_eq!(&wake["condition_wait_resolution_clock_wait_id"], wait_id, "{wake}");
-    let mut body = completion(&wake, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}]));
-    body["condition_wait_resolution_clock_wait_id"] = wait_id.clone();
+    let body = completion(&wake, json!([{"type":"resolve_condition_wait","sequence":1},
+        {"type":"complete_workflow","result":envelope(Payload::Long(1))}]));
     let path = format!("/api/worker/workflow-tasks/{}/complete", wake["task_id"].as_str().unwrap());
     let (status, result) = request(&app, "POST", &path, body).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -274,9 +267,7 @@ async fn a_pre_registration_signal_settles_the_condition_with_one_tracked_input(
     let [satisfaction] = events(&history, "ConditionWaitSatisfied")[..] else { panic!("{history}") };
     assert_eq!(application["payload"]["signal_id"], wake["workflow_signal_id"], "{history}");
     assert_eq!(application["payload"]["workflow_command_id"], wake["workflow_command_id"], "{history}");
-    assert_eq!(satisfaction["payload"]["workflow_signal_id"], application["payload"]["signal_id"], "{history}");
     assert_eq!(&satisfaction["payload"]["condition_wait_id"], wait_id, "{history}");
-    assert_eq!(satisfaction["payload"]["condition_wait_resolution_clock"], wake["condition_wait_resolution_clock"]);
     assert_eq!(application["payload"]["task"]["id"], wake["task_id"], "{history}");
     assert_eq!(satisfaction["payload"]["task"]["id"], wake["task_id"], "{history}");
 

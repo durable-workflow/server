@@ -135,8 +135,8 @@ mod archive;
 mod auth_guard;
 pub mod backup_hold;
 mod command_payloads;
-mod condition_inputs;
-mod condition_resolution_clock;
+mod condition_waits;
+mod previous_release;
 mod completion_rules;
 mod constant_time;
 mod deployments;
@@ -237,8 +237,6 @@ mod mysql_candidate_tests;
 mod postgres_candidate_tests;
 #[cfg(test)]
 mod poll_transaction_tests;
-#[cfg(test)]
-mod signal_resume_task_tests;
 #[cfg(test)]
 mod transition_queue_tests;
 #[cfg(test)]

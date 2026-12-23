@@ -70,8 +70,7 @@ async fn signal(app: &Router, namespace: &str, run: &Value) {
 
 fn open(occurrence: &str) -> Value {
     json!([{"type":"open_condition_wait","condition_key":"ready 日本語",
-        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64)),
-        "condition_wait_occurrence_id":occurrence}])
+        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))}])
 }
 
 fn complete() -> Value {

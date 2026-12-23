@@ -60,7 +60,6 @@ services:
       DW_WATERLINE_ENV_NAME: ${DW_WATERLINE_ENV_NAME:-}
       DW_WATERLINE_ENV_COLOR: ${DW_WATERLINE_ENV_COLOR:-}
       DW_HTTP_ACCESS_LOG: ${DW_HTTP_ACCESS_LOG:-false}
-      DW_ORDERED_CONDITION_WAIT_AUTHORING: ${DW_ORDERED_CONDITION_WAIT_AUTHORING:-0}
     volumes:
       - server_storage:/app/storage
     depends_on:

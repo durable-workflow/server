@@ -84,12 +84,7 @@ needs worker protocol 1.20 and a claim from a worker that registered
   what the scope's cancellation does to it.
 - A scoped wait records `cancellation_scope_id` on `SignalWaitOpened` or
   `ConditionWaitOpened`, and its timeout records it on `TimerScheduled` and
-  on the timer task. Every opening of a condition wait occurrence names the
-  same scope (409 `condition_wait_occurrence_mismatch`), and an occurrence
-  its scope cancelled cannot be reopened (409
-  `condition_wait_occurrence_cancelled`). A scoped condition wait cannot use
-  the task-start resolution clock
-  (`invalid_condition_wait_resolution_clock_policy`).
+  on the timer task.
 - A recorded local activity
   (`record_local_activity`) cannot name one
   (`invalid_cancellation_scope_command`). A scope's shielded cleanup may

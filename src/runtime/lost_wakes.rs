@@ -30,11 +30,11 @@ const READY_TASKS: &str = "SELECT id,payload,available_at FROM workflow_tasks WH
 const WORKFLOW_TASKS: &str = "SELECT id,status,payload,leased_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' ORDER BY available_at,id";
 pub(super) const OUTCOMES: &str = "SELECT id,event_type,payload,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
     AND event_type IN ('TimerFired','ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCompleted','ChildRunFailed',\
-    'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied','UpdateApplied') ORDER BY sequence DESC LIMIT 200";
+    'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied') ORDER BY sequence DESC LIMIT 200";
 /// The latest of those, or of the stop receipts a held delivery waits for.
 pub(super) const LATEST_OUTCOME: &str = "SELECT recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 \
     AND event_type IN ('TimerFired','ActivityCompleted','ActivityFailed','ActivityTimedOut','ChildRunCompleted','ChildRunFailed',\
-    'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied','UpdateApplied','ActivityCancellationAcknowledged') \
+    'ChildRunCancelled','ChildRunTerminated','SelectionResolved','ConditionWaitSatisfied','ActivityCancellationAcknowledged') \
     ORDER BY sequence DESC LIMIT 1";
 /// Counts what can still wake the run.
 const PENDING_WORK: &str = "SELECT \
@@ -125,20 +125,6 @@ store_methods! {
         Ok(turns)
     }
 
-    /// The latest update applied since the workflow's last turn began, for a
-    /// condition that turn left open.
-    pub(super) async fn unevaluated_update(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<(String, &'static str)>> {
-        let applied = Self::query("SELECT id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='UpdateApplied' ORDER BY sequence DESC LIMIT 1")
-            .bind(run_id).fetch_optional(&mut **tx).await?;
-        let Some(applied) = applied else { return Ok(None) };
-        let turns = Self::turns(tx, run_id).await?;
-        let recorded = DB::optional_instant(&applied, "recorded_at")?;
-        Ok(match (turns.last, recorded) {
-            (Some((leased, _)), Some(recorded)) if turns.open.is_empty() && recorded >= leased => Some((DB::string(&applied, "id")?, "UpdateApplied")),
-            _ => None,
-        })
-    }
-
     /// Whether an outcome recorded since the workflow's last turn began
     /// should have started another one.
     async fn wake_lost(tx: &mut Transaction<'_, DB>, run_id: &str, since: DateTime<Utc>, last_turn: &str) -> Result<bool> {
@@ -149,20 +135,10 @@ store_methods! {
             let kind = DB::string(row, "event_type")?;
             let payload = DB::document_row(row, "payload")?;
             let own = DB::optional_string(row, "workflow_task_id")?.as_deref() == Some(last_turn);
-            // The embedded engine ran the workflow in the update's own task, so
-            // an imported run can have taken its turn there.
-            let recorded_by_task = DB::optional_string(row, "workflow_task_id")?.is_some();
             let lost = match kind.as_str() {
-                "UpdateApplied" => Self::waits(tx, run_id).await?.latest_open_condition().is_some()
-                    && !Self::condition_opened_after(tx, run_id, &DB::string(row, "id")?).await?,
-                // A turn that only confirmed its condition ends there. A worker
-                // that named the input knew the outcome, and a group that is
-                // still open waits for its other members.
-                "ConditionWaitSatisfied" if recorded_by_task => payload["input_receipt_sequence"].is_null()
-                    && Self::ends_history(tx, run_id, &DB::string(row, "id")?).await?
-                    && Self::all_groups_closed(tx, run_id, &payload).await?,
                 _ if own => false,
-                "SelectionResolved" | "ConditionWaitSatisfied" => true,
+                "SelectionResolved" => true,
+                "ConditionWaitSatisfied" => Self::all_groups_closed(tx, run_id, &payload).await?,
                 _ => {
                     let member = if kind.starts_with("Activity") { "activity" } else if kind.starts_with("Child") { "child" } else { "timer" };
                     let successful = matches!(kind.as_str(), "TimerFired" | "ActivityCompleted" | "ChildRunCompleted");
@@ -191,33 +167,6 @@ store_methods! {
             Some((since, last_turn)) => Self::wake_lost(tx, run_id, since, &last_turn).await,
             None => Ok(false),
         }
-    }
-
-    /// Whether the workflow opened a condition after the event, and so
-    /// evaluated it with what the event changed.
-    async fn condition_opened_after(tx: &mut Transaction<'_, DB>, run_id: &str, event_id: &str) -> Result<bool> {
-        let latest = Self::query("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ConditionWaitOpened' \
-            AND sequence>(SELECT sequence FROM workflow_history_events WHERE id=$2) ORDER BY sequence DESC LIMIT 1")
-            .bind(run_id).bind(event_id).fetch_optional(&mut **tx).await?;
-        Ok(latest.is_some())
-    }
-
-    /// Whether the workflow recorded no step after the event.
-    async fn ends_history(tx: &mut Transaction<'_, DB>, run_id: &str, event_id: &str) -> Result<bool> {
-        for row in Self::query("SELECT id,event_type FROM workflow_history_events WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 200")
-            .bind(run_id).fetch_all(&mut **tx).await?
-        {
-            if DB::string(&row, "id")? == event_id {
-                return Ok(true);
-            }
-            let kind = DB::string(&row, "event_type")?;
-            // The input that met the condition is applied, and its timeout
-            // cancelled, in the same turn.
-            if !kind.starts_with("Update") && !matches!(kind.as_str(), "MessageCursorAdvanced" | "SignalApplied" | "TimerCancelled" | "RepairRequested") {
-                return Ok(false);
-            }
-        }
-        Ok(false)
     }
 
     /// Creates the workflow task a waiting run lost, and returns its id. For

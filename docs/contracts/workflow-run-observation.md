@@ -96,12 +96,11 @@ wait families; their separate evidence is recorded in the port log.
 Ordinary condition waits use the existing authored `ConditionWaitOpened` identity
 and condition key. Unlike a direct signal wait, receipt of external input leaves
 the condition open. Its existing `ConditionWaitSatisfied` event resolves the
-matching wait when the worker applies that input. A subsequent occurrence has
-its own identity even when it uses the same condition key. Resolution and terminal
+matching wait when the worker names it. A later wait has its own identity even
+when it uses the same condition key. Resolution and terminal
 closure only update retained rows; they do not recreate a missing projection.
 This component covers the already admitted default and named-namespace commands.
-The [condition-timeout component](timed-condition-waits.md) additionally covers
-immediate/durable timers and retained fired waits. Direct signal timeouts have
+[Condition waits](condition-waits.md) describes their time limits and ends. Direct signal timeouts have
 their [separate component contract](timed-signal-waits.md). Cancellation scopes
 and installed-consumer acceptance remain separate gates.
 

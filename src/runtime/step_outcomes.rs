@@ -231,7 +231,7 @@ mod tests {
             Ending::Ends(Step::Activity, end) => end != End::Cancelled,
             Ending::Ends(Step::Timer | Step::Condition | Step::Selection, end) => end == End::Completed,
             Ending::Ends(Step::Child, _) => true,
-            _ => event == HistoryEvent::UpdateApplied,
+            _ => false,
         });
         assert_eq!(listed(crate::runtime::lost_wakes::OUTCOMES), own);
         let latest = own.into_iter().chain(["ActivityCancellationAcknowledged"]).collect();

@@ -455,8 +455,8 @@ mod selections;
 #[path = "execution/selection_pairs.rs"]
 mod selection_pairs;
 
-#[path = "execution/condition_occurrences.rs"]
-mod condition_occurrences;
+#[path = "execution/variadic_signals.rs"]
+mod variadic_signals;
 
 #[path = "execution/timed_signal_waits.rs"]
 mod timed_signal_waits;
@@ -464,8 +464,6 @@ mod timed_signal_waits;
 #[path = "execution/timed_condition_waits.rs"]
 mod timed_condition_waits;
 
-#[path = "execution/occurrence_deadlines.rs"]
-mod occurrence_deadlines;
 
 #[path = "execution/closed_wait_timeouts.rs"]
 mod closed_wait_timeouts;
@@ -609,8 +607,6 @@ mod signal_with_start;
 mod update_deadlocks;
 #[path = "execution/same_run_workflow_claims.rs"]
 mod same_run_workflow_claims;
-#[path = "execution/condition_update_signals.rs"]
-mod condition_update_signals;
 #[path = "execution/open_run_summaries.rs"]
 mod open_run_summaries;
 

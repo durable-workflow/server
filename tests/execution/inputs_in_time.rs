@@ -21,7 +21,6 @@ async fn waiting(app: &Router, workflow: &str, commands: Value) -> Value {
 
 fn occurrence(seconds: i64) -> Value {
     let mut wait = timed_wait(seconds);
-    wait["condition_wait_occurrence_id"] = json!("wait:0");
     wait
 }
 
@@ -244,7 +243,7 @@ async fn a_signal_in_time_wins_a_selection_against_a_timer() {
     let (database, runtime, app) = setup().await;
     let started = waiting(&app, "selected", selections::selection_pair(1, "mixed", [
         (json!({"type":"start_timer","delay_seconds":2}), "limit", "timer"),
-        (json!({"type":"open_condition_wait","condition_key":"approved","condition_wait_occurrence_id":"wait:0"}), "approval", "condition"),
+        (json!({"type":"open_condition_wait","condition_key":"approved"}), "approval", "condition"),
     ])).await;
     send_message(&app, "selected", "signal").await;
     past_the_limit().await;

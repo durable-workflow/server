@@ -65,8 +65,6 @@ pub(super) fn capabilities() -> Value {
         "child_workflow_timeouts",
         "child_workflow_start_turn",
         super::children::CAPABILITY_EXPLICIT_ID,
-        "condition_wait_idempotent_reopen",
-        "condition_wait_occurrence_deadline",
         "update_outcome_reads",
         "parent_close_policy",
         "non_retryable_failures",
@@ -134,15 +132,15 @@ pub(super) fn discovery() -> Value {
 
 /// The versions whose workers can run tasks here: the source of both
 /// `supported_sdk_versions` and `client_compatibility.clients`, so the two
-/// never disagree (server#1005). The lower bounds of PHP, Python and Rust are
-/// the ones registration enforces (`worker_admission::LEASE_PROOF_SDKS`).
+/// never disagree (server#1005). The lower bounds are the ones registration
+/// enforces (`worker_admission::MINIMUM_SDKS`).
 /// Programs without a worker may use older versions.
 const CLIENT_RANGES: [(&str, &str, &str); 6] = [
-    ("go", "sdk-go", ">=1.0.0,<2.0.0"),
-    ("php", "sdk-php", ">=3.49.0,<4.0.0"),
-    ("python", "sdk-python", ">=2.42.0,<3.0.0"),
-    ("rust", "sdk-rust", ">=5.11.1,<7.0.0"),
-    ("typescript", "sdk-typescript", ">=0.1.1,<1.0.0"),
+    ("go", "sdk-go", ">=1.26.0,<2.0.0"),
+    ("php", "sdk-php", ">=3.70.0,<4.0.0"),
+    ("python", "sdk-python", ">=2.63.0,<3.0.0"),
+    ("rust", "sdk-rust", ">=6.17.0,<7.0.0"),
+    ("typescript", "sdk-typescript", ">=0.7.0,<1.0.0"),
     ("cli", "cli", ">=2.0.0,<3.0.0"),
 ];
 
@@ -217,7 +215,7 @@ mod tests {
             "waterline_v1_projection", "embedded_v2_import"] {
             assert!(caps.get(name).is_some(), "{name}");
         }
-        assert_eq!(caps.as_object().unwrap().len(), 52);
+        assert_eq!(caps.as_object().unwrap().len(), 50);
         assert_eq!(caps[super::super::cancellation_scopes::CAPABILITY], json!(true));
         assert_eq!(caps[super::super::workflow_streams::DIRECTIVES_CAPABILITY], json!(true));
         // Server #1746: authored Nexus calls; the caller-history route also
@@ -262,13 +260,13 @@ mod tests {
         for (key, client) in [("go", "sdk-go"), ("php", "sdk-php"), ("python", "sdk-python"), ("rust", "sdk-rust"), ("typescript", "sdk-typescript"), ("cli", "cli")] {
             assert_eq!(compatibility["clients"][client]["supported_versions"], ranges[key], "{client}");
         }
-        for (runtime, _, minimum) in super::super::worker_admission::LEASE_PROOF_SDKS {
+        for (runtime, _, minimum) in super::super::worker_admission::MINIMUM_SDKS {
             assert!(ranges[runtime].as_str().unwrap().starts_with(&format!(">={minimum},")), "{runtime}");
         }
         assert_eq!(ranges.as_object().unwrap().len(), 6);
         assert_eq!(compatibility["clients"].as_object().unwrap().len(), 6);
-        assert_eq!(ranges, json!({"go": ">=1.0.0,<2.0.0", "php": ">=3.49.0,<4.0.0", "python": ">=2.42.0,<3.0.0",
-            "rust": ">=5.11.1,<7.0.0", "typescript": ">=0.1.1,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
+        assert_eq!(ranges, json!({"go": ">=1.26.0,<2.0.0", "php": ">=3.70.0,<4.0.0", "python": ">=2.63.0,<3.0.0",
+            "rust": ">=6.17.0,<7.0.0", "typescript": ">=0.7.0,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
     }
 
     #[test]

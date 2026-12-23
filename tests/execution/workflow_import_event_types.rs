@@ -225,52 +225,6 @@ async fn a_scope_cancellation_requested_before_the_move_is_delivered_after_it() 
     close([target_runtime, source_runtime], [target_db, source_db]).await;
 }
 
-#[tokio::test]
-async fn a_selection_candidate_recorded_before_the_move_wins_after_it() {
-    let source_db = TestDatabase::new().await;
-    let source_runtime = source_db.open().await.unwrap().with_ordered_condition_wait_authoring(true)
-        .with_workflow_turn_negotiation();
-    let source = router(source_runtime.clone());
-    let capabilities = json!(["condition_wait_input_order"]);
-    reader(&source, "selector", json!(["echo", "selection-child"]), capabilities.clone()).await;
-    let run = start_on(&source, "selecting-mover").await;
-    let parent = claim(&source, "selector").await;
-    let condition = json!({"type":"open_condition_wait","condition_wait_occurrence_id":"approval:0",
-        "condition_key":"approval","condition_definition_fingerprint":"approval-v1","timeout_seconds":240,
-        "deadline_policy":"occurrence","condition_wait_timeout_budget_seconds":240,
-        "condition_wait_input_order":"durable_receipt_order"});
-    let child = child_and_signal_selection()[0].clone();
-    finish(&source, &parent, selection_pair(1, "mixed", [(child, "child", "child"), (condition, "approval", "condition")])).await;
-    let child = claim(&source, "selector").await;
-    assert_ne!(child["run_id"], run["run_id"], "{child}");
-    finish(&source, &child, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
-
-    // The child's result is the selection's candidate; the parent decides
-    // after the move.
-    let bundle = exported(&source, &run).await;
-    let candidate = bundle_events(&bundle, &["SelectionCandidateReady"]);
-    assert_eq!(candidate.len(), 1, "{bundle}");
-    assert!(bundle_events(&bundle, &["SelectionResolved"]).is_empty());
-    let (target_db, target_runtime, target) = moved(&bundle).await;
-    reader(&target, "selector", json!(["echo", "selection-child"]), capabilities).await;
-    let resumed = claim(&target, "selector").await;
-    assert_eq!(resumed["run_id"], run["run_id"], "{resumed}");
-    assert_eq!(task_events(&resumed, &["SelectionCandidateReady"]), candidate);
-    let opened = &task_events(&resumed, &["ConditionWaitOpened"])[0].1;
-    finish(&target, &resumed, json!([{"type":"resolve_condition_wait","condition_wait_id":opened["condition_wait_id"],
-        "satisfied":false,"competing_resolution_event_id":candidate[0].1["resolution_event_id"]}])).await;
-    let history = run_history(&target, &run["workflow_id"], &run["run_id"]).await;
-    let winner = history.as_array().unwrap().iter().find(|event| event["event_type"] == "SelectionResolved")
-        .unwrap_or_else(|| panic!("{history}"));
-    assert_eq!(winner["payload"]["operation_identity"], child["run_id"]);
-    assert_eq!(winner["payload"]["resolution_event_id"], candidate[0].1["resolution_event_id"]);
-    let next = claim(&target, "selector").await;
-    assert_eq!(next["run_id"], run["run_id"], "{next}");
-    finish(&target, &next, complete()).await;
-    assert_eq!(status_of(&target, &run).await, "completed");
-    close([target_runtime, source_runtime], [target_db, source_db]).await;
-}
-
 /// An embedded application's live run whose external signal request has no
 /// outcome yet: native would never deliver it, so the import waits for the
 /// outcome. A run still open after the outcome is refused too, until one is

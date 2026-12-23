@@ -316,8 +316,7 @@ async fn run_observation_updates_take_precedence_over_condition_and_restore_orig
         &app,
         &task,
         json!([{"type":"open_condition_wait","condition_key":"ready 日本語",
-        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64)),
-        "condition_wait_occurrence_id":"original-condition"}]),
+        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))}]),
     )
     .await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);

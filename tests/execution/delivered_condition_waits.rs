@@ -1,11 +1,11 @@
 //! Server #2053: a run's cancellation delivered at a condition wait closes
 //! the wait. A signal that arrives before or after the delivery is applied
-//! without it: no confirmation is asked for and no satisfaction is recorded.
+//! without it, and no satisfaction is recorded.
 use super::*;
 
 async fn worker(app: &Router, declared: bool) {
     let mut registration = json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"rust","supported_workflow_types":["echo"],
-        "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation","condition_wait_resolution_clock"]});
+        "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation"]});
     if declared {
         registration["workflow_command_contracts"] = json!({"echo":{"signals":["payload"],
             "signal_contracts":[{"name":"payload","parameters":[]}]}});
@@ -93,18 +93,15 @@ async fn a_signal_around_a_delivery_at_a_condition_wait_is_applied_without_the_w
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    for case in 0..16 {
+    for case in 0..8 {
         // Undeclared first: a worker that registers again without contracts
         // keeps the ones it had.
-        let [marked, timed, signal_first, declared] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+        let [timed, signal_first, declared] = [1, 2, 4].map(|bit| case & bit != 0);
         let workflow = format!("delivered-{case}");
         worker(&app, declared).await;
         let run = start(&app, &workflow).await["run_id"].clone();
         let mut open = json!({"type":"open_condition_wait","condition_key":"ready",
-            "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64)),"condition_wait_occurrence_id":"wait:0"});
-        if marked {
-            open["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
-        }
+            "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))});
         if timed {
             open["timeout_seconds"] = json!(600);
         }
@@ -135,25 +132,3 @@ async fn a_signal_around_a_delivery_at_a_condition_wait_is_applied_without_the_w
     database.remove().await;
 }
 
-// The worker still settles the wait itself when no cancellation was
-// delivered at it, also while the run is being cancelled.
-#[tokio::test]
-async fn a_marked_wait_without_a_delivery_still_needs_its_confirmation() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    worker(&app, true).await;
-    let run = start(&app, "undelivered").await["run_id"].clone();
-    let opened = finish_task(&app, &claim(&app, &run).await, json!([{"type":"open_condition_wait","condition_key":"ready",
-        "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64)),"condition_wait_occurrence_id":"wait:0",
-        "condition_wait_resolution_clock_policy":"task_start_v1"}])).await;
-    assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
-    signal(&app, "undelivered").await;
-    cancel(&app, "undelivered").await;
-    let task = claim(&app, &run).await;
-    let refused = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":5}])).await;
-    assert_eq!((refused.0, &refused.1["reason"]),
-        (StatusCode::CONFLICT, &json!("condition_wait_resolution_clock_confirmation_required")), "{}", refused.1);
-    runtime.close().await;
-    database.remove().await;
-}

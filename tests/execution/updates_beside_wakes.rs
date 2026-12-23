@@ -162,74 +162,35 @@ async fn a_group_continues_when_an_update_waits_as_its_last_member_finishes() {
     database.remove().await;
 }
 
-fn condition(clocked: bool) -> Value {
-    let mut open = json!({"type":"open_condition_wait","condition_key":"ready",
-        "condition_definition_fingerprint":format!("sha256:{}", "b".repeat(64)),"condition_wait_occurrence_id":"python:condition-wait:0"});
-    if clocked {
-        open["condition_wait_resolution_clock_policy"] = json!("task_start_v1");
-    }
-    open
+fn condition() -> Value {
+    json!({"type":"open_condition_wait","condition_key":"ready"})
 }
 
-async fn condition_worker(app: &Router, clocked: bool) {
-    let mut capabilities = vec!["cooperative_cancellation", "workflow_updates"];
-    if clocked {
-        capabilities.extend(["condition_wait_input_order", "condition_wait_resolution_clock"]);
-    }
+async fn condition_worker(app: &Router) {
     let mut declared = contracts(json!(["go"]));
     declared["echo"]["signal_contracts"] = json!([{"name":"go","parameters":[]}]);
     let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({"worker_id":"cleanup-worker","task_queue":"test",
-        "runtime":"python","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":capabilities,
-        "workflow_command_contracts":declared}), PROTOCOL).await;
+        "runtime":"python","supported_workflow_types":["echo"],"supported_activity_types":[],
+        "capabilities":["cooperative_cancellation", "workflow_updates"],"workflow_command_contracts":declared}), PROTOCOL).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
-/// The first update can make the condition true. The second one's handler
-/// fails, and the workflow still has to look at the condition.
-#[tokio::test]
-async fn a_condition_is_evaluated_after_an_update_when_the_next_update_fails() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    condition_worker(&app, false).await;
-    start(&app, "two-updates").await;
-    let first = cooperative_poll(&app, "workflow").await;
-    call(&app, &first, "complete", json!({"commands":[condition(false)]})).await;
-    let updates = [send_update(&app, "two-updates").await, send_update(&app, "two-updates").await];
-    let mut settled = 0;
-    let evaluation = loop {
-        let task = cooperative_poll(&app, "workflow").await;
-        if !task["workflow_update_id"].is_string() {
-            break task;
-        }
-        assert_eq!(task["workflow_update_id"], updates[settled], "{task}");
-        call(&app, &task, "complete", json!({"commands":settle_update(&updates[settled], settled == 1)})).await;
-        settled += 1;
-    };
-    assert_eq!(settled, 2);
-    assert_eq!(evaluation["resume_source_kind"], "condition_input", "{evaluation}");
-    runtime.close().await;
-    database.remove().await;
-}
-
-/// A worker confirms that the condition holds and records nothing else. The
-/// replay after that confirmation isn't the update's task.
+/// A worker names its true condition and does nothing else. The workflow gets
+/// a task to go on with, which isn't the update's.
 #[tokio::test]
 async fn a_confirmed_condition_continues_when_an_update_is_next() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    condition_worker(&app, true).await;
+    condition_worker(&app).await;
     start(&app, "confirmed").await;
     let first = cooperative_poll(&app, "workflow").await;
-    call(&app, &first, "complete", json!({"commands":[condition(true)]})).await;
+    call(&app, &first, "complete", json!({"commands":[condition()]})).await;
     let (status, body) = request(&app, "POST", "/api/workflows/confirmed/signal/go", json!([])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let signalled = cooperative_poll(&app, "workflow").await;
-    let wait = signalled["condition_wait_resolution_clock_wait_id"].clone();
-    assert!(wait.is_string(), "{signalled}");
     let update = send_update(&app, "confirmed").await;
-    call(&app, &signalled, "complete", json!({"commands":[],"condition_wait_resolution_clock_wait_id":wait})).await;
+    call(&app, &signalled, "complete", json!({"commands":[{"type":"resolve_condition_wait","sequence":1}]})).await;
     let mut updated = false;
     let replay = loop {
         let task = cooperative_poll(&app, "workflow").await;
@@ -348,39 +309,24 @@ async fn a_run_that_lost_its_wake_up_continues_after_an_upgrade_a_pass_or_a_repa
 }
 
 #[tokio::test]
-async fn a_condition_that_lost_its_evaluation_or_replay_is_found_by_a_pass() {
+async fn a_condition_that_lost_its_replay_is_found_by_a_pass() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    for clocked in [false, true] {
-        condition_worker(&app, clocked).await;
-        let workflow = format!("lost-{clocked}");
-        let run = start(&app, &workflow).await;
-        let first = cooperative_poll(&app, "workflow").await;
-        call(&app, &first, "complete", json!({"commands":[condition(clocked)]})).await;
-        if clocked {
-            let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/go"), json!([])).await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-            let signalled = cooperative_poll(&app, "workflow").await;
-            let wait = signalled["condition_wait_resolution_clock_wait_id"].clone();
-            let update = send_update(&app, &workflow).await;
-            call(&app, &signalled, "complete", json!({"commands":[],"condition_wait_resolution_clock_wait_id":wait})).await;
-            stop(&database, &app, &run, &[(update, false)]).await;
-        } else {
-            let updates = [(send_update(&app, &workflow).await, false), (send_update(&app, &workflow).await, true)];
-            stop(&database, &app, &run, &updates).await;
-        }
-        let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
-        assert_eq!((status, &report["repaired_missing_tasks"]), (StatusCode::OK, &json!(1)), "{clocked}: {report}");
-        let evaluation = cooperative_poll(&app, "workflow").await;
-        assert_eq!(evaluation["run_id"], run["run_id"], "{clocked}: {evaluation}");
-        if !clocked {
-            // Still false: the workflow waits again, and no pass wakes it twice.
-            call(&app, &evaluation, "complete", json!({"commands":[condition(false)]})).await;
-            let (_, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
-            assert_eq!(report["repaired_missing_tasks"], 0, "{report}");
-        }
-    }
+    condition_worker(&app).await;
+    let run = start(&app, "lost").await;
+    let first = cooperative_poll(&app, "workflow").await;
+    call(&app, &first, "complete", json!({"commands":[condition()]})).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/lost/signal/go", json!([])).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let signalled = cooperative_poll(&app, "workflow").await;
+    let update = send_update(&app, "lost").await;
+    call(&app, &signalled, "complete", json!({"commands":[{"type":"resolve_condition_wait","sequence":1}]})).await;
+    stop(&database, &app, &run, &[(update, false)]).await;
+    let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+    assert_eq!((status, &report["repaired_missing_tasks"]), (StatusCode::OK, &json!(1)), "{report}");
+    let replay = cooperative_poll(&app, "workflow").await;
+    assert_eq!(replay["run_id"], run["run_id"], "{replay}");
     runtime.close().await;
     database.remove().await;
 }
@@ -392,30 +338,22 @@ async fn an_update_whose_task_also_ran_the_workflow_leaves_no_wake_up_to_find() 
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    condition_worker(&app, false).await;
-    // The update leads to the next condition, or meets the one it waits for.
+    condition_worker(&app).await;
+    // The update leaves the condition false, or meets it.
     for met in [false, true] {
         let workflow = format!("imported-{met}");
         let run = start(&app, &workflow).await;
         let first = cooperative_poll(&app, "workflow").await;
-        call(&app, &first, "complete", json!({"commands":[condition(false)]})).await;
+        call(&app, &first, "complete", json!({"commands":[condition()]})).await;
         let update = send_update(&app, &workflow).await;
         let handler = cooperative_poll(&app, "workflow").await;
         assert_eq!(handler["workflow_update_id"], update, "{handler}");
-        call(&app, &handler, "complete", json!({"commands":settle_update(&update, false)})).await;
-        let mut turn = cooperative_poll(&app, "workflow").await;
+        let mut commands = settle_update(&update, false);
         if met {
-            call(&app, &turn, "complete", json!({"commands":[condition(false)]})).await;
-            let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/go"), json!([])).await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-            turn = cooperative_poll(&app, "workflow").await;
-            call(&app, &turn, "complete", json!({"commands":[{"type":"start_timer","delay_seconds":3600}]})).await;
-        } else {
-            let mut next = condition(false);
-            next["condition_key"] = json!("next");
-            next["condition_wait_occurrence_id"] = json!("python:condition-wait:1");
-            call(&app, &turn, "complete", json!({"commands":[next]})).await;
+            commands.as_array_mut().unwrap().extend([json!({"type":"resolve_condition_wait","sequence":1}),
+                json!({"type":"start_timer","delay_seconds":3600})]);
         }
+        call(&app, &handler, "complete", json!({"commands":commands})).await;
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         assert_eq!(count(&history, "ConditionWaitSatisfied"), usize::from(met), "{history}");
         // Every turn since the update becomes an update's task, as in an export.
@@ -576,7 +514,7 @@ async fn an_update_that_waits_behind_a_signals_task_needs_no_repair() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    condition_worker(&app, false).await;
+    condition_worker(&app).await;
     start(&app, "behind").await;
     let first = cooperative_poll(&app, "workflow").await;
     let (status, body) = request(&app, "POST", "/api/workflows/behind/signal/go", json!([])).await;

@@ -1247,9 +1247,6 @@ where
                 "workflow_turn_timer_outcome_mismatch",
             ));
         };
-        if super::condition_inputs::uses_condition_input_order(&DB::document_row(event, "payload")?) {
-            return Ok(None);
-        }
         Ok(Some(ResumeOutcome {
             event_id: DB::string(event, "id")?,
             event_type: "TimerFired",

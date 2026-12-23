@@ -278,8 +278,7 @@ async fn worker_terminal(failed: bool) {
         &initial,
         json!([{"type":"start_timer","delay_seconds":10},
         {"type":"open_condition_wait","condition_key":"finish",
-        "condition_definition_fingerprint":format!("sha256:{}","a".repeat(64)),
-        "condition_wait_occurrence_id":"terminal-condition"}]),
+        "condition_definition_fingerprint":format!("sha256:{}","a".repeat(64))}]),
     )
     .await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);

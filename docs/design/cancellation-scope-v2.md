@@ -55,11 +55,7 @@ the rules for the other members:
 | An undelivered preparation reserves the command's position | 409 `operation_cancellation_delivery_reserved` |
 
 A refusal records nothing. Waits still close a turn, so they still cannot be
-part of a scope prefix checkpoint. Two existing condition-wait features stay
-limited to unscoped waits, because their resolution path does not check a
-scope: the task-start resolution clock policy
-(`invalid_condition_wait_resolution_clock_policy`) and update settlement of a
-condition wait.
+part of a scope prefix checkpoint, unless the prefix also ends one.
 
 ## History
 
@@ -67,16 +63,6 @@ condition wait.
 `cancellation_scope_id`. A timed wait's timeout `TimerScheduled` and its timer
 task carry it too, including a zero timeout that fires in the same
 completion. An untimed wait has no timer.
-
-**Condition occurrences.** Each opening of an occurrence is its own wait, with
-its own id and sequence. Two rules keep an occurrence from crossing scopes:
-
-- Every opening of one `condition_wait_occurrence_id` names the same scope.
-  A reopen that names another scope is refused with 409
-  `condition_wait_occurrence_mismatch`.
-- An occurrence whose wait a scope cancelled is closed. A reopen of it is
-  refused with 409 `condition_wait_occurrence_cancelled`. After a
-  cancellation, workflow code that waits again starts a new occurrence.
 
 **Preparation.** `wait_members` lists each `SignalWaitOpened` and
 `ConditionWaitOpened` of the scope itself, in history order, including waits
@@ -323,14 +309,6 @@ Two rules carry over from the existing pairs:
   last sequence (a group member makes the selection longer than two). A
   losing child or condition wait is not cancelled by this command, as
   before.
-- **Receipt-ordered conditions.** When a condition member uses
-  `condition_wait_input_order: durable_receipt_order`, a racing child's
-  close is only a `SelectionCandidateReady`: the condition decides first,
-  over the inputs received before the close. A racing timer's fire is
-  treated the same way. The worker then resolves the condition as satisfied
-  (the condition wins) or not, naming the timer's `TimerFired` as the
-  competing resolution (the timer wins). Without this, a signal received
-  just before the timer could lose to it.
 
 The other shapes stay refused for now: activity with child, signal or
 condition; timer with signal or timer; two children; more than two
@@ -471,8 +449,7 @@ Execution tests on SQLite, and on PostgreSQL and MySQL:
 
 - `selection_pairs`: the capability list and refusals of other pairs; a
   timer beating a child that keeps running; a child and a group beating a
-  timer, then cancelling it; a timer beating a condition; a timer racing a
-  receipt-ordered condition, both outcomes; and a scoped child racing a
+  timer, then cancelling it; a timer beating a condition; and a scoped child racing a
   scoped timer, delivered at the selection handle.
 - `scope_execution`: an abandoned scoped activity left running, its
   receipt, a repeated delivery, its heartbeat and its later result; the

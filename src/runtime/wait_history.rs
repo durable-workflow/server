@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::{HashMap, HashSet};
 
-const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationDelivered') ORDER BY sequence";
+const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionResolved','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationDelivered') ORDER BY sequence";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignalStatus {
@@ -54,126 +54,67 @@ pub(super) struct SignalWait {
 /// `recordSatisfiedConditionWaitForSignalResume` find it.
 #[derive(Debug)]
 pub(super) struct Opening {
-    pub(super) history_sequence: i64,
     /// Its `sequence` when that is an integer (Core's `is_int`).
     pub(super) sequence: Option<i64>,
     pub(super) payload: Value,
 }
 
-impl Opening {
-    pub(super) fn all_group_root(&self) -> Option<&str> {
-        let path = self.payload["parallel_group_path"].as_array()?;
-        if path.iter().any(super::selections::is_selection) {
-            return None;
-        }
-        path.first()?["parallel_group_id"].as_str()
-    }
-}
-
+/// How a condition wait ended. The first end that history records counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConditionStatus {
-    Open,
-    Resolved,
+enum End {
+    Satisfied,
+    TimedOut,
+    /// Another member won its race, or its scope or group was cancelled.
     Cancelled,
+    /// Its cancellation scope's fence, or the delivery of the run's
+    /// cancellation, ended it.
+    Fenced,
 }
 
 #[derive(Debug)]
 pub(super) struct ConditionWait {
     pub(super) id: String,
     pub(super) sequence: Option<i64>,
-    status: ConditionStatus,
-    /// The history sequence of its fired timeout. Over the worker protocol
-    /// Core records no `ConditionWaitTimedOut`: the wait stays open with
-    /// `source_status: timeout_fired`, and no signal can satisfy it.
-    pub(super) fired_at: Option<i64>,
-    timer_id: Option<String>,
+    /// How it ended, and the history sequence of that event.
+    end: Option<(End, i64)>,
+    pub(super) timer_id: Option<String>,
     timeout_seconds: Option<i64>,
     key: Option<String>,
     fingerprint: Option<String>,
-    occurrence: Option<String>,
-    /// The opening's `deadline_policy` and original authored budget
-    /// (`condition_wait_timeout_budget_seconds`), Server #269.
-    policy: Option<String>,
-    budget: Option<i64>,
     /// The history sequence of its opening.
     opened_at: i64,
-    /// Its opening named a cancellation scope other than the root.
-    scoped: bool,
-    /// The history sequence of the `ConditionWaitCancelled` its scope's
-    /// fence recorded while it was open.
-    fenced_at: Option<i64>,
-    /// The history sequence of the run's cancellation delivery that covered
-    /// it while it could still be satisfied (Server #2053). The delivery is
-    /// its outcome, so no `ConditionWaitCancelled` is recorded.
-    delivered_at: Option<i64>,
 }
 
 impl ConditionWait {
-    pub(super) fn key(&self) -> Option<&str> {
-        self.key.as_deref()
-    }
-
-    pub(super) fn fingerprint(&self) -> Option<&str> {
-        self.fingerprint.as_deref()
-    }
-
-    pub(super) fn timer_id(&self) -> Option<&str> {
-        self.timer_id.as_deref()
-    }
-
-    pub(super) fn policy(&self) -> Option<&str> {
-        self.policy.as_deref()
-    }
-
-    pub(super) fn budget(&self) -> Option<i64> {
-        self.budget
-    }
-
-    /// The authored timeout its opening recorded, if any.
-    pub(super) fn timeout_seconds(&self) -> Option<i64> {
-        self.timeout_seconds
-    }
-
     pub(super) fn is_open(&self) -> bool {
-        self.status == ConditionStatus::Open
+        self.end.is_none()
     }
 
-    /// `hasAdvanceableConditionWait` / `latestOpenConditionWait`.
-    pub(super) fn advanceable(&self) -> bool {
-        self.is_open() && self.fired_at.is_none()
+    /// Its condition came true or its time limit passed.
+    pub(super) fn completed(&self) -> bool {
+        matches!(self.end, Some((End::Satisfied | End::TimedOut, _)))
     }
 
-    pub(super) fn completed_successfully(&self) -> bool {
-        self.fired_at.is_some() || self.status == ConditionStatus::Resolved
+    fn end(&mut self, end: End, at: i64) {
+        self.end.get_or_insert((end, at));
     }
 
-    pub(super) fn occurrence(&self) -> Option<&str> {
-        self.occurrence.as_deref()
-    }
-
-    /// `recordSatisfiedConditionWaitForSignalResume`: the satisfaction
-    /// event's payload, from the wait, its opening's parallel group and the
-    /// resuming signal task.
-    pub(super) fn satisfied(&self, opening: Option<&Opening>, task: &Value) -> Value {
+    /// The payload of its `ConditionWaitSatisfied`.
+    pub(super) fn satisfied(&self, opening: &Opening) -> Value {
         let mut payload = Map::new();
-        let mut put = |key: &str, value: Option<Value>| {
-            if let Some(value) = value.filter(|value| !value.is_null()) {
+        for (key, value) in [
+            ("condition_wait_id", Some(json!(self.id))),
+            ("condition_key", self.key.clone().map(Value::from)),
+            ("condition_definition_fingerprint", self.fingerprint.clone().map(Value::from)),
+            ("sequence", self.sequence.map(Value::from)),
+            ("timer_id", self.timer_id.clone().map(Value::from)),
+            ("timeout_seconds", self.timeout_seconds.map(Value::from)),
+        ] {
+            if let Some(value) = value {
                 payload.insert(key.to_owned(), value);
             }
-        };
-        put("condition_wait_id", Some(json!(self.id)));
-        put("condition_wait_occurrence_id", self.occurrence.clone().map(Value::from));
-        put("condition_key", self.key.clone().map(Value::from));
-        put("condition_definition_fingerprint", self.fingerprint.clone().map(Value::from));
-        put("sequence", self.sequence.map(Value::from));
-        put("timer_id", self.timer_id.clone().map(Value::from));
-        put("timeout_seconds", self.timeout_seconds.map(Value::from));
-        for key in ["workflow_signal_id", "signal_name", "signal_wait_id"] {
-            put(key, string(&task[key]).map(Value::from));
         }
-        if let Some(opening) = opening {
-            payload.extend(super::activity_metadata::payload_for_path(&opening.payload));
-        }
+        payload.extend(super::activity_metadata::payload_for_path(&opening.payload));
         Value::Object(payload)
     }
 }
@@ -219,8 +160,8 @@ fn condition_id(payload: &Value) -> Option<String> {
     string(&payload["condition_wait_id"]).or_else(|| int(&payload["sequence"]).map(|sequence| format!("condition:{sequence}")))
 }
 
-fn opening(at: i64, payload: &Value) -> Opening {
-    Opening { history_sequence: at, sequence: payload["sequence"].as_i64(), payload: payload.clone() }
+fn opening(payload: &Value) -> Opening {
+    Opening { sequence: payload["sequence"].as_i64(), payload: payload.clone() }
 }
 
 impl Waits {
@@ -267,7 +208,7 @@ impl Waits {
                 let sequence = int(&payload["sequence"]);
                 let Some(id) = explicit.clone().or_else(|| sequence.map(|sequence| format!("signal:{sequence}:{name}"))) else { return };
                 if explicit.is_some() {
-                    self.signal_openings.entry((name.clone(), id.clone())).or_insert_with(|| opening(at, payload));
+                    self.signal_openings.entry((name.clone(), id.clone())).or_insert_with(|| opening(payload));
                 }
                 let scoped = string(&payload["cancellation_scope_id"]).is_some_and(|scope| scope != super::cancellation_scopes::ROOT);
                 let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open, scoped };
@@ -332,9 +273,9 @@ impl Waits {
             "ConditionWaitOpened" => {
                 let Some(id) = condition_id(payload) else { return };
                 if let Some(explicit) = string(&payload["condition_wait_id"]) {
-                    self.condition_openings.entry(explicit).or_insert_with(|| opening(at, payload));
+                    self.condition_openings.entry(explicit).or_insert_with(|| opening(payload));
                 }
-                let wait = Self::condition(id.clone(), payload, at);
+                let wait = Self::new_condition(id.clone(), payload, at);
                 match self.condition_index.get(&id) {
                     Some(index) => self.conditions[*index] = wait,
                     None => {
@@ -346,40 +287,45 @@ impl Waits {
             "TimerScheduled" | "TimerFired" if timer => {
                 let Some(id) = condition_id(payload) else { return };
                 let wait = self.condition_or_new(id, payload, at);
-                if event == "TimerFired" && wait.status == ConditionStatus::Cancelled {
-                    return;
-                }
                 wait.fill(payload);
                 if event == "TimerFired" {
-                    wait.fired_at = Some(at);
+                    wait.end(End::TimedOut, at);
                 }
             }
             "ConditionWaitCancelled" => {
                 let Some(id) = condition_id(payload) else { return };
-                // A scope's cancellation closes the occurrence (Server #1808).
                 let fenced = payload.get("cancellation_scope").is_some();
                 if fenced {
                     self.scope_cancelled.insert(id.clone());
                 }
-                if let Some(wait) = self.condition_index.get(&id).map(|index| &mut self.conditions[*index]).filter(|wait| wait.is_open()) {
-                    wait.status = ConditionStatus::Cancelled;
-                    if fenced {
-                        wait.fenced_at = Some(at);
-                    }
+                if let Some(index) = self.condition_index.get(&id) {
+                    self.conditions[*index].end(if fenced { End::Fenced } else { End::Cancelled }, at);
                 }
             }
-            "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => {
+            "ConditionWaitSatisfied" => {
                 let Some(id) = condition_id(payload) else { return };
                 let wait = self.condition_or_new(id, payload, at);
-                if wait.status != ConditionStatus::Cancelled {
-                    wait.status = ConditionStatus::Resolved;
-                    wait.fill(payload);
+                wait.fill(payload);
+                wait.end(End::Satisfied, at);
+            }
+            // Until 3.78.0: a wait that Server 3.76.0 ended this way.
+            "ConditionWaitTimedOut" => {
+                let Some(id) = condition_id(payload) else { return };
+                self.condition_or_new(id, payload, at).end(End::TimedOut, at);
+            }
+            "SelectionResolved" => {
+                let group = &payload["selection_group_id"];
+                for wait in &mut self.conditions {
+                    let race = self.condition_openings.get(&wait.id).and_then(|opening| super::selections::selection(&opening.payload));
+                    if race.is_some_and(|entry| entry["parallel_group_id"] == *group) {
+                        wait.end(End::Cancelled, at);
+                    }
                 }
             }
             "SelectionOperationCancelled" => {
                 for wait in &mut self.conditions {
-                    if wait.is_open() && covers(payload, wait.sequence) {
-                        wait.status = ConditionStatus::Cancelled;
+                    if covers(payload, wait.sequence) {
+                        wait.end(End::Cancelled, at);
                     }
                 }
             }
@@ -389,44 +335,31 @@ impl Waits {
     }
 
     /// Server #2053: the workflow raised the run's cancellation at this
-    /// boundary, so no later signal or update can satisfy the condition
-    /// waits it covers. A wait that opened again after a false evaluation
-    /// has a later sequence and keeps its occurrence id.
+    /// boundary, which ends the condition waits it covers.
     fn cancellation_delivered(&mut self, at: i64, payload: &Value) {
         let within = |sequence: i64, base: &str, span: &str| {
             int(&payload[base]).is_some_and(|base| sequence >= base && sequence - base < int(&payload[span]).unwrap_or(1).max(1))
         };
-        let covered = |wait: &ConditionWait| wait.sequence.is_some_and(|sequence| {
-            within(sequence, "sequence", "sequence_span") || within(sequence, "operation_sequence", "operation_sequence_span")
-        });
-        let occurrences: HashSet<String> = self.conditions.iter()
-            .filter(|wait| covered(wait)).filter_map(|wait| wait.occurrence.clone()).collect();
         for wait in &mut self.conditions {
-            if wait.advanceable() && (covered(wait) || wait.occurrence.as_ref().is_some_and(|id| occurrences.contains(id))) {
-                wait.status = ConditionStatus::Cancelled;
-                wait.delivered_at = Some(at);
+            if wait.sequence.is_some_and(|sequence| {
+                within(sequence, "sequence", "sequence_span") || within(sequence, "operation_sequence", "operation_sequence_span")
+            }) {
+                wait.end(End::Fenced, at);
             }
         }
     }
 
     /// `ConditionWaits::openWait` / `wait`.
-    fn condition(id: String, payload: &Value, at: i64) -> ConditionWait {
+    fn new_condition(id: String, payload: &Value, at: i64) -> ConditionWait {
         ConditionWait {
             id,
             sequence: int(&payload["sequence"]),
-            status: ConditionStatus::Open,
-            fired_at: None,
+            end: None,
             timer_id: string(&payload["timer_id"]),
             timeout_seconds: int(&payload["timeout_seconds"]).or_else(|| int(&payload["delay_seconds"])),
             key: string(&payload["condition_key"]),
             fingerprint: string(&payload["condition_definition_fingerprint"]),
-            occurrence: string(&payload["condition_wait_occurrence_id"]),
-            policy: string(&payload["deadline_policy"]),
-            budget: int(&payload["condition_wait_timeout_budget_seconds"]),
             opened_at: at,
-            scoped: string(&payload["cancellation_scope_id"]).is_some_and(|scope| scope != super::cancellation_scopes::ROOT),
-            fenced_at: None,
-            delivered_at: None,
         }
     }
 
@@ -435,7 +368,7 @@ impl Waits {
             Some(index) => *index,
             None => {
                 self.condition_index.insert(id.clone(), self.conditions.len());
-                self.conditions.push(Self::condition(id, payload, at));
+                self.conditions.push(Self::new_condition(id, payload, at));
                 self.conditions.len() - 1
             }
         };
@@ -500,72 +433,56 @@ impl Waits {
         self.received.get(signal).copied()
     }
 
-    /// `hasAdvanceableConditionWait`.
-    pub(super) fn advanceable_condition(&self) -> bool {
-        self.conditions.iter().any(ConditionWait::advanceable)
+    pub(super) fn any_open_condition(&self) -> bool {
+        self.conditions.iter().any(ConditionWait::is_open)
     }
 
-    /// An ordered condition can still consume a signal received before its
-    /// timer, even after the timer has fired. Later signals use normal routing.
-    pub(super) fn ordered_condition_can_consume(&self, signal_id: &str) -> bool {
-        let Some(receipt) = self.received_at(signal_id) else { return false; };
-        self.conditions.iter().any(|wait| {
-            wait.is_open() && wait.fired_at.is_none_or(|fire| receipt < fire)
-                && self.condition_opening(&wait.id).is_some_and(|opening| {
-                    super::condition_inputs::uses_condition_input_order(&opening.payload)
-                })
-        })
+    /// The one answer to whether a condition wait is open. Where it stands,
+    /// alone, in a race, in a group or in a cancellation scope, and which
+    /// waits opened after it, make no difference.
+    pub(super) fn open_condition(&self, sequence: i64) -> Option<(&ConditionWait, &Opening)> {
+        self.condition(sequence).filter(|(wait, _)| wait.is_open())
     }
 
-    /// Server #1895: a condition wait opened in a cancellation scope could
-    /// take this signal when it was received (open, its timeout unfired),
-    /// and the scope's fence then cancelled it while the signal stayed
-    /// received. The signal arrived while another workflow task was open,
-    /// so it had no task of its own, and the scope-request task took the
-    /// next turn. The workflow's replay may have run its handler there, so
-    /// the signal keeps the turn that wait gave it: it still advances the
-    /// run, and a close waits for it, as one a recorded contract declares.
-    /// A signal received after the fence is buffered as usual. A run's
-    /// cancellation delivered at the wait closes it the same way.
-    pub(super) fn fenced_condition_input(&self, signal_id: &str) -> bool {
-        let Some(receipt) = self.received_at(signal_id) else { return false };
-        self.conditions.iter().any(|wait| {
-            wait.opened_at < receipt
-                && wait.fenced_at.filter(|_| wait.scoped).or(wait.delivered_at).is_some_and(|fenced| receipt < fenced)
-                && wait.fired_at.is_none_or(|fired| receipt < fired)
-        })
+    /// The condition wait that opened at this workflow sequence.
+    pub(super) fn condition(&self, sequence: i64) -> Option<(&ConditionWait, &Opening)> {
+        let wait = self.conditions.iter().find(|wait| wait.sequence == Some(sequence))?;
+        Some((wait, self.condition_opening(&wait.id)?))
     }
 
-    /// Whether the run's cancellation was delivered at a condition wait that
-    /// this signal could otherwise have satisfied. An earlier Server gave
-    /// such a signal a task even after the delivery.
-    pub(super) fn delivered_condition_input(&self, signal_id: &str) -> bool {
-        self.received_at(signal_id).is_some_and(|receipt| {
-            self.conditions.iter().any(|wait| wait.delivered_at.is_some() && wait.opened_at < receipt)
-        })
+    /// The history sequence at which a condition wait ended.
+    pub(super) fn condition_ended_at(&self, sequence: i64) -> Option<i64> {
+        self.condition(sequence)?.0.end.map(|(_, at)| at)
     }
 
-    /// `latestOpenConditionWait`: the open condition wait with the highest
-    /// sequence whose timeout has not fired.
-    pub(super) fn latest_open_condition(&self) -> Option<&ConditionWait> {
-        self.conditions.iter().enumerate()
-            .filter(|(_, wait)| wait.advanceable())
-            .max_by_key(|(index, wait)| (wait.sequence.unwrap_or(0), *index))
-            .map(|(_, wait)| wait)
+    /// Whether a signal arrived while a condition was open whose end has been
+    /// recorded since.
+    pub(super) fn ended_after(&self, signal_id: &str) -> bool {
+        self.ended_with(signal_id, |_| true)
+    }
+
+    /// Server #1895: the same, for a wait that a cancellation ended. The
+    /// signal keeps the turn that wait gave it: it still advances the run,
+    /// and a close waits for it. A later signal is buffered as usual.
+    pub(super) fn cancelled_after(&self, signal_id: &str) -> bool {
+        self.ended_with(signal_id, |end| end == End::Fenced)
+    }
+
+    fn ended_with(&self, signal_id: &str, ended: impl Fn(End) -> bool) -> bool {
+        self.received_at(signal_id).is_some_and(|received| self.conditions.iter().any(|wait| {
+            wait.opened_at < received && wait.end.is_some_and(|(end, at)| received < at && ended(end))
+        }))
     }
 
     /// The open waits that an input could end in place of a timer: the
-    /// timer's own wait and the ones in its selection. An ordered condition
-    /// decides over its inputs by itself.
+    /// timer's own wait and the ones in its selection.
     pub(super) fn takers(&self, signal: Option<&str>, condition: Option<&str>, selection: Option<&str>) -> Takers<'_> {
         let selected = |opening: Option<&Opening>| selection.is_some() && opening
             .and_then(|opening| super::selections::selection(&opening.payload))
             .and_then(|entry| entry["parallel_group_id"].as_str()) == selection;
         Takers {
             condition: self.conditions.iter().any(|wait| {
-                let opening = self.condition_opening(&wait.id);
-                wait.advanceable() && (condition == Some(wait.id.as_str()) || selected(opening))
-                    && !opening.is_some_and(|opening| super::condition_inputs::uses_condition_input_order(&opening.payload))
+                wait.is_open() && (condition == Some(wait.id.as_str()) || selected(self.condition_opening(&wait.id)))
             }),
             signals: self.signals.iter().filter(|wait| {
                 matches!(wait.status, SignalStatus::Open | SignalStatus::Received)
@@ -574,38 +491,10 @@ impl Waits {
         }
     }
 
-    /// The one rule for which open condition wait an input can end. Where the
-    /// wait stands, alone, in a race, in a group or in a cancellation scope,
-    /// and which waits opened after it, make no difference (Server #2153,
-    /// #2133, #2141, #2158). Its fold already closed a wait that a
-    /// cancellation, its scope or an earlier input ended.
-    pub(super) fn ended_by(&self, wait_id: &str, input: &ConditionInput) -> Option<(&ConditionWait, &Opening)> {
-        let wait = self.conditions.iter().find(|wait| wait.id == wait_id && wait.advanceable())?;
-        let opening = self.condition_opening(wait_id)?;
-        input.reached(opening.history_sequence).then_some((wait, opening))
-    }
-
     /// Whether the run holds any open signal or condition wait.
     pub(super) fn any_current(&self) -> bool {
         self.signals.iter().any(|wait| matches!(wait.status, SignalStatus::Open | SignalStatus::Received))
             || self.conditions.iter().any(ConditionWait::is_open)
-    }
-}
-
-/// A signal or update that a worker names as what made a condition true.
-pub(super) struct ConditionInput {
-    pub(super) command_id: Option<String>,
-    pub(super) update: bool,
-    /// The history sequence of its application.
-    pub(super) applied: Option<i64>,
-}
-
-impl ConditionInput {
-    /// Whether the workflow evaluated a wait opened at `opened` with this
-    /// input. Only an update records in history that it wasn't applied. A
-    /// signal that no worker declares never has an application there.
-    fn reached(&self, opened: i64) -> bool {
-        self.applied.map_or(!self.update, |applied| applied > opened)
     }
 }
 
@@ -633,7 +522,6 @@ impl ConditionWait {
         self.sequence = self.sequence.or_else(|| int(&payload["sequence"]));
         self.key = self.key.take().or_else(|| string(&payload["condition_key"]));
         self.fingerprint = self.fingerprint.take().or_else(|| string(&payload["condition_definition_fingerprint"]));
-        self.occurrence = self.occurrence.take().or_else(|| string(&payload["condition_wait_occurrence_id"]));
         self.timeout_seconds = self.timeout_seconds.or_else(|| int(&payload["delay_seconds"]));
         if let Some(timer) = string(&payload["timer_id"]) {
             self.timer_id = Some(timer);
@@ -667,46 +555,6 @@ where
         Ok(Waits::fold(events))
     }
 
-    /// Prove that repeated group members refer to live waits at their
-    /// original authored positions before the completion consumes a signal.
-    pub(super) async fn checked_grouped_condition_repeats(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        commands: &[Value],
-        partial_occurrences: &std::collections::BTreeSet<String>,
-    ) -> Result<std::collections::BTreeSet<String>> {
-        let grouped = || commands.iter().filter(|command| {
-            command["type"] == "open_condition_wait" && command.get("parallel_group_path").is_some()
-        });
-        let mut repeats = std::collections::BTreeSet::new();
-        if grouped().next().is_none() {
-            return Ok(repeats);
-        }
-        let waits = Self::waits(tx, run_id).await?;
-        for command in grouped() {
-            let Some(occurrence) = command["condition_wait_occurrence_id"].as_str() else { continue };
-            let Some(wait) = waits.conditions.iter().rev().find(|wait| wait.occurrence() == Some(occurrence)) else {
-                continue;
-            };
-            let opening = waits.condition_opening(&wait.id).ok_or_else(super::all_groups::invalid)?;
-            let group = super::selections::metadata(command, "condition")?;
-            let recorded_group = super::selections::metadata(&opening.payload, "condition")?;
-            let key = |name: &str| command[name].as_str().map(str::trim).filter(|value| !value.is_empty());
-            if !wait.advanceable()
-                || recorded_group != group
-                || wait.key() != key("condition_key")
-                || wait.fingerprint() != key("condition_definition_fingerprint")
-                || (wait.policy().is_none() && wait.timeout_seconds() != command["timeout_seconds"].as_i64())
-                || !repeats.insert(occurrence.to_owned())
-            {
-                return Err(super::all_groups::invalid());
-            }
-        }
-        if !partial_occurrences.is_subset(&repeats) {
-            return Err(super::all_groups::invalid());
-        }
-        Ok(repeats)
-    }
 }
 
 #[cfg(test)]
@@ -797,21 +645,28 @@ mod tests {
     }
 
     #[test]
-    fn a_fired_condition_timeout_leaves_its_wait_open_but_unable_to_advance() {
+    fn the_first_recorded_end_of_a_condition_wait_counts() {
+        let race = json!([{"parallel_group_id":"select-calls:3:2","parallel_group_mode":"select"}]);
         let waits = fold(&[
-            ("ConditionWaitOpened", json!({"condition_wait_id":"early","sequence":1,"timeout_seconds":600})),
-            ("TimerScheduled", json!({"timer_kind":"condition_timeout","condition_wait_id":"early","timer_id":"t1","sequence":1,"delay_seconds":600})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"open","sequence":1,"condition_key":"k","timeout_seconds":600})),
+            ("TimerScheduled", json!({"timer_kind":"condition_timeout","condition_wait_id":"open","timer_id":"t1","sequence":1,"delay_seconds":600})),
             ("ConditionWaitOpened", json!({"condition_wait_id":"late","sequence":2,"timeout_seconds":1})),
-            ("TimerScheduled", json!({"timer_kind":"condition_timeout","condition_wait_id":"late","timer_id":"t2","sequence":2,"delay_seconds":1})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"lost","sequence":3,"parallel_group_path":race})),
+            ("ConditionWaitOpened", json!({"condition_wait_id":"true","sequence":5})),
             ("TimerFired", json!({"timer_kind":"condition_timeout","condition_wait_id":"late","timer_id":"t2","sequence":2})),
+            ("SelectionResolved", json!({"selection_group_id":"select-calls:3:2"})),
+            ("ConditionWaitSatisfied", json!({"condition_wait_id":"true","sequence":5})),
+            ("ConditionWaitCancelled", json!({"condition_wait_id":"true","sequence":5})),
         ]);
-        assert!(waits.conditions[1].is_open() && !waits.conditions[1].advanceable());
-        assert_eq!(waits.conditions[1].fired_at, Some(5));
-        let latest = waits.latest_open_condition().unwrap();
-        assert_eq!(latest.id, "early");
-        let task = json!({"workflow_signal_id":"s","signal_name":"x","signal_wait_id":"signal-command:c","open_wait_id":"o"});
-        assert_eq!(latest.satisfied(waits.condition_opening(&latest.id), &task), json!({"condition_wait_id":"early","sequence":1,"timer_id":"t1","timeout_seconds":600,
-            "workflow_signal_id":"s","signal_name":"x","signal_wait_id":"signal-command:c"}));
+        let (wait, opening) = waits.open_condition(1).unwrap();
+        assert_eq!(wait.satisfied(opening),
+            json!({"condition_wait_id":"open","condition_key":"k","sequence":1,"timer_id":"t1","timeout_seconds":600}));
+        for (sequence, ended, completed) in [(2, 6, true), (3, 7, false), (5, 8, true)] {
+            assert!(waits.open_condition(sequence).is_none(), "{sequence}");
+            assert_eq!(waits.condition_ended_at(sequence), Some(ended));
+            assert_eq!(waits.condition(sequence).unwrap().0.completed(), completed, "{sequence}");
+        }
+        assert!(waits.condition(9).is_none());
     }
 
     #[test]
@@ -824,7 +679,7 @@ mod tests {
         opened["task"] = json!({"id":"opening-task"});
         opened["parallel_group_path"] = json!([member]);
         let waits = fold(&[("ConditionWaitOpened", opened)]);
-        let satisfied = waits.conditions[0].satisfied(waits.condition_opening("w"), &json!({}));
+        let satisfied = waits.conditions[0].satisfied(waits.condition_opening("w").unwrap());
         let mut expected = member.clone();
         expected["condition_wait_id"] = json!("w");
         expected["sequence"] = json!(1);
@@ -843,7 +698,7 @@ mod tests {
         opened["condition_wait_id"] = json!("w");
         opened["sequence"] = json!(1);
         let waits = fold(&[("ConditionWaitOpened", opened)]);
-        let satisfied = waits.conditions[0].satisfied(waits.condition_opening("w"), &json!({}));
+        let satisfied = waits.conditions[0].satisfied(waits.condition_opening("w").unwrap());
         let entry = json!({"parallel_group_id":"parallel-timers:1:2","parallel_group_kind":"timer",
             "parallel_group_base_sequence":1,"parallel_group_size":2,"parallel_group_index":0});
         let mut expected = entry.clone();
@@ -856,7 +711,7 @@ mod tests {
             opened.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
             opened["condition_wait_id"] = json!("w");
             let waits = fold(&[("ConditionWaitOpened", opened)]);
-            let satisfied = waits.conditions[0].satisfied(waits.condition_opening("w"), &json!({}));
+            let satisfied = waits.conditions[0].satisfied(waits.condition_opening("w").unwrap());
             assert!(satisfied.get("parallel_group_id").is_none(), "{satisfied}");
         }
     }
@@ -925,88 +780,28 @@ mod tests {
         assert!(!waits.signal_advanceable("other", "scoped", HeldWaits::Included), "a wait takes only its own name");
     }
 
-    // Server #1895: a signal received while a scoped condition wait was
-    // open keeps that turn once the scope's fence cancels the wait. Not one
-    // received before the wait opened or after the fence, nor one an
-    // unscoped wait, a root-scoped wait or a cancellation without a scope
-    // block could take.
+    // Server #1895: a signal that arrived while a condition was open keeps its
+    // turn when a scope's fence or the run's cancellation ended that wait
+    // first. One from before the opening or after the end doesn't.
     #[test]
-    fn a_fenced_condition_keeps_the_turn_of_a_signal_received_while_it_was_open() {
-        let fence = json!({"schema": "durable-workflow.scoped-wait-cancellation/v1"});
-        let waits = fold(&[
-            ("SignalReceived", json!({"signal_name":"go","signal_id":"early"})),
-            ("ConditionWaitOpened", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope_id":"scope-1"})),
-            ("ConditionWaitOpened", json!({"condition_wait_id":"root","sequence":2,"cancellation_scope_id":"root"})),
-            ("ConditionWaitOpened", json!({"condition_wait_id":"plain","sequence":3})),
-            ("SignalReceived", json!({"signal_name":"go","signal_id":"during"})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope":fence})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"root","sequence":2,"cancellation_scope":fence})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"plain","sequence":3})),
-            ("SignalReceived", json!({"signal_name":"go","signal_id":"late"})),
-        ]);
-        assert!(waits.fenced_condition_input("during"));
-        for signal in ["early", "late", "unknown"] {
-            assert!(!waits.fenced_condition_input(signal), "{signal}");
+    fn a_signal_keeps_the_turn_of_a_condition_that_a_cancellation_ended() {
+        let fence = json!({"condition_wait_id":"a","sequence":1,"cancellation_scope":{"schema":"durable-workflow.scoped-wait-cancellation/v1"}});
+        for (end, cancelled) in [
+            (("ConditionWaitCancelled", fence), true),
+            (("CooperativeCancellationDelivered", json!({"sequence":1})), true),
+            (("CooperativeCancellationDelivered", json!({"sequence":5,"operation_sequence":1,"operation_sequence_span":2})), true),
+            (("ConditionWaitCancelled", json!({"condition_wait_id":"a","sequence":1})), false),
+            (("ConditionWaitSatisfied", json!({"condition_wait_id":"a","sequence":1})), false),
+            (("TimerFired", json!({"condition_wait_id":"a","sequence":1,"timer_kind":"condition_timeout"})), false),
+        ] {
+            let received = |signal: &str| ("SignalReceived", json!({"signal_id":signal,"signal_name":"go"}));
+            let waits = fold(&[received("early"), ("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
+                received("during"), end.clone(), received("late")]);
+            assert_eq!(["early", "during", "late", "unknown"].map(|signal| waits.cancelled_after(signal)), [false, cancelled, false, false], "{end:?}");
+            assert_eq!(["early", "during", "late", "unknown"].map(|signal| waits.ended_after(signal)), [false, true, false, false], "{end:?}");
         }
-        let unscoped = fold(&[
-            ("ConditionWaitOpened", json!({"condition_wait_id":"root","sequence":1,"cancellation_scope_id":"root"})),
-            ("ConditionWaitOpened", json!({"condition_wait_id":"plain","sequence":2})),
-            ("ConditionWaitOpened", json!({"condition_wait_id":"group","sequence":3,"cancellation_scope_id":"scope-1"})),
-            ("SignalReceived", json!({"signal_name":"go","signal_id":"during"})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"root","sequence":1,"cancellation_scope":fence})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"plain","sequence":2,"cancellation_scope":fence})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"group","sequence":3})),
-        ]);
-        assert!(!unscoped.fenced_condition_input("during"));
-        // A wait the signal satisfied before the fence was not fenced while
-        // open, and one whose timeout fired first could not take the signal.
-        let resolved = fold(&[
-            ("ConditionWaitOpened", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope_id":"scope-1"})),
-            ("SignalReceived", json!({"signal_name":"go","signal_id":"during"})),
-            ("ConditionWaitSatisfied", json!({"condition_wait_id":"scoped","sequence":1})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope":fence})),
-        ]);
-        assert!(!resolved.fenced_condition_input("during"));
-        let fired = fold(&[
-            ("ConditionWaitOpened", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope_id":"scope-1"})),
-            ("TimerFired", json!({"condition_wait_id":"scoped","sequence":1,"timer_kind":"condition_timeout"})),
-            ("SignalReceived", json!({"signal_name":"go","signal_id":"after"})),
-            ("ConditionWaitCancelled", json!({"condition_wait_id":"scoped","sequence":1,"cancellation_scope":fence})),
-        ]);
-        assert!(!fired.fenced_condition_input("after"));
-    }
-
-    // Server #2053: a run's cancellation delivery closes the condition waits
-    // in its sequence range and its operation range, with their later
-    // openings, and leaves every other wait as it was.
-    #[test]
-    fn a_delivery_closes_the_condition_waits_it_covers() {
-        let opened = |id: &str, sequence: i64, occurrence: &str| ("ConditionWaitOpened",
-            json!({"condition_wait_id":id,"sequence":sequence,"condition_wait_occurrence_id":occurrence}));
-        let received = |signal: &str| ("SignalReceived", json!({"signal_id":signal,"signal_name":"go"}));
-        let open = |delivery: Value| {
-            let waits = fold(&[
-                received("early"),
-                opened("a", 1, "a"), opened("b", 2, "b"), opened("c", 3, "c"),
-                ("ConditionWaitSatisfied", json!({"condition_wait_id":"b","sequence":2})),
-                opened("b2", 4, "b"),
-                ("TimerFired", json!({"condition_wait_id":"c","sequence":3,"timer_kind":"condition_timeout"})),
-                received("during"),
-                ("CooperativeCancellationDelivered", delivery),
-                received("late"),
-                // An earlier Server recorded this after the delivery.
-                ("ConditionWaitSatisfied", json!({"condition_wait_id":"a","sequence":1})),
-            ]);
-            let open: Vec<_> = waits.conditions.iter().filter(|wait| wait.is_open()).map(|wait| wait.id.clone()).collect();
-            let inputs = ["early", "during", "late"].map(|signal| (waits.fenced_condition_input(signal), waits.delivered_condition_input(signal)));
-            (open.join(","), inputs)
-        };
-        let kept = [(false, false), (true, true), (false, true)];
-        assert_eq!(open(json!({"sequence":1})), ("c,b2".into(), kept));
-        assert_eq!(open(json!({"sequence":2})), ("c".into(), kept));
-        assert_eq!(open(json!({"sequence":1,"sequence_span":3})), ("c".into(), kept));
-        assert_eq!(open(json!({"sequence":5,"operation_sequence":1,"operation_sequence_span":2})), ("c".into(), kept));
-        assert_eq!(open(json!({"sequence":5,"operation_sequence":2})), ("c".into(), kept));
-        assert_eq!(open(json!({"sequence":5})), ("c,b2".into(), [(false, false); 3]));
+        let elsewhere = fold(&[("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
+            ("CooperativeCancellationDelivered", json!({"sequence":2,"sequence_span":3}))]);
+        assert!(elsewhere.open_condition(1).is_some());
     }
 }

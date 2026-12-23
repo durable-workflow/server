@@ -40,17 +40,3 @@ one namespace, task queue and change ID.
 
 Set it back to `false` to stop this for new runs. Runs that take part already keep
 their decisions and still need workers that support it.
-
-## Ordered waits
-
-With ordered waits, a condition with a time limit decides over all inputs that
-arrived before the limit, in their order.
-
-1. Bring every Server that can use the database to a version that supports it.
-   Include Servers that could come back after a failover.
-2. Update the SDKs of the workers.
-3. Set `DW_ORDERED_CONDITION_WAIT_AUTHORING=1` on every Server.
-
-To stop opening new ordered waits, remove the setting from every Server. Runs that
-have one keep it. From then on, an older Server can't process the database any
-more: going back needs a backup from before the setting was turned on.

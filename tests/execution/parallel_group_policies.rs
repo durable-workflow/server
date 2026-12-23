@@ -462,8 +462,7 @@ async fn every_event_of_a_mixed_group_with_a_condition_member_keeps_the_policy()
         mixed(0, 3, "propagate", json!({"type": "schedule_activity", "activity_type": "echo_activity",
             "arguments": envelope(Payload::Array(vec![]))})),
         mixed(1, 3, "propagate", json!({"type": "start_timer", "delay_seconds": 1})),
-        mixed(2, 3, "propagate", json!({"type": "open_condition_wait", "condition_key": "approval",
-            "condition_wait_occurrence_id": "condition-wait:0", "timeout_seconds": 600})),
+        mixed(2, 3, "propagate", json!({"type": "open_condition_wait", "condition_key": "approval", "timeout_seconds": 600})),
     ]);
     let admitted = finish_task(&app, &task, commands).await;
     assert_eq!(admitted.0, StatusCode::OK, "{}", admitted.1);
@@ -835,8 +834,7 @@ async fn cancel_remaining_records_open_siblings_before_the_only_wake() {
         mixed(0, 7, policy, activity()),
         mixed(1, 7, policy, json!({"type": "start_timer", "delay_seconds": 600})),
         mixed(2, 7, policy, activity()),
-        mixed(3, 7, policy, json!({"type": "open_condition_wait", "condition_key": "approval",
-            "condition_wait_occurrence_id": "condition-wait:0", "timeout_seconds": 600})),
+        mixed(3, 7, policy, json!({"type": "open_condition_wait", "condition_key": "approval", "timeout_seconds": 600})),
         mixed(4, 7, policy, retry),
         mixed(5, 7, policy, activity()),
         mixed(6, 7, policy, abandon),
@@ -1249,8 +1247,7 @@ async fn cancel_scope_after_group(member: &str, how: ScopeRequest) {
     let other = match member {
         "timer" => json!({"type": "start_timer", "delay_seconds": 600}),
         "activity" => activity(),
-        "condition" => json!({"type": "open_condition_wait", "condition_key": "approval",
-            "condition_wait_occurrence_id": "condition-wait:0", "timeout_seconds": 600}),
+        "condition" => json!({"type": "open_condition_wait", "condition_key": "approval", "timeout_seconds": 600}),
         _ => json!({"type": "start_child_workflow", "workflow_type": "child", "queue": "children",
             "cancellation_policy": "try_cancel", "arguments": envelope(Payload::Array(vec![]))}),
     };

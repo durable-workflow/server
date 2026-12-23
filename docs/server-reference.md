@@ -1988,15 +1988,8 @@ in discovery and their registration receipt before accepting cooperative
 cancellation. A Go worker that also serves activities requires
 `activity_cancellation_acknowledgement` on both responses.
 Memo upserts and explicit typed search-attribute updates additionally require
-the matching registered worker capability. Durable condition-wait occurrence
-identity requires protocol `1.17`; older workers remain eligible for workflows
-whose replay history does not contain that identity.
-Native additionally advertises `condition_wait_idempotent_reopen` when opening
-an already-unresolved occurrence preserves its existing wait and deadline.
-See [idempotent condition-wait opens](contracts/condition-wait-occurrences.md).
-With `settle_any_condition_wait`, a worker can name each condition that a signal
-or an update made true, wherever its wait stands. See
-[how an open condition wait ends](contracts/condition-wait-outcomes.md).
+the matching registered worker capability. A worker ends each condition wait
+whose condition is true: see [condition waits](contracts/condition-waits.md).
 Native advertises `activity_workflow_continuation` for activity completions
 that also complete the run's resumed workflow task with worker-computed
 commands. Its top-level fields describe version 1 and keep `version: 1` for
@@ -2112,8 +2105,7 @@ Each committed input in `workflow_task_turn_inputs`, and the claim's
 `history_sequence` is the outcome or application the turn applies:
 `ActivityCompleted`, `ActivityFailed`, `ActivityTimedOut`, `TimerFired`,
 `SignalApplied` (or `SignalReceived` as a pending input),
-`ConditionWaitSatisfied`, `ConditionWaitTimedOut`, `UpdateApplied` or
-`UpdateCompleted`. Plain child results, grouped outcomes and command outcomes
+`ConditionWaitSatisfied`, `UpdateApplied` or `UpdateCompleted`. Plain child results, grouped outcomes and command outcomes
 are inputs only for workers that negotiate the capabilities below.
 
 Workers can also negotiate `command_outcome_turn_inputs` at protocol 1.24.
@@ -2267,10 +2259,7 @@ group and timer, and timer and condition. A group is an `all()` group of
 children. Any other pair is refused with `422
 development_selection_shape_unqualified`. A worker that finds no list
 assumes the first six. A timer that loses to a child, a group or a
-condition can be cancelled with `cancel_selection_operation` as above. A
-timer that fires while a receipt-ordered condition member is still open is
-recorded as `SelectionCandidateReady`, as a child's close is, and the
-condition decides first.
+condition can be cancelled with `cancel_selection_operation` as above.
 
 Start-boundary command ordering is part of the worker replay contract. When a
 signal or update is accepted after the run is persisted but before the first
@@ -3769,7 +3758,6 @@ replace every Server process that uses it.
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |
 | `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](workflow-tasks.md#staged-patches). |
 | `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING` | `false` | Let tracked claims author grouped workflow-turn inputs. Requires `DW_WORKFLOW_TURN_ENROLLMENT`. Accepts `true`, `false`, `1` or `0`; other values, or the setting on without enrollment, refuse startup. |
-| `DW_ORDERED_CONDITION_WAIT_AUTHORING` | (unset) | `1` or `true` lets new workflow leases open timed waits with durable input ordering. Enable only after every Server that can process the database understands ordered waits. See [rolling out durable input ordering](workflow-tasks.md#ordered-waits). |
 | `DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` | `3` | Lost leases after which an open workflow task is flagged for attention in task diagnostics and the workflow list. A value that is not a positive integer uses the default. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
 | `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |

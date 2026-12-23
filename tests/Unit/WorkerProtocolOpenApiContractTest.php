@@ -822,45 +822,6 @@ class WorkerProtocolOpenApiContractTest extends TestCase
         );
     }
 
-    public function test_condition_wait_occurrence_identity_floor_and_replay_gate_are_machine_described(): void
-    {
-        $contract = $this->spec['x-durable-workflow-condition-wait-occurrence-identity-contract'];
-        $this->assertSame('1.17', $contract['minimum_protocol_version']);
-        $this->assertSame('condition_wait_occurrence_identity_unavailable', $contract['authoring_gate']['rejection_reason']);
-        $this->assertFalse($contract['authoring_gate']['recorded']);
-        $this->assertSame(
-            ['cold_replay', 'cached_poll', 'redelivery'],
-            $contract['replay_gate']['applies_to'],
-        );
-        $this->assertTrue(
-            $contract['version_independence']['server_at_minimum_accepts_worker_1_16_for_unaffected_history'],
-        );
-
-        $capabilities = $this->spec['components']['schemas']['WorkerServerCapabilities'];
-        // Optional: advertised by a server that enforces both gates.
-        $this->assertNotContains('condition_wait_occurrence_identity', $capabilities['required']);
-        $this->assertSame(
-            '#/components/schemas/ConditionWaitOccurrenceIdentityCapability',
-            $capabilities['properties']['condition_wait_occurrence_identity']['$ref'],
-        );
-        $conditionCapability = $this->spec['components']['schemas']['ConditionWaitOccurrenceIdentityCapability'];
-        $this->assertSame('1.17', $conditionCapability['properties']['minimum_worker_protocol_version']['const']);
-
-        $command = $this->spec['components']['schemas']['WorkflowCommand']['allOf'][2]['then']['properties'];
-        $this->assertSame(
-            '1.17',
-            $command['condition_wait_occurrence_id']['x-durable-workflow-minimum-protocol-version'],
-        );
-        $this->assertSame(
-            '#/components/responses/WorkerRegistrationFailure',
-            $this->spec['paths']['/worker/register']['post']['responses']['409']['$ref'],
-        );
-        $this->assertSame(
-            '#/components/responses/WorkflowTaskCompletionFailure',
-            $this->spec['paths']['/worker/workflow-tasks/{taskId}/complete']['post']['responses']['409']['$ref'],
-        );
-    }
-
     #[DataProvider('pollRequestConflictTaskKindSetProvider')]
     public function test_same_poll_request_conflict_rejects_scalar_task_kind_sets(
         string $field,

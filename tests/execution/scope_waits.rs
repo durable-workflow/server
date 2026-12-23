@@ -71,15 +71,12 @@ fn signal_wait(scope: Option<&str>, name: &str, timeout: Option<i64>) -> Value {
     command
 }
 
-fn condition_wait(scope: Option<&str>, occurrence: Option<&str>, timeout: Option<i64>) -> Value {
+fn condition_wait(scope: Option<&str>, timeout: Option<i64>) -> Value {
     let mut command = signal_wait(scope, "", timeout);
     let fields = command.as_object_mut().unwrap();
     fields.remove("signal_name");
     fields.insert("type".into(), json!("open_condition_wait"));
     fields.insert("condition_key".into(), json!("ready"));
-    if let Some(occurrence) = occurrence {
-        fields.insert("condition_wait_occurrence_id".into(), json!(occurrence));
-    }
     command
 }
 
@@ -143,7 +140,7 @@ async fn a_cancelled_scope_cancels_its_open_waits_and_fences_their_timeouts() {
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
     let (status, body) = complete(&app, &first, json!([signal_wait(Some(&scope), "approve", None),
-        condition_wait(Some(&scope), None, Some(3600)), cancel(&scope)])).await;
+        condition_wait(Some(&scope), Some(3600)), cancel(&scope)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = history_of(&app, &run).await;
     let signal_opened = &events_of(&history, "SignalWaitOpened")[0]["payload"];
@@ -281,7 +278,7 @@ async fn a_timeout_that_fired_first_keeps_its_outcome() {
     let run = start(&app, "scope-timed-out").await;
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), None, Some(1))])).await;
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(1))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let fired = next_task(&app).await;
     let history = history_of(&app, &run).await;
@@ -317,20 +314,20 @@ async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_scope_membership_unavailable")), "{body}");
     for (command, reason) in [
         (signal_wait(Some("missing"), "approve", None), "operation_scope_not_recorded"),
-        (condition_wait(Some("missing"), None, None), "operation_scope_not_recorded"),
+        (condition_wait(Some("missing"), None), "operation_scope_not_recorded"),
     ] {
         let (status, body) = complete(&app, &first, json!([command])).await;
         assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{command} {body}");
     }
     // An occurrence stays in the scope of its first opening.
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some("occurrence-1"), Some(3600)),
-        condition_wait(None, Some("occurrence-1"), Some(3600))])).await;
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600)),
+        condition_wait(None, Some(3600))])).await;
     assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("condition_wait_occurrence_mismatch")), "{body}");
     assert_eq!(history_of(&app, &run).await.as_array().unwrap().len(), before);
 
     // A delivered scope admits no new wait, and its cancelled occurrence
     // cannot be reopened elsewhere.
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some("occurrence-1"), Some(3600)), cancel(&scope)])).await;
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600)), cancel(&scope)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let request = request_id(&history_of(&app, &run).await);
     let resume = claim(&app).await;
@@ -341,7 +338,7 @@ async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     assert_eq!((status, &delivered["wait_cancellations"][0]["cancelled"]), (StatusCode::OK, &json!(true)), "{delivered}");
     for (command, reason) in [
         (signal_wait(Some(&scope), "approve", None), "operation_scope_cancellation_prepared"),
-        (condition_wait(None, Some("occurrence-1"), Some(3600)), "condition_wait_occurrence_cancelled"),
+        (condition_wait(None, Some(3600)), "condition_wait_occurrence_cancelled"),
     ] {
         let (status, body) = complete(&app, &resume, json!([command])).await;
         assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some(reason)), "{command} {body}");
@@ -563,7 +560,7 @@ async fn a_signal_a_fenced_condition_could_take_gets_its_task_before_the_close()
     register_update_worker(&app).await;
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), None, Some(3600))])).await;
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let update = accept_update(&app, "scope-condition-kept").await;
     signal(&app, "scope-condition-kept", "approve").await;
@@ -622,7 +619,7 @@ async fn a_fenced_condition_signal_without_a_declared_handler_is_rejected_after_
     let run = start(&app, "scope-condition-undeclared").await;
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
-    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), None, Some(3600)),
+    let (status, body) = complete(&app, &first, json!([condition_wait(Some(&scope), Some(3600)),
         {"type": "start_timer", "delay_seconds": 1}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The timer's task is open when the signal arrives, and cancels the scope.

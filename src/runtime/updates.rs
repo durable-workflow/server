@@ -1438,7 +1438,7 @@ where
         update_id: &str,
         command_id: &str,
     ) -> Result<String> {
-        let task_id = Self::create_condition_input_task(tx, run_id, queue,
+        let task_id = Self::create_task(tx, run_id, queue, "workflow",
             json!({"resume_source_kind":"workflow_update","workflow_update_id":update_id,"workflow_command_id":command_id})).await?;
         Self::query("UPDATE workflow_run_waits SET task_id=$1,task_type='workflow',task_status='ready',task_backed=TRUE WHERE workflow_run_id=$2 AND wait_id=$3 AND kind='update' AND status='open'")
             .bind(&task_id).bind(run_id).bind(format!("update:{update_id}")).execute(&mut **tx).await?;
@@ -1655,23 +1655,13 @@ where
         if !carries_update(&payload) {
             return Ok(None);
         }
-        let events = Self::query(super::step_outcomes::RESOLUTION_AFTER_CUT_SQL)
+        let event = Self::query(super::step_outcomes::RESOLUTION_AFTER_CUT_SQL)
             .bind(run_id)
             .bind(cut)
             .bind(DB::string(task, "id")?)
             .fetch_all(&mut **tx)
             .await?;
-        for event in &events {
-            // A receipt-ordered condition's timer fire leaves its wait open
-            // until a workflow task decides the outcome.
-            if DB::string(event, "event_type")? == "TimerFired"
-                && super::condition_inputs::uses_condition_input_order(&DB::document_row(event, "payload")?)
-            {
-                continue;
-            }
-            return Ok(Some(DB::number(event, "sequence")?));
-        }
-        Ok(None)
+        event.first().map(|event| DB::number(event, "sequence")).transpose()
     }
 
     /// Server #1875: the first selection resolution recorded after the
@@ -1709,8 +1699,7 @@ where
     /// task of its run. That is a task holding a lease, which may record a
     /// wait's resolution, or a ready task that resumes a resolution already
     /// in history. A ready signal task does not count: its signal is not
-    /// applied yet, so the wait it resumes is still open in history. Nor does
-    /// the timer of a receipt-ordered condition, whose wait stays open. An
+    /// applied yet, so the wait it resumes is still open in history. An
     /// update claimed before such a task ran would see a resolved wait that
     /// no workflow task has consumed, and could not apply at an open wait.
     /// A lease without an expiry never fences, as in Server #1282.
@@ -1735,7 +1724,6 @@ where
                 DB::optional_instant(task, "lease_expires_at")?.is_some()
             } else {
                 payload["resume_source_kind"] != "workflow_signal"
-                    && !super::condition_inputs::uses_condition_input_order(&payload)
             };
             if waits {
                 return Ok(true);
@@ -1876,7 +1864,7 @@ where
             "A selection resolved after the history this signal task was delivered. The signal is delivered again after that resolution.").await
     }
 
-    async fn release_behind_resolution(
+    pub(super) async fn release_behind_resolution(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         task: &DB::Row,
