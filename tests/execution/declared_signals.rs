@@ -318,3 +318,75 @@ async fn a_declared_signal_received_during_the_closing_task_defers_the_completio
     assert_eq!(events(&history, "WorkflowCompleted").len(), 1, "{history}");
     assert!(events(&history, "SignalRejected").is_empty(), "{history}");
 }
+
+async fn waits_for_history(app: &Router, task: &Value) -> Value {
+    let (status, body) = request(app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"Workflow task waiting for scheduled history."}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn start_with_note(app: &Router, workflow: &str) -> Value {
+    let (status, run) = request(app, "POST", &format!("/api/workflows/{workflow}/signal-with-start/note"),
+        json!({"workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![])),
+            "signal_input":envelope(Payload::Array(vec![Payload::String("now".into())])),"request_id":"once"})).await;
+    assert!(status.is_success(), "{run}");
+    run
+}
+
+/// A run starts with a signal, before any worker knows its type. Go and
+/// TypeScript workers answer the first task with "waiting for history" when the
+/// workflow's first step is a race with that signal. The run learns from this
+/// answer which signals the worker takes, and the signal gets its task at once.
+#[tokio::test]
+async fn a_signal_sent_with_the_start_gets_its_task_when_the_first_turn_waits_for_history() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    runtime.set_maintenance_repair(false);
+    let app = router(runtime.clone());
+    let run = start_with_note(&app, "signal-first").await;
+    assert_eq!(request(&app, "POST", "/api/worker/register", declaring_worker("declaring")).await.0, StatusCode::CREATED);
+    let task = poll(&app, "declaring", "workflow").await;
+    assert!(task["workflow_signal_id"].is_null(), "{task}");
+    waits_for_history(&app, &task).await;
+    let task = poll(&app, "declaring", "workflow").await;
+    assert_eq!((&task["resume_source_kind"], &task["signal_name"]), (&json!("workflow_signal"), &json!("note")), "{task}");
+    let (status, body) = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(events(&history, "SignalApplied").len(), 1, "{history}");
+    assert_eq!(events(&history, "ActivityScheduled").len(), 1, "{history}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// 3.75.1 left such a run without a task and without the worker's declaration
+/// until its next repair. If the upgrade comes in between, the run goes on.
+#[tokio::test]
+async fn a_run_that_3_75_1_left_waiting_for_its_signal_goes_on() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    runtime.set_maintenance_repair(false);
+    let app = router(runtime.clone());
+    let run = start_with_note(&app, "signal-first").await;
+    assert_eq!(request(&app, "POST", "/api/worker/register", declaring_worker("declaring")).await.0, StatusCode::CREATED);
+    waits_for_history(&app, &poll(&app, "declaring", "workflow").await).await;
+    database.execute("DELETE FROM dw_run_command_contracts").await;
+    database.execute("DELETE FROM workflow_tasks WHERE status='ready'").await;
+    database.execute("UPDATE workflow_run_summaries SET liveness_state='repair_needed',repair_blocked_reason=NULL,next_task_id=NULL").await;
+    let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+    assert_eq!((status, &report["repaired_missing_tasks"]), (StatusCode::OK, &json!(1)), "{report}");
+    let mut task = poll(&app, "declaring", "workflow").await;
+    if task["workflow_signal_id"].is_null() {
+        waits_for_history(&app, &task).await;
+        task = poll(&app, "declaring", "workflow").await;
+    }
+    assert_eq!(task["signal_name"], "note", "{task}");
+    let (status, body) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":600}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(events(&history, "SignalApplied").len(), 1, "{history}");
+    runtime.close().await;
+    database.remove().await;
+}
