@@ -26,11 +26,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) const ROOT: &str = "root";
-/// The resume source of the task left when a held delivery's authority
-/// expires (Server #1991).
 /// The evidence source of a stop receipt that an attempt's own result
 /// recorded (Server #1991).
 pub(super) const RESULT_EVIDENCE: &str = "activity_result";
+/// The resume source of the task left when a held delivery's authority
+/// expires (Server #1991).
 pub(super) const AUTHORITY_EXPIRED_RESUME: &str = "cancellation_scope_authority_expired";
 const SCOPE_SCHEMA: &str = "durable-workflow.cancellation-scope/v1";
 const REQUEST_SCHEMA: &str = "durable-workflow.cancellation-scope-request/v1";
@@ -3524,13 +3524,13 @@ fn stop_receipt<'a>(events: &'a [Event], facts: &RunFacts, cancelled: &Event) ->
         return None;
     }
     let local = cancelled.payload["local_activity"] == true;
-    // A remote attempt's stop is its worker's acknowledgement or, for a
-    // scope fence, the attempt's own late result (Server #1991).
+    // A remote attempt's stop is its worker's acknowledgement or the
+    // attempt's own late result (Server #1991, #2165).
     let source = |source: &Value| {
         if local {
             source == "workflow_worker"
         } else {
-            source == "activity_worker" || (cancelled.payload.get("cancellation_scope").is_some() && source == RESULT_EVIDENCE)
+            source == "activity_worker" || source == RESULT_EVIDENCE
         }
     };
     events.iter().find(|event| {

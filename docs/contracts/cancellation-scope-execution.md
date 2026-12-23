@@ -128,7 +128,8 @@ needs worker protocol 1.20 and a claim from a worker that registered
   recorded once per fence. A repeated result records nothing, and a later
   `acknowledge-cancellation` returns the existing receipt with
   `duplicate: true`. A worker that cannot acknowledge, or never saw the
-  cancellation, therefore still releases its scope (Server #1991). Published
+  cancellation, therefore still releases its scope (Server #1991). The same
+  holds for the cancellation of a whole run (Server #2165). Published
   PHP refused such a result as stale and recorded nothing, so its delivery
   waited for an acknowledgement that never came.
 - A delivery still held when its `authority_deadline_at` passes can no
