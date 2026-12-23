@@ -605,6 +605,8 @@ mod update_deadlocks;
 mod same_run_workflow_claims;
 #[path = "execution/condition_update_signals.rs"]
 mod condition_update_signals;
+#[path = "execution/open_run_summaries.rs"]
+mod open_run_summaries;
 
 /// The Server's wall-clock windows that a test can outlast on a slow runner,
 /// with the value this binary opens its runtimes with. A registration counts

@@ -359,9 +359,20 @@ fn a_held_scope_delivery_wakes_once_when_the_simulated_clock_passes_its_authorit
         assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_authority_expired")), "{refused}");
         let (status, _) = server.call("POST", &route(&woken, "fail"), fence(&woken, waiting)).await;
         assert_eq!(status, StatusCode::OK);
+        // The run now waits for nothing. The repair pass offers one more turn,
+        // and then leaves it to its operator (Server #2129).
         server.advance(600).await;
         server.tick().await;
-        assert!(server.call("POST", &path, body).await.1["task"].is_null(), "one task for the expired authority");
+        let repaired = server.call("POST", &path, body.clone()).await.1["task"].clone();
+        assert!(repaired.is_object() && repaired["resume_source_kind"].is_null(), "{repaired}");
+        let waiting = json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the stop"}});
+        let (status, _) = server.call("POST", &route(&repaired, "fail"), fence(&repaired, waiting)).await;
+        assert_eq!(status, StatusCode::OK);
+        for _ in 0..3 {
+            server.advance(600).await;
+            server.tick().await;
+            assert!(server.call("POST", &path, body.clone()).await.1["task"].is_null(), "one repair without an effect");
+        }
         assert_eq!(server.server_error, None);
         server.close().await;
     });

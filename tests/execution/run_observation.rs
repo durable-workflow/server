@@ -245,7 +245,7 @@ async fn run_observation_activity_projection_failure_rolls_back_sqlite_transitio
 }
 
 #[tokio::test]
-async fn run_observation_activity_events_do_not_repair_a_missing_wait() {
+async fn run_observation_activity_events_do_not_rebuild_a_missing_wait() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -278,9 +278,8 @@ async fn run_observation_activity_events_do_not_repair_a_missing_wait() {
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let read = observe(&app, "default", &path).await;
     assert_eq!(read.0, StatusCode::OK, "{}", read.1);
-    assert_eq!(read.1["summary_state"], "unavailable");
-    assert!(read.1["liveness_state"].is_null());
-    assert_eq!(read.1["current_waits"]["state"], "unavailable");
+    assert_eq!(read.1["summary_state"], "observed");
+    assert_eq!(read.1["liveness_state"], "activity_task_ready", "the open task describes the run");
     assert_eq!(read.1["current_waits"]["returned_count"], 0);
     assert_eq!(
         run_history(&app, &started["workflow_id"], &started["run_id"]).await,
@@ -875,8 +874,7 @@ async fn run_observation_waits_use_matching_live_retry_metadata_and_preserve_fai
     assert!(wait["task_id"].is_null());
     let retry = poll(&app, "observation-retry-worker", "activity").await;
     let unknown_summary = observe(&app, "default", &path).await.1;
-    assert_eq!(unknown_summary["summary_state"], "unavailable");
-    assert!(unknown_summary["liveness_state"].is_null());
+    assert_eq!(unknown_summary["liveness_state"], "activity_task_leased", "{unknown_summary}");
     let failed = request(&app,"POST",&format!("/api/worker/activity-tasks/{}/fail",retry["task_id"].as_str().unwrap()),
         json!({"lease_owner":retry["lease_owner"],"activity_attempt_id":retry["activity_attempt_id"],
             "failure":{"type":"RuntimeException","message":"terminal observed failure","non_retryable":true}})).await;

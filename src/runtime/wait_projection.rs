@@ -20,7 +20,8 @@ where
 {
     /// Store each wait's chronological ordinal over all of the run's retained
     /// waits, as Workflow #941's projector does, writing only waits that moved.
-    /// Resolving a wait moves nothing, so most transitions write no positions.
+    /// Only a wait that opens, or an activity that starts, moves any
+    /// (`Transaction::waits_moved`).
     pub(super) async fn order_waits(tx: &mut Transaction<'_, DB>, run: &str) -> Result<()> {
         let mut moved = std::collections::HashSet::new();
         loop {
@@ -70,6 +71,7 @@ where
         let wait = format!("update:{update}");
         if kind == "UpdateAccepted" {
             let sequence = wait_sequence(&payload["command"])?;
+            tx.waits_moved(run);
             Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,status,source_status,summary,opened_at,target_name,target_type,task_backed,external_only,resume_source_kind,resume_source_id,command_id,command_sequence,command_status,history_authority,created_at,updated_at) SELECT $1,id,workflow_instance_id,$2,$3,'update','open','accepted',$4,$5,$6,'update',FALSE,FALSE,'workflow_update',$7,$8,$9,'accepted','typed_history',$10,$11 FROM workflow_runs WHERE id=$12")
                 .bind(projection_id(run, &wait)).bind(wait).bind(sequence - 1).bind(format!("Waiting for update {name}."))
                 .bind(DB::bind_time(at)).bind(name).bind(update).bind(super::text(payload, "workflow_command_id")?)
@@ -116,6 +118,7 @@ where
         let label = super::text(payload, "child_workflow_type")?;
         if event_type == "ChildWorkflowScheduled" {
             let sequence = wait_sequence(payload)?;
+            tx.waits_moved(run_id);
             Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,sequence,status,source_status,summary,opened_at,target_name,target_type,task_backed,external_only,resume_source_kind,resume_source_id,history_authority,created_at,updated_at) SELECT $1,id,workflow_instance_id,$2,$3,'child',$4,'open','waiting',$5,$6,$7,$8,FALSE,FALSE,'child_workflow_run',$9,'typed_history',$10,$11 FROM workflow_runs WHERE id=$12")
                 .bind(projection_id(run_id, &wait_id)).bind(wait_id).bind(sequence-1).bind(sequence)
                 .bind(format!("Waiting for child workflow {label}."))
@@ -156,6 +159,7 @@ where
         let projection_id = projection_id(&run_id, &wait_id);
         let sequence = DB::number(activity, "sequence")?;
         let activity_type = DB::string(activity, "activity_type")?;
+        tx.waits_moved(&run_id);
         Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,sequence,status,source_status,summary,opened_at,target_type,task_backed,external_only,resume_source_kind,resume_source_id,task_id,task_type,task_status,history_authority,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'activity',$6,'open','pending',$7,$8,$9,TRUE,FALSE,'activity_execution',$10,$11,'activity','ready','typed_history',$12,$13)")
             .bind(projection_id).bind(run_id).bind(workflow_instance_id)
             .bind(wait_id).bind(sequence - 1).bind(sequence)
@@ -195,6 +199,7 @@ where
             Self::query("UPDATE workflow_run_waits SET source_status='pending',task_id=$1,task_type='activity',task_status='ready',task_backed=TRUE,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND status='open'")
                 .bind(task_id).bind(DB::bind_time(at)).bind(run_id).bind(wait_id).execute(&mut **tx).await?;
         } else if event_type == "ActivityStarted" {
+            tx.waits_moved(run_id);
             Self::query("UPDATE workflow_run_waits SET source_status='running',task_status='leased',opened_at=$1,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND status='open'")
                 .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id).bind(wait_id).execute(&mut **tx).await?;
         } else {
@@ -237,6 +242,7 @@ where
         // and signal timeout tasks retain their own wait identities.
         let wait_id = format!("timer:{timer_id}");
         let projection_id = projection_id(run_id, &wait_id);
+        tx.waits_moved(run_id);
         Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,sequence,status,source_status,summary,opened_at,deadline_at,target_type,task_backed,external_only,resume_source_kind,resume_source_id,task_id,task_type,task_status,history_authority,created_at,updated_at) SELECT $1,id,workflow_instance_id,$2,$3,'timer',$4,'open','pending','Waiting for timer.',$5,$6,'timer',TRUE,FALSE,'timer',$7,$8,'timer','ready','typed_history',$9,$10 FROM workflow_runs WHERE id=$11")
             .bind(projection_id).bind(wait_id).bind(sequence - 1).bind(sequence)
             .bind(DB::bind_time(at)).bind(DB::bind_time(fire_at)).bind(timer_id).bind(task_id)
@@ -294,6 +300,7 @@ where
                     )
                 },
             );
+            tx.waits_moved(run_id);
             Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,sequence,status,source_status,summary,opened_at,target_name,target_type,task_backed,external_only,resume_source_kind,history_authority,created_at,updated_at) SELECT $1,id,workflow_instance_id,$2,$3,'condition',$4,'open','waiting',$5,$6,$7,'condition',FALSE,TRUE,'external_input','typed_history',$8,$9 FROM workflow_runs WHERE id=$10")
                 .bind(projection_id).bind(wait_id).bind(sequence - 1).bind(sequence)
                 .bind(summary)
@@ -370,6 +377,7 @@ where
             } else {
                 format!("Waiting for signal {name}.")
             };
+            tx.waits_moved(run_id);
             Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,sequence,status,source_status,summary,opened_at,target_name,task_backed,external_only,resume_source_kind,history_authority,created_at,updated_at) SELECT $1,id,workflow_instance_id,$2,$3,'signal',$4,'open','waiting',$5,$6,$7,FALSE,TRUE,'signal','typed_history',$8,$9 FROM workflow_runs WHERE id=$10")
                 .bind(projection_id).bind(wait_id).bind(sequence - 1).bind(sequence)
                 .bind(summary)

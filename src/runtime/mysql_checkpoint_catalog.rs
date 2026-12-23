@@ -40,8 +40,7 @@ impl CheckpointCode {
 
     /// Whether a Server can run on this database: with the whole code, or
     /// without a part that its database user may not create (Server #2105).
-    /// Without all triggers no cached child summary is reused ([`epoch`]). A
-    /// view without its function is broken, and breaks a dump as well.
+    /// A view without its function is broken, and breaks a dump as well.
     pub(super) fn usable(self) -> bool {
         !self.predecessor_routine && (!self.view || self.routine)
     }
@@ -340,48 +339,6 @@ fn matches_triggers(rows: &[Trigger]) -> Option<u32> {
         })?;
         Some(found | 1 << index)
     })
-}
-
-/// What [`epoch`] needs of each trigger in this database. `created` doesn't
-/// depend on the session's time zone, and `age` comes from the database's own
-/// clock. A user without the `TRIGGER` right gets no rows. MariaDB would list
-/// the triggers, without their bodies.
-pub(in crate::runtime) const EPOCH_SQL: &str = "SELECT TRIGGER_NAME AS name,EVENT_OBJECT_TABLE AS watched,EVENT_MANIPULATION AS event,ACTION_TIMING AS timing,
-    ACTION_ORIENTATION AS orientation,CAST(ACTION_ORDER AS SIGNED) AS position,SHA2(TRIM(TRAILING ';' FROM TRIM(ACTION_STATEMENT)),256) AS body,
-    CAST(UNIX_TIMESTAMP(CREATED) AS CHAR) AS created,CAST(COALESCE(TIMESTAMPDIFF(SECOND,CREATED,NOW()),0) AS SIGNED) AS age
-    FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE() AND ACTION_STATEMENT IS NOT NULL ORDER BY TRIGGER_NAME LIMIT 28";
-
-/// One row of [`EPOCH_SQL`].
-pub(in crate::runtime) struct Installed {
-    pub(in crate::runtime) name: String,
-    pub(in crate::runtime) watched: String,
-    pub(in crate::runtime) event: String,
-    pub(in crate::runtime) timing: String,
-    pub(in crate::runtime) orientation: String,
-    pub(in crate::runtime) position: i64,
-    pub(in crate::runtime) body: String,
-    pub(in crate::runtime) created: Option<String>,
-    pub(in crate::runtime) age: i64,
-}
-
-/// Names the triggers that watch a cached child summary: which they are and
-/// when each was created. A summary may be reused only while this stays the
-/// same. Triggers that were away for a while have another time, so a change
-/// they missed is never taken for none (Server #2105).
-///
-/// `None` if one is missing, another trigger exists, one differs from the
-/// compiled definition, or one was created in the last two seconds, when its
-/// time may not tell it from the one before.
-pub(in crate::runtime) fn epoch(installed: Vec<Installed>) -> Option<String> {
-    let mut times = Sha256::new();
-    let mut rows = Vec::new();
-    for trigger in installed {
-        let created = trigger.created.filter(|_| trigger.age >= 2)?;
-        times.update(format!("{}\n{created}\n", trigger.name));
-        rows.push((trigger.name, trigger.watched, trigger.event, trigger.timing, trigger.orientation, trigger.position, trigger.body, 1));
-    }
-    (matches_triggers(&rows)? == all_triggers())
-        .then(|| times.finalize().iter().take(8).map(|byte| format!("{byte:02x}")).collect())
 }
 
 pub(super) fn mismatch() -> super::super::RuntimeError {
