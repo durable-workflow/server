@@ -1,8 +1,8 @@
 {{- /*
-Explicit native schema upgrade. A native Server never upgrades its schema at
-startup: on an older schema it refuses with native_schema_upgrade_required.
-The image's schema-upgrade command moves a database to the image's schema,
-and needs every native Server stopped and a database backup taken first.
+Native schema upgrade before the new pods start, for the backup and for a
+database account that only this Job has. Without it, the first new pod upgrades
+the schema. Every native Server has to be stopped and a database backup taken
+first.
 This pre-upgrade hook renders only during helm upgrade with
 native.schemaUpgrade.enabled, and only when live cluster state proves every
 native Server is stopped (validateNativeSchemaUpgradeAuthority). Installs,

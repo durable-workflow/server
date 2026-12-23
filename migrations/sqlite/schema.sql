@@ -5,10 +5,6 @@ CREATE TABLE "activity_attempts" ("id" varchar not null, "workflow_run_id" varch
 
 CREATE TABLE "activity_executions" ("id" varchar not null, "workflow_run_id" varchar not null, "sequence" integer not null, "activity_class" varchar not null, "activity_type" varchar not null, "status" varchar not null, "payload_codec" varchar, "arguments" text, "result" text, "exception" text, "connection" varchar, "queue" varchar, "attempt_count" integer not null default '1', "current_attempt_id" varchar, "retry_policy" text, "parallel_group_path" text, "activity_options" text, "schedule_deadline_at" datetime, "close_deadline_at" datetime, "schedule_to_close_deadline_at" datetime, "heartbeat_deadline_at" datetime, "started_at" datetime, "closed_at" datetime, "last_heartbeat_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "failed_jobs" ("id" integer primary key autoincrement not null, "uuid" varchar not null, "connection" text not null, "queue" text not null, "payload" text not null, "exception" text not null, "failed_at" datetime not null default CURRENT_TIMESTAMP);
-
-CREATE TABLE "jobs" ("id" integer primary key autoincrement not null, "queue" varchar not null, "payload" text not null, "attempts" integer not null, "reserved_at" integer, "available_at" integer not null, "created_at" integer not null);
-
 CREATE TABLE "migrations" ("id" integer primary key autoincrement not null, "migration" varchar not null, "batch" integer not null);
 
 CREATE TABLE "runtime_credentials" ("id" varchar not null, "name" varchar, "subject" varchar not null, "roles" text not null, "tenant" varchar not null, "claims" text, "token_prefix" varchar not null, "token_hash" varchar not null, "expires_at" datetime, "revoked_at" datetime, "rotated_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
@@ -319,27 +315,17 @@ CREATE TABLE dw_run_summary_outbox (
 
 CREATE UNIQUE INDEX "activity_attempts_activity_execution_id_attempt_number_unique" on "activity_attempts" ("activity_execution_id", "attempt_number");
 
-CREATE INDEX "activity_attempts_activity_execution_id_index" on "activity_attempts" ("activity_execution_id");
-
 CREATE INDEX "activity_attempts_workflow_run_id_index" on "activity_attempts" ("workflow_run_id");
 
 CREATE INDEX "activity_attempts_workflow_task_id_index" on "activity_attempts" ("workflow_task_id");
 
 CREATE INDEX "activity_exec_prom_metrics_series_idx" on "activity_executions" ("workflow_run_id", "queue", "activity_type");
 
-CREATE INDEX "activity_executions_workflow_run_id_index" on "activity_executions" ("workflow_run_id");
-
 CREATE UNIQUE INDEX "activity_executions_workflow_run_id_sequence_unique" on "activity_executions" ("workflow_run_id", "sequence");
 
 CREATE INDEX "child_calls_child_parent" on "workflow_child_calls" ("resolved_child_instance_id", "parent_workflow_run_id");
 
 CREATE INDEX "child_calls_parent_seq" on "workflow_child_calls" ("parent_workflow_run_id", "sequence");
-
-CREATE INDEX "child_calls_parent_status" on "workflow_child_calls" ("parent_workflow_run_id", "status");
-
-CREATE UNIQUE INDEX "failed_jobs_uuid_unique" on "failed_jobs" ("uuid");
-
-CREATE INDEX "jobs_queue_index" on "jobs" ("queue");
 
 CREATE INDEX "runtime_credentials_expires_at_index" on "runtime_credentials" ("expires_at");
 
@@ -351,8 +337,6 @@ CREATE UNIQUE INDEX "runtime_credentials_token_hash_unique" on "runtime_credenti
 
 CREATE INDEX "runtime_external_payloads_expires_at_index" on "runtime_external_payloads" ("expires_at");
 
-CREATE INDEX "runtime_external_payloads_namespace_index" on "runtime_external_payloads" ("namespace");
-
 CREATE UNIQUE INDEX "runtime_external_payloads_namespace_uri_unique" on "runtime_external_payloads" ("namespace", "storage_uri_sha256");
 
 CREATE INDEX "runtime_external_payloads_reclamation_idx" on "runtime_external_payloads" ("retained_at", "expires_at", "upload_status");
@@ -360,8 +344,6 @@ CREATE INDEX "runtime_external_payloads_reclamation_idx" on "runtime_external_pa
 CREATE INDEX "runtime_payload_completion_budgets_expires_at_index" on "runtime_payload_completion_budgets" ("expires_at");
 
 CREATE INDEX "runtime_payload_completion_budgets_namespace_index" on "runtime_payload_completion_budgets" ("namespace");
-
-CREATE INDEX "search_attribute_definitions_namespace_index" on "search_attribute_definitions" ("namespace");
 
 CREATE UNIQUE INDEX "search_attribute_definitions_namespace_name_unique" on "search_attribute_definitions" ("namespace", "name");
 
@@ -385,8 +367,6 @@ CREATE UNIQUE INDEX "wf_inbound_items_stream_position_unique" on "workflow_inbou
 
 CREATE UNIQUE INDEX "wf_inbound_streams_ns_instance_name_unique" on "workflow_inbound_streams" ("namespace", "workflow_instance_id", "stream_name");
 
-CREATE INDEX "wf_msgs_instance_stream_seq" on "workflow_messages" ("workflow_instance_id", "stream_key", "sequence");
-
 CREATE INDEX "wf_msgs_run_dir_state" on "workflow_messages" ("workflow_run_id", "direction", "consume_state");
 
 CREATE INDEX "wf_msgs_stream_seq_state" on "workflow_messages" ("stream_key", "sequence", "consume_state");
@@ -399,8 +379,6 @@ CREATE INDEX "wf_schedule_history_event_recorded_idx" on "workflow_schedule_hist
 
 CREATE INDEX "wf_schedule_history_instance_idx" on "workflow_schedule_history_events" ("workflow_instance_id");
 
-CREATE INDEX "wf_schedule_history_namespace_idx" on "workflow_schedule_history_events" ("namespace");
-
 CREATE INDEX "wf_schedule_history_namespace_schedule_idx" on "workflow_schedule_history_events" ("namespace", "schedule_id");
 
 CREATE INDEX "wf_schedule_history_occurrence_idx" on "workflow_schedule_history_events" ("workflow_schedule_id", "event_type", "occurrence_at_utc");
@@ -411,15 +389,11 @@ CREATE INDEX "wf_schedule_history_schedule_idx" on "workflow_schedule_history_ev
 
 CREATE UNIQUE INDEX "wf_schedule_history_schedule_sequence_unique" on "workflow_schedule_history_events" ("workflow_schedule_id", "sequence");
 
-CREATE INDEX "wf_schedule_history_workflow_schedule_idx" on "workflow_schedule_history_events" ("workflow_schedule_id");
-
 CREATE INDEX "wf_service_calls_accepted_at_idx" on "workflow_service_calls" ("accepted_at");
 
 CREATE INDEX "wf_service_calls_binding_kind_idx" on "workflow_service_calls" ("resolved_binding_kind");
 
 CREATE INDEX "wf_service_calls_caller_instance_idx" on "workflow_service_calls" ("caller_workflow_instance_id");
-
-CREATE INDEX "wf_service_calls_caller_namespace_idx" on "workflow_service_calls" ("caller_namespace");
 
 CREATE INDEX "wf_service_calls_caller_outcome_idx" on "workflow_service_calls" ("caller_namespace", "outcome");
 
@@ -439,8 +413,6 @@ CREATE INDEX "wf_service_calls_linked_update_idx" on "workflow_service_calls" ("
 
 CREATE INDEX "wf_service_calls_mode_idx" on "workflow_service_calls" ("operation_mode");
 
-CREATE INDEX "wf_service_calls_namespace_idx" on "workflow_service_calls" ("namespace");
-
 CREATE INDEX "wf_service_calls_namespace_outcome_idx" on "workflow_service_calls" ("namespace", "outcome");
 
 CREATE INDEX "wf_service_calls_namespace_status_idx" on "workflow_service_calls" ("namespace", "status");
@@ -459,15 +431,11 @@ CREATE INDEX "wf_service_calls_service_idx" on "workflow_service_calls" ("workfl
 
 CREATE INDEX "wf_service_calls_status_idx" on "workflow_service_calls" ("status");
 
-CREATE INDEX "wf_service_calls_target_namespace_idx" on "workflow_service_calls" ("target_namespace");
-
 CREATE INDEX "wf_service_calls_target_outcome_idx" on "workflow_service_calls" ("target_namespace", "outcome");
 
 CREATE INDEX "wf_service_calls_target_status_idx" on "workflow_service_calls" ("target_namespace", "status");
 
 CREATE INDEX "wf_service_endpoints_name_idx" on "workflow_service_endpoints" ("endpoint_name");
-
-CREATE INDEX "wf_service_endpoints_namespace_idx" on "workflow_service_endpoints" ("namespace");
 
 CREATE UNIQUE INDEX "wf_service_endpoints_namespace_name_unique" on "workflow_service_endpoints" ("namespace", "endpoint_name");
 
@@ -478,8 +446,6 @@ CREATE INDEX "wf_service_ops_endpoint_idx" on "workflow_service_operations" ("wo
 CREATE INDEX "wf_service_ops_mode_idx" on "workflow_service_operations" ("operation_mode");
 
 CREATE INDEX "wf_service_ops_name_idx" on "workflow_service_operations" ("operation_name");
-
-CREATE INDEX "wf_service_ops_namespace_idx" on "workflow_service_operations" ("namespace");
 
 CREATE INDEX "wf_service_ops_namespace_name_idx" on "workflow_service_operations" ("namespace", "operation_name");
 
@@ -493,8 +459,6 @@ CREATE INDEX "wf_services_name_idx" on "workflow_services" ("service_name");
 
 CREATE UNIQUE INDEX "wf_services_namespace_endpoint_name_unique" on "workflow_services" ("namespace", "workflow_service_endpoint_id", "service_name");
 
-CREATE INDEX "wf_services_namespace_idx" on "workflow_services" ("namespace");
-
 CREATE INDEX "wf_services_namespace_name_idx" on "workflow_services" ("namespace", "service_name");
 
 CREATE INDEX "wfrs_namespace_status_sort_idx" on "workflow_run_summaries" ("namespace", "status_bucket", "sort_timestamp", "id");
@@ -506,10 +470,6 @@ CREATE INDEX "wfrs_prom_metrics_series_idx" on "workflow_run_summaries" ("namesp
 CREATE UNIQUE INDEX "workflow_build_id_rollouts_scope_unique" on "workflow_worker_build_id_rollouts" ("namespace", "task_queue", "build_id");
 
 CREATE INDEX "workflow_child_calls_parent_workflow_instance_id_index" on "workflow_child_calls" ("parent_workflow_instance_id");
-
-CREATE INDEX "workflow_child_calls_parent_workflow_run_id_index" on "workflow_child_calls" ("parent_workflow_run_id");
-
-CREATE INDEX "workflow_child_calls_resolved_child_instance_id_index" on "workflow_child_calls" ("resolved_child_instance_id");
 
 CREATE INDEX "workflow_child_calls_resolved_child_run_id_index" on "workflow_child_calls" ("resolved_child_run_id");
 
@@ -535,21 +495,13 @@ CREATE INDEX "workflow_commands_source_index" on "workflow_commands" ("source");
 
 CREATE INDEX "workflow_commands_status_index" on "workflow_commands" ("status");
 
-CREATE INDEX "workflow_commands_workflow_instance_id_index" on "workflow_commands" ("workflow_instance_id");
-
 CREATE INDEX "workflow_commands_workflow_run_id_index" on "workflow_commands" ("workflow_run_id");
 
 CREATE INDEX "workflow_durable_stream_items_namespace_index" on "workflow_durable_stream_items" ("namespace");
 
-CREATE INDEX "workflow_durable_stream_items_workflow_run_id_index" on "workflow_durable_stream_items" ("workflow_run_id");
-
-CREATE INDEX "workflow_durable_streams_namespace_index" on "workflow_durable_streams" ("namespace");
-
 CREATE INDEX "workflow_durable_streams_status_index" on "workflow_durable_streams" ("status");
 
 CREATE INDEX "workflow_durable_streams_workflow_instance_id_index" on "workflow_durable_streams" ("workflow_instance_id");
-
-CREATE INDEX "workflow_durable_streams_workflow_run_id_index" on "workflow_durable_streams" ("workflow_run_id");
 
 CREATE INDEX "workflow_failures_failure_category_index" on "workflow_failures" ("failure_category");
 
@@ -558,8 +510,6 @@ CREATE INDEX "workflow_failures_source_kind_source_id_index" on "workflow_failur
 CREATE INDEX "workflow_failures_workflow_run_id_index" on "workflow_failures" ("workflow_run_id");
 
 CREATE INDEX "workflow_history_events_workflow_command_id_index" on "workflow_history_events" ("workflow_command_id");
-
-CREATE INDEX "workflow_history_events_workflow_run_id_index" on "workflow_history_events" ("workflow_run_id");
 
 CREATE UNIQUE INDEX "workflow_history_events_workflow_run_id_sequence_unique" on "workflow_history_events" ("workflow_run_id", "sequence");
 
@@ -571,8 +521,6 @@ CREATE INDEX "workflow_inbound_stream_items_consumed_task_id_index" on "workflow
 
 CREATE INDEX "workflow_inbound_stream_items_delivered_run_id_index" on "workflow_inbound_stream_items" ("delivered_run_id");
 
-CREATE INDEX "workflow_inbound_stream_items_namespace_index" on "workflow_inbound_stream_items" ("namespace");
-
 CREATE INDEX "workflow_inbound_stream_items_payload_released_at_index" on "workflow_inbound_stream_items" ("payload_released_at");
 
 CREATE INDEX "workflow_inbound_stream_items_workflow_command_id_index" on "workflow_inbound_stream_items" ("workflow_command_id");
@@ -582,8 +530,6 @@ CREATE INDEX "workflow_inbound_stream_items_workflow_instance_id_index" on "work
 CREATE INDEX "workflow_inbound_streams_cleanup_blocked_run_id_index" on "workflow_inbound_streams" ("cleanup_blocked_run_id");
 
 CREATE INDEX "workflow_inbound_streams_cursor_checkpoint_run_id_index" on "workflow_inbound_streams" ("cursor_checkpoint_run_id");
-
-CREATE INDEX "workflow_inbound_streams_namespace_index" on "workflow_inbound_streams" ("namespace");
 
 CREATE INDEX "workflow_inbound_streams_waiting_run_id_index" on "workflow_inbound_streams" ("waiting_run_id");
 
@@ -605,8 +551,6 @@ CREATE INDEX "workflow_links_parent_sequence_type_index" on "workflow_links" ("p
 
 CREATE INDEX "workflow_links_parent_workflow_instance_id_index" on "workflow_links" ("parent_workflow_instance_id");
 
-CREATE INDEX "workflow_links_parent_workflow_run_id_index" on "workflow_links" ("parent_workflow_run_id");
-
 CREATE INDEX "workflow_memos_instance_key" on "workflow_memos" ("workflow_instance_id", "key");
 
 CREATE UNIQUE INDEX "workflow_memos_run_key_unique" on "workflow_memos" ("workflow_run_id", "key");
@@ -624,14 +568,6 @@ CREATE INDEX "workflow_messages_idempotency_key_index" on "workflow_messages" ("
 CREATE INDEX "workflow_messages_sequence_index" on "workflow_messages" ("sequence");
 
 CREATE INDEX "workflow_messages_source_workflow_instance_id_index" on "workflow_messages" ("source_workflow_instance_id");
-
-CREATE INDEX "workflow_messages_stream_key_index" on "workflow_messages" ("stream_key");
-
-CREATE INDEX "workflow_messages_target_workflow_instance_id_index" on "workflow_messages" ("target_workflow_instance_id");
-
-CREATE INDEX "workflow_messages_workflow_instance_id_index" on "workflow_messages" ("workflow_instance_id");
-
-CREATE INDEX "workflow_messages_workflow_run_id_index" on "workflow_messages" ("workflow_run_id");
 
 CREATE UNIQUE INDEX "workflow_namespaces_name_unique" on "workflow_namespaces" ("name");
 
@@ -658,10 +594,6 @@ CREATE INDEX "workflow_run_lineage_entries_sequence_index" on "workflow_run_line
 CREATE INDEX "workflow_run_lineage_entries_status_bucket_index" on "workflow_run_lineage_entries" ("status_bucket");
 
 CREATE INDEX "workflow_run_lineage_entries_status_index" on "workflow_run_lineage_entries" ("status");
-
-CREATE INDEX "workflow_run_lineage_entries_workflow_instance_id_index" on "workflow_run_lineage_entries" ("workflow_instance_id");
-
-CREATE INDEX "workflow_run_lineage_entries_workflow_run_id_index" on "workflow_run_lineage_entries" ("workflow_run_id");
 
 CREATE INDEX "workflow_run_lineage_instance_direction_type_index" on "workflow_run_lineage_entries" ("workflow_instance_id", "direction", "link_type");
 
@@ -699,10 +631,6 @@ CREATE INDEX "workflow_run_timeline_entries_timer_id_index" on "workflow_run_tim
 
 CREATE INDEX "workflow_run_timeline_entries_type_index" on "workflow_run_timeline_entries" ("type");
 
-CREATE INDEX "workflow_run_timeline_entries_workflow_instance_id_index" on "workflow_run_timeline_entries" ("workflow_instance_id");
-
-CREATE INDEX "workflow_run_timeline_entries_workflow_run_id_index" on "workflow_run_timeline_entries" ("workflow_run_id");
-
 CREATE INDEX "workflow_run_timeline_instance_kind_recorded_index" on "workflow_run_timeline_entries" ("workflow_instance_id", "kind", "recorded_at");
 
 CREATE UNIQUE INDEX "workflow_run_timeline_run_event_unique" on "workflow_run_timeline_entries" ("workflow_run_id", "history_event_id");
@@ -729,13 +657,7 @@ CREATE INDEX "workflow_run_timer_entries_status_index" on "workflow_run_timer_en
 
 CREATE INDEX "workflow_run_timer_entries_timer_kind_index" on "workflow_run_timer_entries" ("timer_kind");
 
-CREATE INDEX "workflow_run_timer_entries_workflow_instance_id_index" on "workflow_run_timer_entries" ("workflow_instance_id");
-
-CREATE INDEX "workflow_run_timer_entries_workflow_run_id_index" on "workflow_run_timer_entries" ("workflow_run_id");
-
 CREATE INDEX "workflow_run_timers_status_fire_at_index" on "workflow_run_timers" ("status", "fire_at");
-
-CREATE INDEX "workflow_run_timers_workflow_run_id_index" on "workflow_run_timers" ("workflow_run_id");
 
 CREATE UNIQUE INDEX "workflow_run_timers_workflow_run_id_sequence_unique" on "workflow_run_timers" ("workflow_run_id", "sequence");
 
@@ -767,10 +689,6 @@ CREATE INDEX "workflow_run_waits_task_backed_index" on "workflow_run_waits" ("ta
 
 CREATE INDEX "workflow_run_waits_task_id_index" on "workflow_run_waits" ("task_id");
 
-CREATE INDEX "workflow_run_waits_workflow_instance_id_index" on "workflow_run_waits" ("workflow_instance_id");
-
-CREATE INDEX "workflow_run_waits_workflow_run_id_index" on "workflow_run_waits" ("workflow_run_id");
-
 CREATE INDEX "workflow_runs_archive_command_id_index" on "workflow_runs" ("archive_command_id");
 
 CREATE INDEX "workflow_runs_archived_at_index" on "workflow_runs" ("archived_at");
@@ -787,8 +705,6 @@ CREATE INDEX "workflow_runs_import_source_index" on "workflow_runs" ("import_sou
 
 CREATE INDEX "workflow_runs_imported_at_index" on "workflow_runs" ("imported_at");
 
-CREATE INDEX "workflow_runs_namespace_index" on "workflow_runs" ("namespace");
-
 CREATE INDEX "workflow_runs_namespace_status_quota_idx" on "workflow_runs" ("namespace", "status");
 
 CREATE INDEX "workflow_runs_prom_metrics_queue_idx" on "workflow_runs" ("namespace", "queue");
@@ -797,13 +713,9 @@ CREATE INDEX "workflow_runs_sticky_until_index" on "workflow_runs" ("sticky_unti
 
 CREATE INDEX "workflow_runs_sticky_worker_id_index" on "workflow_runs" ("sticky_worker_id");
 
-CREATE INDEX "workflow_runs_workflow_instance_id_index" on "workflow_runs" ("workflow_instance_id");
-
 CREATE UNIQUE INDEX "workflow_runs_workflow_instance_id_run_number_unique" on "workflow_runs" ("workflow_instance_id", "run_number");
 
 CREATE INDEX "workflow_schedules_latest_workflow_instance_id_index" on "workflow_schedules" ("latest_workflow_instance_id");
-
-CREATE INDEX "workflow_schedules_namespace_index" on "workflow_schedules" ("namespace");
 
 CREATE UNIQUE INDEX "workflow_schedules_namespace_schedule_id_unique" on "workflow_schedules" ("namespace", "schedule_id");
 
@@ -818,10 +730,6 @@ CREATE INDEX "workflow_search_attributes_value_float_index" on "workflow_search_
 CREATE INDEX "workflow_search_attributes_value_int_index" on "workflow_search_attributes" ("value_int");
 
 CREATE INDEX "workflow_search_attributes_value_keyword_index" on "workflow_search_attributes" ("value_keyword");
-
-CREATE INDEX "workflow_search_attributes_workflow_instance_id_index" on "workflow_search_attributes" ("workflow_instance_id");
-
-CREATE INDEX "workflow_search_attributes_workflow_run_id_index" on "workflow_search_attributes" ("workflow_run_id");
 
 CREATE INDEX "workflow_search_attrs_instance_key_type" on "workflow_search_attributes" ("workflow_instance_id", "key", "type");
 
@@ -874,8 +782,6 @@ CREATE UNIQUE INDEX "workflow_update_validation_tasks_idempotency_key_unique" on
 CREATE INDEX "workflow_update_validation_tasks_lease_expires_at_index" on "workflow_update_validation_tasks" ("lease_expires_at");
 
 CREATE INDEX "workflow_update_validation_tasks_lease_owner_index" on "workflow_update_validation_tasks" ("lease_owner");
-
-CREATE INDEX "workflow_update_validation_tasks_namespace_index" on "workflow_update_validation_tasks" ("namespace");
 
 CREATE INDEX "workflow_update_validation_tasks_status_index" on "workflow_update_validation_tasks" ("status");
 
@@ -985,4 +891,4 @@ CREATE INDEX dw_waterline_sessions_idle_expiry ON dw_waterline_sessions (idle_ex
 
 CREATE INDEX dw_run_summary_outbox_run ON dw_run_summary_outbox (run_id, id);
 
-INSERT INTO dw_server_schema VALUES ('rust-development', 34);
+INSERT INTO dw_server_schema VALUES ('rust-development', 35);

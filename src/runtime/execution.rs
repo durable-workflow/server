@@ -1181,6 +1181,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// The Server is told to stop: held polls end empty, so that it stops at
+    /// once and hands out no task whose result couldn't be delivered.
+    pub fn end_polls(&self) {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.end_polls(),
+            Storage::Postgres(store) => store.end_polls(),
+            Storage::MySql(store) => store.end_polls(),
+        }
+    }
+
     pub async fn close(&self) {
         self.scheduler.close().await;
         match &*self.storage {

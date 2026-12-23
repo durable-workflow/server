@@ -273,9 +273,8 @@ Upgrade order:
    shifting external traffic.
 
 Patch releases within a minor line keep the schema, so the steps above are
-enough. A release whose notes announce a schema change refuses to start on the
-earlier schema (`native_schema_upgrade_required`). For that release, stop the
-Server, back up, and run the new image's `schema-upgrade` once before step 4, as
+enough. A release whose notes announce a schema change upgrades the database when
+it starts. For that release, stop the Server before the backup, as
 [Upgrading the Server](upgrading.md) shows.
 
 The image generates an internal runtime key automatically. Set `DW_SERVER_KEY`
@@ -301,8 +300,8 @@ sticky sessions are not required.
 
 Replacing replicas one at a time is supported between patch releases of one
 native minor line, which share a schema. A release that changes the schema is
-stop-the-world: stop every replica, back up, run `schema-upgrade`, then start
-the new replicas. SQLite, active/active multi-region and provider-specific
+stop-the-world: stop every replica, back up, then start the new replicas. The
+first one upgrades the database. SQLite, active/active multi-region and provider-specific
 failover semantics are outside this contract.
 
 The CI harness in `docker-compose.small-cluster.yml` runs the MySQL and
@@ -3478,8 +3477,8 @@ Across Compose, plain Docker, and Kubernetes, the supported bootstrap contract
 is the same: on MySQL, MariaDB or PostgreSQL, run the image's
 `schema-bootstrap` command once before starting the API replicas (SQLite
 creates its schema on first start). A single Server also creates it itself when
-it starts on an empty database. A replica never upgrades an existing schema on
-start. `/api/health` is a liveness check; `/api/ready` is the
+it starts on an empty database, and upgrades the schema of an earlier release.
+`/api/health` is a liveness check; `/api/ready` is the
 readiness check to gate workers and load balancers. It checks the database,
 the native schema and the in-process maintenance loop.
 

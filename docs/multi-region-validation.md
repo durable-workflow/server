@@ -117,9 +117,7 @@ workflow library contract:
 1. Stop write traffic to the failed region.
 2. Confirm replication state against the published RPO.
 3. Promote the standby database using its native promotion path.
-4. Run any release-required schema command on the new primary
-   (`schema-check` with the image you will start; `schema-upgrade` only when
-   the release requires it).
+4. Run `schema-check` on the new primary, with the image that you will start.
 5. Start the API nodes in the new active region and wait for `/api/ready`.
 6. Switch worker endpoints to the new active API endpoint.
 7. Switch operator and external traffic to the new active region.

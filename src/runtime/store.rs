@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Pool, Type};
-use std::{sync::Arc, time::Duration};
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::sync::{Mutex, Notify, Semaphore};
 use ulid::Ulid;
 
@@ -378,6 +378,9 @@ pub(super) struct Store<DB: Backend> {
     #[cfg(debug_assertions)]
     pub(super) group_audit_pool: Arc<std::sync::OnceLock<Pool<DB>>>,
     pub(super) wake: Arc<Notify>,
+    /// Set when the Server is told to stop: a held poll ends empty, and no task
+    /// is handed out whose result the worker couldn't deliver any more.
+    stopping: Arc<AtomicBool>,
     pub(super) history_wakes: Arc<super::history_waits::HistoryWakes>,
     /// `DW_ASYNC_RUN_SUMMARY` (Server #1683): the projector's queue and the
     /// repair sweep, shared by every namespace store of this node.
@@ -772,6 +775,7 @@ where
             #[cfg(debug_assertions)]
             group_audit_pool: Arc::default(),
             wake: Arc::new(Notify::new()),
+            stopping: Arc::default(),
             history_wakes: Arc::default(),
             summary_folds: Arc::default(),
             lost_wakes: Arc::default(),
@@ -841,6 +845,7 @@ where
             #[cfg(debug_assertions)]
             group_audit_pool: self.group_audit_pool.clone(),
             wake: self.wake.clone(),
+            stopping: self.stopping.clone(),
             history_wakes: self.history_wakes.clone(),
             run_summaries: self.run_summaries.clone(),
             summary_folds: self.summary_folds.clone(),
@@ -953,6 +958,16 @@ where
             }
         }
         true
+    }
+
+    /// Ends every held poll of this process now, and the ones that still arrive.
+    pub(super) fn end_polls(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    pub(super) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     pub(super) async fn close(&self) {
@@ -1885,7 +1900,7 @@ where
                 }
             }
             // The page read that follows the deadline reads the run anyway.
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || self.stopping() {
                 return Ok(());
             }
             // Timed reads observe commits made on another node. The read
@@ -3637,6 +3652,10 @@ where
             check_storage_admission()?;
             // Register the notification before probing.
             let wake = self.wake.notified();
+            if self.stopping() {
+                return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
+                    .map(|answer| activity_server_time(kind, answer));
+            }
             let first_probe = std::mem::take(&mut first);
             let first_activity_fence = fence.as_ref().filter(|_| first_probe && can_probe_activity_first
                 && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
@@ -5769,6 +5788,10 @@ where
             .bind(&run_id)
             .execute(&mut *tx)
             .await?;
+        // A worker that waits for history has accepted the run like one that
+        // completes a task. A run that started before its worker registered
+        // learns here which signals it takes, and gets the next one's task.
+        Self::bind_update_contract(&mut tx, &task).await?;
         // PHP releases the run and schedules its next message together.
         Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, HeldWaits::Scoped).await?;
         // A stop receipt that arrived during this claim wakes the scope

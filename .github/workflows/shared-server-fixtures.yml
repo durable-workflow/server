@@ -491,9 +491,8 @@ jobs:
           path: fixture-summary
           retention-days: 1
 
-  # Server #2140: databases that released Servers created, with open runs in
-  # them, upgraded by this build. It also restores the backups from before and
-  # after the upgrade, and kills the upgrade on MySQL and MariaDB.
+  # Server #2140: this build starts on a database of the previous release with
+  # open runs in it, and is killed during the upgrade on MySQL and MariaDB.
   schema-upgrade:
     name: schema-upgrade (${{ matrix.database }})
     needs: [changes, native-debug-build]
@@ -538,7 +537,7 @@ jobs:
           mkdir -p upgrade-evidence rust-target/debug
           node scripts/ci/native-debug-artifact.mjs verify native-debug-build > upgrade-evidence/native-debug-build.json
           install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server
-      - name: Upgrade the databases of released Servers
+      - name: Upgrade a database of the previous release
         env:
           SERVER_BIN: rust-target/debug/durable-workflow-server
           DATABASE: ${{ matrix.database }}

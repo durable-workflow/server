@@ -1,14 +1,14 @@
-//! `schema-upgrade`: brings the database of the schema before this one to
-//! this binary's.
+//! Brings the database of the schema before this one to this binary's: at the
+//! start of the Server, or with the command `schema-upgrade`.
 //!
-//! There is one step, from the schema of Server 3.59.0 to 3.75.1. Everything
-//! older, and the database of the PHP Server, goes through `schema-upgrade` of
-//! 3.75.1 first (Server #2140). A database is recognised by its marker and the
+//! There is one step, from the schema of Server 3.76.0. An older database goes
+//! through `schema-upgrade` of 3.76.0 first. A database is recognised by its marker and the
 //! checksum of its recorded migration, and the result is compared with the
 //! complete schema, as after a first start.
 //!
-//! A start never upgrades. It refuses the schema before this one, an older
-//! one and a newer one, so no binary writes to a schema it doesn't know.
+//! Only one process upgrades: it holds the lock under which the first start
+//! creates the tables, and the others wait. An older and a newer schema are
+//! refused, so no binary writes to a schema it doesn't know.
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{
@@ -20,15 +20,13 @@ use std::{path::Path, time::Duration};
 use super::{Result, RuntimeError, refuse};
 
 /// This binary's schema, the same number on every database.
-pub(super) const VERSION: i64 = 34;
+pub(super) const VERSION: i64 = 35;
 /// The marker of a database in service.
 pub(super) const DEVELOPMENT_ENGINE: &str = "rust-development";
 /// The marker while a MySQL or MariaDB upgrade is under way. A change of a
 /// table commits on its own there, so the marker keeps every Server out until
 /// the upgrade is complete. `schema-upgrade` can be repeated.
 pub(super) const UPGRADING_ENGINE: &str = "rust-upgrading";
-/// How the marker of an interrupted takeover by 3.75.1 or older begins.
-const TAKEOVER_ENGINE: &str = "rust-takeover:";
 
 /// The one schema that `schema-upgrade` accepts besides this one.
 pub(super) struct Previous {
@@ -74,7 +72,8 @@ impl Marker {
             DEVELOPMENT_ENGINE if *version > VERSION => "native_schema_newer_than_binary",
             UPGRADING_ENGINE if *version == previous.version => "native_schema_upgrade_incomplete",
             DEVELOPMENT_ENGINE | UPGRADING_ENGINE => "native_schema_too_old",
-            engine if engine.starts_with(TAKEOVER_ENGINE) => "database_of_php_server",
+            // An interrupted takeover of a PHP Server's database.
+            engine if engine.starts_with("rust-takeover:") => "native_schema_too_old",
             _ => "unsupported_rust_schema",
         };
         Err(refuse(StatusCode::CONFLICT, reason))
@@ -92,7 +91,20 @@ impl Marker {
 /// The refusal for a database that holds something but isn't this Server's.
 /// Only the PHP Server's has the table `workflow_runs` without a marker.
 pub(super) fn not_ours(workflow_runs: bool) -> RuntimeError {
-    refuse(StatusCode::CONFLICT, if workflow_runs { "database_of_php_server" } else { "database_not_empty" })
+    refuse(StatusCode::CONFLICT, if workflow_runs { "native_schema_too_old" } else { "database_not_empty" })
+}
+
+/// Whether a start that was refused has to upgrade the database first. An
+/// interrupted upgrade goes on.
+pub(super) fn needed<T>(opened: &Result<T>) -> bool {
+    matches!(opened, Err(RuntimeError::Refused { reason: "native_schema_upgrade_required" | "native_schema_upgrade_incomplete", .. }))
+}
+
+/// Tells the operator that a start has upgraded the database.
+pub(super) fn upgraded_at_start(from: i64) {
+    if from != VERSION {
+        eprintln!("This version has upgraded the database. Older versions can't use it any more.");
+    }
 }
 
 fn report(backend: &str, from: i64) -> Value {
@@ -110,6 +122,11 @@ fn report(backend: &str, from: i64) -> Value {
 /// left exactly as it was, journal mode included. The upgrade itself keeps
 /// the file's journal mode; native startup enables WAL as it always does.
 pub async fn upgrade_sqlite(database: &str) -> Result<Value> {
+    Ok(report("sqlite", sqlite(database).await?))
+}
+
+/// [`upgrade_sqlite`], returning the version found.
+pub(super) async fn sqlite(database: &str) -> Result<i64> {
     if database.is_empty() || database.contains('?') || database.contains(':') {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
@@ -144,7 +161,7 @@ pub async fn upgrade_sqlite(database: &str) -> Result<Value> {
     .await;
     read.close().await?;
     if !recognised? {
-        return Ok(report("sqlite", VERSION));
+        return Ok(VERSION);
     }
     // No journal_mode option: the file keeps the mode it has.
     let mut connection = SqliteConnection::connect_with(
@@ -165,7 +182,7 @@ pub async fn upgrade_sqlite(database: &str) -> Result<Value> {
     }
     .await;
     connection.close().await?;
-    Ok(report("sqlite", result?))
+    result
 }
 
 /// Upgrade a native PostgreSQL database in one transaction, under the
@@ -182,38 +199,13 @@ pub async fn upgrade_mysql(options: MySqlConnectOptions) -> Result<Value> {
     Ok(report(backend, from))
 }
 
-/// Rows of the previous schema for the upgrade tests of each database: runs
-/// that no worker could replay (Server #2109).
-#[cfg(test)]
-pub(super) const BLOCKED_RUNS: &[&str] = &[
-    "ALTER TABLE workflow_tasks DROP COLUMN blocked_since",
-    "INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_type,workflow_class,status,closed_at) VALUES \
-        ('open','a',1,'echo','echo','waiting',NULL),('update','b',1,'echo','echo','waiting',NULL),\
-        ('goes-on','c',1,'echo','echo','waiting',NULL),('closed','d',1,'echo','echo','completed',CURRENT_TIMESTAMP)",
-    "INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,available_at,created_at,updated_at) VALUES \
-        ('open-update','open','workflow','failed','{\"replay_blocked\":true,\"workflow_update_id\":\"u\"}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
-        ('open-late','open','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:02','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
-        ('open-first','open','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:01','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
-        ('open-fault','open','workflow','failed','{}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
-        ('update-only','update','workflow','failed','{\"replay_blocked\":true,\"workflow_update_id\":\"u\"}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
-        ('goes-on-blocked','goes-on','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
-        ('goes-on-next','goes-on','workflow','ready','{}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00'),\
-        ('closed-blocked','closed','workflow','failed','{\"replay_blocked\":true}','2026-12-01 00:00:00','2026-12-01 00:00:00','2026-12-02 00:00:00')",
-];
-/// What the upgrade makes of [`BLOCKED_RUNS`]: the tasks that are tried again.
-#[cfg(test)]
-pub(super) const TRIED_AGAIN: (&str, [&str; 2]) = (
-    "SELECT id FROM workflow_tasks WHERE status='ready' AND blocked_since='2026-12-02 00:00:00' AND available_at>updated_at ORDER BY id",
-    ["open-first", "update-only"],
-);
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_marker_says_what_to_do_next() {
-        let previous = Previous { version: 31, checksum: "" };
+        let previous = Previous { version: 34, checksum: "" };
         let reason = |engine: &str, version| match Marker::of(&[(engine.to_owned(), version)], &previous).and_then(Marker::current) {
             Err(RuntimeError::Refused { reason, .. }) => reason,
             Ok(()) => "ok",
@@ -221,15 +213,14 @@ mod tests {
         };
         for (engine, version, expected) in [
             (DEVELOPMENT_ENGINE, VERSION, "ok"),
-            (DEVELOPMENT_ENGINE, 31, "native_schema_upgrade_required"),
-            (DEVELOPMENT_ENGINE, 30, "native_schema_too_old"),
+            (DEVELOPMENT_ENGINE, 34, "native_schema_upgrade_required"),
             (DEVELOPMENT_ENGINE, 33, "native_schema_too_old"),
             (DEVELOPMENT_ENGINE, 7, "native_schema_too_old"),
-            (DEVELOPMENT_ENGINE, 35, "native_schema_newer_than_binary"),
-            (UPGRADING_ENGINE, 31, "native_schema_upgrade_incomplete"),
-            // Interrupted under 3.75.1 or older, which has to finish it.
-            (UPGRADING_ENGINE, 18, "native_schema_too_old"),
-            ("rust-takeover:php-2.11.8", 8, "database_of_php_server"),
+            (DEVELOPMENT_ENGINE, 36, "native_schema_newer_than_binary"),
+            (UPGRADING_ENGINE, 34, "native_schema_upgrade_incomplete"),
+            // Interrupted under 3.76.0 or older, which has to finish it.
+            (UPGRADING_ENGINE, 33, "native_schema_too_old"),
+            ("rust-takeover:php-2.11.8", 8, "native_schema_too_old"),
             ("rust-initializing", VERSION, "unsupported_rust_schema"),
         ] {
             assert_eq!(reason(engine, version), expected, "{engine} {version}");
