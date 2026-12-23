@@ -742,7 +742,7 @@ where
         let event_id = Self::append_returning(tx, &parent_run, event_type, payload, None, None).await?;
         // A cancellation that waits for this child goes on now. Its group or
         // race has ended with it, and gets no outcome of its own.
-        let cancelled = Self::cancellation_awaits_child(tx, &parent_run, sequence).await?;
+        let cancelled = parallel.get("parallel_group_id").is_some() && Self::cancellation_awaits_child(tx, &parent_run, sequence).await?;
         if !cancelled && Self::cancel_remaining_siblings(
             tx, &parent_run, &parallel, matches!(resolution, ChildResolution::Completed(_)),
         ).await? {

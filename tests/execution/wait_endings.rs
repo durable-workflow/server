@@ -1085,6 +1085,36 @@ async fn a_cancellation_ends_a_group_whose_condition_3_76_0_opened_again() {
     database.remove().await;
 }
 
+/// Delivers the cancellation of the run or, if one is open, of the scope.
+async fn deliver(case: &mut Case<'_>, at: &mut Value) -> (Value, Value) {
+    let task = case.claim().await.unwrap();
+    let route = if case.scope.is_null() {
+        at["request_id"] = task["cancellation_request"]["request_id"].clone();
+        "deliver-cancellation"
+    } else {
+        at["scope_id"] = case.scope.clone();
+        at["request_id"] = of(&task["history_events"], "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
+        let (_, body) = worker_call(case.app, &task, "cancellation-scopes/prepare", at.clone()).await;
+        assert_eq!(body["prepared"], true, "{body}");
+        "cancellation-scopes/deliver"
+    };
+    let (_, body) = worker_call(case.app, &task, route, at.clone()).await;
+    (task, body)
+}
+
+/// The cancelled child workflow completes, or cleans up and ends cancelled.
+async fn child_ends(app: &Router, completes: bool) {
+    let child = poll_queue(app, "c", "children", "workflow").await;
+    if !completes {
+        let (status, body) = worker_call(app, &child, "deliver-cancellation", json!({"sequence": 1, "call_kind": "timer",
+            "request_id": child["cancellation_request"]["request_id"]})).await;
+        assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{body}");
+    }
+    let end = json!({"type": "complete_workflow", "result": envelope(Payload::Null)});
+    let (status, body) = worker_call(app, &child, "complete", json!({"commands": [end]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// A child workflow that has to end first (`wait_cancellation_completed`)
 /// holds the cancellation of its race or group. The other members end at once.
 /// When the child has ended, however it did, the workflow gets its task, the
@@ -1116,21 +1146,6 @@ async fn a_child_holds_the_cancellation_of_its_group_until_it_ends() {
                 json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             let mut at = json!({"sequence": case.base, "call_kind": "parallel", "sequence_span": 2});
-            let deliver = async |case: &mut Case<'_>, at: &mut Value| {
-                let task = case.claim().await.unwrap();
-                let route = if scoped {
-                    at["scope_id"] = case.scope.clone();
-                    at["request_id"] = of(&task["history_events"], "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
-                    let (_, body) = worker_call(&app, &task, "cancellation-scopes/prepare", at.clone()).await;
-                    assert_eq!(body["prepared"], true, "{body}");
-                    "cancellation-scopes/deliver"
-                } else {
-                    at["request_id"] = task["cancellation_request"]["request_id"].clone();
-                    "deliver-cancellation"
-                };
-                let (_, body) = worker_call(&app, &task, route, at.clone()).await;
-                (task, body)
-            };
             let (task, held) = deliver(&mut case, &mut at).await;
             assert_eq!((&held["delivered"], &held["claim_released"]), (&json!(false), &json!(!scoped)), "{}: {held}", case.workflow);
             if scoped {
@@ -1138,22 +1153,72 @@ async fn a_child_holds_the_cancellation_of_its_group_until_it_ends() {
             }
             assert_eq!(case.no_task().await, Ok(()), "{}", case.workflow);
 
-            let child = poll_queue(&app, "c", "children", "workflow").await;
-            if !completes {
-                let (status, body) = worker_call(&app, &child, "deliver-cancellation", json!({"sequence": 1, "call_kind": "timer",
-                    "request_id": child["cancellation_request"]["request_id"]})).await;
-                assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{body}");
-            }
-            let end = json!({"type": "complete_workflow", "result": envelope(Payload::Null)});
-            let (status, body) = worker_call(&app, &child, "complete", json!({"commands": [end]})).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-
+            child_ends(&app, completes).await;
             let (task, delivered) = deliver(&mut case, &mut at).await;
             assert_eq!(delivered["delivered"], true, "{}: {delivered}", case.workflow);
             let body = case.complete(&task, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
             assert_eq!(body["run_status"], "cancelled", "{body}");
             let history = case.history().await;
             assert!(of(&history, "SelectionResolved").is_empty(), "{}: {}", case.workflow, names(&history));
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// An activity and a child workflow in one group both hold the cancellation.
+/// The first one that stops brings a task, whose delivery the other one holds.
+#[tokio::test]
+async fn an_activity_and_a_child_hold_the_cancellation_of_their_group_until_both_end() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for scoped in [false, true] {
+        for child_first in [false, true] {
+            let mut case = Case::new(&app, &database, &format!("both-{scoped}-{child_first}"), AllWithStep, false, Arrives::Child).await;
+            case.members[0].kind = "activity";
+            let first = case.claim().await.unwrap();
+            if scoped {
+                let (status, opened) = worker_call(&app, &first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+                assert_eq!(status, StatusCode::OK, "{opened}");
+                case.scope = opened["scope_id"].clone();
+                case.base = 2;
+            }
+            let mut commands = vec![case.command(0), case.command(1)];
+            for command in &mut commands {
+                command["cancellation_policy"] = json!("wait_cancellation_completed");
+            }
+            commands[0]["start_to_close_timeout"] = json!(300);
+            case.complete(&first, commands).await.unwrap();
+            let activity = poll_queue(&app, "w", "test", "activity").await;
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+                json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+            let mut at = json!({"sequence": case.base, "call_kind": "parallel", "sequence_span": 2});
+            for ended in 0..3 {
+                let (task, body) = deliver(&mut case, &mut at).await;
+                assert_eq!(body["delivered"], ended == 2, "{} after {ended}: {body}", case.workflow);
+                if ended == 2 {
+                    let body = case.complete(&task, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
+                    assert_eq!(body["run_status"], "cancelled", "{body}");
+                    break;
+                }
+                if scoped {
+                    case.complete(&task, Vec::new()).await.unwrap();
+                }
+                assert_eq!(case.no_task().await, Ok(()), "{} after {ended}", case.workflow);
+                if child_first == (ended == 0) {
+                    child_ends(&app, false).await;
+                } else {
+                    let (status, body) = activity_cancellation_ack::acknowledge(&app, &activity["task_id"], &activity["activity_attempt_id"],
+                        &activity["lease_owner"], &at["request_id"]).await;
+                    assert_eq!((status, &body["acknowledged"]), (StatusCode::OK, &json!(true)), "{}: {body}", case.workflow);
+                }
+            }
+            let history = case.history().await;
+            assert_eq!((of(&history, "ActivityCancelled").len(), of(&history, "ChildRunCancelled").len()), (1, 1), "{}: {}", case.workflow, names(&history));
         }
     }
     runtime.close().await;
