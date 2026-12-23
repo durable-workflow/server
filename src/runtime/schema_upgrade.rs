@@ -1,5 +1,5 @@
-//! `schema-upgrade`: brings the database of the schema before this one to
-//! this binary's.
+//! Brings the database of the schema before this one to this binary's: at the
+//! start of the Server, or with the command `schema-upgrade`.
 //!
 //! There is one step, from the schema of Server 3.59.0 to 3.75.1. Everything
 //! older, and the database of the PHP Server, goes through `schema-upgrade` of
@@ -7,8 +7,9 @@
 //! checksum of its recorded migration, and the result is compared with the
 //! complete schema, as after a first start.
 //!
-//! A start never upgrades. It refuses the schema before this one, an older
-//! one and a newer one, so no binary writes to a schema it doesn't know.
+//! Only one process upgrades: it holds the lock under which the first start
+//! creates the tables, and the others wait. An older and a newer schema are
+//! refused, so no binary writes to a schema it doesn't know.
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{
@@ -95,6 +96,19 @@ pub(super) fn not_ours(workflow_runs: bool) -> RuntimeError {
     refuse(StatusCode::CONFLICT, if workflow_runs { "database_of_php_server" } else { "database_not_empty" })
 }
 
+/// Whether a start that was refused has to upgrade the database first. An
+/// interrupted upgrade goes on.
+pub(super) fn needed<T>(opened: &Result<T>) -> bool {
+    matches!(opened, Err(RuntimeError::Refused { reason: "native_schema_upgrade_required" | "native_schema_upgrade_incomplete", .. }))
+}
+
+/// Tells the operator that a start has upgraded the database.
+pub(super) fn upgraded_at_start(from: i64) {
+    if from != VERSION {
+        eprintln!("This version has upgraded the database. Older versions can't use it any more.");
+    }
+}
+
 fn report(backend: &str, from: i64) -> Value {
     json!({
         "backend": backend,
@@ -110,6 +124,11 @@ fn report(backend: &str, from: i64) -> Value {
 /// left exactly as it was, journal mode included. The upgrade itself keeps
 /// the file's journal mode; native startup enables WAL as it always does.
 pub async fn upgrade_sqlite(database: &str) -> Result<Value> {
+    Ok(report("sqlite", sqlite(database).await?))
+}
+
+/// [`upgrade_sqlite`], returning the version found.
+pub(super) async fn sqlite(database: &str) -> Result<i64> {
     if database.is_empty() || database.contains('?') || database.contains(':') {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
@@ -144,7 +163,7 @@ pub async fn upgrade_sqlite(database: &str) -> Result<Value> {
     .await;
     read.close().await?;
     if !recognised? {
-        return Ok(report("sqlite", VERSION));
+        return Ok(VERSION);
     }
     // No journal_mode option: the file keeps the mode it has.
     let mut connection = SqliteConnection::connect_with(
@@ -165,7 +184,7 @@ pub async fn upgrade_sqlite(database: &str) -> Result<Value> {
     }
     .await;
     connection.close().await?;
-    Ok(report("sqlite", result?))
+    result
 }
 
 /// Upgrade a native PostgreSQL database in one transaction, under the
