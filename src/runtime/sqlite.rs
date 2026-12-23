@@ -148,10 +148,7 @@ async fn inspect(connection: &mut SqliteConnection) -> Result<bool> {
     if initialized {
         schema::verify(connection).await?;
     } else if !objects.is_empty() {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            "existing_database_requires_qualified_takeover",
-        ));
+        return Err(super::schema_upgrade::not_ours(objects.iter().any(|(_, name)| name == "workflow_runs")));
     }
     Ok(initialized)
 }

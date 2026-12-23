@@ -294,7 +294,6 @@ mod sticky_execution;
 mod update_contracts;
 mod update_validation;
 mod updates;
-pub mod upgrade;
 mod visibility;
 mod version_usage;
 mod retirement;

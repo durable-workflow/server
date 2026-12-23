@@ -902,14 +902,7 @@ pub(crate) async fn summaries_settled(database: &TestDatabase) {
     }
 }
 
-/// Base tables only, as SQLite's `type='table'` already lists. A view stores
-/// no rows of its own. The MySQL schema's one view, `dw_child_summary_catalog`,
-/// always returns the single row of its catalog function, and counting it ran
-/// that function's `information_schema.TRIGGERS` scan, which covers every
-/// schema on the server. On MariaDB the count then failed with error 1684
-/// ("skipped since its definition is being modified by concurrent DDL
-/// statement") while the other test running in parallel dropped or created
-/// its database (Server #1204).
+/// Base tables only, as SQLite's `type='table'` already lists.
 async fn table_counts(database: &TestDatabase) -> Vec<(String, i64)> {
     let tables = text_rows(database,
         "SELECT name, name FROM sqlite_master WHERE type='table' ORDER BY name",

@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::{Database, Encode, MySql, Pool, Postgres, Row, Sqlite, Transaction, Type, types::Json};
 use std::borrow::Cow;
 
-use super::{Result, mysql, postgres, schema};
+use super::{Result, mysql, postgres, schema, schema_upgrade};
 
 /// Redrive's copy of the source run's memos and search attributes, with the
 /// dialect's quoting of the `key` column.
@@ -819,13 +819,6 @@ DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (
         Ok(sqlx::Connection::begin_with(connection, Self::READ_SNAPSHOT_BEGIN).await?)
     }
     async fn history_ready(pool: &Pool<Self>) -> bool {
-        let markers: std::result::Result<Vec<(String, i64)>, _> =
-            sqlx::query_as("SELECT engine,version FROM dw_server_schema")
-                .fetch_all(pool)
-                .await;
-        if !markers.is_ok_and(|rows| rows == [("rust-development".into(), schema::VERSION)]) {
-            return false;
-        }
         let Ok(mut connection) = pool.acquire().await else {
             return false;
         };
@@ -1559,10 +1552,9 @@ mod timestamp_tests {
 }
 
 /// InnoDB row locking releases on commit/rollback/process loss. This first
-/// slice serializes transitions on its single ownership row. MariaDB stays at
-/// 12 while MySQL moved to 13 (server#1016).
+/// slice serializes transitions on its single ownership row.
 async fn mysql_ownership_lock(tx: &mut Transaction<'_, MySql>) -> Result<()> {
-    sqlx::query("SELECT engine FROM dw_server_schema WHERE engine='rust-development' AND version=IF(VERSION() LIKE '%MariaDB%',?,?) FOR UPDATE")
-        .bind(mysql::MARIADB_VERSION).bind(mysql::MYSQL_VERSION).fetch_one(&mut **tx).await?;
+    sqlx::query("SELECT engine FROM dw_server_schema WHERE engine='rust-development' AND version=? FOR UPDATE")
+        .bind(schema_upgrade::VERSION).fetch_one(&mut **tx).await?;
     Ok(())
 }

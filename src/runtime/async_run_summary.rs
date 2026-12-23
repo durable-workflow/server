@@ -45,7 +45,7 @@ const RUN_PENDING: &str = "SELECT id FROM dw_run_summary_outbox WHERE run_id=$1 
 const ANY_PENDING: &str = "SELECT id FROM dw_run_summary_outbox WHERE id<=$1 LIMIT 1";
 /// The upgrade fence (G1), read without its lock: the marker row is the
 /// writer lock, so the projector only checks that no upgrade flipped it.
-const MYSQL_MARKER: &str = "SELECT COUNT(*) FROM dw_server_schema WHERE engine='rust-development' AND version=IF(VERSION() LIKE '%MariaDB%',$1,$2)";
+const MYSQL_MARKER: &str = "SELECT COUNT(*) FROM dw_server_schema WHERE engine='rust-development' AND version=$1";
 
 /// `DW_ASYNC_RUN_SUMMARY`: on only when `1` or `true`. Read once.
 pub(super) fn requested() -> bool {
@@ -293,8 +293,7 @@ store_methods! {
         }
         if DB::NAME == "MySQL" {
             let marked = Self::scalar(MYSQL_MARKER)
-                .bind(super::mysql::MARIADB_VERSION).bind(super::mysql::MYSQL_VERSION)
-                .fetch_one(&mut *tx).await?;
+                .bind(super::schema_upgrade::VERSION).fetch_one(&mut *tx).await?;
             if marked != 1 {
                 tx.rollback().await?;
                 return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "run_summary_projection_fenced"));
