@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(next_in("30 2 * * *", "America/New_York", "2026-03-08T07:30:00Z"), "2026-03-09T06:30:00Z");
     }
 
-    /// Published PHP 2.5.14's `computeNextFireAt` (scripts/conformance/cron-oracle) for seeded specs mixing
+    /// Recorded answers of the retired PHP Server 2.5.14, kept as they are, for seeded specs mixing
     /// cron expressions, intervals with offsets, zones and malformed rules.
     const CORPUS: &str = include_str!("../../tests/Fixtures/cron/php-2.5.14-next-fire.jsonl");
 
