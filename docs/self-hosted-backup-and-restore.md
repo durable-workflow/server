@@ -21,7 +21,7 @@ dump alone is incomplete when any namespace stores external payloads.
 ## Take a recovery point
 
 Native's logical-backup procedure dumps a stopped database
-([Native MySQL logical backups](native-crate.md#native-mysql-logical-backups)).
+([Native MySQL logical backups](database.md#back-up-mysql-with-mysqldump)).
 No Server process runs while you copy, so nothing reclaims external payload
 objects between the dump and the object copy.
 

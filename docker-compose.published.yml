@@ -19,7 +19,6 @@ x-server-image: &server-image ${DW_SERVER_IMAGE:-durableworkflow/server:3.75.0}
 
 x-mysql-image: &mysql-image mysql:${MYSQL_VERSION:-8.0}
 x-server-database: &server-database
-  DW_RUST_EXPERIMENTAL: "1"
   DB_CONNECTION: mysql
   DB_HOST: mysql
   DB_PORT: 3306

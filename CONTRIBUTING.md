@@ -1,61 +1,68 @@
 # Contributing
 
-For native Server changes, run focused Cargo tests from the repository root with
-`cargo test --locked` and a test filter for the behavior you changed. Use
-`rust-toolchain.toml` in that directory to select the toolchain. Run portable repository contracts with
-`bash scripts/ci/portable-reference-contracts.sh`. It runs the schema, protocol,
-compatibility and release checks in the official PHP CLI image, pinned by
-digest, with PHPUnit and symfony/yaml pinned by checksum.
+Thank you for helping. For a larger change, please open an issue first, so that we
+can agree on the way before you spend time on it.
 
-The retired Laravel application and its PHP implementation suite are available
-from a pinned source revision. Use its own contributing instructions and
-workflow definitions when reproducing historical PHP behavior.
-[Archived PHP Server source](https://github.com/durable-workflow/server/tree/e52fea43a70b490598732e27fabaf275bc823e24)
+## Build and run
 
-Payload-codec fixes also follow the organization
-[regression-corpus contract](https://github.com/durable-workflow/.github/tree/main/regression-corpus).
-Add the smallest cross-language wire fixture under
-`tests/Fixtures/CodecRegression/`.
-
-Fixtures are append-only and preserve protocol version, value and type,
-framing, and stable failure policy. Run:
+You need [Rust](https://rustup.rs/) and a C compiler. The right Rust version
+installs itself. The first build takes several minutes.
 
 ```bash
-python scripts/ci/validate-regression-corpus.py --base-ref <target>
+DW_RUST_EXPERIMENTAL=1 DW_AUTH_TOKEN=dev-token \
+  DB_CONNECTION=sqlite DB_DATABASE=/tmp/durable-workflow.sqlite \
+  cargo run --locked
 ```
 
-The Native codec suite executes each compatible fixture selected by
-`regression-corpus-policy.json`. It checks encoded bytes, observable workflow
-storage and the stable reasons for refused payloads.
+`DW_RUST_EXPERIMENTAL=1` is only for builds from source; releases don't need it. The
+Server then answers at <http://127.0.0.1:8080/api/health>. A build from source has
+no web page. To work on that, see [`ui/README.md`](ui/README.md).
 
-A wire-codec defect needs a Native counterfactual manifest under
-`tests/Fixtures/NativeCodecRegressionProofs/`. It identifies the exact portable
-fixture and each changed, pre-existing Rust boundary. The official adapter
-submits the fixture through the public API. Qualification runs the exact
-candidate, the target revision, and a candidate with one claimed boundary
-reverted at a time. Each run records the fixture's wire digest and the outcome
-of its named public HTTP assertion. The assertion must pass on the candidate
-and fail on the target revision and each single-boundary reversion.
-[Native codec proof schema](https://github.com/durable-workflow/.github/blob/main/regression-corpus/native-server-codec-counterfactual-schema.json)
+## Test
 
-The historical PHP proof manifests retain their original fixture and source
-paths. Their implementations are available from the immutable PHP source
-revision recorded in `resources/release/retired-php-source.json`.
+Run the tests near your change, for example everything with "signal" in its name:
 
-For a guarded Native codec change, add a proof under
-`tests/Fixtures/NativeCodecRegressionProofs/`. Native qualification records the
-fixture's wire digest and the outcome of its public HTTP assertion. The same
-assertion must pass on the candidate and fail on the exact target and on each
-single-boundary reversion.
-[Native codec proof schema](https://github.com/durable-workflow/.github/blob/main/regression-corpus/native-server-codec-counterfactual-schema.json)
+```bash
+cargo test --locked --test execution signal
+```
 
-Transport and resource fixes are different: HTTP body limits, streaming storage,
-reference retention and metadata-only reads need their real HTTP, integrity,
-memory and recovery regressions. When no new wire fixture is appropriate, the
-validator reports changed payload paths for maintainer review without requiring
-artificial corpus growth. The PR must explain unchanged wire semantics and show
-the original failure and the corrected behavior at the actual affected surface.
-Review that evidence before merging. Existing fixtures remain immutable and run
-in the normal suite; wire-format, type-identity, framing or codec acceptance
-defects still require portable fixtures and the proof above. A green inventory
-check alone is not qualification.
+That uses SQLite. CI runs the rest, also on MySQL, MariaDB and PostgreSQL.
+
+Every fix needs a test that fails without it. Most of them belong in
+[`tests/execution/`](tests/execution/).
+
+If a change touches the API, change its description in
+[`resources/platform-protocol-specs/`](resources/platform-protocol-specs/) too.
+If it touches the text of a page in [`docs/`](docs/), say what is true now, and
+leave the history to the release notes.
+
+## Where things are
+
+| Folder | What's in it |
+| --- | --- |
+| `src/runtime/` | The Server: API, tasks, timers, history |
+| `migrations/` | The schema of each database. Released files never change |
+| `ui/` | Waterline, the web page |
+| `tests/` | Tests of the Server as a whole, and recorded examples |
+| `resources/` | The descriptions of the API and the protocol |
+| `k8s/` | The Helm chart |
+| `docs/` | Documentation of the details, [with an index](docs/README.md) |
+
+## Changes to how values are encoded
+
+A value that one version wrote must be readable forever, in every language. A fix
+in that area needs two more things:
+
+1. A small recorded example in `tests/Fixtures/CodecRegression/`. Examples are only
+   added, never changed.
+2. A proof in `tests/Fixtures/NativeCodecRegressionProofs/` that names the example
+   and the changed code. CI checks that the example fails without the fix.
+   [Format of the proof](https://github.com/durable-workflow/.github/blob/main/regression-corpus/native-server-codec-counterfactual-schema.json)
+
+Check them with:
+
+```bash
+python scripts/ci/validate-regression-corpus.py --base-ref origin/main
+```
+
+Limits, storage and transport of large values don't need a recorded example.

@@ -83,7 +83,6 @@ that state a guarantee in terms of this lock:
 - `docs/contracts/task-delivery-offers.md:100-104, 157`
 - `docs/contracts/timed-condition-waits.md:18`
 - `docs/server-reference.md:1634-1641` (token rotation)
-- `docs/native-crate.md:487-490, 810-812`
 - the retired port log, Server #325 (service admission, bridge dedup)
 - `lease_credentials.rs:10-18`
 - `service_calls.rs:46-48`
@@ -410,7 +409,7 @@ is required and is already the harness configuration.
   That is today's behaviour, so progress is guaranteed and nothing starves.
 
   This keeps parent-close and sibling cancellation **atomic**, exactly as
-  today and as `docs/contracts/child-independent-cancellation.md` requires,
+  today,
   so no PHP-parity or replay difference arises.
 
   The alternative is to turn fan-out into durable per-child follow-up tasks.

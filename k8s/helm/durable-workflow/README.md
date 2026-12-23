@@ -21,7 +21,7 @@ no worker, scheduler, migration Job or Redis.
 The chart is engine-aware: the templates encode the engine invariants from
 [workflow/docs/deployment/multi-node-requirements.md](https://github.com/durable-workflow/workflow/blob/main/docs/deployment/multi-node-requirements.md)
 and the failover guarantees from
-[server/docs/ha-failover-validation.md](../../docs/ha-failover-validation.md)
+[server/docs/ha-failover-validation.md](../../../docs/ha-failover-validation.md)
 (readiness on `/api/ready`, externals-first persistence, no in-cluster
 databases bundled). Override-with-care
 knobs that would break those guarantees are flagged in `values.yaml`.
@@ -67,7 +67,7 @@ the database before starting the Helm release:
    after it succeeds. Keep the administrator credentials in the database
    administration process.
 
-See the [Server checkpoint setup guide](../../../docs/native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb)
+See the [Server checkpoint setup guide](../../../docs/database.md#triggers-on-mysql-and-mariadb)
 for the original account and stored-code requirements.
 
 ### From the OCI registry (recommended for production)
