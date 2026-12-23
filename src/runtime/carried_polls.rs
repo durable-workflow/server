@@ -316,7 +316,7 @@ store_methods! {
                 },
             };
             let previous = tx.claim_only.replace(super::transaction::ClaimTarget {
-                task_id: task_id.clone(), kind: "activity", observed_attempt: None, eligibility_digest: None });
+                task_id: task_id.clone(), kind: "activity" });
             let claimed = self.claim_with_registration(tx, &poll.body, "activity", &poll.protocol, None, None, Some(registration)).await;
             tx.claim_only = previous;
             if let Some(task) = claimed? {

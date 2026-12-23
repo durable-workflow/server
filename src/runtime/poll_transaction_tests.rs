@@ -187,14 +187,13 @@ store_methods! {
     }
 
     /// Server #1282: a workflow task whose run holds another live lease is
-    /// never offered, claimed or counted in a candidate page, so it cannot
-    /// make offer-mode workers spin on an unclaimable packet or hide another
-    /// run's work. It is offered once that lease ends.
-    pub(super) async fn qualify_same_run_offer_fence(&self) {
+    /// never claimed or counted in a candidate page, so it cannot hide another
+    /// run's work. A poll gets it once that lease ends.
+    pub(super) async fn qualify_same_run_fence(&self) {
         self.register(json!({"worker_id":"fence-worker","task_queue":"fenced","runtime":"php",
             "supported_workflow_types":["counted"],"supported_activity_types":[]}),
             &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
-        let started = self.start(json!({"workflow_id":"offer-fence","workflow_type":"counted","task_queue":"fenced","input":input()}),
+        let started = self.start(json!({"workflow_id":"same-run-fence","workflow_type":"counted","task_queue":"fenced","input":input()}),
             BTreeMap::new(), None, None).await.unwrap();
         let run_id = started["run_id"].as_str().unwrap();
         let body = json!({"worker_id":"fence-worker","task_queue":"fenced","timeout_seconds":0});
@@ -208,32 +207,24 @@ store_methods! {
             waiting.push(Self::create_task(&mut tx, run_id, "fenced", "workflow", json!({})).await.unwrap());
         }
         tx.commit().await.unwrap();
-        let super::worker_poll_fence::PollAdmission::Fenced(fence) = self.admit_worker_poll("fence-worker", "fenced").await.unwrap()
-        else { panic!("the registered fixture worker must be fenced"); };
-        for _ in 0..3 {
-            assert!(self.peek_execution_offer("fence-worker", "fenced", "workflow", "1.20", &fence).await.unwrap().is_none(),
-                "a fenced task is never offered");
-        }
         assert!(self.poll(body.clone(), "workflow", "1.20").await.unwrap()["task"].is_null());
 
         // The fenced turns do not hide another run's ready task.
-        let other = self.start(json!({"workflow_id":"offer-fence-other","workflow_type":"counted","task_queue":"fenced","input":input()}),
+        let other = self.start(json!({"workflow_id":"same-run-fence-other","workflow_type":"counted","task_queue":"fenced","input":input()}),
             BTreeMap::new(), None, None).await.unwrap();
         let at = super::store::now();
         let first = self.task_candidate_query("fenced","workflow",None,at,at,true).fetch_all(&self.pool).await.unwrap();
         assert_eq!(first.iter().map(|row| DB::string(row,"workflow_run_id").unwrap()).collect::<Vec<_>>(),
             vec![other["run_id"].as_str().unwrap().to_owned()]);
-        let offer = self.peek_execution_offer("fence-worker", "fenced", "workflow", "1.20", &fence).await.unwrap().unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(offer.task_id, DB::string(&first[0], "id").unwrap());
+        let claimed = self.poll(body.clone(), "workflow", "1.20").await.unwrap();
+        assert_eq!(claimed["task"]["run_id"], other["run_id"]);
         Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
             .bind(other["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
 
-        // Once the lease ends, the run's next turn is offered.
+        // Once the lease ends, the run's next turn is handed out.
         Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
             .bind(&leased_id).execute(&self.pool).await.unwrap();
-        let offer = self.peek_execution_offer("fence-worker", "fenced", "workflow", "1.20", &fence).await.unwrap().unwrap();
-        assert_eq!(offer.task_id, waiting[0]);
+        assert_eq!(self.poll(body, "workflow", "1.20").await.unwrap()["task"]["task_id"], waiting[0]);
         Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
             .bind(run_id).execute(&self.pool).await.unwrap();
     }
@@ -265,14 +256,10 @@ store_methods! {
             .bind("count-worker").bind(self.namespace.as_ref()).fetch_one(&mut *connection).await.unwrap();
         let payload = DB::document_row(candidate, "payload").unwrap();
         let types = DB::document_row(&worker, "supported_workflow_types").unwrap();
-        let super::worker_poll_fence::PollAdmission::Fenced(fence) = self.admit_worker_poll("count-worker", "counted").await.unwrap()
-        else { panic!("the registered fixture worker must be fenced"); };
         self.count_reset();
         assert!(self.task_eligibility(
             &mut connection, candidate, &payload, &run, &worker, &types, "workflow", "counted", "1.20", false,
         ).await.unwrap().is_some());
-        let offer = self.peek_execution_offer("count-worker", "counted", "workflow", "1.20", &fence).await.unwrap().unwrap();
-        assert_eq!((offer.task_id.as_str(), offer.kind, offer.observed_attempt), (task_id.as_str(), "workflow", Some(0)));
         assert_eq!(self.count_get(), 0, "looking at task eligibility must not acquire a transition");
         let after = Self::query("SELECT status,attempt_count,lease_owner FROM workflow_tasks WHERE id=$1")
             .bind(&task_id).fetch_one(&mut *connection).await.unwrap();
@@ -315,85 +302,6 @@ store_methods! {
         for run in runs {
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
                 .bind(run).execute(&self.pool).await.unwrap();
-        }
-        self.qualify_exact_task_claim().await;
-    }
-
-    async fn qualify_exact_task_claim(&self) {
-        let first = self.count_start("targeted-claim-first").await;
-        let second = self.count_start("targeted-claim-second").await;
-        let task_id = |workflow: Value| async move {
-            let row = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1")
-                .bind(workflow["run_id"].as_str().unwrap()).fetch_one(&self.pool).await.unwrap();
-            DB::string(&row, "id").unwrap()
-        };
-        let first_id = task_id(first).await;
-        let second_id = task_id(second).await;
-        // Put the other ready task first in normal polling order.
-        Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(super::store::now() - chrono::Duration::seconds(10)))
-            .bind(&first_id).execute(&self.pool).await.unwrap();
-        let body = json!({"worker_id":"count-worker","task_queue":"counted","poll_request_id":"targeted-claim","timeout_seconds":0});
-        let request = self.workflow_poll_request("count-worker", "counted", "targeted-claim".into(), 0, &["workflow"]).await.unwrap();
-        let target = |id: &str, observed_attempt: i64| super::transaction::ClaimTarget {
-            task_id: id.to_owned(),
-            kind: "workflow",
-            observed_attempt: Some(observed_attempt),
-            eligibility_digest: None,
-        };
-
-        let mut tx = self.begin().await.unwrap();
-        tx.claim_only = Some(super::transaction::ClaimTarget {
-            kind: "activity",
-            ..target(&second_id, 0)
-        });
-        assert!(self.claim_in(&mut tx, &body, "workflow", "1.20", None, None).await.unwrap().is_none());
-        tx.commit().await.unwrap();
-
-        let mut tx = self.begin().await.unwrap();
-        tx.claim_only = Some(target(&second_id, 0));
-        let claimed = self.claim_in(&mut tx, &body, "workflow", "1.20", None, Some(&request))
-            .await.unwrap().unwrap();
-        assert_eq!(claimed["task_id"], second_id);
-        assert_eq!(claimed["workflow_task_attempt"], 1);
-        tx.commit().await.unwrap();
-
-        let mut tx = self.begin().await.unwrap();
-        tx.claim_only = Some(target(&second_id, 0));
-        assert_eq!(self.claim_in(&mut tx, &body, "workflow", "1.20", None, Some(&request))
-            .await.unwrap().unwrap(), claimed);
-        tx.commit().await.unwrap();
-
-        let mut tx = self.begin().await.unwrap();
-        tx.claim_only = Some(target(&first_id, 0));
-        assert!(matches!(self.claim_in(&mut tx, &body, "workflow", "1.20", None, Some(&request)).await,
-            Err(super::RuntimeError::Refused { reason: "task_offer_receipt_conflict", .. })));
-        drop(tx);
-
-        Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(super::store::now() - chrono::Duration::seconds(10)))
-            .bind(&second_id).execute(&self.pool).await.unwrap();
-        let mut tx = self.begin().await.unwrap();
-        tx.claim_only = Some(target(&second_id, 0));
-        assert!(self.claim_in(&mut tx, &body, "workflow", "1.20", None, None).await.unwrap().is_none());
-        tx.commit().await.unwrap();
-
-        let mut tx = self.begin().await.unwrap();
-        tx.claim_only = Some(target(&second_id, 1));
-        let recovered = self.claim_in(&mut tx, &body, "workflow", "1.20", None, None)
-            .await.unwrap().unwrap();
-        assert_eq!(recovered["task_id"], second_id);
-        assert_eq!(recovered["workflow_task_attempt"], 2);
-        tx.commit().await.unwrap();
-
-        let untouched = Self::query("SELECT status,attempt_count,lease_owner FROM workflow_tasks WHERE id=$1")
-            .bind(&first_id).fetch_one(&self.pool).await.unwrap();
-        assert_eq!(DB::string(&untouched, "status").unwrap(), "ready");
-        assert_eq!(DB::number(&untouched, "attempt_count").unwrap(), 0);
-        assert!(DB::optional_string(&untouched, "lease_owner").unwrap().is_none());
-        for id in [&first_id, &second_id] {
-            Self::query("UPDATE workflow_tasks SET status='completed' WHERE id=$1")
-                .bind(id).execute(&self.pool).await.unwrap();
         }
     }
 
@@ -644,14 +552,11 @@ async fn sqlite_workflow_and_query_poll_transaction_counts() {
     let store = Store::<sqlx::Sqlite>::new(super::sqlite::open(dir.path().join("counts.sqlite").to_str().unwrap()).await.unwrap());
     store.qualify_workflow_poll_transactions().await;
     store.qualify_first_candidate_batch().await;
-    store.qualify_same_run_offer_fence().await;
+    store.qualify_same_run_fence().await;
     store.qualify_claim_history_sequence().await;
     store.qualify_fenced_registration_reuse().await;
     store.qualify_poll_registration_reads().await;
     store.qualify_expired_binding_replaced_in_place().await;
     store.qualify_query_poll_transactions().await;
-    store.qualify_task_offer_key_usage().await;
-    store.qualify_exact_update_validation_claim().await;
-    store.qualify_execution_offer_receipts().await;
     store.close().await;
 }

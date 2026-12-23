@@ -2,7 +2,7 @@
 //! registration that asks with `avro_json_workflow_task_responses_v1` every
 //! payload of a workflow-task response as Avro JSON:
 //!
-//! - workflow polls and offers, `…/history` pages, compressed pages, and the
+//! - workflow polls, `…/history` pages, compressed pages, and the
 //!   workflow poll a completion carries;
 //! - continuation v1 history and the v2 `continuation_tail`;
 //! - query and update-validation tasks.

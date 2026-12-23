@@ -100,7 +100,6 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("DW_STORAGE_ADMISSION_FILE", Text),
     ("DW_STORAGE_ADMISSION_MAX_AGE_SECONDS", Integer(0, ANY)),
     ("DW_STORAGE_ADMISSION_SOURCE", Text),
-    ("DW_TASK_DELIVERY_SEAL_KEYS", Checked),
     ("DW_TRANSITION_RUN_SNAPSHOT", Flag),
     ("DW_TRUSTED_PROXIES", Checked),
     ("DW_UPDATE_VALIDATION_LEASE_TIMEOUT", Integer(1, ANY)),

@@ -244,9 +244,7 @@ pub(super) fn classify(method: &Method, path: &str) -> Admission {
         ["", "api", "worker", "workflow-tasks", _, "history"]
         | ["", "api", "worker", "activity-tasks", _, "status" | "continuation"]
         | ["", "api", "worker", "activity-tasks", _, "continuation", "history"] => Admission::Always,
-        ["", "api", "worker", "workflow-tasks" | "activity-tasks" | "query-tasks" | "update-validation-tasks", "poll" | "offers"] => {
-            Admission::Poll
-        }
+        ["", "api", "worker", "workflow-tasks" | "activity-tasks" | "query-tasks" | "update-validation-tasks", "poll"] => Admission::Poll,
         ["", "api", "worker", "heartbeat"]
         | ["", "api", "worker", "registrations", _, "deregister"]
         | ["", "api", "worker", "workflow-tasks", _, "heartbeat" | "complete" | "fail"]

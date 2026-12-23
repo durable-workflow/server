@@ -874,14 +874,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/worker/activity-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
       "path": "/api/worker/activity-tasks/poll",
       "roles": [
         "worker"
@@ -978,14 +970,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/worker/query-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
       "path": "/api/worker/query-tasks/poll",
       "roles": [
         "worker"
@@ -1060,14 +1044,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/worker/update-validation-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
-    },
-    {
-      "method": "POST",
       "path": "/api/worker/update-validation-tasks/poll",
       "roles": [
         "worker"
@@ -1089,14 +1065,6 @@
         "worker"
       ],
       "lease_proof": "registration_token"
-    },
-    {
-      "method": "POST",
-      "path": "/api/worker/workflow-tasks/offers",
-      "roles": [
-        "worker"
-      ],
-      "lease_proof": "none"
     },
     {
       "method": "POST",

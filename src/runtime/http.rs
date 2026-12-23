@@ -325,7 +325,6 @@ pub fn router(runtime: Runtime) -> Router {
             get(describe_worker).delete(remove_worker),
         )
         .route("/api/worker/workflow-tasks/poll", post(poll_workflow))
-        .route("/api/worker/workflow-tasks/offers", post(offer_workflow))
         .route(
             "/api/worker/workflow-tasks/{task_id}/deliver-cancellation",
             post(deliver_cancellation),
@@ -374,7 +373,6 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/worker/activity-tasks/poll", post(poll_activity))
         .route("/api/worker/activity-tasks/{task_id}/admit", post(admit_activity_delivery))
         .route("/api/worker/activity-tasks/{task_id}/release", post(release_activity_delivery))
-        .route("/api/worker/activity-tasks/offers", post(offer_activity))
         .route(
             "/api/worker/activity-tasks/{task_id}/status",
             post(activity_status),
@@ -412,7 +410,6 @@ pub fn router(runtime: Runtime) -> Router {
             post(complete_activity_continuation),
         )
         .route("/api/worker/query-tasks/poll", post(poll_query))
-        .route("/api/worker/query-tasks/offers", post(offer_query))
         .route(
             "/api/worker/query-tasks/{task_id}/status",
             get(query_status),
@@ -423,7 +420,6 @@ pub fn router(runtime: Runtime) -> Router {
         )
         .route("/api/worker/query-tasks/{task_id}/fail", post(fail_query))
         .route("/api/worker/update-validation-tasks/poll", post(poll_update_validation))
-        .route("/api/worker/update-validation-tasks/offers", post(offer_validation))
         .route(
             "/api/worker/update-validation-tasks/{task_id}/approve",
             post(approve_update_validation),
@@ -875,7 +871,7 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
 /// Every answer on a plane carries its version header, and every worker
 /// answer its body envelope.
 pub(super) async fn finish_answer(mut response: Response, worker: bool, header: &'static str, version: &'static str) -> Response {
-    if worker && response.extensions().get::<ExactTaskOfferRefusal>().is_none() {
+    if worker {
         response = worker_protocol_envelope(response).await;
     }
     response.headers_mut().entry(header).or_insert(HeaderValue::from_static(version));
@@ -2270,7 +2266,6 @@ async fn register(
         .collect();
     let grouped_condition_replay = flags.iter().any(|flag| flag == "grouped_condition_wait_replay");
     body["capabilities"] = json!(flags);
-    let negotiate = body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|flag| flag == "task_delivery_offers"));
     // Server #1598: a strict registration is refused, writing nothing,
     // unless this server can serve that worker without binary Avro.
     let strict = super::avro_json_strict::requested(&body["capabilities"]);
@@ -2286,11 +2281,6 @@ async fn register(
     let mut response = worker_envelope(registered, capabilities());
     if strict {
         response["avro_json_strict"] = confirmation;
-    }
-    if negotiate && response["registration_token"].is_string()
-        && let Some(descriptor) = runtime.task_delivery_descriptor()
-    {
-        response["server_capabilities"]["task_delivery"] = descriptor;
     }
     // Earlier SDKs recognize this server flag but cannot replay a physical
     // reopen. Publish it only to workers that implement the replay contract.
@@ -3207,72 +3197,11 @@ fn poll_rules(body: &Value, rules: &super::laravel_rules::Rules) -> Result<()> {
     super::laravel_rules::validate(&super::laravel_rules::normalize(body), rules).map_err(worker_refusal)
 }
 
-#[derive(Clone)]
-struct ExactTaskOfferRefusal;
-
-async fn worker_offer(runtime: Runtime, headers: HeaderMap, body: Value, kind: &'static str) -> Result<Response> {
-    use super::task_offer_dispatch as delivery;
-    let protocol = request_protocol(&headers)?.trim();
-    if runtime.auth.anonymous {
-        return Err(refuse(StatusCode::UNAUTHORIZED, "task_offer_authentication_required"));
-    }
-    if headers.get(delivery::DELIVERY_HEADER).and_then(|value| value.to_str().ok()) != Some(delivery::DELIVERY_PROTOCOL)
-        || headers.get_all(delivery::DELIVERY_HEADER).iter().count() != 1
-    {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_task_delivery_protocol"));
-    }
-    poll_rules(&body, if kind == "workflow" { WORKFLOW_POLL_RULES } else { ACTIVITY_POLL_RULES })?;
-    let (status, answer) = runtime.handle_task_offer(kind, &body, protocol).await?;
-    // Each definitive answer is decided under the transition lock after the
-    // logical poll's receipt was read. The worker releases only the selected
-    // packet (or, for authority loss, the old incarnation), so the body is
-    // exactly `task`, `poll_status` and `reason`, without the worker envelope.
-    let definitive = status == StatusCode::CONFLICT && matches!(answer["reason"].as_str(),
-        Some("task_offer_expired" | "task_offer_unclaimable" | "task_offer_lease_ended"
-            | "task_offer_conflict" | "worker_registration_lost_authority"));
-    if definitive {
-        let mut response = (status, Json(answer)).into_response();
-        response.extensions_mut().insert(ExactTaskOfferRefusal);
-        return Ok(response);
-    }
-    if kind == "activity" || !answer["task"].is_object() {
-        return Ok((status, Json(answer)).into_response());
-    }
-    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
-    let surface = match kind {
-        "query" => super::avro_json_workflow_egress::Surface::Query,
-        "update_validation" => super::avro_json_workflow_egress::Surface::UpdateValidation,
-        _ => poll_surface(&answer),
-    };
-    Ok(workflow_task_response(&runtime, &headers, &body, surface, status, answer, page).await)
-}
-
-macro_rules! task_offer_endpoint {
-    ($handler:ident, $kind:literal) => {
-        async fn $handler(Extension(runtime): Extension<Runtime>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Response> {
-            worker_offer(runtime, headers, body, $kind).await
-        }
-    };
-}
-
-task_offer_endpoint!(offer_workflow, "workflow");
-task_offer_endpoint!(offer_activity, "activity");
-task_offer_endpoint!(offer_query, "query");
-task_offer_endpoint!(offer_validation, "update_validation");
-
-fn require_legacy_poll(headers: &HeaderMap, body: &Value) -> Result<()> {
-    if headers.contains_key(super::task_offer_dispatch::DELIVERY_HEADER) || body.get("task_offer_token").is_some() {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "task_offer_endpoint_required"));
-    }
-    Ok(())
-}
-
 async fn poll_workflow(
     Extension(runtime): Extension<Runtime>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, WORKFLOW_POLL_RULES)?;
     let registration = if runtime.observability_context_enabled() {
@@ -3301,7 +3230,6 @@ async fn poll_update_validation(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     if Box::pin(strict_poll_admission(&runtime, &body)).await? {
         let wait = runtime.worker_poll_wait();
@@ -3339,7 +3267,6 @@ async fn poll_activity(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     let protocol = request_protocol(&headers)?;
     poll_rules(&body, ACTIVITY_POLL_RULES)?;
     let trace = runtime.observability_context_enabled()
@@ -4078,7 +4005,6 @@ async fn poll_query(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    require_legacy_poll(&headers, &body)?;
     if Box::pin(strict_poll_admission(&runtime, &body)).await? {
         let wait = runtime.query_poll_wait();
         return Box::pin(strict_workflow_poll(&runtime, &headers, body, request_protocol(&headers)?, StrictPoll::Query, wait)).await;

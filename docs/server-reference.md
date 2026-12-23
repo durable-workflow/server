@@ -2293,7 +2293,7 @@ lists the members and defines the bounds and rollout rules.
 Native Server 3.55.0 and later can send a workflow worker every payload of
 its workflow-task responses as Avro JSON. That covers:
 
-- workflow polls and offers, `…/history` pages and carried workflow polls;
+- workflow polls, `…/history` pages and carried workflow polls;
 - the continuation v1 history and the v2 `continuation_tail`;
 - query tasks and update-validation tasks.
 
@@ -3296,7 +3296,7 @@ how many request workers are busy.
   A native node opens four database connections on MySQL, PostgreSQL and file
   SQLite: a request pool of three, which health, readiness, admin and every
   other request share, and one connection of its own for the maintenance loop
-  (timers, schedules, repair, retention and the task-offer key window), so
+  (timers, schedules, repair and retention), so
   maintenance never borrows a request connection
   ([#1355](https://github.com/durable-workflow/server/issues/1355)). With a
   positive value, every poll probe takes one of `request pool size - reserved`
@@ -3725,7 +3725,6 @@ a setting, restart or replace every Server process that uses it.
 | `DW_EXTERNAL_PAYLOAD_HARD_MAX_BYTES_PER_NAMESPACE`, `DW_EXTERNAL_PAYLOAD_HARD_MAX_OBJECTS_PER_NAMESPACE` | (unset) | Upper bounds that also hold for the overrides. |
 | `DW_EXTERNAL_PAYLOAD_NAMESPACE_OVERRIDES` | `{}` | JSON object with a namespace's own limits, such as `{"billing":{"max_bytes":1073741824,"max_objects":10000}}`. |
 | `DW_STORAGE_ADMISSION_FILE`, `DW_STORAGE_ADMISSION_SOURCE`, `DW_STORAGE_ADMISSION_MAX_AGE_SECONDS` | (unset), (unset), `15` | Stop new work before the disk is full. See [storage admission](storage-admission.md). |
-| `DW_TASK_DELIVERY_SEAL_KEYS` | (unset) | Keys that seal task delivery offers; unset, the Server makes no offers. See [task delivery offers](contracts/task-delivery-offers.md). |
 | `DW_UPDATE_VALIDATION_TIMEOUT` | `10` | Seconds an update waits for a worker to validate it. |
 | `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` | `5` | Seconds a worker has to answer a validation task it claimed. |
 | `DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` | `200` | Prepared statements kept on each MySQL, MariaDB or PostgreSQL connection, from 0 to 4095. See [prepared statements](database.md#prepared-statements). |

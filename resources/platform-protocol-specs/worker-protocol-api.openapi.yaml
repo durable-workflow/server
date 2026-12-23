@@ -1813,150 +1813,6 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "4XX": { $ref: "#/components/responses/WorkerError" }
         "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/workflow-tasks/offers:
-    post:
-      operationId: offerWorkflowTask
-      tags: [workflow-tasks]
-      summary: Offer a workflow task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - { $ref: "#/components/schemas/WorkflowTaskPollResponse" }
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/activity-tasks/offers:
-    post:
-      operationId: offerActivityTask
-      tags: [activity-tasks]
-      summary: Offer a activity task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - oneOf:
-                      - $ref: "#/components/schemas/ActivityTaskClaim"
-                      - $ref: "#/components/schemas/EmptyPoll"
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/query-tasks/offers:
-    post:
-      operationId: offerQueryTask
-      tags: [query-tasks]
-      summary: Offer a query task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - { $ref: "#/components/schemas/QueryTaskPollResult" }
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/update-validation-tasks/offers:
-    post:
-      operationId: offerUpdateValidationTask
-      tags: [update-validation-tasks]
-      summary: Offer a update validation task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - oneOf:
-                      - $ref: "#/components/schemas/UpdateValidationTaskClaim"
-                      - $ref: "#/components/schemas/EmptyPoll"
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
 components:
   securitySchemes:
     durableWorkerAuth:
@@ -1964,19 +1820,13 @@ components:
       in: header
       name: Authorization
   parameters:
-    TaskDeliveryHeader:
-      name: X-Durable-Workflow-Task-Delivery
-      in: header
-      required: true
-      schema: { type: string, const: offer-accept.v1 }
     WorkerProtocolVersionHeader:
       name: X-Durable-Workflow-Protocol-Version
       in: header
       required: true
       description: >
-        Worker-selected protocol version. The default server advertises 1.20
-        and accepts same-major versions whose minor is no newer than 20.
-        Missing, malformed, different-major, and ahead-of-server values fail closed.
+        The worker's protocol version, which is 1.20. A missing, malformed or
+        other value is refused.
       schema: { $ref: "#/components/schemas/AcceptedWorkerProtocolRequestVersion" }
     ServerCapabilitiesDigestHeader:
       name: X-Durable-Workflow-Server-Capabilities-Digest
@@ -2175,21 +2025,6 @@ components:
             anyOf:
               - $ref: "#/components/schemas/UpdateValidationTaskCompletionFailure"
               - $ref: "#/components/schemas/WorkerLeaseCredentialMismatch"
-    TaskOfferConflict:
-      description: >-
-        A definitive offer refusal carries exactly task, poll_status and
-        reason, without the worker envelope; the protocol version stays in the
-        header. Any other 409 is an ordinary poll refusal in the worker
-        envelope and does not establish that no claim committed.
-      headers:
-        X-Durable-Workflow-Protocol-Version:
-          schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
-      content:
-        application/json:
-          schema:
-            anyOf:
-              - $ref: "#/components/schemas/TaskOfferRefusal"
-              - $ref: "#/components/schemas/WorkerError"
     ActivityTaskPollConflict:
       description: A draining worker's poll, or another poll refusal in the worker error envelope.
       headers:
@@ -2579,7 +2414,7 @@ components:
             The authenticated Native instance can send every payload of a
             workflow-task response as an Avro JSON envelope (codec avro-json)
             to a worker that registers this flag and presents its
-            registration_token on the request. This covers polls, offers,
+            registration_token on the request. This covers polls,
             history pages, carried workflow polls, continuation history and
             tails, and query and update-validation tasks. Each response
             converts whole or falls back to binary whole; read codec on every
@@ -4467,67 +4302,6 @@ components:
             required: [reason]
             properties:
               reason: { const: worker_draining }
-    TaskOfferPollRequest:
-      type: object
-      additionalProperties: true
-      required: [worker_id, task_queue, poll_request_id, registration_token]
-      description: The ordinary poll request for the route's task kind, plus the offer members.
-      properties:
-        worker_id: { type: string, minLength: 1 }
-        task_queue: { type: string, minLength: 1 }
-        poll_request_id:
-          type: string
-          minLength: 1
-          maxLength: 255
-          description: The logical poll's identity, kept for every offer and acceptance of that poll.
-        registration_token:
-          type: string
-          pattern: "^[a-f0-9]{32}$"
-        task_offer_token:
-          type: string
-          minLength: 1
-          maxLength: 8192
-          description: The selected offer's opaque token, sent to accept it with timeout_seconds 0.
-        timeout_seconds: { type: [integer, "null"], minimum: 0, maximum: 60 }
-        task_kinds:
-          type: [array, "null"]
-          minItems: 1
-          maxItems: 2
-          uniqueItems: true
-          items: { type: string, enum: [workflow, update_validation] }
-          description: Only the workflow route offers more than its own kind.
-    TaskOfferAnswer:
-      allOf:
-        - $ref: "#/components/schemas/WorkerEnvelope"
-        - type: object
-          required: [task, poll_status, task_offer]
-          properties:
-            task: { type: "null" }
-            poll_status: { type: string, const: offered }
-            task_offer:
-              type: object
-              additionalProperties: false
-              required: [schema, task_id, task_kind, token, expires_at_ms]
-              properties:
-                schema: { type: string, const: durable-workflow.task-delivery.v1 }
-                task_id: { type: string, minLength: 1 }
-                task_kind: { type: string, enum: [workflow, activity, query, update_validation] }
-                token: { type: string, minLength: 1, maxLength: 8192 }
-                expires_at_ms: { type: integer, minimum: 1 }
-    TaskOfferRefusal:
-      type: object
-      additionalProperties: false
-      required: [task, poll_status, reason]
-      properties:
-        task: { type: "null" }
-        poll_status: { type: string }
-        reason: { type: string }
-      oneOf:
-        - properties: { poll_status: { const: task_offer_expired }, reason: { const: task_offer_expired } }
-        - properties: { poll_status: { const: task_offer_unclaimable }, reason: { const: task_offer_unclaimable } }
-        - properties: { poll_status: { const: task_offer_lease_ended }, reason: { const: task_offer_lease_ended } }
-        - properties: { poll_status: { const: task_offer_conflict }, reason: { const: task_offer_conflict } }
-        - properties: { poll_status: { const: stale_worker_registration }, reason: { const: worker_registration_lost_authority } }
     WorkerLeaseCredentialMismatch:
       description: A lease request without the lease owner's current registration_token, refused before any change.
       allOf:

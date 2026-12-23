@@ -36,8 +36,7 @@ The protocol itself is in three files:
 and [cluster info](../resources/platform-protocol-specs/cluster-info-envelope.schema.json).
 The [contracts](contracts/) explain single parts of it.
 
-- **Tasks:** [delivery](contracts/task-delivery-offers.md),
-  [replay clock](contracts/worker-replay-entry-clock.md),
+- **Tasks:** [replay clock](contracts/worker-replay-entry-clock.md),
   [capabilities](contracts/server-capabilities-digest.md),
   [poll progress](worker-poll-progress.md),
   [command declarations](worker-command-contracts.md),
