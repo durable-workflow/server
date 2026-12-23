@@ -14,6 +14,14 @@ const main = ref<HTMLElement | null>(null);
 const signedIn = computed(() => session.state.status === 'signed-in');
 const doc = computed(() => session.state.document);
 
+/** The Server's name for the one token set with DW_AUTH_TOKEN. */
+const subject = computed(() => {
+  const name = doc.value?.principal.subject ?? '';
+  return name === 'legacy-token' ? 'Shared token' : name;
+});
+
+const menuOpen = ref(false);
+
 const environment = computed(() => {
   const env = doc.value?.ui?.environment;
   if (!env || !env.name) return null;
@@ -84,6 +92,7 @@ function toggleAutoRefresh(): void {
 // is the page load itself: focus stays at the top, so Tab reaches the skip
 // link first.
 const stopFocusing = router.afterEach(async (to, from, failure) => {
+  if (!failure) menuOpen.value = false;
   if (failure || from === START_LOCATION || to.fullPath === from.fullPath) return;
   await nextTick();
   main.value?.focus({ preventScroll: true });
@@ -104,7 +113,17 @@ onBeforeUnmount(stopFocusing);
         </svg>
         <span class="brand__name">Waterline</span>
       </RouterLink>
-      <div class="topbar__actions">
+      <button
+        v-if="signedIn"
+        type="button"
+        class="button button--small topbar__menu"
+        aria-controls="main-menu"
+        :aria-expanded="menuOpen ? 'true' : 'false'"
+        @click="menuOpen = !menuOpen"
+      >
+        Menu
+      </button>
+      <div class="topbar__actions" :class="{ 'is-open': menuOpen || !signedIn }">
         <template v-if="signedIn && doc">
           <div class="topbar__field">
             <label for="namespace-select">Namespace</label>
@@ -125,8 +144,8 @@ onBeforeUnmount(stopFocusing);
           Dark theme
         </button>
         <template v-if="signedIn && doc">
-          <span class="topbar__principal" :title="doc.principal.subject">
-            <span class="visually-hidden">Signed in as</span> {{ doc.principal.subject }}
+          <span class="topbar__principal" :title="subject">
+            <span class="visually-hidden">Signed in as</span> {{ subject }}
             <span class="muted">({{ roleText }})</span>
           </span>
           <button type="button" class="button button--small" @click="signOut">Sign out</button>
@@ -134,7 +153,7 @@ onBeforeUnmount(stopFocusing);
       </div>
     </header>
 
-    <nav v-if="signedIn" class="sidebar" aria-label="Waterline">
+    <nav v-if="signedIn" id="main-menu" class="sidebar" :class="{ 'is-open': menuOpen }" aria-label="Waterline">
       <template v-if="navOverview.length">
         <h2 class="sidebar__label">Overview</h2>
         <ul class="sidebar__list">
