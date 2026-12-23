@@ -49,8 +49,8 @@ test.describe('axe', () => {
 
     test('the run detail page, its tabs and a dialog', async ({ page }) => {
       await openRun(page, 'py-payment-declined');
-      await expectNoSeriousViolations(page, 'run overview');
-      for (const tab of ['History', 'Timeline', 'Activities', 'Diagnostics']) {
+      await expectNoSeriousViolations(page, 'run');
+      for (const tab of ['History', 'Activities', 'Diagnostics']) {
         await page.getByRole('tab', { name: new RegExp(`^${tab}`) }).click();
         await expect(page.getByRole('status').filter({ hasText: /^Loading/ })).toHaveCount(0);
         await expectNoSeriousViolations(page, `run ${tab.toLowerCase()} tab`);
@@ -61,19 +61,37 @@ test.describe('axe', () => {
       await page.keyboard.press('Escape');
     });
 
-    test('the light theme', async ({ page }) => {
+    test('the dark theme', async ({ page }) => {
       await page.goto('dashboard');
-      // Dark is the default; the other pages above ran in it.
+      // The first visit follows the system, which is light in these tests.
       const toggle = page.getByRole('button', { name: 'Dark theme' });
-      await expect(toggle).toHaveAttribute('aria-pressed', 'true');
-      await toggle.click();
       await expect(toggle).toHaveAttribute('aria-pressed', 'false');
-      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-      await expectNoSeriousViolations(page, 'dashboard, light');
+      await toggle.click();
+      await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await expectNoSeriousViolations(page, 'dashboard, dark');
       await openRun(page, 'py-payment-declined');
-      await expectNoSeriousViolations(page, 'run detail, light');
+      await expectNoSeriousViolations(page, 'run, dark');
       await toggle.click();
     });
+  });
+});
+
+test.describe('phone', () => {
+  test.use({ storageState: authFile('viewer'), viewport: { width: 390, height: 844 } });
+
+  test('the menu opens from its button and the steps fit the screen', async ({ page }) => {
+    await openRun(page, 'py-payment-declined');
+    const nav = page.getByRole('navigation', { name: 'Waterline' });
+    await expect(nav).toBeHidden();
+    await expect(page.getByRole('list', { name: 'Steps of this run' })).toBeInViewport();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await expect(nav).toBeVisible();
+    await expectNoSeriousViolations(page, 'phone menu');
+    await nav.getByRole('link', { name: 'All runs' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'All runs' })).toBeVisible();
+    await expect(nav).toBeHidden();
   });
 });
 
@@ -113,9 +131,9 @@ test.describe('keyboard', () => {
 
   test('run tabs move with the arrow keys', async ({ page }) => {
     await openRun(page, 'py-long-history');
-    const overview = page.getByRole('tab', { name: 'Overview' });
-    await overview.click();
-    await expect(overview).toHaveAttribute('aria-selected', 'true');
+    const details = page.getByRole('tab', { name: 'Details' });
+    await details.click();
+    await expect(details).toHaveAttribute('aria-selected', 'true');
     await page.keyboard.press('ArrowRight');
     const history = page.getByRole('tab', { name: /^History/ });
     await expect(history).toBeFocused();

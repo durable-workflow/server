@@ -7,7 +7,7 @@ published Python SDK:
 - e2e.payment: an activity that always fails, retried three times, so the
   run fails with the activity's error.
 - e2e.approval: waits for the "approve" signal; answers the "status" query.
-- e2e.long-history: forty sequential activities, enough history to page.
+- e2e.long-history: 180 sequential activities, enough history to page.
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ class ApprovalWorkflow:
 
 @workflow.defn(name="e2e.long-history")
 class LongHistoryWorkflow:
-    def run(self, ctx, steps=40):
+    def run(self, ctx, steps=180):
         total = 0
         for index in range(steps):
             total += yield ctx.schedule_activity("e2e.step", [index])

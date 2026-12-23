@@ -29,7 +29,7 @@ test.describe('operator commands', () => {
 
   test('signal a waiting Python run, which then completes', async ({ page }) => {
     await openRun(page, 'py-approval-signal');
-    await expect(page.getByRole('region', { name: 'Summary' })).toContainText('Condition');
+    await expect(page.getByRole('list', { name: 'Steps of this run' })).toContainText('Waiting');
     await page.getByRole('group', { name: 'Run commands' }).getByRole('button', { name: 'Signal', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Signal run' });
     await expect(dialog.getByLabel('Signal name')).toHaveValue('approve');
@@ -44,8 +44,7 @@ test.describe('operator commands', () => {
     await page.getByRole('tab', { name: /Commands/ }).click();
     // The command log records who sent the signal and through which route.
     await expect(page.locator('#run-panel-commands')).toContainText(/Signal received\s*Operator[^]*\/signal\/approve/);
-    await page.getByRole('tab', { name: 'Overview' }).click();
-    await expect(page.getByRole('region', { name: 'Output' })).toContainText('end-to-end operator');
+    await expect(page.getByRole('region', { name: 'Result' })).toContainText('end-to-end operator');
   });
 
   test('update a Go run, then read the change with a query', async ({ page }) => {
