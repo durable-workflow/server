@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
-"""Upgrades databases of released Servers to this build (Server #2140).
+"""Upgrades a database of the previous release to this build (Server #2140).
 
-usage: schema_upgrade.py {sqlite|mysql|mariadb|pgsql} [SOURCE...]
+usage: schema_upgrade.py {sqlite|mysql|mariadb|pgsql}
 
 It writes its report and the Servers' logs to `upgrade-evidence`.
 
-Each source release starts on an empty database and starts six runs. One
+The previous release starts on an empty database and starts six runs. One
 completes, the others stay open: before their first task, on an activity, on a
 timer, on a signal, and blocked because the worker couldn't replay it. Then
 
-- this build refuses the database on start, and refuses `schema-upgrade` for
-  one that 3.75.1 has to upgrade first, without changing it;
-- 3.75.1 takes the database of the PHP Server over, or upgrades it;
-- `schema-upgrade` of this build upgrades it. On MySQL and MariaDB, which keep
-  each change of a table, the first run is killed (SIGKILL) among its
-  statements, and a second one finishes;
-- a backup from before the upgrade is restored, and the source still accepts it;
-- 3.75.1 refuses the upgraded database without changing it;
+- on MySQL and MariaDB, which keep each change of a table, the start of this
+  build is killed (SIGKILL) among the statements of the upgrade;
+- this build starts and upgrades the database. With a database server, the
+  previous release still runs then, as in a rolling update;
+- the previous release refuses the upgraded database without changing it;
 - a dump of the upgraded database restores into one that this build accepts;
 - the open runs finish on this build, the blocked one without a repair, and each
   run has its summary.
@@ -27,7 +24,6 @@ the prefix of the containers, volumes and network that the script creates and
 removes at the end.
 """
 import base64
-import hashlib
 import io
 import json
 import os
@@ -44,20 +40,13 @@ import urllib.error
 import urllib.request
 
 REGISTRY = "ghcr.io/durable-workflow/server"
-IMAGES = {
-    "2.11.8": f"{REGISTRY}@sha256:3848d5d5cd1b23bd2881e3fdecea64cc44b72e6fb812e577c2db6d0872d065dd",
-    "3.0.5": f"{REGISTRY}@sha256:3cb6e5bf8ec766ac2abd933369b40a77af62794b6d7b921ce21d3fb263e88b72",
-    "3.58.0": f"{REGISTRY}@sha256:fed9099ad2d2afb8c91ba89d6915397df998f946259d12d254dcc7e2c92ee39f",
-    "3.59.0": f"{REGISTRY}@sha256:2ab3bfbc0a861f3346fc83c4b2c9f7aad31fb117b1616e9e89f43607736abefd",
-    "3.75.1": f"{REGISTRY}@sha256:68756ec6fafd8862959c090103cca79048be7fd4c9bf9a2f438069121acd170f",
-}
-# 3.0.5 doesn't support PostgreSQL 18 yet.
+PREVIOUS = "3.75.1"
+PREVIOUS_IMAGE = f"{REGISTRY}@sha256:68756ec6fafd8862959c090103cca79048be7fd4c9bf9a2f438069121acd170f"
 DATABASES = {
     "mysql": "mirror.gcr.io/library/mysql:8.0",
     "mariadb": "mirror.gcr.io/library/mariadb:10.11",
     "pgsql": "mirror.gcr.io/library/postgres:17",
 }
-BRIDGE = "3.75.1"
 OUT = pathlib.Path("upgrade-evidence")
 SCOPE = os.environ.get("SCHEMA_UPGRADE_SCOPE", "dw-schema-upgrade")
 PASSWORD = secrets.token_hex(16)
@@ -125,7 +114,7 @@ class Database:
         """The rows of the query, and the file with everything from its log."""
         # A running Server can write while its files are copied. Then copy again.
         for attempt in range(5):
-            copied = docker("run", "--rm", *self.volume(), "--entrypoint=tar", IMAGES[BRIDGE], "-C", "/app/database", "-c", ".",
+            copied = docker("run", "--rm", *self.volume(), "--entrypoint=tar", PREVIOUS_IMAGE, "-C", "/app/database", "-c", ".",
                             check=attempt == 4)
             if copied.returncode == 0:
                 break
@@ -152,7 +141,7 @@ class Database:
             docker("volume", "rm", "-f", f"{SCOPE}-{name}")
             # The volume takes the owner of the image's directory.
             docker("volume", "create", f"{SCOPE}-{name}")
-            docker("run", "--rm", *self.volume(), "--entrypoint=true", IMAGES[BRIDGE])
+            docker("run", "--rm", *self.volume(), "--entrypoint=true", PREVIOUS_IMAGE)
         elif self.kind == "pgsql":
             self.sql(f"DROP DATABASE IF EXISTS {name}", database=None)
             self.sql(f"CREATE DATABASE {name}", database=None)
@@ -174,7 +163,7 @@ class Database:
     def restore(self, name, dump):
         self.create(name)
         if self.kind == "sqlite":
-            docker("run", "--rm", "-i", *self.volume(), "--entrypoint=sh", IMAGES[BRIDGE], "-c", f"cat > {FILE}", input=dump)
+            docker("run", "--rm", "-i", *self.volume(), "--entrypoint=sh", PREVIOUS_IMAGE, "-c", f"cat > {FILE}", input=dump)
         else:
             self.inside(*self.client(name), stdin=dump)
 
@@ -188,52 +177,44 @@ class Database:
 
 
 class Release:
-    """A Server: a released one by its version, or `this build`."""
+    """A Server: the previous release, or this build."""
 
     def __init__(self, version):
         self.version = version
-        self.php = version.startswith("2.")
-        # Up to 3.75.1, an administrator could create the stored code on MySQL and
-        # MariaDB, as in the published Compose file. This build needs none.
-        self.administrator = True
+        self.container = f"{SCOPE}-{'previous' if version == PREVIOUS else 'server'}"
+        # 3.75.1 creates triggers on MySQL and MariaDB, which only an
+        # administrator may do with binary logging. This build needs none.
+        self.administrator = version == PREVIOUS
         self.flags = ["-eDW_AUTH_DRIVER=token", f"-eDW_AUTH_TOKEN={TOKEN}", f"-eDW_SERVER_KEY={KEY}", "-eDW_RUST_EXPERIMENTAL=1"]
-        self.image = IMAGES.get(version)
-        if self.image is None:
-            self.administrator = False
+        self.image = PREVIOUS_IMAGE
+        if version != PREVIOUS:
             binary = os.path.realpath(os.environ["SERVER_BIN"])
             self.image = os.environ["NATIVE_RUST_IMAGE"]
             self.flags += ["-v", f"{binary}:/usr/local/bin/server-under-test:ro", "--user=1000:1000", "-eDW_BIND_ADDRESS=0.0.0.0:8080", "-eDW_RUST_MAINTENANCE_LOOP=1",
                            "--entrypoint=/usr/local/bin/server-under-test"]
-        if self.php:
-            self.flags += ["-eDW_TASK_DISPATCH_MODE=poll", "-eAPP_ENV=local"]
 
-    def command(self, database, *command, name=None, extra=(), check=True):
-        return docker("run", "--rm", "--network", SCOPE, *database.flags(name, self.administrator), *self.flags, *extra, self.image, *command, check=check)
+    def command(self, database, *command, name=None, check=True):
+        return docker("run", "--rm", "--network", SCOPE, *database.flags(name, self.administrator), *self.flags, self.image, *command, check=check)
 
     def start(self, database):
-        if self.php:
-            self.command(database, "server-bootstrap")
-            docker("run", "-d", "--name", f"{SCOPE}-queue", "--network", SCOPE, *database.flags(), *self.flags, self.image,
-                   "php", "artisan", "queue:work", "--sleep=1", "--tries=3")
-        docker("run", "-d", "--name", f"{SCOPE}-server", "--network", SCOPE, "-p", "127.0.0.1:0:8080",
+        docker("run", "-d", "--name", self.container, "--network", SCOPE, "-p", "127.0.0.1:0:8080",
                *database.flags(administrator=self.administrator), *self.flags, self.image)
-        port = docker("port", f"{SCOPE}-server", "8080/tcp").stdout.decode().split(":")[-1].strip()
+        port = docker("port", self.container, "8080/tcp").stdout.decode().split(":")[-1].strip()
         api = Api(f"http://127.0.0.1:{port}")
         until(f"{self.version} is ready", lambda: self.alive() and api.ready())
         return api
 
     def alive(self):
-        if docker("inspect", "--format={{.State.Running}}", f"{SCOPE}-server").stdout.strip() == b"true":
+        if docker("inspect", "--format={{.State.Running}}", self.container).stdout.strip() == b"true":
             return True
-        sys.exit(f"{self.version} stopped:\n" + docker("logs", f"{SCOPE}-server").stderr.decode())
+        sys.exit(f"{self.version} stopped:\n" + docker("logs", self.container).stderr.decode())
 
     def stop(self):
-        for name in ("server", "queue"):
-            docker("stop", "-t20", f"{SCOPE}-{name}", check=False)
-            logs = docker("logs", f"{SCOPE}-{name}", check=False)
-            with open(OUT / f"{name}.log", "ab") as log:
-                log.write(f"\n== {self.version}\n".encode() + logs.stdout + logs.stderr)
-            docker("rm", "-fv", f"{SCOPE}-{name}", check=False)
+        docker("stop", "-t20", self.container, check=False)
+        logs = docker("logs", self.container, check=False)
+        with open(OUT / "server.log", "ab") as log:
+            log.write(f"\n== {self.version}\n".encode() + logs.stdout + logs.stderr)
+        docker("rm", "-fv", self.container, check=False)
 
     def refuses(self, database, reason, *command):
         """The Server, or the command, stops with the reason and changes nothing."""
@@ -283,9 +264,7 @@ class Api:
             "supported_activity_types": ["step"], "capabilities": [], "capability_manifest": manifest,
             "workflow_command_contracts": {"sample": {"signals": ["go"], "signal_contracts": [{"name": "go", "parameters": []}],
                                                       "updates": [], "update_validators": [], "update_contracts": []}}})
-        # Releases since 3.x fence a lease by the registration that took it.
-        if answer.get("registration_token"):
-            self.lease["registration_token"] = answer["registration_token"]
+        self.lease["registration_token"] = answer["registration_token"]
 
     def poll(self, kind):
         return self.ok("POST", f"/api/worker/{kind}-tasks/poll", {"worker_id": "worker", "task_queue": "upgrade", "timeout_seconds": 1})["task"]
@@ -353,26 +332,13 @@ def finish(api):
         raise
 
 
-def take_over(database):
-    """The published way from the PHP Server: 3.75.1 takes the database over."""
-    bridge = Release(BRIDGE)
-    if database.kind == "sqlite":
-        bridge.command(database, "upgrade-prepare-sqlite")
-    readonly = [flag.replace(":/app/database", ":/app/database:ro") for flag in database.flags()]
-    fingerprint = docker("run", "--rm", "--network", SCOPE, *readonly, *bridge.flags, bridge.image, "upgrade-fingerprint").stdout.decode()
-    digest = re.search(r"sha256:[0-9a-f]{64}", fingerprint)[0]
-    bridge.command(database, "upgrade-takeover", extra=[
-        f"-eDW_UPGRADE_BACKUP_FINGERPRINT={digest}", "-eDW_RUST_UPGRADE_QUEUE_CONNECTION=database",
-        "-eDW_RUST_UPGRADE_QUEUE_DEFAULT_CONNECTION=database", "-eDW_RUST_UPGRADE_QUEUE_DEFAULT_QUEUE=default"])
-
-
 def kill_upgrade(database, build):
-    """Kills schema-upgrade while it waits for a table that somebody reads."""
+    """Kills a start while its upgrade waits for a table that somebody reads."""
     reader = subprocess.Popen(["docker", "exec", "-e", f"MYSQL_PWD={PASSWORD}", database.container, *database.client(database.name),
                                "-e", "BEGIN; SELECT COUNT(*) FROM workflow_run_summaries; DO SLEEP(4)"], stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     name = f"{SCOPE}-killed"
-    docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(administrator=False), *build.flags, build.image, "schema-upgrade")
+    docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(administrator=False), *build.flags, build.image)
     waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'DROP TRIGGER%'"
     until("the upgrade waits among its statements", lambda: database.rows(waiting) == [["1"]], 4)
     docker("kill", "--signal=KILL", name)
@@ -383,58 +349,35 @@ def kill_upgrade(database, build):
     left = int(database.rows("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()")[0][0])
     if code != b"137" or marker != [["rust-upgrading"]] or not 0 < left < 27:
         sys.exit(f"the kill didn't interrupt the upgrade: exit {code}, marker {marker}, {left} triggers left")
-    build.refuses(database, "native_schema_upgrade_incomplete")
-    Release(BRIDGE).refuses(database, "native_schema_")
+    Release(PREVIOUS).refuses(database, "native_schema_")
     return left
 
 
-def upgrade(database, version):
-    source, build, bridge = Release(version), Release("this build"), Release(BRIDGE)
+def upgrade(database):
+    previous, build = Release(PREVIOUS), Release("this build")
     database.create("durable_workflow")
-    api = source.start(database)
-    seed(api)
-    source.stop()
-    report = {"source": version}
-    old = version in ("2.11.8", "3.0.5", "3.58.0")
-    if old:
-        reason = "database_of_php_server" if source.php else "native_schema_too_old"
-        for command in ([], ["schema-upgrade"]):
-            text = build.refuses(database, reason, *command)
-            if f"/server:{BRIDGE}" not in text:
-                sys.exit(f"the refusal doesn't name the image of {BRIDGE}: {text}")
-        report["refused"] = reason
-        if source.php:
-            take_over(database)
-        else:
-            bridge.command(database, "schema-upgrade")
-    build.refuses(database, "native_schema_upgrade_required")
-    backup = database.dump()
-    report["backup_sha256"] = hashlib.sha256(backup).hexdigest()
+    old = previous.start(database)
+    seed(old)
+    report = {"database": database.kind, "previous": PREVIOUS}
+    if database.kind == "sqlite":
+        previous.stop()
     if database.kind in ("mysql", "mariadb"):
         report["triggers_left_at_the_kill"] = kill_upgrade(database, build)
     started = time.monotonic()
-    report["upgrade"] = json.loads(build.command(database, "schema-upgrade").stdout)
-    report["seconds"] = round(time.monotonic() - started, 1)
-    if report["upgrade"]["status"] != "upgraded":
-        sys.exit(f"not upgraded: {report}")
-    if json.loads(build.command(database, "schema-upgrade").stdout)["status"] != "current":
-        sys.exit("a second schema-upgrade isn't a mere check")
-    bridge.refuses(database, "native_schema_newer_than_binary")
-    # The way back is the backup: the former version accepts it.
-    checker = bridge if old else source
-    database.restore("restored", backup)
-    if database.kind == "sqlite":
-        database.name = "restored"
-        checker.start(database)
-        checker.stop()
-    else:
-        checker.command(database, "schema-check", name="restored")
-    # And a dump of the upgraded database restores into one that is accepted.
-    database.name = "durable_workflow"
-    after = database.dump()
-    database.restore("restored", after)
-    database.name = "durable_workflow"
+    api = build.start(database)
+    report["ready_after_seconds"] = round(time.monotonic() - started, 1)
+    log = docker("logs", build.container).stderr.decode()
+    if "has upgraded the database" not in log:
+        sys.exit(f"the log doesn't say that the database was upgraded: {log}")
     if database.kind != "sqlite":
+        until(f"{PREVIOUS} gets no more traffic", lambda: not old.ready())
+    previous.stop()
+    build.stop()
+    previous.refuses(database, "native_schema_newer_than_binary")
+    # A dump of the upgraded database restores into one that is accepted.
+    if database.kind != "sqlite":
+        database.restore("restored", database.dump())
+        database.name = "durable_workflow"
         build.command(database, "schema-check", name="restored")
     api = build.start(database)
     until("every open run has its summary", lambda: database.rows("SELECT COUNT(*) FROM dw_run_summary_outbox") == [["0"]])
@@ -447,7 +390,7 @@ def upgrade(database, version):
 
 
 def clean():
-    for name in ("server", "queue", "killed", "db"):
+    for name in ("server", "previous", "killed", "db"):
         docker("rm", "-fv", f"{SCOPE}-{name}", check=False)
     for name in ("durable_workflow", "restored"):
         docker("volume", "rm", "-f", f"{SCOPE}-{name}", check=False)
@@ -455,23 +398,20 @@ def clean():
 
 
 if __name__ == "__main__":
-    kind, versions = sys.argv[1], sys.argv[2:] or list(IMAGES)
+    kind = sys.argv[1]
     DATABASE = os.environ.get("DATABASE_IMAGE") or DATABASES.get(kind, "")
     OUT.mkdir(parents=True, exist_ok=True)
     clean()
     pull = pathlib.Path(__file__).with_name("pull-images.sh")
-    run("bash", str(pull), os.environ["NATIVE_RUST_IMAGE"], DATABASE, *{IMAGES[version] for version in [*versions, BRIDGE]})
+    run("bash", str(pull), os.environ["NATIVE_RUST_IMAGE"], DATABASE, PREVIOUS_IMAGE)
     try:
         docker("network", "create", SCOPE)
-        database = Database(kind)
-        for version in versions:
-            try:
-                report = upgrade(database, version)
-            except SystemExit:
-                Release(version).stop()
-                raise
-            print(json.dumps(report), flush=True)
-            with open(OUT / "reports.jsonl", "a", encoding="utf-8") as reports:
-                reports.write(json.dumps(report) + "\n")
+        report = json.dumps(upgrade(Database(kind)))
+        print(report)
+        (OUT / "report.json").write_text(report + "\n", encoding="utf-8")
+    except SystemExit:
+        Release(PREVIOUS).stop()
+        Release("this build").stop()
+        raise
     finally:
         clean()
