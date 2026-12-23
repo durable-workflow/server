@@ -1081,13 +1081,8 @@ pub(super) fn membership_refusal(events: &[Event], scopes: &[Scope], run: Option
 }
 
 /// Whether a command carries a scope the admission guard reads.
-pub(super) fn guard_reason(commands: &[Value], protocol_supported: bool) -> (Option<&'static str>, Vec<&'static str>) {
+pub(super) fn guard_reason(commands: &[Value]) -> Option<&'static str> {
     let mut reason = None;
-    let mut unavailable = Vec::new();
-    if !protocol_supported {
-        reason = Some("cancellation_scope_membership_unavailable");
-        unavailable.push("request_protocol");
-    }
     for command in commands {
         if command.get("cancellation_scope_id").is_some()
             && !command["type"].as_str().is_some_and(|kind| SCOPED_COMMANDS.contains(&kind))
@@ -1095,7 +1090,7 @@ pub(super) fn guard_reason(commands: &[Value], protocol_supported: bool) -> (Opt
             reason = Some("invalid_cancellation_scope_command");
         }
     }
-    (reason, unavailable)
+    reason
 }
 
 /// Server #1800: a request names a scope other than root, opened before
@@ -1717,10 +1712,6 @@ const DELIVERY_RULES: &laravel_rules::Rules = &[
     ("operation_sequence_span", &[Rule::Sometimes, Rule::Required, Rule::Integer, Rule::Min(1)]),
 ];
 
-pub(super) fn protocol_supported(protocol: &str) -> bool {
-    super::cooperative::supports(&json!(["cooperative_cancellation"]), protocol)
-}
-
 /// A validated integer field, as PHP's `(int)` casts it.
 fn integer(value: &Value) -> Option<i64> {
     match value {
@@ -1881,11 +1872,8 @@ store_methods! {
     }
 
     /// POST …/cancellation-scopes/open.
-    pub(crate) async fn open_cancellation_scope(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
+    pub(crate) async fn open_cancellation_scope(&self, task_id: &str, body: Value) -> Result<(StatusCode, Value)> {
         let short = |status: StatusCode, reason: &str| Ok((status, enveloped(json!({"opened": false, "reason": reason}))));
-        if !protocol_supported(protocol) {
-            return short(StatusCode::CONFLICT, "cancellation_scope_requires_protocol_1_20");
-        }
         let body = laravel_rules::normalize(&body);
         if let Err(RuntimeError::Protocol { status, response }) = laravel_rules::validate(&body, OPEN_RULES) {
             return Ok((status, enveloped(response)));
@@ -1993,20 +1981,17 @@ store_methods! {
     }
 
     /// POST …/cancellation-scopes/prepare.
-    pub(crate) async fn prepare_cancellation_scope(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
-        self.scope_delivery(task_id, body, protocol, true).await
+    pub(crate) async fn prepare_cancellation_scope(&self, task_id: &str, body: Value) -> Result<(StatusCode, Value)> {
+        self.scope_delivery(task_id, body, true).await
     }
 
     /// POST …/cancellation-scopes/deliver.
-    pub(crate) async fn deliver_cancellation_scope(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
-        self.scope_delivery(task_id, body, protocol, false).await
+    pub(crate) async fn deliver_cancellation_scope(&self, task_id: &str, body: Value) -> Result<(StatusCode, Value)> {
+        self.scope_delivery(task_id, body, false).await
     }
 
-    async fn scope_delivery(&self, task_id: &str, body: Value, protocol: &str, preparing: bool) -> Result<(StatusCode, Value)> {
+    async fn scope_delivery(&self, task_id: &str, body: Value, preparing: bool) -> Result<(StatusCode, Value)> {
         let refused = |status: StatusCode, reason: &str| Ok((status, enveloped(delivery_refusal(task_id, reason))));
-        if !protocol_supported(protocol) {
-            return refused(StatusCode::CONFLICT, "cancellation_scope_requires_protocol_1_20");
-        }
         let body = laravel_rules::normalize(&body);
         if let Err(RuntimeError::Protocol { status, response }) = laravel_rules::validate(&body, DELIVERY_RULES) {
             return Ok((status, enveloped(response)));
@@ -3296,7 +3281,8 @@ store_methods! {
         if requests.is_empty() && !commands.iter().any(|command| command.get("cancellation_scope_id").is_some()) {
             return Ok(());
         }
-        let (mut reason, mut unavailable) = guard_reason(commands, protocol.is_some_and(protocol_supported));
+        let mut reason = guard_reason(commands);
+        let mut unavailable: Vec<&str> = Vec::new();
         // Server #1800: a request delivers through a cooperative claim.
         if reason.is_none() && !requests.is_empty() && !Self::claim_supports_cancellation(task)? {
             reason = Some("cancellation_scope_membership_unavailable");

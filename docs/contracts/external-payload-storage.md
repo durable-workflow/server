@@ -330,8 +330,7 @@ Native Server admits this retry for the current activity lease's
 refuses other completion contexts in every storage state. See
 [native storage admission](../storage-admission.md#native-server).
 
-The prepared local activity candidate on explicit protocol 1.20 additionally
-advertises `completion_context.prepared_schema` as
+Prepared local activities additionally advertise `completion_context.prepared_schema` as
 `durable-workflow.v2.payload-completion-context.v2`. Its exact header object
 contains `schema`, `kind: workflow`, `task_id`, the original workflow `attempt`,
 `lease_owner`, `operation` and `slot`, plus one operation identity:
@@ -355,8 +354,7 @@ An upload does not renew workflow or activity leases, application heartbeats,
 or cancellation deadlines. An exact stored reference can be read after the
 claim closes without rewriting its object or extending retention. Changed
 bytes still require live authority. Fenced or stale storage admission refuses
-both ordinary and completion uploads. Default published protocol 1.19 keeps
-its existing completion schema.
+both ordinary and completion uploads.
 
 ## Typed outcomes and retryability
 

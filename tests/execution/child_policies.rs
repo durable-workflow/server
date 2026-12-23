@@ -70,10 +70,9 @@ async fn child_policies_are_validated_and_recorded_like_php() {
 }
 
 // `childCancellationPolicyGuard`: a request-cancellation parent-close policy
-// or a propagating cancellation policy needs a cooperative claim and a
-// protocol 1.20 request.
+// or a propagating cancellation policy needs a cooperative claim.
 #[tokio::test]
-async fn cooperative_child_policies_need_a_cooperative_claim_on_protocol_1_20() {
+async fn cooperative_child_policies_need_a_cooperative_claim() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "plain-parent", json!(["echo"]), json!([])).await;
@@ -83,8 +82,8 @@ async fn cooperative_child_policies_need_a_cooperative_claim_on_protocol_1_20() 
         let (status, refused) = finish_task(&app, &task, json!([with(policies)])).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert_eq!(refused["reason"], "child_cancellation_policy_not_supported", "{refused}");
-        assert_eq!(refused["unavailable"], json!(["request_protocol", "worker_claim_capability"]), "{refused}");
-        assert_eq!((refused["requested_version"].clone(), refused["minimum_protocol_version"].clone()), (json!("1.19"), json!("1.20")));
+        assert_eq!(refused["unavailable"], json!(["worker_claim_capability"]), "{refused}");
+        assert_eq!((refused["requested_version"].clone(), refused["minimum_protocol_version"].clone()), (json!("1.20"), json!("1.20")));
         assert_eq!(refused["recorded"], false);
     }
     // Other policies need nothing more.

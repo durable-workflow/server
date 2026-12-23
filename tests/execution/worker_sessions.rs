@@ -92,14 +92,12 @@ async fn worker_sessions_lease_renew_expire_and_close_like_php() {
 }
 
 #[tokio::test]
-async fn worker_sessions_refuse_old_protocols_and_bad_requests() {
+async fn worker_sessions_refuse_bad_requests() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     worker(&app, "gate", json!([]), None).await;
-    let (status, old) = request_protocol(&app, "POST", "/api/worker/sessions", json!({"worker_id":"gate","session_id":"g"}), "1.7").await;
-    assert_eq!((status, old["reason"].clone(), old["minimum_protocol_version"].clone()), (StatusCode::CONFLICT, json!("worker_sessions_unavailable"), json!("1.8")), "{old}");
     let (status, invalid) = published_schemas::refusing("a session request without its required fields",
-        request_protocol(&app, "POST", "/api/worker/sessions", json!({}), "1.8")).await;
+        request_protocol(&app, "POST", "/api/worker/sessions", json!({}), "1.20")).await;
     assert_eq!((status, invalid["errors"].as_object().unwrap().len()), (StatusCode::UNPROCESSABLE_ENTITY, 2), "{invalid}");
     let (status, unknown) = create(&app, json!({"worker_id":"nobody","session_id":"g"})).await;
     assert_eq!((status, unknown["reason"].clone()), (StatusCode::PRECONDITION_FAILED, json!("worker_not_registered")));

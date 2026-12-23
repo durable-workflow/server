@@ -1665,7 +1665,7 @@ fn envelope(value: Payload) -> Value {
 }
 
 async fn request(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
-    request_protocol(app, method, path, body, "1.19").await
+    request_protocol(app, method, path, body, "1.20").await
 }
 
 fn assert_poll_replay(first: &Value, repeated: &Value, message: &str) {
@@ -1681,7 +1681,7 @@ fn assert_poll_replay(first: &Value, repeated: &Value, message: &str) {
 /// `request`, for a body the published specs refuse on purpose: `why`
 /// says what is invalid. The answer is still checked.
 async fn request_refused(app: &Router, method: &str, path: &str, body: Value, why: &str) -> (StatusCode, Value) {
-    request_protocol_with(app, method, path, body, "1.19", Some(why)).await
+    request_protocol_with(app, method, path, body, "1.20", Some(why)).await
 }
 
 async fn request_protocol(
@@ -4121,15 +4121,13 @@ async fn cooperative_root_request_preserves_original_context_across_duplicates_a
 
 #[tokio::test]
 async fn cooperative_root_request_requires_original_capable_claim_not_later_fleet_registration() {
-    for (original_protocol, original_capable) in [("1.19", true), ("1.20", false), ("1.20", true)] {
+    for original_capable in [false, true] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
         let registration = json!({"worker_id":"cooperative-owner","task_queue":"test","runtime":"php",
             "supported_workflow_types":["echo"],"supported_activity_types":[],
             "capabilities":if original_capable {json!(["cooperative_cancellation"])} else {json!([])}});
-        // Registration needs protocol 1.20 to advertise cooperative
-        // cancellation; the claim records the protocol of the poll.
         assert_eq!(
             request_protocol(&app, "POST", "/api/worker/register", registration.clone(), "1.20")
                 .await
@@ -4144,7 +4142,7 @@ async fn cooperative_root_request_requires_original_capable_claim_not_later_flee
             "/api/worker/workflow-tasks/poll",
             json!({
             "worker_id":"cooperative-owner","task_queue":"test","timeout_seconds":0}),
-            original_protocol,
+            "1.20",
         )
         .await;
         assert_eq!(task.0, StatusCode::OK, "{}", task.1);
@@ -4156,7 +4154,7 @@ async fn cooperative_root_request_requires_original_capable_claim_not_later_flee
         // original claim's persisted proof. Re-registering the owner itself
         // releases that lease, which is a different lifecycle boundary.
         replacement["worker_id"] = json!("cooperative-new-worker");
-        replacement["capabilities"] = if original_protocol == "1.19" || !original_capable {
+        replacement["capabilities"] = if !original_capable {
             json!(["cooperative_cancellation"])
         } else {
             json!([])
@@ -4177,7 +4175,7 @@ async fn cooperative_root_request_requires_original_capable_claim_not_later_flee
             json!({"reason":"original","cleanup_timeout_seconds":30}),
         )
         .await;
-        if original_protocol == "1.19" || !original_capable {
+        if !original_capable {
             assert_eq!(requested.0, StatusCode::CONFLICT, "{}", requested.1);
             assert_eq!(
                 requested.1["reason"],
@@ -4202,7 +4200,7 @@ async fn cooperative_root_request_requires_original_capable_claim_not_later_flee
 }
 
 #[tokio::test]
-async fn cooperative_requested_root_ignores_protocol_spoofing_and_requires_capable_poll() {
+async fn cooperative_requested_root_requires_capable_poll() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -4246,16 +4244,6 @@ async fn cooperative_requested_root_ignores_protocol_spoofing_and_requires_capab
             .0,
         StatusCode::CREATED
     );
-    let spoofed = request_protocol(
-        &app,
-        "POST",
-        "/api/worker/workflow-tasks/poll",
-        poll_body.clone(),
-        "1.19",
-    )
-    .await;
-    assert_eq!(spoofed.0, StatusCode::OK, "{}", spoofed.1);
-    assert_eq!(spoofed.1["task"], Value::Null);
     let claimed = request_protocol(
         &app,
         "POST",
@@ -4543,12 +4531,6 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
         let delivery = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
             "request_id":request_id,"sequence":1,"call_kind":"timer","sequence_span":1});
         let before_delivery = run_history(&app_a, &workflow, &run).await;
-        let old_protocol = request(&app_a, "POST", &endpoint, delivery.clone()).await;
-        assert_eq!(old_protocol.0, StatusCode::CONFLICT);
-        assert_eq!(
-            old_protocol.1["reason"],
-            "cooperative_cancellation_not_supported"
-        );
         let mut wrong_request = delivery.clone();
         wrong_request["request_id"] = json!("replacement");
         let wrong = request_protocol(&app_a, "POST", &endpoint, wrong_request, "1.20").await;
@@ -4696,14 +4678,7 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
                 activity["task_id"].as_str().unwrap()
             );
             let status_body = json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":activity["lease_owner"]});
-            assert_eq!(
-                request(&app, "POST", &status_endpoint, status_body.clone())
-                    .await
-                    .0,
-                StatusCode::UNPROCESSABLE_ENTITY
-            );
-            let status =
-                request_protocol(&app, "POST", &status_endpoint, status_body.clone(), "1.20").await;
+            let status = request(&app, "POST", &status_endpoint, status_body.clone()).await;
             assert_eq!(status.0, StatusCode::OK, "{}", status.1);
             assert_eq!(status.1["can_continue"], true);
             assert_eq!(status.1["cancel_requested"], false);
@@ -6105,14 +6080,7 @@ async fn registration_token(
 }
 
 async fn sdk_capability_manifest(request: Request<Body>, next: axum::middleware::Next) -> axum::response::Response {
-    let floor = request
-        .headers()
-        .get("x-durable-workflow-protocol-version")
-        .and_then(|version| version.to_str().ok())
-        .and_then(|version| version.trim().strip_prefix("1."))
-        .and_then(|minor| minor.parse::<u32>().ok())
-        .is_some_and(|minor| minor >= 18);
-    if request.uri().path() != "/api/worker/register" || !floor {
+    if request.uri().path() != "/api/worker/register" {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
@@ -6152,7 +6120,7 @@ async fn the_capabilities_digest_is_applied_inside_gzip_compression() {
                 .header("authorization", "Bearer test-token")
                 .header("content-type", "application/json")
                 .header("x-namespace", "default")
-                .header("x-durable-workflow-protocol-version", "1.19")
+                .header("x-durable-workflow-protocol-version", "1.20")
                 .header("accept-encoding", "gzip")
                 .header("x-durable-workflow-server-capabilities-digest", digest)
                 .body(Body::from(json!({"worker_id":"worker","task_queue":"test","timeout_seconds":0}).to_string()))

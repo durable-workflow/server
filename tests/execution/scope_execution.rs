@@ -248,10 +248,6 @@ async fn a_scope_request_is_refused_before_anything_is_written() {
         let (answered, body) = complete(&app, &task, json!([command])).await;
         assert_eq!((answered, body["reason"].as_str()), (status, Some(reason)), "{command} {body}");
     }
-    // An older protocol cannot request a scope.
-    let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
-        owned(&task, json!({"commands": [cancel(&scope)]})), "1.19").await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_scope_membership_unavailable")), "{body}");
     // A scope prefix checkpoint cannot carry one.
     let (status, body) = task_call(&app, &task, "cancellation-scopes/checkpoint",
         json!({"checkpoint_id": "with-request", "start_sequence": 2, "commands": [cancel(&scope)]})).await;

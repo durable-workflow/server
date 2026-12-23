@@ -11,16 +11,10 @@ const AFFINITY: &[&str] = &["local_activities", "worker_sessions", "sticky_execu
 /// `WorkerProtocol::PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION`.
 const AFFINITY_FLOOR: &str = "1.18";
 const COOPERATIVE: &str = "cooperative_cancellation";
-/// `CooperativeCancellationPolicy` and `PreparedLocalActivityPolicy`.
-const COOPERATIVE_FLOOR: &str = "1.20";
 const PREPARED: &str = "prepared_local_activities";
 const PREPARED_GROUPS: &str = "prepared_local_activity_groups";
 const PREPARED_POLICIES: &str = "prepared_local_activity_cancellation_policies";
 const NEXUS_COOPERATIVE: &str = "nexus_cooperative_cancellation";
-/// `WorkflowMetadataCapabilityPolicy::definitions`, in order.
-const METADATA: &[(&str, &str)] = &[("memo_upserts", "1.14"), ("typed_search_attributes", "1.16")];
-/// `MessageStreamsContract`.
-const MESSAGE_STREAMS: (&str, &str) = ("message_streams", "1.15");
 pub(super) const PARALLEL_GROUP_POLICIES: &str = "parallel_group_policies";
 /// The version 1 policy names, in canonical order.
 pub(super) const GROUP_POLICIES: &[&str] = &["propagate", "cancel_remaining", "settle"];
@@ -82,11 +76,9 @@ pub(super) fn outdated<DB: super::backend::Backend>(registration: &DB::Row) -> R
 }
 
 const MANIFEST_REQUIRED: &[Rule] = &[Required, Array, RequiredArrayKeys(AFFINITY)];
-const MANIFEST_NULLABLE: &[Rule] = &[Nullable, Array, RequiredArrayKeys(AFFINITY)];
 
-/// The request rules, with the manifest required from protocol 1.18
-/// (`WorkerProtocol::portableWorkerAffinitySupported`).
-fn rules(manifest: &'static [Rule]) -> Vec<(&'static str, &'static [Rule])> {
+/// The request rules.
+fn rules() -> Vec<(&'static str, &'static [Rule])> {
     vec![
         ("worker_id", &[Nullable, String, Max(255)]),
         ("task_queue", &[Required, String, Max(255)]),
@@ -103,7 +95,7 @@ fn rules(manifest: &'static [Rule]) -> Vec<(&'static str, &'static [Rule])> {
         ("supported_activity_types.*", &[String]),
         ("capabilities", &[Nullable, Array]),
         ("capabilities.*", &[String, Max(255)]),
-        ("capability_manifest", manifest),
+        ("capability_manifest", MANIFEST_REQUIRED),
         ("capability_manifest.*", &[Array]),
         ("capability_manifest.*.supported", &[Required, Boolean]),
         ("capability_manifest.*.minimum_protocol_version", &[Required, String, Max(32)]),
@@ -297,44 +289,35 @@ fn manifest(body: &Value) -> Value {
 /// the request after Laravel's trimming; `version` is the request's
 /// worker protocol header.
 fn admit(body: &Value, version: Option<&str>) -> Result<()> {
-    let manifest_rule = if at_least(Some(version.unwrap_or(super::WORKER_PROTOCOL_VERSION)), AFFINITY_FLOOR) {
-        MANIFEST_REQUIRED
-    } else {
-        MANIFEST_NULLABLE
-    };
-    laravel_rules::validate(body, &rules(manifest_rule))?;
+    laravel_rules::validate(body, &rules())?;
     if let Some(refusal) = sdk_too_old(body["sdk_version"].as_str())
     {
         return Err(refused(refusal));
     }
     let flags = capabilities(body);
     let has = |capability: &str| flags.contains(&capability);
-    let cooperative = has(COOPERATIVE) && at_least(version, COOPERATIVE_FLOOR);
+    let cooperative = has(COOPERATIVE);
     let requested = json!(version);
     let pair = json!([COOPERATIVE, PREPARED]);
     if has(PREPARED_POLICIES) && !(cooperative && has(PREPARED) && has(PREPARED_POLICIES)) {
         return Err(refused(json!({"reason": "prepared_local_activity_cancellation_policy_capability_mismatch",
-            "required_capabilities": pair, "minimum_protocol_version": COOPERATIVE_FLOOR, "requested_version": requested})));
+            "required_capabilities": pair, "minimum_protocol_version": super::WORKER_PROTOCOL_VERSION, "requested_version": requested})));
     }
     if has(PREPARED_GROUPS) && (!has(PREPARED) || !cooperative) {
         return Err(refused(json!({"reason": "prepared_local_activity_group_capability_mismatch",
-            "required_capabilities": pair, "minimum_protocol_version": COOPERATIVE_FLOOR, "requested_version": requested})));
+            "required_capabilities": pair, "minimum_protocol_version": super::WORKER_PROTOCOL_VERSION, "requested_version": requested})));
     }
     if has(PREPARED) && !cooperative {
         return Err(refused(json!({"reason": "prepared_local_activity_capability_mismatch",
-            "required_capability": COOPERATIVE, "minimum_protocol_version": COOPERATIVE_FLOOR, "requested_version": requested})));
+            "required_capability": COOPERATIVE, "minimum_protocol_version": super::WORKER_PROTOCOL_VERSION, "requested_version": requested})));
     }
     if has(NEXUS_COOPERATIVE) && !cooperative {
         return Err(refused(json!({"reason": "nexus_cooperative_cancellation_capability_mismatch",
-            "required_capabilities": [COOPERATIVE, NEXUS_COOPERATIVE], "minimum_protocol_version": COOPERATIVE_FLOOR,
+            "required_capabilities": [COOPERATIVE, NEXUS_COOPERATIVE], "minimum_protocol_version": super::WORKER_PROTOCOL_VERSION,
             "requested_version": requested})));
     }
-    if has(COOPERATIVE) && !cooperative {
-        return Err(refused(json!({"reason": "cooperative_cancellation_protocol_mismatch",
-            "minimum_protocol_version": COOPERATIVE_FLOOR, "requested_version": requested})));
-    }
     // `guardPortableWorkerCapabilityManifest`: the structured flag and the
-    // flat capability agree, and an advertised capability meets its floor.
+    // flat capability agree.
     let normalized = manifest(body);
     for capability in AFFINITY {
         let advertised = has(capability);
@@ -347,31 +330,6 @@ fn admit(body: &Value, version: Option<&str>) -> Result<()> {
                 "requested_version": requested, "minimum_protocol_version": AFFINITY_FLOOR,
                 "remediation": "Keep the structured supported flag and the flat routing capability in exact agreement."})));
         }
-        let floor = entry.and_then(|entry| entry["minimum_protocol_version"].as_str()).unwrap_or_default();
-        // An opted-out worker can name an older protocol as its unused floor.
-        let unsupported_with_worker_version = !advertised && floor.split_once('.').is_some_and(|(major, minor)| {
-            major == "1" && minor.bytes().all(|byte| byte.is_ascii_digit()) && minor.parse::<u64>().is_ok()
-        });
-        if !unsupported_with_worker_version
-            && (!at_least(Some(floor), AFFINITY_FLOOR) || (advertised && !at_least(version, floor)))
-        {
-            return Err(refused(json!({"reason": "worker_capability_protocol_floor_mismatch", "capability": capability,
-                "requested_version": requested, "minimum_protocol_version": AFFINITY_FLOOR,
-                "remediation": format!("Advertise {capability} only from a worker targeting protocol {AFFINITY_FLOOR} or newer.")})));
-        }
-    }
-    if let Some((capability, minimum)) =
-        METADATA.iter().find(|(capability, minimum)| has(capability) && !at_least(version, minimum))
-    {
-        return Err(refused(json!({"reason": "workflow_metadata_capability_protocol_mismatch",
-            "capability": capability, "requested_version": requested, "minimum_protocol_version": minimum,
-            "remediation": format!("Advertise {capability} only while sending worker protocol {minimum} or newer.")})));
-    }
-    let (streams, minimum) = MESSAGE_STREAMS;
-    if has(streams) && !at_least(version, minimum) {
-        return Err(refused(json!({"reason": "message_streams_unavailable", "requested_version": requested,
-            "minimum_protocol_version": minimum,
-            "remediation": format!("Advertise message_streams only while sending worker protocol {minimum} or newer.")})));
     }
     Ok(())
 }

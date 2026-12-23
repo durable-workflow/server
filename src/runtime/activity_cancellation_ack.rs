@@ -24,19 +24,8 @@ const RULES: &laravel_rules::Rules = &[
 
 const REMEDIATION: &str = "Use a runtime with activity stop acknowledgements and an original claim from a cooperative worker on protocol 1.20 or newer.";
 
-/// Whether a request's worker protocol is 1.20 or newer.
-fn protocol_supported(protocol: &str) -> bool {
-    super::cooperative::supports(&json!(["cooperative_cancellation"]), protocol)
-}
-
 store_methods! {
-    pub(crate) async fn acknowledge_activity_cancellation(&self, task_id: &str, body: Value, protocol: &str) -> Result<Value> {
-        // The protocol gate comes before validation, as in PHP.
-        if !protocol_supported(protocol) {
-            return Err(worker(StatusCode::UNPROCESSABLE_ENTITY, json!({"acknowledged":false,
-                "reason":"activity_cancellation_acknowledgement_not_supported","minimum_protocol_version":"1.20",
-                "unavailable":["worker_protocol"]})));
-        }
+    pub(crate) async fn acknowledge_activity_cancellation(&self, task_id: &str, body: Value) -> Result<Value> {
         let body = laravel_rules::normalize(&body);
         if let Err(RuntimeError::Protocol { status, response }) = laravel_rules::validate(&body, RULES) {
             return Err(worker(status, response));

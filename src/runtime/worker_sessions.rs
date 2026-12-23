@@ -36,7 +36,6 @@ pub(super) const MAX_TTL_SECONDS: i64 = 2_592_000;
 pub(super) const MAX_CONCURRENT_ACTIVITIES: i64 = 1_000;
 const DEFAULT_TTL_SECONDS: i64 = 1800;
 const DEFAULT_MAX_CONCURRENT_ACTIVITIES: i64 = 1;
-const MINIMUM_PROTOCOL: (u64, u64) = (1, 8);
 /// The registration capability a worker opts in to holding sessions with.
 pub(super) const CAPABILITY: &str = "worker_sessions";
 
@@ -101,23 +100,6 @@ pub(super) fn capability() -> Value {
         "authoring_guidance":["use_for_process_local_state_gpu_memory_or_filesystem_affinity","prefer_ordinary_queued_activities_for_independent_steps",
             "prefer_one_larger_activity_for_atomic_side_effects"],
         "supported":true})
-}
-
-/// `rejectWorkerSessionsUnavailable`: worker sessions need protocol 1.8.
-pub(super) fn sessions_gate(protocol: &str) -> Result<()> {
-    let version = protocol.split_once('.').and_then(|(major, minor)| {
-        let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-        (digits(major) && digits(minor)).then(|| Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))).flatten()
-    });
-    if version.is_some_and(|version| version >= MINIMUM_PROTOCOL) {
-        return Ok(());
-    }
-    Err(RuntimeError::Protocol {
-        status: StatusCode::CONFLICT,
-        response: json!({"error":"Worker sessions require worker protocol 1.8 or newer.","reason":"worker_sessions_unavailable",
-            "supported_version":super::WORKER_PROTOCOL_VERSION,"requested_version":protocol,"minimum_protocol_version":"1.8",
-            "remediation":"Send the X-Durable-Workflow-Protocol-Version header with worker protocol 1.8 or newer and use a worker SDK that implements worker-session semantics."}),
-    })
 }
 
 /// The controller's rules, after Laravel's TrimStrings and
@@ -330,13 +312,12 @@ impl CommandSession {
         }
     }
 
-    /// `workerCanSatisfySession`: the claiming worker's protocol, task queue
-    /// and capabilities. `opted_in` is whether its registration lists and
+    /// `workerCanSatisfySession`: the claiming worker's task queue and
+    /// capabilities. `opted_in` is whether its registration lists and
     /// supports `worker_sessions`, which published PHP doesn't check
     /// (Server #1880).
-    pub(super) fn claimable_by(&self, protocol: &str, opted_in: bool, worker_queue: &str, activity_queue: &str, capabilities: &[String]) -> bool {
-        sessions_gate(protocol).is_ok()
-            && opted_in
+    pub(super) fn claimable_by(&self, opted_in: bool, worker_queue: &str, activity_queue: &str, capabilities: &[String]) -> bool {
+        opted_in
             && self.queue.as_deref().unwrap_or(activity_queue) == worker_queue
             && missing_from(&self.requirements, capabilities).is_empty()
     }
@@ -403,12 +384,6 @@ fn normalizer_errors(index: usize, command: &Value) -> Vec<(String, Vec<String>)
 }
 
 /// A protocol version as `major.minor`.
-fn version(protocol: Option<&str>) -> Option<(u64, u64)> {
-    let (major, minor) = protocol?.split_once('.')?;
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    (digits(major) && digits(minor)).then(|| Some((major.parse().ok()?, minor.parse().ok()?))).flatten()
-}
-
 /// A session row.
 struct Session {
     id: i64,
@@ -492,8 +467,7 @@ fn compact(options: &Options, session: Option<&Session>) -> Value {
 
 store_methods! {
     /// `POST /api/worker/sessions`.
-    pub(crate) async fn create_worker_session(&self, body: Value, protocol: &str) -> Result<Answer> {
-        sessions_gate(protocol)?;
+    pub(crate) async fn create_worker_session(&self, body: Value) -> Result<Answer> {
         let body = validate(&body, true)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default().to_owned();
         let Some(worker) = Self::query(SESSION_REGISTRATION)
@@ -687,21 +661,10 @@ store_methods! {
             return Ok(());
         }
         let attempt = body["workflow_task_attempt"].clone();
-        let version = version(protocol);
-        if version.is_none_or(|version| version < MINIMUM_PROTOCOL) {
-            return Err(RuntimeError::Protocol { status: StatusCode::CONFLICT,
-                response: json!({"task_id":task_id,"workflow_task_attempt":attempt,"outcome":"rejected","recorded":false,
-                    "reason":"worker_sessions_unavailable","error":"Worker-session activity commands require worker protocol 1.8 or newer.",
-                    "requested_version":protocol,"minimum_protocol_version":"1.8",
-                    "remediation":"Complete worker-session workflow tasks through a server node advertising worker protocol 1.8 or newer."}) });
-        }
         let rejection = |reason: &str| RuntimeError::Protocol { status: StatusCode::CONFLICT,
             response: json!({"task_id":task_id,"workflow_task_attempt":attempt,"outcome":"rejected","recorded":false,"reason":reason,
                 "capability":"worker_sessions","requested_version":protocol,"minimum_protocol_version":"1.18",
                 "remediation":"Use cold durable replay unless the registered worker manifest explicitly supports the required capability and exact cache identity."}) };
-        if version.is_none_or(|version| version < (1, 18)) {
-            return Err(rejection("portable_worker_affinity_protocol_floor_unavailable"));
-        }
         let owner = DB::optional_string(task, "lease_owner")?.unwrap_or_default();
         let worker = Self::query("SELECT capabilities,capability_manifest FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
             .bind(self.namespace.as_ref()).bind(&owner).fetch_optional(&mut **tx).await?;
@@ -855,8 +818,7 @@ store_methods! {
     }
 
     /// `POST /api/worker/sessions/{sessionId}/heartbeat`.
-    pub(crate) async fn heartbeat_worker_session(&self, session_id: &str, body: Value, protocol: &str) -> Result<Answer> {
-        sessions_gate(protocol)?;
+    pub(crate) async fn heartbeat_worker_session(&self, session_id: &str, body: Value) -> Result<Answer> {
         let body = validate(&body, false)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default();
         let mut tx = self.begin().await?;
@@ -887,8 +849,7 @@ store_methods! {
     }
 
     /// `DELETE /api/worker/sessions/{sessionId}`.
-    pub(crate) async fn close_worker_session(&self, session_id: &str, body: Value, protocol: &str) -> Result<Answer> {
-        sessions_gate(protocol)?;
+    pub(crate) async fn close_worker_session(&self, session_id: &str, body: Value) -> Result<Answer> {
         let body = validate(&body, false)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default();
         let mut tx = self.begin().await?;
@@ -1165,16 +1126,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sessions_need_protocol_one_eight() {
-        assert!(sessions_gate("1.8").is_ok());
-        assert!(sessions_gate("1.20").is_ok());
-        assert!(sessions_gate("1.10").is_ok());
-        assert!(sessions_gate("1.7").is_err());
-        assert!(sessions_gate("1.x").is_err());
-        assert!(sessions_gate("+1.9").is_err());
-    }
-
-    #[test]
     fn options_read_like_php() {
         assert_eq!(positive_int(&json!("60")), Some(60));
         assert_eq!(positive_int(&json!(7)), Some(7));
@@ -1252,15 +1203,14 @@ mod tests {
         let stored = CommandSession::from_snapshot(&json!({"session_id":"s","requirements":body["requirements"]})).unwrap();
         assert_eq!(stored.requirements, options.requirements);
         let capabilities = options.requirements.clone();
-        assert!(stored.claimable_by("1.20", true, "q", "q", &capabilities));
-        assert!(!stored.claimable_by("1.20", true, "q", "q", &capabilities[1..]));
+        assert!(stored.claimable_by(true, "q", "q", &capabilities));
+        assert!(!stored.claimable_by(true, "q", "q", &capabilities[1..]));
     }
 
     #[test]
     fn only_an_opted_in_worker_can_claim_a_session_activity() {
         let open = CommandSession::from_snapshot(&json!({"session_id":"s"})).unwrap();
-        assert!(open.claimable_by("1.20", true, "q", "q", &[]));
-        assert!(!open.claimable_by("1.20", false, "q", "q", &[]));
-        assert!(!open.claimable_by("1.7", true, "q", "q", &[]));
+        assert!(open.claimable_by(true, "q", "q", &[]));
+        assert!(!open.claimable_by(false, "q", "q", &[]));
     }
 }

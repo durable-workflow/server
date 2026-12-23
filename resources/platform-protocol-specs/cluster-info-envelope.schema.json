@@ -409,7 +409,7 @@
           "additionalProperties": true,
           "properties": {
             "default_advertised_version": {"type": "string", "pattern": "^[1-9][0-9]*\\.(0|[1-9][0-9]*)$"},
-            "request_header_rule": {"type": "string", "const": "same_major_and_minor_less_than_or_equal_to_advertised"},
+            "request_header_rule": {"type": "string", "const": "equal_to_advertised"},
             "accepted_request_versions_by_default": {
               "type": "array",
               "items": {"type": "string", "pattern": "^[1-9][0-9]*\\.(0|[1-9][0-9]*)$"},

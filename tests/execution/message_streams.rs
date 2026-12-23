@@ -199,8 +199,6 @@ async fn refused_appends_and_acknowledgements_change_nothing_but_the_counts() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body["errors"].get(field).is_some(), "{field}: {body}");
     }
-    let (status, body) = complete(&app, &task, receive(0), json!({"message_stream_waits":[{"stream_name":"orders","after_position":0}]}), "1.14").await;
-    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("message_streams_unavailable")), "{body}");
     assert_eq!(streams(&app, "streams-refused").await["count"], 0, "a refused completion records no stream");
 
     for (body, field) in [(json!({"input":[1]}), "message_id"), (json!({"message_id":"bad id!"}), "message_id"),

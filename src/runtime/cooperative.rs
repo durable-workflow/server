@@ -59,12 +59,8 @@ pub(super) fn timestamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-pub(super) fn supports(capabilities: &Value, protocol: &str) -> bool {
-    protocol.split_once('.').is_some_and(|(major, minor)| {
-        major == "1" && minor.parse::<u8>().is_ok_and(|minor| minor >= 20)
-    }) && capabilities
-        .as_array()
-        .is_some_and(|items| items.iter().any(|item| item == "cooperative_cancellation"))
+pub(super) fn supports(capabilities: &Value) -> bool {
+    capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == "cooperative_cancellation"))
 }
 
 // Convert only the bounded, server-authored command/context tree. Wire encoding
@@ -277,31 +273,17 @@ where
     }
 
     /// The completion guard for an explicit child or activity cancellation
-    /// policy: protocol 1.20 (strictly `1.N` for an activity) and a
-    /// cooperative claim, else PHP's 409 naming what is unavailable.
+    /// policy: a cooperative claim, else PHP's 409 naming what is unavailable.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn cancellation_policy_guard(
         task: &DB::Row,
         task_id: &str,
         body: &Value,
         protocol: Option<&str>,
-        strict_minor: bool,
         reason: &'static str,
         remediation: &'static str,
     ) -> Result<()> {
-        let mut unavailable = Vec::new();
-        if !protocol
-            .and_then(|version| version.strip_prefix("1."))
-            .filter(|minor| !strict_minor || !minor.contains('.'))
-            .and_then(|minor| minor.parse::<u32>().ok())
-            .is_some_and(|minor| minor >= 20)
-        {
-            unavailable.push("request_protocol");
-        }
-        if !Self::claim_supports_cancellation(task)? {
-            unavailable.push("worker_claim_capability");
-        }
-        if unavailable.is_empty() {
+        if Self::claim_supports_cancellation(task)? {
             return Ok(());
         }
         Err(RuntimeError::Protocol {
@@ -309,7 +291,7 @@ where
             response: json!({"task_id": task_id, "workflow_task_attempt": body["workflow_task_attempt"],
                 "worker_id": DB::optional_string(task, "lease_owner")?, "outcome": "rejected", "recorded": false,
                 "reason": reason, "required_capability": "cooperative_cancellation",
-                "minimum_protocol_version": "1.20", "requested_version": protocol, "unavailable": unavailable,
+                "minimum_protocol_version": "1.20", "requested_version": protocol, "unavailable": ["worker_claim_capability"],
                 "remediation": remediation}),
         })
     }
@@ -326,7 +308,6 @@ where
             && claim["attempt"].as_i64() == Some(DB::number(task, "attempt_count")?)
             && supports(
                 &claim["capabilities"],
-                claim["protocol_version"].as_str().unwrap_or(""),
             ))
     }
 
@@ -334,15 +315,8 @@ where
         &self,
         task_id: &str,
         body: Value,
-        protocol: &str,
         codec: Arc<Semaphore>,
     ) -> Result<Value> {
-        if !supports(&json!(["cooperative_cancellation"]), protocol) {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                "cooperative_cancellation_not_supported",
-            ));
-        }
         reject_fields(
             &body,
             &[

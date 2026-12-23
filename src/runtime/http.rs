@@ -768,21 +768,10 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
             // since v1.10.0 (Server #2096).
             || matches!(task_operation, Some("history" | "heartbeat" | "cancellation-scopes/checkpoint"))
             || path == "/api/worker/workflow-tasks/poll");
-    let maximum_worker_minor = if continuation_request {
-        super::continuations::TARGET_BUILD_PROTOCOL_MINOR
-    } else {
-        super::DEFAULT_WORKER_PROTOCOL_MAXIMUM_MINOR
-    };
     let compatible = if worker {
-        requested.is_some_and(|v| {
-            v.split_once('.').is_some_and(|(major, minor)| {
-                major == "1"
-                    && !minor.is_empty()
-                    && minor.bytes().all(|c| c.is_ascii_digit())
-                    && minor.parse::<u8>().is_ok_and(|n| n <= maximum_worker_minor
-                        || (turn_request && n == super::workflow_turns::PROTOCOL_MINOR && v == super::workflow_turns::PROTOCOL_VERSION))
-            })
-        })
+        requested.is_some_and(|version| version == super::WORKER_PROTOCOL_VERSION
+            || continuation_request && version == super::continuations::TARGET_BUILD_PROTOCOL_VERSION
+            || turn_request && version == super::workflow_turns::PROTOCOL_VERSION)
     } else {
         // A scraper cannot be relied on to send the control-plane header.
         requested == Some(version) || (path == "/api/cluster/info" || path == METRICS_PATH) && requested.is_none()
@@ -809,7 +798,7 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
             }
         } else if worker {
             format!(
-                "Worker requested protocol version {}; this server supports 1.20. Workers may target any 1.x version with x ≤ 20. Upgrade the worker to a release that targets a compatible version, or connect to a server that matches.",
+                "Worker requested protocol version {}; this server supports 1.20. Upgrade the worker to a release that sends 1.20, or connect to a server that matches.",
                 requested.unwrap()
             )
         } else {
@@ -2281,8 +2270,7 @@ async fn register(
         .collect();
     let grouped_condition_replay = flags.iter().any(|flag| flag == "grouped_condition_wait_replay");
     body["capabilities"] = json!(flags);
-    let negotiate = protocol.trim() == "1.20"
-        && body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|flag| flag == "task_delivery_offers"));
+    let negotiate = body["capabilities"].as_array().is_some_and(|flags| flags.iter().any(|flag| flag == "task_delivery_offers"));
     // Server #1598: a strict registration is refused, writing nothing,
     // unless this server can serve that worker without binary Avro.
     let strict = super::avro_json_strict::requested(&body["capabilities"]);
@@ -2637,21 +2625,17 @@ fn session_answer(answer: super::worker_sessions::Answer) -> Response {
 
 async fn create_worker_session(
     Extension(runtime): Extension<Runtime>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    let protocol = request_protocol(&headers)?;
-    runtime.create_worker_session(body, protocol).await.map(session_answer).map_err(worker_refusal)
+    runtime.create_worker_session(body).await.map(session_answer).map_err(worker_refusal)
 }
 
 async fn heartbeat_worker_session(
     Extension(runtime): Extension<Runtime>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    let protocol = request_protocol(&headers)?;
-    runtime.heartbeat_worker_session(&session_id, body, protocol).await.map(session_answer).map_err(worker_refusal)
+    runtime.heartbeat_worker_session(&session_id, body).await.map(session_answer).map_err(worker_refusal)
 }
 
 /// The holder may name itself in the JSON body or as `?worker_id=`.
@@ -2659,10 +2643,8 @@ async fn close_worker_session(
     Extension(runtime): Extension<Runtime>,
     Path(session_id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response> {
-    let protocol = request_protocol(&headers)?;
     let mut fields = if body.is_empty() {
         json!({})
     } else {
@@ -2673,7 +2655,7 @@ async fn close_worker_session(
     {
         fields["worker_id"] = json!(worker_id);
     }
-    runtime.close_worker_session(&session_id, fields, protocol).await.map(session_answer).map_err(worker_refusal)
+    runtime.close_worker_session(&session_id, fields).await.map(session_answer).map_err(worker_refusal)
 }
 
 async fn list_worker_sessions(Extension(runtime): Extension<Runtime>) -> Result<Json<Value>> {
@@ -3234,8 +3216,7 @@ async fn worker_offer(runtime: Runtime, headers: HeaderMap, body: Value, kind: &
     if runtime.auth.anonymous {
         return Err(refuse(StatusCode::UNAUTHORIZED, "task_offer_authentication_required"));
     }
-    if protocol != "1.20"
-        || headers.get(delivery::DELIVERY_HEADER).and_then(|value| value.to_str().ok()) != Some(delivery::DELIVERY_PROTOCOL)
+    if headers.get(delivery::DELIVERY_HEADER).and_then(|value| value.to_str().ok()) != Some(delivery::DELIVERY_PROTOCOL)
         || headers.get_all(delivery::DELIVERY_HEADER).iter().count() != 1
     {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_task_delivery_protocol"));
@@ -3534,11 +3515,10 @@ async fn heartbeat_task(
 async fn deliver_cancellation(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     runtime
-        .deliver_cancellation(&task_id, body, request_protocol(&headers)?)
+        .deliver_cancellation(&task_id, body)
         .await
         // `WorkerProtocol::json`: every answer carries the worker envelope,
         // the bridge's refused deliveries included.
@@ -3556,7 +3536,7 @@ async fn complete_workflow(
     // recursively normalize its identity as part of the authored completion.
     let activity_poll = body.as_object_mut().and_then(|fields| fields.remove("activity_poll"));
     let workflow_poll = body.as_object_mut().and_then(|fields| fields.remove("workflow_poll"));
-    let mut body = completion_checks(&task_id, &headers, body)?;
+    let mut body = completion_checks(&headers, body)?;
     if let Some(poll) = activity_poll { body["activity_poll"] = poll; }
     if let Some(poll) = workflow_poll { body["workflow_poll"] = poll; }
     let attempt = body["workflow_task_attempt"].clone();
@@ -3592,45 +3572,11 @@ async fn completion_response(runtime: &Runtime, headers: &HeaderMap, requester: 
 
 /// The completion request's checks before the runtime, shared by the
 /// completion and the cancellation scope checkpoint.
-fn completion_checks(task_id: &str, headers: &HeaderMap, body: Value) -> Result<Value> {
+fn completion_checks(headers: &HeaderMap, body: Value) -> Result<Value> {
     // PHP validates the message-stream fields first, then its transport
     // rules, before every guard, ownership included.
     super::message_streams::check_completion_fields(&body).map_err(worker_refusal)?;
-    let body = super::completion_rules::checked(body, Some(request_protocol(headers)?)).map_err(worker_refusal)?;
-    if body["commands"].as_array().is_some_and(|commands| {
-        commands
-            .iter()
-            .any(|command| command["type"] == "upsert_memo")
-    }) {
-        memo_protocol(headers)?;
-    }
-    // `guardTypedSearchAttributeCommandsAvailable`.
-    if body["commands"].as_array().is_some_and(|commands| {
-        commands.iter().any(|command| {
-            command["type"] == "upsert_search_attributes" && command.get("attribute_types").is_some()
-        })
-    }) && !protocol_at_least(headers, 16)?
-    {
-        let minimum = super::search_attribute_upserts::MINIMUM_PROTOCOL_VERSION;
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::CONFLICT,
-            response: json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],
-                "outcome":"rejected","recorded":false,"reason":"typed_search_attributes_unavailable",
-                "requested_version":request_protocol(headers)?,"minimum_protocol_version":minimum,
-                "remediation":format!("Complete typed search-attribute updates only through server nodes advertising worker protocol {minimum} or newer.")}),
-        });
-    }
-    if !super::message_streams::Completion::of(&body).is_empty() && !protocol_at_least(headers, 15)? {
-        let minimum = super::message_streams::MINIMUM_PROTOCOL_VERSION;
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::CONFLICT,
-            response: json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],
-                "outcome":"rejected","reason":"message_streams_unavailable",
-                "requested_version":request_protocol(headers)?,"minimum_protocol_version":minimum,
-                "remediation":format!("Send the X-Durable-Workflow-Protocol-Version header with worker protocol {minimum} or newer.")}),
-        });
-    }
-    Ok(body)
+    super::completion_rules::checked(body, Some(request_protocol(headers)?)).map_err(worker_refusal)
 }
 
 /// POST …/cancellation-scopes/checkpoint (`checkpointCancellationScopePrefix`):
@@ -3646,14 +3592,10 @@ async fn checkpoint_cancellation_scope(
     WorkflowWorkerBody(body, _, _): WorkflowWorkerBody<ScopeCheckpoint>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let protocol = request_protocol(&headers)?;
-    if !super::cancellation_scopes::protocol_supported(protocol) {
-        return Ok((StatusCode::CONFLICT, Json(worker_response(json!({"checkpointed": false,
-            "reason": "cancellation_scope_checkpoint_requires_protocol_1_20"})))));
-    }
     let normalized = super::laravel_rules::normalize(&body);
     super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Scope);
-    let body = completion_checks(&task_id, &headers, body)?;
+    let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
     let mut response = runtime
         .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
@@ -3669,29 +3611,6 @@ async fn checkpoint_cancellation_scope(
     Ok((status, Json(worker_response(response))))
 }
 
-/// Whether the request's worker protocol is `1.<minor>` or newer.
-fn protocol_at_least(headers: &HeaderMap, minor: u32) -> Result<bool> {
-    Ok(request_protocol(headers)?
-        .strip_prefix("1.")
-        .and_then(|value| value.parse::<u32>().ok())
-        .is_some_and(|value| value >= minor))
-}
-
-fn memo_protocol(headers: &HeaderMap) -> Result<()> {
-    let version = request_protocol(headers)?;
-    if version
-        .strip_prefix("1.")
-        .and_then(|minor| minor.parse::<u32>().ok())
-        .is_none_or(|minor| minor < 14)
-    {
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::CONFLICT,
-            response: json!({"reason":"workflow_metadata_capability_protocol_mismatch",
-                "worker_capability":"memo_upserts","minimum_protocol_version":"1.14","recorded":false}),
-        });
-    }
-    Ok(())
-}
 async fn fail_workflow_task(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
@@ -3792,7 +3711,7 @@ async fn complete_activity_continuation(
             return Err(worker_refusal(super::refuse(StatusCode::UNPROCESSABLE_ENTITY, "continuation_requires_workflow_poll")));
         }
         let owner = super::text(&body, "lease_owner").map_err(worker_refusal)?.to_owned();
-        completion_checks(&task_id, &headers, json!({"lease_owner": owner, "workflow_task_attempt": 1,
+        completion_checks(&headers, json!({"lease_owner": owner, "workflow_task_attempt": 1,
             "commands": continuation.commands, "sticky_cache": continuation.sticky_cache}))?;
         let attempt = body["activity_attempt_id"].clone();
         let answer = runtime.complete_activity_continuation_v2(&task_id, body, continuation,
@@ -3805,7 +3724,7 @@ async fn complete_activity_continuation(
         return Err(worker_refusal(super::refuse(StatusCode::UNPROCESSABLE_ENTITY, "continuation_requires_workflow_poll")));
     }
     let owner = super::text(&body, "lease_owner").map_err(worker_refusal)?.to_owned();
-    completion_checks(&task_id, &headers, json!({"lease_owner": owner,
+    completion_checks(&headers, json!({"lease_owner": owner,
         "workflow_task_attempt": 1, "commands": continuation.commands}))?;
     let attempt = body["activity_attempt_id"].clone();
     let answer = runtime.complete_activity_continuation(&task_id, body, continuation,
@@ -3910,30 +3829,27 @@ async fn renew_activity_lease(
 async fn open_cancellation_scope(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.open_cancellation_scope(&task_id, body, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.open_cancellation_scope(&task_id, body).await?;
     Ok((status, Json(body)))
 }
 
 async fn prepare_cancellation_scope(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.prepare_cancellation_scope(&task_id, body, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.prepare_cancellation_scope(&task_id, body).await?;
     Ok((status, Json(body)))
 }
 
 async fn deliver_cancellation_scope(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.deliver_cancellation_scope(&task_id, body, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.deliver_cancellation_scope(&task_id, body).await?;
     Ok((status, Json(body)))
 }
 
@@ -3951,13 +3867,10 @@ async fn checkpoint_local_activities(
 ) -> Result<(StatusCode, Json<Value>)> {
     let body = request_json(&body)?;
     let protocol = request_protocol(&headers)?;
-    if let Some((status, response)) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
-        return Ok((status, Json(response)));
-    }
     let normalized = super::laravel_rules::normalize(&body);
     super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Local);
-    let body = completion_checks(&task_id, &headers, body)?;
+    let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
     let mut response = runtime
         .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
@@ -3996,12 +3909,11 @@ async fn local_activity_operation(
     runtime: Runtime,
     task_id: String,
     attempt_id: String,
-    headers: HeaderMap,
     body: axum::body::Bytes,
     operation: super::prepared_local_attempts::Operation,
 ) -> Result<(StatusCode, Json<Value>)> {
     let (status, body) = runtime
-        .local_activity_operation(&task_id, &attempt_id, operation, request_json(&body)?, request_protocol(&headers)?)
+        .local_activity_operation(&task_id, &attempt_id, operation, request_json(&body)?)
         .await?;
     Ok((status, Json(body)))
 }
@@ -4010,40 +3922,36 @@ async fn local_activity_operation(
 async fn control_local_activity(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Control).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Control).await
 }
 
 /// POST …/local-activities/{attempt}/heartbeat.
 async fn heartbeat_local_activity(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Heartbeat).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Heartbeat).await
 }
 
 /// POST …/local-activities/{attempt}/outcome.
 async fn outcome_local_activity(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Outcome).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Outcome).await
 }
 
 /// POST …/local-activities/{attempt}/acknowledge-cancellation.
 async fn acknowledge_local_activity_cancellation(
     Extension(runtime): Extension<Runtime>,
     Path((task_id, attempt_id)): Path<(String, String)>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    local_activity_operation(runtime, task_id, attempt_id, headers, body, super::prepared_local_attempts::Operation::Acknowledge).await
+    local_activity_operation(runtime, task_id, attempt_id, body, super::prepared_local_attempts::Operation::Acknowledge).await
 }
 
 /// POST …/local-activities/checkpoint-group (`checkpointLocalActivityGroup`,
@@ -4061,9 +3969,6 @@ async fn checkpoint_local_group(
 ) -> Result<(StatusCode, Json<Value>)> {
     let mut body = request_json(&body)?;
     let protocol = request_protocol(&headers)?;
-    if let Some((status, response)) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
-        return Ok((status, Json(response)));
-    }
     let normalized = super::laravel_rules::normalize(&body);
     super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let mut checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Group);
@@ -4086,7 +3991,7 @@ async fn checkpoint_local_group(
             "reason": "invalid_local_activity_checkpoint_commands", "history_refresh_page_token": "MA=="});
         return Ok((StatusCode::CONFLICT, Json(worker_response(refused))));
     }
-    let body = completion_checks(&task_id, &headers, body)?;
+    let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
     let mut response = runtime
         .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
@@ -4102,11 +4007,10 @@ async fn checkpoint_local_group(
 async fn acknowledge_activity_cancellation(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     runtime
-        .acknowledge_activity_cancellation(&task_id, body, request_protocol(&headers)?)
+        .acknowledge_activity_cancellation(&task_id, body)
         .await
         .map(Json)
 }
@@ -4114,11 +4018,10 @@ async fn acknowledge_activity_cancellation(
 async fn activity_status(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     runtime
-        .activity_status(&task_id, body, request_protocol(&headers)?)
+        .activity_status(&task_id, body)
         .await
         .map(Json)
 }
@@ -4202,19 +4105,6 @@ async fn query_status(
     Path(task_id): Path<String>,
     request: Request,
 ) -> Result<Json<Value>> {
-    let minor = request
-        .headers()
-        .get("x-durable-workflow-protocol-version")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .and_then(|version| version.split_once('.'))
-        .and_then(|(_, minor)| minor.parse::<u8>().ok());
-    if minor.is_none_or(|minor| minor < 20) {
-        return Err(super::RuntimeError::Protocol {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            response: json!({"reason":"query_task_status_unavailable","error":"Query task observation requires worker protocol 1.20.","minimum_protocol_version":"1.20"}),
-        });
-    }
     let Query(claim) = Query::<QueryStatusRequest>::try_from_uri(request.uri())
         .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query_status"))?;
     if claim.lease_owner.is_empty() || claim.query_task_attempt < 1 {

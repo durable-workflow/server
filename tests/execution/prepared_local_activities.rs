@@ -91,14 +91,12 @@ async fn a_local_prefix_needs_a_prepared_claim_and_protocol_1_20() {
     let task = claim(&app, "cooperative-only").await;
     let fields = json!({"checkpoint_id":"local-1","start_sequence":1,"commands":[marker("m")]});
 
-    let (status, refused) = checkpoint(&app, &task, fields.clone(), "1.20").await;
+    let (status, refused) = checkpoint(&app, &task, fields, "1.20").await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!((refused["reason"].clone(), refused["required_capability"].clone(), refused["unavailable"].clone()),
         (json!("prepared_local_activity_not_supported"), json!(PREPARED), json!(["worker_claim_capability"])), "{refused}");
     assert_eq!(refused["worker_id"], task["lease_owner"]);
 
-    let (status, older) = checkpoint(&app, &task, fields, "1.19").await;
-    assert_eq!((status, older["unavailable"].clone()), (StatusCode::CONFLICT, json!(["request_protocol"])), "{older}");
     let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
     assert!(!recorded.contains(&"VersionMarkerRecorded".to_owned()), "{recorded:?}");
 }
@@ -268,10 +266,6 @@ async fn preparation_refuses_what_it_cannot_admit() {
     assert_eq!((status, contract["required_capability"].clone()), (StatusCode::CONFLICT, json!("activity_retry_delay_override_v1")), "{contract}");
     let (status, missing) = operate(&app, &task, &json!("no-such-attempt"), "control", json!({})).await;
     assert_eq!((status, missing["reason"].clone()), (StatusCode::NOT_FOUND, json!("activity_attempt_not_found")), "{missing}");
-    let (status, older) = published_schemas::refusing("an empty preparation body on protocol 1.19",
-        request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/prepare", task["task_id"].as_str().unwrap()),
-        json!({}), "1.19")).await;
-    assert_eq!((status, older["unavailable"].clone()), (StatusCode::CONFLICT, json!(["request_protocol"])), "{older}");
     // Nothing was admitted: the first valid preparation is attempt 1.
     let (status, prepared) = prepare(&app, &task, 1, "a", descriptor(json!({}))).await;
     assert_eq!((status, prepared["attempt_number"].clone()), (StatusCode::OK, json!(1)), "{prepared}");

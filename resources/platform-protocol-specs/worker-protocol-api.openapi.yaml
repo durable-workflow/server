@@ -10,15 +10,15 @@ info:
     long-poll task acquisition, task history paging, task heartbeat,
     task completion, and task failure. Long-poll timing, cancellation,
     and lease semantics are specified by durable-workflow.v2.worker-protocol-stream.
-    The server advertises its current 1.N version and accepts request headers
-    from the same major whose minor is less than or equal to N.
+    The server advertises one version and accepts request headers that name it.
+    A route that negotiates more names the later version it also accepts.
 x-durable-workflow-worker-protocol-negotiation:
   advertised_version_path: worker_protocol.version
   default_advertised_version: "1.20"
-  request_header_rule: same_major_and_minor_less_than_or_equal_to_advertised
-  accepted_request_versions_by_default: ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20"]
+  request_header_rule: equal_to_advertised
+  accepted_request_versions_by_default: ["1.20"]
   response_version: advertised_version
-  fail_closed_on: [missing_header, malformed_version, different_major, minor_greater_than_advertised]
+  fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
 x-durable-workflow-catalog-version: 22
@@ -482,23 +482,12 @@ x-durable-workflow-message-streams-contract:
     field: payload_envelope
     worker_delivery: inline_avro_blob
     persistence: exact_inline_bytes_or_external_storage_reference
-  version_gate:
-    workers_below_minimum:
-      advertise_capability: forbidden
-      submit_completion_fields: forbidden
-    workers_at_or_above_minimum:
-      advertise_capability: allowed
-      submit_completion_fields: allowed
-    rejection_status: 409
-    rejection_reason: message_streams_unavailable
 x-durable-workflow-workflow-memo-update-contract:
   minimum_protocol_version: "1.14"
   worker_capability: memo_upserts
   capability_enforcement:
-    registration_below_floor: { status: 409, reason: workflow_metadata_capability_protocol_mismatch }
     completion_without_capability: { status: 409, reason: workflow_metadata_capability_not_advertised, recorded: false }
     replay_routing: requires_active_lease_owner_registration_capability
-    protocol_and_capability_checks: independent
   command:
     type: upsert_memo
     required_fields: [type, entries]
@@ -537,11 +526,9 @@ x-durable-workflow-typed-search-attributes-contract:
   minimum_protocol_version: "1.16"
   worker_capability: typed_search_attributes
   capability_enforcement:
-    registration_below_floor: { status: 409, reason: workflow_metadata_capability_protocol_mismatch }
     explicit_completion_without_capability: { status: 409, reason: workflow_metadata_capability_not_advertised, recorded: false }
     typed_history_routing: requires_active_lease_owner_registration_capability
     legacy_untyped_history_routing: capability_not_required
-    protocol_and_capability_checks: independent
   canonical_type_names: [string, keyword, keyword_list, int, float, bool, datetime]
   completion_field: commands[].attribute_types
   declaration_identity: [key, canonical_type, json_value]
@@ -557,13 +544,6 @@ x-durable-workflow-typed-search-attributes-contract:
     full_and_paginated_history: identical
     replay_identity: [sequence, attributes, attribute_types]
     legacy_missing_metadata: unknown_type_identity_compare_value_only
-  version_gate:
-    workers_below_minimum:
-      submit_attribute_types: forbidden
-    workers_at_or_above_minimum:
-      submit_attribute_types: allowed
-    rejection_status: 409
-    rejection_reason: typed_search_attributes_unavailable
 x-durable-workflow-portable-worker-affinity-contract:
   minimum_protocol_version: "1.18"
   worker_capabilities: [local_activities, worker_sessions, sticky_execution]
@@ -574,9 +554,8 @@ x-durable-workflow-portable-worker-affinity-contract:
     omitted_unsupported_floor_defaults_to_capability_minimum_in_registered_manifest: true
   local_activities:
     command_type: record_local_activity
-    attempt_reports_required_from_protocol_version: "1.19"
-    retained_nested_object_unknown_fields: ignore
-    strict_nested_object_shape_from_protocol_version: "1.19"
+    attempt_reports: required
+    nested_object_unknown_fields: refused
     attempt_sequence: contiguous_one_based
     maximum_attempts: 100
     maximum_heartbeats_per_attempt: 1000
@@ -2236,11 +2215,8 @@ components:
   schemas:
     AcceptedWorkerProtocolRequestVersion:
       type: string
-      enum: ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20"]
-      description: >
-        Request versions accepted by a server using the default advertised
-        version 1.20. If deployment configuration changes the advertised
-        version to 1.N, the accepted set is 1.0 through 1.N.
+      enum: ["1.20"]
+      description: The request version that the server accepts on every worker route.
     NegotiatedWorkerRegistrationProtocolVersion:
       type: string
       enum: ["1.20", "1.21", "1.24"]
@@ -2391,27 +2367,20 @@ components:
       allOf:
         - $ref: "#/components/schemas/WorkerError"
         - type: object
-          required: [reason, capability, minimum_protocol_version]
+          required: [reason, capability, minimum_protocol_version, task_id, workflow_task_attempt, outcome, recorded, command_type]
           properties:
             reason:
               type: string
-              enum: [workflow_metadata_capability_protocol_mismatch, workflow_metadata_capability_not_advertised]
+              const: workflow_metadata_capability_not_advertised
             capability:
               type: string
               enum: [memo_upserts, typed_search_attributes]
             minimum_protocol_version: { type: string, enum: ["1.14", "1.16"] }
-          oneOf:
-            - required: [registered, requested_version]
-              properties:
-                registered: { type: boolean, const: false }
-                requested_version: { type: string }
-            - required: [task_id, workflow_task_attempt, outcome, recorded, command_type]
-              properties:
-                task_id: { type: string, minLength: 1 }
-                workflow_task_attempt: { type: integer, minimum: 1 }
-                outcome: { type: string, const: rejected }
-                recorded: { type: boolean, const: false }
-                command_type: { type: string, enum: [upsert_memo, upsert_search_attributes] }
+            task_id: { type: string, minLength: 1 }
+            workflow_task_attempt: { type: integer, minimum: 1 }
+            outcome: { type: string, const: rejected }
+            recorded: { type: boolean, const: false }
+            command_type: { type: string, enum: [upsert_memo, upsert_search_attributes] }
     WorkerSdkTooOldFailure:
       description: >-
         The worker's SDK doesn't prove who holds a task's lease, so the Server
@@ -2436,8 +2405,6 @@ components:
               type: string
               enum:
                 - worker_capability_manifest_mismatch
-                - worker_capability_protocol_floor_mismatch
-                - portable_worker_affinity_protocol_floor_unavailable
                 - worker_capability_not_supported
                 - sticky_cache_identity_mismatch
             capability:
@@ -2659,7 +2626,7 @@ components:
             version: { type: integer, const: 2 }
         query_task_authority:
           type: boolean
-          description: Original query timing and atomic outcome fences with non-renewing protocol-1.20 query status. A 1.19 status request is explicitly unavailable.
+          description: Original query timing and atomic outcome fences and a query status that renews nothing.
         worker_deregistration_fencing:
           type: object
           required: [schema, supported, endpoint, receipt_retention_seconds]
@@ -3013,17 +2980,6 @@ components:
             workflow_command_contracts[workflow_type].updates, as PHP's
             WorkflowUpdateDeliveryEligibility required. Without it the update
             stays accepted and its task waits for an eligible worker.
-          x-durable-workflow-version-gated-values:
-            memo_upserts: "1.14"
-            message_streams: "1.15"
-            typed_search_attributes: "1.16"
-            local_activities: "1.18"
-            worker_sessions: "1.18"
-            sticky_execution: "1.18"
-            cooperative_cancellation: "1.20"
-            prepared_local_activities: "1.20"
-            prepared_local_activity_groups: "1.20"
-            prepared_local_activity_cancellation_policies: "1.20"
         capability_manifest:
           $ref: "#/components/schemas/WorkerRegistrationCapabilityManifest"
     WorkerWorkflowCommandDeclaration:
@@ -5362,10 +5318,10 @@ components:
       type: object
       required: [query_task_id, query_task_attempt, lease_owner, lease_expires_at, query_admitted_at, query_deadline_at, server_time]
       description: >
-        Original admission/deadline timestamps are additive for protocols 1.19
-        and 1.20. Queueing, configuration drift, cached delivery and redelivery
-        cannot reset them. Lease expiry is capped at the original deadline.
-        At now greater than or equal to either bound, no new outcome is accepted.
+        The original admission and deadline are fixed. Queueing, configuration
+        drift, cached delivery and redelivery cannot reset them. Lease expiry is
+        capped at the original deadline. At now greater than or equal to either
+        bound, no new outcome is accepted.
         A zero result duration is immediately expired. Server time is a fresh
         observation, not a new budget or proof of future claim ownership.
       properties:

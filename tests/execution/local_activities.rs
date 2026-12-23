@@ -46,7 +46,6 @@ async fn advertised_contract_and_capability_gates() {
     assert_eq!(capabilities["local_activities"]["supported"], true);
     assert_eq!(capabilities["local_activities"]["command"]["failure_details"],
         json!({"version": 1, "max_envelope_bytes": 65536}));
-    assert_eq!(capabilities["local_activities"]["command"]["attempt_reports"]["required_from_protocol_version"], "1.19");
     assert!(capabilities["supported_workflow_task_commands"].as_array().unwrap().contains(&json!("record_local_activity")));
     // Prepared local activities are served with both local cancellation
     // policies, and in groups.
@@ -57,17 +56,12 @@ async fn advertised_contract_and_capability_gates() {
     local_worker(&app, "plain", json!([])).await;
     start(&app, "local-gates").await;
     let task = poll(&app, "plain", "workflow").await;
-    // Ownership first, then the protocol floor, then the capability.
+    // Ownership first, then the capability.
     let mut foreign = task.clone();
     foreign["lease_owner"] = json!("someone-else");
     let invalid = record(json!({"non_retryable": false}));
-    let (status, body) = complete(&app, &foreign, json!([invalid]), "1.17").await;
+    let (status, body) = complete(&app, &foreign, json!([invalid]), "1.20").await;
     assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("lease_owner_mismatch")), "{body}");
-    let (status, body) = complete(&app, &task, json!([record(json!({})), wait()]), "1.17").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["reason"], "portable_worker_affinity_protocol_floor_unavailable");
-    assert_eq!((&body["capability"], &body["requested_version"], &body["minimum_protocol_version"]),
-        (&json!("local_activities"), &json!("1.17"), &json!("1.18")));
     let (status, body) = complete(&app, &task, json!([record(json!({})), wait()]), "1.20").await;
     assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("worker_capability_not_supported")), "{body}");
     assert_eq!((&body["outcome"], &body["recorded"]), (&json!("rejected"), &json!(false)));
@@ -81,7 +75,7 @@ async fn normalizer_refusals_follow_ownership_and_name_php_fields() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     local_worker(&app, "local", json!(["local_activities"])).await;
-    let run = start(&app, "local-refusals").await;
+    start(&app, "local-refusals").await;
     let task = poll(&app, "local", "workflow").await;
     let report = record(json!({"non_retryable": false, "result": null, "schedule_to_start_timeout": 5,
         "attempts": [{"attempt_number": 2, "outcome": "failed", "extra": 1}]}));
@@ -93,16 +87,8 @@ async fn normalizer_refusals_follow_ownership_and_name_php_fields() {
     let mut missing = record(json!({}));
     missing.as_object_mut().unwrap().remove("attempts");
     let (status, body) = published_schemas::refusing("local activity record without attempts",
-        complete(&app, &task, json!([missing.clone(), wait()]), "1.19")).await;
+        complete(&app, &task, json!([missing, wait()]), "1.20")).await;
     assert_eq!((status, &body["message"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("Local activity attempts must be a non-empty ordered list.")));
-    // Protocol 1.18 makes the one terminal attempt itself.
-    let (status, body) = published_schemas::refusing("local activity record without attempts, accepted from protocol 1.18 workers",
-        complete(&app, &task, json!([missing, wait()]), "1.18")).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let events = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let started = events.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityStarted").unwrap();
-    assert_eq!(started["payload"]["worker_attempt_id"], Value::Null);
-    assert!(started["payload"]["activity_attempt"].get("worker_attempt_id").is_none(), "{started}");
 }
 
 #[tokio::test]
@@ -395,24 +381,4 @@ async fn a_long_run_of_local_activity_records_keeps_its_order() {
         assert_eq!((&activity["status"], &activity["attempt_count"]), (&json!("completed"), &json!(1)), "{activity}");
         assert_eq!(activity["attempts"][0]["worker_attempt_id"], format!("w-{index}"), "{activity}");
     }
-}
-
-/// The prepared routes below protocol 1.20 answer PHP's refusal, and a
-/// version native does not support at all is the protocol gate's 400. The
-/// group checkpoint is served (`prepared_local_groups`).
-#[tokio::test]
-async fn prepared_local_routes_answer_the_protocol_gate() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    let base = "/api/worker/workflow-tasks/no-such-task/local-activities";
-    let (status, body) = published_schemas::refusing("malformed checkpoint the protocol gate refuses first",
-        request_protocol(&app, "POST", &format!("{base}/checkpoint-group"), json!({"lease_owner": 7}), "1.19")).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!((body["reason"].clone(), body["unavailable"].clone()),
-        (json!("prepared_local_activity_not_supported"), json!(["request_protocol"])), "{body}");
-
-    // A version native does not support at all is the protocol gate's 400.
-    let (status, body) = published_schemas::refusing("empty prepare body the protocol gate refuses first",
-        request_protocol(&app, "POST", &format!("{base}/prepare"), json!({}), "2.0")).await;
-    assert_eq!((status, &body["reason"]), (StatusCode::BAD_REQUEST, &json!("unsupported_protocol_version")), "{body}");
 }

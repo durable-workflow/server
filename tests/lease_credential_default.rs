@@ -9,7 +9,7 @@ use tower::ServiceExt;
 
 async fn request(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let plane = if path.starts_with("/api/worker/") {
-        ("x-durable-workflow-protocol-version", "1.19")
+        ("x-durable-workflow-protocol-version", "1.20")
     } else {
         ("x-durable-workflow-control-plane-version", "2")
     };

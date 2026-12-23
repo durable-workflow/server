@@ -169,8 +169,7 @@ where
         Ok(peers)
     }
 
-    /// `WorkflowReplayEligibility::allows` for a registered worker, with the
-    /// protocol version it last registered or heartbeated with.
+    /// `WorkflowReplayEligibility::allows` for a registered worker.
     async fn replay_eligible(&self, connection: &mut DB::Connection, run: &DB::Row, worker: &DB::Row) -> Result<bool> {
         // `WorkerPollFence::isFresh`: active, with a heartbeat inside the
         // stale window.
@@ -182,18 +181,16 @@ where
             return Ok(false);
         }
         let capabilities = DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null);
-        let protocol = DB::optional_document_row(worker, "process_metrics")?
-            .and_then(|metrics| trimmed(metrics[super::worker_management::PROTOCOL_METRIC].as_str()));
         if Self::cancellation_request(run)?.is_some()
-            && (!super::cooperative::supports(&capabilities, protocol.as_deref().unwrap_or(""))
-                || !super::service_calls::cancellation::supports(&capabilities, protocol.as_deref().unwrap_or(""))
+            && (!super::cooperative::supports(&capabilities)
+                || !super::service_calls::cancellation::supports(&capabilities)
                     && Self::nexus_capability_required_for_replay(connection, run).await?)
         {
             return Ok(false);
         }
         // `PreparedLocalActivityPolicy::canReplayRun`.
         let run_id = DB::string(run, "id")?;
-        if !Self::replays_local_policies(connection, &run_id, &capabilities, protocol.as_deref().unwrap_or("")).await? {
+        if !Self::replays_local_policies(connection, &run_id, &capabilities).await? {
             return Ok(false);
         }
         // `WorkflowMetadataCapabilityPolicy::canReplayRun`: memo history needs

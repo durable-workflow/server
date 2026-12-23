@@ -625,19 +625,6 @@ async fn delivery_and_status_keep_original_microseconds_without_renewal() {
         assert!(instant(&observation["server_time"]) >= served);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let legacy = admission::admission_http(
-        &original.app,
-        "GET",
-        &status_path,
-        true,
-        Some("test-token"),
-        Some("1.19"),
-        None,
-        Value::Null,
-    )
-    .await;
-    assert_eq!(legacy.0, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(legacy.2["reason"], "query_task_status_unavailable");
     assert_eq!(
         cache_snapshot(
             &original.database,

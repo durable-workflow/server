@@ -2894,18 +2894,18 @@ impl Runtime {
     delegate!(release_strict_validation(task_id: &str, owner: &str, attempt: i64) -> Result<bool>);
     delegate!(release_strict_query(task_id: &str, owner: &str, attempt: i64) -> Result<bool>);
     delegate!(strict_workflow_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
-    delegate!(create_worker_session(body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
-    delegate!(heartbeat_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
-    delegate!(close_worker_session(session_id: &str, body: Value, protocol: &str) -> Result<super::worker_sessions::Answer>);
+    delegate!(create_worker_session(body: Value) -> Result<super::worker_sessions::Answer>);
+    delegate!(heartbeat_worker_session(session_id: &str, body: Value) -> Result<super::worker_sessions::Answer>);
+    delegate!(close_worker_session(session_id: &str, body: Value) -> Result<super::worker_sessions::Answer>);
     delegate!(list_worker_sessions() -> Result<Value>);
     delegate!(show_worker_session(session_id: &str) -> Result<Value>);
     delegate!(heartbeat_task(task_id: &str, body: Value) -> Result<Value>);
-    pub(crate) async fn deliver_cancellation(&self, task_id: &str, body: Value, protocol: &str) -> Result<Value> {
+    pub(crate) async fn deliver_cancellation(&self, task_id: &str, body: Value) -> Result<Value> {
         let codec = self.transition_codec.clone();
         match &*self.storage {
-            Storage::Sqlite(store) => store.deliver_cancellation(task_id, body, protocol, codec).await,
-            Storage::Postgres(store) => store.deliver_cancellation(task_id, body, protocol, codec).await,
-            Storage::MySql(store) => store.deliver_cancellation(task_id, body, protocol, codec).await,
+            Storage::Sqlite(store) => store.deliver_cancellation(task_id, body, codec).await,
+            Storage::Postgres(store) => store.deliver_cancellation(task_id, body, codec).await,
+            Storage::MySql(store) => store.deliver_cancellation(task_id, body, codec).await,
         }
     }
     delegate!(task_history(task_id: &str, body: Value, pages: super::history_pages::HistoryPages, protocol: &str) -> Result<Value>);
@@ -3312,7 +3312,7 @@ impl Runtime {
     }
     delegate!(continuation_history(task_id: &str, body: Value) -> Result<Value>);
     delegate!(heartbeat_activity(task_id: &str, body: Value) -> Result<Value>);
-    delegate!(activity_status(task_id: &str, body: Value, protocol: &str) -> Result<Value>);
+    delegate!(activity_status(task_id: &str, body: Value) -> Result<Value>);
     delegate!(renew_activity_lease(task_id: &str, body: Value) -> Result<Value>);
     delegate!(admit_activity_delivery(task_id: &str, body: Value) -> Result<Value>);
     delegate!(release_activity_delivery(task_id: &str, body: Value) -> Result<Value>);
@@ -3364,13 +3364,13 @@ impl Runtime {
             Storage::MySql(store) => store.namespace_name(),
         }
     }
-    delegate!(acknowledge_activity_cancellation(task_id: &str, body: Value, protocol: &str) -> Result<Value>);
-    delegate!(open_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
-    delegate!(prepare_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
-    delegate!(deliver_cancellation_scope(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
+    delegate!(acknowledge_activity_cancellation(task_id: &str, body: Value) -> Result<Value>);
+    delegate!(open_cancellation_scope(task_id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)>);
+    delegate!(prepare_cancellation_scope(task_id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)>);
+    delegate!(deliver_cancellation_scope(task_id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(prepare_local_activity(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(recover_local_activity(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
-    delegate!(local_activity_operation(task_id: &str, attempt_id: &str, operation: super::prepared_local_attempts::Operation, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
+    delegate!(local_activity_operation(task_id: &str, attempt_id: &str, operation: super::prepared_local_attempts::Operation, body: Value) -> Result<(axum::http::StatusCode, Value)>);
     /// `POST /worker/activity-tasks/{taskId}/fail`. With cause admission on,
     /// `raw` must not repeat a member, and after the ordinary validation the
     /// cause list is admitted before anything durable is read or written

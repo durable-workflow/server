@@ -32,7 +32,7 @@ async fn send(app: &Router, namespace: &str, method: &str, path: &str, body: Val
         .header("x-namespace", namespace)
         .header(
             if worker { "x-durable-workflow-protocol-version" } else { "x-durable-workflow-control-plane-version" },
-            if worker { "1.19" } else { "2" },
+            if worker { "1.20" } else { "2" },
         )
         .body(if method == "GET" { Body::empty() } else { Body::from(body.to_string()) })
         .unwrap();

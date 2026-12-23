@@ -15,7 +15,6 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
-pub(super) const TARGET_BUILD_PROTOCOL_MINOR: u8 = 21;
 pub(super) const TARGET_BUILD_PROTOCOL_VERSION: &str = "1.21";
 pub(super) const TARGET_BUILD_CAPABILITY: &str = "continue_as_new_target_build";
 pub(super) const PROMOTED_BUILD_UNAVAILABLE: &str = "promoted_build_unavailable";
@@ -83,9 +82,7 @@ pub(super) fn target_build_registration(manifest: &Value) -> bool {
 }
 
 pub(super) fn target_build_protocol(protocol: Option<&str>) -> bool {
-    protocol.and_then(|version| version.trim().strip_prefix("1."))
-        .and_then(|minor| minor.parse::<u8>().ok())
-        .is_some_and(|minor| minor >= TARGET_BUILD_PROTOCOL_MINOR)
+    protocol.is_some_and(|version| [TARGET_BUILD_PROTOCOL_VERSION, super::workflow_turns::PROTOCOL_VERSION].contains(&version.trim()))
 }
 
 pub(super) fn refuse_target(reason: &'static str, retryable: bool) -> super::RuntimeError {

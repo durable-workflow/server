@@ -23,18 +23,7 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    pub(crate) async fn activity_status(
-        &self,
-        task_id: &str,
-        body: Value,
-        protocol: &str,
-    ) -> Result<Value> {
-        if !super::cooperative::supports(&json!(["cooperative_cancellation"]), protocol) {
-            return Err(super::RuntimeError::Protocol {
-                status: StatusCode::UNPROCESSABLE_ENTITY,
-                response: json!({"reason":"activity_attempt_status_unavailable","minimum_protocol_version":"1.20"}),
-            });
-        }
+    pub(crate) async fn activity_status(&self, task_id: &str, body: Value) -> Result<Value> {
         self.observe_activity(task_id, body).await
     }
 

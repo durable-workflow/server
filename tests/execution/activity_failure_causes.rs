@@ -22,7 +22,7 @@ async fn register_with(app: &Router, worker: &str, workflows: Value, activities:
 /// Sends `body` byte for byte, so a report can repeat an object member.
 async fn post_raw(app: &Router, path: &str, body: String) -> (StatusCode, Value) {
     let (header, version) = if path.starts_with("/api/worker/") {
-        ("x-durable-workflow-protocol-version", "1.19")
+        ("x-durable-workflow-protocol-version", "1.20")
     } else {
         ("x-durable-workflow-control-plane-version", "2")
     };

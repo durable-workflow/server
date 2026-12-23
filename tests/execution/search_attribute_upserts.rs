@@ -107,15 +107,10 @@ async fn invalid_upserts_are_refused_without_history() {
     assert_eq!(refused.1["errors"]["commands.0.attributes"], json!([
         "Search attribute [SearchCount] is registered as int and must be an integer.",
     ]));
-    // Declared types need the worker protocol and capability that carry them.
+    // Declared types need a worker with the capability to replay them.
     let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
-    let typed = completion(&task, json!([upsert(json!({"SearchCount":3}), json!({"SearchCount":"int"}))]));
-    let old_protocol = request_protocol(&app, "POST", &path, typed.clone(), "1.15").await;
-    assert_eq!(old_protocol.0, StatusCode::CONFLICT, "{}", old_protocol.1);
-    assert_eq!(old_protocol.1["reason"], "typed_search_attributes_unavailable");
-    assert_eq!(old_protocol.1["minimum_protocol_version"], "1.16");
     assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, before);
-    let mut typed = typed;
+    let mut typed = completion(&task, json!([upsert(json!({"SearchCount":3}), json!({"SearchCount":"int"}))]));
     typed["commands"].as_array_mut().unwrap().push(json!({"type":"open_signal_wait","signal_name":"finish"}));
     let accepted = request(&app, "POST", &path, typed).await;
     assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
@@ -124,13 +119,6 @@ async fn invalid_upserts_are_refused_without_history() {
         json!({"input":envelope(Payload::Array(vec![]))})).await.0, StatusCode::ACCEPTED);
     assert!(poll(&app, "plain-worker", "workflow").await.is_null());
     assert!(poll(&app, "typed-worker", "workflow").await.is_object());
-    // A worker registering the capability needs protocol 1.16.
-    let registered = published_schemas::refusing("a capability without its manifest, on protocol 1.15",
-        request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"old-worker",
-        "task_queue":"test","runtime":"rust","supported_workflow_types":["echo"],"supported_activity_types":[],
-        "capabilities":["typed_search_attributes"]}), "1.15")).await;
-    assert_eq!(registered.0, StatusCode::CONFLICT, "{}", registered.1);
-    assert_eq!(registered.1["reason"], "workflow_metadata_capability_protocol_mismatch");
     runtime.close().await;
     database.remove().await;
 }

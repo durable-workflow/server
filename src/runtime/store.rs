@@ -3661,7 +3661,7 @@ where
                 negotiates,
                 negotiates,
                 !super::prepared_local_attempts::serves_local_policies(
-                    capabilities.as_ref().unwrap_or(&Value::Null), protocol_version),
+                    capabilities.as_ref().unwrap_or(&Value::Null)),
             ].into_iter().filter(|needed| *needed).count();
             let census = if needed >= 2 {
                 let (census, started) = Self::replay_census(connection, &run_id, last_sequence).await?;
@@ -3744,7 +3744,7 @@ where
             // when there is no census.
             if census.as_ref().is_some_and(|census| census.local_policies)
                 && !super::prepared_local_attempts::serves_local_policies(
-                    capabilities.as_ref().unwrap_or(&Value::Null), protocol_version)
+                    capabilities.as_ref().unwrap_or(&Value::Null))
             {
                 return Ok(None);
             }
@@ -3757,7 +3757,6 @@ where
                     && (!super::cooperative::supports(
                         &DB::optional_document_row(worker, "capabilities")?
                             .unwrap_or(Value::Null),
-                        protocol_version,
                     ) || DB::string(worker, "status")? != "active"
                         || DB::instant(worker, "last_heartbeat_at")?
                             <= now() - chrono::Duration::seconds(60)))
@@ -3773,7 +3772,6 @@ where
             && kind == "workflow"
             && !super::service_calls::cancellation::supports(
                 &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null),
-                protocol_version,
             )
             && Self::nexus_capability_required_for_replay(connection, run).await?
         {
@@ -3784,7 +3782,7 @@ where
         if kind == "workflow"
             && !local_policies_censused
             && !Self::replays_local_policies(connection, &run_id,
-                &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null), protocol_version).await?
+                &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null)).await?
         {
             return Ok(None);
         }
@@ -3870,7 +3868,7 @@ where
                 .flatten()
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect();
-            if !session.claimable_by(protocol_version, opted_in, &DB::string(worker, "task_queue")?, &activity_queue, &capabilities) {
+            if !session.claimable_by(opted_in, &DB::string(worker, "task_queue")?, &activity_queue, &capabilities) {
                 return Ok(None);
             }
         }
@@ -5384,14 +5382,14 @@ where
             cooperative_child |= super::children::policies(command)?.cooperative();
         }
         if cooperative_child {
-            Self::cancellation_policy_guard(&task, task_id, &body, protocol, false, "child_cancellation_policy_not_supported",
+            Self::cancellation_policy_guard(&task, task_id, &body, protocol, "child_cancellation_policy_not_supported",
                 "Use a runtime with child cancellation policies and a claim from a cooperative worker on protocol 1.20 or newer.")?;
         }
         // `guardRemoteActivityCancellationPoliciesAvailable`: an explicit
         // activity cancellation policy, any value, needs protocol 1.20 and a
         // cooperative claim (Server #958).
         if commands.iter().any(|command| command["type"] == "schedule_activity" && !command["cancellation_policy"].is_null()) {
-            Self::cancellation_policy_guard(&task, task_id, &body, protocol, true, "activity_cancellation_policy_not_supported",
+            Self::cancellation_policy_guard(&task, task_id, &body, protocol, "activity_cancellation_policy_not_supported",
                 "Use a runtime with remote activity cancellation policies and a cooperative worker claim on protocol 1.20 or newer.")?;
             // The normalizer: a remote activity abandoned on cancellation
             // outlives its run only until its own finite schedule-to-close
@@ -5415,7 +5413,7 @@ where
         let mut exceptions = std::collections::BTreeMap::new();
         if commands.iter().any(|command| command["type"] == super::local_activities::COMMAND) {
             Self::guard_local_activities(&mut tx, self.namespace.as_ref(), &task, &body, protocol).await?;
-            local = super::local_activities::normalize(commands, protocol, &external)?;
+            local = super::local_activities::normalize(commands, &external)?;
             exceptions = super::local_activities::exceptions(&local, transition_codec.clone()).await?;
         }
         let sticky_metrics = if body.get("sticky_cache").is_some_and(|claim| !claim.is_null()) {

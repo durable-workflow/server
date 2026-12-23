@@ -489,13 +489,9 @@ curl -X POST $SERVER/api/worker/register \
   }'
 ```
 
-`capability_manifest` is required starting at worker protocol 1.18. When
-included, it must declare `local_activities`, `worker_sessions` and
-`sticky_execution`. An entry with `supported: true` must set
-`minimum_protocol_version` to at least the server's capability floor, and the
-worker's request protocol must meet that declared version. An entry with
-`supported: false` can omit the version. The server fills in the capability's
-floor in the stored manifest. The response includes `registration_token` and
+`capability_manifest` is required. It declares `local_activities`,
+`worker_sessions` and `sticky_execution`, and an entry with `supported: true`
+also sets `minimum_protocol_version`. The response includes `registration_token` and
 `heartbeat_interval_seconds`.
 
 `runtime` names the SDK the worker is built on: `go`, `php`, `python`, `rust` or
@@ -1952,20 +1948,14 @@ the tasks that the worker holds go to other workers. A worker that still runs
 gets `worker_not_registered` on its next request. Depending on its SDK version,
 it registers again and goes on, or it ends.
 
-The current server advertises worker protocol `1.20` by default. Worker-plane
-requests should send the highest `X-Durable-Workflow-Protocol-Version` their SDK
-implements, and worker-plane responses always echo the server's advertised
-version in the same header plus the `protocol_version` body field.
-Worker-protocol compatibility is same-major with a worker minor less than or
-equal to the server minor: a server advertising `1.20` accepts worker requests
-for `1.0` through `1.20`, including older `1.19` and `1.17` workers. Requests
-with a missing, malformed, different-major, or higher-minor protocol version are
-rejected with `missing_protocol_version` or `unsupported_protocol_version` and a
-`supported_version` value that tells the worker what the server advertises.
-Worker-session routes and `worker_session` workflow commands additionally
-require request protocol `1.8` or newer; older same-major workers remain
-accepted for non-session work and receive `worker_sessions_unavailable` if they
-try to use session features.
+The Server speaks worker protocol `1.20`. Every worker request sends
+`X-Durable-Workflow-Protocol-Version: 1.20`, and every worker answer repeats the
+version in the same header and in the `protocol_version` body field. A request
+without the header is refused with `missing_protocol_version`, and one with
+another version with `unsupported_protocol_version`. Both name the
+`supported_version`. A few routes also accept a later version that the worker
+and the Server agreed on at registration, for example `1.24` for
+workflow turns.
 Worker requests with bodies follow the same JSON media-type requirement as the
 control plane and return a worker-protocol 415 response for XML, form, or other
 non-JSON body formats.
@@ -2043,7 +2033,7 @@ service-call carrier exchanges (`external-task-input` and
 `docs/contracts/external-task-input.md` and
 `docs/contracts/external-task-result.md`.
 
-Within worker protocol version `1.17`, `worker_protocol.version`,
+Within one worker protocol version, `worker_protocol.version`,
 `server_capabilities.long_poll_timeout`, and
 `server_capabilities.supported_workflow_task_commands` are stable contract
 fields. The command-option booleans under `server_capabilities` are additive

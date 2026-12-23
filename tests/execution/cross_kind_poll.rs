@@ -12,7 +12,7 @@ async fn call(app: &Router, namespace: &str, path: &str, body: Value) -> (Status
         Some("test-token"),
         Some(if path.starts_with("/api/worker/") {
             if namespace == "default" {
-                "1.19"
+                "1.20"
             } else {
                 "1.20"
             }

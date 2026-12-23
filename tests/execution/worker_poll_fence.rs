@@ -161,12 +161,12 @@ async fn a_changed_group_policy_descriptor_leaves_the_next_task_for_the_replacem
     body["capability_manifest"] = json!({"parallel_group_policies": {
         "supported": true, "version": 1, "policies": ["propagate"]
     }, "local_activities": unadvertised, "worker_sessions": unadvertised, "sticky_execution": unadvertised});
-    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", body.clone(), "1.17").await;
+    let (status, registered) = request_protocol(&app, "POST", "/api/worker/register", body.clone(), "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{}", registered["reason"]);
     let poll = held(&app, worker, "workflow").await;
 
     body["capability_manifest"]["parallel_group_policies"]["policies"] = json!(["propagate", "settle"]);
-    let (status, replaced) = request_protocol(&app, "POST", "/api/worker/register", body, "1.17").await;
+    let (status, replaced) = request_protocol(&app, "POST", "/api/worker/register", body, "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{}", replaced["reason"]);
     assert_ne!(registered["registration_token"], replaced["registration_token"]);
     start_on(&app, worker).await;
