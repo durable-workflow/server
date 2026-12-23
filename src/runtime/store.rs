@@ -6901,7 +6901,7 @@ where
                 }
                 None => envelope(command, "arguments")?,
             };
-            let scheduled = super::activity_attempts::scheduled_policy(command, self.activity_default_attempts)?;
+            let scheduled = super::activity_attempts::scheduled_policy(command, super::activity_failures::retry_policy(command)?, self.activity_default_attempts);
             let policy = scheduled.policy.clone();
             let scheduled_at = now();
             let schedule_deadline = super::activity_deadlines::deadline(

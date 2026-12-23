@@ -703,7 +703,7 @@ where
             if lease.is_some_and(|lease| lease["failure_reason"] == "lease_expired") {
                 eprintln!("{}", json!({"event":"activity_worker_lost","level":"warning","message":message,
                     "workflow_run_id":run_id,"activity_execution_id":activity_id,"activity_type":DB::string(activity, "activity_type")?,
-                    "attempt_number":count,"next_attempt_at":super::cooperative::timestamp(available)}));
+                    "attempt_number":count,"next_attempt_at":super::activity_attempts::timestamp(available)}));
             }
             if local {
                 payload["retry_reason"] = json!("timeout");

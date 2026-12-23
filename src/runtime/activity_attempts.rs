@@ -12,11 +12,7 @@
 //! Without a limit, history needs one. It takes the first ten attempts. Of
 //! the later ones only the last is kept, in the execution's own record, and
 //! the event that ends the activity takes it into history.
-use super::activity_failures::retry_policy;
-use super::store::now;
-use super::transaction::Transaction;
-use super::{Result, backend::Backend};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 /// `server_capabilities`: an activity whose policy names no number of
@@ -31,11 +27,11 @@ pub(super) const DEFAULT_WAITS: [i64; 8] = [1, 2, 4, 8, 16, 32, 64, 100];
 pub(super) const IN_HISTORY: i64 = 10;
 
 /// How many of the latest attempts keep their rows after those.
-const LATEST_KEPT: i64 = 10;
+pub(super) const LATEST_KEPT: i64 = 10;
 
 /// The execution's own record in `activity_options`. An activity scheduled
 /// before the record existed has none, and its history stays complete.
-const RECORD: &str = "attempt_record";
+pub(super) const RECORD: &str = "attempt_record";
 
 /// The snapshot field with the policy in force.
 pub(super) const IN_FORCE: &str = "effective_retry_policy";
@@ -56,20 +52,20 @@ impl Scheduled {
     }
 }
 
-/// The policy a schedule command puts in force. `default_attempts` is the
+/// The policy a schedule command puts in force. `authored` is what its
+/// `retry_policy` and time limits say; `default_attempts` is the
 /// operator's `DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS`; none means no limit.
-pub(super) fn scheduled_policy(command: &Value, default_attempts: Option<i64>) -> Result<Scheduled> {
+pub(super) fn scheduled_policy(command: &Value, authored: Option<Value>, default_attempts: Option<i64>) -> Scheduled {
     let named = |field: &str| command["retry_policy"].get(field).filter(|value| !value.is_null());
-    let authored = retry_policy(command)?;
     // One attempt for everything unnamed is how it was before 3.77.0.
     if default_attempts == Some(1) || named("max_attempts").is_some() {
-        return Ok(Scheduled { policy: authored, left_out: Vec::new() });
+        return Scheduled { policy: authored, left_out: Vec::new() };
     }
     let mut left_out = vec!["max_attempts"];
-    let mut policy = match authored {
-        Some(policy) => policy,
-        None => retry_policy(&json!({"retry_policy": {"max_attempts": 1}}))?.expect("a policy that names a field"),
-    };
+    let mut policy = authored.unwrap_or_else(|| {
+        json!({"snapshot_version": 1, "non_retryable_error_types": [], "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null, "schedule_to_close_timeout": null, "heartbeat_timeout": null})
+    });
     policy["max_attempts"] = json!(default_attempts);
     if named("backoff_seconds").and_then(Value::as_array).is_none_or(Vec::is_empty) {
         policy["backoff_seconds"] = json!(DEFAULT_WAITS);
@@ -78,7 +74,7 @@ pub(super) fn scheduled_policy(command: &Value, default_attempts: Option<i64>) -
     if named("non_retryable_error_types").is_none() {
         left_out.push("non_retryable_error_types");
     }
-    Ok(Scheduled { policy: Some(policy), left_out })
+    Scheduled { policy: Some(policy), left_out }
 }
 
 /// How many attempts a stored policy allows; none means no limit. An
@@ -180,8 +176,13 @@ pub(super) fn late_heartbeat(options: Option<&Value>) -> Option<(Value, Value)> 
     Some((heartbeat["details"].clone(), heartbeat["heartbeat_at"].clone()))
 }
 
+/// A time as history and the worker protocol write it.
+pub(super) fn timestamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
 /// The attempt of `ActivityRetryScheduled` as a failure.
-fn failure_of(payload: &Value, at: DateTime<Utc>) -> Value {
+pub(super) fn failure_of(payload: &Value, at: DateTime<Utc>) -> Value {
     let (kind, error) = if payload["failure_reason"].is_string() {
         ("worker_lost", &payload["failure_reason"])
     } else if payload["timeout_kind"].is_string() {
@@ -191,18 +192,18 @@ fn failure_of(payload: &Value, at: DateTime<Utc>) -> Value {
     };
     let message = payload["message"].as_str().map(|text| text.chars().take(MESSAGE_LIMIT).collect::<String>());
     json!({"attempt": payload["retry_after_attempt"], "kind": kind, "type": error, "message": message,
-        "at": super::cooperative::timestamp(at), "next_attempt_at": payload["retry_available_at"]})
+        "at": timestamp(at), "next_attempt_at": payload["retry_available_at"]})
 }
 
 /// What an event says about the attempts of a remote activity.
-enum Step {
+pub(super) enum Step {
     /// An attempt started, reported progress or will be followed by another.
     Attempt,
     /// The activity ended.
     End,
 }
 
-fn step(event_type: &str, payload: &Value) -> Option<Step> {
+pub(super) fn step(event_type: &str, payload: &Value) -> Option<Step> {
     if payload["local_activity"] == true {
         return None;
     }
@@ -215,134 +216,13 @@ fn step(event_type: &str, payload: &Value) -> Option<Step> {
     }
 }
 
-store_methods! {
-    /// Keeps an activity's own record up to date with an event about it.
-    /// Returns whether the event stays out of history. The event that ends
-    /// an activity first takes its last attempt into history and names the
-    /// last failure.
-    pub(super) async fn record_activity_step(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        event_type: &str,
-        payload: &mut Value,
-        task_id: Option<&str>,
-        at: DateTime<Utc>,
-    ) -> Result<bool> {
-        let Some(step) = step(event_type, payload) else {
-            return Ok(false);
-        };
-        let Some(execution) = payload["activity_execution_id"].as_str().map(str::to_owned) else {
-            return Ok(false);
-        };
-        let Some(row) = Self::query("SELECT activity_options,arguments FROM activity_executions WHERE id=$1 AND workflow_run_id=$2")
-            .bind(&execution).bind(run_id).fetch_optional(&mut **tx).await?
-        else {
-            return Ok(false);
-        };
-        let Some(mut options) = DB::optional_document_row(&row, "activity_options")?.filter(|options| options[RECORD].is_object()) else {
-            return Ok(false);
-        };
-        let mut record = options[RECORD].take();
-        let count = payload["activity"]["attempt_count"].as_i64().unwrap_or(0);
-        let late = count > IN_HISTORY;
-        match step {
-            Step::Attempt => {
-                if event_type == "ActivityRetryScheduled" {
-                    record["last_failure"] = failure_of(payload, at);
-                }
-                if late {
-                    // The arguments stay in their own column.
-                    let mut kept = payload.clone();
-                    if let Some(activity) = kept["activity"].as_object_mut() {
-                        activity.remove("arguments");
-                    }
-                    let kept = json!({"event_type": event_type, "payload": kept, "task_id": task_id});
-                    match event_type {
-                        "ActivityStarted" => record["attempt"] = json!([kept]),
-                        _ => {
-                            if event_type == "ActivityHeartbeatRecorded" && !payload["progress"]["details"].is_null() {
-                                record["heartbeat"] = json!({"details": payload["progress"]["details"], "heartbeat_at": payload["heartbeat_at"]});
-                            }
-                            // One heartbeat stands for all of its attempt.
-                            if let Some(events) = record["attempt"].as_array_mut() {
-                                events.retain(|event| event["event_type"] != event_type);
-                                events.push(kept);
-                            }
-                        }
-                    }
-                }
-            }
-            Step::End => {
-                if let Some(Value::Array(events)) = record.as_object_mut().and_then(|record| record.remove("attempt")) {
-                    let arguments = DB::optional_string(&row, "arguments")?.map(|arguments| super::wire(&arguments));
-                    for event in events {
-                        Self::attempt_into_history(tx, run_id, event, arguments.as_ref(), count).await?;
-                    }
-                }
-                if let Some(mut failure) = record.get("last_failure").filter(|failure| failure.is_object()).cloned() {
-                    if let Some(fields) = failure.as_object_mut() {
-                        fields.remove("next_attempt_at");
-                    }
-                    payload["last_failure"] = failure;
-                }
-            }
-        }
-        options[RECORD] = record;
-        Self::query("UPDATE activity_executions SET activity_options=$1 WHERE id=$2")
-            .bind(DB::document(&options)).bind(&execution).execute(&mut **tx).await?;
-        if !(late && matches!(step, Step::Attempt)) {
-            return Ok(false);
-        }
-        Self::project_event(tx, run_id, event_type, payload, at).await?;
-        tx.summary_changed(run_id);
-        Ok(true)
-    }
-
-    async fn attempt_into_history(
-        tx: &mut Transaction<'_, DB>, run_id: &str, mut event: Value, arguments: Option<&Value>, count: i64,
-    ) -> Result<()> {
-        let kind = event["event_type"].as_str().unwrap_or_default().to_owned();
-        let task = event["task_id"].as_str().map(str::to_owned);
-        let mut payload = event["payload"].take();
-        if let Some(arguments) = arguments {
-            payload["activity"]["arguments"] = arguments.clone();
-        }
-        // The attempts between the tenth and this one are counted, not kept.
-        if kind == "ActivityStarted" && count > IN_HISTORY + 1 {
-            payload["attempts_not_recorded"] = json!({"first": IN_HISTORY + 1, "last": count - 1});
-        }
-        let sequence = Self::allocate_history_sequence(tx, run_id).await?;
-        Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, None, false).await?;
-        Ok(())
-    }
-
-    /// Before attempt `count` starts: drops the row and the task of the
-    /// attempt that is now neither one of the first nor of the latest ones.
-    pub(super) async fn drop_old_attempt(tx: &mut Transaction<'_, DB>, activity: &DB::Row, count: i64) -> Result<()> {
-        let old = count - LATEST_KEPT;
-        if old <= IN_HISTORY
-            || DB::optional_document_row(activity, "activity_options")?.is_none_or(|options| !options[RECORD].is_object())
-        {
-            return Ok(());
-        }
-        let execution = DB::string(activity, "id")?;
-        let Some(attempt) = Self::query("SELECT id,workflow_task_id FROM activity_attempts WHERE activity_execution_id=$1 AND attempt_number=$2 AND status<>'running'")
-            .bind(&execution).bind(old).fetch_optional(&mut **tx).await?
-        else {
-            return Ok(());
-        };
-        Self::query("DELETE FROM activity_attempts WHERE id=$1").bind(DB::string(&attempt, "id")?).execute(&mut **tx).await?;
-        if let Some(task) = DB::optional_string(&attempt, "workflow_task_id")? {
-            Self::query("DELETE FROM workflow_tasks WHERE id=$1 AND status IN ('completed','cancelled','failed')")
-                .bind(task).execute(&mut **tx).await?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn schedule(command: &Value, default_attempts: Option<i64>) -> Scheduled {
+        scheduled_policy(command, super::super::activity_failures::retry_policy(command).unwrap(), default_attempts)
+    }
 
     fn command(policy: Value) -> Value {
         json!({"type": "schedule_activity", "retry_policy": policy})
@@ -350,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_missing_policy_has_no_limit_and_growing_waits() {
-        let scheduled = scheduled_policy(&command(Value::Null), None).unwrap();
+        let scheduled = schedule(&command(Value::Null), None);
         let policy = scheduled.policy.clone().unwrap();
         assert_eq!((max_attempts(&policy), exhausted(&policy, i64::from(i32::MAX))), (None, false));
         assert_eq!([1, 2, 7, 8, 9, 5000].map(|count| wait_after(&policy, count)), [1, 2, 64, 100, 100, 100]);
@@ -363,7 +243,7 @@ mod tests {
     fn a_policy_without_a_number_keeps_what_it_names() {
         let mut named = command(json!({"non_retryable_error_types": ["CardDeclined"]}));
         named["start_to_close_timeout"] = json!(30);
-        let scheduled = scheduled_policy(&named, None).unwrap();
+        let scheduled = schedule(&named, None);
         let policy = scheduled.policy.clone().unwrap();
         assert_eq!(max_attempts(&policy), None);
         assert_eq!(policy["non_retryable_error_types"], json!(["CardDeclined"]));
@@ -372,7 +252,7 @@ mod tests {
         let named = recorded_policy(Some(policy), options.as_ref()).0;
         assert_eq!((&named["non_retryable_error_types"], &named["start_to_close_timeout"]), (&json!(["CardDeclined"]), &json!(30)));
         assert!(named.get("max_attempts").is_none() && named.get("backoff_seconds").is_none(), "{named}");
-        let waits = scheduled_policy(&command(json!({"backoff_seconds": [5]})), None).unwrap().policy.unwrap();
+        let waits = schedule(&command(json!({"backoff_seconds": [5]})), None).policy.unwrap();
         assert_eq!((max_attempts(&waits), wait_after(&waits, 40)), (None, 5));
     }
 
@@ -380,18 +260,18 @@ mod tests {
     fn a_number_and_the_operators_default_hold() {
         for (policy, default, max) in [(json!({"max_attempts": 1}), None, 1), (json!({"max_attempts": 3}), Some(7), 3),
             (json!({"backoff_seconds": [1]}), Some(7), 7), (json!({"backoff_seconds": [1]}), Some(1), 1)] {
-            let policy = scheduled_policy(&command(policy), default).unwrap().policy.unwrap();
+            let policy = schedule(&command(policy), default).policy.unwrap();
             assert_eq!(max_attempts(&policy), Some(max));
             super::super::activity_deadlines::validate_policy(&policy).unwrap();
         }
-        assert_eq!(scheduled_policy(&command(Value::Null), Some(1)).unwrap().policy, None);
+        assert_eq!(schedule(&command(Value::Null), Some(1)).policy, None);
         // What was recorded without a policy keeps its one attempt.
         assert_eq!([max_attempts(&Value::Null), max_attempts(&json!({}))], [Some(1), Some(1)]);
     }
 
     #[test]
     fn a_stored_policy_without_a_limit_is_valid() {
-        let policy = scheduled_policy(&command(Value::Null), None).unwrap().policy.unwrap();
+        let policy = schedule(&command(Value::Null), None).policy.unwrap();
         super::super::activity_deadlines::validate_policy(&policy).unwrap();
         let mut broken = policy;
         broken["backoff_seconds"] = json!(["x"]);

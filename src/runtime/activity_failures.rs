@@ -7,8 +7,11 @@ use super::{
     store::{Store, now, reject_fields},
     text,
 };
+use super::activity_attempts;
 use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::transaction::Transaction;
 use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::sync::Arc;
@@ -476,7 +479,7 @@ where
         let selection_member = super::selections::is_selection(&metadata);
         let policy = DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
         super::activity_deadlines::validate_policy(&policy)?;
-        let max = super::activity_attempts::max_attempts(&policy);
+        let max = activity_attempts::max_attempts(&policy);
         // Class/type filters use exact PHP matching. Preserve the original
         // report's flag in its payload; the derived terminal classification
         // also accounts for the immutable execution policy.
@@ -486,8 +489,8 @@ where
             || policy["non_retryable_error_types"].as_array().is_some_and(|types| {
                 types.contains(&failure["class"]) || types.contains(&failure["type"])
             });
-        let terminal = non_retryable || super::activity_attempts::exhausted(&policy, count);
-        let backoff = super::activity_attempts::wait_after(&policy, count);
+        let terminal = non_retryable || activity_attempts::exhausted(&policy, count);
+        let backoff = activity_attempts::wait_after(&policy, count);
         let closed_at = now();
         let available = chrono::Duration::try_seconds(backoff)
             .and_then(|duration| closed_at.checked_add_signed(duration))
@@ -641,7 +644,7 @@ where
         Ok(
             json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":true,"reason":null,"next_task_id":retry_task,
                 // For the worker's log: which attempt failed and when the next one is due.
-                "attempt_number":count,"max_attempts":max,"next_attempt_at":super::cooperative::timestamp(available)}),
+                "attempt_number":count,"max_attempts":max,"next_attempt_at":activity_attempts::timestamp(available)}),
         )
     }
 }
@@ -686,5 +689,130 @@ store_methods! {
                 "message":"No qualified cause reader can claim this workflow run. Report the failure again without causes.",
                 "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities_slot()}),
         })
+    }
+}
+
+store_methods! {
+    /// Keeps an activity's own record up to date with an event about it.
+    /// Returns whether the event stays out of history. The event that ends
+    /// an activity first takes its last attempt into history and names the
+    /// last failure.
+    pub(super) async fn record_activity_step(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        event_type: &str,
+        payload: &mut Value,
+        task_id: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let Some(step) = activity_attempts::step(event_type, payload) else {
+            return Ok(false);
+        };
+        let Some(execution) = payload["activity_execution_id"].as_str().map(str::to_owned) else {
+            return Ok(false);
+        };
+        let Some(row) = Self::query("SELECT activity_options,arguments FROM activity_executions WHERE id=$1 AND workflow_run_id=$2")
+            .bind(&execution).bind(run_id).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(false);
+        };
+        let Some(mut options) = DB::optional_document_row(&row, "activity_options")?.filter(|options| options[activity_attempts::RECORD].is_object()) else {
+            return Ok(false);
+        };
+        let mut record = options[activity_attempts::RECORD].take();
+        let count = payload["activity"]["attempt_count"].as_i64().unwrap_or(0);
+        let late = count > activity_attempts::IN_HISTORY;
+        match step {
+            activity_attempts::Step::Attempt => {
+                if event_type == "ActivityRetryScheduled" {
+                    record["last_failure"] = activity_attempts::failure_of(payload, at);
+                }
+                if late {
+                    // The arguments stay in their own column.
+                    let mut kept = payload.clone();
+                    if let Some(activity) = kept["activity"].as_object_mut() {
+                        activity.remove("arguments");
+                    }
+                    let kept = json!({"event_type": event_type, "payload": kept, "task_id": task_id});
+                    match event_type {
+                        "ActivityStarted" => record["attempt"] = json!([kept]),
+                        _ => {
+                            if event_type == "ActivityHeartbeatRecorded" && !payload["progress"]["details"].is_null() {
+                                record["heartbeat"] = json!({"details": payload["progress"]["details"], "heartbeat_at": payload["heartbeat_at"]});
+                            }
+                            // One heartbeat stands for all of its attempt.
+                            if let Some(events) = record["attempt"].as_array_mut() {
+                                events.retain(|event| event["event_type"] != event_type);
+                                events.push(kept);
+                            }
+                        }
+                    }
+                }
+            }
+            activity_attempts::Step::End => {
+                if let Some(Value::Array(events)) = record.as_object_mut().and_then(|record| record.remove("attempt")) {
+                    let arguments = DB::optional_string(&row, "arguments")?.map(|arguments| super::wire(&arguments));
+                    for event in events {
+                        Self::attempt_into_history(tx, run_id, event, arguments.as_ref(), count).await?;
+                    }
+                }
+                if let Some(mut failure) = record.get("last_failure").filter(|failure| failure.is_object()).cloned() {
+                    if let Some(fields) = failure.as_object_mut() {
+                        fields.remove("next_attempt_at");
+                    }
+                    payload["last_failure"] = failure;
+                }
+            }
+        }
+        options[activity_attempts::RECORD] = record;
+        Self::query("UPDATE activity_executions SET activity_options=$1 WHERE id=$2")
+            .bind(DB::document(&options)).bind(&execution).execute(&mut **tx).await?;
+        if !(late && matches!(step, activity_attempts::Step::Attempt)) {
+            return Ok(false);
+        }
+        Self::project_event(tx, run_id, event_type, payload, at).await?;
+        tx.summary_changed(run_id);
+        Ok(true)
+    }
+
+    async fn attempt_into_history(
+        tx: &mut Transaction<'_, DB>, run_id: &str, mut event: Value, arguments: Option<&Value>, count: i64,
+    ) -> Result<()> {
+        let kind = event["event_type"].as_str().unwrap_or_default().to_owned();
+        let task = event["task_id"].as_str().map(str::to_owned);
+        let mut payload = event["payload"].take();
+        if let Some(arguments) = arguments {
+            payload["activity"]["arguments"] = arguments.clone();
+        }
+        // The attempts between the tenth and this one are counted, not kept.
+        if kind == "ActivityStarted" && count > activity_attempts::IN_HISTORY + 1 {
+            payload["attempts_not_recorded"] = json!({"first": activity_attempts::IN_HISTORY + 1, "last": count - 1});
+        }
+        let sequence = Self::allocate_history_sequence(tx, run_id).await?;
+        Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, None, false).await?;
+        Ok(())
+    }
+
+    /// Before attempt `count` starts: drops the row and the task of the
+    /// attempt that is now neither one of the first nor of the latest ones.
+    pub(super) async fn drop_old_attempt(tx: &mut Transaction<'_, DB>, activity: &DB::Row, count: i64) -> Result<()> {
+        let old = count - activity_attempts::LATEST_KEPT;
+        if old <= activity_attempts::IN_HISTORY
+            || DB::optional_document_row(activity, "activity_options")?.is_none_or(|options| !options[activity_attempts::RECORD].is_object())
+        {
+            return Ok(());
+        }
+        let execution = DB::string(activity, "id")?;
+        let Some(attempt) = Self::query("SELECT id,workflow_task_id FROM activity_attempts WHERE activity_execution_id=$1 AND attempt_number=$2 AND status<>'running'")
+            .bind(&execution).bind(old).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(());
+        };
+        Self::query("DELETE FROM activity_attempts WHERE id=$1").bind(DB::string(&attempt, "id")?).execute(&mut **tx).await?;
+        if let Some(task) = DB::optional_string(&attempt, "workflow_task_id")? {
+            Self::query("DELETE FROM workflow_tasks WHERE id=$1 AND status IN ('completed','cancelled','failed')")
+                .bind(task).execute(&mut **tx).await?;
+        }
+        Ok(())
     }
 }

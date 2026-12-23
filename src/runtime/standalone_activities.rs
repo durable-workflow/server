@@ -330,7 +330,7 @@ where
         Self::append(tx, &run_id, "WorkflowStarted", identity, None, Some(&command_id)).await?;
         let execution_id = id();
         let mut options = None;
-        let scheduled = super::activity_attempts::scheduled_policy(&request.command, self.activity_default_attempts)?;
+        let scheduled = super::activity_attempts::scheduled_policy(&request.command, super::activity_failures::retry_policy(&request.command)?, self.activity_default_attempts);
         let policy = scheduled.policy.clone().unwrap_or(Value::Null);
         self.capture_activity_timeout_fallback(tx, &policy, &mut options).await?;
         scheduled.open_record(&mut options);
