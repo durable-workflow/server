@@ -1,0 +1,48 @@
+# Cancellation in a worker
+
+A cancelled workflow gets time to clean up. This works in every SDK with a
+worker as it is: there is no setting to turn it on.
+
+## What every worker does
+
+- **It says that it can.** Every registration has the capability
+  `cooperative_cancellation`, and `timeout_cleanup` for runs that end at their
+  time limit.
+- **It raises the cancellation in the workflow** at the next call that waits,
+  or at the call that the workflow waits in. That needs no separate process and
+  nothing from the operating system. The workflow can catch the cancellation,
+  clean up and close.
+- **It never leaves the request to the time limit.** A worker that gets a
+  `cancellation_request` with a task delivers it, or answers that the workflow
+  waits on inside a shielded scope.
+
+Which call gets the cancellation: whatever ended before the request has passed.
+So has a condition that the worker found true, and the race that the condition
+won, even if the request arrived while the worker still had that task. You
+recognize such a `ConditionWaitSatisfied` by its `history_sequence`. The
+cancellation then goes to the next call. Any other step that ends behind the
+request gets the cancellation itself.
+
+## Activities
+
+Cancellation changes nothing about where and how an activity runs.
+
+- **A running activity learns of the cancellation through its heartbeat.** The
+  SDK tells it there in the way that's usual in its language, with an error or
+  through its context. An activity without a heartbeat runs to its end.
+- **`try_cancel`, the default:** the workflow doesn't wait for the activity.
+- **`wait_cancellation_completed`:** the workflow gets the cancellation when the
+  activity has ended, or when its worker confirms that the code has stopped.
+  Every worker confirms it as soon as the code has ended.
+- **`abandon`:** the activity runs on and hears nothing.
+
+Stopping an activity by force is a separate setting of the worker, because it
+changes how every activity runs. In PHP and Python, each activity then has its
+own process (`activityProcesses`, `activity_processes`). In Rust, the worker
+drops the activity's future (`drop_cancelled_activities`). It's off unless you
+turn it on. With it, an activity without a heartbeat stops too.
+
+A worker that runs one task at a time, like PHP's, can't take the workflow's
+task while its own activity runs. The workflow then gets its cancellation from
+another worker, or when the activity ends. So such an activity should send
+heartbeats, or run in a worker of its own.
