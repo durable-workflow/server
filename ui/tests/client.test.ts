@@ -45,6 +45,13 @@ describe('ApiClient', () => {
     expect(del?.headers[csrf]).toBe('csrf-1');
   });
 
+  it('names its origin on every request, for the Server to choose the session cookie', async () => {
+    const { client, requests } = signedInClient(() => json(200, {}));
+    await client.signIn({ token: TOKEN });
+    await client.get('/workflows');
+    expect(requests.map((request) => request.headers['x-dw-page-origin'])).toEqual([location.origin, location.origin]);
+  });
+
   it('sends the control-plane and namespace headers on API requests but not session requests', async () => {
     const { client, requests } = signedInClient(() => json(200, {}));
     await client.signIn({ token: TOKEN });

@@ -90,7 +90,9 @@ The API client lives in `src/api/client.ts`, its endpoint wrappers in `src/api/e
   - 401 `unauthorized` for a token the Server rejects.
   - 403 `role_not_permitted_for_ui` for a worker or metrics token, and 403 `namespace_not_permitted` for a namespace outside a tenant-bound credential.
   - 404 `namespace_not_found` for a namespace that isn't registered.
+  - 400 `https_required` on a page opened over plain HTTP from another machine.
   - 429 `too_many_sign_in_attempts` or `too_many_sign_ins`, with `Retry-After`. The UI says how long to wait.
+- Every request sends `X-DW-Page-Origin` with the page's origin. The Server gives a page on `http://localhost` a cookie that Safari keeps too.
 - `GET {base}/session` returns the session document, or 401 `session_required` when there is no session.
 - `DELETE {base}/session` with the CSRF header signs out and returns 204.
 - Any session or API request can be refused with 400 `multiple_session_cookies` (clear the site's cookies) or 400 `authorization_header_not_accepted` (something added a bearer token), or 403 `cross_site_request`.

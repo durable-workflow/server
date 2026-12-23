@@ -50,8 +50,8 @@ services:
       DW_ADMIN_TOKEN: ${DW_ADMIN_TOKEN:-}
       DW_VIEWER_TOKEN: ${DW_VIEWER_TOKEN:-}
       # The operator UI, off by default. Empty settings keep the Server's
-      # defaults. Its session cookie is Secure, so serve it over HTTPS; set
-      # DW_WATERLINE_COOKIE_SECURE=false only for plain HTTP in development.
+      # defaults. Open it at http://localhost on this machine, and over HTTPS
+      # from any other.
       DW_WATERLINE_ENABLED: ${DW_WATERLINE_ENABLED:-false}
       DW_WATERLINE_PATH: ${DW_WATERLINE_PATH:-/waterline}
       DW_WATERLINE_COOKIE_SECURE: ${DW_WATERLINE_COOKIE_SECURE:-}

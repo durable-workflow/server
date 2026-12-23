@@ -49,14 +49,16 @@ use super::{
     waterline_ui::{MountedUi, secure},
 };
 
-/// The session cookie's name with `DW_WATERLINE_COOKIE_SECURE`: the
-/// `__Secure-` prefix makes browsers refuse it unless it was set over HTTPS
+/// The session cookie's name with `Secure`: the `__Secure-` prefix makes browsers refuse it unless it was set over HTTPS
 /// with `Secure`, so a sibling origin cannot plant one.
 pub const SECURE_COOKIE: &str = "__Secure-dw_waterline_session";
-/// The session cookie's name when it is not `Secure` (plain-HTTP development).
+/// The session cookie's name without `Secure`, for plain HTTP.
 pub const COOKIE: &str = "dw_waterline_session";
 /// The header that carries the session's CSRF token on every mutating request.
 pub const CSRF_HEADER: &str = "x-dw-csrf-token";
+/// The UI's own origin, on every request it sends: browsers send `Origin`
+/// only with some of them. No other site can set the header.
+const PAGE_ORIGIN_HEADER: &str = "x-dw-page-origin";
 pub const DEFAULT_PATH: &str = "/waterline";
 pub const DEFAULT_SESSION_TTL_SECONDS: i64 = 28_800;
 pub const MAX_SESSION_TTL_SECONDS: i64 = 86_400;
@@ -102,7 +104,9 @@ pub struct WaterlineSettings {
     /// `DW_WATERLINE_PATH`: an absolute path with no trailing slash.
     pub base_path: String,
     /// `DW_WATERLINE_COOKIE_SECURE`: whether the cookie carries `Secure`.
-    pub cookie_secure: bool,
+    /// Without the setting, only the cookie of a page on `http://localhost`
+    /// goes without it (Server #2123).
+    pub cookie_secure: Option<bool>,
     /// `DW_WATERLINE_SESSION_TTL_SECONDS`: a session's absolute lifetime.
     pub session_ttl_seconds: i64,
     /// `DW_WATERLINE_SESSION_IDLE_SECONDS`: how long a session may go unused.
@@ -116,7 +120,7 @@ impl WaterlineSettings {
     pub fn new(base_path: &str) -> Result<Self, String> {
         Ok(Self {
             base_path: base_path_setting(base_path)?,
-            cookie_secure: true,
+            cookie_secure: None,
             session_ttl_seconds: DEFAULT_SESSION_TTL_SECONDS,
             session_idle_seconds: DEFAULT_SESSION_IDLE_SECONDS,
             environment: None,
@@ -130,7 +134,7 @@ impl WaterlineSettings {
             return Ok(None);
         }
         let mut settings = Self::new(lookup("DW_WATERLINE_PATH").as_deref().unwrap_or(DEFAULT_PATH))?;
-        settings.cookie_secure = flag(&lookup, "DW_WATERLINE_COOKIE_SECURE", true)?;
+        settings.cookie_secure = optional_flag(&lookup, "DW_WATERLINE_COOKIE_SECURE")?;
         settings.session_ttl_seconds = seconds(&lookup, "DW_WATERLINE_SESSION_TTL_SECONDS", DEFAULT_SESSION_TTL_SECONDS,
             MIN_SESSION_TTL_SECONDS, MAX_SESSION_TTL_SECONDS)?;
         settings.session_idle_seconds = seconds(&lookup, "DW_WATERLINE_SESSION_IDLE_SECONDS",
@@ -163,10 +167,14 @@ fn environment(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<Waterl
 }
 
 fn flag(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: bool) -> Result<bool, String> {
+    Ok(optional_flag(lookup, name)?.unwrap_or(default))
+}
+
+fn optional_flag(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Option<bool>, String> {
     match lookup(name).as_deref().map(str::trim) {
-        None | Some("") => Ok(default),
-        Some("true" | "1") => Ok(true),
-        Some("false" | "0") => Ok(false),
+        None | Some("") => Ok(None),
+        Some("true" | "1") => Ok(Some(true)),
+        Some("false" | "0") => Ok(Some(false)),
         Some(_) => Err(format!("{name} must be true, false, 1 or 0")),
     }
 }
@@ -336,6 +344,14 @@ impl Front {
             );
             return cross_site();
         }
+        if self.settings.cookie_secure != Some(false)
+            && page_origins(request.headers()).any(|origin| origin.starts_with("http://") && !on_this_machine(origin))
+        {
+            return refusal(StatusCode::BAD_REQUEST, "https_required",
+                "This page was opened over plain HTTP, so the browser would not keep the session. Open Waterline over HTTPS, \
+                 or on the Server's own machine at http://localhost. DW_WATERLINE_COOKIE_SECURE=false allows plain HTTP, \
+                 which lets others on the network read the token and the session.");
+        }
         let json_body = request.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json")));
         if !json_body {
@@ -346,6 +362,7 @@ impl Front {
             Ok(id) => id.map(|id| hash(&id)),
             Err(response) => return response,
         };
+        let cookies = self.cookies(request.headers());
         let bytes = match read_sign_in_body(request.into_body(), super::payload_limits::body_read_timeout()).await {
             Ok(bytes) => bytes,
             Err(response) => return response,
@@ -428,7 +445,8 @@ impl Front {
         }
         let principal = scoped(principal, access);
         let mut response = (StatusCode::CREATED, Json(self.document(&id, &record, &principal))).into_response();
-        response.headers_mut().insert(header::SET_COOKIE, self.cookie(&id));
+        // The cookie that this page gets, and none beside it.
+        self.set_cookies(&mut response, cookies, Some(&id));
         response
     }
 
@@ -455,12 +473,28 @@ impl Front {
     /// Server issues. A request with more than one session cookie is
     /// refused, so a cookie planted beside the real one is never chosen.
     fn session_id(&self, headers: &HeaderMap) -> Result<Option<String>, Response> {
-        session_cookie(headers, self.cookie_name()).map_err(|()| refusal(StatusCode::BAD_REQUEST, "multiple_session_cookies",
-            "The request carries more than one Waterline session cookie. Clear this site's cookies, then sign in again."))
+        for name in self.cookies(headers) {
+            match session_cookie(headers, name) {
+                Ok(None) => {}
+                Ok(found) => return Ok(found),
+                Err(()) => return Err(refusal(StatusCode::BAD_REQUEST, "multiple_session_cookies",
+                    "The request carries more than one Waterline session cookie. Clear this site's cookies, then sign in again.")),
+            }
+        }
+        Ok(None)
     }
 
-    fn cookie_name(&self) -> &'static str {
-        if self.settings.cookie_secure { SECURE_COOKIE } else { COOKIE }
+    /// The names of the session cookies this request may carry. A sign-in
+    /// sets the first. The one without `Secure` is accepted only from a page
+    /// that would have been given it: anybody on the network can plant such a
+    /// cookie for a site that uses HTTPS.
+    fn cookies(&self, headers: &HeaderMap) -> &'static [&'static str] {
+        match self.settings.cookie_secure {
+            Some(true) => &[SECURE_COOKIE],
+            Some(false) => &[COOKIE],
+            None if local_page(headers) => &[COOKIE, SECURE_COOKIE],
+            None => &[SECURE_COOKIE],
+        }
     }
 
     /// `GET {base}/session`: who the session is and what it may do.
@@ -475,7 +509,7 @@ impl Front {
                     StatusCode::UNAUTHORIZED,
                     client_ip.as_deref(),
                 );
-                self.session_required()
+                self.session_required(request.headers())
             }
             Err(response) => response,
         }
@@ -487,7 +521,7 @@ impl Front {
         let client_ip = self.client_ip(&request);
         let id = match self.session_id(request.headers()) {
             Ok(Some(id)) => id,
-            Ok(None) => return self.signed_out(),
+            Ok(None) => return self.signed_out(request.headers()),
             Err(response) => return response,
         };
         let found = match self.runtime.waterline_session(&hash(&id), Utc::now().timestamp_millis()).await {
@@ -508,7 +542,7 @@ impl Front {
                 return storage_failure(error);
             }
         }
-        self.signed_out()
+        self.signed_out(request.headers())
     }
 
     /// `{base}/api/*`: the `/api/*` request, authenticated by the session.
@@ -532,7 +566,7 @@ impl Front {
                     StatusCode::UNAUTHORIZED,
                     client_ip.as_deref(),
                 );
-                return self.session_required();
+                return self.session_required(request.headers());
             }
             Err(response) => return response,
         };
@@ -693,29 +727,63 @@ impl Front {
         })
     }
 
-    fn cookie(&self, id: &str) -> HeaderValue {
-        let secure = if self.settings.cookie_secure { "; Secure" } else { "" };
-        HeaderValue::from_str(&format!("{}={id}; Path={}; Max-Age={}; HttpOnly; SameSite=Strict{secure}",
-            self.cookie_name(), self.settings.base_path, self.settings.session_ttl_seconds)).expect("validated cookie value")
+    /// Gives the first of `cookies` the session, or clears it, and clears
+    /// the others.
+    fn set_cookies(&self, response: &mut Response, cookies: &[&str], id: Option<&str>) {
+        for (position, name) in cookies.iter().enumerate() {
+            let (value, age) = match id {
+                Some(id) if position == 0 => (id, self.settings.session_ttl_seconds),
+                _ => ("", 0),
+            };
+            let secure = if *name == SECURE_COOKIE { "; Secure" } else { "" };
+            let cookie = format!("{name}={value}; Path={}; Max-Age={age}; HttpOnly; SameSite=Strict{secure}", self.settings.base_path);
+            response.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&cookie).expect("validated cookie value"));
+        }
     }
 
-    fn cleared_cookie(&self) -> HeaderValue {
-        let secure = if self.settings.cookie_secure { "; Secure" } else { "" };
-        HeaderValue::from_str(&format!("{}=; Path={}; Max-Age=0; HttpOnly; SameSite=Strict{secure}", self.cookie_name(), self.settings.base_path))
-            .expect("validated cookie value")
-    }
-
-    fn session_required(&self) -> Response {
+    fn session_required(&self, headers: &HeaderMap) -> Response {
         let mut response = refusal(StatusCode::UNAUTHORIZED, "session_required", "Sign in to Waterline with a Server token.");
-        response.headers_mut().insert(header::SET_COOKIE, self.cleared_cookie());
+        self.set_cookies(&mut response, self.cookies(headers), None);
         response
     }
 
-    fn signed_out(&self) -> Response {
+    fn signed_out(&self, headers: &HeaderMap) -> Response {
         let mut response = StatusCode::NO_CONTENT.into_response();
-        response.headers_mut().insert(header::SET_COOKIE, self.cleared_cookie());
+        self.set_cookies(&mut response, self.cookies(headers), None);
         response
     }
+}
+
+/// The origins the browser names for the page behind a request. `null` names
+/// none: some browsers send it because of the pages' `no-referrer` policy.
+fn page_origins(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    [PAGE_ORIGIN_HEADER, header::ORIGIN.as_str()].into_iter()
+        .flat_map(|name| headers.get_all(name))
+        .map(|value| value.to_str().unwrap_or("unreadable"))
+        .filter(|origin| *origin != "null")
+}
+
+/// Whether a request comes from a page on `http://localhost` or another
+/// loopback address. A request that names no page, such as the link to a
+/// history export, is judged by its `Host`.
+fn local_page(headers: &HeaderMap) -> bool {
+    let mut origins = page_origins(headers).peekable();
+    if origins.peek().is_some() {
+        return origins.all(on_this_machine);
+    }
+    headers.get(header::HOST).and_then(|host| host.to_str().ok())
+        .is_some_and(|host| on_this_machine(&format!("http://{host}")))
+}
+
+/// Whether an origin is plain HTTP with a loopback host. Browsers never send
+/// such a request over the network.
+fn on_this_machine(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("http://").and_then(|rest| rest.parse::<axum::http::uri::Authority>().ok()) else {
+        return false;
+    };
+    let host = authority.host();
+    !authority.as_str().contains('@') && (host.eq_ignore_ascii_case("localhost")
+        || host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback()))
 }
 
 /// A principal that may sign in: a viewer, operator or admin role, or the
@@ -909,12 +977,12 @@ mod tests {
         assert_eq!(WaterlineSettings::from_lookup(lookup(&[])), Ok(None));
         assert_eq!(WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "false"), ("DW_WATERLINE_PATH", "bad")])), Ok(None));
         let enabled = WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "true")])).unwrap().unwrap();
-        assert_eq!(enabled, WaterlineSettings { base_path: "/waterline".into(), cookie_secure: true,
+        assert_eq!(enabled, WaterlineSettings { base_path: "/waterline".into(), cookie_secure: None,
             session_ttl_seconds: 28_800, session_idle_seconds: 1_800, environment: None });
         let custom = WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "1"), ("DW_WATERLINE_PATH", "/ops/ui"),
             ("DW_WATERLINE_COOKIE_SECURE", "false"), ("DW_WATERLINE_SESSION_TTL_SECONDS", "3600"),
             ("DW_WATERLINE_SESSION_IDLE_SECONDS", "600")])).unwrap().unwrap();
-        assert_eq!(custom, WaterlineSettings { base_path: "/ops/ui".into(), cookie_secure: false,
+        assert_eq!(custom, WaterlineSettings { base_path: "/ops/ui".into(), cookie_secure: Some(false),
             session_ttl_seconds: 3_600, session_idle_seconds: 600, environment: None });
         // A short lifetime bounds the default idle timeout.
         let short = WaterlineSettings::from_lookup(lookup(&[("DW_WATERLINE_ENABLED", "true"),
@@ -974,6 +1042,32 @@ mod tests {
             assert!(base_path_setting(path).is_err(), "{path}");
         }
         assert!(base_path_setting(&format!("/{}", "a".repeat(128))).is_err());
+    }
+
+    #[test]
+    fn only_plain_http_on_a_loopback_host_is_a_page_on_this_machine() {
+        for origin in ["http://localhost", "http://LOCALHOST:8080", "http://127.0.0.1:8080", "http://127.8.0.1", "http://[::1]:8080"] {
+            assert!(on_this_machine(origin), "{origin}");
+        }
+        for origin in ["https://localhost", "localhost:8080", "http://10.0.0.5:8080", "http://localhost.example.com", "http://localhost@example.com",
+            "http://example.com@localhost", "http://localhost/path", "http://[::2]", "http://", "null"] {
+            assert!(!on_this_machine(origin), "{origin}");
+        }
+        let page = |headers: &[(&'static str, &str)]| {
+            local_page(&headers.iter().map(|(name, value)| (header::HeaderName::from_static(name), HeaderValue::from_str(value).unwrap())).collect())
+        };
+        assert!(page(&[("host", "localhost:8080")]));
+        assert!(page(&[("host", "server:8080"), ("x-dw-page-origin", "http://localhost")]), "a proxy on this machine");
+        assert!(page(&[("host", "localhost"), ("origin", "null"), ("x-dw-page-origin", "http://localhost")]));
+        for headers in [
+            &[][..],
+            &[("host", "waterline.example.com")],
+            &[("host", "localhost:8080"), ("origin", "https://waterline.example.com")],
+            &[("host", "localhost:8080"), ("x-dw-page-origin", "https://waterline.example.com")],
+            &[("host", "localhost"), ("origin", "http://localhost"), ("x-dw-page-origin", "https://waterline.example.com")],
+        ] {
+            assert!(!page(headers), "{headers:?}");
+        }
     }
 
     #[test]

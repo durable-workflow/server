@@ -35,7 +35,7 @@ function signInError(caught: unknown): string {
       return 'That namespace is not registered on this Server. Check the name, or leave it empty to use the default.';
     }
     if (caught.status === 404) return 'This Server does not offer Waterline sign-in. Check that the UI is enabled on the Server.';
-    if (caught.status === 415 || caught.status === 422) return caught.message;
+    if (caught.status === 415 || caught.status === 422 || caught.reason === 'https_required') return caught.message;
     const refusal = sessionRefusalText(caught);
     if (refusal !== null) return refusal;
   }

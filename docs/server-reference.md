@@ -180,7 +180,6 @@ sign in with `DW_AUTH_TOKEN`:
 
 ```bash
 export DW_WATERLINE_ENABLED=true
-export DW_WATERLINE_COOKIE_SECURE=false # plain HTTP, development only
 
 docker compose -f docker-compose.published.yml up -d --wait
 ```
@@ -3074,7 +3073,7 @@ describes the cookie, the session document and the API behind the UI.
 |---------|---------|---------|
 | `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` (8 hours) | A session's absolute lifetime, from 300 to 86400. |
 | `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` (30 minutes) | How long a session may go unused, from 60 up to the lifetime. |
-| `DW_WATERLINE_COOKIE_SECURE` | `true` | Mark the cookie `Secure`. Set `false` only when browsers reach Waterline over plain HTTP, such as on a development machine. |
+| `DW_WATERLINE_COOKIE_SECURE` | by address | Whether the session cookie is `Secure`, so that browsers keep it only over HTTPS. Without the setting it is, except for a page on `http://localhost`. Set `false` only when browsers reach Waterline from another machine over plain HTTP. |
 | `DW_WATERLINE_ENV_NAME`, `DW_WATERLINE_ENV_COLOR` | (unset) | An environment badge, such as a red `production`. |
 
 **Use an origin of its own.** Serve Waterline on a dedicated origin (scheme,
@@ -3153,7 +3152,7 @@ Server without a strip-prefix middleware. A rewrite such as
 `proxy_pass http://server:8080/;` (with a trailing `/`) or a strip-prefix rule
 breaks the UI: the browser would ask for `/ops/waterline/assets/...`, and the
 Server would see `/assets/...`. Keep TLS on the proxy and leave
-`DW_WATERLINE_COOKIE_SECURE` at `true`. The proxy does not need to forward
+`DW_WATERLINE_COOKIE_SECURE` unset. The proxy does not need to forward
 anything under `/api` for the UI, which calls only `{path}/session` and
 `{path}/api/*`.
 
@@ -3262,10 +3261,22 @@ a deprecation warning.
 The cookie is `__Secure-dw_waterline_session`, with `HttpOnly`,
 `SameSite=Strict`, `Path={path}` and `Secure`. Browsers accept a `__Secure-`
 cookie only when it was set over HTTPS with `Secure`, so a sibling site
-cannot plant one. Set `DW_WATERLINE_COOKIE_SECURE=false` only when browsers
-reach the Server over plain HTTP, such as on a development machine; the
-cookie is then `dw_waterline_session`, without `Secure`. A request that
-carries the session cookie more than once is refused with `400` and
+cannot plant one.
+
+On `http://localhost`, or another loopback address, the cookie is
+`dw_waterline_session`, without `Secure`, because Safari doesn't keep a
+`Secure` cookie there. The Server recognizes such a page by the
+`X-DW-Page-Origin` header, which the UI sends with every request, and by
+`Origin`; without either, by `Host`. From any other page it ignores that cookie.
+The scheme and host that a proxy reports don't matter.
+
+A sign-in from a page on plain HTTP and another host is refused with `400` and
+`reason: "https_required"`, because the browser wouldn't keep the cookie. Use
+HTTPS. `DW_WATERLINE_COOKIE_SECURE=false` allows it, and then every page gets the
+cookie without `Secure`, and others on the network can read the token and the
+session. `true` makes the cookie `Secure` on `http://localhost` too.
+
+A request that carries the session cookie more than once is refused with `400` and
 `reason: "multiple_session_cookies"`.
 Its value is 256 random bits. The database stores only the value's SHA-256
 hash in `dw_waterline_sessions`, with the role, the subject and the session's
@@ -3781,7 +3792,7 @@ replace every Server process that uses it.
 | `DW_ASYNC_RUN_SUMMARY` | `false` | MySQL, MariaDB and PostgreSQL. Set `1` or `true` to project a run's summary (`workflow_run_summaries`: liveness, wait, next task, history counts) after the transition commits instead of under the writer lock. The transition writes one `dw_run_summary_outbox` row in place of the projection, and a background projector on the maintenance connection recomputes the same row outside the lock. A projection is applied only while its outbox row is still the run's newest, so an older projection never overwrites a newer one. Run descriptions, observations, history exports, diagnostics, Waterline operator views, Prometheus metrics, the retention pass and operator repairs wait, at most 1 s, for the projections committed before they began, on any node. Direct database readers can see a summary up to about 100 ms old, while the projector gathers queued runs into one transaction; visibility lists read the runs themselves and are unaffected. The maintenance loop sweeps outbox rows left by a crash on its first tick after start and every 15 s while the setting is on. SQLite ignores it. Off by default. See [run summaries after commit](design/async-run-summary.md). |
 | `DW_WATERLINE_ENABLED` | `false` | Serve the [operator UI (Waterline)](#operator-ui-waterline), its sessions and its cookie-authenticated API under `DW_WATERLINE_PATH`. A Server built without the UI refuses to start with this on. |
 | `DW_WATERLINE_PATH` | `/waterline` | Absolute base path for Waterline, with no trailing slash, not under `/api` or `/metrics`. |
-| `DW_WATERLINE_COOKIE_SECURE` | `true` | Set `false` to drop `Secure` from the session cookie when browsers use plain HTTP. |
+| `DW_WATERLINE_COOKIE_SECURE` | by address | Whether the session cookie is `Secure`. Unset: yes, except for a page on `http://localhost`. |
 | `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` | Absolute session lifetime, from 300 to 86400 seconds. |
 | `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` | Idle timeout, from 60 seconds up to the lifetime; defaults to the lifetime when that is shorter. |
 | `DW_WATERLINE_ENV_NAME` | (unset) | Environment badge name shown by Waterline, at most 64 characters. Replaces `WATERLINE_ENV_NAME`, which is still read when this is unset. |
