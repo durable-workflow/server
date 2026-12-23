@@ -363,7 +363,7 @@ where
         // `ServerWorkflowControlPlane::withDefinitionRouting`.
         // A Waterline v1 projection has no standalone routing, and may have
         // no task queue at all.
-        let routing = if DB::optional_string(run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
+        let routing = if DB::optional_string(run, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
             Value::Null
         } else {
             self.definition_inspect(tx, run, None, Some(&started)).await?

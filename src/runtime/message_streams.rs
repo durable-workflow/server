@@ -316,7 +316,7 @@ where
 
     /// Whether the run is a read-only Waterline v1 projection.
     fn projected(run: &DB::Row) -> Result<bool> {
-        Ok(DB::optional_string(run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE))
+        Ok(DB::optional_string(run, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE))
     }
 
     /// `MessageStreamService::append`, in one transaction.
@@ -343,7 +343,7 @@ where
         };
         if Self::projected(&run)? {
             return Err(RuntimeError::Protocol { status: StatusCode::CONFLICT,
-                response: super::waterline_import::read_only_append(workflow_id, &DB::string(&run, "id")?, stream) });
+                response: super::v1_projection::read_only_append(workflow_id, &DB::string(&run, "id")?, stream) });
         }
         let row = self.locked_stream(&mut tx, workflow_id, stream).await?;
         let stream_id = DB::number(&row, "id")?;

@@ -1324,14 +1324,6 @@
       "lease_proof": "none"
     },
     {
-      "method": "POST",
-      "path": "/api/workflows/import/waterline-v1",
-      "roles": [
-        "admin"
-      ],
-      "lease_proof": "none"
-    },
-    {
       "method": "GET",
       "path": "/api/workflows/{workflow_id}",
       "roles": [

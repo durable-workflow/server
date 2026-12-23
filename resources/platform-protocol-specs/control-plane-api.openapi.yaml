@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "24"
+  version: "25"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -967,22 +967,6 @@ paths:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "202": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         "409": { $ref: "#/components/responses/ControlPlaneError" }
-        default: { $ref: "#/components/responses/ControlPlaneError" }
-  /workflows/import/waterline-v1:
-    post:
-      tags: [workflows]
-      operationId: importWaterlineV1Projection
-      description: >-
-        Records a read-only projection of a Waterline v1 execution and answers
-        its projection report: 201 when projected, 200 for a dry run or an
-        execution already projected. A projected execution refuses commands
-        with 409 v1_projection_read_only.
-      parameters:
-        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
-      requestBody: { $ref: "#/components/requestBodies/JsonObject" }
-      responses:
-        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
-        "201": { $ref: "#/components/responses/ControlPlaneEnvelope" }
         default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/signal-with-start/{signalName}:
     post:

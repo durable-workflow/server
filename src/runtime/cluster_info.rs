@@ -89,7 +89,6 @@ pub(super) fn capabilities() -> Value {
         super::workflow_streams::DIRECTIVES_CAPABILITY,
         "message_streams",
         "embedded_v2_import",
-        "waterline_v1_projection",
         super::task_attention::VISIBILITY_FILTER_CAPABILITY,
         super::task_queue_pauses::CAPABILITY,
         // Server #934: a signal or update request_id is a durable command key.
@@ -212,10 +211,10 @@ mod tests {
     fn every_published_capability_is_answered() {
         let caps = capabilities();
         for name in ["workflow_tasks", "nexus", "response_compression", "avro_value_protocol", "payload_codecs",
-            "waterline_v1_projection", "embedded_v2_import"] {
+            "embedded_v2_import"] {
             assert!(caps.get(name).is_some(), "{name}");
         }
-        assert_eq!(caps.as_object().unwrap().len(), 50);
+        assert_eq!(caps.as_object().unwrap().len(), 49);
         assert_eq!(caps[super::super::cancellation_scopes::CAPABILITY], json!(true));
         assert_eq!(caps[super::super::workflow_streams::DIRECTIVES_CAPABILITY], json!(true));
         // Server #1746: authored Nexus calls; the caller-history route also

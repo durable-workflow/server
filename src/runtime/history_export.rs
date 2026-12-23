@@ -731,7 +731,7 @@ fn projection_metadata(rows: &Rows) -> Value {
         "identity": migration["identity"],
         "task_queue_context": migration["task_queue_context"],
         "unsupported_fields": migration["unsupported_fields"].as_array().cloned().unwrap_or_default(),
-        "projection": {"schema": super::waterline_import::SCHEMA, "version": super::waterline_import::VERSION,
+        "projection": {"schema": super::v1_projection::SCHEMA, "version": super::v1_projection::VERSION,
             "read_only": true, "execution_owner": "v1", "imported_at": rows.run["imported_at"],
             "dedupe_key": rows.run["import_dedupe_key"]},
     })
@@ -800,7 +800,7 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
     bundle["payload_manifest"] = manifest(&bundle);
     // `decorateHistoryExport`: a Waterline v1 projection carries its
     // provenance, and the integrity block covers it.
-    if run["import_source"] == super::waterline_import::IMPORT_SOURCE {
+    if run["import_source"] == super::v1_projection::IMPORT_SOURCE {
         bundle["migration_projection"] = projection_metadata(rows);
     }
     if let Some(turns) = &rows.workflow_turns {

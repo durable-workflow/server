@@ -1698,7 +1698,7 @@ where
         // `formatRun` for a Waterline v1 projection: no control-plane
         // description, every action off, the stored codec and progress time,
         // and the projection's metadata.
-        if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
+        if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
             let metadata = Self::projection_metadata_in(&mut **tx, &DB::string(&row, "id")?, DB::optional_instant(&row, "imported_at")?,
                 DB::optional_string(&row, "import_dedupe_key")?).await?;
             let failure = if stale_after.is_some() && described["status"] == "failed" {
@@ -1791,7 +1791,7 @@ where
             body["details_state"] = json!("pruned");
         }
         // `LegacyV1Projection::metadataForRun` on a projected run.
-        if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
+        if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
             body["migration_projection"] = self.projection_metadata(run_id, DB::optional_instant(&run, "imported_at")?,
                 DB::optional_string(&run, "import_dedupe_key")?).await?;
         }

@@ -84,7 +84,6 @@ pub fn router(runtime: Runtime) -> Router {
         .route("/api/workflow-version-usage", get(version_usage))
         .route("/api/bridge-adapters/webhook/{adapter}", post(bridge_webhook))
         .route("/api/workflows/import/embedded-v2", post(import_embedded_v2))
-        .route("/api/workflows/import/waterline-v1", post(import_waterline_v1))
         .route("/api/activities", get(list_activities).post(start_activity))
         .route("/api/activities/{activity_id}", get(show_activity))
         .route(
@@ -446,7 +445,7 @@ pub fn router(runtime: Runtime) -> Router {
     let api = app
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
-        .layer(middleware::from_fn(super::waterline_import::read_only_guard))
+        .layer(middleware::from_fn(super::v1_projection::read_only_guard))
         .layer(middleware::from_fn(empty_list_body))
         // `payload_limits` reads and bounds every body first.
         .layer(DefaultBodyLimit::disable())
@@ -1566,15 +1565,6 @@ async fn import_workflow_history(
         .map(|query| form_urlencoded::parse(query.as_bytes()).into_owned().collect())
         .unwrap_or_default();
     let (status, answer) = runtime.import_history(body, &query, revision).await?;
-    Ok((status, Json(answer)))
-}
-
-/// `POST /api/workflows/import/waterline-v1`.
-async fn import_waterline_v1(
-    Extension(runtime): Extension<Runtime>,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<Value>)> {
-    let (status, answer) = runtime.import_waterline_v1(&body).await?;
     Ok((status, Json(answer)))
 }
 
@@ -4299,22 +4289,6 @@ fn catalog_admin_route(path: &str) -> bool {
         && matches!(
             segments.as_slice(),
             [_] | [_, "services"] | [_, "services", _] | [_, "services", _, "operations"] | [_, "services", _, "operations", _]
-        )
-}
-
-/// PHP's operator routes for an operation's calls: execute, and a call's
-/// show and cancel.
-fn catalog_call_route(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/api/service-endpoints/") else {
-        return false;
-    };
-    let segments: Vec<&str> = rest.split('/').collect();
-    segments.iter().all(|segment| !segment.is_empty())
-        && matches!(
-            segments.as_slice(),
-            [_, "services", _, "operations", _, "execute"]
-                | [_, "services", _, "operations", _, "service-calls", _]
-                | [_, "services", _, "operations", _, "service-calls", _, "cancel"]
         )
 }
 

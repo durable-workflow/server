@@ -22,6 +22,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "execution/v1_projection.rs"]
+mod v1_projection;
 #[path = "execution/yaml_subset.rs"]
 mod yaml_subset;
 #[path = "execution/published_schemas.rs"]
@@ -380,8 +382,6 @@ mod pending_limits;
 mod describe_actions;
 #[path = "execution/run_deadlines.rs"]
 mod run_deadlines;
-#[path = "execution/waterline_projection_guards.rs"]
-mod waterline_projection_guards;
 #[path = "execution/workflow_stream_bounds.rs"]
 mod workflow_stream_bounds;
 #[path = "execution/workflow_stream_directives.rs"]

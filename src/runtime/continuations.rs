@@ -382,7 +382,7 @@ where
             }
             entry.as_object_mut().expect("run entry").extend(super::workflow_import::provenance::<DB>(&row)?);
             // `formatRunListEntry` leaves a Waterline v1 projection's memo out.
-            if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
+            if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
                 entry.as_object_mut().expect("run entry").remove("memo");
             }
             runs.push(entry);

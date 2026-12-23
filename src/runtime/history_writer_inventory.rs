@@ -70,12 +70,6 @@ const WRITES: &[Write] = &[
             `last_history_sequence` to at least the largest imported sequence. No worker has cached the run.",
     },
     Write {
-        file: "runtime/waterline_import.rs",
-        statement: "INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,recorded_at,recorded_at_utc,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-        keeps_invariant: "Inserts sequences 1..n of a run the import creates, with `last_history_sequence` n. \
-            No worker has cached the run.",
-    },
-    Write {
         file: "runtime/retention.rs",
         statement: "DELETE FROM workflow_history_events WHERE workflow_run_id=$1",
         keeps_invariant: "Deletes a run's whole history only after checking, in the same transaction, that the \

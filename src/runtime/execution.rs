@@ -1696,7 +1696,7 @@ impl Runtime {
         if let Some(run_id) = self.projected_current_run(workflow_id).await? {
             return Err(super::RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
-                response: super::waterline_import::read_only_append(workflow_id, &run_id, stream),
+                response: super::v1_projection::read_only_append(workflow_id, &run_id, stream),
             });
         }
         let body = super::laravel_rules::normalize(&body);
@@ -3426,10 +3426,8 @@ impl Runtime {
     delegate!(import_instance_namespace(instance_id: &str) -> Result<Option<String>>);
     delegate!(import_target_preflight(target: &super::workflow_import::Target) -> std::result::Result<Option<super::workflow_import::TargetRefusal>, String>);
     delegate!(import_write(plan: &super::workflow_import::Plan) -> std::result::Result<super::workflow_import::Rows, super::workflow_import::ImportFailure>);
-    delegate!(waterline_existing(workflow_id: &str, run_id: &str) -> Result<super::waterline_import::Existing>);
     delegate!(projected_current_run(workflow_id: &str) -> Result<Option<String>>);
     delegate!(projected_run(workflow_id: &str, run_id: &str) -> Result<Option<String>>);
-    delegate!(waterline_write(projection: &super::waterline_import::Normalized, imported_at: chrono::DateTime<chrono::Utc>) -> std::result::Result<(), bool>);
     /// The namespace this runtime's store serves.
     pub(crate) fn namespace_name(&self) -> String {
         match &*self.storage {
