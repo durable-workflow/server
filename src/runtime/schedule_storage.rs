@@ -190,7 +190,6 @@ where
             } else {
                 action = changed;
             }
-            action = schedules::normalize_action_timeouts(&action);
         }
         let stored_policy = DB::string(&row, "overlap_policy")?;
         let policy = changes.overlap_policy.unwrap_or_else(|| stored_policy.clone());
@@ -394,8 +393,7 @@ where
         let fires = DB::number(row, "fires_count")?;
         let failures = DB::number(row, "failures_count")?;
         let skipped = last_skip::<DB>(row)?;
-        let action = DB::optional_document_row(row, "action")?
-            .map(|action| schedules::normalize_action_timeouts(&action));
+        let action = DB::optional_document_row(row, "action")?;
         Ok(json!({
             "schedule_id":DB::string(row,"schedule_id")?,
             "dispatch_summary":super::schedule_dispatch_summary::Summary::wire(DB::optional_string(row,"dispatch_summary").ok().flatten()),

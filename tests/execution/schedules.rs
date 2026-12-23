@@ -526,7 +526,7 @@ async fn schedules_list_update_and_backfill_as_published_php() {
     // Updates merge the action and record PHP's changed fields.
     let updated = request(&app, "PUT", "/api/schedules/alpha",
         json!({"spec":{"cron_expressions":["0 4 * * *"],"timezone":"America/New_York"},
-            "action":{"task_queue":"q-z","workflow_execution_timeout":60},"memo":{"k":"v"},"max_runs":5})).await;
+            "action":{"task_queue":"q-z","execution_timeout_seconds":60},"memo":{"k":"v"},"max_runs":5})).await;
     assert_eq!(updated, (StatusCode::OK, json!({"schedule_id":"alpha","outcome":"updated"})));
     let alpha = request(&app, "GET", "/api/schedules/alpha", Value::Null).await.1;
     assert_eq!((alpha["action"]["workflow_type"].clone(), alpha["action"]["task_queue"].clone()), (json!("echo"), json!("q-z")));

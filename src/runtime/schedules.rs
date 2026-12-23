@@ -34,8 +34,6 @@ const STORE_RULES: &Rules = &[
     ("action.input", &[Rule::Nullable, Rule::Array]),
     ("action.execution_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("action.run_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_execution_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_run_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("overlap_policy", &[Rule::Nullable, Rule::String, Rule::In(OVERLAP_POLICIES)]),
     ("jitter_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(3600)]),
     ("max_runs", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
@@ -63,8 +61,6 @@ const UPDATE_RULES: &Rules = &[
     ("action.input", &[Rule::Nullable, Rule::Array]),
     ("action.execution_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("action.run_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_execution_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("action.workflow_run_timeout", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("overlap_policy", &[Rule::Nullable, Rule::String, Rule::In(OVERLAP_POLICIES)]),
     ("jitter_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(3600)]),
     ("max_runs", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
@@ -150,27 +146,6 @@ fn empty(value: &Value) -> bool {
         Value::Object(fields) => fields.is_empty(),
         _ => false,
     }
-}
-
-/// `WorkflowSchedule::normalizeActionTimeouts`.
-pub(crate) fn normalize_action_timeouts(action: &Value) -> Value {
-    let mut action = action.clone();
-    let Some(fields) = action.as_object_mut() else {
-        return action;
-    };
-    for (canonical, alias) in [
-        ("execution_timeout_seconds", "workflow_execution_timeout"),
-        ("run_timeout_seconds", "workflow_run_timeout"),
-    ] {
-        if fields.get(canonical).is_none_or(Value::is_null)
-            && let Some(value) = fields.get(alias).filter(|value| !value.is_null())
-        {
-            let value = json!(integer(value).unwrap_or(0));
-            fields.insert(canonical.to_owned(), value);
-        }
-        fields.remove(alias);
-    }
-    action
 }
 
 /// The byte length of PHP's default `json_encode`, which escapes `/` and
@@ -272,7 +247,7 @@ pub(crate) fn definition(body: &Value) -> Result<Definition> {
     validate(&body, STORE_RULES)?;
     let validated = validated(&body, STORE_RULES);
     memo_size(&validated["memo"])?;
-    let action = normalize_action_timeouts(&validated["action"]);
+    let action = validated["action"].clone();
     if action
         .get("input")
         .is_some_and(|input| !input.is_null())
@@ -356,7 +331,7 @@ mod tests {
     #[test]
     fn creation_follows_php_validation_and_normalization() {
         let created = definition(&json!({"schedule_id":" nightly ","spec":{"cron_expressions":["0 3 * * *"],"timezone":"Europe/Budapest"},
-            "action":{"workflow_type":"echo","workflow_execution_timeout":"90","workflow_run_timeout":30},
+            "action":{"workflow_type":"echo","execution_timeout_seconds":90,"run_timeout_seconds":30},
             "overlap_policy":"buffer_one","jitter_seconds":"5","max_runs":3,"memo":{},"paused":"1","note":"  "}))
         .unwrap();
         assert_eq!(created.schedule_id.as_deref(), Some("nightly"));

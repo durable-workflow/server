@@ -8,7 +8,6 @@ use super::schedule_storage::{
 use super::{
     Result, Runtime, RuntimeError,
     backend::Backend,
-    schedules,
     store::Store,
 };
 use axum::{
@@ -1018,7 +1017,7 @@ where
             "status":status,"paused":status=="paused","next_fire":time("next_fire_at")?,"last_fire":time("last_fired_at")?,
             "overlap_policy":DB::string(row,"overlap_policy")?,"note":DB::optional_string(row,"note")?,
             "namespace":DB::optional_string(row,"namespace")?,"spec":DB::optional_document_row(row,"spec")?,
-            "action":action.map(|action| schedules::normalize_action_timeouts(&action)),
+            "action":action,
             "next_fire_at":time("next_fire_at")?,"last_fired_at":time("last_fired_at")?,
             "search_attributes":DB::optional_document_row(row,"search_attributes")?,
             "created_at":time("created_at")?,"updated_at":time("updated_at")?,
