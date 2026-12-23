@@ -377,10 +377,11 @@ async fn wire_answers() -> Vec<(String, Vec<u8>)> {
 fn masked(bytes: &[u8]) -> String {
     let mut text = std::str::from_utf8(bytes).unwrap().to_owned();
     for (pattern, mask) in [
+        // First, because 26 digits in a row in a token look like an ID.
+        (r#""registration_token":"[0-9a-f]{32}""#, r#""registration_token":"<token>""#),
         ("[0-9A-HJKMNP-TV-Z]{26}", "<id>"),
         (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z", "<time>"),
         (r#""ready_age_ms":\d+"#, r#""ready_age_ms":<age>"#),
-        (r#""registration_token":"[0-9a-f]{32}""#, r#""registration_token":"<token>""#),
         (r#""retention":\{[^}]*\}"#, r#""retention":<retention>"#),
         // The stored history's size counts stored clock readings, which can
         // take more or fewer digits from run to run.
