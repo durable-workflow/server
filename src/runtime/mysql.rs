@@ -378,6 +378,8 @@ WHERE id IN (
     ) blocked WHERE place=1
 )";
 
+const BLOCKED_SINCE: &str = "`blocked_since`";
+
 /// The indexes that no query needs (Server #2118), by table. Each change of a
 /// summary or a task had to write them.
 const UNUSED_INDEXES: [(&str, &[&str]); 2] = [
@@ -413,15 +415,15 @@ fn changes() -> Vec<(String, &'static [u16])> {
         }
     }
     statements.push((format!("DROP TABLE IF EXISTS {CHILD_SUMMARY_TABLE}"), &[]));
-    // One statement for each table, so an interruption leaves it as it was or
-    // as it has to be.
+    // An interruption leaves each statement's table as it was or as it has to
+    // be after it.
     for (table, indexes) in UNUSED_INDEXES {
-        let mut parts: Vec<String> = indexes.iter().map(|index| format!("DROP INDEX {index}")).collect();
-        if table == "workflow_tasks" {
-            parts.push("ADD COLUMN blocked_since datetime(6) DEFAULT NULL".into());
-        }
-        statements.push((format!("ALTER TABLE {table} {}", parts.join(",")), &[1060, 1091]));
+        let parts: Vec<String> = indexes.iter().map(|index| format!("DROP INDEX {index}")).collect();
+        statements.push((format!("ALTER TABLE {table} {}", parts.join(",")), &[1091]));
     }
+    // On its own, because MySQL and MariaDB then change only the table's
+    // description. Together with the indexes, they copy the whole table.
+    statements.push((format!("ALTER TABLE workflow_tasks ADD COLUMN {BLOCKED_SINCE} datetime(6) DEFAULT NULL"), &[1060]));
     statements
 }
 
@@ -452,8 +454,12 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
         expected.remove(CHILD_SUMMARY_TABLE);
         let changed = flavor.expected();
         for (table, _) in UNUSED_INDEXES {
-            if actual.get(table) == changed.get(table) {
-                expected.extend(changed.get_key_value(table).map(|(name, ddl)| (name.clone(), ddl.clone())));
+            // The column comes after the indexes, so it can still be missing.
+            let without_column = |ddl: &String| ddl.lines().filter(|line| !line.contains(BLOCKED_SINCE)).collect::<Vec<_>>().join("\n");
+            if let (Some(found), Some(new)) = (actual.get(table), changed.get(table))
+                && (found == new || *found == without_column(new))
+            {
+                expected.insert(table.to_owned(), found.clone());
             }
         }
     }
@@ -1913,9 +1919,9 @@ mod tests {
     async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
         let last = changes().len();
         // Before the first statement, among the triggers, before and after the
-        // removed table, between the two changed ones, and after both.
+        // removed table, and after each change of a table.
         // `last + 1` also removes the view.
-        for stop in [0, 1, 27, 28, last - 3, last - 2, last - 1, last, last + 1] {
+        for stop in [0, 1, 27, 28, last - 4, last - 3, last - 2, last - 1, last, last + 1] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_required");
