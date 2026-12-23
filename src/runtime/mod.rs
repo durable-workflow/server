@@ -135,6 +135,7 @@ mod archive;
 mod auth_guard;
 pub mod backup_hold;
 mod command_payloads;
+mod condition_inputs;
 mod condition_resolution_clock;
 mod completion_rules;
 mod constant_time;

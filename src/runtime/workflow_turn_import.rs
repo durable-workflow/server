@@ -279,7 +279,7 @@ impl Projection {
                 _ => return Err(bad_input()),
             };
             if (input.history_sequence <= turn.history_start_sequence) != earlier
-                || kind == "TimerFired" && super::wait_timeouts::uses_condition_input_order(&event["payload"])
+                || kind == "TimerFired" && super::condition_inputs::uses_condition_input_order(&event["payload"])
                 || matches!(kind, "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ChildRunCancelled")
                     && grouped(event) && !anchors.remove(&input.history_sequence)
             {

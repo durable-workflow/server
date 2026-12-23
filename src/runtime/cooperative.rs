@@ -16,6 +16,9 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 pub(super) const CLAIM_KEY: &str = "_server_workflow_claim";
+/// Server #1811: the history an update task was delivered, as the run's last
+/// history sequence when the task was leased. Kept in the task's claim.
+pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequence";
 /// Open runs whose cooperative cleanup deadline passed, earliest first. The
 /// planner can seek `dw_workflow_runs_status_deadline` by status and
 /// deadline (server#1256), so runs cancelled long ago are not read.

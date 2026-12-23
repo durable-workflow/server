@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The selection resolutions other writers recorded after a claim's history
+/// cut: a child or child group wins without a workflow task.
+const SELECTION_AFTER_CUT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type='SelectionResolved' ORDER BY sequence";
+
 const FIELDS: [&str; 11] = [
     "parallel_group_id",
     "parallel_group_kind",
@@ -619,7 +623,7 @@ where
         let waits = Self::waits(tx, run_id).await?;
         Ok(waits.conditions.iter().filter(|wait| wait.is_open())
             .filter_map(|wait| waits.condition_opening(&wait.id))
-            .any(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload)
+            .any(|opening| super::condition_inputs::uses_condition_input_order(&opening.payload)
                 && selection(&opening.payload).is_some_and(|entry| entry["parallel_group_id"] == group_id)))
     }
 
@@ -715,6 +719,22 @@ where
             }
         }
         Self::create_task(tx, run_id, queue, "workflow", payload).await.map(Some)
+    }
+
+    /// The first selection resolution recorded after the history a task was
+    /// delivered, by any writer but the task itself. A claim from before the
+    /// cut was recorded finds none.
+    pub(super) async fn selection_after_claim(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        payload: &Value,
+        task_id: &str,
+    ) -> Result<Option<i64>> {
+        let Some(cut) = payload[super::cooperative::CLAIM_KEY][super::cooperative::CLAIM_HISTORY_CUT].as_i64() else {
+            return Ok(None);
+        };
+        let resolved = Self::query(SELECTION_AFTER_CUT_SQL).bind(run_id).bind(cut).bind(task_id).fetch_optional(&mut **tx).await?;
+        resolved.map(|row| DB::number(&row, "sequence")).transpose()
     }
 
     /// `groupCompletedSuccessfully` for each all-of group on a member's path:

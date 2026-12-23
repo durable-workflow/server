@@ -153,7 +153,7 @@ store_methods! {
         }
         let waits = Self::waits(tx, &run_id).await?;
         if condition.and_then(|id| waits.condition_opening(id))
-            .is_some_and(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload))
+            .is_some_and(|opening| super::condition_inputs::uses_condition_input_order(&opening.payload))
         {
             return Ok(None);
         }

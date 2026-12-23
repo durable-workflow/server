@@ -3210,7 +3210,7 @@ where
             for condition in awakened.into_iter().filter(|_| !told) {
                 let condition_opening = waits.condition_opening(&condition.id);
                 if condition_opening.is_some_and(|opening| {
-                    super::wait_timeouts::uses_condition_input_order(&opening.payload)
+                    super::condition_inputs::uses_condition_input_order(&opening.payload)
                 }) {
                     // The signal's application is input evidence. For a
                     // marked condition it does not settle the predicate.
@@ -4148,7 +4148,7 @@ where
         if !Self::condition_history_supported(
             &mut *connection,
             run_id,
-            supports(super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD),
+            supports(super::condition_inputs::CONDITION_INPUT_ORDER_FIELD),
             supports(super::condition_resolution_clock::CLOCK),
         ).await? {
             return Ok(false);
@@ -4903,7 +4903,7 @@ where
             // that resolved meanwhile, the others' for a selection that
             // another member won meanwhile (Server #1875).
             if kind == "workflow" {
-                task_payload[super::cooperative::CLAIM_KEY][super::updates::CLAIM_HISTORY_CUT] =
+                task_payload[super::cooperative::CLAIM_KEY][super::cooperative::CLAIM_HISTORY_CUT] =
                     json!(DB::number(&run, "last_history_sequence")?);
             }
             // Server #2033: the registration this attempt belongs to. Its token
@@ -4946,7 +4946,7 @@ where
             let count = if delivery.is_some() { attempt - 1 } else { attempt };
             let allow_ordered_condition_open = kind == "workflow"
                 && self.ordered_condition_wait_authoring
-                && super::wait_timeouts::supports_condition_input_order(
+                && super::condition_inputs::supports_condition_input_order(
                     &task_payload[super::cooperative::CLAIM_KEY]["capabilities"],
                 );
             if allow_ordered_condition_open {
@@ -5178,7 +5178,7 @@ where
                     // expected to hit its cache gets only the events after the
                     // boundary it reported with its previous completion of the run.
                     let capabilities = DB::optional_document_row(&worker, "capabilities")?;
-                    if capabilities.as_ref().is_some_and(super::wait_timeouts::supports_condition_input_order)
+                    if capabilities.as_ref().is_some_and(super::condition_inputs::supports_condition_input_order)
                         && Self::query(DB::ORDERED_CONDITION_HISTORY).bind(&run_id).fetch_optional(&mut **tx).await?.is_some()
                     {
                         claim[super::wait_timeouts::PENDING_CONDITION_INPUT] = json!(
@@ -5295,7 +5295,7 @@ where
         } else {
             let ordered_open = || waits.conditions.iter().rev().find(|wait| {
                 wait.is_open() && waits.condition_opening(&wait.id)
-                    .is_some_and(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload))
+                    .is_some_and(|opening| super::condition_inputs::uses_condition_input_order(&opening.payload))
             });
             if task["resume_source_kind"] == "workflow_signal" {
                 waits.latest_open_condition().or_else(ordered_open)
@@ -6092,7 +6092,7 @@ where
                             "timeout_seconds",
                             "deadline_policy",
                             "condition_wait_timeout_budget_seconds",
-                            super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD,
+                            super::condition_inputs::CONDITION_INPUT_ORDER_FIELD,
                             super::condition_resolution_clock::POLICY,
                         ],
                     )?;
@@ -6741,11 +6741,11 @@ where
         created: &mut Vec<String>,
     ) -> Result<()> {
         let Apply { run, task, task_id, run_id, attempt, limits, external, local, exceptions, start_turn, codec, grouped_condition_repeats, worker } = *apply;
-        let ordered_open = super::wait_timeouts::uses_condition_input_order(command);
+        let ordered_open = super::condition_inputs::uses_condition_input_order(command);
         if ordered_open {
             let payload = DB::document_row(task, "payload")?;
             let claim = &payload[super::cooperative::CLAIM_KEY];
-            if !super::wait_timeouts::supports_condition_input_order(&claim["capabilities"]) {
+            if !super::condition_inputs::supports_condition_input_order(&claim["capabilities"]) {
                 return Err(refuse(StatusCode::CONFLICT, "condition_wait_input_order_not_supported"));
             }
             if claim[super::wait_timeouts::CONDITION_INPUT_AUTHORING] != true {
@@ -7610,7 +7610,7 @@ where
             .bind(&task_id)
             .execute(&mut **tx)
             .await?;
-        let evaluates_receipt_prefix = super::wait_timeouts::uses_condition_input_order(&payload);
+        let evaluates_receipt_prefix = super::condition_inputs::uses_condition_input_order(&payload);
         Self::append(
             tx,
             &run_id,
@@ -9431,7 +9431,7 @@ fn capabilities_template() -> Value {
     // Server #1808: the two-member selection pairs, beyond activity/timer.
     value["selection_member_pairs"] = super::selections::capability();
     value[super::activity_deliveries::CAPABILITY] = super::activity_deliveries::capability();
-    value[super::wait_timeouts::CONDITION_INPUT_ORDER_FIELD] = json!(super::wait_timeouts::DURABLE_RECEIPT_ORDER);
+    value[super::condition_inputs::CONDITION_INPUT_ORDER_FIELD] = json!(super::condition_inputs::DURABLE_RECEIPT_ORDER);
     value[super::wait_timeouts::UPDATE_CONDITION_SETTLEMENT] = json!(true);
     value[super::wait_timeouts::ANY_CONDITION_SETTLEMENT] = json!(true);
     value["supported_workflow_task_commands"]

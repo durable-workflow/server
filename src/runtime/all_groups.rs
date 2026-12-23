@@ -488,7 +488,7 @@ impl AllHistory {
         }
         let condition_timer = event.starts_with("Timer") && payload["timer_kind"] == "condition_timeout";
         if condition_timer
-            && (event != "TimerFired" || super::wait_timeouts::uses_condition_input_order(payload))
+            && (event != "TimerFired" || super::condition_inputs::uses_condition_input_order(payload))
         {
             return true;
         }

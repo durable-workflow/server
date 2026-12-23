@@ -2,6 +2,7 @@
 use super::{
     Result,
     backend::Backend,
+    condition_inputs::{CONDITION_INPUT_ORDER_FIELD, supports_condition_input_order, uses_condition_input_order},
     refuse,
     store::{Store, id, now},
     transaction::Transaction,
@@ -13,9 +14,7 @@ use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::BTreeSet;
 
-pub(super) const CONDITION_INPUT_ORDER_FIELD: &str = "condition_wait_input_order";
 pub(super) const CONDITION_INPUT_AUTHORING: &str = "condition_wait_input_order_authoring";
-pub(super) const DURABLE_RECEIPT_ORDER: &str = "durable_receipt_order";
 pub(super) const RESOLVE_CONDITION_WAIT: &str = "resolve_condition_wait";
 pub(super) const UPDATE_CONDITION_SETTLEMENT: &str = "condition_wait_update_settlement";
 /// The Server accepts `resolve_condition_wait` for every open condition wait,
@@ -48,14 +47,6 @@ impl<'a> ConditionDecision<'a> {
         }
         Ok(Self { wait_id, satisfied, receipt, competing_resolution_event_id })
     }
-}
-
-pub(super) fn uses_condition_input_order(payload: &Value) -> bool {
-    payload[CONDITION_INPUT_ORDER_FIELD] == DURABLE_RECEIPT_ORDER
-}
-
-pub(super) fn supports_condition_input_order(capabilities: &Value) -> bool {
-    capabilities.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == CONDITION_INPUT_ORDER_FIELD))
 }
 
 pub(super) fn validate_condition_input_order(command: &Value) -> Result<()> {
@@ -391,9 +382,9 @@ where
             return Ok(());
         }
         let payload = DB::document_row(task, "payload")?;
-        let Some(cut) = payload[super::cooperative::CLAIM_KEY][super::updates::CLAIM_HISTORY_CUT].as_i64() else { return Ok(()) };
+        let Some(cut) = payload[super::cooperative::CLAIM_KEY][super::cooperative::CLAIM_HISTORY_CUT].as_i64() else { return Ok(()) };
         let mut closed_meanwhile = false;
-        for event in Self::query(super::updates::RESOLUTION_AFTER_CUT_SQL).bind(run_id).bind(cut).bind(DB::string(task, "id")?)
+        for event in Self::query(super::step_outcomes::RESOLUTION_AFTER_CUT_SQL).bind(run_id).bind(cut).bind(DB::string(task, "id")?)
             .fetch_all(&mut **tx).await?
         {
             closed_meanwhile |= super::activity_metadata::path(&DB::document_row(&event, "payload")?).iter()

@@ -1247,7 +1247,7 @@ where
                 "workflow_turn_timer_outcome_mismatch",
             ));
         };
-        if super::wait_timeouts::uses_condition_input_order(&DB::document_row(event, "payload")?) {
+        if super::condition_inputs::uses_condition_input_order(&DB::document_row(event, "payload")?) {
             return Ok(None);
         }
         Ok(Some(ResumeOutcome {

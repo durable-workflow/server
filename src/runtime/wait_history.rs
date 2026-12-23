@@ -512,7 +512,7 @@ impl Waits {
         self.conditions.iter().any(|wait| {
             wait.is_open() && wait.fired_at.is_none_or(|fire| receipt < fire)
                 && self.condition_opening(&wait.id).is_some_and(|opening| {
-                    super::wait_timeouts::uses_condition_input_order(&opening.payload)
+                    super::condition_inputs::uses_condition_input_order(&opening.payload)
                 })
         })
     }
@@ -565,7 +565,7 @@ impl Waits {
             condition: self.conditions.iter().any(|wait| {
                 let opening = self.condition_opening(&wait.id);
                 wait.advanceable() && (condition == Some(wait.id.as_str()) || selected(opening))
-                    && !opening.is_some_and(|opening| super::wait_timeouts::uses_condition_input_order(&opening.payload))
+                    && !opening.is_some_and(|opening| super::condition_inputs::uses_condition_input_order(&opening.payload))
             }),
             signals: self.signals.iter().filter(|wait| {
                 matches!(wait.status, SignalStatus::Open | SignalStatus::Received)

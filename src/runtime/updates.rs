@@ -36,25 +36,14 @@ pub(super) fn protected_update_arguments(arguments: &str) -> bool {
 
 const PROTECTED_UPDATE_FAILURE_TYPES: [&str; 1] = ["update_argument_decode_failed"];
 
-/// Server #1811: the history an update task was delivered, as the run's last
-/// history sequence when the task was leased. Kept in the task's claim.
-pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequence";
 /// Server #1811: an update completion refused because a wait resolved after
 /// the history its task was delivered, as `update_queued_behind_signal` is
 /// refused for an earlier signal.
 pub(super) const QUEUED_BEHIND_WAKE: &str = "update_queued_behind_wake";
-/// The wait resolutions other writers recorded after a claim's history cut.
-/// The event types are `CooperativeCancellationDelivery::RESOLUTION_TYPES`.
-pub(super) const RESOLUTION_AFTER_CUT_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type IN ('ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','TimerFired','TimerCancelled','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalApplied','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
-
 /// Server #1875: a signal task's completion refused because a selection
 /// resolved after the history the task was delivered. Its worker applied
 /// the signal to a member of a selection another member had already won.
 pub(super) const SIGNAL_BEHIND_SELECTION: &str = "signal_queued_behind_selection";
-/// The selection resolutions other writers recorded after a claim's history
-/// cut: a child or child group wins without a workflow task.
-const SELECTION_AFTER_CUT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND (workflow_task_id IS NULL OR workflow_task_id<>$3) AND event_type='SelectionResolved' ORDER BY sequence";
-
 /// The task runs an update's handler and doesn't advance the workflow.
 pub(super) fn carries_update(payload: &Value) -> bool {
     payload["resume_source_kind"] == "workflow_update"
@@ -1660,13 +1649,13 @@ where
         task: &DB::Row,
     ) -> Result<Option<i64>> {
         let payload = DB::document_row(task, "payload")?;
-        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
+        let Some(cut) = payload[super::cooperative::CLAIM_KEY][super::cooperative::CLAIM_HISTORY_CUT].as_i64() else {
             return Ok(None);
         };
         if !carries_update(&payload) {
             return Ok(None);
         }
-        let events = Self::query(RESOLUTION_AFTER_CUT_SQL)
+        let events = Self::query(super::step_outcomes::RESOLUTION_AFTER_CUT_SQL)
             .bind(run_id)
             .bind(cut)
             .bind(DB::string(task, "id")?)
@@ -1676,7 +1665,7 @@ where
             // A receipt-ordered condition's timer fire leaves its wait open
             // until a workflow task decides the outcome.
             if DB::string(event, "event_type")? == "TimerFired"
-                && super::wait_timeouts::uses_condition_input_order(&DB::document_row(event, "payload")?)
+                && super::condition_inputs::uses_condition_input_order(&DB::document_row(event, "payload")?)
             {
                 continue;
             }
@@ -1716,22 +1705,6 @@ where
         Self::selection_after_claim(tx, run_id, &payload, &DB::string(task, "id")?).await
     }
 
-    /// The first selection resolution recorded after the history a task was
-    /// delivered, by any writer but the task itself. A claim from before the
-    /// cut was recorded finds none.
-    pub(super) async fn selection_after_claim(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        payload: &Value,
-        task_id: &str,
-    ) -> Result<Option<i64>> {
-        let Some(cut) = payload[super::cooperative::CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64() else {
-            return Ok(None);
-        };
-        let resolved = Self::query(SELECTION_AFTER_CUT_SQL).bind(run_id).bind(cut).bind(task_id).fetch_optional(&mut **tx).await?;
-        resolved.map(|row| DB::number(&row, "sequence")).transpose()
-    }
-
     /// Server #1811: whether an update task waits behind another workflow
     /// task of its run. That is a task holding a lease, which may record a
     /// wait's resolution, or a ready task that resumes a resolution already
@@ -1762,7 +1735,7 @@ where
                 DB::optional_instant(task, "lease_expires_at")?.is_some()
             } else {
                 payload["resume_source_kind"] != "workflow_signal"
-                    && !super::wait_timeouts::uses_condition_input_order(&payload)
+                    && !super::condition_inputs::uses_condition_input_order(&payload)
             };
             if waits {
                 return Ok(true);
