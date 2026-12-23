@@ -5,6 +5,7 @@ use super::{
     active_summary::{ActiveSummary, SummaryWait},
     backend::Backend,
     history_budget,
+    mysql::checkpoint_catalog,
     selections::{ChildSelectionAwait, child_status_failed, is_selection},
     store::Store,
     transaction::{ChildSummaryChange, Transaction},
@@ -350,7 +351,12 @@ where
         }
         let raw = DB::string(event, "payload_json")?;
         let payload: Value = serde_json::from_str(&raw)?;
-        if payload["parallel_group_id"] != DB::string(&previous, "group_id")? {
+        let recorded = DB::string(&previous, "group_id")?;
+        let current = match payload["parallel_group_id"].as_str() {
+            Some(group) => Self::checkpoint_key(tx, group).await?,
+            None => None,
+        };
+        if current.is_none_or(|current| current != recorded) {
             return Ok(false);
         }
         let Some(mut child) = ExpectedChild::identity(&payload) else { return Ok(false); };
@@ -420,12 +426,38 @@ where
         Ok(true)
     }
 
+    /// What a checkpoint records for its group. On MySQL and MariaDB the
+    /// triggers that watch the checkpoint are part of it, because a database
+    /// may lack them for a while (Server #2105). `None` without all of them:
+    /// then nothing vouches for a cached summary.
+    async fn checkpoint_key(tx: &mut Transaction<'_, DB>, group_id: &str) -> Result<Option<String>> {
+        if DB::NAME != "MySQL" {
+            return Ok(Some(group_id.to_owned()));
+        }
+        let installed = Self::query(checkpoint_catalog::EPOCH_SQL).fetch_all(&mut **tx).await?.iter()
+            .map(|row| Ok(checkpoint_catalog::Installed {
+                name: DB::string(row, "name")?,
+                watched: DB::string(row, "watched")?,
+                event: DB::string(row, "event")?,
+                timing: DB::string(row, "timing")?,
+                orientation: DB::string(row, "orientation")?,
+                position: DB::number(row, "position")?,
+                body: DB::string(row, "body")?,
+                created: DB::optional_string(row, "created")?,
+                age: DB::number(row, "age")?,
+            }))
+            .collect::<Result<Vec<_>>>()?;
+        // The column holds 128 characters.
+        Ok(checkpoint_catalog::epoch(installed).map(|epoch| format!("{group_id}@{epoch}")).filter(|key| key.chars().count() <= 128))
+    }
+
     pub(super) async fn verify_child_summary_checkpoint(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         group_id: &str,
         sequence: i64,
     ) -> Result<()> {
+        let Some(key) = Self::checkpoint_key(tx, group_id).await? else { return Ok(()) };
         let sql = if DB::NAME == "MySQL" {
             "INSERT INTO dw_child_summary_checkpoints(run_id,generation,verified_generation,history_sequence,group_id)
              VALUES($1,0,0,$2,$3) ON DUPLICATE KEY UPDATE
@@ -438,7 +470,7 @@ where
              history_sequence=excluded.history_sequence,group_id=excluded.group_id"
         };
         Self::query(sql)
-        .bind(run_id).bind(sequence).bind(group_id).execute(&mut **tx).await?;
+        .bind(run_id).bind(sequence).bind(&key).execute(&mut **tx).await?;
         Ok(())
     }
 

@@ -440,6 +440,8 @@ mod run_observation_updates;
 #[path = "execution/waiting_history.rs"]
 mod waiting_history;
 
+#[path = "execution/inputs_in_time.rs"]
+mod inputs_in_time;
 #[path = "execution/task_retry.rs"]
 mod task_retry;
 

@@ -457,13 +457,30 @@ fn auth_driver_allowed(driver: &str, release: bool) -> Result<(), &'static str> 
 /// grow with it.
 const THREAD_STACK_BYTES: usize = 64 * 1024 * 1024;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    tokio::runtime::Builder::new_multi_thread()
+fn main() -> std::process::ExitCode {
+    let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(THREAD_STACK_BYTES)
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()
+        .map_err(Into::into)
+        .and_then(|runtime| runtime.block_on(run()));
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", durable_workflow_server::runtime::explain(&*error));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// A schema command's refusal: the stable reason on a line of its own, for
+/// scripts, then what it means and what to do.
+fn print_refusal(reason: &str) {
+    eprintln!("{reason}");
+    if let Some(advice) = durable_workflow_server::runtime::advice(reason) {
+        eprintln!("{advice}");
+    }
 }
 
 /// `backup-hold release --owner <uuid>` and `backup-hold inspect`: what a
@@ -576,7 +593,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         RuntimeError::Refused { reason, .. } => reason,
                         _ => "storage_unavailable",
                     };
-                    eprintln!("{reason}");
+                    print_refusal(reason);
                     Err("checkpoint DDL export refused".into())
                 }
             };
@@ -606,7 +623,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         RuntimeError::Refused { reason, .. } => reason,
                         _ => "storage_unavailable",
                     };
-                    eprintln!("{reason}");
+                    print_refusal(reason);
                     Err("native schema upgrade refused".into())
                 }
             };
@@ -809,6 +826,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
             return Ok(());
         }
+        // The published Compose file lets its administrator account add them.
+        let mut triggers_missing = false;
         let result = match backend.as_str() {
             "pgsql" => {
                 let options = postgres_options()?;
@@ -831,8 +850,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 } else {
                     match MySqlStorage::open(options).await {
                         Ok(storage) => {
+                            let lacking = storage.lacks_child_summary_triggers().await;
                             storage.close().await;
-                            Ok(())
+                            lacking.map(|lacking| triggers_missing = lacking)
                         }
                         Err(error) => Err(error),
                     }
@@ -855,10 +875,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 RuntimeError::Database(_) if tls_required => database_tls::CONNECTION_FAILED.reason,
                 _ => "storage_unavailable",
             };
-            eprintln!("{reason}");
-            return Err("development schema command refused".into());
+            print_refusal(reason);
+            return Err("schema command refused".into());
         }
-        println!("{{\"backend\":\"{backend}\",\"schema_version\":2,\"status\":\"ready\"}}");
+        let triggers = if triggers_missing { ",\"child_summary_triggers\":\"missing\"" } else { "" };
+        println!("{{\"backend\":\"{backend}\",\"schema_version\":2,\"status\":\"ready\"{triggers}}}");
         return Ok(());
     }
     // PHP's `env:audit` warnings, plus the contract settings whose value
@@ -980,7 +1001,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metrics_token = metrics_token_setting()?;
     let viewer_token = native_token_setting("DW_VIEWER_TOKEN")?;
     let token = auth_setting("DW_AUTH_TOKEN", "WORKFLOW_SERVER_AUTH_TOKEN")?
-        .ok_or("DW_AUTH_TOKEN (or WORKFLOW_SERVER_AUTH_TOKEN) is required")?;
+        .ok_or("DW_AUTH_TOKEN (or WORKFLOW_SERVER_AUTH_TOKEN) is required. Set it to a secret of your own. Clients and workers send it to the Server.")?;
     if token.trim().is_empty() {
         return Err("DW_AUTH_TOKEN must not be empty".into());
     }

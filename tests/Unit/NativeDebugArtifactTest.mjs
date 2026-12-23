@@ -386,7 +386,7 @@ for (const part of ['native-tests', 'native-tests-b']) {
     const expected = part === 'native-tests' ? [
       ['postgres-qualification', 'runtime::mysql::', '--ignored', '--skip',
         'runtime::mysql::tests::bootstrap_child', '--skip',
-        'runtime::mysql::tests::binlogged_checkpoint_upgrade_resumes_with_scoped_trigger_definer',
+        'runtime::mysql::tests::a_binlogged_database_runs_without_triggers_until_an_administrator_adds_them',
         '--nocapture', '--test-threads=2'],
     ] : [];
     expected.push(['execution', '--list', '--format', 'terse'],

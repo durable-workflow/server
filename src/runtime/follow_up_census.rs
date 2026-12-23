@@ -33,7 +33,8 @@ pub(super) const FOLLOW_UP_CENSUS_SQL: &str = "SELECT \
     CASE WHEN EXISTS (SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$3 AND event_type='ActivityCancellationAcknowledged') THEN 1 ELSE 0 END AS stop_receipts,\
     (SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow' AND status IN ('ready','leased')) AS open_workflow_tasks,\
     CASE WHEN EXISTS (SELECT 1 FROM workflow_updates WHERE workflow_run_id=$5 AND status='accepted') THEN 1 ELSE 0 END AS accepted_updates,\
-    CASE WHEN EXISTS (SELECT 1 FROM workflow_signal_records WHERE workflow_run_id=$6 AND status='received' AND closed_at IS NULL) THEN 1 ELSE 0 END AS received_signals";
+    CASE WHEN EXISTS (SELECT 1 FROM workflow_signal_records WHERE workflow_run_id=$6 AND status='received' AND closed_at IS NULL) THEN 1 ELSE 0 END AS received_signals,\
+    CASE WHEN EXISTS (SELECT 1 FROM workflow_run_timers WHERE workflow_run_id=$7 AND status='pending' AND fire_at<=$8) THEN 1 ELSE 0 END AS overdue_timers";
 
 /// The statements the census replaces, as the follow-up steps read them.
 pub(super) const SCOPE_REQUESTS_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_task_id=$2 AND event_type='ScopeCancellationRequested' ORDER BY sequence";
@@ -52,6 +53,8 @@ pub(super) struct FollowUpCensus {
     pub(super) open_workflow_tasks: i64,
     pub(super) accepted_updates: bool,
     pub(super) received_signals: bool,
+    /// A due timer hasn't fired yet (Server #2109).
+    pub(super) overdue_timers: bool,
 }
 
 /// What the message step may take from the census: the open-task count, and
@@ -61,6 +64,7 @@ pub(super) struct MessageCensus {
     pub(super) open_workflow_tasks: i64,
     pub(super) accepted_updates: bool,
     pub(super) received_signals: bool,
+    pub(super) overdue_timers: bool,
 }
 
 impl FollowUpCensus {
@@ -72,6 +76,7 @@ impl FollowUpCensus {
             open_workflow_tasks: self.open_workflow_tasks,
             accepted_updates: self.accepted_updates,
             received_signals: self.received_signals,
+            overdue_timers: self.overdue_timers,
         })
     }
 }
@@ -82,8 +87,10 @@ store_methods! {
     pub(super) async fn follow_up_census(
         tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, task_id: &str,
     ) -> Result<FollowUpCensus> {
+        let at = super::store::now();
         let row = Self::query(FOLLOW_UP_CENSUS_SQL)
             .bind(run_id).bind(task_id).bind(run_id).bind(run_id).bind(run_id).bind(run_id)
+            .bind(run_id).bind(DB::bind_time(at))
             .fetch_one(&mut **tx).await?;
         let flag = |name: &str| DB::number(&row, name).map(|value| value != 0);
         let census = FollowUpCensus {
@@ -92,9 +99,10 @@ store_methods! {
             open_workflow_tasks: DB::number(&row, "open_workflow_tasks")?,
             accepted_updates: flag("accepted_updates")?,
             received_signals: flag("received_signals")?,
+            overdue_timers: flag("overdue_timers")?,
         };
         if cfg!(debug_assertions) {
-            let reads = Self::follow_up_reads(tx, run_id, task_id).await?;
+            let reads = Self::follow_up_reads(tx, run_id, task_id, at).await?;
             assert_eq!(census, reads, "Server #1683 follow-up census disagrees with the follow-up reads for task {task_id}");
         }
         Ok(census)
@@ -103,7 +111,7 @@ store_methods! {
     /// The reads the census replaces, each on its own as before. Neither
     /// counted nor observed: only the debug check reads them.
     async fn follow_up_reads(
-        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, task_id: &str,
+        tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, task_id: &str, at: chrono::DateTime<chrono::Utc>,
     ) -> Result<FollowUpCensus> {
         fn shadow<DB: Backend>(sql: &'static str) -> sqlx::query::Query<'static, DB, DB::Arguments> {
             sqlx::query(sqlx::AssertSqlSafe(DB::statement(sql)))
@@ -116,6 +124,8 @@ store_methods! {
                 .bind(run_id).fetch_one(&mut **tx).await?,
             accepted_updates: shadow::<DB>(NEXT_UPDATE_SQL).bind(run_id).fetch_optional(&mut **tx).await?.is_some(),
             received_signals: !shadow::<DB>(RECEIVED_SIGNALS_SQL).bind(run_id).fetch_all(&mut **tx).await?.is_empty(),
+            overdue_timers: shadow::<DB>(super::due_timeouts::OVERDUE_TIMERS_SQL).bind(run_id).bind(DB::bind_time(at))
+                .fetch_optional(&mut **tx).await?.is_some(),
         })
     }
 }
@@ -147,13 +157,14 @@ mod tests {
     #[test]
     fn census_columns_are_the_reads_predicates() {
         let census = normalized(FOLLOW_UP_CENSUS_SQL);
-        for read in [SCOPE_REQUESTS_SQL, STOP_RECEIPTS_SQL, OPEN_WORKFLOW_TASKS_SQL, NEXT_UPDATE_SQL, RECEIVED_SIGNALS_SQL] {
+        for read in [SCOPE_REQUESTS_SQL, STOP_RECEIPTS_SQL, OPEN_WORKFLOW_TASKS_SQL, NEXT_UPDATE_SQL, RECEIVED_SIGNALS_SQL,
+            super::super::due_timeouts::OVERDUE_TIMERS_SQL] {
             let read = normalized(read);
             let from = &read[read.find(" FROM ").expect("read names a table")..];
             let predicate = from.split(" ORDER BY ").next().unwrap();
             assert!(census.contains(predicate), "census lacks\n{predicate}\nin\n{census}");
         }
-        assert_eq!(census.matches("EXISTS (").count(), 4);
+        assert_eq!(census.matches("EXISTS (").count(), 5);
     }
 
     /// The authored-sequence statement's history gates hold the predicates
@@ -177,9 +188,9 @@ mod tests {
     #[test]
     fn mysql_census_positions_are_ordered_and_unique() {
         let statement = MySql::statement(FOLLOW_UP_CENSUS_SQL);
-        assert_eq!(statement.matches('?').count(), 6);
+        assert_eq!(statement.matches('?').count(), 8);
         assert!(!statement.contains('$'), "{statement}");
-        let positions: Vec<usize> = (1..=6).map(|n| FOLLOW_UP_CENSUS_SQL.find(&format!("${n}")).unwrap()).collect();
+        let positions: Vec<usize> = (1..=8).map(|n| FOLLOW_UP_CENSUS_SQL.find(&format!("${n}")).unwrap()).collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{positions:?}");
     }
 

@@ -404,6 +404,9 @@ async fn a_signal_outlives_a_condition_wait_whose_timeout_fired_first() {
     ])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     signal(&app, "outlive", "x").await;
+    // Servers before 3.75.1 fired the timeout although the signal came first
+    // (Server #2109), and runs with such a history go on.
+    database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while events(&run_history(&app, &run["workflow_id"], &run["run_id"]).await, "TimerFired").is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

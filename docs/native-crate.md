@@ -353,17 +353,28 @@ summary when its underlying rows change. A read-only catalog function and view
 let `schema-check` verify the stored code from a SELECT-only role without
 granting permission to alter it. A binlogged server with
 `log_bin_trust_function_creators=OFF` may refuse creation of the stored code by the
-database-scoped application account. After
-`native_child_checkpoint_trigger_privilege_required`, keep the nodes stopped
-and run the same image with the same application `DB_*` settings and the
-`schema-checkpoint-ddl` command. Its SQL output selects the staged
-database and specifies the application account as the definer. An authorized
-database administrator applies those statements on the writer. Then rerun
-the original `schema-upgrade`, `schema-bootstrap`, or `upgrade-takeover`
-command with the application credentials. The command verifies all stored-code
-definitions and takes the database out of its staged state. The trigger
-definer requires access to the checkpoint table for as long as the triggers
-are installed.
+database-scoped application account.
+
+The Server works without the triggers. It never reuses a cached summary then, so
+the result stays right, but each child that finishes in a large group takes
+longer. The Server and the commands `schema-bootstrap` and `schema-upgrade` log
+one line that names the setting or the right that is missing, and every start
+tries again to add the triggers. The same holds if the triggers exist, but the
+Server's account doesn't have the `TRIGGER` right and can't see them. You can add
+or remove them at any time, and Servers with different accounts can share a
+database: a summary counts only as long as the same triggers have watched it.
+Releases before 3.75.1 refuse a database without the triggers with
+`native_schema_catalog_mismatch`.
+
+To add them, either allow the account to create them, or let an administrator do
+it. The report of `schema-bootstrap` then has `"child_summary_triggers":"missing"`.
+Run the same image with the same application `DB_*` settings and the
+`schema-checkpoint-ddl` command. Its SQL output selects the database and
+specifies the application account as the definer. An authorized database
+administrator applies those statements on the writer, and you restart the
+Servers. The published Compose file does this by itself. The trigger definer
+requires access to the checkpoint table for as long as the triggers are
+installed.
 
 Schema MySQL 23 / MariaDB 22 replaces only the catalog function, so that it
 reads this database's triggers through MariaDB's `EVENT_OBJECT_SCHEMA` lookup
@@ -371,8 +382,9 @@ instead of every database's tables (server#1339). `schema-upgrade` drops the
 earlier function and creates the new one; tables, rows, the view and the
 triggers are unchanged. An account that was not granted `ALTER ROUTINE` on the
 function, because an administrator installed it from `schema-checkpoint-ddl`,
-gets the same `native_child_checkpoint_trigger_privilege_required` refusal,
-and that command's output then includes the `DROP FUNCTION` before the
+is refused with `native_child_checkpoint_trigger_privilege_required`. Keep the
+nodes stopped, let an administrator apply the output of `schema-checkpoint-ddl`,
+and run `schema-upgrade` again. The output then includes the `DROP FUNCTION` before the
 replacement. On a binlogged server the drop can succeed and the creation be
 refused instead; the output then creates only the function, and
 `schema-upgrade` resumes from there.

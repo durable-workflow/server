@@ -125,6 +125,8 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// transaction last looked; `Some(false)` is final (Server #1683).
     pub(super) legacy_workflow_polls_live: Option<bool>,
     pub(super) history_budget: super::history_budget::Config,
+    /// How long this store leases a workflow task.
+    pub(super) workflow_task_lease_seconds: i64,
     /// The write transaction uses the same admission policy for starts and retries.
     pub(super) workflow_turn_enrollment: super::workflow_turns::Enrollment,
     /// The namespace attempt default, read on the first unbounded activity
@@ -203,6 +205,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             workflow_poll_replayed: None,
             legacy_workflow_polls_live: None,
             history_budget,
+            workflow_task_lease_seconds: 60,
             workflow_turn_enrollment,
             activity_start_to_close_default: None,
             meter: None,
@@ -232,6 +235,11 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             #[cfg(test)]
             commit_gate: None,
         }
+    }
+
+    pub(super) fn leasing_workflow_tasks_for(mut self, seconds: i64) -> Self {
+        self.workflow_task_lease_seconds = seconds;
+        self
     }
 
     /// Defer this writer's run summaries to `projector` (Server #1683).
@@ -480,6 +488,7 @@ where
         // finishes. SQLite keeps its process queue through the commit because
         // its busy handler polls rather than handing the lock to a waiter.
         if DB::COMMIT_HANDOFF { drop(self._queue_guard.take()); }
+        if let Some(turn) = self._queue_guard.as_mut() { turn.committing(); }
         #[cfg(test)]
         if let Some(gate) = self.commit_gate.as_ref() {
             gate.entered.notify_one();

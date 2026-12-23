@@ -828,7 +828,7 @@ address="$1" mac="$2" mask="$3"
 if ip -4 -o addr show | grep -qw "$address"; then exit 0; fi
 iface="$(ip -o link | awk -v mac="$mac" 'tolower($0) ~ tolower(mac) { sub(":", "", $2); print $2; exit }')"
 test -n "$iface"
-sudo ip addr add "$address/$mask" dev "$iface"
+sudo ip addr replace "$address/$mask" dev "$iface"
 sudo ip link set "$iface" up
 ip -4 -o addr show | grep -qw "$address"
 REMOTE
