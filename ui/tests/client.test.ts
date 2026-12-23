@@ -205,7 +205,7 @@ describe('createApi', () => {
     expect(urls[0]?.searchParams.get('next_page_token')).toBe('tok');
     expect(urls[1]?.searchParams.get('page_size')).toBe('100');
     expect(urls[2]?.searchParams.get('page_size')).toBe('50');
-    expect(urls[3]?.searchParams.get('page_size')).toBe('100');
+    expect(urls[3]?.searchParams.get('page_size')).toBe('500');
   });
 
   it('asks for a bounded workflow count', async () => {

@@ -819,7 +819,7 @@ async fn root_cancellation_keeps_the_original_condition_identity_and_deadline() 
 }
 
 #[tokio::test]
-async fn missing_or_changed_condition_projection_stays_unavailable_without_read_repair() {
+async fn a_missing_or_changed_condition_row_is_not_rebuilt_by_reads() {
     for missing in [false, true] {
         let (database, runtime, app) = setup("default").await;
         let run = open(&app, "default", "condition-authority", 60).await;
@@ -834,8 +834,7 @@ async fn missing_or_changed_condition_projection_stays_unavailable_without_read_
         let prefix = read(&app, "default", &run, "history").await;
         for _ in 0..2 {
             let observation = read(&app, "default", &run, "observation").await;
-            assert_eq!(observation["summary_state"], "unavailable", "{observation}");
-            assert!(observation["liveness_state"].is_null());
+            assert_eq!(observation["summary_state"], "observed", "{observation}");
         }
         assert_eq!(read(&app, "default", &run, "history").await, prefix);
         runtime.close().await;

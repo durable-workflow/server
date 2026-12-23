@@ -1279,9 +1279,11 @@ async fn current_wait_order_uses_published_millisecond_ties_and_original_ids() {
         .unwrap()
         .1;
     seed_wait_clock(&database, &clocks, &activity, sequence).await;
-    let heartbeat=request(&app,"POST",&format!("/api/worker/activity-tasks/{}/heartbeat",activity["task_id"].as_str().unwrap()),
-        json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"]})).await;
-    assert_eq!(heartbeat.0, StatusCode::OK, "{}", heartbeat.1);
+    // The start of another activity orders the waits again. It counts from now.
+    let started = poll(&app, "clock-all", "activity").await;
+    let started = members.iter().position(|(id, _)| Some(id.as_str()) == started["activity_execution_id"].as_str()).unwrap();
+    let last = members.remove(started);
+    members.push(last);
     let summary = observe(&database, &app, &run).await;
     let actual = summary["current_waits"]["waits"]
         .as_array()

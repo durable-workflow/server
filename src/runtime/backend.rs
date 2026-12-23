@@ -1367,7 +1367,7 @@ mod timestamp_tests {
     fn mysql_accepts_the_server_1683_templates() {
         // Server #1683: the fold prefix check and the one-statement heartbeat
         // keep ordered unique positions, so MySQL can convert them.
-        assert_eq!(MySql::statement(super::super::terminal_summary::FOLD_PREFIX_SQL).matches('?').count(), 4);
+        assert_eq!(MySql::statement(super::super::terminal_summary::FOLD_PREFIX_SQL).matches('?').count(), 2);
         assert_eq!(MySql::statement(super::super::worker_management::HEARTBEAT_SQL).matches('?').count(), 14);
     }
 

@@ -934,9 +934,15 @@ async fn a_held_scope_delivery_wakes_once_when_its_authority_expires() {
     assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_authority_expired")), "{refused}");
     wait_for_history(&app, &woken).await;
 
-    // Later passes and a late result add no task.
+    // Later passes and a late result add no task for the deadline.
     let (status, again) = request(&app, "POST", PASS, json!({})).await;
     assert_eq!((status, &again["deadline_expired_tasks_created"]), (StatusCode::OK, &json!(0)), "{again}");
+    // Nothing the Server knows of wakes this run now, so the pass gives it one
+    // more turn, and no other when that changes nothing (Server #2129).
+    assert_eq!(again["repaired_missing_tasks"], 1, "{again}");
+    wait_for_history(&app, &claim(&app, "scope-worker", "test").await).await;
+    let (_, again) = request(&app, "POST", PASS, json!({})).await;
+    assert_eq!(again["repaired_missing_tasks"], 0, "{again}");
     let (status, late) = report(&app, &held.leased, Outcome::Complete).await;
     assert_eq!((status, &late["reason"]), (StatusCode::CONFLICT, &json!("stale_attempt")), "{late}");
     let history = run_history(&app, &held.run["workflow_id"], &held.run["run_id"]).await;

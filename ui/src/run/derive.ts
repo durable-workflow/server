@@ -8,7 +8,6 @@ import type {
   WaitRecord,
   WorkflowDescribe,
 } from '@/api/types';
-import type { TimelineRow } from '@/components/TimelineChart.vue';
 
 /**
  * Pure helpers for the run page. They read only what the Server returned and
@@ -122,34 +121,6 @@ export function signalsFromHistory(events: HistoryEvent[]): SignalView[] {
         input: payload.arguments ?? payload.input ?? payload.signal_input,
       };
     });
-}
-
-/** Range bars for activities and timers (row 26). */
-export function timelineRows(activities: ActivityRecord[], timers: TimerView[]): TimelineRow[] {
-  const rows: TimelineRow[] = [];
-  for (const activity of activities) {
-    const start = activity.started_at ?? activity.created_at;
-    if (!start) continue;
-    rows.push({
-      id: `activity-${activity.id}`,
-      label: `#${activity.sequence} ${activity.type}`,
-      start,
-      end: activity.closed_at ?? null,
-      status: activity.status,
-    });
-  }
-  for (const timer of timers) {
-    if (!timer.scheduledAt) continue;
-    rows.push({
-      id: `timer-${timer.id}`,
-      label: `Timer${timer.kind ? ` (${timer.kind.replaceAll('_', ' ')})` : ''}`,
-      start: timer.scheduledAt,
-      end: timer.closedAt,
-      status: timer.status === 'fired' ? 'completed' : timer.status === 'cancelled' ? 'cancelled' : 'waiting',
-    });
-  }
-  rows.sort((left, right) => Date.parse(left.start) - Date.parse(right.start));
-  return rows;
 }
 
 /** Thresholds that were Waterline settings, now fixed UI defaults (row 40). */
