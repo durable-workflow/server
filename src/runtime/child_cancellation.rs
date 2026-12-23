@@ -172,20 +172,6 @@ where
         Ok(boundary.policy == "wait_cancellation_completed" && terminal.is_none())
     }
 
-    /// Whether the run's or a scope's cancellation asked this child to stop
-    /// and is held until it has.
-    pub(super) async fn cancellation_awaits_child(tx: &mut Transaction<'_, DB>, parent_run: &str, sequence: i64) -> Result<bool> {
-        for request in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ChildCancellationRequested'")
-            .bind(parent_run).fetch_all(&mut **tx).await?
-        {
-            let request = DB::document_row(&request, "payload")?;
-            if request["sequence"] == sequence && request["policy"] == "wait_cancellation_completed" {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// The fields `ChildCancellationRequested` and `...Resolved` share: the
     /// parent's request and budget, and the child's current request.
     async fn child_cancellation_payload(

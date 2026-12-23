@@ -1,6 +1,6 @@
 //! Bounded two-member selection, with a durable first committed winner.
 use super::transaction::Transaction;
-use super::{Result, backend::Backend, memo_limits::COMMAND_BATCH_SIZE, refuse, store::Store};
+use super::{Result, backend::Backend, memo_limits::COMMAND_BATCH_SIZE, previous_release, refuse, store::Store};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -479,7 +479,7 @@ where
             for event in &page {
                 let kind = DB::string(event, "event_type")?;
                 let payload = DB::document_row(event, "payload")?;
-                if kind == "ConditionWaitOpened" && super::previous_release::reopened_condition(&payload) {
+                if kind == "ConditionWaitOpened" && previous_release::reopened_condition(&payload) {
                     before = DB::number(event, "sequence")?;
                     continue;
                 }
@@ -493,6 +493,24 @@ where
                 return Ok(Value::Null);
             }
         }
+    }
+
+    /// The wait that first stood in this member's place of a race.
+    async fn selection_condition_identity(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        entry: &Value,
+        wait_id: &str,
+    ) -> Result<String> {
+        let waits = Self::waits(tx, run_id).await?;
+        let mismatch = || refuse(StatusCode::CONFLICT, "selection_resolution_mismatch");
+        let opening = waits.condition_opening(wait_id).ok_or_else(mismatch)?;
+        if !previous_release::reopened_condition(&opening.payload) {
+            return Ok(wait_id.into());
+        }
+        waits.condition(member_position(entry))
+            .filter(|(_, first)| previous_release::occurrence(&first.payload) == previous_release::occurrence(&opening.payload))
+            .map(|(wait, _)| wait.id.clone()).ok_or_else(mismatch)
     }
 
     pub(super) async fn resolve_selection(
