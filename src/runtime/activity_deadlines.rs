@@ -62,8 +62,7 @@ pub(super) fn validate_policy(policy: &Value) -> Result<()> {
     for field in TIMEOUT_FIELDS {
         command[field] = policy[field].clone();
     }
-    let normalized = super::activity_failures::retry_policy(&command)?;
-    if normalized.as_ref() != Some(policy) {
+    if super::activity_failures::retry_policy(&command)? != *policy {
         return Err(refuse(
             StatusCode::CONFLICT,
             "invalid_stored_activity_retry_policy",
@@ -137,13 +136,18 @@ pub(super) fn deadlines_view<DB: Backend>(
 
 /// What happened to the worker that ran the activity, and what makes another
 /// one try again when the activity has only one attempt.
-fn lost_worker_message(label: &str, lease: &Value, attempt: i64, attempts: i64) -> String {
+fn lost_worker_message(label: &str, lease: &Value, attempt: i64, policy: &Value) -> String {
+    let which = super::activity_attempts::attempt_label(attempt, policy);
     let happened = if lease["failure_reason"] == "worker_deregistered" {
-        format!("The worker that ran activity {label} shut down or was deregistered before the activity finished (attempt {attempt} of {attempts}).")
+        format!("The worker that ran activity {label} shut down or was deregistered before the activity finished ({which}).")
     } else {
-        format!("The Server lost contact with the worker that ran activity {label} (attempt {attempt} of {attempts}).")
+        format!("The Server lost contact with the worker that ran activity {label} ({which}).")
     };
-    if attempts > 1 { happened } else { format!("{happened} Set a retry policy so that another worker can try again.") }
+    if super::activity_attempts::max_attempts(policy) == Some(1) {
+        format!("{happened} The activity has only one attempt. Raise max_attempts in its retry policy so that another worker can try again.")
+    } else {
+        happened
+    }
 }
 
 /// The message for an expired deadline.
@@ -575,13 +579,16 @@ where
         let policy = DB::optional_document_row(activity, "retry_policy")?.unwrap_or(Value::Null);
         validate_policy(&policy)?;
         let count = DB::number(activity, "attempt_count")?.max(1);
-        let max = policy["max_attempts"].as_i64().unwrap_or(1);
+        let max = super::activity_attempts::max_attempts(&policy);
         let current = DB::optional_string(activity, "current_attempt_id")?;
         let non_retryable = lease.is_some()
             && policy["non_retryable_error_types"]
                 .as_array()
                 .is_some_and(|types| types.contains(&json!(failure_commands::ACTIVITY_LEASE_EXPIRED)));
-        let retried = count < max && kind != "schedule_to_close" && !non_retryable;
+        // No worker took the task in the time the code allows. Another wait of
+        // the same length uses up no attempt, so it could go on for ever.
+        let unclaimed = kind == "schedule_to_start";
+        let retried = !super::activity_attempts::exhausted(&policy, count) && kind != "schedule_to_close" && !unclaimed && !non_retryable;
         // `LocalActivityRuntime::isExecution`: a prepared local execution
         // retries and resumes on a workflow task of its run, never an
         // activity task.
@@ -631,7 +638,7 @@ where
                 .bind(error).bind(task_id).execute(&mut **tx).await?;
         }
         let message = match lease {
-            Some(lease) => lost_worker_message(&DB::string(activity, "activity_type")?, lease, count, max.max(1)),
+            Some(lease) => lost_worker_message(&DB::string(activity, "activity_type")?, lease, count, &policy),
             None => timeout_message::<DB>(activity, kind)?,
         };
         // A lease loss names itself by its metadata and retry reason, not a
@@ -648,11 +655,7 @@ where
             }
         };
         if retried {
-            let backoff = policy["backoff_seconds"]
-                .as_array()
-                .and_then(|values| values.get((count - 1) as usize).or_else(|| values.last()))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
+            let backoff = super::activity_attempts::wait_after(&policy, count);
             let available = chrono::Duration::try_seconds(backoff)
                 .and_then(|duration| at.checked_add_signed(duration))
                 .ok_or_else(|| {
@@ -687,6 +690,13 @@ where
             let mut payload = Self::activity_payload(&updated)?;
             for (key,value) in json!({"activity_attempt_id":current,"retry_task_id":retry,"retry_of_task_id":task_id,"retry_available_at":available,"retry_backoff_seconds":backoff,"retry_after_attempt_id":current,"retry_after_attempt":count,"max_attempts":max,"retry_policy":policy,"timeout_kind":kind,"message":message}).as_object().unwrap() { if !value.is_null() {payload[key]=value.clone();} }
             lease_fields(&mut payload, true);
+            // Nobody else reports a worker that died, for example one that
+            // runs out of memory in every attempt.
+            if lease.is_some_and(|lease| lease["failure_reason"] == "lease_expired") {
+                eprintln!("{}", json!({"event":"activity_worker_lost","level":"warning","message":message,
+                    "workflow_run_id":run_id,"activity_execution_id":activity_id,"activity_type":DB::string(activity, "activity_type")?,
+                    "attempt_number":count,"next_attempt_at":super::activity_attempts::timestamp(available)}));
+            }
             if local {
                 payload["retry_reason"] = json!("timeout");
             }
@@ -842,9 +852,7 @@ mod tests {
     #[test]
     fn supplied_timeouts_preserve_the_full_policy_and_refuse_invalid_bounds() {
         let command = json!({"retry_policy":{"max_attempts":1,"backoff_seconds":[1,2,5,10,15,30,60,120]},"start_to_close_timeout":120,"schedule_to_close_timeout":600});
-        let policy = super::super::activity_failures::retry_policy(&command)
-            .unwrap()
-            .unwrap();
+        let policy = super::super::activity_failures::retry_policy(&command).unwrap();
         assert_eq!(
             policy["backoff_seconds"],
             command["retry_policy"]["backoff_seconds"]
@@ -859,15 +867,8 @@ mod tests {
                 assert!(super::super::activity_failures::retry_policy(&bad).is_err());
             }
         }
-        assert!(
-            super::super::activity_failures::retry_policy(&json!({}))
-                .unwrap()
-                .is_none()
-        );
-        let policy = super::super::activity_failures::retry_policy(&json!({"heartbeat_timeout":1}))
-            .unwrap()
-            .unwrap();
-        assert_eq!(policy["max_attempts"], 1);
+        let policy = super::super::activity_failures::retry_policy(&json!({"heartbeat_timeout":1})).unwrap();
+        assert_eq!(policy["max_attempts"], Value::Null);
         assert_eq!(policy["heartbeat_timeout"], 1);
     }
 

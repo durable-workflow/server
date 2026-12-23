@@ -265,6 +265,7 @@ async function openUpdate(updateId: string): Promise<void> {
 
         <StepsPanel
           :events="events"
+          :waits="waits?.waits"
           :loaded="historyLoaded"
           :loading="historyLoading"
           :error="historyError"

@@ -35,7 +35,7 @@ fn external(reference: &Value) -> Value {
 }
 
 fn schedule(activity: &str) -> Value {
-    json!({"type": "schedule_activity", "activity_type": activity, "arguments": envelope(Payload::Array(vec![]))})
+    json!({"type": "schedule_activity", "retry_policy": {"max_attempts": 1}, "activity_type": activity, "arguments": envelope(Payload::Array(vec![]))})
 }
 
 async fn fail_step(app: &Router, step: i64) {

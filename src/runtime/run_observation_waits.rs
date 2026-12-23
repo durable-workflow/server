@@ -142,6 +142,10 @@ fn project<DB: Backend>(row: &DB::Row, now: DateTime<Utc>) -> Result<Value> {
     } else {
         None
     };
+    let last_failure = match (activity_status.as_deref(), DB::optional_document_row(row, "activity_options")?) {
+        (Some(status), Some(options)) => super::activity_attempts::last_failure(&options, status),
+        _ => Value::Null,
+    };
     let dependency_type = if activity_matches {
         DB::optional_string(row, "activity_type")?
     } else {
@@ -155,7 +159,7 @@ fn project<DB: Backend>(row: &DB::Row, now: DateTime<Utc>) -> Result<Value> {
         "next_scheduled_resume_at":resume.map(iso),"deadline_at":deadline.map(iso),
         "lease_expires_at":if task_open {DB::optional_instant(row,"task_lease_expires_at")?.map(iso)} else {None},
         "attempt_id":if attempt_matches && !retry_ready {attempt_id} else {None},"attempt_number":attempt_number,
-        "attempt_limit":attempt_limit,"unavailable_reason":unavailable}),
+        "attempt_limit":attempt_limit,"last_failure":last_failure,"unavailable_reason":unavailable}),
     )
 }
 
@@ -252,4 +256,4 @@ fn wait_times<DB: Backend>(
 
 // Each join follows a unique stored identity within this run. Only the first 51
 // open waits and their own metadata are materialized; no history is loaded here.
-const WAITS: &str = "SELECT w.wait_id,w.kind,w.summary,w.target_name,w.target_type,w.deadline_at,w.resume_source_kind,w.resume_source_id,w.task_id,w.history_authority,w.history_unsupported_reason,t.id AS matched_task_id,t.task_type AS matched_task_type,t.status AS matched_task_status,t.payload AS task_payload,t.available_at AS task_available_at,t.lease_expires_at AS task_lease_expires_at,a.id AS activity_id,a.status AS activity_status,a.activity_type,a.current_attempt_id,a.retry_policy,a.schedule_deadline_at,a.close_deadline_at,a.schedule_to_close_deadline_at,a.heartbeat_deadline_at,p.id AS attempt_id,p.activity_execution_id AS attempt_activity_id,p.attempt_number FROM workflow_run_waits w LEFT JOIN workflow_tasks t ON t.id=w.task_id AND t.workflow_run_id=w.workflow_run_id LEFT JOIN activity_executions a ON w.kind='activity' AND a.id=w.resume_source_id AND a.workflow_run_id=w.workflow_run_id LEFT JOIN activity_attempts p ON p.id=a.current_attempt_id AND p.activity_execution_id=a.id AND p.workflow_run_id=w.workflow_run_id WHERE w.workflow_run_id=$1 AND w.status='open' ORDER BY w.position,w.wait_id LIMIT 51";
+const WAITS: &str = "SELECT w.wait_id,w.kind,w.summary,w.target_name,w.target_type,w.deadline_at,w.resume_source_kind,w.resume_source_id,w.task_id,w.history_authority,w.history_unsupported_reason,t.id AS matched_task_id,t.task_type AS matched_task_type,t.status AS matched_task_status,t.payload AS task_payload,t.available_at AS task_available_at,t.lease_expires_at AS task_lease_expires_at,a.id AS activity_id,a.status AS activity_status,a.activity_type,a.current_attempt_id,a.retry_policy,a.activity_options,a.schedule_deadline_at,a.close_deadline_at,a.schedule_to_close_deadline_at,a.heartbeat_deadline_at,p.id AS attempt_id,p.activity_execution_id AS attempt_activity_id,p.attempt_number FROM workflow_run_waits w LEFT JOIN workflow_tasks t ON t.id=w.task_id AND t.workflow_run_id=w.workflow_run_id LEFT JOIN activity_executions a ON w.kind='activity' AND a.id=w.resume_source_id AND a.workflow_run_id=w.workflow_run_id LEFT JOIN activity_attempts p ON p.id=a.current_attempt_id AND p.activity_execution_id=a.id AND p.workflow_run_id=w.workflow_run_id WHERE w.workflow_run_id=$1 AND w.status='open' ORDER BY w.position,w.wait_id LIMIT 51";
