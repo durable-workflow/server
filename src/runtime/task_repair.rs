@@ -234,7 +234,7 @@ where
     ) -> Result<(StatusCode, Value)> {
         let intent = target.intent(context);
         if let Some((command, digest)) = Self::retained_command(&mut tx, workflow_id, "repair", target.request_id).await? {
-            if command_intent::compare(digest.as_deref(), &intent) != command_intent::Intent::Same {
+            if digest != intent {
                 return Err(refuse(StatusCode::CONFLICT, "request_id_conflict"));
             }
             let receipt = Self::retained_retry_repair(workflow_id, &command, target)?;

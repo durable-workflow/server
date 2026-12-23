@@ -1451,24 +1451,12 @@ a key is the only command it admits:
   Send the original input to recover the receipt, or use a new key.
 - A refused signal (for example `run_not_active` or `unknown_signal`) does not
   reserve its key; retrying it is evaluated again.
+- A rejected update does reserve its key. A retry with the same input gets the
+  original rejection; changed input needs a new key.
 - The key is stored hashed and the intent as its digest, never the arguments.
   Both live as long as the command does. When retention prunes a run's details,
   its commands' keys and digests go with them, and a later request under that
   key is a new command.
-- A receipt written before intent digests were introduced has no recorded
-  intent. An exact raw-key retry reads back the original command only when
-  the name matches and any explicit run target is the original run. It carries
-  `retained: true` and `intent_verified: false`. Arguments are not compared;
-  the readback does not establish that the retry's input equals the original.
-- An ambiguous raw-key or hashed-key match is refused with
-  `409 request_id_ambiguous`, `intent_verified: false` and `retryable: false`,
-  without selecting a receipt or writing anything. This includes a legacy
-  raw key that looks like another key's hash token and database collation
-  collisions. Inspect the original command before using a new key; do not
-  retry an ambiguous key automatically.
-
-Before 3.9.0, a repeated signal `request_id` recorded a second signal, and an
-update retried with changed arguments returned the original receipt.
 
 For this Server API, the body `request_id` is the caller key. `X-Request-Id`
 and `X-Correlation-Id` are audit correlation only. Omitting the body key admits
@@ -1476,11 +1464,7 @@ an independent operation, even if a proxy reuses its header. Caller keys are
 opaque and case-sensitive, including the literal string `0`, up to the existing
 255-character validation limit. The command context and `requestId()` accessor
 retain that logical key; the indexed database column uses an internal bounded
-lookup token. Historical body keys remain readable without rewriting old rows.
-
-Drain and restart all direct database writers together when upgrading to the
-new token format. After new updates are admitted, an older writer is not a safe
-rollback target. Remote SDK clients need no change for this key correction.
+lookup token.
 
 Keep one key for retries of the same logical operation and use a new key for a
 new operation. `wait_for: "accepted"` confirms admission, while `wait_for:

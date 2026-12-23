@@ -1971,7 +1971,7 @@ where
         if let (Some(key), Some(digest)) = (key, digest.as_deref())
             && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "signal", key).await?
         {
-            let mut response = Self::retained_signal(&mut tx, workflow_id, name, run_id, digest, &command, retained.as_deref()).await?;
+            let mut response = Self::retained_signal(&mut tx, workflow_id, name, run_id, digest, &command, &retained).await?;
             response["request_id"] = json!(key);
             return Ok(response);
         }
@@ -2317,37 +2317,24 @@ where
     }
 
     /// The command a caller key already admitted on this instance (Server
-    /// #934), under the transition lock: the hashed key token, or the raw key
-    /// an update stored before tokens. Its recorded intent digest, if any.
+    /// #934), under the transition lock, with its intent digest.
     pub(super) async fn retained_command(
         tx: &mut Transaction<'_, DB>,
         workflow_id: &str,
         command_type: &str,
         key: &str,
-    ) -> Result<Option<(DB::Row, Option<String>)>> {
+    ) -> Result<Option<(DB::Row, String)>> {
         let token = super::command_intent::key_token(command_type, key);
-        // The unique request lookup index bounds this to at most two rows.
-        // A raw legacy key can itself look like another key's token. Never
-        // choose one representation, or another key under a DB collation.
-        let mut rows = Self::query("SELECT * FROM workflow_commands WHERE workflow_instance_id=$1 AND command_type=$2 AND (request_id=$3 OR request_id=$4)")
-            .bind(workflow_id).bind(command_type).bind(&token).bind(key)
-            .fetch_all(&mut **tx).await?;
-        if rows.len() > 1 {
-            return Err(super::command_intent::ambiguous_key(workflow_id));
-        }
-        let Some(row) = rows.pop() else { return Ok(None) };
-        let stored = DB::optional_string(&row, "request_id")?;
-        let digest = Self::query("SELECT intent_digest FROM dw_command_intents WHERE command_id=$1")
+        let Some(row) = Self::query("SELECT * FROM workflow_commands WHERE workflow_instance_id=$1 AND command_type=$2 AND request_id=$3")
+            .bind(workflow_id).bind(command_type).bind(&token)
+            .fetch_optional(&mut **tx).await?
+        else {
+            return Ok(None);
+        };
+        let intent = Self::query("SELECT intent_digest FROM dw_command_intents WHERE command_id=$1")
             .bind(DB::string(&row, "id")?).fetch_optional(&mut **tx).await?
-            .map(|intent| DB::string(&intent, "intent_digest")).transpose()?;
-        // A digest identifies a token-era row. Without one only the exact
-        // raw key can identify a legacy receipt; a token-shaped raw key is
-        // otherwise indistinguishable from an incomplete modern receipt.
-        let expected = if digest.is_some() { token.as_str() } else { key };
-        if stored.as_deref() != Some(expected) {
-            return Err(super::command_intent::ambiguous_key(workflow_id));
-        }
-        Ok(Some((row, digest)))
+            .ok_or_else(|| super::command_intent::ambiguous_key(workflow_id))?;
+        Ok(Some((row, DB::string(&intent, "intent_digest")?)))
     }
 
     /// Records the intent digest of a command admitted under a caller key.
@@ -2371,23 +2358,14 @@ where
         run_id: Option<&str>,
         digest: &str,
         command: &DB::Row,
-        retained: Option<&str>,
+        retained: &str,
     ) -> Result<Value> {
         let command_id = DB::string(command, "id")?;
         let signal = Self::query("SELECT signal_name FROM workflow_signal_records WHERE workflow_command_id=$1")
             .bind(&command_id).fetch_optional(&mut **tx).await?;
         let retained_name = signal.as_ref().map(|row| DB::string(row, "signal_name")).transpose()?;
         let run = DB::string(command, "workflow_run_id")?;
-        let intent = super::command_intent::compare(retained, digest);
-        if intent == super::command_intent::Intent::Unverified
-            && run_id.is_some_and(|requested| requested != run)
-        {
-            return Err(super::command_intent::conflict(workflow_id, "signal", &command_id,
-                DB::optional_string(command, "outcome")?.as_deref(), vec!["target"]));
-        }
-        if intent == super::command_intent::Intent::Different
-            || intent == super::command_intent::Intent::Unverified && retained_name.as_deref() != Some(name)
-        {
+        if retained != digest {
             let mut parts = Vec::new();
             if retained_name.as_deref() != Some(name) {
                 parts.push("name");
@@ -2402,7 +2380,7 @@ where
             "command_id":command_id,"command_sequence":DB::optional_number(command, "command_sequence")?,"workflow_type":DB::optional_string(command, "workflow_type")?,
             "command_status":DB::string(command, "status")?,"command_source":"control_plane","target_scope":"instance",
             "outcome":DB::optional_string(command, "outcome")?,"reason":null,"rejection_reason":null,"validation_errors":[],
-            "retained":true,"intent_verified":intent == super::command_intent::Intent::Same}))
+            "retained":true,"intent_verified":true}))
     }
 
     /// `StructuralLimits::guardPendingActivities`, `guardPendingChildren` and
@@ -7982,9 +7960,8 @@ impl<R> Clone for Apply<'_, R> {
 impl<R> Copy for Apply<'_, R> {}
 
 /// A workflow task completion's stored receipt: a digest of its request and
-/// the tasks it created, so a repeat answers as the original did. Older
-/// receipts hold the whole request under `request`; activity receipts are the
-/// bare request.
+/// the tasks it created, so a repeat answers as the original did. An
+/// activity's receipt is the bare request.
 const COMPLETION_RECEIPT: &str = "workflow_task_completion";
 /// Server #1234: the receipt keeps the request's SHA-256, not its body. A
 /// completion may be up to `limits.max_workflow_task_completion_bytes` (32 MiB
@@ -8004,12 +7981,7 @@ fn completion_request_digest(body: &Value) -> String {
 
 /// Whether a workflow task completion receipt records exactly `body`.
 fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
-    match (stored.get(COMPLETION_REQUEST_DIGEST), stored.get("request")) {
-        (Some(digest), _) => digest.as_str() == Some(completion_request_digest(body).as_str()),
-        // A receipt written before #1234 holds the whole request.
-        (None, Some(request)) => request == body,
-        (None, None) => false,
-    }
+    stored[COMPLETION_REQUEST_DIGEST].as_str() == Some(completion_request_digest(body).as_str())
 }
 
 /// Why a batch holds a command no worker may write once the run holds a
@@ -8288,10 +8260,9 @@ pub(super) struct StartMetadata<'a> {
 mod completion_receipt_tests {
     use super::*;
 
-    // Server #1234: a receipt keeps the request's digest. Receipts written
-    // before it keep the whole request and still replay.
+    // Server #1234: a receipt keeps the request's digest.
     #[test]
-    fn a_receipt_matches_its_exact_request_by_digest_or_legacy_body() {
+    fn a_receipt_matches_its_exact_request_by_digest() {
         let body = json!({"lease_owner":"w","workflow_task_attempt":1,"commands":[{"type":"start_timer","delay_seconds":5}]});
         let reordered: Value = serde_json::from_str(r#"{"commands":[{"delay_seconds":5,"type":"start_timer"}],"workflow_task_attempt":1,"lease_owner":"w"}"#).unwrap();
         let digest = json!({COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": []});
@@ -8305,9 +8276,6 @@ mod completion_receipt_tests {
         ] {
             assert!(!completion_receipt_matches(&digest, &other), "{other}");
         }
-        let legacy = json!({"request": body.clone(), "created_task_ids": []});
-        assert!(completion_receipt_matches(&legacy, &reordered));
-        assert!(!completion_receipt_matches(&legacy, &json!({})));
         assert!(!completion_receipt_matches(&json!({"created_task_ids": []}), &body));
         assert!(!completion_receipt_matches(&json!({COMPLETION_REQUEST_DIGEST: null}), &body));
     }

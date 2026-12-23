@@ -134,7 +134,7 @@ async fn staged_validators_replay_their_claim_cut_and_release_for_a_compatible_w
         registration
     };
     let writer = register("writer", json!(["rate"])).await;
-    database.execute("INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','validated-patches','{\"rate\":true}')").await;
+    database.execute("INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','validated-patches','{\"rate\":{\"active\":true}}')").await;
     let (status, started) = request(&app, "POST", "/api/workflows", json!({"workflow_id":workflow,"workflow_type":"echo",
         "task_queue":queue,"input":envelope(Payload::Array(vec![]))})).await;
     assert_eq!(status, StatusCode::CREATED, "{started}");
@@ -324,7 +324,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     let (status, retained) = request(&app, "POST", "/api/workflows/validated/update/reject_me", update_body(2, Some("r2"))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{retained}");
     assert_eq!(retained["reason"], "update_validator_rejected");
-    assert_eq!((retained["retained"].clone(), retained["intent_verified"].clone()), (json!(true), json!(false)), "{retained}");
+    assert_eq!((retained["retained"].clone(), retained["intent_verified"].clone()), (json!(true), json!(true)), "{retained}");
     assert_eq!(retained["validation_errors"], json!({"v":["too small"]}));
     let (status, plain) = request(&app, "POST", "/api/workflows/validated/update/plain", update_body(4, Some("p1"))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{plain}");

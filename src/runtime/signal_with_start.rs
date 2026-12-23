@@ -232,7 +232,7 @@ where
             && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "signal", key).await?
         {
             let (status, mut response) =
-                Self::retained_intake(&mut tx, workflow_id, name, &start.workflow_type, digest, &command, retained.as_deref()).await?;
+                Self::retained_intake(&mut tx, workflow_id, name, &start.workflow_type, digest, &command, &retained).await?;
             response["namespace"] = json!(namespace.as_ref());
             response["request_id"] = json!(key);
             return Ok((status, response));
@@ -366,7 +366,7 @@ where
         workflow_type: &str,
         digest: &str,
         command: &DB::Row,
-        retained: Option<&str>,
+        retained: &str,
     ) -> Result<(StatusCode, Value)> {
         let command_id = DB::string(command, "id")?;
         let outcome = DB::optional_string(command, "outcome")?;
@@ -384,7 +384,7 @@ where
         if retained_name.as_deref() != Some(name) {
             return Err(conflict(vec!["name"]));
         }
-        if super::command_intent::compare(retained, digest) != super::command_intent::Intent::Same {
+        if retained != digest {
             return Err(conflict(vec!["arguments"]));
         }
         let run_id = DB::string(command, "workflow_run_id")?;

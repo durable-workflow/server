@@ -17,8 +17,7 @@ signal to a closed run, records its rejection without the key
 retry it once the reason is gone.
 
 This model abstracts the instance to its current run and whether that run is
-open, and each request to one transition. Receipts written before intent
-digests existed (the Server's `Intent::Unverified`) are not modelled.
+open, and each request to one transition.
 -/
 
 namespace DurableWorkflow.Receipts

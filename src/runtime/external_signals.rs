@@ -176,7 +176,7 @@ where
         // before any run gate.
         let digest = prepared.digest("signal", name, requested_run);
         if let Some((command, retained)) = Self::retained_command(tx, target, "signal", key).await? {
-            return match Self::retained_signal(tx, target, name, requested_run, &digest, &command, retained.as_deref()).await {
+            return match Self::retained_signal(tx, target, name, requested_run, &digest, &command, &retained).await {
                 Ok(response) => Ok(self.delivered(tx, &response, true).await?),
                 Err(RuntimeError::Protocol { response, .. }) => Ok(Self::refused(target, name, requested_run, &response)),
                 Err(error) => Err(error),

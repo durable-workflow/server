@@ -388,7 +388,7 @@ async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
     assert_eq!(status, StatusCode::CREATED, "{response}");
     assert!(response["server_capabilities"].get(capability).is_none());
 
-    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":false}')"#).await;
+    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":{"active":false}}')"#).await;
     let run = start(&app, "before-staged-activation").await;
     let poll_path = "/api/worker/workflow-tasks/poll";
     let mut poll = json!({"worker_id":"staged","task_queue":"test","timeout_seconds":0,"poll_request_id":"before-activation"});
@@ -399,7 +399,7 @@ async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
     assert_eq!(task[patch_field], json!({"turn_sequence":1,"states":{"rate":"inactive"}}));
     assert!(task["workflow_task_turn"].get(patch_field).is_none());
 
-    database.execute(r#"UPDATE dw_staged_workflow_patches SET patches='{"rate":true}' WHERE namespace='default' AND task_queue='test'"#).await;
+    database.execute(r#"UPDATE dw_staged_workflow_patches SET patches='{"rate":{"active":true}}' WHERE namespace='default' AND task_queue='test'"#).await;
     let (status, exact) = request_protocol(&app, "POST", poll_path, poll.clone(), "1.24").await;
     assert_eq!(status, StatusCode::OK, "{exact}");
     assert_eq!(&exact["task"], task);
@@ -861,7 +861,7 @@ async fn a_committed_staged_marker_routes_workflow_claims_to_a_compatible_worker
     let register_path = "/api/worker/register";
     let (status, capable) = request_protocol(&app, "POST", register_path, registration("capable", json!(["rate"])), "1.20").await;
     assert_eq!(status, StatusCode::CREATED, "{capable}");
-    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":true}')"#).await;
+    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":{"active":true}}')"#).await;
     let marked = start(&app, "marked-rate").await;
     let scoped_poll = |worker: &str, request_id: &str| json!({
         "worker_id":worker,"task_queue":"test","timeout_seconds":0,"poll_request_id":request_id,

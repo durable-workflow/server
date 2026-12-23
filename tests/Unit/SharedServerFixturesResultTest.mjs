@@ -55,7 +55,6 @@ test('pull requests run without a path filter and push keeps the one path list',
   // Inputs the fixture jobs read besides the Native crate.
   for (const input of [
     'resources/platform-protocol-specs/workflow-task-completion-limits-v1-vectors.json',
-    'resources/platform-protocol-specs/command-key-legacy-v1-vectors.json',
     'regression-corpus-policy.json',
     'scripts/conformance/native-database-tls.sh',
     'scripts/ci/shared-server-fixtures/changes.mjs',

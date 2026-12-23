@@ -225,7 +225,7 @@ async fn a_rejected_update_under_the_identity_is_not_replayed_for_another_tuple(
         json!({"input":[1],"request_id":"seed-rejected"})).await;
     assert!(status.is_client_error(), "{rejected}");
     let claimed = identity("acme", "update_workflow", "evt-r", "update_name", "set");
-    preclaim(&database, "request_id='seed-rejected'", &claimed, false).await;
+    preclaim(&database, "command_type='update' AND workflow_instance_id='bridge-rejected-claim'", &claimed, false).await;
     let updates = "SELECT COUNT(*) FROM workflow_updates WHERE workflow_instance_id='bridge-rejected-claim'".to_owned();
     let commands = "SELECT COUNT(*) FROM workflow_commands WHERE workflow_instance_id='bridge-rejected-claim'".to_owned();
     let before = (count(&database, updates.clone()).await, count(&database, commands.clone()).await);

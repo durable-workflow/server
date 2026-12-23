@@ -152,7 +152,7 @@ pub(super) enum UpdateAdmitted {
     /// A durable rejection, written in the transaction.
     Rejected { update_id: String, outcome: Option<&'static str> },
     /// The admitted update, or the receipt its key or bridge identity holds.
-    Accepted { update_id: String, retained: bool, intent_verified: bool },
+    Accepted { update_id: String, retained: bool },
 }
 
 /// The run a validated update's validation task is for.
@@ -534,9 +534,9 @@ where
         let admission = UpdateAdmission { workflow_id, selected_run, name, prepared: &prepared, context: context.as_ref(),
             codec: codec.clone(), limits, external, approval: approval.as_ref(), bridge, trace_parent, key, request_id,
             digest: digest.as_deref(), wait_for };
-        let (update_id, retained, intent_verified) = match self.admit_update_in(&mut tx, &admission).await? {
+        let (update_id, retained) = match self.admit_update_in(&mut tx, &admission).await? {
             UpdateAdmitted::Answer(status, answer) => return Ok((status, answer)),
-            UpdateAdmitted::Accepted { update_id, retained, intent_verified } => (update_id, retained, intent_verified),
+            UpdateAdmitted::Accepted { update_id, retained } => (update_id, retained),
             UpdateAdmitted::Rejected { update_id, outcome } => {
                 tx.commit().await?;
                 let update = Self::query(UPDATE_ROW)
@@ -592,7 +592,7 @@ where
                         let timeout = super::laravel_validation::integer(&request_body_timeout(&body));
                         self.record_validator_rejection(workflow_id, &run_id, name, &prepared, request_id,
                             context.clone(), codec, failure, validation_errors, wait_for, timeout,
-                            if protected { digest.as_deref() } else { None }, if protected { external } else { None })
+                            digest.as_deref(), if protected { external } else { None })
                             .await
                     }
                     super::update_validation::Validation::Failed(status, failure) => {
@@ -616,7 +616,7 @@ where
         if let Some(key) = key {
             response["request_id"] = json!(key);
             response["retained"] = json!(retained);
-            response["intent_verified"] = json!(intent_verified);
+            response["intent_verified"] = json!(true);
         }
         Ok((status, response))
     }
@@ -652,22 +652,12 @@ where
         {
             self.claim_external_in(tx, reference, uri).await?;
         }
-        if protected && matches!(keyed, Some((_, None))) {
-            return Err(super::command_intent::ambiguous_key(workflow_id));
-        }
         if let (Some((command, retained)), Some(digest)) = (&keyed, digest)
-            && super::command_intent::compare(retained.as_deref(), digest) == super::command_intent::Intent::Different
+            && retained != digest
         {
             return Err(super::command_intent::conflict(workflow_id, "update", &DB::string(command, "id")?,
                 DB::optional_string(command, "outcome")?.as_deref(),
                 vec![if selected_run.is_some() { "target_or_arguments" } else { "arguments" }]));
-        }
-        if let Some((command, None)) = &keyed
-            && let Some(selected) = selected_run
-            && selected != DB::string(command, "workflow_run_id")?
-        {
-            return Err(super::command_intent::conflict(workflow_id, "update", &DB::string(command, "id")?,
-                DB::optional_string(command, "outcome")?.as_deref(), vec!["target"]));
         }
         if keyed.is_none() && selected_run.is_some_and(|selected| selected != run_id) {
             return Err(refuse(
@@ -709,16 +699,9 @@ where
         let update_id = if let Some(existing) = existing {
             // Look up the original receipt before validating changed arguments
             // or admitting another mutation. No result or event is rewritten.
-            // A caller key's verified intent already matched above, across
-            // runs; a receipt from before intent digests must keep its name.
-            // A bridge key keeps its own run binding.
-            let keyed_receipt = keyed.is_some();
-            if keyed_receipt && DB::string(&existing, "update_name")? != name {
-                let (command, _) = keyed.as_ref().expect("keyed receipt");
-                return Err(super::command_intent::conflict(workflow_id, "update", &DB::string(command, "id")?,
-                    DB::optional_string(command, "outcome")?.as_deref(), vec!["name"]));
-            }
-            if !keyed_receipt && (DB::string(&existing, "update_name")? != name
+            // A caller key's intent already matched above, across runs. A
+            // bridge key keeps its own run binding.
+            if keyed.is_none() && (DB::string(&existing, "update_name")? != name
                 || DB::string(&existing, "workflow_run_id")? != run_id)
             {
                 return Err(refuse(
@@ -906,7 +889,7 @@ where
                         run: &run,
                         name,
                         prepared,
-                        intent: if protected { digest } else { None },
+                        intent: digest,
                         request_id,
                         context: context.cloned(),
                         reason,
@@ -971,8 +954,7 @@ where
                 .map_err(|error| at_update_lookup(error, UpdateLookup::TaskEnqueue))?;
             update_id
         };
-        Ok(UpdateAdmitted::Accepted { update_id, retained: keyed.is_some(),
-            intent_verified: keyed.as_ref().is_none_or(|(_, digest)| digest.is_some()) })
+        Ok(UpdateAdmitted::Accepted { update_id, retained: keyed.is_some() })
     }
 
     /// Reads a retained update by id without admitting anything (#1131).
@@ -1112,7 +1094,7 @@ where
         };
         if let Some(intent) = intent
             && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "update", request_id).await?
-            && super::command_intent::compare(retained.as_deref(), intent) != super::command_intent::Intent::Same
+            && retained != intent
         {
             return Err(super::command_intent::conflict(workflow_id, "update", &DB::string(&command, "id")?,
                 DB::optional_string(&command, "outcome")?.as_deref(), vec!["arguments"]));

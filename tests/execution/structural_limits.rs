@@ -145,8 +145,8 @@ async fn updates_over_a_structural_limit_are_rejected_durably_like_php() {
     let mut retained = big.clone();
     retained["request_id"] = json!("big");
     retained["retained"] = json!(true);
-    retained["intent_verified"] = json!(false);
-    assert_eq!(retried, retained, "the original raw-key rejection is explicitly unverified");
+    retained["intent_verified"] = json!(true);
+    assert_eq!(retried, retained);
 
     let (status, accepted) = request(&app, "POST", path, json!({"input":note("a"),"wait_for":"accepted"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
