@@ -1,5 +1,7 @@
 -- The complete schema of this Server, for a new database. It's the output of
--- pg_dump, without its comments and settings.
+-- pg_dump, without its comments and settings. The indexes stand in the order
+-- in which former versions created them: among equal costs, PostgreSQL takes
+-- the oldest index.
 
 CREATE TABLE public.activity_attempts (
     id character varying(26) NOT NULL,
@@ -1811,60 +1813,6 @@ CREATE INDEX child_calls_parent_seq ON public.workflow_child_calls USING btree (
 
 CREATE INDEX child_calls_parent_status ON public.workflow_child_calls USING btree (parent_workflow_run_id, status);
 
-CREATE INDEX dw_activity_executions_status ON public.activity_executions USING btree (status);
-
-CREATE INDEX dw_child_calls_run_status_sequence ON public.workflow_child_calls USING btree (parent_workflow_run_id, status, sequence);
-
-CREATE INDEX dw_child_supervisions_child ON public.dw_child_supervisions USING btree (child_workflow_instance_id);
-
-CREATE INDEX dw_child_supervisions_link ON public.dw_child_supervisions USING btree (workflow_link_id);
-
-CREATE INDEX dw_child_supervisions_namespace ON public.dw_child_supervisions USING btree (namespace);
-
-CREATE UNIQUE INDEX dw_child_supervisions_run_link ON public.dw_child_supervisions USING btree (supervising_workflow_run_id, workflow_link_id);
-
-CREATE INDEX dw_command_intents_namespace ON public.dw_command_intents USING btree (namespace);
-
-CREATE INDEX dw_external_payload_deletions_due ON public.dw_external_payload_deletions USING btree (namespace, updated_at, id);
-
-CREATE UNIQUE INDEX dw_external_payload_deletions_uri ON public.dw_external_payload_deletions USING btree (namespace, storage_uri_sha256);
-
-CREATE INDEX dw_poll_receipts_expiration ON public.dw_poll_receipts USING btree (expires_at);
-
-CREATE INDEX dw_query_cache_expiration ON public.dw_query_cache USING btree (expiration, key);
-
-CREATE INDEX dw_run_command_contracts_namespace ON public.dw_run_command_contracts USING btree (namespace);
-
-CREATE INDEX dw_run_summary_outbox_run ON public.dw_run_summary_outbox USING btree (run_id, id);
-
-CREATE INDEX dw_service_admission_counters_expiry ON public.dw_service_admission_counters USING btree (expires_at);
-
-CREATE INDEX dw_service_call_deadlines_due ON public.dw_service_call_deadlines USING btree (call_deadline_at, service_call_id);
-
-CREATE INDEX dw_stream_reclaims_due ON public.dw_stream_reclaims USING btree (namespace, reclaim_at, stream_id);
-
-CREATE INDEX dw_waterline_sessions_credential ON public.dw_waterline_sessions USING btree (token_fingerprint, created_at);
-
-CREATE INDEX dw_waterline_sessions_expiry ON public.dw_waterline_sessions USING btree (expires_at);
-
-CREATE INDEX dw_waterline_sessions_idle_expiry ON public.dw_waterline_sessions USING btree (idle_expires_at);
-
-CREATE INDEX dw_worker_incarnation_authority ON public.dw_worker_registration_incarnations USING btree (namespace, worker_id, status);
-
-CREATE INDEX dw_worker_incarnation_retention ON public.dw_worker_registration_incarnations USING btree (status, finished_at);
-
-CREATE INDEX dw_workflow_run_summaries_retention ON public.workflow_run_summaries USING btree (namespace, closed_at, id);
-
-CREATE INDEX dw_workflow_runs_status_deadline ON public.workflow_runs USING btree (status, cancellation_deadline_at);
-
-CREATE INDEX dw_workflow_tasks_poll ON public.workflow_tasks USING btree (namespace, queue, task_type, status, available_at);
-
-CREATE INDEX dw_workflow_tasks_run_fence ON public.workflow_tasks USING btree (workflow_run_id, task_type, status);
-
-CREATE INDEX dw_workflow_tasks_scoped_dispatch ON public.workflow_tasks USING btree (namespace COLLATE "C", queue COLLATE "C", task_type COLLATE "C", status COLLATE "C", priority, available_at, id);
-
-CREATE INDEX dw_workflow_turn_inputs_turn ON public.dw_workflow_turn_inputs USING btree (workflow_run_id, turn_sequence, history_sequence);
-
 CREATE INDEX jobs_queue_index ON public.jobs USING btree (queue);
 
 CREATE INDEX runtime_credentials_expires_at_index ON public.runtime_credentials USING btree (expires_at);
@@ -2440,6 +2388,60 @@ CREATE INDEX workflow_worker_sessions_namespace_lease_owner_status_index ON publ
 CREATE INDEX workflow_worker_sessions_namespace_queue_status_index ON public.workflow_worker_sessions USING btree (namespace, queue, status);
 
 CREATE INDEX workflow_worker_sessions_namespace_status_index ON public.workflow_worker_sessions USING btree (namespace, status);
+
+CREATE INDEX dw_workflow_tasks_poll ON public.workflow_tasks USING btree (namespace, queue, task_type, status, available_at);
+
+CREATE INDEX dw_worker_incarnation_authority ON public.dw_worker_registration_incarnations USING btree (namespace, worker_id, status);
+
+CREATE INDEX dw_worker_incarnation_retention ON public.dw_worker_registration_incarnations USING btree (status, finished_at);
+
+CREATE INDEX dw_stream_reclaims_due ON public.dw_stream_reclaims USING btree (namespace, reclaim_at, stream_id);
+
+CREATE INDEX dw_service_call_deadlines_due ON public.dw_service_call_deadlines USING btree (call_deadline_at, service_call_id);
+
+CREATE INDEX dw_service_admission_counters_expiry ON public.dw_service_admission_counters USING btree (expires_at);
+
+CREATE UNIQUE INDEX dw_external_payload_deletions_uri ON public.dw_external_payload_deletions USING btree (namespace, storage_uri_sha256);
+
+CREATE INDEX dw_external_payload_deletions_due ON public.dw_external_payload_deletions USING btree (namespace, updated_at, id);
+
+CREATE INDEX dw_query_cache_expiration ON public.dw_query_cache USING btree (expiration, key);
+
+CREATE INDEX dw_poll_receipts_expiration ON public.dw_poll_receipts USING btree (expires_at);
+
+CREATE INDEX dw_workflow_tasks_scoped_dispatch ON public.workflow_tasks USING btree (namespace COLLATE "C", queue COLLATE "C", task_type COLLATE "C", status COLLATE "C", priority, available_at, id);
+
+CREATE INDEX dw_run_command_contracts_namespace ON public.dw_run_command_contracts USING btree (namespace);
+
+CREATE INDEX dw_command_intents_namespace ON public.dw_command_intents USING btree (namespace);
+
+CREATE UNIQUE INDEX dw_child_supervisions_run_link ON public.dw_child_supervisions USING btree (supervising_workflow_run_id, workflow_link_id);
+
+CREATE INDEX dw_child_supervisions_link ON public.dw_child_supervisions USING btree (workflow_link_id);
+
+CREATE INDEX dw_child_supervisions_child ON public.dw_child_supervisions USING btree (child_workflow_instance_id);
+
+CREATE INDEX dw_child_supervisions_namespace ON public.dw_child_supervisions USING btree (namespace);
+
+CREATE INDEX dw_workflow_runs_status_deadline ON public.workflow_runs USING btree (status, cancellation_deadline_at);
+
+CREATE INDEX dw_activity_executions_status ON public.activity_executions USING btree (status);
+
+CREATE INDEX dw_workflow_run_summaries_retention ON public.workflow_run_summaries USING btree (namespace, closed_at, id);
+
+CREATE INDEX dw_child_calls_run_status_sequence ON public.workflow_child_calls USING btree (parent_workflow_run_id, status, sequence);
+
+CREATE INDEX dw_workflow_tasks_run_fence ON public.workflow_tasks USING btree (workflow_run_id, task_type, status);
+
+CREATE INDEX dw_workflow_turn_inputs_turn ON public.dw_workflow_turn_inputs USING btree (workflow_run_id, turn_sequence, history_sequence);
+
+CREATE INDEX dw_waterline_sessions_credential ON public.dw_waterline_sessions USING btree (token_fingerprint, created_at);
+
+CREATE INDEX dw_waterline_sessions_expiry ON public.dw_waterline_sessions USING btree (expires_at);
+
+CREATE INDEX dw_waterline_sessions_idle_expiry ON public.dw_waterline_sessions USING btree (idle_expires_at);
+
+CREATE INDEX dw_run_summary_outbox_run ON public.dw_run_summary_outbox USING btree (run_id, id);
 
 ALTER TABLE ONLY public.dw_command_trace_parents
     ADD CONSTRAINT dw_command_trace_parents_command_id_fkey FOREIGN KEY (command_id) REFERENCES public.workflow_commands(id) ON DELETE CASCADE;
