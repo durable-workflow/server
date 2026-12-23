@@ -297,11 +297,6 @@ store_methods! {
                 } else { compiled.clone() };
                 let predecessor = predecessor.replace(" AND t.status IN ('ready','leased')", "")
                     .replace(" FORCE INDEX (dw_workflow_tasks_poll) STRAIGHT_JOIN ", " JOIN ");
-                // The shared template reads JSON with PostgreSQL's operator.
-                let predecessor = if DB::NAME == "MySQL" {
-                    predecessor.replace("t.payload->>'resume_source_kind'", "JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.resume_source_kind'))")
-                        .replace("o.payload->>'resume_source_kind'", "JSON_UNQUOTE(JSON_EXTRACT(o.payload,'$.resume_source_kind'))")
-                } else { predecessor };
                 let expected = self.poll_work_candidates(&predecessor, wake).await;
                 let actual = self.poll_work_candidates(&compiled, wake).await;
                 assert_eq!(actual, expected, "{size} tasks / wake={wake}");

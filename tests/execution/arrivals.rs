@@ -409,3 +409,104 @@ async fn a_worker_of_the_previous_release_gets_no_workflow_task() {
     lab.completes(&task, json!([answered(&update), completes_run()])).await;
     lab.close().await;
 }
+
+/// Adds a ready workflow task to the run. The Server gives a run one open
+/// task, so a second one is written by hand, as an earlier release could leave it.
+async fn add_task(lab: &Lab, id: &str, kind: &str) {
+    lab.database.execute(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight) \
+         SELECT '01ZZZZZZZZZZZZZZZZZZZZZZZ{id}',id,'workflow','ready','{{\"resume_source_kind\":\"{kind}\"}}',queue,created_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight \
+         FROM workflow_runs WHERE id='{}'", lab.run["run_id"].as_str().unwrap()))).await;
+}
+
+const UPDATES: [&str; 3] = ["set", "refuse", "throw"];
+
+/// A run with an open activity, whose workflow task worker `w` has. Worker
+/// `other` could take any task of it.
+async fn held(made_by: &str) -> (Lab, Value) {
+    let lab = Lab::new(activity()).await;
+    worker(&lab.app, "other", json!(UPDATES)).await;
+    lab.signal("go").await;
+    let held = lab.claim("w").await;
+    lab.database.execute(sqlx::AssertSqlSafe(format!(
+        "UPDATE workflow_tasks SET payload='{{\"resume_source_kind\":\"{made_by}\"}}' WHERE id='{}'", held["task_id"].as_str().unwrap()))).await;
+    (lab, held)
+}
+
+fn timer() -> Value {
+    json!([{"type": "start_timer", "delay_seconds": 600}])
+}
+
+// While one worker has a run, no other gets a workflow task of it, whatever
+// made the two tasks. A run's activities don't wait for its workflow task.
+#[tokio::test]
+async fn a_run_that_a_worker_has_gives_no_other_workflow_task() {
+    let kinds = ["workflow_signal", "workflow_update", "timer", "activity_execution", "child_workflow_run", "cancellation_request"];
+    let pairs = kinds.map(|waiting| ("workflow_signal", waiting)).into_iter()
+        .chain([("workflow_update", "workflow_signal"), ("workflow_update", "timer"), ("workflow_update", "workflow_update")]);
+    for (made_by, waiting) in pairs {
+        let (lab, task) = held(made_by).await;
+        add_task(&lab, "Z", waiting).await;
+        for name in ["other", "w"] {
+            assert_eq!(lab.poll(name, "workflow").await, Value::Null, "{made_by} held, {waiting} for {name}");
+        }
+        assert!(lab.poll("other", "activity").await.is_object(), "{waiting}: the activity runs beside the workflow task");
+        lab.completes(&task, timer()).await;
+        assert_eq!(lab.claim("other").await["task_id"], "01ZZZZZZZZZZZZZZZZZZZZZZZZ", "{made_by} held, {waiting}");
+        assert_eq!(lab.poll("w", "workflow").await, Value::Null, "{made_by} held, {waiting}");
+        lab.close().await;
+    }
+}
+
+#[tokio::test]
+async fn two_workers_that_poll_at_once_get_one_workflow_task_of_a_run() {
+    for _ in 0..5 {
+        let (lab, task) = held("workflow_signal").await;
+        add_task(&lab, "Y", "timer").await;
+        add_task(&lab, "Z", "workflow_update").await;
+        lab.completes(&task, timer()).await;
+        let (first, second) = tokio::join!(lab.poll("w", "workflow"), lab.poll("other", "workflow"));
+        assert!(first.is_object() != second.is_object(), "{first}\n{second}");
+        lab.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_run_changes_its_worker_with_its_lease() {
+    // The lease ends: another worker gets one task, and the late answer counts for nothing.
+    let (lab, late) = held("workflow_signal").await;
+    add_task(&lab, "Z", "timer").await;
+    lab.database.execute(sqlx::AssertSqlSafe(format!(
+        "UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00' WHERE id='{}'", late["task_id"].as_str().unwrap()))).await;
+    lab.claim("other").await;
+    for name in ["w", "other"] {
+        assert_eq!(lab.poll(name, "workflow").await, Value::Null, "{name}");
+    }
+    let (status, body) = lab.call(&late, "complete", json!({"commands": timer()})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    lab.close().await;
+
+    // The worker starts again under its own id: its task is free for the other.
+    let (lab, _) = held("workflow_signal").await;
+    add_task(&lab, "Z", "timer").await;
+    worker(&lab.app, "w", json!(UPDATES)).await;
+    lab.claim("other").await;
+    assert_eq!(lab.poll("w", "workflow").await, Value::Null);
+    lab.close().await;
+}
+
+#[tokio::test]
+async fn a_completion_brings_one_workflow_task_of_a_run() {
+    let (lab, task) = held("workflow_signal").await;
+    for (id, kind) in [("X", "workflow_signal"), ("Y", "workflow_update"), ("Z", "timer")] {
+        add_task(&lab, id, kind).await;
+    }
+    let (status, body) = lab.call(&task, "complete", json!({"commands": timer(), "workflow_poll":
+        {"worker_id": "w", "task_queue": "test", "poll_request_id": "next", "timeout_seconds": 0}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["workflow_poll"]["answer"]["task"].is_object(), "{body}");
+    for name in ["other", "w"] {
+        assert_eq!(lab.poll(name, "workflow").await, Value::Null, "{name}");
+    }
+    lab.close().await;
+}
