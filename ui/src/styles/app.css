@@ -1015,9 +1015,6 @@ details > summary {
 }
 
 .queue-card__stats {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr));
-  gap: 0.5rem;
   margin: 0.5rem 0;
 }
 
@@ -1037,4 +1034,44 @@ details > summary {
   .button {
     border: 1px solid CanvasText;
   }
+}
+
+.search {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.search .field {
+  flex: 1 1 14rem;
+  max-width: 32rem;
+}
+
+.panel__submit {
+  align-self: flex-start;
+}
+
+hr {
+  width: 100%;
+  margin: 0.25rem 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+details.panel > summary {
+  justify-content: flex-start;
+}
+
+details.panel:not([open]) > summary {
+  border-bottom: 0;
+}
+
+details.panel > summary::before {
+  content: '▸';
+  color: var(--text-muted);
+}
+
+details.panel[open] > summary::before {
+  content: '▾';
 }
