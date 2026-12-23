@@ -2,11 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "durable-workflow.v2.cluster-info-envelope",
   "title": "Durable Workflow cluster-info envelope",
-  "description": "Normative JSON Schema for the response body of GET /api/cluster/info on the native Durable Workflow Server. The envelope advertises server identity and build, capability flags, request and structural limits, the request namespace's storage policy, discovery paths, the members the native Server deliberately leaves out (native_unqualified), and the nested protocol manifests it publishes (client_compatibility, control_plane, worker_protocol, auth_composition_contract, principal_attribution_contract, service_catalog_read_contract, nexus_contract, message_streams_contract). Each nested manifest carries its own schema id and version; this envelope pins its key, identity and top-level shape, and per-manifest field shapes stay normative under the manifest's own schema id. Catalog 19 replaced the retired PHP Server 2.x envelope: topology, coordination_health and worker_fleet remain optional members that the native Server does not send, and task_repair, surface_stability_contract, platform_protocol_specs, platform_conformance_suite, sdk_neutrality_contract, bridge_adapter_outcome_contract, replay_verification_contract and package_provenance are no longer part of the envelope. Unknown members are allowed so that additive members stay minor changes.",
+  "description": "Normative JSON Schema for the response body of GET /api/cluster/info on the native Durable Workflow Server. The envelope advertises server identity and build, capability flags, request and structural limits, the request namespace's storage policy, discovery paths, and the nested protocol manifests it publishes (client_compatibility, control_plane, worker_protocol, auth_composition_contract, service_catalog_read_contract, message_streams_contract). Each nested manifest carries its own schema id and version; this envelope pins its key, identity and top-level shape, and per-manifest field shapes stay normative under the manifest's own schema id. Catalog 19 replaced the retired PHP Server 2.x envelope: topology, coordination_health and worker_fleet remain optional members that the native Server does not send, and task_repair, surface_stability_contract, platform_protocol_specs, platform_conformance_suite, sdk_neutrality_contract, bridge_adapter_outcome_contract, replay_verification_contract and package_provenance are no longer part of the envelope. Catalog 21 removed native_unqualified, principal_attribution_contract, nexus_contract, qualified_for_php_takeover and the capability flags that were always false. Unknown members are allowed so that additive members stay minor changes.",
   "type": "object",
   "x-durable-workflow-catalog-entry": "cluster_info_envelope",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 20,
+  "x-durable-workflow-catalog-version": 21,
   "x-durable-workflow-evolution-rule": "additive_minor_breaking_major",
   "x-durable-workflow-object-families": [
     {
@@ -30,17 +30,13 @@
     "limits",
     "structural_limits",
     "discovery",
-    "native_unqualified",
     "client_compatibility",
     "control_plane",
     "worker_protocol",
     "auth_composition_contract",
-    "principal_attribution_contract",
     "service_catalog_read_contract",
-    "nexus_contract",
     "message_streams_contract",
-    "payload_codec",
-    "qualified_for_php_takeover"
+    "payload_codec"
   ],
   "additionalProperties": true,
   "properties": {
@@ -108,14 +104,14 @@
     },
     "supported_sdk_versions": {
       "type": "object",
-      "description": "Per-client supported version range, keyed php, python, rust and cli. Diagnostic; the normative compatibility surface is `client_compatibility`, which carries the same ranges.",
+      "description": "The versions whose workers can run tasks on this Server, keyed go, php, python, rust, typescript and cli. Programs without a worker may use older versions. `client_compatibility` carries the same ranges.",
       "additionalProperties": {
         "type": "string"
       }
     },
     "capabilities": {
       "type": "object",
-      "description": "Map of capability flag to value. Booleans signal feature availability; false names a feature, or a published PHP Server manifest, that the server does not serve. Arrays enumerate supported codecs and compression algorithms; objects carry versioned descriptors. Adding a new capability is a minor change; removing one is a major change.",
+      "description": "Map of capability flag to value. Booleans signal feature availability; an absent flag means the same as false. Arrays enumerate supported codecs and compression algorithms; objects carry versioned descriptors. Adding a new capability is a minor change; removing one is a major change.",
       "required": [
         "workflow_tasks",
         "activity_tasks",
@@ -127,10 +123,6 @@
         "payload_codec_envelope",
         "payload_codec_envelope_responses",
         "runtime_external_payload_transport",
-        "bridge_adapter_outcome_contract",
-        "replay_verification_contract",
-        "external_executor_config_contract",
-        "invocable_carrier_contract",
         "payload_codecs",
         "response_compression"
       ],
@@ -212,10 +204,6 @@
         "payload_codec_envelope": {"type": "boolean"},
         "payload_codec_envelope_responses": {"type": "boolean"},
         "runtime_external_payload_transport": {"type": "boolean", "const": true},
-        "bridge_adapter_outcome_contract": {"type": "boolean"},
-        "replay_verification_contract": {"type": "boolean"},
-        "external_executor_config_contract": {"type": "boolean"},
-        "invocable_carrier_contract": {"type": "boolean"},
         "payload_codecs": {
           "type": "array",
           "const": ["avro"],
@@ -296,11 +284,6 @@
         "operator_metrics_path": {"type": "string", "minLength": 1},
         "task_repair_path": {"type": "string", "minLength": 1}
       }
-    },
-    "native_unqualified": {
-      "type": "object",
-      "description": "Members of the retired PHP Server 2.x envelope that the native Server deliberately leaves out. Each key names a member or member path; each value gives the reason. Consumers must treat a listed member as unavailable rather than as an error.",
-      "additionalProperties": {"type": "string", "minLength": 1}
     },
     "client_compatibility": {
       "type": "object",
@@ -449,16 +432,6 @@
         "version": {"type": "integer", "minimum": 1}
       }
     },
-    "principal_attribution_contract": {
-      "type": "object",
-      "description": "Principal attribution manifest: how the server records the authenticated principal on commands and history. Full shape is normative under its own schema id.",
-      "required": ["schema", "version"],
-      "additionalProperties": true,
-      "properties": {
-        "schema": {"type": "string", "const": "durable-workflow.v2.principal-attribution.contract"},
-        "version": {"type": "integer", "minimum": 1}
-      }
-    },
     "service_catalog_read_contract": {
       "type": "object",
       "description": "Service catalog read manifest. SDKs require it before calling the service catalog reads. Full shape is normative under its own schema id.",
@@ -466,16 +439,6 @@
       "additionalProperties": true,
       "properties": {
         "schema": {"type": "string", "const": "durable-workflow.v2.service-catalog-read.contract"},
-        "version": {"type": "integer", "minimum": 1}
-      }
-    },
-    "nexus_contract": {
-      "type": "object",
-      "description": "Nexus manifest, published beside capabilities.nexus, for service operations started from workflow code and the client service-call routes. Full shape is normative under its own schema id.",
-      "required": ["schema", "version"],
-      "additionalProperties": true,
-      "properties": {
-        "schema": {"type": "string", "const": "durable-workflow.v2.nexus.contract"},
         "version": {"type": "integer", "minimum": 1}
       }
     },
@@ -493,10 +456,6 @@
       "type": "string",
       "const": "avro",
       "description": "The sole Durable Workflow 2.0 payload codec, the same value as capabilities.payload_codecs."
-    },
-    "qualified_for_php_takeover": {
-      "type": "boolean",
-      "description": "Whether this build is qualified to take over a PHP Server 2.x database. The native Server reports false."
     },
     "worker_fleet": {
       "type": "object",
@@ -520,7 +479,7 @@
     },
     "topology": {
       "type": "object",
-      "description": "Optional and not published by the native Server, which runs one process role (see `native_unqualified.topology`). The retired PHP Server 2.x topology manifest. Kept optional because the CLI's server:info command still renders it when a server sends it.",
+      "description": "Optional and not published by the native Server, which runs one process role. The retired PHP Server 2.x topology manifest. Kept optional because the CLI's server:info command still renders it when a server sends it.",
       "required": ["schema", "version", "supported_shapes", "current_shape"],
       "additionalProperties": true,
       "properties": {

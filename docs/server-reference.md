@@ -1883,8 +1883,11 @@ heartbeat and close carry it too; a session request without it is refused with
 workflow task with the token the activity request carried. An administrator
 can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
 no worker's token.
-This proof applies to every worker by default. Upgrade workers before upgrading
-the Server. `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
+This proof applies to every worker by default. Workers need the PHP SDK 3.49.0,
+the Python SDK 2.42.0 or the Rust SDK 5.11.0, or later. An older one is refused when it
+registers, with `409 worker_sdk_too_old` and the version it needs. Programs that only
+start workflows or ask about them can use older versions.
+`DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
 compatibility opt-down that requires the token only from declaring workers;
 non-declaring workers retain the cross-worker authorization exposure while it
 is selected.
@@ -1996,8 +1999,8 @@ Server-owned cache keys and metric label sets are governed by the bounded-growth
 policy in `config/dw-bounded-growth.php`; the human-readable inventory lives in
 `docs/bounded-growth.md`.
 
-Native runs only as a standalone HTTP server process, so cluster discovery
-publishes no `topology` manifest; `native_unqualified.topology` says so.
+The Server runs only as a standalone HTTP process, so cluster discovery
+publishes no `topology` manifest.
 `DW_SERVER_TOPOLOGY_SHAPE=embedded` or `split_control_execution`, and
 `DW_SERVER_PROCESS_CLASS=scheduler_node` or `worker_node`, refuse startup (see
 the configuration audit table below). PHP Server 2.x published a `topology`

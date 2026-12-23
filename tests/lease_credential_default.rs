@@ -63,6 +63,41 @@ async fn every_worker_proves_its_registration_by_default() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{registered}");
+
+    // An SDK that never sends the token hears so at once, not at its first task.
+    for (runtime, version, expected) in [
+        ("python", "2.41.0", StatusCode::CONFLICT),
+        ("python", "2.42.0", StatusCode::CREATED),
+        ("php", "3.48.1", StatusCode::CONFLICT),
+        ("rust", "5.10.0", StatusCode::CONFLICT),
+    ] {
+        let sdk = format!("durable-workflow-{runtime}/{version}");
+        let (status, body) = request(
+            &app,
+            "POST",
+            "/api/worker/register",
+            json!({
+                "worker_id": format!("{runtime}-{version}"),
+                "task_queue": "test",
+                "runtime": runtime,
+                "sdk_version": sdk,
+                "capability_manifest": {
+                    "local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
+                    "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18"},
+                    "sticky_execution": {"supported": false, "minimum_protocol_version": "1.18"}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, expected, "{sdk}: {body}");
+        if expected == StatusCode::CONFLICT {
+            assert_eq!(body["reason"], "worker_sdk_too_old", "{body}");
+            assert_eq!(body["registered"], false, "{body}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains(&format!("SDK {version} can't complete tasks on this Server. Upgrade to ")), "{message}");
+        }
+    }
+
     assert_eq!(
         registered["server_capabilities"]["lease_registration_token"]["required_for_every_worker"],
         true,

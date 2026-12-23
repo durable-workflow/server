@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "116"
+  version: "117"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -21,7 +21,7 @@ x-durable-workflow-worker-protocol-negotiation:
   fail_closed_on: [missing_header, malformed_version, different_major, minor_greater_than_advertised]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 20
+x-durable-workflow-catalog-version: 21
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
   server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
@@ -2191,6 +2191,7 @@ components:
         application/json:
           schema:
             anyOf:
+              - $ref: "#/components/schemas/WorkerSdkTooOldFailure"
               - $ref: "#/components/schemas/WorkflowMetadataCapabilityFailure"
               - $ref: "#/components/schemas/PortableWorkerAffinityFailure"
               - $ref: "#/components/schemas/WorkerError"
@@ -2498,6 +2499,20 @@ components:
             minimum_protocol_version: { type: string, const: "1.17" }
             command_type: { type: string, const: open_condition_wait }
             command_field: { type: string, const: condition_wait_occurrence_id }
+    WorkerSdkTooOldFailure:
+      description: >-
+        The worker's SDK doesn't prove who holds a task's lease, so the Server
+        would refuse every result it sends. Show the message and stop.
+      allOf:
+        - $ref: "#/components/schemas/WorkerError"
+        - type: object
+          required: [registered, reason, message, sdk_version, minimum_sdk_version]
+          properties:
+            registered: { type: boolean, const: false }
+            reason: { type: string, const: worker_sdk_too_old }
+            message: { type: string, minLength: 1 }
+            sdk_version: { type: string, minLength: 1 }
+            minimum_sdk_version: { type: string, minLength: 1 }
     PortableWorkerAffinityFailure:
       allOf:
         - $ref: "#/components/schemas/WorkerError"

@@ -11,9 +11,7 @@ import pathlib
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-MANIFESTS = sorted((ROOT / "static/platform-conformance").glob("*.json")) + [
-    ROOT / "src/runtime/principal-attribution-contract.v2.json",
-]
+MANIFESTS = sorted((ROOT / "static/platform-conformance").glob("*.json"))
 SERVER = {None, "server", "durable-workflow/server"}
 PATH_KEYS = ("runner_path", "runner_command", "host_runner_path", "scenario_runner_path",
              "server_lifecycle_path", "php_worker_fixture", "php_client_fixture", "path", "command")

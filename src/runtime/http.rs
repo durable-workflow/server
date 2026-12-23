@@ -1567,13 +1567,6 @@ async fn cluster(
 ) -> Result<Json<Value>> {
     let auth_composition: Value = serde_json::from_str(include_str!("auth-composition.v1.json"))
         .expect("valid bundled carrier auth composition contract");
-    // Published PHP's `PrincipalAttributionContract::manifest()`, identical in
-    // Server 2.5.14, 2.10.0 and 2.11.0. Native records the authenticated
-    // principal as it describes. Its `host_runner_contract` names the native
-    // runners; the PHP-stack runner it named was retired in server#1727.
-    let principal_attribution: Value =
-        serde_json::from_str(include_str!("principal-attribution-contract.v2.json"))
-            .expect("valid bundled principal attribution contract");
     // Server 2.11.1's service catalog read contract. Native serves its eight
     // reads; the SDK requires this advertisement before calling them.
     let service_catalog: Value =
@@ -1616,7 +1609,7 @@ async fn cluster(
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
         "capabilities": control_capabilities, "structural_limits": structural_limits,
-        "discovery": super::cluster_info::discovery(), "native_unqualified": super::cluster_info::unqualified(),
+        "discovery": super::cluster_info::discovery(),
         "server_id": super::payload_discovery::server_id(), "default_namespace": "default",
         "namespace": namespace, "limits": limits,
         "supported_sdk_versions": super::cluster_info::supported_sdk_versions(),
@@ -1627,11 +1620,9 @@ async fn cluster(
             "worker_runtimes": super::worker_admission::worker_runtimes(),
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
         "auth_composition_contract": auth_composition,
-        "principal_attribution_contract": principal_attribution,
         "service_catalog_read_contract": service_catalog,
-        "nexus_contract": super::cluster_info::nexus_contract(),
         "message_streams_contract": super::message_streams::manifest(),
-        "payload_codec": "avro", "qualified_for_php_takeover": false}),
+        "payload_codec": "avro"}),
     ))
 }
 
