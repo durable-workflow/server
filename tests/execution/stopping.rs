@@ -30,7 +30,7 @@ async fn held_polls_end_when_the_server_is_told_to_stop() {
             let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
             let body = json!({"worker_id":"stopping","task_queue":"test","timeout_seconds":30}).to_string();
             client.write_all(format!("POST /api/worker/{kind}-tasks/poll HTTP/1.1\r\nHost: localhost\r\n\
-                Authorization: Bearer test-token\r\nX-Namespace: default\r\nX-Durable-Workflow-Protocol-Version: 1.19\r\n\
+                Authorization: Bearer test-token\r\nX-Namespace: default\r\nX-Durable-Workflow-Protocol-Version: 1.20\r\n\
                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             let mut answer = String::new();
             client.read_to_string(&mut answer).await.unwrap();
