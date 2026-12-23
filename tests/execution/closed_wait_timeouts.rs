@@ -47,12 +47,11 @@ async fn closed(case: &str) {
     let commands = json!(commands);
     let completed = finish_task(&app, &task, commands.clone()).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
-    if matches!(case, "cancel" | "terminate") {
-        let path = format!(
-            "/api/workflows/{}/{case}",
-            run["workflow_id"].as_str().unwrap()
-        );
-        let response = request(&app, "POST", &path, json!({"reason":"close wait probe"})).await;
+    let path = format!("/api/workflows/{}", run["workflow_id"].as_str().unwrap());
+    if case == "cancel" {
+        cancel_without_cleanup(&app, &database, &path, "close wait probe").await;
+    } else if case == "terminate" {
+        let response = request(&app, "POST", &format!("{path}/terminate"), json!({"reason":"close wait probe"})).await;
         assert_eq!(response.0, StatusCode::OK, "{}", response.1);
     }
 
@@ -76,7 +75,7 @@ async fn closed(case: &str) {
             });
         }
         "cancel" => expected.extend([
-            "CancelRequested",
+            "CooperativeCancellationRequested",
             "TimerCancelled",
             "TimerCancelled",
             "TimerCancelled",

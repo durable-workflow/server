@@ -639,7 +639,7 @@ async fn root_cancellation_keeps_the_original_condition_identity_and_deadline() 
         .await;
         let before = read(&app, namespace, &run, "history").await;
         let path = format!(
-            "/api/workflows/{}/cancel",
+            "/api/workflows/{}/terminate",
             run["workflow_id"].as_str().unwrap()
         );
         assert_eq!(

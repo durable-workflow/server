@@ -260,7 +260,7 @@ async fn an_idle_run_enters_cleanup_once_at_its_work_deadline_and_completes_time
     // A user's request during cleanup is audited, without replacing the
     // engine request or renewing its deadline.
     let before = task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_commands WHERE command_type='request_cancellation'").await;
-    let (status, duplicate) = request(&app, "POST", &format!("/api/workflows/tc-completed/runs/{}/request-cancellation",
+    let (status, duplicate) = request(&app, "POST", &format!("/api/workflows/tc-completed/runs/{}/cancel",
         run.as_str().unwrap()), json!({"reason": "user stop", "cleanup_timeout_seconds": 3600})).await;
     assert_eq!(status, StatusCode::OK, "{duplicate}");
     assert_eq!(duplicate["duplicate"], true);
@@ -403,24 +403,31 @@ async fn a_hard_deadline_before_detection_expires_without_entering() {
 
 // Vector 4: terminate and hard cancel preempt cleanup.
 #[tokio::test]
-async fn terminate_and_hard_cancel_preempt_cleanup() {
+async fn terminate_preempts_cleanup_and_cancel_leaves_it_as_it_is() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     cleanup_worker(&app, "cleanup-worker", true).await;
-    for (workflow, verb, event) in [("tc-terminated", "terminate", "WorkflowTerminated"), ("tc-cancelled", "cancel", "WorkflowCancelled")] {
-        let (run, _) = idle_in_cleanup(&app, workflow).await;
-        let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/{verb}"), json!({"reason": "operator"})).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let history = run_history(&app, &json!(workflow), &run).await;
-        assert!(events_of(&history, "WorkflowTimedOut").is_empty());
-        dump(if verb == "terminate" { "preempted_terminate" } else { "preempted_cancel" }, &history);
-        let closed = terminal(&history, event);
-        assert_eq!(closed["timeout_cleanup"]["outcome"], "preempted", "{closed}");
-        assert_eq!(closed["timeout_cleanup"]["timeout_kind"], "execution");
-        let (_, observed) = request(&app, "GET", &format!("/api/workflows/{workflow}/runs/{}/observation", run.as_str().unwrap()), Value::Null).await;
-        assert_eq!(observed["timeout_cleanup"], closed["timeout_cleanup"], "{observed}");
-        assert_listed(&app, workflow, &run, true).await;
-    }
+    let (run, history) = idle_in_cleanup(&app, "tc-closed").await;
+    let deadline = terminal(&history, "WorkflowTimeoutCleanupStarted")["cleanup_deadline_at"].clone();
+    let (status, body) = request(&app, "POST", "/api/workflows/tc-closed/cancel", json!({"reason": "operator", "cleanup_timeout_seconds": 3600})).await;
+    assert_eq!((status, &body["outcome"], &body["duplicate"]), (StatusCode::OK, &json!("cancellation_requested"), &json!(true)), "{body}");
+    let ends = instant(&body["cancellation_request"]["cleanup_deadline_at"]);
+    assert!((ends - instant(&deadline)).num_milliseconds().abs() < 1000, "{body}");
+    // The request is recorded, and the cleanup goes on as it was.
+    let asked = run_history(&app, &json!("tc-closed"), &run).await;
+    assert!(asked.as_array().unwrap().starts_with(history.as_array().unwrap()), "{asked}");
+
+    let (status, body) = request(&app, "POST", "/api/workflows/tc-closed/terminate", json!({"reason": "operator"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &json!("tc-closed"), &run).await;
+    assert!(events_of(&history, "WorkflowTimedOut").is_empty());
+    dump("preempted_terminate", &history);
+    let closed = terminal(&history, "WorkflowTerminated");
+    assert_eq!(closed["timeout_cleanup"]["outcome"], "preempted", "{closed}");
+    assert_eq!(closed["timeout_cleanup"]["timeout_kind"], "execution");
+    let (_, observed) = request(&app, "GET", &format!("/api/workflows/tc-closed/runs/{}/observation", run.as_str().unwrap()), Value::Null).await;
+    assert_eq!(observed["timeout_cleanup"], closed["timeout_cleanup"], "{observed}");
+    assert_listed(&app, "tc-closed", &run, true).await;
 }
 
 // Vector 10: an earlier user request owns cleanup, capped at the hard
@@ -435,7 +442,7 @@ async fn an_earlier_user_request_owns_cleanup_and_loses_to_the_hard_timeout() {
     let first = cleanup_poll(&app, "cleanup-worker").await;
     let (status, body) = cleanup_finish(&app, &first, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/tc-user/runs/{}/request-cancellation", run.as_str().unwrap()),
+    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/tc-user/runs/{}/cancel", run.as_str().unwrap()),
         json!({"reason": "user", "cleanup_timeout_seconds": 120})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let history = run_history(&app, &json!("tc-user"), &run).await;
@@ -574,10 +581,10 @@ async fn run_lists_report_cleanup_only_for_runs_that_recorded_it() {
     let task = cleanup_poll(&app, "cleanup-worker").await;
     let (status, body) = cleanup_finish(&app, &task, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = request(&app, "POST", "/api/workflows/tc-list-cancelled/cancel", json!({"reason": "operator"})).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/tc-list-cancelled/terminate", json!({"reason": "operator"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = run_history(&app, &json!("tc-list-cancelled"), &cancelled["run_id"]).await;
-    assert!(terminal(&history, "WorkflowCancelled").get("timeout_cleanup").is_none());
+    assert!(terminal(&history, "WorkflowTerminated").get("timeout_cleanup").is_none());
 
     let (running, _) = idle_in_cleanup(&app, "tc-list-running").await;
     assert_listed(&app, "tc-list-failed", &failed["run_id"], false).await;

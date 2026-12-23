@@ -1685,6 +1685,10 @@ where
         if let Some(view) = Self::timeout_cleanup_view(&mut **tx, &row).await? {
             described[super::timeout_cleanup::STARTED_KEY] = view;
         }
+        // Server #2183: an open run that is asked to stop says until when.
+        if !terminal && let Some(request) = Self::cancellation_request(&row)? {
+            described["cancellation_request"] = request;
+        }
         if let Some(stale_after) = stale_after {
             let fields = self
                 .describe_fields(tx, &row, current, terminal, &described["input_envelope"], &described["output_envelope"], stale_after)
@@ -4968,7 +4972,7 @@ where
         // A worker that saw the request and waits is inside a shielded scope.
         // One that was handed its task before the request gets another task.
         if Self::cancellation_requested_since_claim(&mut tx, &run, &payload).await? {
-            Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &queue).await?;
+            Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await?;
         }
         // PHP releases the run and schedules its next message together.
         Self::enqueue_next_message(&mut tx, &run_id, &queue, None, true).await?;
@@ -5756,7 +5760,7 @@ where
         let mut run_status = Self::read_run_status(&mut tx, &run_id).await?;
         if Self::open_run_status(&run_status) {
             let queue = DB::string(&run, "queue")?;
-            if let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &queue).await? {
+            if let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await? {
                 created.push(successor);
             }
             // Server #1683: one census decides which follow-up reads below

@@ -1134,9 +1134,8 @@ async fn await_held_query(app: &Router, worker: &str) {
     panic!("the query was never admitted behind the leased workflow task");
 }
 
-// A live query holds no close. PHP's cancel and terminate never consult query
-// tasks, and its query broker claims a task whatever its run's status, so a
-// query admitted before the close is still leased and answered.
+// A live query holds no close. A query admitted before the close is still
+// leased and answered.
 #[tokio::test]
 async fn a_live_query_holds_no_close_and_is_answered_from_the_closed_run() {
     for (command, status) in [("cancel", "cancelled"), ("terminate", "terminated")] {
@@ -1163,9 +1162,13 @@ async fn a_live_query_holds_no_close_and_is_answered_from_the_closed_run() {
         };
         await_held_query(&app, "authority-worker").await;
 
-        let (code, closed) = request(&app, "POST", &format!("/api/workflows/{name}/{command}"),
-            json!({"reason":"live query"})).await;
-        assert_eq!(code, StatusCode::OK, "{command}: {closed}");
+        let path = format!("/api/workflows/{name}");
+        if command == "cancel" {
+            cancel_without_cleanup(&app, &database, &path, "live query").await;
+        } else {
+            let (code, closed) = request(&app, "POST", &format!("{path}/terminate"), json!({"reason":"live query"})).await;
+            assert_eq!(code, StatusCode::OK, "{closed}");
+        }
         let (_, described) = request(&app, "GET", &format!("/api/workflows/{name}"), Value::Null).await;
         assert_eq!(described["status"], status, "{described}");
         let claim = await_query(&app, "authority-worker").await;

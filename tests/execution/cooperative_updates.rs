@@ -58,7 +58,7 @@ async fn request_root(app: &Router, budget: i64) -> Value {
     let response = request(
         app,
         "POST",
-        "/api/workflows/cooperative-update/request-cancellation",
+        "/api/workflows/cooperative-update/cancel",
         json!({"reason":"original root λ","cleanup_timeout_seconds":budget}),
     )
     .await;
@@ -83,7 +83,7 @@ async fn verify_closed(
     pending: &Value,
     outcome: &str,
 ) -> Value {
-    let receipt = closed_receipt(app, run, update, "cancelled").await;
+    let receipt = closed_receipt(app, run, update, if outcome == "deadline_expired" { "cleanup_timed_out" } else { "cancelled" }).await;
     let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
     let events = history.as_array().unwrap();
     let terminal = events
@@ -117,7 +117,7 @@ async fn verify_closed(
     let duplicate = request(
         app,
         "POST",
-        "/api/workflows/cooperative-update/request-cancellation",
+        "/api/workflows/cooperative-update/cancel",
         json!({"reason":"replacement","cleanup_timeout_seconds":3600}),
     )
     .await;

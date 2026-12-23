@@ -9,8 +9,8 @@
 //! answer that records nothing (`recorded: false` for a replayed outcome,
 //! `heartbeat_recorded: false`, `renewed: false`).
 //!
-//! `cancel_run` and `terminate_run` close the scenario's run through the
-//! control plane. An `abandon` scenario schedules its activity with the
+//! `cancel_run` cancels the scenario's run, whose cleanup time is over before
+//! the workflow hears of it, and `terminate_run` terminates it. An `abandon` scenario schedules its activity with the
 //! abandon cancellation policy (Server #971). A `single_attempt` scenario
 //! schedules it without a retry policy (Server #2033).
 use super::*;
@@ -154,7 +154,7 @@ impl Replay<'_> {
     /// task, deliver the request to the scheduled activity and close the run
     /// cancelled, as a cooperative workflow does.
     async fn cancel_cooperatively(&self) {
-        let (status, requested) = request(&self.app, "POST", "/api/workflows/formal-lease/request-cancellation",
+        let (status, requested) = request(&self.app, "POST", "/api/workflows/formal-lease/cancel",
             json!({"reason":"formal lease scenario","cleanup_timeout_seconds":60})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
         let request_id = requested["cancellation_request"]["request_id"].clone();
@@ -232,9 +232,12 @@ impl Replay<'_> {
                     self.cancel_cooperatively().await;
                     "accepted"
                 }
-                op @ ("cancel_run" | "terminate_run") => {
-                    let route = if op == "cancel_run" { "cancel" } else { "terminate" };
-                    let (status, body) = request(&self.app, "POST", &format!("/api/workflows/formal-lease/{route}"),
+                "cancel_run" => {
+                    cancel_without_cleanup(&self.app, self.database, "/api/workflows/formal-lease", "formal lease scenario").await;
+                    "accepted"
+                }
+                "terminate_run" => {
+                    let (status, body) = request(&self.app, "POST", "/api/workflows/formal-lease/terminate",
                         json!({"reason":"formal lease scenario"})).await;
                     answer = body;
                     if status.is_success() { "accepted" } else { "refused" }

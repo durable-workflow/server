@@ -1614,7 +1614,7 @@ class SoakRunner:
                 time.sleep(0.05)
             self._call_retry_transient(
                 "POST",
-                f"/api/workflows/{wf_id}/request-cancellation",
+                f"/api/workflows/{wf_id}/cancel",
                 {"reason": "soak cooperative cancel", "cleanup_timeout_seconds": 60},
             )
 

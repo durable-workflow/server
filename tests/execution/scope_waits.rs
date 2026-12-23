@@ -495,7 +495,7 @@ async fn a_run_cancellation_keeps_a_received_scoped_signal_for_the_next_task() {
     let scope = open_scope(&app, &first, 1).await;
     let (status, body) = complete(&app, &first, json!([signal_wait(Some(&scope), "approve", None)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = request(&app, "POST", "/api/workflows/scope-run-kept/request-cancellation",
+    let (status, body) = request(&app, "POST", "/api/workflows/scope-run-kept/cancel",
         json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let pending = body["cancellation_request"].clone();

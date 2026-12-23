@@ -54,7 +54,7 @@ async fn a_requested_scope_fences_its_prepared_local_member_and_waits_for_its_st
     let (status, live) = control(json!({})).await;
     assert_eq!((status, live["active"].clone()), (StatusCode::OK, json!(true)), "{live}");
 
-    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-local/request-cancellation", json!({"cleanup_timeout_seconds": 60})).await;
+    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-local/cancel", json!({"cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let scope_request = events_of(&history, "CancellationScopeRequested")[0]["payload"]["request_id"].clone();

@@ -342,7 +342,7 @@ async fn activity_result_read_uses_canonical_retry_failure_and_cancellation_outc
         request(
             &app,
             "POST",
-            "/api/workflows/cancelled-result/cancel",
+            "/api/workflows/cancelled-result/terminate",
             json!({"reason":"inspect cancellation"})
         )
         .await

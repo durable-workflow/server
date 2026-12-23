@@ -58,7 +58,7 @@ async fn a_waiting_child_policy_cancels_the_child_before_the_parent_resumes() {
     finish(&app, &child_task, json!([{"type":"open_signal_wait","signal_name":"child-finish"}])).await;
     let child = json!({"workflow_id": child_task["workflow_id"], "run_id": child_task["run_id"]});
 
-    let (status, root) = request(&app, "POST", "/api/workflows/cascade-parent/request-cancellation",
+    let (status, root) = request(&app, "POST", "/api/workflows/cascade-parent/cancel",
         json!({"reason":"cascade λ","cleanup_timeout_seconds":30})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{root}");
     let root = root["cancellation_request"].clone();
@@ -217,7 +217,7 @@ async fn a_try_cancel_parent_closes_first_and_applies_its_parent_close_policy() 
     let child_task = claim(&app, "try-child", "child-queue").await;
     finish(&app, &child_task, json!([{"type":"open_signal_wait","signal_name":"child-finish"}])).await;
 
-    let (status, root) = request(&app, "POST", "/api/workflows/try-parent/request-cancellation",
+    let (status, root) = request(&app, "POST", "/api/workflows/try-parent/cancel",
         json!({"reason":"try","cleanup_timeout_seconds":30})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{root}");
     let root = root["cancellation_request"].clone();

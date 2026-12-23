@@ -45,7 +45,7 @@ store_methods! {
         }
         let closed = match DB::string(run, "status")?.as_str() {
             "pending" | "running" | "waiting" => false,
-            "cancelled" if DB::optional_string(run, "closed_reason")?.as_deref() == Some("cancelled") => true,
+            "cancelled" => true,
             _ => return Ok(false),
         };
         let (Some(request), Some(deadline)) = (

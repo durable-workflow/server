@@ -36,7 +36,7 @@ async fn signal(app: &Router, workflow: &str) {
 }
 
 async fn cancel(app: &Router, workflow: &str) -> Value {
-    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"stop","cleanup_timeout_seconds":300})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     requested.1["cancellation_request"]["request_id"].clone()

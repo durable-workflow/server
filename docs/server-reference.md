@@ -2502,7 +2502,7 @@ recorded, and the child's `WorkflowStarted` still names the run that started
 it. The continued run gets no handle on the child or its result, and its
 description and links do not list it. When the chain's final run completes,
 fails, times out, is cancelled or is terminated, it applies each handed-over
-child's `request_cancel`, `terminate` or `request_cancellation` policy to the
+child's `terminate` or `request_cancellation` policy to the
 child's current run, following the child across its own continue-as-new, and
 records `ParentClosePolicyApplied` or `ParentClosePolicyFailed` (and
 `ParentCloseCancellationRequested` for `request_cancellation`) in its own

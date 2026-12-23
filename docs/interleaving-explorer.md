@@ -85,7 +85,7 @@ allow these, and nothing else:
 - **Repeating an update.** A repeated update returns the same `update_id` and
   `command_id`. Its status moves with the update: 202 while it is accepted,
   200 once it has completed, 422 once it has failed.
-- **Repeating cancel or terminate.** These requests carry no idempotency key.
+- **Repeating terminate.** This request carries no idempotency key.
   A repeat finds the run closed and gets 409 `rejected_not_active`, with no
   new history.
 - **Refusals marked `retryable: true`.** A refusal such as `contract_pending`
@@ -224,7 +224,7 @@ of that kind.
 | #1968 | #1976 | `signal-handler`, `activity-signal` | depth 0 (state 1) | seed `0x6c66b0986467bcf3`, 3 steps | `resume-context` | the first leased task, with no explicit steps |
 | #1969 | #1976, with `DW_EXPLORER_SKIP=resume-context` | `signal-handler` | depth 1 (state 3) | seed `0x6c66b0986467bcf3`, 3 steps | `signal-delivered` | `register[s+u]` (search), `register[s+q]` (walk) |
 | #2063 | the group fix of #2063 | `group-update` | depth 8 (state 33) | not tried alone | `liveness` | `register[u],start,update:bump=2,poll-workflow,turn-step,turn-step,advance-clock,advance-clock` |
-| #2063, a held update's task stayed open | the follow-up fix of #2063 | `cancel-child-update` | its opening (state 1) | not tried alone | `liveness` | `start,register[u],poll-workflow,turn-step,request-cancellation,poll-workflow,turn-step` |
+| #2063, a held update's task stayed open | the follow-up fix of #2063 | `cancel-child-update` | its opening (state 1) | not tried alone | `liveness` | `start,register[u],poll-workflow,turn-step,cancel,poll-workflow,turn-step` |
 
 ## Adding a scenario
 

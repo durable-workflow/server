@@ -76,12 +76,12 @@ pub(super) async fn wait(database: &TestDatabase, run: &Value) -> Value {
 }
 
 async fn child_outcome(app: &Router, child: &Value, outcome: &str) -> (StatusCode, Value) {
-    if outcome == "cancelled" {
+    if outcome == "terminated" {
         request(
             app,
             "POST",
             &format!(
-                "/api/workflows/{}/runs/{}/cancel",
+                "/api/workflows/{}/runs/{}/terminate",
                 child["workflow_id"].as_str().unwrap(),
                 child["run_id"].as_str().unwrap()
             ),
@@ -188,7 +188,7 @@ async fn resolution(leased: bool, outcome: &str, missing: bool, rollback: bool) 
         assert_eq!(projected["source_status"], outcome);
         assert_eq!(
             projected["status"],
-            if outcome == "cancelled" {
+            if outcome == "terminated" {
                 "cancelled"
             } else {
                 "resolved"
@@ -212,7 +212,7 @@ async fn resolution(leased: bool, outcome: &str, missing: bool, rollback: bool) 
     .await;
     let parent_events = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;
     let duplicate = child_outcome(&app, &child, outcome).await;
-    if outcome == "cancelled" {
+    if outcome == "terminated" {
         assert_eq!(duplicate.0, StatusCode::CONFLICT, "{}", duplicate.1);
         assert_eq!(duplicate.1["reason"], "run_not_active");
     } else {
@@ -274,11 +274,11 @@ async fn cooperative_child_resume_failure_leased() {
 }
 #[tokio::test]
 async fn cooperative_child_resume_cancellation_ready() {
-    resolution(false, "cancelled", false, false).await;
+    resolution(false, "terminated", false, false).await;
 }
 #[tokio::test]
 async fn cooperative_child_resume_cancellation_leased() {
-    resolution(true, "cancelled", false, false).await;
+    resolution(true, "terminated", false, false).await;
 }
 #[tokio::test]
 async fn cooperative_child_resume_missing_wait_stays_missing() {

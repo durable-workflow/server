@@ -3795,7 +3795,7 @@ mod history_cache {
 
         // The run request asks every scope.
         let start = read();
-        let (status, body) = call(&app, &format!("/api/workflows/scope-tree/runs/{run}/request-cancellation"),
+        let (status, body) = call(&app, &format!("/api/workflows/scope-tree/runs/{run}/cancel"),
             json!({"reason": "wide tree", "cleanup_timeout_seconds": 300})).await;
         assert!(status.is_success(), "{status} {}", brief(&body));
         let requested = read() - start;
