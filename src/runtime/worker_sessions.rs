@@ -45,15 +45,9 @@ const SESSIONS_TO_REFRESH: &str = "SELECT session_id FROM workflow_worker_sessio
 const SESSIONS_LISTED: &str = "SELECT id,session_id,connection,queue,requirements,status,lease_owner,lease_expires_at,ttl_expires_at,closed_at,failure_reason,lease_seconds,ttl_seconds,max_concurrent_activities,CASE WHEN create_if_missing THEN 1 ELSE 0 END AS create_if_missing_flag,CASE WHEN allow_reacquire_after_failure THEN 1 ELSE 0 END AS allow_reacquire_flag,last_heartbeat_at,created_at,updated_at FROM workflow_worker_sessions WHERE namespace=$1 ORDER BY updated_at DESC,session_id ASC";
 const HELD_SESSIONS: &str = "SELECT COUNT(*) FROM workflow_worker_sessions WHERE namespace=$1 AND lease_owner=$2 AND status='active' AND (lease_expires_at IS NULL OR lease_expires_at>$3) AND session_id<>$4";
 const HOLDER: &str = "SELECT task_queue,status,last_heartbeat_at FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
-/// The worker's current registration token, as the poll fence reads it.
 /// The registration terms a worker session is admitted against.
 const SESSION_REGISTRATION: &str = "SELECT task_queue,capabilities,max_concurrent_worker_sessions,status FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
-/// The capabilities the worker's current registration declared.
-const REGISTRATION_CAPABILITIES: &str = "SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2";
-/// `WorkerSessionRegistry::REGISTRATION_TOKEN_CAPABILITY`: a worker that
-/// declares it sends its registration token on every explicit session
-/// create, heartbeat and close, and requests without it are refused.
-const REGISTRATION_TOKEN_CAPABILITY: &str = "worker_session_registration_token";
+/// The worker's current registration token, as the poll fence reads it.
 const CURRENT_TOKEN: &str = "SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND status='active' ORDER BY created_at DESC LIMIT 1";
 /// The registration incarnation that acquired or last renewed a session.
 const SESSION_HOLDER: &str = "SELECT incarnation FROM dw_worker_session_holders WHERE namespace=$1 AND session_id=$2";
@@ -1071,24 +1065,11 @@ store_methods! {
         self.stale_registration(tx, worker_id, token).await
     }
 
-    /// A registration token the request sent must be the worker's current
-    /// one. Without a token, a stale process and its same-ID replacement are
-    /// indistinguishable once the replacement has reacquired, so a worker
-    /// whose current registration declares [`REGISTRATION_TOKEN_CAPABILITY`]
-    /// must send it on every explicit create, heartbeat and close. Without
-    /// the capability, a request without a token acts for the worker ID's
-    /// current registration, as published PHP's does.
+    /// Every explicit create, heartbeat and close carries the worker's current
+    /// registration token.
     async fn stale_registration(&self, tx: &mut Transaction<'_, DB>, worker_id: &str, token: Option<&str>) -> Result<Option<Answer>> {
         let Some(token) = token else {
-            // `DW_WORKER_LEASE_CREDENTIAL=required` (the default) requires
-            // the token from every worker, as on its task leases.
-            let required = super::lease_policy::LeaseCredentialPolicy::configured()
-                == super::lease_policy::LeaseCredentialPolicy::Required;
-            let declared = required || Self::query(REGISTRATION_CAPABILITIES)
-                .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut **tx).await?
-                .map(|row| DB::optional_document_row(&row, "capabilities")).transpose()?.flatten()
-                .is_some_and(|flags| flags.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == REGISTRATION_TOKEN_CAPABILITY)));
-            return Ok(declared.then(|| failure("stale_worker_registration",
+            return Ok(super::lease_credentials::TOKEN_REQUIRED.then(|| failure("stale_worker_registration",
                 "The worker's current registration requires its registration token on worker session requests. Send it, or register again and reacquire the session.",
                 StatusCode::CONFLICT, Map::new())));
         };

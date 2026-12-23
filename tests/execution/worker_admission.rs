@@ -337,14 +337,16 @@ async fn a_worker_without_an_sdk_registers_as_other() {
     assert_eq!(shown().await, detail);
 
     // Heartbeats keep it, with and without process metrics.
-    for heartbeat in [json!({"worker_id": "admitted"}), json!({"worker_id": "admitted", "process_metrics": {"memory_bytes": 9}})] {
+    let token = body["registration_token"].clone();
+    for heartbeat in [json!({"worker_id": "admitted", "registration_token": token}),
+        json!({"worker_id": "admitted", "registration_token": token, "process_metrics": {"memory_bytes": 9}})] {
         let (status, body) = request(&app, "POST", "/api/worker/heartbeat", heartbeat).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(shown().await, detail);
     }
     // A worker cannot set it through its process metrics.
     let (status, body) = request(&app, "POST", "/api/worker/heartbeat",
-        json!({"worker_id": "admitted", "process_metrics": {"_runtime_detail": "forged", "memory_bytes": 9}})).await;
+        json!({"worker_id": "admitted", "registration_token": token, "process_metrics": {"_runtime_detail": "forged", "memory_bytes": 9}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(shown().await, detail);
 

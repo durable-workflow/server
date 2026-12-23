@@ -29,11 +29,7 @@ async fn request(app: &Router, method: &str, path: &str, body: Value) -> (Status
 }
 
 #[tokio::test]
-async fn every_worker_proves_its_registration_by_default() {
-    assert!(
-        std::env::var_os("DW_WORKER_LEASE_CREDENTIAL").is_none(),
-        "the default-policy test requires DW_WORKER_LEASE_CREDENTIAL to be unset"
-    );
+async fn every_worker_proves_its_registration() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Runtime::open(
         directory.path().join("runtime.sqlite").to_str().unwrap(),

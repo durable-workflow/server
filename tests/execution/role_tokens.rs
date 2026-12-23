@@ -225,8 +225,8 @@ async fn configured_worker_completes_original_lease_without_legacy_poll_bypass()
             json!({})
         )
         .await
-        .0,
-        StatusCode::OK
+        .1["reason"],
+        "worker_deregistration_requires_registration_token"
     );
     runtime.close().await;
     database.remove().await;

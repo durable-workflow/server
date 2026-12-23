@@ -1,6 +1,5 @@
-//! A lease owner and attempt are readable by other workers, so a worker that
-//! declares `lease_registration_token` proves each lease request with its
-//! current registration token.
+//! A lease owner and attempt are readable by other workers, so a worker proves
+//! each lease request with its current registration token.
 use super::*;
 
 async fn register_with(app: &Router, worker: &str, capabilities: Value) -> String {
@@ -15,9 +14,7 @@ async fn register_with(app: &Router, worker: &str, capabilities: Value) -> Strin
 }
 
 fn with_token(mut body: Value, token: Option<&str>) -> Value {
-    if let Some(token) = token {
-        body["registration_token"] = json!(token);
-    }
+    body["registration_token"] = json!(token);
     body
 }
 
@@ -77,20 +74,6 @@ async fn a_replaced_registration_token_no_longer_proves_the_lease() {
 }
 
 #[tokio::test]
-async fn a_worker_that_did_not_declare_the_capability_keeps_working_without_a_token() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    register_with(&app, "legacy-worker", json!([])).await;
-    start(&app, "legacy-lease").await;
-    let task = poll(&app, "legacy-worker", "workflow").await;
-    let (status, body) = task_request(&app, &task, "complete", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    runtime.close().await;
-    database.remove().await;
-}
-
-#[tokio::test]
 async fn a_declaring_worker_is_released_only_through_the_fenced_deregistration() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
@@ -99,38 +82,19 @@ async fn a_declaring_worker_is_released_only_through_the_fenced_deregistration()
     let (status, body) = request(&app, "DELETE", "/api/worker/registrations/fenced-worker", Value::Null).await;
     assert_eq!((status, body["reason"].as_str()),
         (StatusCode::CONFLICT, Some("worker_deregistration_requires_registration_token")), "{body}");
-    register_with(&app, "plain-worker", json!([])).await;
-    let (status, body) = request(&app, "DELETE", "/api/worker/registrations/plain-worker", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     runtime.close().await;
     database.remove().await;
 }
 
-#[test]
-fn the_lease_credential_setting_accepts_only_its_documented_values() {
-    use durable_workflow_server::config_audit::{WorkerLeaseCredential, worker_lease_credential};
-    let with = |value: Option<&'static str>| move |name: &str| {
-        assert_eq!(name, "DW_WORKER_LEASE_CREDENTIAL");
-        value.map(str::to_owned)
-    };
-    assert_eq!(worker_lease_credential(with(None)), Ok(WorkerLeaseCredential::Required));
-    assert_eq!(worker_lease_credential(with(Some(""))), Ok(WorkerLeaseCredential::Required));
-    assert_eq!(worker_lease_credential(with(Some("declared"))), Ok(WorkerLeaseCredential::Declared));
-    assert_eq!(worker_lease_credential(with(Some(" required "))), Ok(WorkerLeaseCredential::Required));
-    for typo in ["require", "Required", "REQUIRED", "true", "1", "strict", "optional", "declared,required"] {
-        assert!(worker_lease_credential(with(Some(typo))).is_err(), "{typo} must be refused");
-    }
-}
-
 /// Ordinary rotation: a worker that registers again (a restart) gets a new
 /// token, its replaced lease is released, and the next claim settles with
-/// the new token only. A worker without the capability rotates as before.
+/// the new token only, also when the worker didn't declare that it sends it.
 #[tokio::test]
 async fn ordinary_registration_rotation_moves_the_lease_credential_to_the_new_token() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    for (worker, capabilities) in [("rotating-keyed", json!(["lease_registration_token"])), ("rotating-plain", json!([]))] {
+    for (worker, capabilities) in [("rotating-keyed", json!(["lease_registration_token"])), ("rotating-silent", json!([]))] {
         let first = register_with(&app, worker, capabilities.clone()).await;
         start(&app, &format!("{worker}-run")).await;
         let replaced = poll(&app, worker, "workflow").await;
@@ -143,11 +107,6 @@ async fn ordinary_registration_rotation_moves_the_lease_credential_to_the_new_to
         // The replaced attempt is fenced whatever token it carries.
         let (status, body) = task_request(&app, &replaced, "heartbeat", Some(&second)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{worker}: {body}");
-        if capabilities.as_array().unwrap().is_empty() {
-            let (status, body) = task_request(&app, &current, "complete", None).await;
-            assert_eq!(status, StatusCode::OK, "{worker}: {body}");
-            continue;
-        }
         let (status, body) = task_request(&app, &current, "complete", Some(&first)).await;
         assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{body}");
         let (status, body) = task_request(&app, &current, "complete", Some(&second)).await;

@@ -891,44 +891,27 @@ impl Runtime {
     }
 
     pub async fn open(database: &str, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Sqlite(database), token, None, None).await
+        Self::open_database(DatabaseOptions::Sqlite(database), token, None).await
     }
 
     pub async fn open_postgres(options: PgConnectOptions, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Postgres(options), token, None, None).await
+        Self::open_database(DatabaseOptions::Postgres(options), token, None).await
     }
 
     pub async fn open_mysql(options: MySqlConnectOptions, token: String) -> Result<Self> {
-        Self::open_database(DatabaseOptions::MySql(options), token, None, None).await
+        Self::open_database(DatabaseOptions::MySql(options), token, None).await
     }
 
-    /// Opens a SQLite runtime with an explicit lease-credential policy.
-    ///
-    /// This keeps the execution compatibility suite on its intentional
-    /// `declared` coverage while a separate integration test proves the
-    /// production default. Product callers should use [`Self::open`].
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub async fn open_with_worker_lease_credential(
-        database: &str,
-        token: String,
-        policy: crate::config_audit::WorkerLeaseCredential,
-    ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Sqlite(database), token, Some(policy), None).await
-    }
-
-    /// Opens a SQLite runtime with an explicit lease-credential policy and
-    /// these invocable carriers in place of `DW_INVOCABLE_CARRIERS_PATH`'s,
+    /// Opens a SQLite runtime with these invocable carriers in place of `DW_INVOCABLE_CARRIERS_PATH`'s,
     /// set before the service-call recovery loop starts (Server #1746).
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn open_with_invocable_carriers(
         database: &str,
         token: String,
-        policy: crate::config_audit::WorkerLeaseCredential,
         carriers: super::invocable_http::Carriers,
     ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Sqlite(database), token, Some(policy), Some(carriers)).await
+        Self::open_database(DatabaseOptions::Sqlite(database), token, Some(carriers)).await
     }
 
     #[cfg(debug_assertions)]
@@ -936,10 +919,9 @@ impl Runtime {
     pub async fn open_postgres_with_invocable_carriers(
         options: PgConnectOptions,
         token: String,
-        policy: crate::config_audit::WorkerLeaseCredential,
         carriers: super::invocable_http::Carriers,
     ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Postgres(options), token, Some(policy), Some(carriers)).await
+        Self::open_database(DatabaseOptions::Postgres(options), token, Some(carriers)).await
     }
 
     #[cfg(debug_assertions)]
@@ -947,30 +929,9 @@ impl Runtime {
     pub async fn open_mysql_with_invocable_carriers(
         options: MySqlConnectOptions,
         token: String,
-        policy: crate::config_audit::WorkerLeaseCredential,
         carriers: super::invocable_http::Carriers,
     ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::MySql(options), token, Some(policy), Some(carriers)).await
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub async fn open_postgres_with_worker_lease_credential(
-        options: PgConnectOptions,
-        token: String,
-        policy: crate::config_audit::WorkerLeaseCredential,
-    ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::Postgres(options), token, Some(policy), None).await
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub async fn open_mysql_with_worker_lease_credential(
-        options: MySqlConnectOptions,
-        token: String,
-        policy: crate::config_audit::WorkerLeaseCredential,
-    ) -> Result<Self> {
-        Self::open_database(DatabaseOptions::MySql(options), token, Some(policy), None).await
+        Self::open_database(DatabaseOptions::MySql(options), token, Some(carriers)).await
     }
 
     /// Runs one synchronous maintenance pass (due timers, due schedules, and an
@@ -1007,19 +968,24 @@ impl Runtime {
         }
     }
 
+    /// The registration token `worker_id` got last, for tests that act as the
+    /// worker without keeping it.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn current_registration_token(&self, namespace: &str, worker_id: &str) -> Result<Option<String>> {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.registration_token(namespace, worker_id).await,
+            Storage::Postgres(store) => store.registration_token(namespace, worker_id).await,
+            Storage::MySql(store) => store.registration_token(namespace, worker_id).await,
+        }
+    }
+
     async fn open_database(
         database: DatabaseOptions<'_>,
         token: String,
-        lease_credential_policy: Option<crate::config_audit::WorkerLeaseCredential>,
         invocable_carriers: Option<super::invocable_http::Carriers>,
     ) -> Result<Self> {
         Self::validate_token(&token)?;
-        let policy = match lease_credential_policy {
-            Some(policy) => super::lease_policy::LeaseCredentialPolicy::load_explicit(policy),
-            None => super::lease_policy::LeaseCredentialPolicy::load_configured(),
-        };
-        policy
-            .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_worker_lease_credential_configuration"))?;
         let offer_keys = Self::configured_offer_keys()?;
         let external = super::ExternalPayloadConfig::from_env()?;
         let queries = super::QueryTaskConfig::from_env()?;

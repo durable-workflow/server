@@ -161,6 +161,31 @@ async fn post(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
     request_protocol(app, "POST", path, body, "1.20").await
 }
 
+/// Marks a request for the same rows with the switch off: the binary twin.
+const BINARY_TWIN: &str = "x-test-binary-twin";
+
+/// The router of `runtime`, which also answers marked requests in binary.
+fn with_binary_twin(runtime: &Runtime) -> Router {
+    let twin = router(runtime.clone().with_avro_json_workflow_task_responses(false));
+    let app = router(runtime.clone());
+    Router::new().fallback(move |request: Request<Body>| {
+        let chosen = if request.headers().contains_key(BINARY_TWIN) { twin.clone() } else { app.clone() };
+        async move { chosen.oneshot(request).await.unwrap() }
+    })
+}
+
+async fn post_binary(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder().method("POST").uri(path)
+        .header(BINARY_TWIN, "1")
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json")
+        .header("x-durable-workflow-protocol-version", "1.20")
+        .body(Body::from(body.to_string())).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    (status, serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024 * 1024).await.unwrap()).unwrap())
+}
+
 /// `body` with the worker's registration token.
 fn with_token(worker: &Worker, mut body: Value) -> Value {
     body["registration_token"] = json!(worker.token);
@@ -243,10 +268,10 @@ async fn history_pages(app: &Router, worker: &Worker, task: &Value, size: i64) -
         let (status, granted) = post(app, &task_path(task, "history"), with_token(worker, body.clone())).await;
         assert_eq!(status, StatusCode::OK, "{granted}");
         let payloads = assert_json(&granted, 0, "history page");
-        let (status, binary) = post(app, &task_path(task, "history"), body).await;
+        let (status, binary) = post_binary(app, &task_path(task, "history"), body).await;
         assert_eq!(status, StatusCode::OK, "{binary}");
         if payloads > 0 {
-            assert_binary(&binary, "history page without a token");
+            assert_binary(&binary, "history page with the switch off");
         }
         assert_same_events(&granted["history_events"], &binary["history_events"]);
         assert_eq!(granted["next_history_page_token"], binary["next_history_page_token"]);
@@ -425,7 +450,7 @@ async fn every_surface(app: &Router) {
     assert_eq!(status, StatusCode::OK, "{history}");
     assert_eq!(history["continuation"]["eligible"], true, "{history}");
     assert_json(&history, 2, "continuation history");
-    let (_, binary) = post(app, &path, body).await;
+    let (_, binary) = post_binary(app, &path, body).await;
     assert_same_events(&history["history_events"], &binary["history_events"]);
     assert_eq!(as_binary(&history["arguments"]), binary["arguments"]);
     let (status, done) = post(app, &format!("/api/worker/activity-tasks/{}/continuation/complete", activity["task_id"].as_str().unwrap()),
@@ -546,7 +571,7 @@ async fn shortened_pages(app: &Router) {
     if total > 0 {
         assert_eq!(sequences.len() as i64, total);
     }
-    // The binary history, read without a token in pages small enough for
+    // The binary history, read with the switch off in pages small enough for
     // the test client, is the same.
     let mut binary = Vec::new();
     let mut token = Value::Null;
@@ -556,7 +581,7 @@ async fn shortened_pages(app: &Router) {
         if token.is_string() {
             body["next_history_page_token"] = token.clone();
         }
-        let (status, page) = post(app, &task_path(&task, "history"), body).await;
+        let (status, page) = post_binary(app, &task_path(&task, "history"), body).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let mut found = Payloads::default();
         payloads(&page, "", &mut found);
@@ -592,7 +617,7 @@ async fn avro_json_workflow_task_responses_reach_every_surface_or_fall_back_whol
 
     let runtime = database.open().await.unwrap().with_avro_json_workflow_worker_input(true)
         .with_avro_json_workflow_task_responses(true);
-    let app = router(runtime.clone());
+    let app = with_binary_twin(&runtime);
     assert!(advertised(&app).await);
     // The task the switched-off poll leased is granted on its next page.
     let pending = answer["task"].clone();
@@ -748,7 +773,7 @@ async fn avro_json_workflow_task_responses_project_maps_in_stored_order() {
     // On: both descriptors. A worker that lists either flag gets the same
     // projection, every map in its stored order.
     let runtime = open(true).await;
-    let app = router(runtime.clone());
+    let app = with_binary_twin(&runtime);
     let (status, info) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{info}");
     let capabilities = &info["worker_protocol"]["server_capabilities"];
@@ -788,7 +813,7 @@ async fn avro_json_workflow_task_responses_project_maps_in_stored_order() {
 
     // On again: the same order.
     let runtime = open(true).await;
-    let app = router(runtime.clone());
+    let app = with_binary_twin(&runtime);
     for (worker, id, _) in runs {
         assert_projected_in_stored_order(&app, worker, id, "on-again").await;
     }

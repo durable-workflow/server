@@ -191,7 +191,7 @@ NATIVE_RUN_STATUS_CONTRACT: dict[str, dict[str, Any]] = {
 }
 
 # Registration tokens by worker ID. Native requires the token that
-# registration returned on every lease request (DW_WORKER_LEASE_CREDENTIAL).
+# registration returned on every lease request.
 WORKER_TOKENS: dict[str, str] = {}
 
 

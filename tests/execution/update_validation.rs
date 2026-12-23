@@ -584,9 +584,7 @@ async fn a_declaring_validator_proves_its_verdict_with_its_registration_token() 
         if verdict == "reject" {
             body["failure"] = json!({"message":"forged rejection","reason":"validator_error","type":"RuntimeError"});
         }
-        if let Some(presented) = presented {
-            body["registration_token"] = json!(presented);
-        }
+        body["registration_token"] = json!(presented);
         let (status, answer) = complete(&app, &id, verdict, body).await;
         assert_eq!((status, answer["reason"].as_str()), (StatusCode::CONFLICT, Some("lease_credential_mismatch")), "{verdict}: {answer}");
     }

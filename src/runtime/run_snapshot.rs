@@ -587,6 +587,12 @@ store_methods! {
         Ok(Self::query(narrow).bind(namespace).bind(worker_id).fetch_optional(&mut **tx).await?.map(Arc::new))
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) async fn registration_token(&self, namespace: &str, worker_id: &str) -> Result<Option<String>> {
+        Self::query(CURRENT_TOKEN_SQL).bind(namespace).bind(worker_id).fetch_optional(&self.pool).await?
+            .map(|row| DB::string(&row, "token")).transpose()
+    }
+
     /// The worker's active incarnation token ([`CURRENT_TOKEN_SQL`]). For an
     /// existing registration it is the registration snapshot's
     /// `incarnation_token`, the same subquery.

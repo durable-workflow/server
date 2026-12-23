@@ -24,7 +24,6 @@ use axum::{
 };
 use durable_workflow_server::{
     codec::{Value as Payload, ValueCodec},
-    config_audit::WorkerLeaseCredential,
     runtime::{Runtime, router, simulation},
 };
 use serde_json::{Value, json};
@@ -136,10 +135,9 @@ impl FileDb {
     }
 
     async fn open_runtime(&self) -> Runtime {
-        Runtime::open_with_worker_lease_credential(
+        Runtime::open(
             self.path.to_str().expect("utf8 sqlite path"),
             TOKEN.to_owned(),
-            WorkerLeaseCredential::Required,
         )
         .await
         .expect("open file-backed SQLite runtime")

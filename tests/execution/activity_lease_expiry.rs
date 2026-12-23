@@ -147,7 +147,7 @@ async fn deregistration_revokes_the_workers_activity_leases_like_php() {
     let app = router(database.open().await.unwrap());
     register(&app, "worker", json!(["echo"]), json!(["act"])).await;
     let (started, task) = claimed(&app, "revoke-retry", json!({"max_attempts":2,"backoff_seconds":[0]})).await;
-    let (status, body) = request(&app, "DELETE", "/api/worker/registrations/worker", Value::Null).await;
+    let (status, body) = request(&app, "DELETE", "/api/workers/worker", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!((body["outcome"].clone(), body["recovered_workflow_task_count"].clone()), (json!("deregistered"), json!(0)));
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;

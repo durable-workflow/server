@@ -5,7 +5,6 @@ use axum::{
 };
 use durable_workflow_server::{
     codec::{Value as Payload, ValueCodec},
-    config_audit::WorkerLeaseCredential,
     runtime::Runtime,
 };
 use serde_json::{Value, json};
@@ -983,10 +982,9 @@ impl TestDatabase {
     async fn open_with_token(&self, token: &str) -> Result<Runtime, durable_workflow_server::runtime::RuntimeError> {
         match self {
             Self::Sqlite(dir) => {
-                Runtime::open_with_worker_lease_credential(
+                Runtime::open(
                     dir.path().join("runtime.sqlite").to_str().unwrap(),
                     token.into(),
-                    WorkerLeaseCredential::Declared,
                 )
                 .await
             }
@@ -998,18 +996,16 @@ impl TestDatabase {
                 if let Ok(host) = std::env::var("DW_EXECUTION_POSTGRES_RUNTIME_HOST") {
                     options = options.host(&host);
                 }
-                Runtime::open_postgres_with_worker_lease_credential(
+                Runtime::open_postgres(
                     options,
                     token.into(),
-                    WorkerLeaseCredential::Declared,
                 )
                 .await
             }
             Self::MySql { options, .. } => {
-                Runtime::open_mysql_with_worker_lease_credential(
+                Runtime::open_mysql(
                     options.as_ref().clone(),
                     token.into(),
-                    WorkerLeaseCredential::Declared,
                 )
                 .await
             }
@@ -1027,7 +1023,6 @@ impl TestDatabase {
                 Runtime::open_with_invocable_carriers(
                     dir.path().join("runtime.sqlite").to_str().unwrap(),
                     "test-token".into(),
-                    WorkerLeaseCredential::Declared,
                     carriers,
                 )
                 .await
@@ -1037,14 +1032,13 @@ impl TestDatabase {
                 if let Ok(host) = std::env::var("DW_EXECUTION_POSTGRES_RUNTIME_HOST") {
                     options = options.host(&host);
                 }
-                Runtime::open_postgres_with_invocable_carriers(options, "test-token".into(), WorkerLeaseCredential::Declared, carriers)
+                Runtime::open_postgres_with_invocable_carriers(options, "test-token".into(), carriers)
                     .await
             }
             Self::MySql { options, .. } => {
                 Runtime::open_mysql_with_invocable_carriers(
                     options.as_ref().clone(),
                     "test-token".into(),
-                    WorkerLeaseCredential::Declared,
                     carriers,
                 )
                 .await
@@ -5326,7 +5320,7 @@ async fn independent_nodes_claim_once_and_revoked_attempt_cannot_commit() {
     request(
         &app_a,
         "DELETE",
-        &format!("/api/worker/registrations/{owner}"),
+        &format!("/api/workers/{owner}"),
         Value::Null,
     )
     .await;
@@ -5985,10 +5979,9 @@ async fn existing_php_database_is_refused_without_changes() {
     pool.close().await;
     let before = std::fs::read(&database).unwrap();
     assert!(
-        Runtime::open_with_worker_lease_credential(
+        Runtime::open(
             database.to_str().unwrap(),
             "test-token".into(),
-            WorkerLeaseCredential::Declared,
         )
             .await
             .is_err()
@@ -6064,8 +6057,51 @@ async fn authentication_precedes_protocol_and_namespace_checks() {
 /// `durable_workflow_server::runtime::router`. Every exchange is checked
 /// against the published specs, after the manifest is added.
 fn router(runtime: Runtime) -> Router {
-    published_schemas::checked(durable_workflow_server::runtime::router(runtime))
+    published_schemas::checked(durable_workflow_server::runtime::router(runtime.clone()))
         .layer(axum::middleware::from_fn(sdk_capability_manifest))
+        .layer(axum::middleware::from_fn_with_state(runtime, registration_token))
+}
+
+/// Adds the worker's current registration token to a request that names its
+/// worker, as an SDK does. A test that sends its own token keeps it, and
+/// `null` stands for a request without one.
+async fn registration_token(
+    axum::extract::State(runtime): axum::extract::State<Runtime>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    let lease_request = (request.method() == "POST" || path.starts_with("/api/worker/sessions/"))
+        && path.starts_with("/api/worker/") && path != "/api/worker/register" && !path.ends_with("/poll");
+    let json = request.headers().get("content-type").is_some_and(|kind| kind == "application/json");
+    // A streamed body is a test of how the Server reads it.
+    if !lease_request || !json || axum::body::HttpBody::size_hint(request.body()).exact().is_none() {
+        return next.run(request).await;
+    }
+    let namespace = request.headers().get("x-namespace").and_then(|name| name.to_str().ok()).unwrap_or("default").to_owned();
+    let (mut parts, body) = request.into_parts();
+    let mut bytes = to_bytes(body, usize::MAX).await.unwrap().to_vec();
+    if let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(&bytes) {
+        match fields.get("registration_token") {
+            Some(Value::Null) => {
+                fields.remove("registration_token");
+                bytes = Value::Object(fields).to_string().into_bytes();
+            }
+            Some(_) => {}
+            // The rest of the body stays as the test wrote it.
+            None => {
+                let worker = fields.get("lease_owner").or(fields.get("worker_id")).and_then(Value::as_str);
+                if let Some(worker) = worker
+                    && let Ok(Some(token)) = runtime.current_registration_token(&namespace, worker).await
+                {
+                    bytes.truncate(bytes.iter().rposition(|byte| *byte == b'}').unwrap());
+                    bytes.extend(format!(r#","registration_token":"{token}"}}"#).into_bytes());
+                }
+            }
+        }
+        parts.headers.remove("content-length");
+    }
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 
 async fn sdk_capability_manifest(request: Request<Body>, next: axum::middleware::Next) -> axum::response::Response {

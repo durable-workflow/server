@@ -150,20 +150,6 @@ async fn a_heartbeat_keeps_the_workers_own_held_polls() {
     assert_eq!(outcome(&answer(poll).await, "beat-other"), stale());
 }
 
-// A registration without a token, kept by a takeover from PHP, has only PHP's
-// checks: its held poll still ends at a heartbeat.
-#[tokio::test]
-async fn a_heartbeat_ends_a_held_poll_only_without_a_registration_token() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    register_on_own_queue(&app, "tokenless", None).await;
-    database.execute("DELETE FROM dw_worker_registration_incarnations WHERE worker_id='tokenless'").await;
-    let poll = held(&app, "tokenless", "workflow").await;
-    heartbeat(&app, "tokenless", None).await;
-    start_on(&app, "tokenless").await;
-    assert_eq!(outcome(&answer(poll).await, "tokenless"), stale());
-}
-
 #[tokio::test]
 async fn a_changed_group_policy_descriptor_leaves_the_next_task_for_the_replacement() {
     let database = TestDatabase::new().await;

@@ -2879,14 +2879,7 @@ where
         let mut tx = self.begin().await?;
         // A worker whose requests carry its registration token is released
         // only through the fenced route that checks it.
-        if !administrator && Self::lease_credential_required(
-            &mut tx,
-            self.namespace.as_ref(),
-            worker_id,
-            super::lease_policy::LeaseCredentialPolicy::configured(),
-        )
-        .await?
-        {
+        if !administrator && super::lease_credentials::TOKEN_REQUIRED {
             return Err(refuse(StatusCode::CONFLICT, "worker_deregistration_requires_registration_token"));
         }
         let deleted = Self::query(
@@ -8384,7 +8377,7 @@ fn capabilities_template() -> Value {
         .expect("commands")
         .push(json!(super::condition_waits::RESOLVE));
     value[super::continuation::CAPABILITY] = super::continuation::capability();
-    value[super::lease_credentials::LEASE_TOKEN_CAPABILITY] = super::lease_credentials::capability();
+    value["lease_registration_token"] = super::lease_credentials::capability();
     value[super::worker_admission::PARALLEL_GROUP_POLICIES] = json!({
         "supported": true, "version": 1, "policies": super::all_groups::ADMITTED_POLICIES,
     });

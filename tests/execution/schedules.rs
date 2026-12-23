@@ -140,7 +140,7 @@ async fn complete_original(app: &Router, worker: &str, schedule: &str, trigger: 
     let absent = request(
         app,
         "DELETE",
-        &format!("/api/worker/registrations/{cleanup_worker}"),
+        &format!("/api/workers/{cleanup_worker}"),
         Value::Null,
     )
     .await;

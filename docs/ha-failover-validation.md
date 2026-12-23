@@ -233,8 +233,7 @@ is still required before the complete rehearsal can pass. An inspector-only
 check does not qualify native failover.
 
 The runner acts as the worker over HTTP. It registers each worker and sends the
-`registration_token` that registration returned on every lease request, so the
-nodes run at the default `DW_WORKER_LEASE_CREDENTIAL=required`. Native publishes
+`registration_token` that registration returned on every lease request. Native publishes
 no `single_region_failover_contract` in cluster info; the runner owns the
 public run-status table and verifies the configured workflow-task lease from a
 real claim's `lease_expires_at`.

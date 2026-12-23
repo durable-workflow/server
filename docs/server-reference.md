@@ -1885,8 +1885,7 @@ applied before the page is cut. An out-of-range `page_size` is refused with
 
 A lease's owner and attempt number are visible to other workers in the
 namespace, so they do not prove that a request comes from the lease holder.
-A worker that declares the `lease_registration_token` capability when it
-registers sends the `registration_token` that registration returned with
+Every worker sends the `registration_token` that its registration returned with
 every lease request: workflow-task complete, fail, heartbeat and history;
 activity complete, fail, heartbeat, renew-lease, acknowledge-cancellation,
 continuation history and continuation complete; cancellation scopes and
@@ -1894,7 +1893,7 @@ deliver-cancellation; the prepared local-activity routes (prepare, recover,
 checkpoint, checkpoint-group, and each attempt's control, heartbeat, outcome
 and acknowledge-cancellation); query complete and fail; and update-validation
 approve and reject. A missing or stale token is refused with
-`409 lease_credential_mismatch`, and such a worker deregisters itself only
+`409 lease_credential_mismatch`, and a worker deregisters itself only
 through `POST /api/worker/registrations/{worker_id}/deregister`. Its fleet
 heartbeat (`POST /api/worker/heartbeat`) carries the same token, so no other
 caller can keep a stopped worker listed as active. Worker-session create,
@@ -1903,8 +1902,6 @@ heartbeat and close carry it too; a session request without it is refused with
 workflow task with the token the activity request carried. An administrator
 can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
 no worker's token.
-This proof applies to every worker by default.
-
 Workers need the Go SDK 1.27.0, the PHP SDK 3.70.0, the Python SDK 2.64.0, the
 Rust SDK 6.17.0 or the TypeScript SDK 0.7.0, or later. An older one is refused
 when it registers, with `409 worker_sdk_too_old` and the version it needs. One
@@ -1912,11 +1909,6 @@ that registered before the Server was updated gets no more workflow tasks: its
 poll answers `409 worker_not_registered`, and a workflow task that it still
 holds goes to another worker. It can finish its activities. Programs that only
 start workflows or ask about them can use older versions.
-
-`DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
-compatibility opt-down that requires the token only from declaring workers;
-non-declaring workers retain the cross-worker authorization exposure while it
-is selected.
 
 Registering again rotates the token and takes back the replaced registration's
 leases, except on activity attempts that had started. Those keep their lease,
@@ -3800,7 +3792,6 @@ replace every Server process that uses it.
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, an integer from 1 to 86400 seconds; any other value refuses startup. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
-| `DW_WORKER_LEASE_CREDENTIAL` | `required` | Which workers must send their current `registration_token` with lease requests. `required`: every worker. `declared`: explicit temporary compatibility opt-down for workers whose registration declares the `lease_registration_token` capability. Unset or blank means `required`; any other value stops startup with `invalid_worker_lease_credential_configuration`. |
 | `DW_WORKER_HEARTBEAT_INTERVAL_SECONDS` | `10` | Cadence in seconds advertised to SDK workers for fleet heartbeats, kept between 1 and 3600. |
 | `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history, an integer from 1 to 365 days; namespaces can override it. Any other value refuses startup. |
 | `DW_MAX_PAYLOAD_BYTES` | `2097152` | Max serialized bytes for a single payload, advertised as `limits.max_payload_bytes` in cluster discovery. |

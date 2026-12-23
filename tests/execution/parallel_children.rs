@@ -606,7 +606,7 @@ async fn the_server_needs_no_rights_beyond_tables() {
     database.execute(sqlx::AssertSqlSafe(format!("CREATE USER '{account}'@'%' IDENTIFIED BY '{password}'"))).await;
     database.execute(sqlx::AssertSqlSafe(format!("GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES,LOCK TABLES ON `{schema}`.* TO '{account}'@'%'"))).await;
     let limited = options.as_ref().clone().username(&account).password(&password);
-    let runtime = Runtime::open_mysql_with_worker_lease_credential(limited.clone(), "test-token".into(), WorkerLeaseCredential::Declared).await.unwrap();
+    let runtime = Runtime::open_mysql(limited.clone(), "test-token".into()).await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
     let run = start(&app, &format!("limited-{}", ulid::Ulid::new())).await;

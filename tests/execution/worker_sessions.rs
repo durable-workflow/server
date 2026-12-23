@@ -73,8 +73,7 @@ async fn worker_sessions_lease_renew_expire_and_close_like_php() {
     assert_eq!((status, mismatch["reason"].clone()), (StatusCode::CONFLICT, json!("session_owner_mismatch")));
 
     // Close, close again, and a closed ID stays unusable.
-    let (status, closed) = request_refused(&app, "DELETE", "/api/worker/sessions/s1?worker_id=holder", Value::Null,
-        "worker_id in the query string in place of a body, as PHP reads it").await;
+    let (status, closed) = request(&app, "DELETE", "/api/worker/sessions/s1", json!({"worker_id":"holder"})).await;
     assert_eq!((status, closed["outcome"].clone()), (StatusCode::OK, json!("closed")), "{closed}");
     let (status, again) = request(&app, "DELETE", "/api/worker/sessions/s1", json!({"worker_id":"holder"})).await;
     assert_eq!((status, again["outcome"].clone(), again["session"]["closed_at"].clone()), (StatusCode::OK, json!("already_closed"), closed["session"]["closed_at"].clone()));
@@ -82,7 +81,7 @@ async fn worker_sessions_lease_renew_expire_and_close_like_php() {
     assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("session_closed")));
 
     // A deregistered holder leaves its session orphaned on read.
-    let (status, _) = request(&app, "DELETE", "/api/worker/registrations/other", Value::Null).await;
+    let (status, _) = request(&app, "DELETE", "/api/workers/other", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     let (status, listed) = request(&app, "GET", "/api/worker-sessions", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
@@ -285,9 +284,7 @@ async fn a_same_id_replacement_reacquires_the_session_and_fences_the_old_process
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let with_token = |mut body: Value, token: Option<&str>| {
-        if let Some(token) = token {
-            body["registration_token"] = json!(token);
-        }
+        body["registration_token"] = json!(token);
         body
     };
     let create = |token: Option<&str>, options: Value| {
@@ -369,7 +366,7 @@ async fn a_deregistered_worker_can_neither_renew_nor_close_its_session() {
         let (status, deregistered) = if sends_token {
             request(&app, "POST", &format!("/api/worker/registrations/{worker}/deregister"), json!({"registration_token":token})).await
         } else {
-            request(&app, "DELETE", &format!("/api/worker/registrations/{worker}"), json!({})).await
+            request(&app, "DELETE", &format!("/api/workers/{worker}"), json!({})).await
         };
         assert_eq!(status, StatusCode::OK, "{deregistered}");
         // The session shows its holder lost on read, as PHP's does; that read
@@ -378,9 +375,7 @@ async fn a_deregistered_worker_can_neither_renew_nor_close_its_session() {
         assert_eq!((before.0, before.1["session"]["status"].clone()), (StatusCode::OK, json!("orphaned")), "{}", before.1);
         for sent in [None, Some(token.as_str())] {
             let with_token = |mut body: Value| {
-                if let Some(sent) = sent {
-                    body["registration_token"] = json!(sent);
-                }
+                body["registration_token"] = json!(sent);
                 body
             };
             let (status, renewed) = request(&app, "POST", &format!("/api/worker/sessions/{session}/heartbeat"),
@@ -437,37 +432,6 @@ async fn a_superseded_registration_can_neither_create_renew_nor_close_its_sessio
         }
         assert_eq!(shown().await, before, "a refused request changes nothing");
     }
-}
-
-// Published workers send no registration token. Without the token
-// capability, a request without one acts for the worker ID's current
-// registration, as published PHP's does; a token that is sent must be current.
-#[tokio::test]
-async fn without_the_token_capability_a_tokenless_request_acts_for_the_current_registration() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    let body = json!({"worker_id":"gpu-worker","session_id":"gpu-legacy","requirements":["gpu"]});
-    let first = register_holder(&app, "gpu-worker", "sessions").await;
-    let (status, created) = create(&app, body.clone()).await;
-    assert_eq!((status, created["outcome"].clone()), (StatusCode::CREATED, json!("created")), "{created}");
-    register_holder(&app, "gpu-worker", "sessions").await;
-    let heartbeat = |token: Option<&str>| {
-        let mut body = json!({"worker_id":"gpu-worker"});
-        if let Some(token) = token {
-            body["registration_token"] = json!(token);
-        }
-        request(&app, "POST", "/api/worker/sessions/gpu-legacy/heartbeat", body)
-    };
-    let (status, orphaned) = heartbeat(None).await;
-    assert_eq!((status, orphaned["session"]["failure_reason"].clone()), (StatusCode::CONFLICT, json!("worker_registration_replaced")), "{orphaned}");
-    let (status, reacquired) = create(&app, body).await;
-    assert_eq!((status, reacquired["outcome"].clone()), (StatusCode::OK, json!("reacquired")), "{reacquired}");
-    let (status, beat) = heartbeat(None).await;
-    assert_eq!((status, beat["outcome"].clone()), (StatusCode::OK, json!("heartbeat_recorded")), "{beat}");
-    let (status, stale) = heartbeat(Some(&first)).await;
-    assert_eq!((status, stale["reason"].clone()), (StatusCode::CONFLICT, json!("stale_worker_registration")), "{stale}");
-    let (status, closed) = request(&app, "DELETE", "/api/worker/sessions/gpu-legacy", json!({"worker_id":"gpu-worker"})).await;
-    assert_eq!((status, closed["outcome"].clone()), (StatusCode::OK, json!("closed")), "{closed}");
 }
 
 // A session-bound activity claim by the replacement takes the orphaned

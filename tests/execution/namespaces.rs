@@ -576,7 +576,7 @@ async fn same_worker_id_isolated_claims_completion_and_deregistration_by_namespa
             &app,
             "alpha",
             "DELETE",
-            "/api/worker/registrations/shared-worker",
+            "/api/workers/shared-worker",
             Value::Null
         )
         .await
