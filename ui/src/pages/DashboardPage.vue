@@ -164,7 +164,7 @@ function runLink(run: JsonObject) {
 
         <PanelSection title="Workflow types">
           <p v-if="!data.workflow_type_health?.length" class="muted">No runs yet. Start a workflow from your code or with <code>dw workflow:start</code>.</p>
-          <TableRegion v-else label="Workflow types">
+          <TableRegion v-else label="Runs by workflow type">
             <table class="table">
               <thead>
                 <tr>
