@@ -4,10 +4,6 @@
 /public/storage
 /storage/*.key
 /vendor
-/benchmarks/capacity/v1/bindings/php/vendor/
-/benchmarks/capacity/v1/bindings/python/.deps/
-/benchmarks/capacity/v1/bindings/rust/target/
-/build/capacity-v1/
 /benchmarks/capacity/v2/bindings/php/vendor/
 /benchmarks/capacity/v2/bindings/python/.deps/
 /benchmarks/capacity/v2/bindings/rust/target/

@@ -83,7 +83,6 @@ The [contracts](contracts/) explain single parts of it.
 
 - [Contributing](../CONTRIBUTING.md)
 - [How changes to one run are ordered](rust-server-transition-locking.md)
-- [Limits on growth](bounded-growth.md)
 - Tests that search for faults: [task order](interleaving-explorer.md),
   [simulated failures](deterministic-simulation.md),
   [fuzzing](fuzzing-and-kani.md), [proofs](formal-verification.md)

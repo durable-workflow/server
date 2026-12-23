@@ -264,5 +264,3 @@ The differences are intentional:
   native Server doesn't re-export it from `GET /api/cluster/info`.
 - Underlying primitive: the workflow command pipeline's replay-safe
   side-effect boundary.
-- Bounded-growth policy (caches, retention, label cardinality):
-  `docs/bounded-growth.md`.

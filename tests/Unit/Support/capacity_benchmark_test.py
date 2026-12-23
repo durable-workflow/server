@@ -1443,7 +1443,7 @@ class CapacityBenchmarkContractTest(unittest.TestCase):
             self.assertEqual(1, capacity_schema_publication.main())
 
         self.assertIn(
-            "capacity schema publication audit error (v2):",
+            "capacity schema publication audit error:",
             errors.getvalue(),
         )
         self.assertRegex(
