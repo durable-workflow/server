@@ -313,18 +313,27 @@ async fn a_stop_that_a_cancellation_waits_for_arrives_while_an_update_waits() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
-    let (_, activity, request_id) = activity_cancellation_ack::cancel_with_policy(&app, "stopped",
-        json!({"cancellation_policy":"wait_cancellation_completed"})).await;
-    let delivering = own_turn(&app).await;
-    let (status, held) = activity_cancellation_ack::deliver(&app, &delivering, &request_id).await;
-    assert_eq!((status, &held["delivered"]), (StatusCode::OK, &json!(false)), "{held}");
-    send_update(&app, "stopped").await;
-    let (status, stopped) = activity_cancellation_ack::acknowledge(&app, &activity["task_id"], &activity["activity_attempt_id"],
-        &activity["lease_owner"], &request_id).await;
-    assert_eq!(status, StatusCode::OK, "{stopped}");
-    let turn = own_turn(&app).await;
-    let (status, delivered) = activity_cancellation_ack::deliver(&app, &turn, &request_id).await;
-    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    // The worker says that the activity stopped, or its late result does (#2165).
+    for workflow in ["stopped", "finished"] {
+        let (_, activity, request_id) = activity_cancellation_ack::cancel_with_policy(&app, workflow,
+            json!({"cancellation_policy":"wait_cancellation_completed"})).await;
+        let delivering = own_turn(&app).await;
+        let (status, held) = activity_cancellation_ack::deliver(&app, &delivering, &request_id).await;
+        assert_eq!((status, &held["delivered"]), (StatusCode::OK, &json!(false)), "{workflow}: {held}");
+        send_update(&app, workflow).await;
+        if workflow == "stopped" {
+            let (status, stopped) = activity_cancellation_ack::acknowledge(&app, &activity["task_id"], &activity["activity_attempt_id"],
+                &activity["lease_owner"], &request_id).await;
+            assert_eq!(status, StatusCode::OK, "{stopped}");
+        } else {
+            let (status, refused) = scope_execution::report(&app, &activity, scope_execution::Outcome::Complete).await;
+            assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("stale_attempt")), "{refused}");
+        }
+        let turn = own_turn(&app).await;
+        let (status, delivered) = activity_cancellation_ack::deliver(&app, &turn, &request_id).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {delivered}");
+        call(&app, &turn, "complete", json!({"commands":[{"type":"complete_workflow","result":envelope(Payload::Null)}]})).await;
+    }
     runtime.close().await;
     database.remove().await;
 }

@@ -129,9 +129,7 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `acknowledge-cancellation` returns the existing receipt with
   `duplicate: true`. A worker that cannot acknowledge, or never saw the
   cancellation, therefore still releases its scope (Server #1991). The same
-  holds for the cancellation of a whole run (Server #2165). Published
-  PHP refused such a result as stale and recorded nothing, so its delivery
-  waited for an acknowledgement that never came.
+  holds for the cancellation of a whole run (Server #2165).
 - A delivery still held when its `authority_deadline_at` passes can no
   longer be delivered: `prepare` and `deliver` answer 409
   `cancellation_scope_authority_expired`. If the run is then waiting with no

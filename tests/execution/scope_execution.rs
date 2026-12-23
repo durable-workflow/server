@@ -780,13 +780,13 @@ async fn wait_for_history(app: &Router, task: &Value) -> Value {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Outcome {
+pub(super) enum Outcome {
     Complete,
     Fail,
 }
 
-/// The activity's own result, after its scope fence cancelled the attempt.
-async fn report(app: &Router, leased: &Value, outcome: Outcome) -> (StatusCode, Value) {
+/// The activity's own result, after a request cancelled the attempt.
+pub(super) async fn report(app: &Router, leased: &Value, outcome: Outcome) -> (StatusCode, Value) {
     let (route, extra) = match outcome {
         Outcome::Complete => ("complete", json!({"result": envelope(Payload::String("done".into()))})),
         Outcome::Fail => ("fail", json!({"failure": {"message": "gave up", "type": "explore.stopped", "non_retryable": true}})),
