@@ -325,6 +325,9 @@ def finish(api):
     api.ok("POST", "/api/workflows/signal/signal/go", {"input": EMPTY})
 
     def finished():
+        # The blocked run may be tried a minute later, and a worker that sends
+        # no heartbeat for so long gets no more tasks.
+        api.ok("POST", "/api/worker/heartbeat", {**api.lease, "worker_id": "worker"})
         activity = api.poll("activity")
         if activity:
             api.ok("POST", f"/api/worker/activity-tasks/{activity['task_id']}/complete", {
@@ -332,8 +335,16 @@ def finish(api):
         task = api.poll("workflow")
         if task:
             api.finish(task, DONE)
-        return all(api.status(workflow) == "completed" for workflow in [*STEPS, "untouched"])
-    until("every run completes", finished, 120)
+        open_runs.clear()
+        open_runs.update({workflow: answer for workflow in [*STEPS, "untouched"]
+                          if (answer := api.ok("GET", f"/api/workflows/{workflow}"))["status"] != "completed"})
+        return not open_runs
+    open_runs = {}
+    try:
+        until("every run completes", finished, 120)
+    except SystemExit:
+        print(json.dumps(open_runs, indent=1), file=sys.stderr)
+        raise
 
 
 def take_over(database):
@@ -448,7 +459,11 @@ if __name__ == "__main__":
         docker("network", "create", SCOPE)
         database = Database(kind)
         for version in versions:
-            report = upgrade(database, version)
+            try:
+                report = upgrade(database, version)
+            except SystemExit:
+                Release(version).stop()
+                raise
             print(json.dumps(report), flush=True)
             with open(OUT / "reports.jsonl", "a", encoding="utf-8") as reports:
                 reports.write(json.dumps(report) + "\n")
