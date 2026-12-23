@@ -762,8 +762,6 @@ pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
             "attempt_id":first(&[&state["attempt_id"], &latest["id"]]),"worker_attempt_id":latest["worker_attempt_id"],
             "attempt_count":state["attempt_count"].as_i64().or_else(|| latest["attempt_number"].as_i64()).unwrap_or(0),
             "retry_policy":first(&[&state["retry_policy"], &row["retry_policy"]]),
-            "last_failure":first(&[&state["last_failure"],
-                &super::activity_attempts::last_failure(&row["activity_options"], string(&row["status"]).unwrap_or_default())]),
             "parallel_group_path":first(&[&state["parallel_group_path"], &json!([])]),
             "last_heartbeat_at":first(&[&state["last_heartbeat_at"], &latest["last_heartbeat_at"]]),
             "last_heartbeat_progress":progress(&first(&[&state["last_heartbeat_progress"], &latest["last_heartbeat_progress"]])),
@@ -790,6 +788,12 @@ pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
             "created_at",
         ] {
             result[field] = state[field].clone();
+        }
+        // The event that ended the activity names it; until then, its record.
+        let last_failure = first(&[&state["last_failure"],
+            &super::activity_attempts::last_failure(&row["activity_options"], string(&row["status"]).unwrap_or_default())]);
+        if !last_failure.is_null() {
+            result["last_failure"] = last_failure;
         }
         activities.push(result);
     }

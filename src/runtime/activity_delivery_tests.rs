@@ -225,7 +225,7 @@ store_methods! {
         assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 1);
 
         self.deregister("original").await.unwrap();
-        assert_eq!(self.delivery_test_event_count(&case, "ActivityFailed").await, 1);
+        assert_eq!(self.delivery_test_event_count(&case, "ActivityRetryScheduled").await, 1);
     }
 
     pub(super) async fn qualify_activity_deliveries(&self, peer: &Self) {
