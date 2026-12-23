@@ -823,7 +823,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    /// Published PHP 2.5.14's answers (scripts/conformance/cron-oracle): each case
+    /// Recorded answers of the retired PHP Server 2.5.14, kept as they are: each case
     /// is an expression, an instant, a zone and PHP's next occurrence or
     /// exception class.
     const CORPUS: &str = include_str!("../../tests/Fixtures/cron/php-2.5.14-next-run.jsonl");

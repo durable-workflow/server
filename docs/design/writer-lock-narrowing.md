@@ -614,8 +614,7 @@ under the global lock.
    - Proof: the debug shadow check across the full storage matrix
      (`tests/execution`, every backend), in both shards of the Shared Server
      fixtures database jobs.
-   - Also: the replay corpus (`published-go-replay`, the `replay-verification`
-     contract), and `qualify_v2_statement_counts` updated to the new counts.
+   - Also: the SDKs' replay corpus, and `qualify_v2_statement_counts` updated to the new counts.
    - Then one Vultr A/B/B/A with the B bundle as a whole.
 2. **Prerequisites** ([listed above](#prerequisites-that-are-correct-under-todays-lock)),
    one PR each, with no setting because behaviour is unchanged. The

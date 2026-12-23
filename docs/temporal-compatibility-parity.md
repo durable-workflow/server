@@ -11,10 +11,8 @@ durable-workflow chooses its own implementation names. What matters is the
 contract a Temporal user expects when they swap durable-workflow in for the
 same workload.
 
-This is a snapshot, not a release gate. The platform conformance suite in
-`docs/contracts/platform-conformance.md` and the surface-stability contract
-re-exported from `GET /api/cluster/info` remain the binding contracts for
-release.
+This is a snapshot, not a release gate. The tests in CI decide whether a
+release goes out.
 
 ## How to read the status column
 
@@ -93,10 +91,6 @@ release.
 
 ## Cross-references
 
-- Platform conformance suite (binding release contract):
-  `docs/contracts/platform-conformance.md`.
-- Replay verification contract (binding promotion contract):
-  `docs/contracts/replay-verification.md`.
 - Bounded-growth policy (caches, metrics, label cardinality):
   `docs/bounded-growth.md`.
 - Surface stability authority: the compatibility contract published at

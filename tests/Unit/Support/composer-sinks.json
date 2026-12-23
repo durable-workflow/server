@@ -250,58 +250,6 @@
       ]
     },
     {
-      "path": "scripts/conformance/replay-published-artifacts.sh",
-      "line": "composer require --no-interaction --no-progress \\",
-      "count": 1,
-      "confinement": "Runs inside the pinned Composer image of the enclosing `docker run`; Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-image",
-          "line": "docker run --rm \"${composer_env_args[@]}\" -v \"$waterline_app:/app\" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \\",
-          "distance": 1
-        }
-      ]
-    },
-    {
-      "path": "scripts/conformance/replay-published-artifacts.sh",
-      "line": "composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee php /probe.php \\",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
-      "path": "scripts/conformance/replay-published-artifacts.sh",
-      "line": "docker run --rm \"${composer_env_args[@]}\" -v \"$waterline_app:/app\" -w /app composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee \\",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
-        }
-      ]
-    },
-    {
-      "path": "scripts/conformance/worker-versioning-mixed.Dockerfile",
-      "line": "&& composer require --update-no-dev --no-scripts --no-plugins --no-interaction --no-progress \"durable-workflow/sdk:${PHP_SDK_VERSION}\" \\",
-      "count": 1,
-      "confinement": "Runs in the pinned Composer 2.10.3 build stage; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "checked-ca",
-          "line": "ENV COMPOSER_CAFILE=/etc/composer-trust/ca.pem COMPOSER_CAPATH=/etc/composer-trust/no-ca-directory",
-          "distance": 6
-        }
-      ]
-    },
-    {
       "path": "scripts/conformance/native-sdk-published-artifacts.Dockerfile",
       "line": "&& composer require --update-no-dev --no-scripts --no-plugins --no-interaction --no-progress \"durable-workflow/sdk:${PHP_SDK_VERSION}\" \\",
       "count": 1,
@@ -311,19 +259,6 @@
           "type": "checked-ca",
           "line": "ENV COMPOSER_CAFILE=/etc/composer-trust/ca.pem COMPOSER_CAPATH=/etc/composer-trust/no-ca-directory",
           "distance": 5
-        }
-      ]
-    },
-    {
-      "path": "scripts/conformance/worker-versioning-mixed.Dockerfile",
-      "line": "FROM composer:2.10.3@sha256:da624c2c705d54e2f5a9bb77a5dc6c7d091711433ebefd7035672e84c2010fee AS composer",
-      "count": 1,
-      "confinement": "Pinned Composer 2.10.3 image; PinnedComposerImageTest checks its CA store.",
-      "guards": [
-        {
-          "type": "pinned-reference",
-          "line": null,
-          "distance": null
         }
       ]
     },
