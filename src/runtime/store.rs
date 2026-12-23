@@ -5769,6 +5769,10 @@ where
             .bind(&run_id)
             .execute(&mut *tx)
             .await?;
+        // A worker that waits for history has accepted the run like one that
+        // completes a task. A run that started before its worker registered
+        // learns here which signals it takes, and gets the next one's task.
+        Self::bind_update_contract(&mut tx, &task).await?;
         // PHP releases the run and schedules its next message together.
         Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, HeldWaits::Scoped).await?;
         // A stop receipt that arrived during this claim wakes the scope
