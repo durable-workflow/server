@@ -41,6 +41,11 @@ The step puts every open run into `dw_run_summary_outbox`. The maintenance loop
 of the first Server that starts writes a summary for each, 16 runs per
 transaction.
 
+## Triggers on MySQL and MariaDB
+
+3.76.0 and later have no triggers. For 3.75.1 and older, see
+[their documentation](https://github.com/durable-workflow/server/blob/3.75.1/docs/native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb).
+
 ## Prepared statements
 
 On MySQL and PostgreSQL, each Server holds 4 connections and keeps up to 200
