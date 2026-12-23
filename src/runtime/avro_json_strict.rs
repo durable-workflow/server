@@ -210,8 +210,6 @@ pub(super) fn registration_refusal(phases: Phases, anonymous: bool, body: &Value
         "missing_capability"
     } else if workflows && !projects_workflow_tasks {
         "missing_capability"
-    } else if has("task_delivery_offers") {
-        "task_delivery_offers_unsupported"
     } else if manifest["worker_sessions"]["supported"] == true {
         "worker_sessions_unsupported"
     } else {
@@ -382,9 +380,6 @@ mod tests {
         assert_eq!(detail(registration_refusal(activity, false, &workflows, &json!({}))).as_deref(), Some("workflow_phase_reserved"));
         let missing = json!({"capabilities": [CAPABILITY], "supported_workflow_types": []});
         assert_eq!(detail(registration_refusal(activity, false, &missing, &json!({}))).as_deref(), Some("missing_capability"));
-        let offers = json!({"capabilities": [super::super::avro_json_egress::CAPABILITY,
-            super::super::activity_deliveries::CAPABILITY, CAPABILITY, "task_delivery_offers"], "supported_workflow_types": []});
-        assert_eq!(detail(registration_refusal(activity, false, &offers, &json!({}))).as_deref(), Some("task_delivery_offers_unsupported"));
         let sessions = json!({"worker_sessions": {"supported": true}});
         assert_eq!(detail(registration_refusal(activity, false, &ok, &sessions)).as_deref(), Some("worker_sessions_unsupported"));
 
@@ -404,9 +399,6 @@ mod tests {
             super::super::activity_deliveries::CAPABILITY, CAPABILITY]);
         let mixed = json!({"capabilities": mixed_flags, "supported_workflow_types": ["echo"], "supported_activity_types": ["act"]});
         assert_eq!(detail(registration_refusal(both, false, &mixed, &json!({}))), None);
-        let offers = json!({"capabilities": [super::super::avro_json_workflow_egress::CAPABILITY, CAPABILITY, "task_delivery_offers"],
-            "supported_workflow_types": ["echo"]});
-        assert_eq!(detail(registration_refusal(both, false, &offers, &json!({}))).as_deref(), Some("task_delivery_offers_unsupported"));
     }
 
     #[test]
@@ -430,7 +422,7 @@ mod tests {
         assert!(matches!(claim_registration(Some(&strict), None),
             Err(RuntimeError::Protocol { response, .. }) if response["reason"] == "avro_json_strict_route_unsupported"));
         assert_eq!(claim_registration(Some(&strict), Some(limits)).ok(), Some(Some(limits)));
-        assert_eq!(claim_registration(Some(&json!(["task_delivery_offers"])), Some(limits)).ok(), Some(None));
+        assert_eq!(claim_registration(Some(&json!(["query_tasks"])), Some(limits)).ok(), Some(None));
         assert_eq!(claim_registration(None, None).ok(), Some(None));
     }
 

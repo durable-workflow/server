@@ -24,9 +24,6 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 SUITE_ROOT = ROOT / "benchmarks" / "capacity" / "v2"
-# Suite 1.9.0 measured the retired PHP 2.x Server. Its directory is kept as
-# historical evidence and its published schemas stay immutable and audited.
-HISTORICAL_SUITE_ROOT = ROOT / "benchmarks" / "capacity" / "v1"
 DEFAULT_SUITE = SUITE_ROOT / "suite.json"
 DEFAULT_PROFILE = SUITE_ROOT / "profiles" / "local-docker-amd64.json"
 CORPUS = SUITE_ROOT / "regression-corpus.json"
@@ -591,26 +588,7 @@ def validate_profile(profile: dict[str, Any]) -> None:
                 )
 
 
-SCHEMA_PUBLICATIONS = {
-    SCHEMA_MAJOR: (SUITE_ROOT, SCHEMA_PUBLICATION_SUITE_VERSION, SCHEMA_PUBLICATION_URL),
-    "v1": (
-        HISTORICAL_SUITE_ROOT,
-        "1.5.0",
-        "https://durable-workflow.github.io/schemas/capacity-benchmark/v1/manifest.json",
-    ),
-}
-
-
-def _publication(major: str) -> tuple[Path, str, str]:
-    if major not in SCHEMA_PUBLICATIONS:
-        raise ContractError(f"unknown capacity schema publication {major}")
-    return SCHEMA_PUBLICATIONS[major]
-
-
-def _validate_schema_publication(
-    suite_root: Path, major: str = SCHEMA_MAJOR
-) -> None:
-    _, publication_suite_version, publication_url = _publication(major)
+def _validate_schema_publication(suite_root: Path) -> None:
     publication = load_json(suite_root / SCHEMA_PUBLICATION)
     if set(publication) != {"schema", "suite_version", "canonical_url", "schemas"}:
         raise ContractError("schema publication manifest has an unsupported shape")
@@ -618,13 +596,13 @@ def _validate_schema_publication(
         raise ContractError(
             f"schema publication manifest must be {SCHEMA_PUBLICATION_CONTRACT}"
         )
-    if publication.get("suite_version") != publication_suite_version:
+    if publication.get("suite_version") != SCHEMA_PUBLICATION_SUITE_VERSION:
         raise ContractError(
-            f"schema publication suite_version must be {publication_suite_version}"
+            f"schema publication suite_version must be {SCHEMA_PUBLICATION_SUITE_VERSION}"
         )
-    if publication.get("canonical_url") != publication_url:
+    if publication.get("canonical_url") != SCHEMA_PUBLICATION_URL:
         raise ContractError(
-            f"schema publication canonical_url must be {publication_url}"
+            f"schema publication canonical_url must be {SCHEMA_PUBLICATION_URL}"
         )
 
     schemas = _object(publication.get("schemas"), "schema publication schemas")
@@ -646,14 +624,14 @@ def _validate_schema_publication(
             )
         schema_path = suite_root / relative
         schema = load_json(schema_path)
-        expected_id = f"{SCHEMA_ID_PREFIX}{name}/{major}.json"
+        expected_id = f"{SCHEMA_ID_PREFIX}{name}/{SCHEMA_MAJOR}.json"
         if schema.get("$id") != expected_id or entry.get("$id") != expected_id:
             raise ContractError(
                 f"{relative} must use its canonical public schema identifier"
             )
         if entry.get("sha256") != sha256_file(schema_path):
             raise ContractError(
-                f"schema publication digest for {name} does not match its {major} source"
+                f"schema publication digest for {name} does not match its {SCHEMA_MAJOR} source"
             )
 
 
@@ -703,16 +681,12 @@ def _fetch_public_json(
 
 
 def verify_schema_publication(
-    suite_root: Path | None = None,
-    opener: Any | None = None,
-    major: str = SCHEMA_MAJOR,
+    suite_root: Path = SUITE_ROOT, opener: Any | None = None
 ) -> None:
-    default_root, _, publication_url = _publication(major)
-    suite_root = default_root if suite_root is None else suite_root
-    _validate_schema_publication(suite_root, major)
+    _validate_schema_publication(suite_root)
     publication_path = suite_root / SCHEMA_PUBLICATION
     publication = load_json(publication_path)
-    public_manifest, _ = _fetch_public_json(publication_url, opener)
+    public_manifest, _ = _fetch_public_json(SCHEMA_PUBLICATION_URL, opener)
     try:
         live_publication = json.loads(public_manifest)
     except json.JSONDecodeError as exc:
@@ -721,14 +695,14 @@ def verify_schema_publication(
         ) from exc
     if live_publication != publication:
         raise ContractError(
-            f"public schema publication manifest diverges from the {major} source inventory"
+            f"public schema publication manifest diverges from the {SCHEMA_MAJOR} source inventory"
         )
 
     for name, entry in publication["schemas"].items():
         body, _ = _fetch_public_json(entry["$id"], opener)
         if hashlib.sha256(body).hexdigest() != entry["sha256"]:
             raise ContractError(
-                f"public schema route for {name} diverges from its immutable {major} source"
+                f"public schema route for {name} diverges from its immutable {SCHEMA_MAJOR} source"
             )
         document = json.loads(body)
         if document.get("$id") != entry["$id"]:

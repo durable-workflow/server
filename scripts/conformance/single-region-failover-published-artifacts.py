@@ -191,7 +191,7 @@ NATIVE_RUN_STATUS_CONTRACT: dict[str, dict[str, Any]] = {
 }
 
 # Registration tokens by worker ID. Native requires the token that
-# registration returned on every lease request (DW_WORKER_LEASE_CREDENTIAL).
+# registration returned on every lease request.
 WORKER_TOKENS: dict[str, str] = {}
 
 
@@ -368,7 +368,7 @@ def request(
         headers["Authorization"] = f"Bearer {TOKEN}"
         headers["X-Namespace"] = NAMESPACE
     if worker:
-        headers["X-Durable-Workflow-Protocol-Version"] = "1.0"
+        headers["X-Durable-Workflow-Protocol-Version"] = "1.20"
     elif authenticated:
         headers["X-Durable-Workflow-Control-Plane-Version"] = "2"
     body = None
@@ -820,6 +820,7 @@ def worker_headers_payload(worker_id: str) -> dict[str, Any]:
         "task_queue": TASK_QUEUE,
         "runtime": "python",
         "supported_workflow_types": [WORKFLOW_TYPE],
+        "capability_manifest": {name: {"supported": False} for name in ("local_activities", "worker_sessions", "sticky_execution")},
     }
 
 

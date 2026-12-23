@@ -80,7 +80,6 @@ that state a guarantee in terms of this lock:
 
 - `docs/contracts/activity-workflow-continuation-v2.md:233-303, 509, 581`
 - `docs/contracts/task-queue-activity-dispatch-pause.md:87-89`
-- `docs/contracts/task-delivery-offers.md:100-104, 157`
 - `docs/server-reference.md:1634-1641` (token rotation)
 - the retired port log, Server #325 (service admission, bridge dedup)
 - `lease_credentials.rs:10-18`

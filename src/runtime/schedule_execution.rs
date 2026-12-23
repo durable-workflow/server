@@ -407,9 +407,7 @@ where
         let schedule = DB::string(row, "schedule_id")?;
         let stored_policy = DB::string(row, "overlap_policy")?;
         let spec = DB::optional_document_row(row, "spec")?.unwrap_or(Value::Null);
-        let action = schedules::normalize_action_timeouts(
-            &DB::optional_document_row(row, "action")?.unwrap_or(Value::Null),
-        );
+        let action = DB::optional_document_row(row, "action")?.map(super::previous_release::schedule_action).unwrap_or(Value::Null);
         // An occurrence's run is named for it (Server #599); a manual trigger
         // has no occurrence and keeps a generated id.
         let instance_id = occurrence.map(|occurrence| Self::occurrence_instance_id(row, occurrence)).transpose()?;

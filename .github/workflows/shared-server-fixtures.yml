@@ -28,10 +28,8 @@ on:
       - scripts/conformance/native-database-tls.sh
       - tests/Unit/SharedServerFixtures*.mjs
       - tests/Unit/NativeDebugArtifactTest.mjs
-      - resources/server-environment-contract.json
       - resources/platform-protocol-specs/carried-poll-v1-vectors.json
       - resources/platform-protocol-specs/workflow-task-completion-limits-v1-vectors.json
-      - resources/platform-protocol-specs/command-key-legacy-v1-vectors.json
       - resources/platform-protocol-specs/worker-command-declaration-vectors.json
       # A lib test reads the history event schema (docs issue 890).
       - resources/platform-protocol-specs/history-event-payloads.schema.json
@@ -51,7 +49,6 @@ on:
       - tests/*.rs
       - tests/execution/**
       - tests/Fixtures/ActivityMetadataProjection/**
-      - tests/Fixtures/AuthConfiguration/static-credentials-v1.json
       - tests/Fixtures/Codec/**
       - tests/Fixtures/CodecRegression/**
       - tests/Fixtures/CommandIntent/**
@@ -67,7 +64,6 @@ on:
       - tests/Fixtures/parallel-group-policy-fixtures-v1.json
       - tests/Fixtures/protected-workflow-payloads-v1.json
       - tests/Fixtures/redrive-core-2.33.0.json
-      - tests/Fixtures/unserved-php-routes.v2.11.1.txt
       - tests/Fixtures/workflow-task-fault-backoff-v1.json
       - tests/Fixtures/waterline-ui-dist/**
   merge_group:

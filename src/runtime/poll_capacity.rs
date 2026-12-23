@@ -50,23 +50,11 @@ pub struct Settings {
 
 impl Settings {
     pub fn from_env() -> Self {
-        Self::from_lookup(|key| std::env::var(key).ok())
-    }
-
-    /// `is_numeric($configured) ? max(0, (int) $configured) : null`.
-    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let count = |name: &str, legacy: &str| {
-            crate::config_audit::effective(&lookup, name, Some(legacy))
-                .filter(crate::config_audit::PhpValue::is_numeric)
-                .map(|value| usize::try_from(value.int().max(0)).unwrap_or(usize::MAX).min(Semaphore::MAX_PERMITS))
-        };
+        let count = |name| crate::settings::integer(name).and_then(|count| usize::try_from(count).ok());
         Self {
-            worker_waits: count("DW_WORKER_LONG_POLL_MAX_CONCURRENT", "WORKFLOW_SERVER_WORKER_LONG_POLL_MAX_CONCURRENT"),
-            query_task_waits: count("DW_QUERY_TASK_POLL_MAX_CONCURRENT", "WORKFLOW_SERVER_QUERY_TASK_POLL_MAX_CONCURRENT"),
-            reserved: count(
-                "DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS",
-                "WORKFLOW_SERVER_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS",
-            ),
+            worker_waits: count("DW_WORKER_LONG_POLL_MAX_CONCURRENT"),
+            query_task_waits: count("DW_QUERY_TASK_POLL_MAX_CONCURRENT"),
+            reserved: count("DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS"),
         }
     }
 }
@@ -201,39 +189,12 @@ pub(super) fn is_exhausted(response: &Value) -> bool {
 mod tests {
     use super::*;
 
-    fn settings(pairs: &[(&str, &str)]) -> Settings {
-        let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        Settings::from_lookup(|key| pairs.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone()))
-    }
-
     #[test]
-    fn unset_or_non_numeric_settings_leave_polls_unbounded() {
-        assert_eq!(settings(&[]), Settings::default());
-        for value in ["", "null", "true", "many", "2x"] {
-            assert_eq!(
-                settings(&[("DW_WORKER_LONG_POLL_MAX_CONCURRENT", value), ("DW_QUERY_TASK_POLL_MAX_CONCURRENT", value),
-                    ("DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS", value)]),
-                Settings::default(),
-                "{value:?}"
-            );
-        }
+    fn unset_settings_leave_polls_unbounded() {
         let capacity = PollCapacity::new(Settings::default(), 4);
         let held: Vec<_> = (0..1000).map(|_| capacity.try_wait(Pool::Worker).unwrap()).collect();
         assert_eq!(held.len(), 1000);
         assert!(capacity.gate(|gates| &gates.probes).is_none());
-    }
-
-    #[test]
-    fn numeric_settings_read_like_php_with_legacy_fallback() {
-        let read = settings(&[
-            ("DW_WORKER_LONG_POLL_MAX_CONCURRENT", "6"),
-            ("WORKFLOW_SERVER_QUERY_TASK_POLL_MAX_CONCURRENT", " 2.9"),
-            ("DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS", "-3"),
-        ]);
-        assert_eq!(read, Settings { worker_waits: Some(6), query_task_waits: Some(2), reserved: Some(0) });
-        // The DW_ name wins over its legacy name.
-        let read = settings(&[("DW_WORKER_LONG_POLL_MAX_CONCURRENT", "1"), ("WORKFLOW_SERVER_WORKER_LONG_POLL_MAX_CONCURRENT", "9")]);
-        assert_eq!(read.worker_waits, Some(1));
     }
 
     #[test]

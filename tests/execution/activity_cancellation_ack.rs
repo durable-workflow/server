@@ -376,10 +376,10 @@ async fn a_refused_result_is_the_stop_that_a_run_cancellation_waits_for() {
 
 // An explicit `abandon` is admitted with a finite schedule_to_close_timeout
 // (Server #971), and refused without one, as Core's normalizer refuses it.
-// An explicit policy on protocol 1.19, or from a claim without the
-// cooperative capability, is refused before anything else.
+// An explicit policy from a claim without the cooperative capability is
+// refused before anything else.
 #[tokio::test]
-async fn an_explicit_abandon_needs_a_deadline_and_a_1_20_cooperative_claim() {
+async fn an_explicit_abandon_needs_a_deadline_and_a_cooperative_claim() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -394,9 +394,6 @@ async fn an_explicit_abandon_needs_a_deadline_and_a_1_20_cooperative_claim() {
         }
         json!([command])
     };
-    let old = finish_task(&app, &task, abandon(json!(600))).await;
-    assert_eq!((old.0, old.1["reason"].clone(), old.1["unavailable"].clone()),
-        (StatusCode::CONFLICT, json!("activity_cancellation_policy_not_supported"), json!(["request_protocol"])), "{}", old.1);
     let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
     let unbounded = published_schemas::refusing("abandon without schedule_to_close_timeout",
         request_protocol(&app, "POST", &path, completion(&task, abandon(Value::Null)), "1.20")).await;

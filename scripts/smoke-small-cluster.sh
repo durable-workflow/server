@@ -26,7 +26,7 @@ CURL_IMAGE="${DW_SMALL_CLUSTER_CURL_IMAGE:-curlimages/curl@sha256:d9b4541e214bcd
 JSON_HEADER="Content-Type: application/json"
 NAMESPACE_HEADER="X-Namespace: default"
 CONTROL_PLANE_HEADER="X-Durable-Workflow-Control-Plane-Version: 2"
-WORKER_PROTOCOL_HEADER="X-Durable-Workflow-Protocol-Version: 1.0"
+WORKER_PROTOCOL_HEADER="X-Durable-Workflow-Protocol-Version: 1.20"
 OUTPUT_DIR="${DW_SMALL_CLUSTER_OUTPUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/dw-small-cluster.XXXXXX")}"
 # Without DW_SMALL_CLUSTER_IMAGE, smoke docker-compose.published.yml's default
 # release, pulled from GHCR (same digests as the Docker Hub tag users copy).
@@ -175,7 +175,7 @@ run_database_smoke() {
       -X POST "${lb_url}/api/worker/register" \
       -H "Authorization: Bearer ${TOKEN}" -H "$JSON_HEADER" \
       -H "$NAMESPACE_HEADER" -H "$WORKER_PROTOCOL_HEADER" \
-      -d "{\"worker_id\":\"${WORKER_ID}-${database}\",\"task_queue\":\"${TASK_QUEUE}\",\"runtime\":\"python\",\"supported_workflow_types\":[\"${WORKFLOW_TYPE}\"]}" >/dev/null
+      -d "{\"worker_id\":\"${WORKER_ID}-${database}\",\"task_queue\":\"${TASK_QUEUE}\",\"runtime\":\"python\",\"supported_workflow_types\":[\"${WORKFLOW_TYPE}\"],\"capability_manifest\":{\"local_activities\":{\"supported\":false},\"worker_sessions\":{\"supported\":false},\"sticky_execution\":{\"supported\":false}}}" >/dev/null
     curl_json "$prefix-start.json" \
       -X POST "${lb_url}/api/workflows" \
       -H "Authorization: Bearer ${TOKEN}" -H "$JSON_HEADER" \
@@ -262,7 +262,7 @@ PY
     -X POST "${lb_url}/api/worker/register" \
     -H "Authorization: Bearer ${TOKEN}" -H "$JSON_HEADER" \
     -H "$NAMESPACE_HEADER" -H "$WORKER_PROTOCOL_HEADER" \
-    -d "{\"worker_id\":\"${WORKER_ID}-${database}\",\"task_queue\":\"${TASK_QUEUE}\",\"runtime\":\"python\",\"supported_workflow_types\":[\"${WORKFLOW_TYPE}\"]}"
+    -d "{\"worker_id\":\"${WORKER_ID}-${database}\",\"task_queue\":\"${TASK_QUEUE}\",\"runtime\":\"python\",\"supported_workflow_types\":[\"${WORKFLOW_TYPE}\"],\"capability_manifest\":{\"local_activities\":{\"supported\":false},\"worker_sessions\":{\"supported\":false},\"sticky_execution\":{\"supported\":false}}}"
 
   # Message-stream diagnostics are written through one replica and read back
   # through the load balancer.

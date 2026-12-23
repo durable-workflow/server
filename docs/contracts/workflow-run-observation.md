@@ -124,10 +124,7 @@ continue-as-new recommendation threshold and a warning threshold:
 | Bytes | `DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD` | `DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD` |
 | Fan-out | `DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD` | `DW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD` |
 
-Each setting accepts its existing `WORKFLOW_V2_` alias. The `DW_V2_` value takes
-precedence, including a value that disables a dimension. A typed null falls
-back to the legacy name. Values retain the package's integer-cast behavior and
-negative values become zero. A zero recommendation threshold disables that
+A zero recommendation threshold disables that
 dimension entirely; a zero warning threshold disables only its warning. A
 warning above its recommendation threshold clamps to that threshold. These
 are advisory measurements and never force a workflow to continue as new.

@@ -24,6 +24,9 @@ pub(super) const AUTHORED_WAIT_SQL: &str = "SELECT payload FROM workflow_history
 /// Scope openings, delivered scope boundaries and service call events.
 pub(super) const AUTHORED_SCOPES_SQL: &str = "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')";
 
+/// How long a closed run is kept, unless its namespace says otherwise.
+pub(super) const DEFAULT_RETENTION_DAYS: i64 = 30;
+
 /// The SDKs whose replay skips every member of a parallel group that was
 /// cancelled before it was scheduled. Go's replay takes such a group as one
 /// step, and any other runtime keeps that count (Server #2050).
@@ -51,7 +54,6 @@ pub(super) struct TaskEligibility<Row> {
     pub(super) activity: Option<Row>,
     pub(super) activity_queue: String,
     cancellation: Option<Value>,
-    definition: Option<(Option<String>, &'static str)>,
     pub(super) session: Option<super::worker_sessions::CommandSession>,
     pub(super) type_name: String,
 }
@@ -731,7 +733,7 @@ where
             memo_codec: Arc::new(Semaphore::new(1)),
             memo_size_limit: Some(262_144),
             history_budget: super::history_budget::Config::default(),
-            default_history_retention_days: crate::config_audit::DEFAULT_HISTORY_RETENTION_DAYS,
+            default_history_retention_days: DEFAULT_RETENTION_DAYS,
             activity_failure_causes: false,
             invocable_carriers: Arc::default(),
             strict_workflow: None,
@@ -739,10 +741,7 @@ where
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: Default::default(),
             workflow_task_lease_seconds: 60,
-            workflow_task_lost_lease_attention_threshold: std::env::var("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .filter(|threshold| *threshold > 0)
+            workflow_task_lost_lease_attention_threshold: crate::settings::integer("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD")
                 .unwrap_or(super::task_attention::DEFAULT_THRESHOLD),
             activity_task_lease_seconds: 300,
             update_wait_seconds: 10,
@@ -752,7 +751,7 @@ where
             workflow_task_recovery_scan_limit: 5,
             repair_codec: Arc::new(Semaphore::new(1)),
             repair_pass_at: Arc::default(),
-            repair_loop_throttle_seconds: crate::config_audit::DEFAULT_REPAIR_LOOP_THROTTLE_SECONDS,
+            repair_loop_throttle_seconds: super::repair_pass::DEFAULT_LOOP_THROTTLE_SECONDS,
             poll_sweep_config: super::poll_sweeps::Config::default(),
             poll_sweeps: Arc::default(),
             storage_admission: Arc::default(),
@@ -1698,7 +1697,7 @@ where
         // `formatRun` for a Waterline v1 projection: no control-plane
         // description, every action off, the stored codec and progress time,
         // and the projection's metadata.
-        if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
+        if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
             let metadata = Self::projection_metadata_in(&mut **tx, &DB::string(&row, "id")?, DB::optional_instant(&row, "imported_at")?,
                 DB::optional_string(&row, "import_dedupe_key")?).await?;
             let failure = if stale_after.is_some() && described["status"] == "failed" {
@@ -1791,7 +1790,7 @@ where
             body["details_state"] = json!("pruned");
         }
         // `LegacyV1Projection::metadataForRun` on a projected run.
-        if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
+        if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
             body["migration_projection"] = self.projection_metadata(run_id, DB::optional_instant(&run, "imported_at")?,
                 DB::optional_string(&run, "import_dedupe_key")?).await?;
         }
@@ -1972,7 +1971,7 @@ where
         if let (Some(key), Some(digest)) = (key, digest.as_deref())
             && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "signal", key).await?
         {
-            let mut response = Self::retained_signal(&mut tx, workflow_id, name, run_id, digest, &command, retained.as_deref()).await?;
+            let mut response = Self::retained_signal(&mut tx, workflow_id, name, run_id, digest, &command, &retained).await?;
             response["request_id"] = json!(key);
             return Ok(response);
         }
@@ -2317,37 +2316,24 @@ where
     }
 
     /// The command a caller key already admitted on this instance (Server
-    /// #934), under the transition lock: the hashed key token, or the raw key
-    /// an update stored before tokens. Its recorded intent digest, if any.
+    /// #934), under the transition lock, with its intent digest.
     pub(super) async fn retained_command(
         tx: &mut Transaction<'_, DB>,
         workflow_id: &str,
         command_type: &str,
         key: &str,
-    ) -> Result<Option<(DB::Row, Option<String>)>> {
+    ) -> Result<Option<(DB::Row, String)>> {
         let token = super::command_intent::key_token(command_type, key);
-        // The unique request lookup index bounds this to at most two rows.
-        // A raw legacy key can itself look like another key's token. Never
-        // choose one representation, or another key under a DB collation.
-        let mut rows = Self::query("SELECT * FROM workflow_commands WHERE workflow_instance_id=$1 AND command_type=$2 AND (request_id=$3 OR request_id=$4)")
-            .bind(workflow_id).bind(command_type).bind(&token).bind(key)
-            .fetch_all(&mut **tx).await?;
-        if rows.len() > 1 {
-            return Err(super::command_intent::ambiguous_key(workflow_id));
-        }
-        let Some(row) = rows.pop() else { return Ok(None) };
-        let stored = DB::optional_string(&row, "request_id")?;
-        let digest = Self::query("SELECT intent_digest FROM dw_command_intents WHERE command_id=$1")
+        let Some(row) = Self::query("SELECT * FROM workflow_commands WHERE workflow_instance_id=$1 AND command_type=$2 AND request_id=$3")
+            .bind(workflow_id).bind(command_type).bind(&token)
+            .fetch_optional(&mut **tx).await?
+        else {
+            return Ok(None);
+        };
+        let intent = Self::query("SELECT intent_digest FROM dw_command_intents WHERE command_id=$1")
             .bind(DB::string(&row, "id")?).fetch_optional(&mut **tx).await?
-            .map(|intent| DB::string(&intent, "intent_digest")).transpose()?;
-        // A digest identifies a token-era row. Without one only the exact
-        // raw key can identify a legacy receipt; a token-shaped raw key is
-        // otherwise indistinguishable from an incomplete modern receipt.
-        let expected = if digest.is_some() { token.as_str() } else { key };
-        if stored.as_deref() != Some(expected) {
-            return Err(super::command_intent::ambiguous_key(workflow_id));
-        }
-        Ok(Some((row, digest)))
+            .ok_or_else(|| super::command_intent::ambiguous_key(workflow_id))?;
+        Ok(Some((row, DB::string(&intent, "intent_digest")?)))
     }
 
     /// Records the intent digest of a command admitted under a caller key.
@@ -2371,23 +2357,14 @@ where
         run_id: Option<&str>,
         digest: &str,
         command: &DB::Row,
-        retained: Option<&str>,
+        retained: &str,
     ) -> Result<Value> {
         let command_id = DB::string(command, "id")?;
         let signal = Self::query("SELECT signal_name FROM workflow_signal_records WHERE workflow_command_id=$1")
             .bind(&command_id).fetch_optional(&mut **tx).await?;
         let retained_name = signal.as_ref().map(|row| DB::string(row, "signal_name")).transpose()?;
         let run = DB::string(command, "workflow_run_id")?;
-        let intent = super::command_intent::compare(retained, digest);
-        if intent == super::command_intent::Intent::Unverified
-            && run_id.is_some_and(|requested| requested != run)
-        {
-            return Err(super::command_intent::conflict(workflow_id, "signal", &command_id,
-                DB::optional_string(command, "outcome")?.as_deref(), vec!["target"]));
-        }
-        if intent == super::command_intent::Intent::Different
-            || intent == super::command_intent::Intent::Unverified && retained_name.as_deref() != Some(name)
-        {
+        if retained != digest {
             let mut parts = Vec::new();
             if retained_name.as_deref() != Some(name) {
                 parts.push("name");
@@ -2402,7 +2379,7 @@ where
             "command_id":command_id,"command_sequence":DB::optional_number(command, "command_sequence")?,"workflow_type":DB::optional_string(command, "workflow_type")?,
             "command_status":DB::string(command, "status")?,"command_source":"control_plane","target_scope":"instance",
             "outcome":DB::optional_string(command, "outcome")?,"reason":null,"rejection_reason":null,"validation_errors":{},
-            "retained":true,"intent_verified":intent == super::command_intent::Intent::Same}))
+            "retained":true,"intent_verified":true}))
     }
 
     /// `StructuralLimits::guardPendingActivities`, `guardPendingChildren` and
@@ -2731,7 +2708,6 @@ where
         &self,
         body: Value,
         config: &super::QueryTaskConfig,
-        protocol: Option<&str>,
     ) -> Result<Value> {
         let worker_id = text(&body, "worker_id")?;
         let queue = text(&body, "task_queue")?;
@@ -2749,8 +2725,7 @@ where
             }
         }
         let runtime = text(&body, "runtime")?;
-        let mut registration = super::worker_management::Registration::parse(&body)?;
-        registration.record_protocol(protocol);
+        let registration = super::worker_management::Registration::parse(&body)?;
         let supplied_contracts = body
             .get("workflow_command_contracts")
             .map(|contracts| {
@@ -2863,31 +2838,10 @@ where
         Ok(receipt)
     }
 
-    /// The worker-plane unfenced deregistration.
-    pub(crate) async fn deregister(&self, worker_id: &str) -> Result<Value> {
-        self.remove_registration(worker_id, false).await
-    }
-
     /// An administrator's removal (`DELETE /api/workers/{worker_id}`). The
     /// admin role is the authority, so it needs no worker's registration token.
     pub(crate) async fn remove_worker(&self, worker_id: &str) -> Result<Value> {
-        self.remove_registration(worker_id, true).await
-    }
-
-    async fn remove_registration(&self, worker_id: &str, administrator: bool) -> Result<Value> {
         let mut tx = self.begin().await?;
-        // A worker whose requests carry its registration token is released
-        // only through the fenced route that checks it.
-        if !administrator && Self::lease_credential_required(
-            &mut tx,
-            self.namespace.as_ref(),
-            worker_id,
-            super::lease_policy::LeaseCredentialPolicy::configured(),
-        )
-        .await?
-        {
-            return Err(refuse(StatusCode::CONFLICT, "worker_deregistration_requires_registration_token"));
-        }
         let deleted = Self::query(
             "DELETE FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
         )
@@ -3006,8 +2960,7 @@ where
                 if DB::string(row, "task_queue")? != queue {
                     return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
                 }
-                Some(self.workflow_poll_request_for(Some(row), worker_id, queue, id,
-                    body.get("poll_request_id").and_then(Value::as_str), default_wait, &["workflow"])?)
+                Some(self.workflow_poll_request_for(Some(row), worker_id, queue, id, default_wait, &["workflow"])?)
             }
             _ => None,
         };
@@ -3475,6 +3428,7 @@ where
     /// One claim inside the caller's transaction, which commits it: a
     /// multiplexed probe claims, turns the queue's cursor and records the
     /// poll request's answer as one unit.
+    #[cfg(test)]
     pub(super) async fn claim_in(
         &self,
         tx: &mut super::transaction::Transaction<'_, DB>,
@@ -3485,22 +3439,6 @@ where
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
     ) -> Result<Option<Value>> {
         self.claim_with_registration(tx,body,kind,protocol_version,page,poll_request,None).await
-    }
-
-    fn check_targeted_replay(target: Option<&ClaimTarget>, kind: &str, task: &Value) -> Result<()> {
-        let Some((target, observed)) = target.and_then(|target| {
-            target.observed_attempt.map(|observed| (target, observed))
-        }) else {
-            return Ok(());
-        };
-        let attempt_field = if kind == "workflow" { "workflow_task_attempt" } else { "attempt_number" };
-        if task["task_kind"] != "update_validation"
-            && task["task_id"].as_str() == Some(target.task_id.as_str())
-            && observed.checked_add(1).is_some_and(|attempt| task[attempt_field].as_i64() == Some(attempt))
-        {
-            return Ok(());
-        }
-        Err(refuse(StatusCode::CONFLICT, "task_offer_receipt_conflict"))
     }
 
     pub(super) async fn workflow_history_supported(
@@ -3529,101 +3467,6 @@ where
         }
         // .github#232: and every explicit group policy the run recorded.
         Self::group_policies_supported(connection, worker, run_id).await
-    }
-
-    fn execution_offer_digest(
-        task: &DB::Row, run: &DB::Row, payload: &Value, eligibility: &TaskEligibility<DB::Row>,
-        timeout_cleanup: Option<(&'static str, DateTime<Utc>, DateTime<Utc>)>,
-    ) -> Result<[u8; 32]> {
-        let activity = eligibility.activity.as_ref().map(|row| -> Result<Value> {
-            Ok(json!([
-                DB::string(row, "id")?, DB::string(row, "status")?, DB::number(row, "attempt_count")?,
-                DB::optional_string(row, "current_attempt_id")?, DB::optional_string(row, "connection")?,
-                DB::optional_instant(row, "schedule_deadline_at")?, DB::optional_instant(row, "close_deadline_at")?,
-                DB::optional_instant(row, "schedule_to_close_deadline_at")?, DB::optional_instant(row, "heartbeat_deadline_at")?,
-                DB::optional_document_row(row, "activity_options")?
-            ]))
-        }).transpose()?;
-        super::task_offer_seal::authority_digest("execution_eligibility", &(
-            (
-                DB::string(task, "id")?, DB::string(task, "task_type")?, DB::string(task, "status")?,
-                DB::number(task, "attempt_count")?, DB::optional_string(task, "compatibility")?,
-                DB::optional_instant(task, "available_at")?, DB::optional_string(task, "lease_owner")?,
-                DB::optional_instant(task, "lease_expires_at")?, payload,
-            ),
-            (
-                DB::string(run, "id")?, DB::string(run, "status")?, DB::optional_string(run, "compatibility")?,
-                DB::number(run, "last_history_sequence")?, DB::number(run, "message_cursor_position")?,
-                DB::optional_instant(run, "execution_deadline_at")?, DB::optional_instant(run, "run_deadline_at")?,
-                DB::optional_string(run, "sticky_worker_id")?, DB::optional_instant(run, "sticky_until")?,
-            ),
-            &eligibility.cancellation, &eligibility.definition, &eligibility.type_name, &eligibility.activity_queue, activity,
-            timeout_cleanup,
-        ))
-    }
-
-    /// Observe a workflow or activity candidate from one read-only snapshot.
-    /// The observed attempt is checked again under the acceptance transition.
-    pub(super) async fn peek_execution_offer(
-        &self, worker_id: &str, queue: &str, kind: &'static str, protocol_version: &str,
-        fence: &super::worker_poll_fence::WorkerPollFence,
-    ) -> Result<Option<ClaimTarget>> {
-        let type_field = match kind {
-            "workflow" => "supported_workflow_types",
-            "activity" => "supported_activity_types",
-            _ => return Err(refuse(StatusCode::BAD_REQUEST, "invalid_task_offer_kind")),
-        };
-        let mut read = self.begin_repeatable_read().await?;
-        let worker = self.fenced_claim_registration(&mut read, fence, worker_id).await?
-            .ok_or_else(super::worker_poll_fence::stale_claim)?;
-        if DB::string(&worker, "task_queue")? != queue {
-            return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
-        }
-        if kind == "activity" && Self::activity_dispatch_paused(&mut *read, self.namespace.as_ref(), queue).await? {
-            read.commit().await?;
-            return Ok(None);
-        }
-        let types = DB::document_row(&worker, type_field)?;
-        let build = worker_build::<DB>(&worker)?;
-        let at = now();
-        let rows = self.task_candidate_query(queue, kind, build.as_deref(), at, at, false)
-            .fetch_all(&mut *read).await?;
-        for task in Self::fairness_batches(rows, kind, &types)? {
-            let task_id = DB::string(&task, "id")?;
-            let run_id = DB::string(&task, "workflow_run_id")?;
-            if kind == "workflow" && !Self::workflow_history_supported(&mut *read, &worker, &run_id).await? {
-                continue;
-            }
-            let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *read).await?;
-            let payload = DB::document_row(&task, "payload")?;
-            let Some(eligibility) = self.task_eligibility(&mut *read, &task, &payload, &run, &worker, &types, kind, queue, protocol_version, false).await?
-            else { continue; };
-            if let Some(session) = eligibility.session.as_ref() {
-                let connection = match eligibility.activity.as_ref() {
-                    Some(activity) => DB::optional_string(activity, "connection")?,
-                    None => None,
-                };
-                if !self.session_activity_offerable(
-                    &mut read, &worker, session, &eligibility.activity_queue, connection.as_deref(), &task_id,
-                ).await? {
-                    continue;
-                }
-            }
-            let observed_attempt = DB::number(&task, "attempt_count")?;
-            if observed_attempt.checked_add(1).is_none() {
-                continue;
-            }
-            let timeout = if kind == "workflow" {
-                Self::timeout_cleanup_due(&mut read, &run, at).await?
-            } else {
-                None
-            };
-            let eligibility_digest = Some(Self::execution_offer_digest(&task, &run, &payload, &eligibility, timeout)?);
-            read.commit().await?;
-            return Ok(Some(ClaimTarget { task_id, kind, observed_attempt: Some(observed_attempt), eligibility_digest }));
-        }
-        read.commit().await?;
-        Ok(None)
     }
 
     /// Read the worker and execution conditions for a candidate. Timeout
@@ -3682,7 +3525,7 @@ where
                 negotiates,
                 negotiates,
                 !super::prepared_local_attempts::serves_local_policies(
-                    capabilities.as_ref().unwrap_or(&Value::Null), protocol_version),
+                    capabilities.as_ref().unwrap_or(&Value::Null)),
             ].into_iter().filter(|needed| *needed).count();
             let census = if needed >= 2 {
                 let (census, started) = Self::replay_census(connection, &run_id, last_sequence).await?;
@@ -3765,7 +3608,7 @@ where
             // when there is no census.
             if census.as_ref().is_some_and(|census| census.local_policies)
                 && !super::prepared_local_attempts::serves_local_policies(
-                    capabilities.as_ref().unwrap_or(&Value::Null), protocol_version)
+                    capabilities.as_ref().unwrap_or(&Value::Null))
             {
                 return Ok(None);
             }
@@ -3778,7 +3621,6 @@ where
                     && (!super::cooperative::supports(
                         &DB::optional_document_row(worker, "capabilities")?
                             .unwrap_or(Value::Null),
-                        protocol_version,
                     ) || DB::string(worker, "status")? != "active"
                         || DB::instant(worker, "last_heartbeat_at")?
                             <= now() - chrono::Duration::seconds(60)))
@@ -3794,7 +3636,6 @@ where
             && kind == "workflow"
             && !super::service_calls::cancellation::supports(
                 &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null),
-                protocol_version,
             )
             && Self::nexus_capability_required_for_replay(connection, run).await?
         {
@@ -3805,25 +3646,21 @@ where
         if kind == "workflow"
             && !local_policies_censused
             && !Self::replays_local_policies(connection, &run_id,
-                &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null), protocol_version).await?
+                &DB::optional_document_row(worker, "capabilities")?.unwrap_or(Value::Null)).await?
         {
             return Ok(None);
         }
         // `matchesRecordedWorkflowDefinition`: a run pinned to its recorded
         // definition goes to a worker that has it, while one is live.
-        let definition = if kind == "workflow" {
+        if kind == "workflow" {
             let required = DB::optional_string(task, "compatibility")?
                 .map(|build| build.trim().to_owned())
                 .filter(|build| !build.is_empty());
             let context = Self::definition_context(connection, run, Some(queue), required, censused_started.as_ref()).await?;
-            let (allowed, decision) = self.definition_allows(connection, run, worker, &context).await?;
-            if !allowed {
+            if !self.definition_allows(connection, run, worker, &context).await?.0 {
                 return Ok(None);
             }
-            Some((context.recorded, decision))
-        } else {
-            None
-        };
+        }
         if kind == "workflow"
             && !Self::answers_updates(connection, worker, &run_id, &DB::string(task, "workflow_type")?, task_payload["workflow_update_id"].as_str()).await?
         {
@@ -3891,11 +3728,11 @@ where
                 .flatten()
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect();
-            if !session.claimable_by(protocol_version, opted_in, &DB::string(worker, "task_queue")?, &activity_queue, &capabilities) {
+            if !session.claimable_by(opted_in, &DB::string(worker, "task_queue")?, &activity_queue, &capabilities) {
                 return Ok(None);
             }
         }
-        Ok(Some(TaskEligibility { activity, activity_queue, cancellation, definition, session, type_name }))
+        Ok(Some(TaskEligibility { activity, activity_queue, cancellation, session, type_name }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3953,7 +3790,6 @@ where
         {
             let cached = Self::bind_workflow_poll(tx, request).await?;
             if let Some(answer) = self.deliverable_workflow_lease(tx, request, worker_id, queue, cached).await? {
-                Self::check_targeted_replay(tx.claim_only.as_ref(), kind, &answer["task"])?;
                 if answer["task"]["task_kind"] != "update_validation" {
                     return Ok(Some(answer["task"].clone()));
                 }
@@ -3985,7 +3821,6 @@ where
                     if !super::activity_deliveries::poll_receipt_matches::<DB>(&receipt, &task, tx.activity_delivery_admission)? {
                         return Err(refuse(StatusCode::CONFLICT, "poll_cached_task_expired"));
                     }
-                    Self::check_targeted_replay(tx.claim_only.as_ref(), kind, &task)?;
                     return Ok(Some(task));
                 } else {
                     return Err(refuse(StatusCode::CONFLICT, "poll_cached_task_expired"));
@@ -4007,26 +3842,14 @@ where
         let build = worker_build::<DB>(&worker)?;
         let lease_at = now();
         let ready_at = now();
-        // Scoped claims select one row under the transition lock. An observed
-        // workflow lease can be recovered under the usual expired-lease rule.
-        // A carried continuation can only take its ready resumed task.
+        // A completion that carries a poll can only take the ready task it
+        // names. Its other claims read a page of candidates.
         let first = match tx.claim_only.clone() {
             Some(target) => {
-                let candidate = Self::query("SELECT t.*,r.workflow_type FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND t.namespace=$2 AND t.queue=$3 AND t.task_type=$4 AND (t.status='ready' OR (t.status='leased' AND t.task_type='workflow' AND t.lease_expires_at<=$5)) AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) AND (t.available_at IS NULL OR t.available_at<=$6) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$7)")
+                Self::query("SELECT t.*,r.workflow_type FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND t.namespace=$2 AND t.queue=$3 AND t.task_type=$4 AND t.status='ready' AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) AND (t.available_at IS NULL OR t.available_at<=$5) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6)")
                     .bind(&target.task_id).bind(self.namespace.as_ref()).bind(queue).bind(kind)
-                    .bind(DB::optional_time(target.observed_attempt.map(|_| lease_at)))
-                    .bind(DB::bind_time(ready_at)).bind(build.as_deref()).fetch_optional(&mut **tx).await?;
-                match candidate {
-                    Some(task) => {
-                        if let Some(attempt) = target.observed_attempt
-                            && DB::number(&task, "attempt_count")? != attempt
-                        {
-                            return Ok(None);
-                        }
-                        vec![task]
-                    }
-                    None => Vec::new(),
-                }
+                    .bind(DB::bind_time(ready_at)).bind(build.as_deref()).fetch_optional(&mut **tx).await?
+                    .into_iter().collect()
             }
             None => self.task_candidate_query(queue, kind, build.as_deref(), lease_at, ready_at, true)
                 .fetch_all(&mut **tx).await?,
@@ -4100,39 +3923,16 @@ where
                 continue;
             }
             let claim_time = now();
-            let mut verified = None;
-            if let Some(expected) = tx.claim_only.as_ref().and_then(|target| target.eligibility_digest) {
-                let activation_free = Self::activation_known_free(tx, &run_id);
-                let Some(eligibility) = self.task_eligibility(
-                    &mut **tx, &task, &task_payload, &run, &worker, &types, kind, queue, protocol_version, activation_free,
-                ).await? else { return Ok(None); };
-                let timeout = if kind == "workflow" {
-                    Self::timeout_cleanup_due(tx, &run, claim_time).await?
-                } else {
-                    None
-                };
-                if Self::execution_offer_digest(&task, &run, &task_payload, &eligibility, timeout)? != expected {
-                    return Ok(None);
-                }
-                verified = Some(eligibility);
-            }
             // Server #1201: a workflow claim past the work deadline enters
             // timeout cleanup first, so this claim carries the interruption.
             if kind == "workflow" && self.enter_timeout_cleanup(tx, &run, claim_time).await? {
                 run = Self::run_row(tx, &run_id).await?;
-                verified = None;
             }
             tx.remember_run_tags(&run_id,&run);
-            let eligibility = match verified {
-                Some(eligibility) => eligibility,
-                None => {
-                    let activation_free = Self::activation_known_free(tx, &run_id);
-                    let Some(eligibility) = self.task_eligibility(
-                        &mut **tx, &task, &task_payload, &run, &worker, &types, kind, queue, protocol_version, activation_free,
-                    ).await? else { continue; };
-                    eligibility
-                }
-            };
+            let activation_free = Self::activation_known_free(tx, &run_id);
+            let Some(eligibility) = self.task_eligibility(
+                &mut **tx, &task, &task_payload, &run, &worker, &types, kind, queue, protocol_version, activation_free,
+            ).await? else { continue; };
             let TaskEligibility { activity, activity_queue, cancellation, session, type_name, .. } = eligibility;
             let task_id = DB::string(&task, "id")?;
             // `admitActivity`: the session admits the claim or the claim is
@@ -5428,14 +5228,14 @@ where
             cooperative_child |= super::children::policies(command)?.cooperative();
         }
         if cooperative_child {
-            Self::cancellation_policy_guard(&task, task_id, &body, protocol, false, "child_cancellation_policy_not_supported",
+            Self::cancellation_policy_guard(&task, task_id, &body, protocol, "child_cancellation_policy_not_supported",
                 "Use a runtime with child cancellation policies and a claim from a cooperative worker on protocol 1.20 or newer.")?;
         }
         // `guardRemoteActivityCancellationPoliciesAvailable`: an explicit
         // activity cancellation policy, any value, needs protocol 1.20 and a
         // cooperative claim (Server #958).
         if commands.iter().any(|command| command["type"] == "schedule_activity" && !command["cancellation_policy"].is_null()) {
-            Self::cancellation_policy_guard(&task, task_id, &body, protocol, true, "activity_cancellation_policy_not_supported",
+            Self::cancellation_policy_guard(&task, task_id, &body, protocol, "activity_cancellation_policy_not_supported",
                 "Use a runtime with remote activity cancellation policies and a cooperative worker claim on protocol 1.20 or newer.")?;
             // The normalizer: a remote activity abandoned on cancellation
             // outlives its run only until its own finite schedule-to-close
@@ -5459,7 +5259,7 @@ where
         let mut exceptions = std::collections::BTreeMap::new();
         if commands.iter().any(|command| command["type"] == super::local_activities::COMMAND) {
             Self::guard_local_activities(&mut tx, self.namespace.as_ref(), &task, &body, protocol).await?;
-            local = super::local_activities::normalize(commands, protocol, &external)?;
+            local = super::local_activities::normalize(commands, &external)?;
             exceptions = super::local_activities::exceptions(&local, transition_codec.clone()).await?;
         }
         let sticky_metrics = if body.get("sticky_cache").is_some_and(|claim| !claim.is_null()) {
@@ -6527,7 +6327,7 @@ where
         // A continuation whose prefix still holds claims only its resumed
         // task: a same-worker priority, like eager activity dispatch.
         tx.claim_only = if prefix_holds == Some(true) {
-            next_task_id.clone().map(|task_id| ClaimTarget { task_id, kind: "workflow", observed_attempt: None, eligibility_digest: None })
+            next_task_id.clone().map(|task_id| ClaimTarget { task_id, kind: "workflow" })
         } else {
             None
         };
@@ -8188,9 +7988,8 @@ impl<R> Clone for Apply<'_, R> {
 impl<R> Copy for Apply<'_, R> {}
 
 /// A workflow task completion's stored receipt: a digest of its request and
-/// the tasks it created, so a repeat answers as the original did. Older
-/// receipts hold the whole request under `request`; activity receipts are the
-/// bare request.
+/// the tasks it created, so a repeat answers as the original did. An
+/// activity's receipt is the bare request.
 const COMPLETION_RECEIPT: &str = "workflow_task_completion";
 /// Server #1234: the receipt keeps the request's SHA-256, not its body. A
 /// completion may be up to `limits.max_workflow_task_completion_bytes` (32 MiB
@@ -8210,12 +8009,7 @@ fn completion_request_digest(body: &Value) -> String {
 
 /// Whether a workflow task completion receipt records exactly `body`.
 fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
-    match (stored.get(COMPLETION_REQUEST_DIGEST), stored.get("request")) {
-        (Some(digest), _) => digest.as_str() == Some(completion_request_digest(body).as_str()),
-        // A receipt written before #1234 holds the whole request.
-        (None, Some(request)) => request == body,
-        (None, None) => false,
-    }
+    stored[COMPLETION_REQUEST_DIGEST].as_str() == Some(completion_request_digest(body).as_str())
 }
 
 /// Why a batch that doesn't know of the run's cancellation can't follow its
@@ -8413,7 +8207,7 @@ fn capabilities_template() -> Value {
         .expect("commands")
         .push(json!(super::condition_waits::RESOLVE));
     value[super::continuation::CAPABILITY] = super::continuation::capability();
-    value[super::lease_credentials::LEASE_TOKEN_CAPABILITY] = super::lease_credentials::capability();
+    value["lease_registration_token"] = super::lease_credentials::capability();
     value[super::worker_admission::PARALLEL_GROUP_POLICIES] = json!({
         "supported": true, "version": 1, "policies": super::all_groups::ADMITTED_POLICIES,
     });
@@ -8493,10 +8287,9 @@ pub(super) struct StartMetadata<'a> {
 mod completion_receipt_tests {
     use super::*;
 
-    // Server #1234: a receipt keeps the request's digest. Receipts written
-    // before it keep the whole request and still replay.
+    // Server #1234: a receipt keeps the request's digest.
     #[test]
-    fn a_receipt_matches_its_exact_request_by_digest_or_legacy_body() {
+    fn a_receipt_matches_its_exact_request_by_digest() {
         let body = json!({"lease_owner":"w","workflow_task_attempt":1,"commands":[{"type":"start_timer","delay_seconds":5}]});
         let reordered: Value = serde_json::from_str(r#"{"commands":[{"delay_seconds":5,"type":"start_timer"}],"workflow_task_attempt":1,"lease_owner":"w"}"#).unwrap();
         let digest = json!({COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": []});
@@ -8510,9 +8303,6 @@ mod completion_receipt_tests {
         ] {
             assert!(!completion_receipt_matches(&digest, &other), "{other}");
         }
-        let legacy = json!({"request": body.clone(), "created_task_ids": []});
-        assert!(completion_receipt_matches(&legacy, &reordered));
-        assert!(!completion_receipt_matches(&legacy, &json!({})));
         assert!(!completion_receipt_matches(&json!({"created_task_ids": []}), &body));
         assert!(!completion_receipt_matches(&json!({COMPLETION_REQUEST_DIGEST: null}), &body));
     }

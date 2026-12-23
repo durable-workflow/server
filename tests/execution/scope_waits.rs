@@ -299,7 +299,7 @@ async fn a_timeout_that_fired_first_keeps_its_outcome() {
     assert!(events_of(&history, "ConditionWaitCancelled").is_empty() && events_of(&history, "TimerCancelled").is_empty(), "{history}");
 }
 
-/// Refusals: an older protocol, and an unknown or prepared scope.
+/// Refusals: an unknown or prepared scope.
 #[tokio::test]
 async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     let database = TestDatabase::new().await;
@@ -309,8 +309,6 @@ async fn scoped_waits_are_refused_where_a_scope_cannot_take_them() {
     let first = claim(&app).await;
     let scope = open_scope(&app, &first, 1).await;
     let before = history_of(&app, &run).await.as_array().unwrap().len();
-    let (status, body) = call_at(&app, &first, "complete", json!({"commands": [signal_wait(Some(&scope), "approve", None)]}), "1.19").await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("cancellation_scope_membership_unavailable")), "{body}");
     for (command, reason) in [
         (signal_wait(Some("missing"), "approve", None), "operation_scope_not_recorded"),
         (condition_wait(Some("missing"), None), "operation_scope_not_recorded"),

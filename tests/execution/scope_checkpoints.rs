@@ -178,18 +178,13 @@ async fn a_prefix_schedules_operations_and_refuses_what_closes_a_turn() {
 }
 
 #[tokio::test]
-async fn the_route_checks_protocol_fields_and_claim_before_core() {
+async fn the_route_checks_fields_and_claim_before_core() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
     register(&app, "plain-worker", json!([])).await;
     start(&app, "scope-gates").await;
     let task = claim(&app, "scope-worker").await;
-
-    let (status, old) = checkpoint(&app, &task, json!({"checkpoint_id":"g","start_sequence":1,"commands":prefix()}), "1.19").await;
-    assert_eq!((status, old["checkpointed"].clone(), old["reason"].clone()),
-        (StatusCode::CONFLICT, json!(false), json!("cancellation_scope_checkpoint_requires_protocol_1_20")), "{old}");
-    assert!(old["server_capabilities"].is_object(), "{old}");
 
     let (status, invalid) = published_schemas::refusing("checkpoint without checkpoint_id and with start_sequence 0",
         checkpoint(&app, &task, json!({"start_sequence":0,"sticky_cache":{"ttl_seconds":1},"commands":prefix()}), "1.20")).await;

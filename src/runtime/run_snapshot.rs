@@ -97,12 +97,7 @@ static WRITES: [AtomicU64; KINDS] = [AtomicU64::new(0), AtomicU64::new(0), Atomi
 /// `DW_TRANSITION_RUN_SNAPSHOT`: on unless set to `0` or `false`.
 pub(super) fn configured() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("DW_TRANSITION_RUN_SNAPSHOT").map(|value| value.trim().to_ascii_lowercase()).as_deref(),
-            Ok("0" | "false")
-        )
-    })
+    *ENABLED.get_or_init(|| crate::settings::flag("DW_TRANSITION_RUN_SNAPSHOT", true))
 }
 
 /// Every statement template [`Store::query`](super::store::Store) prepares.
@@ -585,6 +580,12 @@ store_methods! {
             return Self::registration_row(tx, namespace, worker_id).await;
         }
         Ok(Self::query(narrow).bind(namespace).bind(worker_id).fetch_optional(&mut **tx).await?.map(Arc::new))
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) async fn registration_token(&self, namespace: &str, worker_id: &str) -> Result<Option<String>> {
+        Self::query(CURRENT_TOKEN_SQL).bind(namespace).bind(worker_id).fetch_optional(&self.pool).await?
+            .map(|row| DB::string(&row, "token")).transpose()
     }
 
     /// The worker's active incarnation token ([`CURRENT_TOKEN_SQL`]). For an

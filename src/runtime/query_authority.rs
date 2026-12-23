@@ -5,7 +5,6 @@ use axum::http::StatusCode;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::env;
 
 #[derive(Clone, Debug)]
 pub struct QueryTaskConfig {
@@ -60,9 +59,6 @@ impl Default for QueryTaskConfig {
     }
 }
 
-/// The native-only setting that bounds how long a silent worker registration
-/// is kept (Server #553).
-pub(crate) const WORKER_REGISTRATION_RETENTION: &str = "DW_WORKER_REGISTRATION_RETENTION_SECONDS";
 /// Registrations without a heartbeat for 24 hours are deleted by default.
 pub const DEFAULT_WORKER_REGISTRATION_RETENTION_SECONDS: i64 = 86_400;
 
@@ -73,91 +69,29 @@ pub(super) fn worker_registration_retention(configured: i64, stale_after: i64) -
 }
 
 impl QueryTaskConfig {
-    pub(super) fn from_env() -> Result<Self> {
-        fn integer(primary: &str, legacy: &str, default: i64) -> Result<i64> {
-            for key in [primary, legacy] {
-                match env::var(key) {
-                    Ok(value) => {
-                        if let Some(value) = environment_integer(&value) {
-                            return Ok(value);
-                        }
-                    }
-                    Err(env::VarError::NotPresent) => {}
-                    Err(_) => {
-                        return Err(refuse(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_query_configuration",
-                        ));
-                    }
-                }
-            }
-            Ok(default)
-        }
-        let poll = integer(
-            "DW_WORKER_POLL_TIMEOUT",
-            "WORKFLOW_SERVER_WORKER_POLL_TIMEOUT",
-            30,
-        )?;
-        let lease = integer("DW_WORKFLOW_TASK_TIMEOUT", "WORKFLOW_TASK_TIMEOUT", 60)?;
-        let heartbeat = integer(
-            "DW_WORKER_HEARTBEAT_INTERVAL_SECONDS",
-            "WORKFLOW_SERVER_WORKER_HEARTBEAT_INTERVAL_SECONDS",
-            10,
-        )?;
-        let stale_after = integer(
-            "DW_WORKER_STALE_AFTER_SECONDS",
-            "WORKFLOW_SERVER_WORKER_STALE_AFTER_SECONDS",
-            heartbeat.saturating_mul(3).max(30),
-        )?
-        .max(1);
-        let retention = match env::var(WORKER_REGISTRATION_RETENTION) {
-            Ok(value) => environment_integer(&value).unwrap_or(DEFAULT_WORKER_REGISTRATION_RETENTION_SECONDS),
-            Err(env::VarError::NotPresent) => DEFAULT_WORKER_REGISTRATION_RETENTION_SECONDS,
-            Err(_) => return Err(refuse(StatusCode::BAD_REQUEST, "invalid_query_configuration")),
-        };
-        Ok(Self {
-            timeout_seconds: integer(
-                "DW_QUERY_TASK_TIMEOUT",
-                "WORKFLOW_SERVER_QUERY_TASK_TIMEOUT",
-                poll.saturating_add(15).clamp(40, 55),
-            )?
-            .max(0),
-            lease_timeout_seconds: integer(
-                "DW_QUERY_TASK_LEASE_TIMEOUT",
-                "WORKFLOW_SERVER_QUERY_TASK_LEASE_TIMEOUT",
-                lease,
-            )?
-            .max(1),
-            receipt_ttl_seconds: integer(
-                "DW_QUERY_TASK_TTL_SECONDS",
-                "WORKFLOW_SERVER_QUERY_TASK_TTL_SECONDS",
-                180,
-            )?
-            .max(60),
+    pub(super) fn from_env() -> Self {
+        use crate::settings::integer;
+        let poll = integer("DW_WORKER_POLL_TIMEOUT").unwrap_or(30);
+        let lease = integer("DW_WORKFLOW_TASK_TIMEOUT").unwrap_or(60);
+        let heartbeat = integer("DW_WORKER_HEARTBEAT_INTERVAL_SECONDS").unwrap_or(10);
+        let stale_after = integer("DW_WORKER_STALE_AFTER_SECONDS").unwrap_or((heartbeat * 3).max(30));
+        let retention = integer("DW_WORKER_REGISTRATION_RETENTION_SECONDS").unwrap_or(DEFAULT_WORKER_REGISTRATION_RETENTION_SECONDS);
+        Self {
+            timeout_seconds: integer("DW_QUERY_TASK_TIMEOUT").unwrap_or(poll.saturating_add(15).clamp(40, 55)),
+            lease_timeout_seconds: integer("DW_QUERY_TASK_LEASE_TIMEOUT").unwrap_or(lease),
+            receipt_ttl_seconds: integer("DW_QUERY_TASK_TTL_SECONDS").unwrap_or(180).max(60),
             worker_stale_after_seconds: stale_after,
             worker_registration_retention_seconds: worker_registration_retention(retention, stale_after),
-            workflow_task_recovery_scan_limit: integer(
-                "DW_EXPIRED_WORKFLOW_TASK_RECOVERY_SCAN_LIMIT",
-                "WORKFLOW_SERVER_EXPIRED_WORKFLOW_TASK_RECOVERY_SCAN_LIMIT",
-                5,
-            )?
-            .max(1),
-            // PHP clamps the advertised cadence to one second through an hour.
-            worker_heartbeat_interval_seconds: heartbeat.clamp(1, 3600),
-            workflow_task_lease_seconds: lease.max(1),
-            activity_task_lease_seconds: crate::config_audit::activity_task_lease_seconds(|key| env::var(key).ok())
-                .map_err(|_| refuse(StatusCode::BAD_REQUEST, "invalid_activity_task_timeout"))?,
-            update_wait_completion_timeout_seconds: crate::config_audit::update_wait_completion_timeout_seconds(|key| env::var(key).ok()),
-            history_page_size_default: crate::config_audit::history_page_sizes(|key| env::var(key).ok()).0,
-            history_page_size_max: crate::config_audit::history_page_sizes(|key| env::var(key).ok()).1,
-            poll_timeout_seconds: integer(
-                "DW_QUERY_TASK_POLL_TIMEOUT",
-                "WORKFLOW_SERVER_QUERY_TASK_POLL_TIMEOUT",
-                5,
-            )?
-            .max(1),
-            worker_poll_timeout_seconds: poll.max(0),
-        })
+            workflow_task_recovery_scan_limit: integer("DW_EXPIRED_WORKFLOW_TASK_RECOVERY_SCAN_LIMIT").unwrap_or(5),
+            worker_heartbeat_interval_seconds: heartbeat,
+            workflow_task_lease_seconds: lease,
+            activity_task_lease_seconds: integer("DW_ACTIVITY_TASK_TIMEOUT").unwrap_or(300),
+            update_wait_completion_timeout_seconds: integer("DW_V2_UPDATE_WAIT_COMPLETION_TIMEOUT_SECONDS").unwrap_or(10),
+            history_page_size_default: integer("DW_HISTORY_PAGE_SIZE_DEFAULT").unwrap_or(500),
+            history_page_size_max: integer("DW_HISTORY_PAGE_SIZE_MAX").unwrap_or(1000),
+            poll_timeout_seconds: integer("DW_QUERY_TASK_POLL_TIMEOUT").unwrap_or(5),
+            worker_poll_timeout_seconds: poll,
+        }
     }
 
     pub(super) fn add(time: DateTime<Utc>, seconds: i64) -> Result<DateTime<Utc>> {
@@ -176,24 +110,6 @@ impl QueryTaskConfig {
         );
         Ok((deadline, Self::add(admitted, retention)?))
     }
-}
-
-fn environment_integer(raw: &str) -> Option<i64> {
-    match raw.to_ascii_lowercase().as_str() {
-        "null" | "(null)" => return None,
-        "true" | "(true)" => return Some(1),
-        "false" | "(false)" | "empty" | "(empty)" => return Some(0),
-        _ => {}
-    }
-    let value = raw
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            raw.strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .unwrap_or(raw);
-    Some(super::memo_limits::cast_numeric_string(value))
 }
 
 pub(super) fn now() -> DateTime<Utc> {
@@ -410,22 +326,6 @@ mod tests {
                 timestamp(&task["receipt_expires_at"]),
                 Some(time + chrono::Duration::seconds(120))
             );
-        }
-    }
-
-    #[test]
-    fn environment_values_keep_php_null_fallback_and_integer_casts() {
-        for (raw, expected) in [
-            ("null", None),
-            ("(null)", None),
-            ("true", Some(1)),
-            ("false", Some(0)),
-            ("\"4\"", Some(4)),
-            ("-2", Some(-2)),
-            ("2e2", Some(200)),
-            ("garbage", Some(0)),
-        ] {
-            assert_eq!(environment_integer(raw), expected, "{raw}");
         }
     }
 }

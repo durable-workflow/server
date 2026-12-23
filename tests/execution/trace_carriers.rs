@@ -193,7 +193,7 @@ async fn caller_trace_context_is_ignored_where_php_admits_it_and_nowhere_else() 
 
 async fn origin_poll(app: &Router, id: &str, registration: &Value, opt_in: bool, timeout: i64) -> (StatusCode, Value) {
     trace_poll(app, json!({"worker_id":"origin-worker","task_queue":"test","poll_request_id":id,
-        "timeout_seconds":timeout,"registration_token":registration["registration_token"]}), opt_in, "1.19").await
+        "timeout_seconds":timeout,"registration_token":registration["registration_token"]}), opt_in, "1.20").await
 }
 
 async fn trace_poll(app: &Router, body: Value, opt_in: bool, protocol: &str) -> (StatusCode, Value) {
@@ -334,7 +334,7 @@ async fn command_registration(app: &Router, queue: &str, protocol: &str) -> Valu
 
 async fn command_poll(app: &Router, queue: &str, id: &str, worker: &Value, opt_in: bool) -> Value {
     let (status, answer) = trace_poll(app, json!({"worker_id":COMMAND_WORKER,"task_queue":queue,
-        "poll_request_id":id,"timeout_seconds":0,"registration_token":worker["registration_token"]}), opt_in, "1.19").await;
+        "poll_request_id":id,"timeout_seconds":0,"registration_token":worker["registration_token"]}), opt_in, "1.20").await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     answer
 }
@@ -363,7 +363,7 @@ async fn opted_in_command_links_follow_their_grant_and_stay_out_of_portable_hist
     let runtime = database.open().await.unwrap().with_observability_context(true);
     let app = router(runtime.clone());
     let disabled = router(runtime.clone().with_observability_context(false));
-    let worker = command_registration(&app, "test", "1.19").await;
+    let worker = command_registration(&app, "test", "1.20").await;
     let (status, started) = request(&app, "POST", "/api/workflows", json!({
         "workflow_id":"traced-commands","workflow_type":"echo","task_queue":"test",
         "input":envelope(Payload::Array(vec![])),
@@ -407,10 +407,10 @@ async fn opted_in_command_links_follow_their_grant_and_stay_out_of_portable_hist
         assert!(ordinary["task"].get("observability_links").is_none());
     }
 
-    let moved = command_registration(&app, "other", "1.19").await;
+    let moved = command_registration(&app, "other", "1.20").await;
     let other = command_poll(&app, "other", "other-queue", &moved, true).await;
     assert_eq!(other["poll_status"], "empty");
-    let successor = command_registration(&app, "test", "1.19").await;
+    let successor = command_registration(&app, "test", "1.20").await;
     let replacement = command_poll(&app, "test", "replacement", &successor, true).await;
     assert_eq!(replacement["task"]["task_id"], first["task"]["task_id"]);
     assert_eq!(replacement["task"]["workflow_task_attempt"], 2);

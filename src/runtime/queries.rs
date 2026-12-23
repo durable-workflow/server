@@ -1,6 +1,6 @@
 //! Bounded transient queries over an immutable, quiescent history snapshot.
 //! These cache entries are native-owned; PHP cache values are never decoded.
-use super::transaction::{ClaimTarget, Transaction};
+use super::transaction::Transaction;
 use super::{
     Result,
     backend::Backend,
@@ -24,8 +24,6 @@ const OPEN_PREFIX: &str = "dw-native-query-open:";
 /// Receipts filed by the minute their rows expire, and the sweep's watermark.
 const EXPIRY_PREFIX: &str = "dw-native-query-expiry:";
 const EXPIRY_MARK: &str = "dw-native-query-expiry-mark";
-/// The one-time cutover of 3.0.1 query rows.
-const CUTOVER_MARK: &str = "dw-native-query-cutover";
 const PAGE_KEYS: usize = 128;
 const SWEEP_MINUTES: usize = 30;
 const SWEEP_PAGES: usize = 2;
@@ -387,7 +385,6 @@ where
         &self,
         tx: &mut Transaction<'_, DB>,
     ) -> Result<Vec<(String, Value)>> {
-        Self::cut_over_query_rows(tx).await?;
         Self::sweep_query_receipts(tx).await?;
         let namespace = self.namespace.as_ref();
         let listed = Self::open_set(tx, namespace).await?;
@@ -432,19 +429,13 @@ where
 
     /// Whether, read in `tx`, a locked claim in this namespace would find no
     /// open query task and write no query bookkeeping (Server #1057): the
-    /// 3.0.1 cutover is done, the receipt sweep has no minute to retire, and
+    /// receipt sweep has no minute to retire, and
     /// the namespace's open set is absent or exactly empty. A task joins the
     /// open set in the transaction that writes it, so a snapshot that cannot
     /// see the membership cannot see the task either. A row this reader does
     /// not recognize exactly is not evidence of an empty namespace; the
     /// caller then takes the locked path, which keeps its own handling.
     pub(super) async fn query_bookkeeping_idle(tx: &mut Transaction<'_, DB>, namespace: &str) -> Result<bool> {
-        let Some(Some(cutover)) = Self::cache_row(tx, CUTOVER_MARK).await? else {
-            return Ok(false);
-        };
-        if cutover["done"] != true {
-            return Ok(false);
-        }
         // `sweep_query_receipts` writes when its mark is missing or a whole
         // minute after the mark has passed.
         let Some(Some(mark)) = Self::cache_row(tx, EXPIRY_MARK).await? else {
@@ -637,55 +628,6 @@ where
             Self::put_cache_document(tx, EXPIRY_MARK, &json!({"minute": minute})).await?;
         }
         Ok(())
-    }
-
-    /// 3.0.1 kept query rows without open sets or expiry files. Until the
-    /// cutover marker says it is done, each call reads one primary-key page
-    /// of the cache table (at most 64 rows, whatever their keys), lists those
-    /// rows' open tasks in their namespaces' sets and files every one for
-    /// expiry. It runs once for the whole server, never per namespace.
-    async fn cut_over_query_rows(tx: &mut Transaction<'_, DB>) -> Result<()> {
-        let marker = Self::cache_document(tx, CUTOVER_MARK).await?.unwrap_or_else(|| json!({"after": "", "done": false}));
-        if marker["done"] == true {
-            return Ok(());
-        }
-        let after = marker["after"].as_str().unwrap_or_default().to_owned();
-        let rows = Self::query(DB::QUERY_CACHE_PAGE).bind(&after).fetch_all(&mut **tx).await?;
-        let mut last = after;
-        for row in &rows {
-            let key = DB::string(row, "key")?;
-            last.clone_from(&key);
-            let Some(id) = key.strip_prefix("dw-native-query:") else {
-                continue;
-            };
-            let expiration = DB::number(row, "expiration")?;
-            // An expired row is deleted here and never listed.
-            Self::file_expiry(tx, &key, expiration).await?;
-            if expiration <= now() {
-                continue;
-            }
-            let Ok(mut task) = serde_json::from_str::<Value>(&DB::string(row, "value")?) else {
-                continue;
-            };
-            // A task past its deadline closes before it could take a slot.
-            if authority::expire(&mut task, authority::now())? {
-                Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
-            }
-            if task["query_task_id"] == id
-                && canonical_id(id)
-                && matches!(task["status"].as_str(), Some("pending" | "leased"))
-                && let Some(namespace) = task["namespace"].as_str()
-            {
-                match Self::list_open(tx, namespace, id).await {
-                    // A full set leaves this task to its deadline; nothing
-                    // else may pass silently, so the page rolls back.
-                    Err(super::RuntimeError::Refused { reason: "query_task_queue_full", .. }) => {}
-                    other => other?,
-                }
-            }
-        }
-        let done = rows.len() < 64;
-        Self::put_cache_document(tx, CUTOVER_MARK, &json!({"after": last, "done": done})).await
     }
 
     async fn put_query(
@@ -1338,102 +1280,6 @@ where
             .as_deref().is_some_and(|proof| task["registration_incarnation"] == proof))
     }
 
-    fn query_offer_digest(task: &Value) -> Result<[u8; 32]> {
-        let mut fields: Vec<_> = [
-            "query_task_id", "namespace", "task_queue", "workflow_id", "run_id", "workflow_type",
-            "query_name", "query_task_attempt", "status", "lease_owner", "lease_expires_at",
-            "registration_incarnation", "query_admitted_at", "query_deadline_at", "history_observed_sequence",
-            "history_cutoff_sequence", "last_history_sequence", "run_status", "receipt_expires_at", "query_arguments",
-        ].into_iter().map(|field| &task[field]).collect();
-        if let Some(protected) = task.get("protected_query") {
-            fields.push(protected);
-        }
-        super::task_offer_seal::authority_digest("query_eligibility", &fields)
-    }
-
-    pub(super) async fn peek_query_offer(
-        &self, owner: &str, queue: &str, config: &QueryTaskConfig,
-        fence: &super::worker_poll_fence::WorkerPollFence,
-    ) -> Result<Option<ClaimTarget>> {
-        let mut read = self.begin_repeatable_read().await?;
-        let worker = self.fenced_claim_registration(&mut read, fence, owner).await?
-            .ok_or_else(super::worker_poll_fence::stale_claim)?;
-        if DB::string(&worker, "task_queue")? != queue {
-            return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
-        }
-        let Some(proof) = Self::query_worker_proof(&mut *read, self.namespace.as_ref(), owner, config).await? else {
-            return Err(super::worker_poll_fence::stale_claim());
-        };
-        let reader = QueryReader { proof: &proof, flag_protocol: false };
-        let capabilities = DB::optional_document_row(&worker, "capabilities")?.unwrap_or_default();
-        let types = DB::document_row(&worker, "supported_workflow_types")?;
-        if capabilities.as_array().is_some_and(|values| values.iter().any(|v| v == "query_tasks")) {
-            for task_id in Self::open_set(&mut read, self.namespace.as_ref()).await? {
-                let Some(row) = Self::query(DB::QUERY_CACHE_GET).bind(key(&task_id)?)
-                    .fetch_optional(&mut *read).await? else { continue; };
-                if DB::number(&row, "expiration")? <= now() {
-                    continue;
-                }
-                let mut task: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
-                if task["query_task_id"] != task_id || !self.query_matches_poll(&task, queue, &types)
-                    || !Self::protected_query_worker(&task, &worker)?
-                    || !Self::group_policies_supported(&mut *read, &worker, task["run_id"].as_str().unwrap_or_default()).await?
-                    || self.query_has_live_lease(&mut *read, &task, config).await?
-                    || Self::query_hold(&mut *read, &task).await?.is_some()
-                {
-                    continue;
-                }
-                let Some(attempt) = task["query_task_attempt"].as_i64().filter(|attempt| attempt.checked_add(1).is_some())
-                else { continue; };
-                // Rendering the history may change this in-memory candidate.
-                // The acceptance path owns every write and terminal receipt.
-                let Some(projection) = self.query_replay_projection(&mut read, &task, &worker, reader).await? else {
-                    continue;
-                };
-                if !matches!(Self::query_delivery_history(&mut *read, &mut task, projection).await?, QueryHistory::Ready) {
-                    continue;
-                }
-                let eligibility_digest = Some(Self::query_offer_digest(&task)?);
-                read.commit().await?;
-                return Ok(Some(ClaimTarget { task_id, kind: "query", observed_attempt: Some(attempt), eligibility_digest }));
-            }
-        }
-        read.commit().await?;
-        Ok(None)
-    }
-
-    pub(super) async fn offer_query_row(
-        connection: &mut DB::Connection,
-        namespace: &str,
-        queue: &str,
-        task_id: &str,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Option<Value>> {
-        let Some(row) = Self::query(DB::QUERY_CACHE_GET).bind(key(task_id)?)
-            .fetch_optional(&mut *connection).await? else { return Ok(None); };
-        if DB::number(&row, "expiration")? <= at.timestamp() {
-            return Ok(None);
-        }
-        let task: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
-        Ok((task["query_task_id"] == task_id && task["namespace"] == namespace
-            && task["task_queue"] == queue).then_some(task))
-    }
-
-    pub(super) async fn claim_query_offer_in(
-        &self,
-        tx: &mut Transaction<'_, DB>,
-        body: &Value,
-        config: &QueryTaskConfig,
-        proof: &str,
-    ) -> Result<Option<Value>> {
-        let reader = QueryReader { proof, flag_protocol: false };
-        match self.claim_query_in(tx, body, config, reader, None, None, Some(CheckedQueryPoll { proof })).await? {
-            QueryClaim::Task(task) => Ok(Some(task)),
-            QueryClaim::StaleWorker => Err(refuse(StatusCode::CONFLICT, "worker_registration_lost_authority")),
-            QueryClaim::Empty | QueryClaim::Blocked(_) | QueryClaim::Superseded => Ok(None),
-        }
-    }
-
     async fn claim_query_in(
         &self,
         tx: &mut Transaction<'_, DB>,
@@ -1447,7 +1293,7 @@ where
         let expected_proof = reader.proof;
         let owner = text(body, "worker_id")?;
         let queue = text(body, "task_queue")?;
-        if tx.claim_only.as_ref().is_some_and(|target| target.kind != "query") {
+        if tx.claim_only.is_some() {
             return Ok(QueryClaim::Empty);
         }
         let request_id = body
@@ -1493,15 +1339,7 @@ where
         {
             return Ok(QueryClaim::Empty);
         }
-        let observed_attempt = tx.claim_only.as_ref().and_then(|target| target.observed_attempt);
-        let entries = if let Some(task_id) = tx.claim_only.as_ref().map(|target| target.task_id.clone()) {
-            let Some(task) = Self::offer_query_row(&mut **tx, self.namespace.as_ref(), queue, &task_id, authority::now()).await? else {
-                return Ok(QueryClaim::Empty);
-            };
-            vec![(key(&task_id)?, task)]
-        } else {
-            self.query_entries(tx).await?
-        };
+        let entries = self.query_entries(tx).await?;
         let mut held = None;
         for (key, mut task) in entries {
             if !self.query_matches_poll(&task, queue, &types) || !Self::protected_query_worker(&task, &worker)? {
@@ -1544,11 +1382,6 @@ where
                 if existing_owner == owner
                     && request_id.is_some_and(|id| task["poll_request_id"] == id)
                 {
-                    if let Some(attempt) = observed_attempt
-                        && !attempt.checked_add(1).is_some_and(|next| task["query_task_attempt"].as_i64() == Some(next))
-                    {
-                        return Err(refuse(StatusCode::CONFLICT, "task_offer_receipt_conflict"));
-                    }
                     if super::sdk_behavior_flags::snapshot_contains_activation(&task["history_events"])
                         && !projection.flags
                     {
@@ -1558,11 +1391,6 @@ where
                     return Ok(QueryClaim::Task(delivered));
                 }
                 continue;
-            }
-            if let Some(attempt) = observed_attempt
-                && task["query_task_attempt"].as_i64() != Some(attempt)
-            {
-                return Ok(QueryClaim::Empty);
             }
             if let Some(hold) = Self::query_hold(tx, &task).await? {
                 if held != Some("workflow_task_leased") {
@@ -1577,11 +1405,6 @@ where
                     Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
                     continue;
                 }
-            }
-            if let Some(expected) = tx.claim_only.as_ref().and_then(|target| target.eligibility_digest)
-                && Self::query_offer_digest(&task)? != expected
-            {
-                return Ok(QueryClaim::Empty);
             }
             let next_attempt = task["query_task_attempt"]
                 .as_i64()

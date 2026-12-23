@@ -199,6 +199,6 @@ async fn a_worker_without_a_record_still_hands_in_its_activity() {
     let activity = lease(&app, "finishing", "activity", &token).await;
     forget(&database, "finishing").await;
     let (status, body) = worker_call(&app, &format!("activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()),
-        json!({"lease_owner":"finishing","activity_attempt_id":activity["activity_attempt_id"],"result":envelope(Payload::Long(1))})).await;
+        json!({"lease_owner":"finishing","registration_token":token,"activity_attempt_id":activity["activity_attempt_id"],"result":envelope(Payload::Long(1))})).await;
     assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
 }

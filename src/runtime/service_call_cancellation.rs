@@ -158,9 +158,9 @@ fn ownership_failure(call: &Call, caller: (&str, &str, &str), target: (&str, &st
 }
 
 /// The Server's `NexusCooperativeCancellationPolicy::supports`: cooperative
-/// cancellation at protocol 1.20, and the Nexus capability.
-pub(crate) fn supports(capabilities: &Value, protocol: &str) -> bool {
-    crate::runtime::cooperative::supports(capabilities, protocol)
+/// cancellation and the Nexus capability.
+pub(crate) fn supports(capabilities: &Value) -> bool {
+    crate::runtime::cooperative::supports(capabilities)
         && capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == NEXUS_CAPABILITY))
 }
 
@@ -740,9 +740,8 @@ mod tests {
         assert!(requires_capability_for_replay(&[started(4, 1, "sync", "completed"), closed(5, 1), requested(6, "req"), delivered],
             "req", Some(1)));
         // The worker side: cooperative cancellation at 1.20 and the Nexus capability.
-        assert!(supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.20"));
-        assert!(!supports(&json!(["cooperative_cancellation"]), "1.20"));
-        assert!(!supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY]), "1.19"));
+        assert!(supports(&json!(["cooperative_cancellation", NEXUS_CAPABILITY])));
+        assert!(!supports(&json!(["cooperative_cancellation"])));
     }
 
     #[test]

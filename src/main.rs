@@ -1,8 +1,7 @@
-use std::{collections::BTreeMap, env, error::Error, net::SocketAddr, str::FromStr};
+use std::{env, error::Error, net::SocketAddr, str::FromStr};
 
-use durable_workflow_server::config_audit::{self, PhpValue};
 use durable_workflow_server::database_tls::{self, Driver, Settings};
-use durable_workflow_server::statement_cache;
+use durable_workflow_server::{settings, statement_cache};
 use durable_workflow_server::runtime::{
     Runtime, RuntimeError, mysql::MySqlStorage, postgres::PostgresStorage,
     router,
@@ -175,60 +174,14 @@ fn mysql_options() -> Result<MySqlConnectOptions, Box<dyn Error>> {
     })
 }
 
-fn auth_value(key: &str) -> Result<Option<String>, Box<dyn Error>> {
-    match env::var(key) {
-        Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => {
-            Err("unsupported development authentication configuration".into())
-        }
-    }
-}
-
-/// `EnvAuditor::env`: the primary name unless Laravel's `env()` reads it as
-/// null, else PHP's legacy `WORKFLOW_SERVER_*` name, as PHP's `(string)`.
-fn auth_setting(primary: &str, legacy: &str) -> Result<Option<String>, Box<dyn Error>> {
-    auth_value(primary)?;
-    auth_value(legacy)?;
-    Ok(
-        config_audit::effective(|key| env::var(key).ok(), primary, Some(legacy)).and_then(|value| match value {
-            PhpValue::Null => None,
-            value => Some(value.string().to_owned()),
-        }),
-    )
-}
-
-/// An authentication token as configured, refused when it has leading or
-/// trailing whitespace or a control character (Server #554). A Kubernetes
-/// Secret written with `echo` ends in a newline; such a token can never match
-/// an `Authorization` header, so every request would fail as unauthorized.
-/// The refusal names the setting, never the value.
-fn token_setting(primary: &str, legacy: &str) -> Result<Option<String>, Box<dyn Error>> {
-    let value = auth_setting(primary, legacy)?.filter(|value| !value.is_empty());
-    if let Some(token) = &value {
-        token_shape(primary, legacy, token)?;
-    }
-    Ok(value)
-}
-
-/// `DW_METRICS_TOKEN` (Server #534), native's scrape-only credential.
-fn metrics_token_setting() -> Result<Option<String>, Box<dyn Error>> {
-    native_token_setting("DW_METRICS_TOKEN")
-}
-
-/// A native-only credential such as `DW_METRICS_TOKEN` or `DW_VIEWER_TOKEN`.
-/// It has no legacy name; an empty value leaves it unset.
-fn native_token_setting(name: &str) -> Result<Option<String>, Box<dyn Error>> {
-    auth_value(name)?;
-    let value = config_audit::effective(|key| env::var(key).ok(), name, None)
-        .map(|value| value.string().to_owned())
-        .filter(|value| !value.is_empty());
-    if let Some(token) = &value
-        && (token.trim() != token || token.chars().any(char::is_control))
-    {
-        return Err(format!("{name} has leading or trailing whitespace or a control character, such as a trailing newline from a Secret file; remove it").into());
-    }
-    Ok(value)
+/// An authentication token, as it is: one with surrounding whitespace, a
+/// control character or quotes is refused, because it would never match an
+/// `Authorization` header (Server #554). A Kubernetes Secret written with
+/// `echo` ends in a newline. The refusal names the setting, never the value.
+fn token_setting(name: &str) -> Result<Option<String>, String> {
+    let token = env::var(name).ok().filter(|token| !token.is_empty());
+    token.as_deref().map_or(Ok(()), |token| token_shape(name, token))?;
+    Ok(token)
 }
 
 /// The read-only credential (`DW_VIEWER_TOKEN`, server#1691) must be its own
@@ -277,181 +230,34 @@ fn legacy_only_token_warning(
     }
 }
 
-fn token_shape(primary: &str, legacy: &str, token: &str) -> Result<(), String> {
+fn token_shape(name: &str, token: &str) -> Result<(), String> {
     if token.trim() != token || token.chars().any(char::is_control) {
-        return Err(format!(
-            "{primary} (or {legacy}) has leading or trailing whitespace or a control character, such as a trailing newline from a Secret file; remove it"
-        ));
+        return Err(format!("{name} has leading or trailing whitespace or a control character, such as a trailing newline from a Secret file; remove it"));
+    }
+    if token.starts_with(['"', '\'']) {
+        return Err(format!("{name} starts with a quote; write the value without quotes"));
     }
     Ok(())
 }
 
-/// The process environment as PHP's `env:audit` sees it. Non-UTF-8 values
-/// are compared lossily; the settings native reads itself refuse them.
-fn environment_snapshot() -> BTreeMap<String, String> {
-    env::vars_os()
-        .filter_map(|(name, value)| {
-            let name = name.into_string().ok()?;
-            let snapshot_value = if name == "DW_TASK_DELIVERY_SEAL_KEYS" {
-                // The native key loader validates this separately. The name is
-                // enough for the environment audit.
-                String::new()
-            } else {
-                value.to_string_lossy().into_owned()
-            };
-            Some((name, snapshot_value))
-        })
-        .collect()
-}
-
-/// `server.auth.driver`: DW-primary, WORKFLOW-legacy, token by default.
-fn anonymous_driver() -> Result<bool, Box<dyn Error>> {
-    Ok(auth_setting("DW_AUTH_DRIVER", "WORKFLOW_SERVER_AUTH_DRIVER")?.as_deref() == Some("none"))
-}
-
-/// `server.auth.runtime_credentials.enabled`: PHP's `FILTER_VALIDATE_BOOLEAN`
-/// with `FILTER_NULL_ON_FAILURE`, so an unrecognized value disables it.
-fn runtime_credentials_enabled() -> Result<bool, Box<dyn Error>> {
-    auth_value("DW_RUNTIME_CREDENTIALS_ENABLED")?;
-    auth_value("WORKFLOW_SERVER_RUNTIME_CREDENTIALS_ENABLED")?;
-    Ok(config_audit::effective(
-        |key| env::var(key).ok(),
-        "DW_RUNTIME_CREDENTIALS_ENABLED",
-        Some("WORKFLOW_SERVER_RUNTIME_CREDENTIALS_ENABLED"),
-    )
-    .and_then(|value| value.filter_bool())
-    .unwrap_or(false))
-}
-
-fn workflow_turn_enrollment(value: Option<&str>) -> Result<bool, &'static str> {
-    match value.map(str::trim) {
-        None | Some("false" | "0") => Ok(false),
-        Some("true" | "1") => Ok(true),
-        _ => Err("DW_WORKFLOW_TURN_ENROLLMENT must be true, false, 1 or 0"),
+/// Whether the switch `name` is on. It can only be on together with every
+/// switch in `needs`.
+fn switch(is_on: impl Fn(&str) -> bool, name: &str, needs: &[&str]) -> Result<bool, String> {
+    let on = is_on(name);
+    match needs.iter().find(|needed| on && !is_on(needed)) {
+        Some(missing) => Err(format!("{name} requires {missing}")),
+        None => Ok(on),
     }
-}
-
-fn grouped_input_authoring(value: Option<&str>, turn_enrollment: bool) -> Result<bool, &'static str> {
-    let enabled = workflow_turn_enrollment(value)
-        .map_err(|_| "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING must be true, false, 1 or 0")?;
-    if enabled && !turn_enrollment {
-        return Err("DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING requires DW_WORKFLOW_TURN_ENROLLMENT");
-    }
-    Ok(enabled)
-}
-
-fn avro_json_activity_arguments(value: Option<&str>) -> Result<bool, &'static str> {
-    match value.map(str::trim) {
-        None | Some("false" | "0") => Ok(false),
-        Some("true" | "1") => Ok(true),
-        _ => Err("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED must be true, false, 1 or 0"),
-    }
-}
-
-fn avro_json_signal_input(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_SIGNAL_INPUT_ENABLED must be true, false, 1 or 0")
-}
-
-fn avro_json_selected_run_signal_input(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED must be true, false, 1 or 0")
-}
-
-fn avro_json_signal_with_start_input(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED must be true, false, 1 or 0")
-}
-
-fn avro_json_update_input(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_UPDATE_INPUT_ENABLED must be true, false, 1 or 0")
-}
-
-fn avro_json_message_stream_input(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED must be true, false, 1 or 0")
-}
-
-fn avro_json_activity_worker_input(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED must be true, false, 1 or 0")
-}
-
-fn avro_json_workflow_worker_input(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED must be true, false, 1 or 0")
-}
-
-/// `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` (Server #1598, W2). A
-/// worker that reads Avro JSON must also be able to write it, so the switch
-/// is refused unless workflow-worker input is on.
-fn avro_json_workflow_task_responses(value: Option<&str>, workflow_worker_input: bool) -> Result<bool, &'static str> {
-    let enabled = avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED must be true, false, 1 or 0")?;
-    if enabled && !workflow_worker_input {
-        return Err("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED requires DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED");
-    }
-    Ok(enabled)
-}
-
-/// `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` (Server #1598, W3).
-/// Strict workflow workers read every workflow-task payload as Avro JSON and
-/// write every payload as Avro JSON, so the switch requires both workflow
-/// switches.
-fn avro_json_strict_workflow_workers(
-    value: Option<&str>, workflow_worker_input: bool, workflow_task_responses: bool,
-) -> Result<bool, &'static str> {
-    let enabled = avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED must be true, false, 1 or 0")?;
-    if enabled && !(workflow_worker_input && workflow_task_responses) {
-        return Err("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED requires DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED and DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED");
-    }
-    Ok(enabled)
-}
-
-/// `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` (Server #1598). Strict
-/// workers read only `task.arguments` and write only through activity-worker
-/// input, so the switch is refused unless both of those switches are on.
-fn avro_json_strict_activity_workers(
-    value: Option<&str>, activity_arguments: bool, activity_worker_input: bool,
-) -> Result<bool, &'static str> {
-    let enabled = avro_json_activity_arguments(value)
-        .map_err(|_| "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED must be true, false, 1 or 0")?;
-    if enabled && !(activity_arguments && activity_worker_input) {
-        return Err("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED requires DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED and DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED");
-    }
-    Ok(enabled)
-}
-
-fn activity_failure_causes(value: Option<&str>) -> Result<bool, &'static str> {
-    avro_json_activity_arguments(value)
-        .map_err(|_| "DW_ACTIVITY_FAILURE_CAUSES_ENABLED must be true, false, 1 or 0")
-}
-
-/// The contract audit refuses unqualified auth providers, principal tokens,
-/// forwarded attribution and disabled backward compatibility. Only the token
-/// and none drivers are qualified.
-fn validate_auth_configuration() -> Result<(), Box<dyn Error>> {
-    // The contract audit compares this flag lossily; refuse a value that is
-    // not text before it could be read as PHP's default.
-    auth_value("DW_AUTH_BACKWARD_COMPATIBLE")?;
-    auth_value("WORKFLOW_SERVER_AUTH_BACKWARD_COMPATIBLE")?;
-    if let Some(driver) = auth_setting("DW_AUTH_DRIVER", "WORKFLOW_SERVER_AUTH_DRIVER")? {
-        auth_driver_allowed(&driver, release_build())?;
-    }
-    Ok(())
 }
 
 /// The token driver always; the `none` driver, which admits every request as
-/// an administrator, only in a development build. A release build refuses it
-/// under either name before storage opens or the listener binds.
+/// an administrator, only in a development build.
 fn auth_driver_allowed(driver: &str, release: bool) -> Result<(), &'static str> {
     match driver {
         "token" => Ok(()),
         "none" if !release => Ok(()),
         "none" => Err("DW_AUTH_DRIVER=none is refused in a release build; it admits every request as an administrator"),
-        _ => Err("unsupported development authentication configuration"),
+        _ => Err("DW_AUTH_DRIVER must be `token`"),
     }
 }
 
@@ -556,7 +362,7 @@ fn release_build() -> bool {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    if !release_build() && env::var("DW_RUST_EXPERIMENTAL").as_deref() != Ok("1") {
+    if !release_build() && !settings::flag("DW_RUST_EXPERIMENTAL", false) {
         return Err("Rust development build requires DW_RUST_EXPERIMENTAL=1; release builds do not".into());
     }
     if env::args().nth(1).as_deref() == Some("backup-hold") {
@@ -653,130 +459,30 @@ async fn run() -> Result<(), Box<dyn Error>> {
         println!("{{\"backend\":\"{backend}\",\"schema_version\":2,\"status\":\"ready\"}}");
         return Ok(());
     }
-    // PHP's `env:audit` warnings, plus the contract settings whose value
-    // native cannot honor.
-    let audit = config_audit::audit(&environment_snapshot());
-    for warning in &audit.warnings {
+    if let Some(warning) = settings::check(env::vars_os())? {
         eprintln!("{warning}");
     }
-    if let Some(refusal) = audit.refusal() {
-        return Err(refusal.into());
-    }
-    validate_auth_configuration()?;
-    let turn_enrollment = match env::var("DW_WORKFLOW_TURN_ENROLLMENT") {
-        Ok(value) => workflow_turn_enrollment(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => return Err("DW_WORKFLOW_TURN_ENROLLMENT must be text".into()),
-    };
-    let grouped_authoring = match env::var("DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING") {
-        Ok(value) => grouped_input_authoring(Some(&value), turn_enrollment)?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => return Err("DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING must be text".into()),
-    };
-    let avro_json_activity_arguments = match env::var("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED") {
-        Ok(value) => avro_json_activity_arguments(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED must be text".into());
-        }
-    };
-    let avro_json_signal_input = match env::var("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED") {
-        Ok(value) => avro_json_signal_input(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED must be text".into());
-        }
-    };
-    let avro_json_selected_run_signal_input = match env::var("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED") {
-        Ok(value) => avro_json_selected_run_signal_input(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED must be text".into());
-        }
-    };
-    let avro_json_signal_with_start_input = match env::var("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED") {
-        Ok(value) => avro_json_signal_with_start_input(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED must be text".into());
-        }
-    };
-    let avro_json_update_input = match env::var("DW_AVRO_JSON_UPDATE_INPUT_ENABLED") {
-        Ok(value) => avro_json_update_input(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_UPDATE_INPUT_ENABLED must be text".into());
-        }
-    };
-    let avro_json_message_stream_input = match env::var("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED") {
-        Ok(value) => avro_json_message_stream_input(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED must be text".into());
-        }
-    };
-    let avro_json_activity_worker_input = match env::var("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED") {
-        Ok(value) => avro_json_activity_worker_input(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED must be text".into());
-        }
-    };
-    let avro_json_workflow_worker_input = match env::var("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED") {
-        Ok(value) => avro_json_workflow_worker_input(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED must be text".into());
-        }
-    };
-    let avro_json_workflow_task_responses = match env::var("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED") {
-        Ok(value) => avro_json_workflow_task_responses(Some(&value), avro_json_workflow_worker_input)?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED must be text".into());
-        }
-    };
-    let avro_json_strict_activity_workers = match env::var("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED") {
-        Ok(value) => avro_json_strict_activity_workers(
-            Some(&value), avro_json_activity_arguments, avro_json_activity_worker_input,
-        )?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED must be text".into());
-        }
-    };
-    let avro_json_strict_workflow_workers = match env::var("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED") {
-        Ok(value) => avro_json_strict_workflow_workers(
-            Some(&value), avro_json_workflow_worker_input, avro_json_workflow_task_responses,
-        )?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED must be text".into());
-        }
-    };
-    let activity_failure_causes = match env::var("DW_ACTIVITY_FAILURE_CAUSES_ENABLED") {
-        Ok(value) => activity_failure_causes(Some(&value))?,
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("DW_ACTIVITY_FAILURE_CAUSES_ENABLED must be text".into());
-        }
-    };
-    // Every authentication setting is read before storage is selected, so an
-    // unreadable value is refused as authentication configuration.
-    let (anonymous, runtime_credentials) = (anonymous_driver()?, runtime_credentials_enabled()?);
-    // Published PHP reads each token under its `DW_*` name, or else its
-    // legacy `WORKFLOW_SERVER_*` name, so an unchanged deployment starts.
-    let worker_token = token_setting("DW_WORKER_TOKEN", "WORKFLOW_SERVER_WORKER_TOKEN")?;
-    let operator_token = token_setting("DW_OPERATOR_TOKEN", "WORKFLOW_SERVER_OPERATOR_TOKEN")?;
-    let admin_token = token_setting("DW_ADMIN_TOKEN", "WORKFLOW_SERVER_ADMIN_TOKEN")?;
-    let metrics_token = metrics_token_setting()?;
-    let viewer_token = native_token_setting("DW_VIEWER_TOKEN")?;
-    let token = auth_setting("DW_AUTH_TOKEN", "WORKFLOW_SERVER_AUTH_TOKEN")?
-        .ok_or("DW_AUTH_TOKEN (or WORKFLOW_SERVER_AUTH_TOKEN) is required. Set it to a secret of your own. Clients and workers send it to the Server.")?;
-    if token.trim().is_empty() {
-        return Err("DW_AUTH_TOKEN must not be empty".into());
-    }
-    token_shape("DW_AUTH_TOKEN", "WORKFLOW_SERVER_AUTH_TOKEN", &token)?;
+    let on = |name: &str| settings::flag(name, false);
+    let turn_enrollment = on("DW_WORKFLOW_TURN_ENROLLMENT");
+    let grouped_authoring = switch(on, "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING", &["DW_WORKFLOW_TURN_ENROLLMENT"])?;
+    // A worker that reads Avro JSON must also be able to write it, and a
+    // strict worker (Server #1598) reads and writes nothing else.
+    let avro_json_workflow_task_responses = switch(on, "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED",
+        &["DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED"])?;
+    let avro_json_strict_activity_workers = switch(on, "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED",
+        &["DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED", "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED"])?;
+    let avro_json_strict_workflow_workers = switch(on, "DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED",
+        &["DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED", "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED"])?;
+    let driver = settings::text("DW_AUTH_DRIVER").unwrap_or_else(|| "token".into());
+    auth_driver_allowed(&driver, release_build())?;
+    let (anonymous, runtime_credentials) = (driver == "none", on("DW_RUNTIME_CREDENTIALS_ENABLED"));
+    let worker_token = token_setting("DW_WORKER_TOKEN")?;
+    let operator_token = token_setting("DW_OPERATOR_TOKEN")?;
+    let admin_token = token_setting("DW_ADMIN_TOKEN")?;
+    let metrics_token = token_setting("DW_METRICS_TOKEN")?;
+    let viewer_token = token_setting("DW_VIEWER_TOKEN")?;
+    let token = token_setting("DW_AUTH_TOKEN")?
+        .ok_or("DW_AUTH_TOKEN is required. Set it to a secret of your own. Clients and workers send it to the Server.")?;
     distinct_metrics_token(
         metrics_token.as_deref(),
         &[Some(token.as_str()), worker_token.as_deref(), operator_token.as_deref(), admin_token.as_deref()],
@@ -817,9 +523,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         durable_workflow_server::runtime::WaterlineUi::embedded(),
     )?;
     let waterline_ui_size = waterline_ui.as_ref().map(durable_workflow_server::runtime::WaterlineUi::size);
-    let address: SocketAddr = env::var("DW_BIND_ADDRESS")
-        .unwrap_or_else(|_| "127.0.0.1:8080".into())
-        .parse()?;
+    let address: SocketAddr = settings::text("DW_BIND_ADDRESS")
+        .unwrap_or_else(|| "127.0.0.1:8080".into())
+        .parse()
+        .map_err(|_| "DW_BIND_ADDRESS must be an IP address and a port, such as 0.0.0.0:8080")?;
     let runtime = match database_backend().as_str()
     {
         "sqlite" => {
@@ -864,19 +571,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_waterline_ui(waterline_ui)
         .with_auth_options(anonymous, runtime_credentials)
         .with_auth_guard(auth_guard)
-        .with_avro_json_activity_poll(avro_json_activity_arguments)
-        .with_avro_json_signal_input(avro_json_signal_input)
-        .with_avro_json_selected_run_signal_input(avro_json_selected_run_signal_input)
-        .with_avro_json_signal_with_start_input(avro_json_signal_with_start_input)
-        .with_avro_json_update_input(avro_json_update_input)
-        .with_avro_json_message_stream_input(avro_json_message_stream_input)
-        .with_avro_json_activity_worker_input(avro_json_activity_worker_input)
-        .with_avro_json_workflow_worker_input(avro_json_workflow_worker_input)
+        .with_avro_json_activity_poll(on("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED"))
+        .with_avro_json_signal_input(on("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED"))
+        .with_avro_json_selected_run_signal_input(on("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED"))
+        .with_avro_json_signal_with_start_input(on("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED"))
+        .with_avro_json_update_input(on("DW_AVRO_JSON_UPDATE_INPUT_ENABLED"))
+        .with_avro_json_message_stream_input(on("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED"))
+        .with_avro_json_activity_worker_input(on("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED"))
+        .with_avro_json_workflow_worker_input(on("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED"))
         .with_avro_json_workflow_task_responses(avro_json_workflow_task_responses)
         .with_avro_json_strict_workflow_workers(avro_json_strict_workflow_workers)
         .with_avro_json_strict_activity_workers(avro_json_strict_activity_workers)
-        .with_activity_failure_causes(activity_failure_causes)
-        .with_observability_context(matches!(env::var("DW_OBSERVABILITY_CONTEXT_ENABLED").as_deref(), Ok("1" | "true")));
+        .with_activity_failure_causes(on("DW_ACTIVITY_FAILURE_CAUSES_ENABLED"))
+        .with_observability_context(on("DW_OBSERVABILITY_CONTEXT_ENABLED"));
     let runtime = if grouped_authoring {
         runtime.with_group_input_rollout()
     } else if turn_enrollment {
@@ -922,203 +629,20 @@ mod startup_tests {
     use super::*;
 
     #[test]
-    fn workflow_turn_enrollment_defaults_off_and_rejects_invalid_settings() {
-        assert!(!workflow_turn_enrollment(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(workflow_turn_enrollment(Some(value)).unwrap(), enabled);
-        }
-        assert!(workflow_turn_enrollment(Some("unknown")).is_err());
+    fn a_switch_refuses_to_be_on_without_what_it_needs() {
+        let with = |on: &'static [&'static str]| move |name: &str| on.contains(&name);
+        assert_eq!(switch(with(&[]), "A", &["B"]), Ok(false));
+        assert_eq!(switch(with(&["B"]), "A", &["B"]), Ok(false));
+        assert_eq!(switch(with(&["A", "B", "C"]), "A", &["B", "C"]), Ok(true));
+        assert_eq!(switch(with(&["A", "B"]), "A", &["B", "C"]), Err("A requires C".into()));
     }
 
     #[test]
-    fn grouped_input_authoring_is_explicit_and_requires_turn_enrollment() {
-        assert!(!grouped_input_authoring(None, true).unwrap());
-        assert!(!grouped_input_authoring(Some("false"), false).unwrap());
-        assert!(grouped_input_authoring(Some("on"), true).is_err());
-        assert!(grouped_input_authoring(Some("true"), false).is_err());
-        assert!(grouped_input_authoring(Some("true"), true).unwrap());
-    }
-
-    #[test]
-    fn avro_json_activity_arguments_default_off_and_require_an_explicit_setting() {
-        assert!(!avro_json_activity_arguments(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_activity_arguments(Some(value)).unwrap(), enabled);
-        }
-        assert!(avro_json_activity_arguments(Some("on")).is_err());
-        assert!(avro_json_activity_arguments(Some("")).is_err());
-    }
-
-    #[test]
-    fn activity_failure_causes_default_off_and_require_an_explicit_setting() {
-        assert!(!activity_failure_causes(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false), (" true ", true)] {
-            assert_eq!(activity_failure_causes(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes", "TRUE"] {
-            assert_eq!(
-                activity_failure_causes(Some(invalid)),
-                Err("DW_ACTIVITY_FAILURE_CAUSES_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn avro_json_signal_input_defaults_off_and_requires_an_explicit_setting() {
-        assert!(!avro_json_signal_input(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_signal_input(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes"] {
-            assert_eq!(
-                avro_json_signal_input(Some(invalid)),
-                Err("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn avro_json_selected_run_signal_input_defaults_off_and_requires_an_explicit_setting() {
-        assert!(!avro_json_selected_run_signal_input(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_selected_run_signal_input(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes"] {
-            assert_eq!(
-                avro_json_selected_run_signal_input(Some(invalid)),
-                Err("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn avro_json_strict_activity_workers_defaults_off_and_requires_both_avro_json_worker_switches() {
-        assert!(!avro_json_strict_activity_workers(None, false, false).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_strict_activity_workers(Some(value), true, true).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes"] {
-            assert_eq!(
-                avro_json_strict_activity_workers(Some(invalid), true, true),
-                Err("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-        for (arguments, input) in [(false, true), (true, false), (false, false)] {
-            assert!(avro_json_strict_activity_workers(Some("true"), arguments, input).unwrap_err().contains("requires"));
-            assert!(!avro_json_strict_activity_workers(Some("false"), arguments, input).unwrap());
-        }
-    }
-
-    #[test]
-    fn avro_json_strict_workflow_workers_defaults_off_and_requires_both_workflow_switches() {
-        assert!(!avro_json_strict_workflow_workers(None, false, false).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_strict_workflow_workers(Some(value), true, true).unwrap(), enabled);
-        }
-        for invalid in ["yes", "", "TRUE "] {
-            assert_eq!(
-                avro_json_strict_workflow_workers(Some(invalid), true, true),
-                Err("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-        for (input, responses) in [(false, false), (true, false), (false, true)] {
-            assert!(avro_json_strict_workflow_workers(Some("true"), input, responses).unwrap_err().contains("requires"));
-            assert!(!avro_json_strict_workflow_workers(Some("false"), input, responses).unwrap());
-        }
-    }
-
-    #[test]
-    fn avro_json_workflow_task_responses_defaults_off_and_requires_workflow_worker_input() {
-        assert!(!avro_json_workflow_task_responses(None, false).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_workflow_task_responses(Some(value), true).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes", "TRUE "] {
-            assert_eq!(
-                avro_json_workflow_task_responses(Some(invalid), true),
-                Err("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-        assert!(avro_json_workflow_task_responses(Some("true"), false).unwrap_err().contains("requires"));
-        assert!(!avro_json_workflow_task_responses(Some("false"), false).unwrap());
-    }
-
-    #[test]
-    fn avro_json_workflow_worker_input_defaults_off_and_requires_an_explicit_setting() {
-        assert!(!avro_json_workflow_worker_input(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_workflow_worker_input(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes", "TRUE "] {
-            assert_eq!(
-                avro_json_workflow_worker_input(Some(invalid)),
-                Err("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn avro_json_activity_worker_input_defaults_off_and_requires_an_explicit_setting() {
-        assert!(!avro_json_activity_worker_input(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_activity_worker_input(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes"] {
-            assert_eq!(
-                avro_json_activity_worker_input(Some(invalid)),
-                Err("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn avro_json_signal_with_start_input_defaults_off_and_requires_an_explicit_setting() {
-        assert!(!avro_json_signal_with_start_input(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_signal_with_start_input(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes"] {
-            assert_eq!(
-                avro_json_signal_with_start_input(Some(invalid)),
-                Err("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn avro_json_update_input_defaults_off_and_requires_an_explicit_setting() {
-        assert!(!avro_json_update_input(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_update_input(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes"] {
-            assert_eq!(
-                avro_json_update_input(Some(invalid)),
-                Err("DW_AVRO_JSON_UPDATE_INPUT_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn avro_json_message_stream_input_defaults_off_and_requires_an_explicit_setting() {
-        assert!(!avro_json_message_stream_input(None).unwrap());
-        for (value, enabled) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            assert_eq!(avro_json_message_stream_input(Some(value)).unwrap(), enabled);
-        }
-        for invalid in ["on", "", "yes"] {
-            assert_eq!(
-                avro_json_message_stream_input(Some(invalid)),
-                Err("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED must be true, false, 1 or 0"),
-            );
-        }
-    }
-
-    #[test]
-    fn tokens_with_stray_whitespace_are_refused_without_their_value() {
-        assert!(token_shape("DW_AUTH_TOKEN", "WORKFLOW_SERVER_AUTH_TOKEN", "s3cret-token").is_ok());
-        for token in ["s3cret-token\n", " s3cret-token", "s3cret-token\t", "s3cret\u{7}token"] {
-            let refusal = token_shape("DW_WORKER_TOKEN", "WORKFLOW_SERVER_WORKER_TOKEN", token).unwrap_err();
-            assert!(refusal.starts_with("DW_WORKER_TOKEN (or WORKFLOW_SERVER_WORKER_TOKEN) has"), "{refusal}");
+    fn tokens_with_stray_whitespace_or_quotes_are_refused_without_their_value() {
+        assert!(token_shape("DW_AUTH_TOKEN", "s3cret-token").is_ok());
+        for token in ["s3cret-token\n", " s3cret-token", "s3cret-token\t", "s3cret\u{7}token", "\"s3cret\"", "'s3cret'"] {
+            let refusal = token_shape("DW_WORKER_TOKEN", token).unwrap_err();
+            assert!(refusal.starts_with("DW_WORKER_TOKEN "), "{refusal}");
             assert!(!refusal.contains("s3cret"), "{refusal}");
         }
     }

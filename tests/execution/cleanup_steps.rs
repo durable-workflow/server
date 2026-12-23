@@ -231,3 +231,45 @@ async fn the_deadline_ends_whatever_a_cleanup_left_open() {
     runtime.close().await;
     database.remove().await;
 }
+
+// Nobody handles an update that arrives during the cleanup. Its caller gets an
+// answer when the run closes, also one that waits for the result.
+#[tokio::test]
+async fn an_update_during_the_cleanup_is_answered_when_the_run_closes() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let registered = request_protocol(&app, "POST", "/api/worker/register",
+        json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"go","supported_workflow_types":["echo"],"supported_activity_types":["clean"],
+            "capabilities":["cooperative_cancellation","workflow_updates"],
+            "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}],
+                "updates":["set"],"update_validators":[],"update_contracts":[{"name":"set","parameters":[]}]}}}), PROTOCOL).await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    for (over, reason) in [(false, "cancelled"), (true, "cleanup_timed_out")] {
+        let workflow = format!("update-{over}");
+        let (run, task) = cleaning(&app, &database, &workflow).await;
+        completes(&app, &task, json!([{"type":"open_signal_wait","signal_name":"go"}])).await;
+        let caller = tokio::spawn({
+            let (app, workflow) = (app.clone(), workflow.clone());
+            async move {
+                request(&app, "POST", &format!("/api/workflows/{workflow}/update/set"),
+                    json!({"wait_for":"completed","wait_timeout_seconds":20,"input":envelope(Payload::Array(vec![]))})).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!caller.is_finished(), "{workflow}: the caller waits");
+        if over {
+            database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET cancellation_deadline_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+                run.as_str().unwrap()))).await;
+        } else {
+            signals(&app, &workflow).await;
+            closes_cancelled(&app, &next(&app, false).await).await;
+        }
+        assert_eq!(closed(&app, &workflow).await["status"], "cancelled", "{workflow}");
+        let (_, answer) = tokio::time::timeout(std::time::Duration::from_secs(5), caller).await.unwrap().unwrap();
+        assert_eq!((&answer["update_status"], &answer["failure_message"]),
+            (&json!("failed"), &json!(format!("Workflow run closed as {reason} before accepted update set could be applied."))), "{workflow}: {answer}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}

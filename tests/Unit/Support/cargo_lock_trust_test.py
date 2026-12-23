@@ -38,7 +38,6 @@ IMMUTABLE_EVIDENCE: dict[str, str] = {}
 # Locks the walk must find, so a moved or renamed tree cannot empty the check.
 REQUIRED = {
     "Cargo.lock",
-    "benchmarks/capacity/v1/bindings/rust/Cargo.lock",
     "benchmarks/capacity/v2/bindings/rust/Cargo.lock",
 }
 

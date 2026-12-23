@@ -362,7 +362,7 @@ async fn incarnation_rotation_survives_restart_and_preserves_other_namespace() {
         request(
             &app,
             "DELETE",
-            "/api/worker/registrations/incarnation-worker",
+            "/api/workers/incarnation-worker",
             Value::Null
         )
         .await
@@ -384,7 +384,7 @@ async fn incarnation_rotation_survives_restart_and_preserves_other_namespace() {
         request(
             &app,
             "DELETE",
-            "/api/worker/registrations/incarnation-worker",
+            "/api/workers/incarnation-worker",
             Value::Null
         )
         .await

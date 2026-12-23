@@ -157,20 +157,6 @@ impl WorkerPollFence {
         self.routing["capabilities"].as_array().is_some_and(|values| values.iter().any(|value| value == flag))
     }
 
-    pub(super) fn owns_offer_registration(&self, supplied: &str) -> bool {
-        self.owns_incarnation(supplied)
-            && self.routing["capabilities"].as_array().is_some_and(|values| values.iter().any(|value| value == "task_delivery_offers"))
-    }
-
-    /// The routing authority an offer packet seals. A heartbeat must not end
-    /// a sealed offer or an accepted claim's replay, so the registration's
-    /// heartbeat timestamps are excluded even without process identity. The
-    /// packet's registration digest and the incarnation check still fence
-    /// every re-registration, which rotates the incarnation token.
-    pub(super) fn offer_routing_digest(&self) -> Result<[u8; 32]> {
-        super::task_offer_seal::authority_digest("worker_routing_fence", &(&self.routing, &self.process))
-    }
-
     /// `isFresh`: active, and heartbeated within the stale window.
     pub(super) fn fresh<DB: Backend>(row: &DB::Row, stale_after_seconds: i64) -> Result<bool> {
         let cutoff = now() - chrono::Duration::seconds(stale_after_seconds);
@@ -280,13 +266,13 @@ store_methods! {
         Ok(Some(Self::registration_refusal(&mut **tx, namespace, owner, STALE).await?))
     }
 
-    /// `WorkerPollFence::snapshot` at admission, after `isFresh`.
+    #[cfg(test)]
     pub(super) async fn admit_worker_poll(&self, worker_id: &str, queue: &str) -> Result<PollAdmission> {
         self.admit_worker_poll_on(&mut *self.pool.acquire().await?, worker_id, queue).await
     }
 
-    /// [`admit_worker_poll`](Self::admit_worker_poll) on a connection the
-    /// caller holds (a held poll's admission; Server #1355).
+    /// `WorkerPollFence::snapshot` at admission, after `isFresh`, on a
+    /// connection the caller holds (Server #1355).
     pub(super) async fn admit_worker_poll_on(
         &self,
         connection: &mut DB::Connection,

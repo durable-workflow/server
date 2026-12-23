@@ -91,7 +91,7 @@ INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "bd8684a1a177d95f0cadd49752956cbfbaa2919
 
 def variant_switch_readers(source: Path, name: str) -> list[str]:
     """Rust files under the source's crate root that read `name` from the environment."""
-    read = re.compile(r"env::var(?:_os)?\(\s*\"" + re.escape(name) + r"\"\s*\)")
+    read = re.compile(r"(?:env::var(?:_os)?|settings::flag)\(\s*\"" + re.escape(name) + r"\"\s*[,)]")
     readers = []
     for root in VARIANT_SOURCE_ROOTS:
         directory = source / root

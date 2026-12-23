@@ -9,7 +9,6 @@ use super::schedule_storage::{
 use super::{
     Result, Runtime, RuntimeError,
     backend::Backend,
-    schedules,
     store::Store,
 };
 use axum::{
@@ -909,7 +908,7 @@ where
     /// `ScheduleController::formatListItem`.
     fn list_item(row: &DB::Row) -> Result<Value> {
         let status = DB::string(row, "status")?;
-        let action = DB::optional_document_row(row, "action")?;
+        let action = DB::optional_document_row(row, "action")?.map(super::previous_release::schedule_action);
         let skipped = last_skip::<DB>(row)?;
         let time = |field: &str| -> Result<Value> { Ok(json!(DB::optional_instant(row, field)?.map(iso8601))) };
         let mut item = json!({"schedule_id":DB::string(row,"schedule_id")?,
@@ -917,7 +916,7 @@ where
             "status":status,"paused":status=="paused","next_fire":time("next_fire_at")?,"last_fire":time("last_fired_at")?,
             "overlap_policy":DB::string(row,"overlap_policy")?,"note":DB::optional_string(row,"note")?,
             "namespace":DB::optional_string(row,"namespace")?,"spec":DB::optional_document_row(row,"spec")?,
-            "action":action.map(|action| schedules::normalize_action_timeouts(&action)),
+            "action":action,
             "next_fire_at":time("next_fire_at")?,"last_fired_at":time("last_fired_at")?,
             "search_attributes":DB::optional_document_row(row,"search_attributes")?,
             "created_at":time("created_at")?,"updated_at":time("updated_at")?,
@@ -1033,15 +1032,10 @@ where
     }
 }
 
-/// PHP signs continuation tokens with its application key, which the image
-/// entrypoint takes from `DW_SERVER_KEY`, then `APP_KEY`. Native reads the
-/// same two. Where PHP would generate a container-local key, native uses its
-/// auth token, so tokens stay valid across restarts and nodes.
+/// What signs continuation tokens: `DW_SERVER_KEY`, or the auth token, so
+/// that a token stays valid across restarts and nodes.
 fn token_secret(runtime: &Runtime) -> String {
-    ["DW_SERVER_KEY", "APP_KEY"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|key| !key.is_empty()))
-        .unwrap_or_else(|| runtime.token.to_string())
+    crate::settings::text("DW_SERVER_KEY").unwrap_or_else(|| runtime.token.to_string())
 }
 
 /// `GET /api/schedules`.

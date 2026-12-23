@@ -40,7 +40,7 @@ async fn redrive_preserves_tracked_history_and_its_staged_worker_routing() {
         assert_eq!(status, StatusCode::CREATED, "{receipt}");
     };
     register(registration.clone()).await;
-    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":true}')"#).await;
+    database.execute(r#"INSERT INTO dw_staged_workflow_patches(namespace,task_queue,patches) VALUES('default','test','{"rate":{"active":true}}')"#).await;
 
     let claim = async |worker: &str, version: &str, seconds: u16| {
         let (status, receipt) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",

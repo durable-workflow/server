@@ -1,89 +1,21 @@
-//! The package's DW-primary, WORKFLOW-legacy structural limits: the memo
-//! ceiling and `StructuralLimits`' signal, update and payload ceilings.
-use super::{Result, refuse};
-use axum::http::StatusCode;
-use regex_lite::Regex;
-use std::{env, sync::LazyLock};
-
+//! The limits of a run: its memo, its pending steps, signals and updates, its
+//! payloads, and what one transaction may add to its history.
 const DEFAULT_BYTES: usize = 262_144;
-static NUMERIC_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[ \t\r\n\x0b\x0c]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
-        .expect("static PHP numeric prefix")
-});
 
-pub(super) fn typed_null(value: &str) -> bool {
-    matches!(value.to_ascii_lowercase().as_str(), "null" | "(null)")
+/// The bytes a run's memo may take, or `None` without a limit.
+pub(super) fn configured_limit() -> Option<usize> {
+    limit("DW_V2_LIMIT_MEMO_SIZE_BYTES", Some(DEFAULT_BYTES))
 }
 
-#[cfg(test)]
-fn limit(primary: Option<&str>, legacy: Option<&str>) -> Option<usize> {
-    limit_or(primary, legacy, DEFAULT_BYTES)
+/// A limit; zero turns its check off.
+fn limit(name: &str, default: Option<usize>) -> Option<usize> {
+    crate::settings::integer(name).map_or(default, |limit| usize::try_from(limit).ok().filter(|limit| *limit > 0))
 }
 
-/// A limit at or below zero disables its check, as `intConfig` and the
-/// guards' `$limit <= 0` do.
-fn limit_or(primary: Option<&str>, legacy: Option<&str>, default: usize) -> Option<usize> {
-    let Some(value) = primary.filter(|value| !typed_null(value)).or(legacy) else {
-        return Some(default);
-    };
-    let bytes = cast_integer(value);
-    (bytes > 0).then_some(bytes.max(0) as usize)
-}
-
-pub(super) fn cast_integer(value: &str) -> i64 {
-    let value = match value.to_ascii_lowercase().as_str() {
-        "true" | "(true)" => "1",
-        "false" | "(false)" | "null" | "(null)" | "empty" | "(empty)" => "0",
-        _ => value,
-    };
-    // Laravel unwraps matching quotes before the workflow config casts to int.
-    let value = value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            value
-                .strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .unwrap_or(value);
-    cast_numeric_string(value)
-}
-
-pub(super) fn cast_numeric_string(value: &str) -> i64 {
-    let numeric = NUMERIC_PREFIX
-        .captures(value)
-        .and_then(|value| value.get(1));
-    numeric.map_or(0, |value| {
-        value
-            .as_str()
-            .parse::<i64>()
-            .unwrap_or_else(|_| value.as_str().parse::<f64>().unwrap_or(0.0) as i64)
-    })
-}
-
-pub(super) fn configured_limit() -> Result<Option<usize>> {
-    configured("MEMO_SIZE_BYTES", DEFAULT_BYTES, "invalid_memo_limit_configuration")
-}
-
-fn configured(suffix: &str, default: usize, invalid: &'static str) -> Result<Option<usize>> {
-    let read = |key: String| match env::var(key) {
-        Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid)),
-    };
-    let primary = read(format!("DW_V2_LIMIT_{suffix}"))?;
-    let legacy = if primary.as_deref().is_none_or(typed_null) {
-        read(format!("WORKFLOW_V2_LIMIT_{suffix}"))?
-    } else {
-        None
-    };
-    Ok(limit_or(primary.as_deref(), legacy.as_deref(), default))
-}
-
-/// `StructuralLimits::commandBatchSizeLimit`
-/// (DW_V2_LIMIT_COMMAND_BATCH_SIZE). For an external worker, published PHP
+/// `StructuralLimits::commandBatchSizeLimit`.
+/// For an external worker, published PHP
 /// uses it only to bound a parallel group's declared size and a cancellation
-/// span. Native refuses to start unless it keeps this default.
+/// span.
 pub(super) const COMMAND_BATCH_SIZE: i64 = 1000;
 
 /// Published PHP's `history_transaction_bytes` default (Workflow #930).
@@ -160,20 +92,19 @@ impl Default for StructuralLimits {
 }
 
 impl StructuralLimits {
-    pub fn from_env() -> Result<Self> {
-        let defaults = Self::default();
-        let invalid = "invalid_structural_limit_configuration";
-        Ok(Self {
-            pending_activities: configured("PENDING_ACTIVITIES", defaults.pending_activities.unwrap(), invalid)?,
-            pending_children: configured("PENDING_CHILDREN", defaults.pending_children.unwrap(), invalid)?,
-            pending_timers: configured("PENDING_TIMERS", defaults.pending_timers.unwrap(), invalid)?,
-            pending_signals: configured("PENDING_SIGNALS", defaults.pending_signals.unwrap(), invalid)?,
-            pending_updates: configured("PENDING_UPDATES", defaults.pending_updates.unwrap(), invalid)?,
-            payload_bytes: configured("PAYLOAD_SIZE_BYTES", defaults.payload_bytes.unwrap(), invalid)?,
-            history_events: configured("HISTORY_TRANSACTION_SIZE", defaults.history_events.unwrap(), invalid)?,
-            history_bytes: configured("HISTORY_TRANSACTION_BYTES", defaults.history_bytes.unwrap(), invalid)?,
-            history_rows: configured("HISTORY_TRANSACTION_ROWS", defaults.history_rows.unwrap(), invalid)?,
-        })
+    pub fn from_env() -> Self {
+        let default = Self::default();
+        Self {
+            pending_activities: limit("DW_V2_LIMIT_PENDING_ACTIVITIES", default.pending_activities),
+            pending_children: limit("DW_V2_LIMIT_PENDING_CHILDREN", default.pending_children),
+            pending_timers: limit("DW_V2_LIMIT_PENDING_TIMERS", default.pending_timers),
+            pending_signals: limit("DW_V2_LIMIT_PENDING_SIGNALS", default.pending_signals),
+            pending_updates: limit("DW_V2_LIMIT_PENDING_UPDATES", default.pending_updates),
+            payload_bytes: limit("DW_V2_LIMIT_PAYLOAD_SIZE_BYTES", default.payload_bytes),
+            history_events: limit("DW_V2_LIMIT_HISTORY_TRANSACTION_SIZE", default.history_events),
+            history_bytes: limit("DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES", default.history_bytes),
+            history_rows: limit("DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS", default.history_rows),
+        }
     }
 }
 
@@ -277,44 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn published_php_casts_and_alias_priority_are_preserved() {
-        let cases: Vec<(Option<&str>, Option<usize>)> = vec![
-            (None, Some(73)),
-            (Some(""), None),
-            (Some("0"), None),
-            (Some("-1"), None),
-            (Some("15"), Some(15)),
-            (Some("  15 "), Some(15)),
-            (Some("15.9"), Some(15)),
-            (Some("1e2"), Some(100)),
-            (Some("junk"), None),
-            (Some("12junk"), Some(12)),
-            (Some("true"), Some(1)),
-            (Some("false"), None),
-            (Some("null"), Some(73)),
-            (Some("(null)"), Some(73)),
-            (Some("empty"), None),
-            (Some("(empty)"), None),
-            (Some("\"21\""), Some(21)),
-            (Some("9223372036854775808"), Some(i64::MAX as usize)),
-            (Some("1e100"), Some(i64::MAX as usize)),
-        ];
-        for (primary, expected) in cases {
-            assert_eq!(limit(primary, Some("73")), expected, "{primary:?}");
-        }
-        assert_eq!(limit(None, None), Some(DEFAULT_BYTES));
-        assert_eq!(limit(Some("(null)"), None), Some(DEFAULT_BYTES));
-        assert_eq!(limit(Some("25"), Some("9")), Some(25));
-        assert_eq!(limit(None, Some("null")), None);
-    }
-
-    #[test]
-    fn structural_ceilings_use_php_defaults_and_disable_at_zero() {
-        assert_eq!(limit_or(None, None, 5000), Some(5000));
-        assert_eq!(limit_or(Some("2"), None, 5000), Some(2));
-        assert_eq!(limit_or(Some("0"), None, 500), None);
-        assert_eq!(limit_or(Some("-3"), Some("9"), 500), None);
-        assert_eq!(limit_or(Some("null"), Some("9"), 500), Some(9));
+    fn structural_ceilings_name_what_exceeded_them() {
         let signals = Exceeded::pending_signals(Some(2), 2).unwrap();
         assert_eq!((signals.kind, signals.value, signals.configured), ("pending_signal_count", 2, 2));
         assert_eq!(signals.message, "Structural limit exceeded: 2 pending signals (limit 2).");

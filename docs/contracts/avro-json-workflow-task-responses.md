@@ -51,7 +51,7 @@ know it ignores it and sends binary. It then sends that
 registration's `registration_token` in the JSON body of each request whose
 answer can carry payloads:
 
-- the workflow-task, query-task and update-validation polls and offers;
+- the workflow-task, query-task and update-validation polls;
 - `…/workflow-tasks/{id}/history`;
 - `…/workflow-tasks/{id}/complete`, `…/activity-tasks/{id}/complete` and
   `…/activity-tasks/{id}/continuation/complete`, for their carried workflow

@@ -86,9 +86,9 @@ pub(crate) enum Operation {
 
 /// `PreparedLocalActivityPolicy::canReplayRun`'s capability half: a worker
 /// that serves local policies replays any run without a read.
-pub(super) fn serves_local_policies(capabilities: &Value, protocol: &str) -> bool {
+pub(super) fn serves_local_policies(capabilities: &Value) -> bool {
     let has = |capability: &str| capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == capability));
-    super::cooperative::supports(capabilities, protocol) && has(super::prepared_local::CAPABILITY) && has(POLICIES_CAPABILITY)
+    super::cooperative::supports(capabilities) && has(super::prepared_local::CAPABILITY) && has(POLICIES_CAPABILITY)
 }
 
 /// PHP's `toISOString()`: UTC, microseconds and `Z`.
@@ -504,8 +504,8 @@ store_methods! {
     /// `PreparedLocalActivityPolicy::canReplayRun`: a run whose local
     /// activity authored a cancellation policy replays only on a worker that
     /// serves local policies.
-    pub(super) async fn replays_local_policies(connection: &mut DB::Connection, run_id: &str, capabilities: &Value, protocol: &str) -> Result<bool> {
-        if serves_local_policies(capabilities, protocol) {
+    pub(super) async fn replays_local_policies(connection: &mut DB::Connection, run_id: &str, capabilities: &Value) -> Result<bool> {
+        if serves_local_policies(capabilities) {
             return Ok(true);
         }
         Ok(Self::scalar(DB::LOCAL_POLICY_EXECUTIONS).bind(run_id).fetch_one(&mut *connection).await? == 0)
@@ -540,7 +540,7 @@ store_methods! {
             && claim["worker_id"] == json!(owner)
             && claim["lease_owner"] == json!(owner)
             && claim["attempt"].as_i64() == Some(task_attempt)
-            && super::cooperative::supports(&claim["capabilities"], claim["protocol_version"].as_str().unwrap_or(""))
+            && super::cooperative::supports(&claim["capabilities"])
             && super::prepared_local::claim_prepared(&payload);
         Ok(matches.then(|| claim.clone()))
     }
@@ -557,9 +557,6 @@ store_methods! {
 
     /// `PreparedLocalActivityController::admit` (contract 1).
     async fn admit_local_activity(&self, task_id: &str, body: Value, protocol: &str, recover: bool) -> Result<(StatusCode, Value)> {
-        if let Some(refusal) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
-            return Ok(refusal);
-        }
         let body = validation::request_fields(body.clone());
         if let Some(invalid) = validation(&body, if recover { RECOVER_RULES } else { PREPARE_RULES }) {
             return Ok(invalid);
@@ -1805,12 +1802,8 @@ fn outcome_receipt(event_id: &str, event_type: &str, run_id: &str, task_id: &Val
 store_methods! {
     /// POST …/local-activities/{attempt}/control, heartbeat and outcome
     /// (`PreparedLocalActivityController::attemptOperation`, contract 1).
-    pub(crate) async fn local_activity_operation(&self, task_id: &str, attempt_id: &str, operation: Operation, body: Value,
-        protocol: &str) -> Result<(StatusCode, Value)>
+    pub(crate) async fn local_activity_operation(&self, task_id: &str, attempt_id: &str, operation: Operation, body: Value) -> Result<(StatusCode, Value)>
     {
-        if let Some(refusal) = super::prepared_local::protocol_refusal(&body, Some(protocol)) {
-            return Ok(refusal);
-        }
         let body = validation::request_fields(body.clone());
         let rules = match operation {
             Operation::Outcome => OUTCOME_RULES,

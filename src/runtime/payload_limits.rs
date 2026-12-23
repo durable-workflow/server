@@ -34,11 +34,7 @@ const REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// hold its connection and buffer open indefinitely. External payload uploads
 /// keep their own transfer deadline.
 pub(crate) fn body_read_timeout() -> Duration {
-    std::env::var("DW_HTTP_BODY_READ_TIMEOUT_SECONDS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map_or(Duration::from_secs(60), Duration::from_secs)
+    Duration::from_secs(crate::settings::integer("DW_HTTP_BODY_READ_TIMEOUT_SECONDS").map_or(60, i64::unsigned_abs))
 }
 
 /// A request that completes a workflow task with commands.
@@ -52,11 +48,7 @@ fn carries_commands(method: &Method, path: &str) -> bool {
 
 /// `server.limits.max_payload_bytes`.
 pub(super) fn max_payload_bytes() -> usize {
-    ["DW_MAX_PAYLOAD_BYTES", "WORKFLOW_MAX_PAYLOAD_BYTES"]
-        .iter()
-        .find_map(|key| std::env::var(key).ok())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(2 * 1024 * 1024)
+    crate::settings::integer("DW_MAX_PAYLOAD_BYTES").and_then(|bytes| usize::try_from(bytes).ok()).unwrap_or(2 * 1024 * 1024)
 }
 
 pub(super) fn max_completion_bytes() -> usize {
@@ -368,7 +360,7 @@ mod tests {
 
     #[test]
     fn body_read_timeout_defaults_to_a_minute() {
-        if std::env::var_os("DW_HTTP_BODY_READ_TIMEOUT_SECONDS").is_none() {
+        if crate::settings::integer("DW_HTTP_BODY_READ_TIMEOUT_SECONDS").is_none() {
             assert_eq!(body_read_timeout(), Duration::from_secs(60));
         }
     }

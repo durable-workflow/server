@@ -46,7 +46,7 @@ store_methods! {
             "capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
                 "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":entry,
                 "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}}}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let codec = ValueCodec::new().unwrap();
         let empty = json!({"codec":"avro","blob":codec.encode(&Payload::Array(vec![])).unwrap()});
         let polling = fixture_polling();

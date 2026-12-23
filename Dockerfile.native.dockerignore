@@ -29,7 +29,6 @@ ui/dist
 !tests/Fixtures/parallel-group-policy-fixtures-v1.json
 !tests/Fixtures/protected-workflow-payloads-v1.json
 !tests/Fixtures/redrive-core-2.33.0.json
-!tests/Fixtures/unserved-php-routes.v2.11.1.txt
 !tests/Fixtures/workflow-task-fault-backoff-v1.json
 !tests/Fixtures/waterline-ui-dist
 target

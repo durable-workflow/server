@@ -50,7 +50,7 @@ Three objects are in play, and they differ on purpose:
 | Object | Where | What it holds |
 | --- | --- | --- |
 | Answer capabilities | `server_capabilities` on polls, completions, heartbeats, sessions and the other worker answers; `worker_protocol.answer_capabilities` in `GET /api/cluster/info` | The base worker capabilities and the advertised response projections. A digest string names this object. |
-| Registration answer | `server_capabilities` on `POST /api/worker/register` | The base capabilities plus what that registration negotiated, for example workflow task turns at protocol 1.24, the task delivery descriptor, grouped condition waits or the failure cause chain bounds. It can differ from the answer capabilities and is never replaced by a digest. |
+| Registration answer | `server_capabilities` on `POST /api/worker/register` | The base capabilities plus what that registration negotiated, for example workflow task turns at protocol 1.24, grouped condition waits or the failure cause chain bounds. It can differ from the answer capabilities and is never replaced by a digest. |
 | Full set | `worker_protocol.server_capabilities` in `GET /api/cluster/info` | Every member a worker can use or negotiate on this server: the answer capabilities plus every negotiable member that is switched on. A worker reads it to decide what to offer at registration. |
 
 `GET /api/cluster/info` also publishes `worker_protocol.answer_capabilities_digest`,
@@ -164,7 +164,7 @@ registration or `GET /api/cluster/info`:
 | SDK | Reads `server_capabilities` from | Sends the header since |
 | --- | --- | --- |
 | Go | `GET /api/cluster/info` and the registration answer only | not yet |
-| PHP | every answer; it requires the object in a carried poll's `answer` and in the `workflow_poll_normalization_pending` refusal, and reads `activity_heartbeat_resume` from each activity poll | 3.23.0 |
+| PHP | every answer; it requires the object in a carried poll's `answer`, and reads `activity_heartbeat_resume` from each activity poll | 3.23.0 |
 | Python | every answer; it reads `activity_heartbeat_resume` from each activity poll | 2.21.0 |
 | Rust | every answer; it reads `claimed_task_ready_age`, activity lease and workflow memo capabilities from each poll | 4.22.0 |
 

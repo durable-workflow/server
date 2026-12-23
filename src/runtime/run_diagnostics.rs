@@ -14,7 +14,7 @@ use super::{
     store::{Store, now},
     task_queues::json_time,
     transaction::Transaction,
-    worker_management::{PROTOCOL_METRIC, slot_observation_is_fresh},
+    worker_management::slot_observation_is_fresh,
 };
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -800,8 +800,7 @@ where
                 continue;
             }
             let metrics = DB::optional_document_row(&worker, "process_metrics")?.unwrap_or(Value::Null);
-            let protocol = metrics[PROTOCOL_METRIC].as_str().unwrap_or_default();
-            let Some(eligible) = self.task_eligibility(&mut **tx, task, &payload, run, &worker, &types, &kind, &queue, protocol, false).await?
+            let Some(eligible) = self.task_eligibility(&mut **tx, task, &payload, run, &worker, &types, &kind, &queue, super::WORKER_PROTOCOL_VERSION, false).await?
             else { continue };
             if activity && eligible.activity.is_none() {
                 continue;

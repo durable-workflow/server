@@ -86,8 +86,6 @@ fn slot(value: &Value, capacity: i64) -> Option<i64> {
     Some(value.as_i64()?.max(0).min(capacity.max(0)))
 }
 
-/// The key under which PHP records a worker's protocol version.
-pub(super) const PROTOCOL_METRIC: &str = "_worker_protocol_version";
 const SLOT_OBSERVATIONS_METRIC: &str = "_task_slot_observations";
 
 // Query slots are optional management observations. Keep them with the other
@@ -168,15 +166,10 @@ pub(super) fn slot_observation_is_fresh(metrics: &Value, field: &str, at: DateTi
     })
 }
 
-/// Process metrics with the request's protocol version added, as PHP's
-/// `[...$metrics, PROTOCOL_METRIC => requestVersion]`.
-pub(super) fn with_protocol(metrics: Option<Value>, protocol: Option<&str>) -> Value {
-    let mut metrics = match metrics {
-        Some(Value::Object(metrics)) => metrics,
-        _ => Map::new(),
-    };
-    metrics.insert(PROTOCOL_METRIC.into(), json!(protocol));
-    Value::Object(metrics)
+/// The process metrics as a row stores them: an object, also when the worker
+/// reported none.
+fn stored_metrics(metrics: Option<Value>) -> Value {
+    metrics.filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
 /// Validates the process metrics a worker reports and keeps PHP's normalized
@@ -268,13 +261,6 @@ pub(super) struct Registration {
 }
 
 impl Registration {
-    /// `WorkflowReplayEligibility::PROTOCOL_METRIC`: PHP keeps the protocol
-    /// version of each registration and heartbeat in the worker's process
-    /// metrics, after the metrics the worker reported.
-    pub(super) fn record_protocol(&mut self, protocol: Option<&str>) {
-        self.process_metrics = Some(with_protocol(self.process_metrics.take(), protocol));
-    }
-
     pub(super) fn parse(body: &Value) -> Result<Self> {
         let fingerprints = match body.get("workflow_definition_fingerprints") {
             None => None,
@@ -476,7 +462,7 @@ where
         fingerprints: &Value,
     ) -> Result<()> {
         let [workflow, activity, sessions] = registration.capacity;
-        let mut metrics = registration.process_metrics.clone().unwrap_or(Value::Null);
+        let mut metrics = stored_metrics(registration.process_metrics.clone());
         let mut observations = Map::new();
         let at = now();
         for (count, value) in SLOTS.iter().zip(registration.slots) {
@@ -538,7 +524,6 @@ where
         &self,
         body: Value,
         config: &QueryTaskConfig,
-        protocol: Option<&str>,
     ) -> Result<Value> {
         let worker_id = super::text(&body, "worker_id")?;
         let metrics = process_metrics(&body)?;
@@ -595,9 +580,8 @@ where
                 }
             }
         }
-        // PHP stores the reported metrics, else keeps the stored ones, and adds
-        // this heartbeat's protocol version either way.
-        let mut metrics = with_protocol(metrics.unwrap_or(previous_metrics), protocol);
+        // Metrics a heartbeat doesn't report stay as they were.
+        let mut metrics = stored_metrics(metrics.unwrap_or(previous_metrics));
         store_slot_observations(&mut metrics, observations);
         if let Some(query_slots) = query_slots {
             query_slots.store(&mut metrics);
@@ -833,7 +817,7 @@ mod tests {
         let store = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(dir.path().join("heartbeat.sqlite").to_str().unwrap()).await.unwrap());
         let config = QueryTaskConfig::default();
         store.register(json!({"worker_id":"w","task_queue":"q","runtime":"rust","supported_workflow_types":["echo"],
-            "supported_activity_types":["echo"],"task_slots":{"workflow_available":4,"activity_available":5,"session_available":6}}), &config, Some("1.20")).await.unwrap();
+            "supported_activity_types":["echo"],"task_slots":{"workflow_available":4,"activity_available":5,"session_available":6}}), &config).await.unwrap();
         let row = async || Store::<sqlx::Sqlite>::query("SELECT available_workflow_slots,available_activity_slots,available_session_slots,heartbeat_interval_seconds FROM workflow_worker_registrations WHERE worker_id='w'")
             .fetch_one(&store.pool).await.unwrap();
         let values = |row: &sqlx::sqlite::SqliteRow| ["available_workflow_slots", "available_activity_slots", "available_session_slots", "heartbeat_interval_seconds"]
@@ -841,7 +825,7 @@ mod tests {
         let before = values(&row().await);
         let (answer, counts) = super::super::sql_counts::measure(store.worker_heartbeat(
             json!({"worker_id":"w","task_slots":{"workflow_available":null,"activity_available":2},"heartbeat_interval_seconds":20}),
-            &config, Some("1.20"))).await;
+            &config)).await;
         assert_eq!(answer.unwrap()["acknowledged"], true);
         assert_eq!(counts.count(HEARTBEAT_SQL), 1);
         let writes: Vec<_> = counts.entries().into_iter()
@@ -849,7 +833,7 @@ mod tests {
         assert_eq!(writes, vec![(HEARTBEAT_SQL, 1)], "one registration write");
         assert_eq!(values(&row().await), [None, Some(2), before[2], Some(20)]);
         // A bare heartbeat keeps every count and the cadence.
-        store.worker_heartbeat(json!({"worker_id":"w"}), &config, Some("1.20")).await.unwrap();
+        store.worker_heartbeat(json!({"worker_id":"w"}), &config).await.unwrap();
         assert_eq!(values(&row().await), [None, Some(2), before[2], Some(20)]);
         store.close().await;
     }

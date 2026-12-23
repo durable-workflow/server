@@ -39,7 +39,7 @@ store_methods! {
     async fn ready_age_registration(&self) {
         self.register(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","runtime":"php",
             "supported_workflow_types":["ready-age-workflow"],"supported_activity_types":["ready-age-activity"]}),
-            &super::QueryTaskConfig::default(), None).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
     }
 
     async fn ready_age_retire(&self, task: &str) {
@@ -51,7 +51,7 @@ store_methods! {
     async fn qualify_lease_after_a_slow_claim(&mut self) {
         self.register(json!({"worker_id":"slow-claim-worker","task_queue":"ready-age","runtime":"php",
             "supported_workflow_types":["ready-age-workflow"],"supported_activity_types":[],"capabilities":["cooperative_cancellation"]}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let configured = std::mem::replace(&mut self.workflow_task_lease_seconds, 1);
         for (cancelled, lease) in [(false, 1), (true, 10)] {
             let task = self.ready_age_task("workflow").await;

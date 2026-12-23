@@ -124,7 +124,6 @@ mod http;
 mod http_request_metrics;
 pub mod http_server;
 mod lease_credentials;
-mod lease_policy;
 mod list_pages;
 mod local_activities;
 mod prepared_local;
@@ -145,7 +144,6 @@ mod constant_time;
 mod deployments;
 mod priority_fairness;
 mod response_compression;
-mod route_fallback;
 mod redrive;
 mod redrive_plan;
 mod replay_clock;
@@ -211,7 +209,7 @@ mod staged_patch_rollouts;
 mod task_queues;
 mod query_route;
 mod run_describe;
-mod waterline_import;
+mod v1_projection;
 mod workflow_import;
 mod workflow_import_shapes;
 mod workflow_streams;
@@ -277,10 +275,6 @@ mod system_metrics;
 mod system_health;
 mod task_failures;
 mod task_attention;
-mod task_delivery_receipts;
-mod task_offer_dispatch;
-mod task_offer_key_usage;
-mod task_offer_seal;
 mod task_repair;
 mod task_repair_http;
 mod terminal_summary;
@@ -348,7 +342,6 @@ pub fn restart_capabilities_nonce() {
 
 /// The worker protocol version native implements and advertises.
 pub const WORKER_PROTOCOL_VERSION: &str = "1.20";
-const DEFAULT_WORKER_PROTOCOL_MAXIMUM_MINOR: u8 = 20;
 pub use query_authority::QueryTaskConfig;
 
 use axum::{

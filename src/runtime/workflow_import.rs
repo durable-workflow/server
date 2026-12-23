@@ -979,15 +979,6 @@ pub(super) struct Prepared {
     projection: Option<Projection>,
 }
 
-/// The configured `workflows.v2.history_export.signing_key`, trimmed.
-fn configured_signing_key() -> Option<String> {
-    ["DW_V2_HISTORY_EXPORT_SIGNING_KEY", "WORKFLOW_V2_HISTORY_EXPORT_SIGNING_KEY"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok())
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
 /// Summary, verification, eligibility and the report's base fields.
 /// The replay body of a portable envelope (server#1477), as an array and as
 /// JSON, or the rule it breaks. `outer` is the request's bundle and `body`
@@ -1024,7 +1015,7 @@ fn unwrap_envelope(outer: &PhpArray, body: &[u8]) -> std::result::Result<(PhpArr
 /// `body` is then the replay body's JSON.
 fn prepare(bundle: PhpArray, options: Options, namespace: &str, revision: Revision, body: &[u8], mode: super::workflow_turns::Mode, envelope: Option<&PhpArray>) -> Prepared {
     let summary = Summary::of(&bundle, namespace);
-    let configured = configured_signing_key();
+    let configured = crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY");
     let verification = bundle_verifier::verify(&bundle, options.signing_key.as_deref(), configured.as_deref(), revision, envelope);
     let verified = verification.report["integrity"]["signature_verified"] == json!(true);
     let causes = if envelope.is_some() { CauseIntake::Admitted } else { CauseIntake::Refused };

@@ -125,48 +125,40 @@ async fn admission_snapshot(database: &TestDatabase) -> Vec<(String, Vec<(String
 
 #[tokio::test]
 async fn retained_update_retries_never_claim_a_distinct_external_input_reference() {
-    for legacy in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
-        waiting_run(&app, "retry-reference", json!({"worker_id":"retry-worker","task_queue":"retry-reference",
-            "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["workflow_updates"],
-            "workflow_command_contracts":{"echo":{"updates":["u"],"update_validators":[],"update_contracts":[{"name":"u","parameters":string_parameter()}]}}})).await;
-        let blob = argument("same typed value");
-        let original_input = upload(&app, &blob).await;
-        let path = "/api/workflows/retry-reference/update/u";
-        let (status, original) = json_request(&app, "POST", path, "operator-token",
-            json!({"request_id":"external-retry-key","wait_for":"accepted",
-                "input":{"codec":"avro","external_payload":original_input}})).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{original}");
-        assert_eq!(unclaimed(&database).await, 0);
-        if legacy {
-            let command = original["command_id"].as_str().unwrap();
-            assert!(command.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-            database.execute(sqlx::AssertSqlSafe(format!("DELETE FROM dw_command_intents WHERE command_id='{command}'"))).await;
-            database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_commands SET request_id='external-retry-key' WHERE id='{command}'"))).await;
-        }
-        // Identical uploads deduplicate by digest. The transport trims the
-        // blob carrier before Avro decoding, so a trailing newline gives a
-        // distinct object/reference with the same decoded command intent.
-        let retry_input = upload(&app, &format!("{blob}\n")).await;
-        assert_ne!(retry_input["reference_id"], original_input["reference_id"]);
-        assert_eq!(unclaimed(&database).await, 1);
-        let before = admission_snapshot(&database).await;
-        let (status, repeated) = json_request(&app, "POST", path, "operator-token",
-            json!({"request_id":"external-retry-key","wait_for":"accepted",
-                "input":{"codec":"avro","external_payload":retry_input}})).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{repeated}");
-        assert_eq!(repeated["retained"], true);
-        assert_eq!(repeated["intent_verified"], !legacy);
-        let mut expected = original.clone();
-        expected["retained"] = json!(true);
-        expected["intent_verified"] = json!(!legacy);
-        assert_eq!(repeated, expected, "every original receipt field is preserved");
-        assert_eq!(unclaimed(&database).await, 1, "the retry input is still owned by its uploader");
-        assert_eq!(admission_snapshot(&database).await, before, "a retained retry changes no stored row");
-        runtime.close().await;
-        database.remove().await;
-    }
+    let temp = tempfile::tempdir().unwrap();
+    let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+    waiting_run(&app, "retry-reference", json!({"worker_id":"retry-worker","task_queue":"retry-reference",
+        "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["workflow_updates"],
+        "workflow_command_contracts":{"echo":{"updates":["u"],"update_validators":[],"update_contracts":[{"name":"u","parameters":string_parameter()}]}}})).await;
+    let blob = argument("same typed value");
+    let original_input = upload(&app, &blob).await;
+    let path = "/api/workflows/retry-reference/update/u";
+    let (status, original) = json_request(&app, "POST", path, "operator-token",
+        json!({"request_id":"external-retry-key","wait_for":"accepted",
+            "input":{"codec":"avro","external_payload":original_input}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{original}");
+    assert_eq!(unclaimed(&database).await, 0);
+    // Identical uploads deduplicate by digest. The transport trims the
+    // blob carrier before Avro decoding, so a trailing newline gives a
+    // distinct object/reference with the same decoded command intent.
+    let retry_input = upload(&app, &format!("{blob}\n")).await;
+    assert_ne!(retry_input["reference_id"], original_input["reference_id"]);
+    assert_eq!(unclaimed(&database).await, 1);
+    let before = admission_snapshot(&database).await;
+    let (status, repeated) = json_request(&app, "POST", path, "operator-token",
+        json!({"request_id":"external-retry-key","wait_for":"accepted",
+            "input":{"codec":"avro","external_payload":retry_input}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{repeated}");
+    assert_eq!(repeated["retained"], true);
+    assert_eq!(repeated["intent_verified"], true);
+    let mut expected = original.clone();
+    expected["retained"] = json!(true);
+    expected["intent_verified"] = json!(true);
+    assert_eq!(repeated, expected, "every original receipt field is preserved");
+    assert_eq!(unclaimed(&database).await, 1, "the retry input is still owned by its uploader");
+    assert_eq!(admission_snapshot(&database).await, before, "a retained retry changes no stored row");
+    runtime.close().await;
+    database.remove().await;
 }
 
 #[tokio::test]

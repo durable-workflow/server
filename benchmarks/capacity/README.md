@@ -43,9 +43,7 @@ Durable Workflow does not turn those operations into an invented equivalent
 number of standard workflows or billable semantic actions.
 
 See the [capacity suite](v2/README.md) for the full workload matrix, operating
-point rules, schemas, validation commands, and result contract. Suite 1.9.0 in
-[`v1`](v1/README.md) measured the retired PHP 2.x Server and is kept as
-historical evidence.
+point rules, schemas, validation commands, and result contract.
 
 The [native 1,000-child cell](v1.10.0/README.md) measures a single parallel
 barrier on MySQL, with separate PHP, Python, and Rust runs.

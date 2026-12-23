@@ -106,7 +106,7 @@ async fn held_polls_observe_work_and_removed_registrations_from_another_node() {
     let removed = request(
         &app_b,
         "DELETE",
-        "/api/worker/registrations/observing-worker",
+        "/api/workers/observing-worker",
         Value::Null,
     )
     .await;

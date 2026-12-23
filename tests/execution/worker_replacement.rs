@@ -90,9 +90,7 @@ impl<'a> Process<'a> {
     }
 
     async fn send(&self, kind: &str, task: &Value, route: &str, mut body: Value) -> (StatusCode, Value) {
-        if !self.token.is_null() {
-            body["registration_token"] = self.token.clone();
-        }
+        body["registration_token"] = self.token.clone();
         body["lease_owner"] = json!(self.id);
         if kind == "activity" {
             body["activity_attempt_id"] = task["activity_attempt_id"].clone();

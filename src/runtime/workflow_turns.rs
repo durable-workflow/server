@@ -51,7 +51,6 @@ pub(super) const PATCH_CAPABILITY: &str = "staged_workflow_patches";
 pub(super) const UNSUPPORTED_PATCH: &str = "unsupported_workflow_patch";
 const PATCH_CLAIM_INCARNATION: &str = "_server_staged_patch_claim_incarnation";
 const PATCH_REFUSALS: &str = "_server_staged_patch_refusals";
-pub(super) const PROTOCOL_MINOR: u8 = 24;
 pub(super) const PROTOCOL_VERSION: &str = "1.24";
 
 #[derive(Clone, Copy, PartialEq, Eq)]

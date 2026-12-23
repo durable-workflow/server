@@ -36,8 +36,7 @@ The protocol itself is in three files:
 and [cluster info](../resources/platform-protocol-specs/cluster-info-envelope.schema.json).
 The [contracts](contracts/) explain single parts of it.
 
-- **Tasks:** [delivery](contracts/task-delivery-offers.md),
-  [replay clock](contracts/worker-replay-entry-clock.md),
+- **Tasks:** [replay clock](contracts/worker-replay-entry-clock.md),
   [capabilities](contracts/server-capabilities-digest.md),
   [poll progress](worker-poll-progress.md),
   [command declarations](worker-command-contracts.md),
@@ -84,7 +83,6 @@ The [contracts](contracts/) explain single parts of it.
 
 - [Contributing](../CONTRIBUTING.md)
 - [How changes to one run are ordered](rust-server-transition-locking.md)
-- [Limits on growth](bounded-growth.md)
 - Tests that search for faults: [task order](interleaving-explorer.md),
   [simulated failures](deterministic-simulation.md),
   [fuzzing](fuzzing-and-kani.md), [proofs](formal-verification.md)

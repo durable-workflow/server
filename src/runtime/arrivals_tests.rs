@@ -23,7 +23,7 @@ async fn turn(runtime: &Runtime, command: Value) -> impl Fn(&str) -> Vec<Value> 
 async fn a_flood_of_signals_arrives_in_order_and_complete() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Runtime::open(directory.path().join("arrivals.sqlite").to_str().unwrap(), "test-token".into()).await.unwrap();
-    runtime.register_unversioned(json!({"worker_id":"w","task_queue":"test","runtime":"php",
+    runtime.register(json!({"worker_id":"w","task_queue":"test","runtime":"php",
         "supported_workflow_types":["echo"],"supported_activity_types":[],
         "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}})).await.unwrap();
     runtime.start(json!({"workflow_id":"flood","workflow_type":"echo","task_queue":"test","input":envelope(Payload::Array(vec![]))}), None).await.unwrap();

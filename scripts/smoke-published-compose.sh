@@ -30,7 +30,6 @@ case "$PROFILE" in
     export APP_DEBUG="${APP_DEBUG:-false}"
     export DW_AUTH_DRIVER="${DW_AUTH_DRIVER:-token}"
     export DW_AUTH_TOKEN="$TOKEN"
-    export DW_AUTH_BACKWARD_COMPATIBLE="${DW_AUTH_BACKWARD_COMPATIBLE:-true}"
     ;;
   production)
     AUTH_TOKEN="${DW_ADMIN_TOKEN:-published-compose-admin-token}"
@@ -40,7 +39,6 @@ case "$PROFILE" in
     export DB_PASSWORD="${DB_PASSWORD:-published-compose-db-password}"
     export DB_ROOT_PASSWORD="${DB_ROOT_PASSWORD:-published-compose-root-password}"
     export DW_AUTH_DRIVER="${DW_AUTH_DRIVER:-token}"
-    export DW_AUTH_BACKWARD_COMPATIBLE="${DW_AUTH_BACKWARD_COMPATIBLE:-false}"
     # The native server requires a shared token and accepts it for every role,
     # so the production profile sets a strong one; it must not be dev-token.
     export DW_AUTH_TOKEN="${DW_AUTH_TOKEN:-published-compose-shared-token}"
@@ -154,8 +152,8 @@ curl_json_with_retry "$HTTP_DIR"/worker.json \
   -H "Authorization: Bearer ${WORKER_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
-  -H "X-Durable-Workflow-Protocol-Version: 1.0" \
-  -d "{\"worker_id\":\"${WORKER_ID}\",\"task_queue\":\"${TASK_QUEUE}\",\"runtime\":\"python\"}"
+  -H "X-Durable-Workflow-Protocol-Version: 1.20" \
+  -d "{\"worker_id\":\"${WORKER_ID}\",\"task_queue\":\"${TASK_QUEUE}\",\"runtime\":\"python\",\"capability_manifest\":{\"local_activities\":{\"supported\":false},\"worker_sessions\":{\"supported\":false},\"sticky_execution\":{\"supported\":false}}}"
 
 DW_SMOKE_HTTP_DIR="$HTTP_DIR" DW_SMOKE_WORKER_ID="$WORKER_ID" DW_SMOKE_NATIVE="$NATIVE_PUBLISHED" \
 DW_SMOKE_ENDPOINT_MODE="$ENDPOINT_MODE" DW_SMOKE_BIND_ADDRESS="${published%%:*}" \

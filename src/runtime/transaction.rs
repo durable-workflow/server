@@ -87,11 +87,6 @@ pub(super) struct PollSavepoint {
 pub(super) struct ClaimTarget {
     pub(super) task_id: String,
     pub(super) kind: &'static str,
-    /// Delivery acceptance must still see the attempt that was observed.
-    /// A carried continuation originates inside the current transaction.
-    pub(super) observed_attempt: Option<i64>,
-    /// The authority snapshot sealed for this exact task and attempt.
-    pub(super) eligibility_digest: Option<[u8; 32]>,
 }
 
 /// Every mutable transaction cache, taken before continuation speculation.
@@ -117,9 +112,6 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// Runs whose waits may need another order.
     moved_waits: std::collections::BTreeSet<String>,
     pub(super) workflow_poll_replayed: Option<String>,
-    /// Whether a former-spelling workflow poll row was live when this
-    /// transaction last looked; `Some(false)` is final (Server #1683).
-    pub(super) legacy_workflow_polls_live: Option<bool>,
     pub(super) history_budget: super::history_budget::Config,
     /// How long this store leases a workflow task.
     pub(super) workflow_task_lease_seconds: i64,
@@ -200,7 +192,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             summaries: std::collections::BTreeSet::new(),
             moved_waits: std::collections::BTreeSet::new(),
             workflow_poll_replayed: None,
-            legacy_workflow_polls_live: None,
             history_budget,
             workflow_task_lease_seconds: 60,
             workflow_turn_enrollment,
@@ -364,8 +355,6 @@ where
         self.run_tags = saved.run_tags;
         self.summaries = saved.summaries;
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
-        // A rolled-back delete can make a legacy poll row live again.
-        self.legacy_workflow_polls_live = None;
         self.history_budget = saved.history_budget;
         self.meter = saved.meter;
         self.scope_history = saved.scope_history;
@@ -402,8 +391,6 @@ where
         Self::control(self, "ROLLBACK TO SAVEPOINT dw_poll_claim").await?;
         self.summaries = saved.summaries;
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
-        // A rolled-back delete can make a legacy poll row live again.
-        self.legacy_workflow_polls_live = None;
         self.history_sequences = saved.history_sequences;
         self.remembered_events = saved.remembered_events;
         self.scope_history = None;

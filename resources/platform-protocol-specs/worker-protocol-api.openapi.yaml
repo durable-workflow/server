@@ -10,18 +10,18 @@ info:
     long-poll task acquisition, task history paging, task heartbeat,
     task completion, and task failure. Long-poll timing, cancellation,
     and lease semantics are specified by durable-workflow.v2.worker-protocol-stream.
-    The server advertises its current 1.N version and accepts request headers
-    from the same major whose minor is less than or equal to N.
+    The server advertises one version and accepts request headers that name it.
+    A route that negotiates more names the later version it also accepts.
 x-durable-workflow-worker-protocol-negotiation:
   advertised_version_path: worker_protocol.version
   default_advertised_version: "1.20"
-  request_header_rule: same_major_and_minor_less_than_or_equal_to_advertised
-  accepted_request_versions_by_default: ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20"]
+  request_header_rule: equal_to_advertised
+  accepted_request_versions_by_default: ["1.20"]
   response_version: advertised_version
-  fail_closed_on: [missing_header, malformed_version, different_major, minor_greater_than_advertised]
+  fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 21
+x-durable-workflow-catalog-version: 22
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
   server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
@@ -103,16 +103,6 @@ x-durable-workflow-carried-workflow-poll:
   claim_fault_before_commit: fail_visibly_and_roll_back_the_completion_transaction
   commit_outcome_unknown: preserve_existing_storage_unavailable_503_and_recover_with_original_completion_and_poll_ids
   history: configured_normal_poll_projection_page_maximum_and_budget
-  normalization_cutover:
-    cache_key_family: normalized_v2_separate_from_predecessor_digests
-    deployment_condition: all_predecessor_writers_stopped_before_cutover_no_mixed_version_guarantee
-    known_predecessor: replay_original_raw_or_normalized_key_without_new_lease
-    unknown_predecessor: no_new_canonical_claim_while_any_unexpired_predecessor_cache_row_remains
-    ordinary_refusal: { status: 503, reason: workflow_poll_normalization_pending, retryable: true, retry_same_poll_request_id: true, claim_admitted: false }
-    carried_refusal: omit_workflow_poll_and_preserve_valid_completion
-    scope: conservative_database_wide_drain_because_predecessor_keys_are_opaque
-    expiry: original_predecessor_result_and_binding_expiry_not_process_restart_or_a_new_wait_window
-    new_requests: canonical_key_only_after_predecessor_drain
 x-durable-workflow-activity-workflow-continuation:
   server_capability: activity_workflow_continuation
   version: 1
@@ -162,7 +152,6 @@ x-durable-workflow-carried-poll-answer:
   presentation: actual_normal_history_projection_encoding_and_configured_page_limits
   transport_age: charge_original_completion_request_before_reuse_never_restamp_on_receipt_or_cache_read
   recovery: same_original_poll_request_id_if_completion_answer_or_embedded_answer_is_unavailable
-  retained_legacy_key: recover_known_original_keys_or_decline_new_normalized_claim_until_predecessor_drain
 x-durable-workflow-signal-received-late-sequence:
   contract: docs/contracts/signal-received-late-sequence.md
   event_type: SignalReceived
@@ -488,23 +477,12 @@ x-durable-workflow-message-streams-contract:
     field: payload_envelope
     worker_delivery: inline_avro_blob
     persistence: exact_inline_bytes_or_external_storage_reference
-  version_gate:
-    workers_below_minimum:
-      advertise_capability: forbidden
-      submit_completion_fields: forbidden
-    workers_at_or_above_minimum:
-      advertise_capability: allowed
-      submit_completion_fields: allowed
-    rejection_status: 409
-    rejection_reason: message_streams_unavailable
 x-durable-workflow-workflow-memo-update-contract:
   minimum_protocol_version: "1.14"
   worker_capability: memo_upserts
   capability_enforcement:
-    registration_below_floor: { status: 409, reason: workflow_metadata_capability_protocol_mismatch }
     completion_without_capability: { status: 409, reason: workflow_metadata_capability_not_advertised, recorded: false }
     replay_routing: requires_active_lease_owner_registration_capability
-    protocol_and_capability_checks: independent
   command:
     type: upsert_memo
     required_fields: [type, entries]
@@ -543,11 +521,9 @@ x-durable-workflow-typed-search-attributes-contract:
   minimum_protocol_version: "1.16"
   worker_capability: typed_search_attributes
   capability_enforcement:
-    registration_below_floor: { status: 409, reason: workflow_metadata_capability_protocol_mismatch }
     explicit_completion_without_capability: { status: 409, reason: workflow_metadata_capability_not_advertised, recorded: false }
     typed_history_routing: requires_active_lease_owner_registration_capability
     legacy_untyped_history_routing: capability_not_required
-    protocol_and_capability_checks: independent
   canonical_type_names: [string, keyword, keyword_list, int, float, bool, datetime]
   completion_field: commands[].attribute_types
   declaration_identity: [key, canonical_type, json_value]
@@ -563,13 +539,6 @@ x-durable-workflow-typed-search-attributes-contract:
     full_and_paginated_history: identical
     replay_identity: [sequence, attributes, attribute_types]
     legacy_missing_metadata: unknown_type_identity_compare_value_only
-  version_gate:
-    workers_below_minimum:
-      submit_attribute_types: forbidden
-    workers_at_or_above_minimum:
-      submit_attribute_types: allowed
-    rejection_status: 409
-    rejection_reason: typed_search_attributes_unavailable
 x-durable-workflow-portable-worker-affinity-contract:
   minimum_protocol_version: "1.18"
   worker_capabilities: [local_activities, worker_sessions, sticky_execution]
@@ -580,9 +549,8 @@ x-durable-workflow-portable-worker-affinity-contract:
     omitted_unsupported_floor_defaults_to_capability_minimum_in_registered_manifest: true
   local_activities:
     command_type: record_local_activity
-    attempt_reports_required_from_protocol_version: "1.19"
-    retained_nested_object_unknown_fields: ignore
-    strict_nested_object_shape_from_protocol_version: "1.19"
+    attempt_reports: required
+    nested_object_unknown_fields: refused
     attempt_sequence: contiguous_one_based
     maximum_attempts: 100
     maximum_heartbeats_per_attempt: 1000
@@ -645,29 +613,6 @@ paths:
         "409": { $ref: "#/components/responses/WorkerRegistrationFailure" }
         "422": { $ref: "#/components/responses/WorkerError" }
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/registrations/{workerId}:
-    delete:
-      operationId: deregisterWorker
-      summary: Gracefully deregister a worker
-      description: >
-        Removes the named worker registration in the resolved namespace and
-        recovers its outstanding workflow-task leases for replacement workers.
-        This worker-plane lifecycle operation requires the worker role; it is
-        distinct from the administrator-only worker-management endpoint.
-      tags: [worker-lifecycle]
-      x-durable-workflow-required-role: worker
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/WorkerIdPath"
-      responses:
-        "200": { $ref: "#/components/responses/WorkerDeregistrationEnvelope" }
-        "400": { $ref: "#/components/responses/WorkerError" }
-        "401": { $ref: "#/components/responses/WorkerError" }
-        "403": { $ref: "#/components/responses/WorkerError" }
-        "404": { $ref: "#/components/responses/WorkerError" }
-        "409": { $ref: "#/components/responses/WorkerError" }
         "4XX": { $ref: "#/components/responses/WorkerError" }
         "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/heartbeat:
@@ -1864,150 +1809,6 @@ paths:
         "422": { $ref: "#/components/responses/WorkerError" }
         "4XX": { $ref: "#/components/responses/WorkerError" }
         "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/workflow-tasks/offers:
-    post:
-      operationId: offerWorkflowTask
-      tags: [workflow-tasks]
-      summary: Offer a workflow task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - { $ref: "#/components/schemas/WorkflowTaskPollResponse" }
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/activity-tasks/offers:
-    post:
-      operationId: offerActivityTask
-      tags: [activity-tasks]
-      summary: Offer a activity task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - oneOf:
-                      - $ref: "#/components/schemas/ActivityTaskClaim"
-                      - $ref: "#/components/schemas/EmptyPoll"
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/query-tasks/offers:
-    post:
-      operationId: offerQueryTask
-      tags: [query-tasks]
-      summary: Offer a query task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - { $ref: "#/components/schemas/QueryTaskPollResult" }
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
-  /worker/update-validation-tasks/offers:
-    post:
-      operationId: offerUpdateValidationTask
-      tags: [update-validation-tasks]
-      summary: Offer a update validation task without leasing it, or accept a selected offer.
-      description: >-
-        Requires the task_delivery server capability, protocol 1.20, the
-        X-Durable-Workflow-Task-Delivery header and the current
-        registration_token. An offer observes a task without leasing or
-        reserving it; only the accepted answer to a repeat with
-        task_offer_token and timeout_seconds 0 authorizes execution. See
-        docs/contracts/task-delivery-offers.md.
-      x-durable-workflow-server-capability: task_delivery
-      parameters:
-        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
-        - $ref: "#/components/parameters/TaskDeliveryHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/TaskOfferPollRequest" }
-      responses:
-        "200":
-          description: An ordinary poll answer, or an offered task.
-          content:
-            application/json:
-              schema:
-                anyOf:
-                  - oneOf:
-                      - $ref: "#/components/schemas/UpdateValidationTaskClaim"
-                      - $ref: "#/components/schemas/EmptyPoll"
-                  - $ref: "#/components/schemas/TaskOfferAnswer"
-        "409": { $ref: "#/components/responses/TaskOfferConflict" }
-        "429": { $ref: "#/components/responses/WorkerPollBackpressure" }
-        "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
-        "4XX": { $ref: "#/components/responses/WorkerError" }
-        "5XX": { $ref: "#/components/responses/WorkerError" }
 components:
   securitySchemes:
     durableWorkerAuth:
@@ -2015,19 +1816,13 @@ components:
       in: header
       name: Authorization
   parameters:
-    TaskDeliveryHeader:
-      name: X-Durable-Workflow-Task-Delivery
-      in: header
-      required: true
-      schema: { type: string, const: offer-accept.v1 }
     WorkerProtocolVersionHeader:
       name: X-Durable-Workflow-Protocol-Version
       in: header
       required: true
       description: >
-        Worker-selected protocol version. The default server advertises 1.20
-        and accepts same-major versions whose minor is no newer than 20.
-        Missing, malformed, different-major, and ahead-of-server values fail closed.
+        The worker's protocol version, which is 1.20. A missing, malformed or
+        other value is refused.
       schema: { $ref: "#/components/schemas/AcceptedWorkerProtocolRequestVersion" }
     ServerCapabilitiesDigestHeader:
       name: X-Durable-Workflow-Server-Capabilities-Digest
@@ -2122,9 +1917,6 @@ components:
         storage admission returns storage_pressure or storage_admission_unavailable
         before admitting a request or a new poll claim. Retain the poll ID on
         retry: refusal of this attempt does not describe an earlier outcome.
-        Identity-normalization cutover likewise returns an explicit retryable
-        workflow_poll_normalization_pending response before a new claim. It
-        does not settle a predecessor request's outcome; retain the original ID.
       headers:
         X-Durable-Workflow-Protocol-Version:
           schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
@@ -2136,7 +1928,6 @@ components:
             anyOf:
               - $ref: "#/components/schemas/WorkerBackendUnavailable"
               - $ref: "#/components/schemas/WorkerStorageAdmissionRefusal"
-              - $ref: "#/components/schemas/WorkflowPollNormalizationPending"
               - $ref: "#/components/schemas/WorkerError"
     WorkerPollBackpressure:
       description: The node has no capacity for another held long poll; retry after the advertised delay.
@@ -2230,21 +2021,6 @@ components:
             anyOf:
               - $ref: "#/components/schemas/UpdateValidationTaskCompletionFailure"
               - $ref: "#/components/schemas/WorkerLeaseCredentialMismatch"
-    TaskOfferConflict:
-      description: >-
-        A definitive offer refusal carries exactly task, poll_status and
-        reason, without the worker envelope; the protocol version stays in the
-        header. Any other 409 is an ordinary poll refusal in the worker
-        envelope and does not establish that no claim committed.
-      headers:
-        X-Durable-Workflow-Protocol-Version:
-          schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
-      content:
-        application/json:
-          schema:
-            anyOf:
-              - $ref: "#/components/schemas/TaskOfferRefusal"
-              - $ref: "#/components/schemas/WorkerError"
     ActivityTaskPollConflict:
       description: A draining worker's poll, or another poll refusal in the worker error envelope.
       headers:
@@ -2267,25 +2043,11 @@ components:
             allOf:
               - $ref: "#/components/schemas/WorkerEnvelope"
               - $ref: "./worker-sessions-runtime.schema.json#/$defs/workerSessionOperationResult"
-    WorkerDeregistrationEnvelope:
-      description: Graceful worker-deregistration result in the WorkerProtocol success envelope.
-      headers:
-        X-Durable-Workflow-Protocol-Version:
-          schema: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
-      content:
-        application/json:
-          schema:
-            allOf:
-              - $ref: "#/components/schemas/WorkerEnvelope"
-              - $ref: "#/components/schemas/WorkerDeregistrationResult"
   schemas:
     AcceptedWorkerProtocolRequestVersion:
       type: string
-      enum: ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20"]
-      description: >
-        Request versions accepted by a server using the default advertised
-        version 1.20. If deployment configuration changes the advertised
-        version to 1.N, the accepted set is 1.0 through 1.N.
+      enum: ["1.20"]
+      description: The request version that the server accepts on every worker route.
     NegotiatedWorkerRegistrationProtocolVersion:
       type: string
       enum: ["1.20", "1.21", "1.24"]
@@ -2436,27 +2198,20 @@ components:
       allOf:
         - $ref: "#/components/schemas/WorkerError"
         - type: object
-          required: [reason, capability, minimum_protocol_version]
+          required: [reason, capability, minimum_protocol_version, task_id, workflow_task_attempt, outcome, recorded, command_type]
           properties:
             reason:
               type: string
-              enum: [workflow_metadata_capability_protocol_mismatch, workflow_metadata_capability_not_advertised]
+              const: workflow_metadata_capability_not_advertised
             capability:
               type: string
               enum: [memo_upserts, typed_search_attributes]
             minimum_protocol_version: { type: string, enum: ["1.14", "1.16"] }
-          oneOf:
-            - required: [registered, requested_version]
-              properties:
-                registered: { type: boolean, const: false }
-                requested_version: { type: string }
-            - required: [task_id, workflow_task_attempt, outcome, recorded, command_type]
-              properties:
-                task_id: { type: string, minLength: 1 }
-                workflow_task_attempt: { type: integer, minimum: 1 }
-                outcome: { type: string, const: rejected }
-                recorded: { type: boolean, const: false }
-                command_type: { type: string, enum: [upsert_memo, upsert_search_attributes] }
+            task_id: { type: string, minLength: 1 }
+            workflow_task_attempt: { type: integer, minimum: 1 }
+            outcome: { type: string, const: rejected }
+            recorded: { type: boolean, const: false }
+            command_type: { type: string, enum: [upsert_memo, upsert_search_attributes] }
     WorkerSdkTooOldFailure:
       description: >-
         The worker's SDK doesn't prove who holds a task's lease, so the Server
@@ -2481,8 +2236,6 @@ components:
               type: string
               enum:
                 - worker_capability_manifest_mismatch
-                - worker_capability_protocol_floor_mismatch
-                - portable_worker_affinity_protocol_floor_unavailable
                 - worker_capability_not_supported
                 - sticky_cache_identity_mismatch
             capability:
@@ -2565,8 +2318,8 @@ components:
             supported: { const: true }
             version: { const: 1 }
             field: { const: registration_token }
-            required_for_every_worker: { type: boolean }
-          description: The server verifies the lease owner's current registration token on lease requests. A worker may then declare the lease_registration_token capability and must send registration_token (LeaseRegistrationToken) on every lease request. required_for_every_worker is true by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down.
+            required_for_every_worker: { const: true }
+          description: The server verifies the lease owner's current registration token on lease requests. Every worker sends registration_token (LeaseRegistrationToken) on every lease request.
         timeout_cleanup:
           type: object
           required: [supported, version]
@@ -2657,7 +2410,7 @@ components:
             The authenticated Native instance can send every payload of a
             workflow-task response as an Avro JSON envelope (codec avro-json)
             to a worker that registers this flag and presents its
-            registration_token on the request. This covers polls, offers,
+            registration_token on the request. This covers polls,
             history pages, carried workflow polls, continuation history and
             tails, and query and update-validation tasks. Each response
             converts whole or falls back to binary whole; read codec on every
@@ -2704,7 +2457,7 @@ components:
             version: { type: integer, const: 2 }
         query_task_authority:
           type: boolean
-          description: Original query timing and atomic outcome fences with non-renewing protocol-1.20 query status. A 1.19 status request is explicitly unavailable.
+          description: Original query timing and atomic outcome fences and a query status that renews nothing.
         worker_deregistration_fencing:
           type: object
           required: [schema, supported, endpoint, receipt_retention_seconds]
@@ -3052,23 +2805,11 @@ components:
           uniqueItems: true
           items: { type: string }
           description: >-
-            Worker capability names. A workflow task that delivers an accepted
-            update (workflow_update_id set) is leased only to a registration
-            that lists workflow_updates and declares the update name under
-            workflow_command_contracts[workflow_type].updates, as PHP's
-            WorkflowUpdateDeliveryEligibility required. Without it the update
-            stays accepted and its task waits for an eligible worker.
-          x-durable-workflow-version-gated-values:
-            memo_upserts: "1.14"
-            message_streams: "1.15"
-            typed_search_attributes: "1.16"
-            local_activities: "1.18"
-            worker_sessions: "1.18"
-            sticky_execution: "1.18"
-            cooperative_cancellation: "1.20"
-            prepared_local_activities: "1.20"
-            prepared_local_activity_groups: "1.20"
-            prepared_local_activity_cancellation_policies: "1.20"
+            Worker capability names. A task applies an accepted update only if
+            the registration that claims it lists workflow_updates and declares
+            the update name under
+            workflow_command_contracts[workflow_type].updates. Without it the
+            update stays accepted and waits for an eligible worker.
         capability_manifest:
           $ref: "#/components/schemas/WorkerRegistrationCapabilityManifest"
     WorkerWorkflowCommandDeclaration:
@@ -3554,8 +3295,7 @@ components:
         workflow_wait_kind to workflow_sequence, tell the worker what woke the
         task.
         A leased task carries every resume context field, null when it does
-        not apply, as PHP's workflowTaskResumeContext did; a worker should
-        still treat a missing field as null. Native adds timer_kind when it
+        not apply; a worker should still treat a missing field as null. Native adds timer_kind when it
         applies.
       properties:
         observability_context:
@@ -3596,9 +3336,7 @@ components:
           enum: [cold_replay, sticky_hit_expected, forced_cold_replay, null]
           description: >-
             Authoritative mode for the current lease. A warm hint requires a valid
-            local prefix. PHP SDKs before 2.2.0 receive null to preserve full replay
-            because their sticky fallback rejects a valid StartAccepted prefix.
-            History, pagination, affinity routing and lease identity are unchanged.
+            local prefix. History, pagination, affinity routing and lease identity are unchanged.
           x-durable-workflow-minimum-protocol-version: "1.18"
         history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
         workflow_wait_kind:
@@ -4494,23 +4232,6 @@ components:
             revision 70: null means it proved no start, so the run's workflow
             tasks omit the object too. An absent key means a Server that never
             sends it on this task kind, and a worker must not assume either.
-    WorkflowPollNormalizationPending:
-      type: object
-      description: Temporary cutover refusal for this attempt only. Retained predecessor answers remain authoritative; retry with the original poll identity.
-      additionalProperties: false
-      required: [task, poll_status, reason, message, retryable, retry_after_seconds, poll_request_id, retry_same_poll_request_id, claim_admitted, protocol_version, server_capabilities]
-      properties:
-        task: { type: "null" }
-        poll_status: { type: string, const: workflow_poll_normalization_pending }
-        reason: { type: string, const: workflow_poll_normalization_pending }
-        message: { type: string, const: workflow_poll_normalization_pending }
-        retryable: { type: boolean, const: true }
-        retry_after_seconds: { type: integer, const: 1 }
-        poll_request_id: { $ref: "#/components/schemas/CarriedWorkflowPollRequest/properties/poll_request_id" }
-        retry_same_poll_request_id: { type: boolean, const: true }
-        claim_admitted: { type: boolean, const: false }
-        protocol_version: { $ref: "#/components/schemas/AdvertisedWorkerProtocolVersion" }
-        server_capabilities: { $ref: "#/components/schemas/CarriedPollAnswerEnvelope/properties/server_capabilities" }
     PollRequestTaskKindsConflict:
       allOf:
         - $ref: "#/components/schemas/WorkerError"
@@ -4573,67 +4294,6 @@ components:
             required: [reason]
             properties:
               reason: { const: worker_draining }
-    TaskOfferPollRequest:
-      type: object
-      additionalProperties: true
-      required: [worker_id, task_queue, poll_request_id, registration_token]
-      description: The ordinary poll request for the route's task kind, plus the offer members.
-      properties:
-        worker_id: { type: string, minLength: 1 }
-        task_queue: { type: string, minLength: 1 }
-        poll_request_id:
-          type: string
-          minLength: 1
-          maxLength: 255
-          description: The logical poll's identity, kept for every offer and acceptance of that poll.
-        registration_token:
-          type: string
-          pattern: "^[a-f0-9]{32}$"
-        task_offer_token:
-          type: string
-          minLength: 1
-          maxLength: 8192
-          description: The selected offer's opaque token, sent to accept it with timeout_seconds 0.
-        timeout_seconds: { type: [integer, "null"], minimum: 0, maximum: 60 }
-        task_kinds:
-          type: [array, "null"]
-          minItems: 1
-          maxItems: 2
-          uniqueItems: true
-          items: { type: string, enum: [workflow, update_validation] }
-          description: Only the workflow route offers more than its own kind.
-    TaskOfferAnswer:
-      allOf:
-        - $ref: "#/components/schemas/WorkerEnvelope"
-        - type: object
-          required: [task, poll_status, task_offer]
-          properties:
-            task: { type: "null" }
-            poll_status: { type: string, const: offered }
-            task_offer:
-              type: object
-              additionalProperties: false
-              required: [schema, task_id, task_kind, token, expires_at_ms]
-              properties:
-                schema: { type: string, const: durable-workflow.task-delivery.v1 }
-                task_id: { type: string, minLength: 1 }
-                task_kind: { type: string, enum: [workflow, activity, query, update_validation] }
-                token: { type: string, minLength: 1, maxLength: 8192 }
-                expires_at_ms: { type: integer, minimum: 1 }
-    TaskOfferRefusal:
-      type: object
-      additionalProperties: false
-      required: [task, poll_status, reason]
-      properties:
-        task: { type: "null" }
-        poll_status: { type: string }
-        reason: { type: string }
-      oneOf:
-        - properties: { poll_status: { const: task_offer_expired }, reason: { const: task_offer_expired } }
-        - properties: { poll_status: { const: task_offer_unclaimable }, reason: { const: task_offer_unclaimable } }
-        - properties: { poll_status: { const: task_offer_lease_ended }, reason: { const: task_offer_lease_ended } }
-        - properties: { poll_status: { const: task_offer_conflict }, reason: { const: task_offer_conflict } }
-        - properties: { poll_status: { const: stale_worker_registration }, reason: { const: worker_registration_lost_authority } }
     WorkerLeaseCredentialMismatch:
       description: A lease request without the lease owner's current registration_token, refused before any change.
       allOf:
@@ -5027,7 +4687,7 @@ components:
       pattern: "^[a-f0-9]{32}$"
       minLength: 32
       maxLength: 32
-      description: The registration_token the lease owner's current registration returned. Every worker sends it on every lease request by default; DW_WORKER_LEASE_CREDENTIAL=declared is an explicit compatibility opt-down that requires it only from workers declaring lease_registration_token. A missing or stale required token is refused with 409 lease_credential_mismatch and changes nothing. Registering again rotates it. The lease owner and attempt number are visible to other workers and do not prove the request comes from the lease holder.
+      description: The registration_token the lease owner's current registration returned. Every worker sends it on every lease request. A missing or stale token is refused with 409 lease_credential_mismatch and changes nothing. Registering again rotates it. The lease owner and attempt number are visible to other workers and do not prove the request comes from the lease holder.
     WorkflowTaskCompleteRequest:
       type: object
       additionalProperties: true
@@ -5425,10 +5085,10 @@ components:
       type: object
       required: [query_task_id, query_task_attempt, lease_owner, lease_expires_at, query_admitted_at, query_deadline_at, server_time]
       description: >
-        Original admission/deadline timestamps are additive for protocols 1.19
-        and 1.20. Queueing, configuration drift, cached delivery and redelivery
-        cannot reset them. Lease expiry is capped at the original deadline.
-        At now greater than or equal to either bound, no new outcome is accepted.
+        The original admission and deadline are fixed. Queueing, configuration
+        drift, cached delivery and redelivery cannot reset them. Lease expiry is
+        capped at the original deadline. At now greater than or equal to either
+        bound, no new outcome is accepted.
         A zero result duration is immediately expired. Server time is a fresh
         observation, not a new budget or proof of future claim ownership.
       properties:

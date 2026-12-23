@@ -458,6 +458,59 @@ async fn a_worker_that_knows_the_request_can_take_every_step_before_the_delivery
     database.remove().await;
 }
 
+// The same with a new group inside a shielded scope: the shield holds the
+// cancellation back until the group has ended.
+#[tokio::test]
+async fn a_shielded_scope_can_start_a_group_before_the_delivery() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    for opened_before in [false, true] {
+        for select in [false, true] {
+            let workflow = format!("shielded-group-{opened_before}-{select}");
+            let run = start(&app, &workflow).await["run_id"].clone();
+            let mut next = 1;
+            let mut scope = String::new();
+            let scoped = |mut command: Value, scope: &str| {
+                command["cancellation_scope_id"] = json!(scope);
+                command
+            };
+            if opened_before {
+                let task = claim(&app, &run).await;
+                scope = opens(&app, &task, 1, "root", true).await;
+                completes(&app, &task, json!([scoped(clean(), &scope)])).await;
+                next = 3;
+            }
+            let request_id = cancel(&app, &database, &workflow).await;
+            if opened_before {
+                finish_clean(&app).await;
+            }
+            let task = claim(&app, &run).await;
+            assert_eq!(task["cancellation_request"]["request_id"], request_id, "{workflow}: {task}");
+            if !opened_before {
+                scope = opens(&app, &task, 1, "root", true).await;
+                next = 2;
+            }
+            let second = if select { json!({"type":"start_timer","delay_seconds":3600}) } else { clean() };
+            let group = json!([scoped(in_group_at(next, clean(), 0, select), &scope), scoped(in_group_at(next, second, 1, select), &scope)]);
+            completes(&app, &task, group).await;
+            finish_clean(&app).await;
+            if !select {
+                finish_clean(&app).await;
+            }
+            let task = claim(&app, &run).await;
+            let history = run_history(&app, &json!(workflow), &run).await;
+            assert!(payloads(&history, "CancellationScopeRequested").is_empty(), "{workflow}: {history}");
+            assert!(payloads(&history, "ActivityCancelled").is_empty(), "{workflow}: {history}");
+            delivers(&app, &task, &request_id, next + 2).await;
+            closes_cancelled(&app, &task).await;
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 // Server #2078: the same inside a scope. The run's request reaches the open
 // scope at once, so the next delivery is taken inside it.
 #[tokio::test]

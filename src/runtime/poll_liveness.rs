@@ -174,7 +174,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("runtime.sqlite");
         let runtime = Runtime::open(path.to_str().unwrap(), "test-token".into()).await.unwrap();
-        let registered = runtime.register_unversioned(json!({"worker_id":"held","task_queue":"held","runtime":"php",
+        let registered = runtime.register(json!({"worker_id":"held","task_queue":"held","runtime":"php",
             "supported_workflow_types":["echo"],"supported_activity_types":[]})).await.unwrap();
         let body = json!({"worker_id":"held","task_queue":"held","registration_token":registered["registration_token"]});
         let Storage::Sqlite(store) = runtime.storage_for_tests() else { panic!("a SQLite runtime") };

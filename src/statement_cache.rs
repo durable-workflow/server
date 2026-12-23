@@ -86,8 +86,6 @@ mod tests {
         assert_eq!(capacity(None, None), Ok(DEFAULT));
         assert_eq!(capacity(Some(""), Some("mysql://db/app?charset=utf8mb4")), Ok(DEFAULT));
         assert_eq!(MAX, 4095);
-        // The environment audit knows the name; it is not an unknown DW_ variable.
-        assert!(crate::config_audit::NATIVE_HONORED.iter().any(|setting| setting.name == ENV));
     }
 
     #[test]

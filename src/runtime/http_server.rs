@@ -36,17 +36,8 @@ pub const DEFAULT_HEADER_READ_TIMEOUT_SECONDS: u64 = 30;
 /// How long HTTP/1 request headers may take to arrive
 /// (`DW_HTTP_HEADER_READ_TIMEOUT_SECONDS`, default 30).
 pub fn header_read_timeout() -> Duration {
-    header_read_timeout_from(std::env::var("DW_HTTP_HEADER_READ_TIMEOUT_SECONDS").ok().as_deref())
-}
-
-fn header_read_timeout_from(value: Option<&str>) -> Duration {
-    value
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map_or(
-            Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECONDS),
-            Duration::from_secs,
-        )
+    Duration::from_secs(crate::settings::integer("DW_HTTP_HEADER_READ_TIMEOUT_SECONDS")
+        .map_or(DEFAULT_HEADER_READ_TIMEOUT_SECONDS, i64::unsigned_abs))
 }
 
 fn is_connection_error(error: &std::io::Error) -> bool {
@@ -120,16 +111,6 @@ mod tests {
     use axum::routing::get;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
-
-    #[test]
-    fn header_read_timeout_defaults_to_30_seconds_and_ignores_zero_or_invalid() {
-        assert_eq!(header_read_timeout_from(None), Duration::from_secs(30));
-        assert_eq!(header_read_timeout_from(Some("")), Duration::from_secs(30));
-        assert_eq!(header_read_timeout_from(Some("0")), Duration::from_secs(30));
-        assert_eq!(header_read_timeout_from(Some("-5")), Duration::from_secs(30));
-        assert_eq!(header_read_timeout_from(Some("fast")), Duration::from_secs(30));
-        assert_eq!(header_read_timeout_from(Some(" 15 ")), Duration::from_secs(15));
-    }
 
     #[tokio::test]
     async fn stalled_http_headers_are_closed_when_header_read_timeout_elapses() {

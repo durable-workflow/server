@@ -14,7 +14,7 @@ store_methods! {
         let worker = "snapshot-worker";
         self.register(json!({"worker_id":worker,"task_queue":"snapshot","runtime":"php",
             "supported_workflow_types":["snapshot"],"supported_activity_types":[],"process_metrics":{"memory_bytes":1}}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let input = crate::codec::ValueCodec::new().unwrap().encode(&crate::codec::Value::Array(vec![])).unwrap();
         let started = self.start(json!({"workflow_id":"snapshot","workflow_type":"snapshot","task_queue":"snapshot",
             "input":{"codec":"avro","blob":input}}), BTreeMap::new(), None, None).await.unwrap();

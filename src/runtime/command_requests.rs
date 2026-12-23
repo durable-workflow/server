@@ -23,7 +23,7 @@ const SIGNAL_RULES: &Rules = &[
 /// `ControlPlaneRequestContract::UPDATE_WAIT_TIMEOUT_SECONDS_MAX`: the
 /// longest completion wait an update caller may ask for (Server #775). A
 /// longer request is refused before the update is admitted.
-pub(super) const UPDATE_WAIT_TIMEOUT_SECONDS_MAX: i64 = crate::config_audit::UPDATE_WAIT_TIMEOUT_SECONDS_MAX;
+pub(super) const UPDATE_WAIT_TIMEOUT_SECONDS_MAX: i64 = 60;
 
 const UPDATE_RULES: &Rules = &[
     ("input", &[Nullable, ListOrObject]),
