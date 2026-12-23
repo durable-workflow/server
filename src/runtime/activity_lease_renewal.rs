@@ -3,7 +3,7 @@
 //! `ActivityLeaseRenewal`). Renewal keeps a live attempt's lease for its
 //! original owner. It never records progress, moves a business deadline or
 //! adds history, and an expired lease cannot be revived.
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
@@ -14,7 +14,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 /// Published PHP's validation rules for the request, in their order.
-const RULES: &laravel_rules::Rules = &[
+const RULES: &validation::Rules = &[
     ("activity_attempt_id", &[Rule::Required, Rule::String]),
     ("lease_owner", &[Rule::Required, Rule::String]),
 ];
@@ -52,8 +52,8 @@ pub(super) struct Rows<R> {
 
 store_methods! {
     pub(crate) async fn renew_activity_lease(&self, task_id: &str, body: Value) -> Result<Value> {
-        let body = laravel_rules::normalize(&body);
-        if let Err(RuntimeError::Protocol { status, response }) = laravel_rules::validate(&body, RULES) {
+        let body = validation::request_fields(body.clone());
+        if let Err(RuntimeError::Protocol { status, response }) = validation::validate(&body, RULES) {
             return Err(worker(status, response));
         }
         let attempt_id = body["activity_attempt_id"].as_str().unwrap_or_default();

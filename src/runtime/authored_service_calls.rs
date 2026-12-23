@@ -144,11 +144,7 @@ fn trimmed(command: &Value, name: &str) -> Option<String> {
 
 /// A non-negative whole number, as a JSON integer or a string of digits.
 fn whole(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => number.as_i64().filter(|seconds| *seconds >= 0),
-        Value::String(text) if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
-        _ => None,
-    }
+    value.as_i64().filter(|seconds| *seconds >= 0)
 }
 
 /// `WorkflowCommandNormalizer`'s `start_service_operation` rules, then the
@@ -191,7 +187,7 @@ pub(crate) fn validate(index: usize, command: &Value) -> Result<()> {
     }
     for name in OBJECTS {
         let value = &command[*name];
-        if !value.is_null() && !value.is_object() && !value.is_array() {
+        if !value.is_null() && !object(value.clone()).is_object() {
             errors.push((field(index, name), vec![format!("Workflow task command field [{name}] must be an object when provided.")]));
         }
     }
@@ -201,7 +197,7 @@ pub(crate) fn validate(index: usize, command: &Value) -> Result<()> {
                 vec![format!("Workflow task command field [{name}] is not accepted: the Server assigns caller authority from the authenticated worker.")]));
         }
     }
-    if let Some(error) = crate::runtime::laravel_validation::failure_messages(errors) {
+    if let Some(error) = crate::runtime::validation::failure(errors) {
         return Err(error);
     }
     if command["request_payload"].get("external_storage").is_some() {
@@ -332,8 +328,8 @@ fn terminal_payload(call: &Call, admission: &Value) -> Value {
         fields.remove("task");
         fields.remove("command");
     }
-    let failure = array_value(&call.outcome_metadata);
-    let failure_field = |key: &str| at(&failure, key).clone();
+    let failure = &call.outcome_metadata;
+    let failure_field = |key: &str| at(failure, key).clone();
     let mut surface = at(admission, "service_call").as_object().cloned().unwrap_or_default();
     let result = result_envelope(call);
     for (key, value) in [
@@ -370,11 +366,11 @@ fn terminal_payload(call: &Call, admission: &Value) -> Value {
         let kind = if call.status == "cancelled" {
             "service_call_cancelled".to_owned()
         } else {
-            string_from(at(&failure, "caller_observed_error_type"))
-                .or_else(|| string_from(at(&failure, "service_error_type")))
+            string_from(at(failure, "caller_observed_error_type"))
+                .or_else(|| string_from(at(failure, "service_error_type")))
                 .unwrap_or_else(|| "service_operation_failed".into())
         };
-        let message = string_from(at(&failure, "typed_error_message"))
+        let message = string_from(at(failure, "typed_error_message"))
             .or_else(|| call.failure_message.clone())
             .unwrap_or_else(|| "Service operation failed.".into());
         for (key, value) in [("exception_type", json!(kind)), ("message", json!(message)),
@@ -430,18 +426,18 @@ fn close_linked(call: &mut Call, resolution: ChildResolution<'_>, closed_at: Dat
         "cancelled" => call.cancelled_at = Some(closed_at),
         _ => call.failed_at = Some(closed_at),
     }
-    let mut metadata = array_value(&call.metadata);
+    let mut metadata = call.metadata.clone();
     match resolution {
         ChildResolution::Completed(output) => {
             let envelope = crate::runtime::wire(output);
             let codec = at(&envelope, "codec").as_str().unwrap_or("avro").to_owned();
             if let Some(blob) = at(&envelope, "blob").as_str() {
                 call.output_reference = None;
-                metadata = merge_policy(&[&metadata, &json!({"nexus_result": {"codec": codec, "blob": blob}})]);
+                metadata = merged(&[&metadata, &json!({"nexus_result": {"codec": codec, "blob": blob}})]);
             } else if let Some(storage) = at(&envelope, "external_storage").as_object() {
                 let mut reference = storage.clone();
                 call.output_reference = reference.remove("uri").and_then(|uri| uri.as_str().map(str::to_owned));
-                metadata = merge_policy(&[&metadata, &json!({"nexus_result": {"codec": codec, "external_reference": reference}})]);
+                metadata = merged(&[&metadata, &json!({"nexus_result": {"codec": codec, "external_reference": reference}})]);
             }
         }
         ChildResolution::Cancelled(failure) | ChildResolution::Terminated(failure) | ChildResolution::Failed(failure) => {
@@ -453,7 +449,7 @@ fn close_linked(call: &mut Call, resolution: ChildResolution<'_>, closed_at: Dat
             call.outcome_metadata = json!({"service_error_type": kind, "caller_observed_error_type": kind, "typed_error_message": message});
         }
     }
-    call.metadata = php_document(metadata);
+    call.metadata = filled(metadata);
 }
 
 store_methods! {
@@ -483,7 +479,7 @@ store_methods! {
         let caller_namespace = DB::optional_string(run, "namespace")?.unwrap_or_else(|| "default".into()).to_lowercase();
         // `authorizeServiceOperationCommands`.
         if trimmed(command, "caller_namespace").is_some_and(|namespace| namespace.to_lowercase() != caller_namespace) {
-            return Err(crate::runtime::laravel_validation::failure_messages(vec![(field(index, "caller_namespace"),
+            return Err(crate::runtime::validation::failure(vec![(field(index, "caller_namespace"),
                 vec!["The caller namespace must match the leased workflow namespace.".to_owned()])]).expect("one message"));
         }
         let target_namespace = trimmed(command, "namespace").map_or_else(|| caller_namespace.clone(), |namespace| namespace.to_lowercase());
@@ -600,7 +596,7 @@ store_methods! {
             Self::reconcile_service_call(tx, &mut prior).await?;
             return Self::record_admission(tx, &authored, &prior, true, Value::Null, task, start_turn).await;
         }
-        if let Some(message) = deadline_policy_error(&array_or_null(operation.document("deadline_policy"))) {
+        if let Some(message) = deadline_policy_error(operation.document("deadline_policy")) {
             return Err(invalid("deadline_policy", message));
         }
         let activity = super::activities::runs(kind, &operation);
@@ -668,7 +664,7 @@ store_methods! {
                 let target_instance = trimmed(command, "target_workflow_instance_id");
                 let business_key = trimmed(command, "business_key");
                 let duplicate_start_policy = trimmed(command, "duplicate_start_policy");
-                let document = |name: &str| Some(&command[name]).filter(|value| value.is_object() || value.is_array());
+                let document = |name: &str| Some(&command[name]).filter(|value| value.is_object());
                 let input = super::handlers::HandlerInput { blob: carried_blob.or(authored.blob.as_deref()),
                     target_instance: target_instance.as_deref(),
                     business_key: business_key.as_deref(), queue: execution.queue.as_deref(),
@@ -760,7 +756,7 @@ store_methods! {
             principal_method: Some(caller.method.clone()),
             principal_roles: if caller.roles.is_empty() { Value::Null } else { json!(caller.roles) },
             principal_tenant: caller.tenant.clone(),
-            principal_claims: if values(&caller.claims).is_empty() { Value::Null } else { caller.claims.clone() },
+            principal_claims: filled(caller.claims.clone()),
             failure_message: Some(message),
             input_reference: trimmed(authored.command, "request_payload_reference"),
             failed_at: Some(now),
@@ -914,14 +910,16 @@ mod tests {
             }
         };
         assert_eq!(refused(json!({"wait_for": "Forever"})).1, ["commands.3.wait_for"]);
-        assert!(validate(0, &{ let mut c = command.clone(); c["wait_for"] = json!("ACCEPTED"); c["wait_timeout_seconds"] = json!("60"); c }).is_ok());
-        assert_eq!(refused(json!({"wait_timeout_seconds": 61})).1, ["commands.3.wait_timeout_seconds"]);
+        assert!(validate(0, &{ let mut c = command.clone(); c["wait_for"] = json!("ACCEPTED"); c["wait_timeout_seconds"] = json!(60); c }).is_ok());
+        for seconds in [json!(61), json!("60"), json!(1.5)] {
+            assert_eq!(refused(json!({"wait_timeout_seconds": seconds})).1, ["commands.3.wait_timeout_seconds"]);
+        }
         assert_eq!(refused(json!({"operation_name": " ", "labels": "x"})).1, ["commands.3.operation_name", "commands.3.labels"]);
         assert_eq!(refused(json!({"request_payload": null})).1, ["commands.3.request_payload"]);
         assert_eq!(refused(json!({"principal_roles": ["admin"]})).1, ["commands.3.principal_roles"]);
         // Server #1746: every engine option runs, and a request stored by
         // reference fails the call as a typed failure at admission.
-        for options in [json!({"memo": {"a": 1}}), json!({"labels": ["a"], "search_attributes": {"region": "eu"}}),
+        for options in [json!({"memo": {"a": 1}}), json!({"labels": {"team": "a"}, "search_attributes": {"region": "eu"}}),
             json!({"service_call_id": "01JCALL", "target_workflow_run_id": "01JRUN", "duplicate_start_policy": "return_existing_active",
                 "request_payload_reference": "s3://request"}),
             json!({"request_payload": {"codec": "avro", "external_payload": {}}})]

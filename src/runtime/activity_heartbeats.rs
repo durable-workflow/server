@@ -222,10 +222,7 @@ where
             if let Some(value) = body.get(field).filter(|value| !value.is_null()) {
                 let valid = match field {
                     "message" | "unit" => value.is_string(),
-                    "current" | "total" => value
-                        .as_f64()
-                        .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
-                        .is_some_and(f64::is_finite),
+                    "current" | "total" => value.is_number(),
                     _ => value.is_object() || value.is_array(),
                 };
                 // Avro JSON details are admitted only through the

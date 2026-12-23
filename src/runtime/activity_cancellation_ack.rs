@@ -6,7 +6,7 @@
 //! the stop's evidence; it never changes the attempt, its lease or the
 //! cleanup deadline, and a repeat returns the original event.
 use super::activity_lease_renewal::{micros, worker};
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 /// Published PHP's validation rules for the request, in their order.
-const RULES: &laravel_rules::Rules = &[
+const RULES: &validation::Rules = &[
     ("activity_attempt_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("request_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
@@ -37,8 +37,8 @@ store_methods! {
                 "reason":"activity_cancellation_acknowledgement_not_supported","minimum_protocol_version":"1.20",
                 "unavailable":["worker_protocol"]})));
         }
-        let body = laravel_rules::normalize(&body);
-        if let Err(RuntimeError::Protocol { status, response }) = laravel_rules::validate(&body, RULES) {
+        let body = validation::request_fields(body.clone());
+        if let Err(RuntimeError::Protocol { status, response }) = validation::validate(&body, RULES) {
             return Err(worker(status, response));
         }
         let attempt_id = body["activity_attempt_id"].as_str().unwrap_or_default();

@@ -11,7 +11,7 @@
 //! with its reason, so a prune never strands or loses data PHP would have
 //! handled. Inbound message streams are released as PHP's
 //! `MessageStreamRetentionCleanup` releases them.
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{self, Rule, Rules};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 use std::{
@@ -204,56 +204,37 @@ impl Policy {
     }
 }
 
-/// `min(100, limit ?? 100)` after Laravel's `nullable|integer|min:1`.
 pub(super) fn limit(value: Option<i64>) -> i64 {
     value.unwrap_or(MAX_LIMIT).min(MAX_LIMIT)
 }
 
-fn defaults(_: &str, _: Rule) -> Option<&'static str> {
-    None
-}
-
-fn checked(errors: Vec<(String, Vec<String>)>) -> super::Result<()> {
-    match failure_messages(errors) {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-/// The `limit` rule of the status endpoints: `nullable|integer|min:1`.
+/// The `limit` of the status endpoints.
 pub(super) fn status_limit(value: Option<&str>) -> super::Result<i64> {
-    let value = super::laravel_validation::normalized(value.map(|text| json!(text)).as_ref()).unwrap_or(Value::Null);
-    let body = json!({"limit": value});
-    checked(rule_errors(&body, &[("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1)])], defaults))?;
-    Ok(limit(super::laravel_validation::integer(&body["limit"])))
+    const RULES: &Rules = &[("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1)])];
+    let query = validation::query_fields(value.map(|text| ("limit", text)), RULES);
+    validation::validate(&query, RULES)?;
+    Ok(limit(query["limit"].as_i64()))
 }
 
-/// The rules of PHP's retention and activity timeout passes: the limit and
-/// up to 100 trimmed ids in `field`.
-pub(super) fn pass_request(body: &Value, field: &'static str) -> super::Result<(i64, Vec<String>)> {
-    let body = &super::laravel_validation::request_fields(body.clone());
-    let rules: &[(&str, &[Rule])] = &[
-        ("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-        (field, &[Rule::Nullable, Rule::Array, Rule::Max(MAX_LIMIT)]),
-    ];
-    let mut errors = rule_errors(body, rules, defaults);
-    // Laravel names each item by its key, which is the index of a list.
-    let items: Vec<(String, Value)> = match &body[field] {
-        Value::Array(items) => items.iter().enumerate().map(|(index, item)| (index.to_string(), item.clone())).collect(),
-        Value::Object(fields) => fields.iter().map(|(key, item)| (key.clone(), item.clone())).collect(),
-        _ => Vec::new(),
-    };
-    let item_rules: &[Rule] = &[Rule::String, Rule::Min(1), Rule::Max(128)];
-    for (key, item) in &items {
-        let name = format!("{field}.{key}");
-        let mut value = Map::new();
-        value.insert(name.clone(), item.clone());
-        let nested = rule_errors(&Value::Object(value), &[(name.as_str(), item_rules)], defaults);
-        errors.extend(nested);
-    }
-    checked(errors)?;
-    let ids = items.iter().filter_map(|(_, id)| id.as_str()).map(|id| id.trim().to_owned()).collect();
-    Ok((limit(super::laravel_validation::integer(&body["limit"])), ids))
+pub(super) const RUN_IDS: &Rules = &[
+    ("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
+    ("run_ids", &[Rule::Nullable, Rule::List, Rule::Max(MAX_LIMIT)]),
+    ("run_ids.*", &[Rule::String, Rule::Min(1), Rule::Max(128)]),
+];
+
+pub(super) const EXECUTION_IDS: &Rules = &[
+    ("limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
+    ("execution_ids", &[Rule::Nullable, Rule::List, Rule::Max(MAX_LIMIT)]),
+    ("execution_ids.*", &[Rule::String, Rule::Min(1), Rule::Max(128)]),
+];
+
+/// The request of a retention or activity timeout pass: the limit, and the
+/// ids in `field` that `rules` allow.
+pub(super) fn pass_request(body: &Value, field: &str, rules: &Rules) -> super::Result<(i64, Vec<String>)> {
+    let body = validation::request_fields(body.clone());
+    validation::validate(&body, rules)?;
+    let ids = body[field].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    Ok((limit(body["limit"].as_i64()), ids))
 }
 
 /// What a prune attempt did to one run.

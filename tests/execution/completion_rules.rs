@@ -37,7 +37,7 @@ async fn completions_follow_php_s_transport_rules() {
     assert_eq!(errors["workflow_task_attempt"], json!(["The workflow task attempt field must be an integer."]));
     for (commands, expected) in [
         (json!([]), "The commands field is required."),
-        (json!("x"), "The commands field must be an array."),
+        (json!("x"), "The commands field must be a list."),
         (json!(["x"]), "The commands.0.type field is required."),
         (json!([{"type":"schedule_activity","activity_type":"a","retry_policy":{"max_attempts":0,"backoff_seconds":[1,"x",-1],
             "non_retryable_error_types":[5]}}]), "The commands.0.retry_policy.max_attempts field must be at least 1. (and 3 more errors)"),
@@ -60,11 +60,13 @@ async fn completions_follow_php_s_transport_rules() {
     assert_eq!(message, "The sticky cache.workflow id field is required when sticky cache is present. (and 3 more errors)");
     assert_eq!(errors["sticky_cache.ttl_seconds"], json!(["The sticky cache.ttl seconds field is required when sticky cache is present."]));
 
-    // Digit strings are integers once the rules pass.
+    // A number written as a text is refused.
     let (status, body) = request_refused(&app, "POST", &path(&task), json!({"lease_owner":task["lease_owner"],
         "workflow_task_attempt":task["workflow_task_attempt"].to_string(),"commands":[{"type":"start_timer","delay_seconds":"7"}]}),
-        "digit-string integers, accepted for PHP compatibility").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+        "integers written as texts").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["errors"], json!({"workflow_task_attempt":["The workflow task attempt field must be an integer."],
+        "commands.0.delay_seconds":["The commands.0.delay_seconds field must be an integer."]}));
     runtime.close().await;
     database.remove().await;
 }

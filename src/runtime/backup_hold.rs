@@ -16,7 +16,7 @@
 //! takes only the hold lock, so it waits for a deletion already under way
 //! and never sees a reference whose object is about to go.
 use super::Result;
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{Rule, errors_with, failure};
 use super::transaction::Transaction;
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -66,15 +66,15 @@ fn message(field: &str, rule: Rule) -> Option<&'static str> {
 /// `owner` is a required UUID; `ttl` is an integer from 1 to 3600 seconds,
 /// by default 900, and is ignored on release.
 pub(crate) fn request(body: &Value, action: Action) -> Result<Request> {
-    let body = &super::laravel_validation::request_fields(body.clone());
-    let owner: &[Rule] = &[Rule::Required, Rule::String, Rule::Pattern(is_uuid)];
-    let ttl: &[Rule] = &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_TTL_SECONDS)];
-    let rules: Vec<(&str, &[Rule])> = if action == Action::Release {
-        vec![("owner", owner)]
+    let body = &super::validation::request_fields(body.clone());
+    const OWNER: &[Rule] = &[Rule::Required, Rule::String, Rule::Pattern(is_uuid)];
+    const TTL: &[Rule] = &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_TTL_SECONDS)];
+    let rules: Vec<(&'static str, &'static [Rule])> = if action == Action::Release {
+        vec![("owner", OWNER)]
     } else {
-        vec![("owner", owner), ("ttl", ttl)]
+        vec![("owner", OWNER), ("ttl", TTL)]
     };
-    if let Some(error) = failure_messages(rule_errors(body, &rules, message)) {
+    if let Some(error) = failure(errors_with(body, &rules, message)) {
         return Err(error);
     }
     Ok(Request {
@@ -82,7 +82,7 @@ pub(crate) fn request(body: &Value, action: Action) -> Result<Request> {
         ttl: if action == Action::Release {
             DEFAULT_TTL_SECONDS
         } else {
-            super::laravel_validation::integer(&body["ttl"]).unwrap_or(DEFAULT_TTL_SECONDS)
+            body["ttl"].as_i64().unwrap_or(DEFAULT_TTL_SECONDS)
         },
     })
 }
@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn requests_need_a_uuid_owner_and_a_bounded_ttl() {
         assert_eq!(request(&json!({"owner": OWNER}), Action::Acquire).unwrap(), ask(OWNER, 900));
-        assert_eq!(request(&json!({"owner": OWNER, "ttl": "60"}), Action::Renew).unwrap(), ask(OWNER, 60));
+        assert_eq!(request(&json!({"owner": OWNER, "ttl": 60}), Action::Renew).unwrap(), ask(OWNER, 60));
         assert_eq!(request(&json!({"owner": OWNER, "ttl": 0}), Action::Release).unwrap(), ask(OWNER, 900));
         for (body, action) in [
             (json!({}), Action::Acquire),
@@ -457,6 +457,7 @@ mod tests {
             (json!({"owner": OWNER, "ttl": 0}), Action::Acquire),
             (json!({"owner": OWNER, "ttl": 3601}), Action::Renew),
             (json!({"owner": OWNER, "ttl": 1.5}), Action::Renew),
+            (json!({"owner": OWNER, "ttl": "60"}), Action::Renew),
         ] {
             assert!(request(&body, action).is_err(), "{body}");
         }

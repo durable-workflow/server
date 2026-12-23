@@ -2418,154 +2418,154 @@
                 "severity": "error",
                 "message": "Bundle is missing the schema field.",
                 "path": "schema",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.schema_version_missing",
                 "severity": "error",
                 "message": "Bundle is missing schema_version.",
                 "path": "schema_version",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.exported_at_missing",
                 "severity": "warning",
                 "message": "Bundle is missing exported_at; replay reports cannot be ordered without it.",
                 "path": "exported_at",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [workflow].",
                 "path": "workflow",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [payloads].",
                 "path": "payloads",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [history_events].",
                 "path": "history_events",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [commands].",
                 "path": "commands",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [signals].",
                 "path": "signals",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [updates].",
                 "path": "updates",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [tasks].",
                 "path": "tasks",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [activities].",
                 "path": "activities",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [timers].",
                 "path": "timers",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [failures].",
                 "path": "failures",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [links].",
                 "path": "links",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [redaction].",
                 "path": "redaction",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [codec_schemas].",
                 "path": "codec_schemas",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [payload_manifest].",
                 "path": "payload_manifest",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.run_id_missing",
                 "severity": "error",
                 "message": "Bundle workflow.run_id is required.",
                 "path": "workflow.run_id",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.instance_id_missing",
                 "severity": "error",
                 "message": "Bundle workflow.instance_id is required.",
                 "path": "workflow.instance_id",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.workflow_type_missing",
                 "severity": "error",
                 "message": "Bundle workflow.workflow_type is required.",
                 "path": "workflow.workflow_type",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.memo_payload_missing",
                 "severity": "error",
                 "message": "Bundle workflow.memo_payload must contain the lossless portable Avro memo authority.",
                 "path": "workflow.memo_payload",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "integrity.missing",
                 "severity": "error",
                 "message": "Bundle has no integrity block; offline replay verification cannot vouch for its contents.",
                 "path": "integrity",
-                "context": []
+                "context": {}
               }
             ]
           },
@@ -2705,154 +2705,154 @@
                 "severity": "error",
                 "message": "Bundle is missing the schema field.",
                 "path": "schema",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.schema_version_missing",
                 "severity": "error",
                 "message": "Bundle is missing schema_version.",
                 "path": "schema_version",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.exported_at_missing",
                 "severity": "warning",
                 "message": "Bundle is missing exported_at; replay reports cannot be ordered without it.",
                 "path": "exported_at",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [workflow].",
                 "path": "workflow",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [payloads].",
                 "path": "payloads",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [history_events].",
                 "path": "history_events",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [commands].",
                 "path": "commands",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [signals].",
                 "path": "signals",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [updates].",
                 "path": "updates",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [tasks].",
                 "path": "tasks",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [activities].",
                 "path": "activities",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [timers].",
                 "path": "timers",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [failures].",
                 "path": "failures",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [links].",
                 "path": "links",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [redaction].",
                 "path": "redaction",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [codec_schemas].",
                 "path": "codec_schemas",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "bundle.section_missing",
                 "severity": "error",
                 "message": "Bundle is missing required section [payload_manifest].",
                 "path": "payload_manifest",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.run_id_missing",
                 "severity": "error",
                 "message": "Bundle workflow.run_id is required.",
                 "path": "workflow.run_id",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.instance_id_missing",
                 "severity": "error",
                 "message": "Bundle workflow.instance_id is required.",
                 "path": "workflow.instance_id",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.workflow_type_missing",
                 "severity": "error",
                 "message": "Bundle workflow.workflow_type is required.",
                 "path": "workflow.workflow_type",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.memo_payload_missing",
                 "severity": "error",
                 "message": "Bundle workflow.memo_payload must contain the lossless portable Avro memo authority.",
                 "path": "workflow.memo_payload",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "integrity.missing",
                 "severity": "error",
                 "message": "Bundle has no integrity block; offline replay verification cannot vouch for its contents.",
                 "path": "integrity",
-                "context": []
+                "context": {}
               }
             ]
           },
@@ -2953,7 +2953,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3057,7 +3057,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3163,7 +3163,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3264,7 +3264,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3370,7 +3370,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3505,7 +3505,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3611,7 +3611,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3836,7 +3836,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -3957,7 +3957,7 @@
                 "severity": "warning",
                 "message": "Bundle is signed but no verification key is configured; signature was not verified.",
                 "path": "integrity.signature",
-                "context": []
+                "context": {}
               }
             ]
           },
@@ -4180,7 +4180,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -4303,7 +4303,7 @@
                 "severity": "warning",
                 "message": "Bundle is signed but no verification key is configured; signature was not verified.",
                 "path": "integrity.signature",
-                "context": []
+                "context": {}
               }
             ]
           },
@@ -4409,7 +4409,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -4515,7 +4515,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -4640,14 +4640,14 @@
                 "severity": "error",
                 "message": "Bundle workflow.run_id is required.",
                 "path": "workflow.run_id",
-                "context": []
+                "context": {}
               },
               {
                 "rule": "workflow.instance_id_missing",
                 "severity": "error",
                 "message": "Bundle workflow.instance_id is required.",
                 "path": "workflow.instance_id",
-                "context": []
+                "context": {}
               }
             ]
           },
@@ -4753,7 +4753,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -4871,7 +4871,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -4987,7 +4987,7 @@
                 "severity": "error",
                 "message": "Bundle workflow.memo does not match the JSON-safe projection of workflow.memo_payload.",
                 "path": "workflow.memo",
-                "context": []
+                "context": {}
               }
             ]
           },
@@ -5093,7 +5093,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -5199,7 +5199,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -5300,7 +5300,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -5406,7 +5406,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -5517,7 +5517,7 @@
                 "severity": "info",
                 "message": "Redaction is marked applied but no paths were redacted; replay-diff diagnostics will treat all payloads as in-scope.",
                 "path": "redaction.paths",
-                "context": []
+                "context": {}
               }
             ]
           },
@@ -5618,7 +5618,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -5840,7 +5840,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -6067,7 +6067,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -6199,7 +6199,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -6307,7 +6307,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -6408,7 +6408,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -8117,7 +8117,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },
@@ -8225,7 +8225,7 @@
               "errors": 0,
               "warnings": 0,
               "info": 0,
-              "findings_by_rule": []
+              "findings_by_rule": {}
             },
             "findings": []
           },

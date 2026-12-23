@@ -1,11 +1,11 @@
 //! Request rules for published PHP's operator dashboard by workflow type.
 //! The dashboard itself is built with the operator metrics.
-use super::{RuntimeError, laravel_validation::failure};
+use super::RuntimeError;
 
 /// `workflowTypeOperatorDashboard`'s validation: a JSON list of at most 4096
 /// encoded bytes whose items are nonempty strings of at most 255 characters.
 pub(super) fn workflow_types(value: Option<&str>) -> Result<Vec<String>, RuntimeError> {
-    let refuse = |message: &'static str| failure(vec![("workflow_types", vec![message])]).expect("one message");
+    let refuse = |message: &'static str| super::validation::invalid("workflow_types", message);
     let text = value.map(str::trim).filter(|text| !text.is_empty())
         .ok_or_else(|| refuse("The workflow types field is required."))?;
     if text.chars().count() > 4096 {

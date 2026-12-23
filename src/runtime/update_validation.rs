@@ -9,6 +9,7 @@
 //! Every outcome stays on the task row, so a retry with the same `request_id`
 //! and arguments gets the same answer.
 use super::transaction::{ClaimTarget, Transaction};
+use super::validation::{self, Rule, Rules};
 use super::workflow_poll_requests::WorkflowPollRequest;
 use super::workflow_turns::{self, UNSUPPORTED_PATCH};
 use super::{Result, backend::Backend, refuse, store::{Store, id, now}, text, wire};
@@ -90,13 +91,8 @@ fn string_list(value: &Value) -> Vec<String> {
 
 /// `validationErrors`: field names mapped to their non-empty string messages.
 pub(super) fn validation_errors(value: &Value) -> Map<String, Value> {
-    let fields: Vec<(String, &Value)> = match value {
-        Value::Object(map) => map.iter().map(|(field, messages)| (field.clone(), messages)).collect(),
-        Value::Array(list) => list.iter().enumerate().map(|(field, messages)| (field.to_string(), messages)).collect(),
-        _ => vec![],
-    };
     let mut errors = Map::new();
-    for (field, messages) in fields {
+    for (field, messages) in value.as_object().into_iter().flatten() {
         let Some(messages) = messages.as_array() else { continue };
         let kept: Vec<Value> = messages
             .iter()
@@ -104,7 +100,7 @@ pub(super) fn validation_errors(value: &Value) -> Map<String, Value> {
             .cloned()
             .collect();
         if !kept.is_empty() {
-            errors.insert(field, Value::Array(kept));
+            errors.insert(field.clone(), Value::Array(kept));
         }
     }
     errors
@@ -1202,7 +1198,7 @@ where
     /// `guardCompletion`, then `approve` or `reject`.
     pub(super) async fn complete_update_validation(&self, task_id: &str, body: &Value, failure: Option<&Value>) -> Result<(StatusCode, Value)> {
         let owner = text(body, "lease_owner")?;
-        let attempt = super::laravel_validation::integer(&body["update_validation_attempt"])
+        let attempt = body["update_validation_attempt"].as_i64()
             .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"))?;
         let patch_release = failure.is_some_and(|failure| failure["reason"] == UNSUPPORTED_PATCH);
         let negotiated = self.workflow_turn_mode.negotiates();
@@ -1380,105 +1376,43 @@ where
     }
 }
 
-/// The rules `pollUpdateValidationTasks` applies.
+const POLL_RULES: &Rules = &[
+    ("worker_id", &[Rule::Required, Rule::String]),
+    ("task_queue", &[Rule::Required, Rule::String]),
+    ("timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(60)]),
+];
+
 pub(super) fn poll_rules(body: &Value) -> Result<()> {
-    use super::laravel_validation::{Rule, failure_messages, rule_errors};
-    let rules: &[(&str, &[Rule])] = &[
-        ("worker_id", &[Rule::Required, Rule::String]),
-        ("task_queue", &[Rule::Required, Rule::String]),
-        ("timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(60)]),
-    ];
-    failure_messages(rule_errors(body, rules, |_, _| None)).map_or(Ok(()), Err)
+    validation::validate(body, POLL_RULES)
 }
 
-/// The rules `approveUpdateValidationTask` and `rejectUpdateValidationTask`
-/// apply, nested failure fields named as Laravel names them.
+const APPROVE_RULES: &Rules = &[
+    ("lease_owner", &[Rule::Required, Rule::String]),
+    ("update_validation_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
+];
+const REJECT_RULES: &Rules = &[
+    ("lease_owner", &[Rule::Required, Rule::String]),
+    ("update_validation_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
+    ("failure", &[Rule::Required, Rule::Object]),
+    ("failure.message", &[Rule::Required, Rule::String]),
+    ("failure.reason", &[Rule::Nullable, Rule::String]),
+    ("failure.type", &[Rule::Nullable, Rule::String]),
+    ("failure.stack_trace", &[Rule::Nullable, Rule::String]),
+    ("failure.validation_errors", &[Rule::Nullable, Rule::Object]),
+    ("failure.validation_errors.*", &[Rule::List]),
+    ("failure.validation_errors.*.*", &[Rule::String]),
+];
+
 pub(super) fn completion_rules(body: &Value, reject: bool) -> Result<()> {
-    use super::laravel_validation::{Rule, failure_messages, rule_errors};
-    let mut flat = Map::new();
-    let mut rules: Vec<(String, Vec<Rule>)> = vec![
-        ("lease_owner".into(), vec![Rule::Required, Rule::String]),
-        ("update_validation_attempt".into(), vec![Rule::Required, Rule::Integer, Rule::Min(1)]),
-    ];
-    for field in ["lease_owner", "update_validation_attempt"] {
-        if let Some(value) = body.get(field) {
-            flat.insert(field.into(), value.clone());
-        }
-    }
-    if reject {
-        if let Some(failure) = body.get("failure") {
-            flat.insert("failure".into(), failure.clone());
-        }
-        rules.push(("failure".into(), vec![Rule::Required, Rule::Array]));
-        let failure = body.get("failure").filter(|failure| failure.is_object());
-        let nested = |field: &str| failure.and_then(|failure| failure.get(field));
-        for (field, field_rules) in [
-            ("message", vec![Rule::Required, Rule::String]),
-            ("reason", vec![Rule::Nullable, Rule::String]),
-            ("type", vec![Rule::Nullable, Rule::String]),
-            ("stack_trace", vec![Rule::Nullable, Rule::String]),
-            ("validation_errors", vec![Rule::Nullable, Rule::Array]),
-        ] {
-            let name = format!("failure.{field}");
-            if let Some(value) = nested(field) {
-                flat.insert(name.clone(), value.clone());
-            }
-            rules.push((name, field_rules));
-        }
-        if let Some(errors) = nested("validation_errors").and_then(Value::as_object) {
-            for (field, messages) in errors {
-                let name = format!("failure.validation_errors.{field}");
-                flat.insert(name.clone(), messages.clone());
-                rules.push((name.clone(), vec![Rule::Array]));
-                for (index, message) in messages.as_array().into_iter().flatten().enumerate() {
-                    let item = format!("{name}.{index}");
-                    flat.insert(item.clone(), message.clone());
-                    rules.push((item, vec![Rule::String]));
-                }
-            }
-        }
-    }
-    let borrowed: Vec<(&str, &[Rule])> = rules.iter().map(|(field, rules)| (field.as_str(), rules.as_slice())).collect();
-    failure_messages(rule_errors(&Value::Object(flat), &borrowed, |_, _| None)).map_or(Ok(()), Err)
+    validation::validate(body, if reject { REJECT_RULES } else { APPROVE_RULES })
 }
 
-/// `task_kinds`: `nullable|array|min:1|max:2`, each a distinct `workflow` or
-/// `update_validation`. Absent or null means workflow tasks only.
-pub(super) fn task_kinds(body: &Value) -> Result<Vec<&'static str>> {
-    use super::laravel_validation::{Rule, failure_messages, rule_errors};
-    let Some(kinds) = body.get("task_kinds").filter(|kinds| !kinds.is_null()) else {
-        return Ok(vec!["workflow"]);
+/// The kinds of task a checked poll asks for, by default workflow tasks only.
+pub(super) fn task_kinds(body: &Value) -> Vec<&'static str> {
+    let Some(kinds) = body["task_kinds"].as_array() else {
+        return vec!["workflow"];
     };
-    let mut errors = rule_errors(body, &[("task_kinds", &[Rule::Nullable, Rule::Array, Rule::Min(1), Rule::Max(2)])], |_, _| None);
-    let items: Vec<(String, Value)> = match kinds {
-        Value::Array(items) => items.iter().enumerate().map(|(index, item)| (index.to_string(), item.clone())).collect(),
-        Value::Object(items) => items.iter().map(|(key, item)| (key.clone(), item.clone())).collect(),
-        _ => vec![],
-    };
-    for (key, item) in &items {
-        let field = format!("task_kinds.{key}");
-        let mut messages = Vec::new();
-        if !item.is_string() {
-            messages.push(format!("The {field} field must be a string."));
-        }
-        if items.iter().filter(|(_, other)| other == item).count() > 1 {
-            messages.push(format!("The {field} field has a duplicate value."));
-        }
-        if !matches!(item.as_str(), Some("workflow" | "update_validation")) {
-            messages.push(format!("The selected {field} is invalid."));
-        }
-        errors.push((field, messages));
-    }
-    if let Some(error) = failure_messages(errors) {
-        return Err(error);
-    }
-    let mut requested = Vec::new();
-    for kind in ["workflow", "update_validation"] {
-        if items.iter().any(|(_, item)| item == kind) {
-            requested.push(kind);
-        }
-    }
-    Ok(requested)
+    ["workflow", "update_validation"].into_iter().filter(|kind| kinds.iter().any(|item| item == kind)).collect()
 }
 
 /// What one multiplexed probe found: a duplicate's answer, a new lease, or
@@ -1936,8 +1870,6 @@ mod tests {
     fn validation_errors_keep_non_empty_string_messages() {
         let errors = validation_errors(&json!({"v":["too small", "", 3],"w":"not a list","x":[]}));
         assert_eq!(Value::Object(errors), json!({"v":["too small"]}));
-        let listed = validation_errors(&json!([["first"]]));
-        assert_eq!(Value::Object(listed), json!({"0":["first"]}));
     }
 
     #[test]

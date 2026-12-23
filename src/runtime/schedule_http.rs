@@ -1,6 +1,6 @@
 //! Schedule HTTP controls and audit provenance derived after the shared guard.
 use super::{Result, Runtime, command_context::CommandRequest, refuse};
-use super::laravel_rules::{Rule, Rules, normalize, validate};
+use super::validation::{Rule, Rules, request_fields, validate};
 use axum::{
     Extension, Json,
     body::{Body, to_bytes},
@@ -19,7 +19,7 @@ fn context_for(request: &Parts, payload: &Value, schedule: &str, route: &str, co
         payload,
         schedule,
         &format!("schedule.{command}"),
-        json!([]),
+        json!({}),
         Some(&format!("api.schedules.{route}")),
     );
     Ok(json!({"source":"control_plane","context":context}))
@@ -30,11 +30,11 @@ async fn body(request: Body) -> Result<Value> {
         .await
         .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE, "schedule_request_too_large"))?;
     if bytes.is_empty() {
-        return Ok(json!([]));
+        return Ok(json!({}));
     }
     let value: Value = super::json_body::from_slice(&bytes)
         .map_err(|_| refuse(StatusCode::BAD_REQUEST, "invalid_json"))?;
-    Ok(if value.is_null() { json!([]) } else { value })
+    Ok(if value.is_null() { json!({}) } else { value })
 }
 
 /// `POST /api/schedules`.
@@ -66,10 +66,9 @@ pub(super) async fn describe(
     runtime.describe_schedule(&schedule).await.map(Json)
 }
 
-/// `ScheduleController::parseHistoryLimit`: 100 by default, at most 500.
+/// 100 by default, at most 500.
 fn history_limit(raw: Option<&str>) -> i64 {
-    let value = raw.map_or(0, |text| super::schedule_cron::php_int(text));
-    if value <= 0 { 100 } else { value.min(500) }
+    raw.and_then(|text| text.trim().parse().ok()).filter(|limit| *limit > 0).unwrap_or(100).min(500)
 }
 
 /// `GET /api/schedules/{id}/history`.
@@ -127,7 +126,7 @@ async fn control(
     let audit = context(&parts, &payload, &schedule, operation)?;
     // PHP finds the schedule before it validates the body.
     runtime.describe_schedule(&schedule).await?;
-    let normalized = normalize(&payload);
+    let normalized = request_fields(payload.clone());
     match operation {
         "trigger" => {
             validate(&normalized, OVERLAP)?;
@@ -143,6 +142,8 @@ async fn control(
             runtime.backfill_schedule(&schedule, range, audit).await.map(Json)
         }
         "update" => {
+            let mut payload = payload;
+            runtime.encode_schedule_input(&mut payload).await?;
             let changes = super::schedules::changes(&payload)?;
             runtime.update_schedule(&schedule, changes, audit).await.map(Json)
         }

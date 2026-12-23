@@ -221,7 +221,7 @@ pub(super) struct Rows {
     pub(super) children: Vec<Value>,
     /// The run's `workflow_run_waits` rows in display order.
     pub(super) waits: Vec<Value>,
-    /// The memo projection, `[]` when the run has none.
+    /// The memo projection.
     pub(super) memo: Value,
     /// `MemoPayload::mapEnvelope`, null when the run has no memo.
     pub(super) memo_payload: Value,
@@ -292,8 +292,9 @@ fn normalized(value: &Value) -> Value {
     }
 }
 
-fn list_or_empty(value: &Value) -> Value {
-    if value.is_array() || value.is_object() { value.clone() } else { json!([]) }
+/// A stored map. 3.76.0 stored an empty one as an empty list.
+fn map_or_empty(value: &Value) -> Value {
+    if value.is_null() { json!({}) } else { super::validation::object(value.clone()) }
 }
 
 fn workflow(rows: &Rows) -> Value {
@@ -308,7 +309,7 @@ fn workflow(rows: &Rows) -> Value {
         "workflow_type": run["workflow_type"], "workflow_class": run["workflow_class"],
         "source_runtime": "standalone_server", "source_process_class": "server_http_node",
         "business_key": or(&or(&summary["business_key"], &run["business_key"]), &run["instance_business_key"]),
-        "visibility_labels": list_or_empty(&or(&or(&summary["visibility_labels"], &run["visibility_labels"]), &run["instance_visibility_labels"])),
+        "visibility_labels": map_or_empty(&or(&or(&summary["visibility_labels"], &run["visibility_labels"]), &run["instance_visibility_labels"])),
         "memo": rows.memo, "memo_payload": rows.memo_payload, "search_attributes": rows.search_attributes,
         "status": status, "status_bucket": super::visibility::status_bucket(status).ok(),
         "closed_reason": or(&summary["closed_reason"], &run["closed_reason"]),
@@ -346,7 +347,7 @@ fn summary(rows: &Rows) -> Value {
     ] {
         projected.insert(field.into(), summary[field].clone());
     }
-    projected.insert("visibility_labels".into(), list_or_empty(&summary["visibility_labels"]));
+    projected.insert("visibility_labels".into(), map_or_empty(&summary["visibility_labels"]));
     projected.insert("search_attributes".into(), rows.search_attributes.clone());
     for field in [
         "is_current_run", "started_at", "closed_at", "duration_ms", "wait_kind", "wait_reason", "wait_started_at",
@@ -373,7 +374,7 @@ fn summary(rows: &Rows) -> Value {
 fn history_event(event: &Value) -> Value {
     json!({"id": event["id"], "sequence": event["sequence"], "type": event["event_type"],
         "workflow_task_id": event["workflow_task_id"], "workflow_command_id": event["workflow_command_id"],
-        "recorded_at": event["recorded_at"], "payload": normalized(&list_or_empty(&event["payload"]))})
+        "recorded_at": event["recorded_at"], "payload": normalized(&map_or_empty(&event["payload"]))})
 }
 
 /// `command`: native records no caller, principal or request context.
@@ -390,7 +391,7 @@ fn command(row: &Value) -> Value {
         "request_route_name": null, "request_fingerprint": null, "request_id": row["request_id"], "correlation_id": null,
         "status": row["status"], "outcome": row["outcome"],
         "reason": if rejected || !external { row["rejection_reason"].clone() } else { Value::Null },
-        "rejection_reason": row["rejection_reason"], "validation_errors": [],
+        "rejection_reason": row["rejection_reason"], "validation_errors": {},
         "accepted_at": row["accepted_at"], "applied_at": row["applied_at"], "rejected_at": row["rejected_at"]})
 }
 
@@ -399,7 +400,7 @@ fn signal(row: &Value) -> Value {
         "workflow_sequence": row["workflow_sequence"], "name": row["signal_name"], "signal_wait_id": row["signal_wait_id"],
         "target_scope": row["target_scope"], "requested_run_id": row["requested_workflow_run_id"],
         "resolved_run_id": row["resolved_workflow_run_id"], "status": row["status"], "outcome": row["outcome"],
-        "rejection_reason": row["rejection_reason"], "validation_errors": list_or_empty(&row["validation_errors"]),
+        "rejection_reason": row["rejection_reason"], "validation_errors": map_or_empty(&row["validation_errors"]),
         "received_at": row["received_at"], "applied_at": row["applied_at"], "rejected_at": row["rejected_at"],
         "closed_at": row["closed_at"], "payload_codec": row["payload_codec"], "arguments": payload_value(&row["arguments"])})
 }
@@ -408,7 +409,7 @@ fn update(row: &Value) -> Value {
     json!({"id": row["id"], "command_id": row["workflow_command_id"], "command_sequence": row["command_sequence"],
         "workflow_sequence": row["workflow_sequence"], "name": row["update_name"], "status": row["status"],
         "outcome": row["outcome"], "rejection_reason": row["rejection_reason"],
-        "validation_errors": list_or_empty(&row["validation_errors"]), "failure_id": row["failure_id"],
+        "validation_errors": map_or_empty(&row["validation_errors"]), "failure_id": row["failure_id"],
         "accepted_at": row["accepted_at"], "applied_at": row["applied_at"], "rejected_at": row["rejected_at"],
         "closed_at": row["closed_at"], "payload_codec": row["payload_codec"],
         "arguments": payload_value(&row["arguments"]), "result": payload_value(&row["result"])})
@@ -419,7 +420,7 @@ fn task(row: &Value) -> Value {
     if let Some(fields) = task.as_object_mut() {
         let kind = fields.remove("task_type").unwrap_or(Value::Null);
         fields.insert("type".into(), kind);
-        let payload = list_or_empty(&fields["payload"]);
+        let payload = map_or_empty(&fields["payload"]);
         fields.insert("payload".into(), payload);
     }
     task
@@ -466,7 +467,7 @@ fn activity(execution: &Value, events: &[Value], attempts: &[Value]) -> Value {
         "row_status": if typed { Value::Null } else { json!(status) },
         "parallel_group_kind": null, "parallel_group_id": null, "parallel_group_base_sequence": null,
         "parallel_group_size": null, "parallel_group_index": null,
-        "parallel_group_path": list_or_empty(&execution["parallel_group_path"]),
+        "parallel_group_path": or(&execution["parallel_group_path"], &json!([])),
         "connection": execution["connection"], "queue": execution["queue"], "retry_policy": execution["retry_policy"],
         "attempt_count": execution["attempt_count"].as_i64().unwrap_or(0), "current_attempt_id": execution["current_attempt_id"],
         "current_worker_attempt_id": null, "arguments": payload_value(&execution["arguments"]),
@@ -701,9 +702,9 @@ fn codec_schemas() -> Value {
 }
 
 /// `withIntegrity`: SHA-256, and HMAC-SHA-256 when a key is configured, over
-/// the bundle's canonical JSON as PHP encodes it: maps key-sorted, lists in
-/// order, slashes unescaped, zero fractions kept, and non-ASCII text escaped,
-/// so PHP's importer verifies a native export.
+/// the bundle's canonical JSON: objects key-sorted, lists in order, slashes
+/// unescaped, zero fractions kept, and non-ASCII text escaped. The SDKs
+/// compute the same from the file.
 fn integrity(bundle: &Value, signing: Option<&Signing>) -> Value {
     let canonical = canonical_json(bundle);
     let checksum = hex(&Sha256::digest(canonical.as_bytes()));
@@ -824,7 +825,7 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
     bundle
 }
 
-pub(super) fn turn_projection_digest(bundle: &Value) -> String {
+fn turn_projection(bundle: &Value) -> Value {
     let mut projection = vec![bundle["workflow_task_turns"].clone(), bundle["workflow_task_turn_inputs"].clone()];
     if let Some(open) = bundle.get("workflow_task_open_turn") {
         projection.push(open.clone());
@@ -832,8 +833,20 @@ pub(super) fn turn_projection_digest(bundle: &Value) -> String {
     if let Some(wakes) = bundle.get("workflow_task_group_wakes") {
         projection.push(wakes.clone());
     }
-    let projection = Value::Array(projection);
-    hex(&Sha256::digest(canonical_json(&projection).as_bytes()))
+    Value::Array(projection)
+}
+
+/// The digest of a bundle's turns, which its deduplication key ends with.
+fn turn_projection_digest(bundle: &Value) -> String {
+    hex(&Sha256::digest(canonical_json(&turn_projection(bundle)).as_bytes()))
+}
+
+/// Whether `digest` is the bundle's, also as Servers up to 3.76.0 wrote it.
+pub(super) fn is_turn_projection_digest(bundle: &Value, digest: &str) -> bool {
+    use super::php_value::{CANONICAL, decode};
+    let projection = turn_projection(bundle);
+    let earlier = || decode(projection.to_string().as_bytes()).expect("serialized JSON decodes").canonical_until_3_76().encode(CANONICAL);
+    [canonical_json(&projection), earlier()].iter().any(|canonical| hex(&Sha256::digest(canonical.as_bytes())) == digest)
 }
 
 #[cfg(test)]
@@ -931,9 +944,8 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_matches_php() {
-        // PHP printed {"a":[2,1],"b":1.0,"k":"\u03bb/x"} for this value with
-        // JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION after ksort.
-        assert_eq!(canonical_json(&json!({"k": "λ/x", "b": 1.0, "a": [2, 1]})), r#"{"a":[2,1],"b":1.0,"k":"\u03bb/x"}"#);
+    fn canonical_json_is_what_the_sdks_hash() {
+        assert_eq!(canonical_json(&json!({"k": "λ/x", "b": 1.0, "a": [2, 1], "e": {}, "d": {"1": [], "0": 1e25}})),
+            r#"{"a":[2,1],"b":1.0,"d":{"0":1.0e+25,"1":[]},"e":{},"k":"\u03bb/x"}"#);
     }
 }

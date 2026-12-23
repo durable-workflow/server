@@ -230,15 +230,12 @@ pub(super) fn local_policy(body: Value) -> Result<Value> {
     let enabled = match body.get("enabled") {
         None => true,
         Some(Value::Bool(value)) => *value,
-        Some(value) if value == 1 || value == "1" => true,
-        Some(value) if value == 0 || value == "0" => false,
         _ => return Err(invalid()),
     };
     let mut policy = json!({"driver":"local","enabled":enabled});
     if let Some(value) = body.get("threshold_bytes").filter(|value| !value.is_null()) {
         let threshold = value
             .as_i64()
-            .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
             .filter(|value| *value > 0)
             .ok_or_else(invalid)?;
         policy["threshold_bytes"] = json!(threshold);

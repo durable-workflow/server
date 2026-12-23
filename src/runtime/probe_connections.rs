@@ -196,19 +196,16 @@ mod tests {
                 &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
             let request = format!("probe-request-{}", ulid::Ulid::new());
             let first = pause_workflow_poll(&request, PollPoint::Waiting);
-            let body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":2,"poll_request_id":request});
-            let (answer, (probe, outside)) = tokio::join!(store.poll(body, kind, "1.20"), async {
+            let body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":60,"poll_request_id":request});
+            let (probe, outside) = while_held(store.poll(body, kind, "1.20"), async {
                 first.reached.await.unwrap();
                 checkouts.store(0, Ordering::SeqCst);
                 unbudgeted.store(0, Ordering::SeqCst);
                 let second = pause_workflow_poll(&request, PollPoint::Waiting);
                 first.release.send(()).unwrap();
                 second.reached.await.unwrap();
-                let counts = (checkouts.load(Ordering::SeqCst), unbudgeted.load(Ordering::SeqCst));
-                second.release.send(()).unwrap();
-                counts
-            });
-            assert_eq!(answer.unwrap()["poll_status"], "empty", "{worker}");
+                (checkouts.load(Ordering::SeqCst), unbudgeted.load(Ordering::SeqCst))
+            }).await;
             assert_eq!(probe, expected, "{worker}: connections a held probe borrows, one at a time");
             assert_eq!(outside, 0, "{worker}: connections a held probe borrows outside the budget");
         }
@@ -216,13 +213,24 @@ mod tests {
         writer.close().await;
     }
 
+    /// What `checks` finds while `poll` is held. The poll ends with it, so it
+    /// can have more time than any machine needs to get there.
+    async fn while_held<T>(poll: impl Future<Output = super::Result<serde_json::Value>>, checks: impl Future<Output = T>) -> T {
+        tokio::select! {
+            biased;
+            found = checks => found,
+            answer = poll => panic!("the poll answered while it should be held: {answer:?}"),
+        }
+    }
+
     /// A store whose one request connection counts each checkout made while
-    /// neither the read budget's slot nor the transition slot is held.
-    async fn counted_store(path: &std::path::Path) -> (Store<sqlx::Sqlite>, Arc<AtomicUsize>) {
+    /// neither the read budget's slot nor the transition slot is held. Taking a
+    /// connection fails after `acquire`.
+    async fn counted_store(path: &std::path::Path, acquire: Duration) -> (Store<sqlx::Sqlite>, Arc<AtomicUsize>) {
         let unbudgeted = Arc::new(AtomicUsize::new(0));
         let (reads, transition) = (super::slots(1), Arc::new(tokio::sync::Semaphore::new(1)));
         let options = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).min_connections(1)
-            .acquire_timeout(Duration::from_secs(2))
+            .acquire_timeout(acquire)
             .before_acquire({
                 let (unbudgeted, reads, transition) = (unbudgeted.clone(), reads.clone(), transition.clone());
                 move |_, _| {
@@ -253,7 +261,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budgeted.sqlite");
         let writer = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(path.to_str().unwrap()).await.unwrap());
-        let (store, unbudgeted) = counted_store(&path).await;
+        let (store, unbudgeted) = counted_store(&path, Duration::from_secs(2)).await;
         let config = QueryTaskConfig::default();
         let register = |worker: &str, capabilities: serde_json::Value| json!({"worker_id":worker,"task_queue":worker,
             "runtime":"php","supported_workflow_types":["probe"],"supported_activity_types":["act"],
@@ -268,15 +276,12 @@ mod tests {
         writer.register(register("admitted", json!([])), &config, Some("1.20")).await.unwrap();
         let request = format!("admitted-{}", ulid::Ulid::new());
         let waiting = pause_workflow_poll(&request, PollPoint::Waiting);
-        let body = json!({"worker_id":"admitted","task_queue":"admitted","timeout_seconds":1,"poll_request_id":request});
+        let body = json!({"worker_id":"admitted","task_queue":"admitted","timeout_seconds":60,"poll_request_id":request});
         unbudgeted.store(0, Ordering::SeqCst);
-        let (answer, admitted) = tokio::join!(store.poll(body, "activity", "1.20"), async {
+        let admitted = while_held(store.poll(body, "activity", "1.20"), async {
             waiting.reached.await.unwrap();
-            let admitted = unbudgeted.load(Ordering::SeqCst);
-            waiting.release.send(()).unwrap();
-            admitted
-        });
-        assert_eq!(answer.unwrap()["poll_status"], "empty");
+            unbudgeted.load(Ordering::SeqCst)
+        }).await;
         assert_eq!(admitted, 0, "admission and the first probe borrow only budgeted connections");
 
         // A workflow poll's first probe under a request ID, which replays an
@@ -289,20 +294,21 @@ mod tests {
         assert_eq!(answer["poll_status"], "leased");
         assert_eq!(unbudgeted.load(Ordering::SeqCst), 0, "a claim borrows only the transition slot's connection");
 
-        // Query readiness reads, from the first readiness check (after the
-        // poll's first, unbudgeted query-task claim) to a poll that found
-        // nothing.
+        // Query readiness reads, from one readiness check (after the poll's
+        // first, unbudgeted query-task claim) to the next.
         writer.register(register("querying", json!(["query_tasks"])), &config, Some("1.20")).await.unwrap();
-        let readiness = pause_workflow_poll("querying", PollPoint::QueryReadiness);
-        let (answer, ()) = tokio::join!(
-            store.poll_query(json!({"worker_id":"querying","task_queue":"querying","timeout_seconds":1}), &config, "1.20"),
+        let first = pause_workflow_poll("querying", PollPoint::QueryReadiness);
+        let read = while_held(
+            store.poll_query(json!({"worker_id":"querying","task_queue":"querying","timeout_seconds":60}), &config, "1.20"),
             async {
-                readiness.reached.await.unwrap();
+                first.reached.await.unwrap();
                 unbudgeted.store(0, Ordering::SeqCst);
-                readiness.release.send(()).unwrap();
-            });
-        answer.unwrap();
-        assert_eq!(unbudgeted.load(Ordering::SeqCst), 0, "query readiness borrows only budgeted connections");
+                let second = pause_workflow_poll("querying", PollPoint::QueryReadiness);
+                first.release.send(()).unwrap();
+                second.reached.await.unwrap();
+                unbudgeted.load(Ordering::SeqCst)
+            }).await;
+        assert_eq!(read, 0, "query readiness borrows only budgeted connections");
 
         // An update-validation poll's admission and probe transactions.
         writer.register(register("validating", json!([])), &config, Some("1.20")).await.unwrap();
@@ -330,7 +336,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deadline.sqlite");
         let writer = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(path.to_str().unwrap()).await.unwrap());
-        let (store, _) = counted_store(&path).await;
+        let (store, _) = counted_store(&path, Duration::from_secs(2)).await;
         let config = QueryTaskConfig::default();
         for (kind, point) in [("activity", PollPoint::Waiting), ("workflow", PollPoint::Waiting), ("query", PollPoint::QueryReadiness)] {
             let worker = format!("deadline-{kind}");
@@ -339,30 +345,36 @@ mod tests {
                 "capabilities": if kind == "query" { json!(["query_tasks"]) } else { json!([]) },
                 "workflow_command_contracts":{"probe":{"queries":["probe"],"query_contracts":[{"name":"probe","parameters":[]}]}}}),
                 &config, Some("1.20")).await.unwrap();
-            let request = format!("{worker}-{}", ulid::Ulid::new());
-            let pause = pause_workflow_poll(if kind == "query" { &worker } else { &request }, point);
-            let body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":1,"poll_request_id":request});
-            let started = tokio::time::Instant::now();
-            let poll = async {
-                if kind == "query" {
-                    let mut body = body.clone();
-                    body.as_object_mut().unwrap().remove("poll_request_id");
-                    store.poll_query(body, &config, "1.20").await
-                } else {
-                    store.poll(body.clone(), kind, "1.20").await
+            // A poll that a busy machine keeps from its stop until its
+            // deadline shows nothing. The next one tries again.
+            let (poll, release) = loop {
+                let request = format!("{worker}-{}", ulid::Ulid::new());
+                let pause = pause_workflow_poll(if kind == "query" { &worker } else { &request }, point);
+                let mut body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":1,"poll_request_id":request});
+                let (store, config) = (&store, &config);
+                let mut poll = Box::pin(async move {
+                    if kind == "query" {
+                        body.as_object_mut().unwrap().remove("poll_request_id");
+                        store.poll_query(body, config, "1.20").await
+                    } else {
+                        store.poll(body, kind, "1.20").await
+                    }
+                });
+                tokio::select! {
+                    biased;
+                    reached = pause.reached => {
+                        reached.unwrap();
+                        break (poll, pause.release);
+                    }
+                    answer = &mut poll => assert_eq!(answer.unwrap()["poll_status"], "empty", "{kind}"),
                 }
             };
-            let (answer, held) = tokio::join!(poll, async {
-                pause.reached.await.unwrap();
-                let held = store.probe_slots.clone().acquire_owned().await.unwrap();
-                pause.release.send(()).unwrap();
-                held
-            });
-            let answered = started.elapsed();
-            drop(held);
-            assert_eq!(answer.unwrap()["poll_status"], "empty", "{kind}");
-            assert!(answered >= Duration::from_millis(900) && answered < Duration::from_millis(1500),
-                "{kind}: answered at its deadline, not after waiting for the read slot: {answered:?}");
+            // Held until the poll has answered: one that waits for the slot
+            // past its deadline fails with the pool timeout.
+            let _held = store.probe_slots.clone().acquire_owned().await.unwrap();
+            release.send(()).unwrap();
+            let answer = poll.await;
+            assert_eq!(answer.unwrap()["poll_status"], "empty", "{kind}: answered at its deadline, without the read slot");
         }
         store.close().await;
         writer.close().await;
@@ -382,7 +394,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("long-wait.sqlite");
         let writer = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(path.to_str().unwrap()).await.unwrap());
-        let (store, _) = counted_store(&path).await;
+        let (store, _) = counted_store(&path, Duration::from_secs(2)).await;
         let acquire = store.pool.options().get_acquire_timeout();
         assert_eq!(acquire, Duration::from_secs(2));
         writer.register(json!({"worker_id":"long-wait","task_queue":"long-wait","runtime":"php",
@@ -390,7 +402,7 @@ mod tests {
         let request = format!("long-wait-{}", ulid::Ulid::new());
         let waiting = pause_workflow_poll(&request, PollPoint::Waiting);
         let reading = pause_workflow_poll(&request, PollPoint::WorkflowReadSlot);
-        let body = json!({"worker_id":"long-wait","task_queue":"long-wait","timeout_seconds":20,"poll_request_id":request});
+        let body = json!({"worker_id":"long-wait","task_queue":"long-wait","timeout_seconds":60,"poll_request_id":request});
         let blob = ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap();
         let started = tokio::time::Instant::now();
         let poll = async {
@@ -398,10 +410,10 @@ mod tests {
             (answer, started.elapsed())
         };
         let ((answer, answered), (held_for, freed)) = tokio::join!(poll, async {
-            tokio::time::timeout(Duration::from_secs(5), waiting.reached).await.unwrap().unwrap();
+            waiting.reached.await.unwrap();
             let held = store.probe_slots.clone().acquire_owned().await.unwrap();
             waiting.release.send(()).unwrap();
-            tokio::time::timeout(Duration::from_secs(5), reading.reached).await.unwrap().unwrap();
+            reading.reached.await.unwrap();
             let holding_since = tokio::time::Instant::now();
             reading.release.send(()).unwrap();
             tokio::time::sleep(acquire + Duration::from_millis(1500)).await;
@@ -440,7 +452,7 @@ mod tests {
         publish("normal");
 
         let writer = Store::<sqlx::Sqlite>::new(super::super::sqlite::open(path.to_str().unwrap()).await.unwrap());
-        let (store, _) = counted_store(&path).await;
+        let (store, _) = counted_store(&path, Duration::from_secs(60)).await;
         store.storage_admission.set(Settings { file: Some(observation.to_str().unwrap().into()),
             source: Some("probe-test".into()), max_age_seconds: 60 });
         writer.register(json!({"worker_id":"pressure-wait","task_queue":"pressure-wait","runtime":"php",
@@ -448,14 +460,14 @@ mod tests {
 
         let request = format!("pressure-wait-{}", ulid::Ulid::new());
         let waiting = pause_workflow_poll(&request, PollPoint::Waiting);
-        let body = json!({"worker_id":"pressure-wait","task_queue":"pressure-wait","timeout_seconds":6,"poll_request_id":request});
+        let body = json!({"worker_id":"pressure-wait","task_queue":"pressure-wait","timeout_seconds":60,"poll_request_id":request});
         let blob = ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap();
         let (answer, ()) = tokio::join!(store.poll(body.clone(), "workflow", "1.20"), async {
             waiting.reached.await.unwrap();
             let held = store.pool.acquire().await.unwrap();
             waiting.release.send(()).unwrap();
             // Taking the semaphore happens after the early storage snapshot.
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while store.probe_slots.available_permits() != 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }

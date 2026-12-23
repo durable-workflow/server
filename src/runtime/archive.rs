@@ -1,14 +1,14 @@
 //! Archiving a closed run, as published PHP's `WorkflowStub::attemptArchive`
 //! does: an archive command, `ArchiveRequested`, and on the first archive the
 //! run's archive columns and `WorkflowArchived`. Nothing is deleted.
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::{Result, RuntimeError, backend::Backend, refuse, store::{Store, id, now}};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 /// `WorkflowController::archive`'s rules.
-const RULES: &laravel_rules::Rules = &[
+const RULES: &validation::Rules = &[
     ("reason", &[Rule::Nullable, Rule::String, Rule::Max(1000)]),
     ("request_id", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
 ];
@@ -16,8 +16,8 @@ const RULES: &laravel_rules::Rules = &[
 /// The validated reason, if any. Laravel trims it and turns an empty one
 /// into null first.
 pub(super) fn reason(body: &Value, workflow_id: &str) -> Result<Option<String>> {
-    let body = laravel_rules::normalize(body);
-    if let Err(RuntimeError::Protocol { status, mut response }) = laravel_rules::validate(&body, RULES) {
+    let body = validation::request_fields(body.clone());
+    if let Err(RuntimeError::Protocol { status, mut response }) = validation::validate(&body, RULES) {
         // PHP names the workflow on this validation failure.
         response["workflow_id"] = json!(workflow_id);
         return Err(RuntimeError::Protocol { status, response });
@@ -95,7 +95,7 @@ where
         let mut response = json!({"outcome":outcome,"workflow_id":workflow_id,"run_id":run_id,"requested_run_id":null,
             "resolved_run_id":run_id,"command_id":command_id,"command_sequence":sequence,"target_scope":"instance",
             "workflow_type":DB::string(&run, "workflow_type")?,"command_status":status,"command_source":"control_plane",
-            "reason":if open { json!(rejection) } else { json!(reason) },"rejection_reason":rejection,"validation_errors":[]});
+            "reason":if open { json!(rejection) } else { json!(reason) },"rejection_reason":rejection,"validation_errors":{}});
         if open {
             response["accepted"] = json!(false);
             tx.commit().await?;

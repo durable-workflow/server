@@ -35,7 +35,7 @@ async fn search_attribute_definitions_follow_the_published_registry_rules() {
 
     let (status, empty) = scoped("GET", "/api/search-attributes", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{empty}");
-    assert_eq!(empty["custom_attributes"], json!([]));
+    assert_eq!(empty["custom_attributes"], json!({}));
     assert_eq!(empty["system_attributes"]["WorkflowType"], "keyword");
     assert_eq!(empty["system_attributes"]["StartTime"], "datetime");
     assert_eq!(empty["system_attributes"].as_object().unwrap().len(), 11);
@@ -65,7 +65,7 @@ async fn search_attribute_definitions_follow_the_published_registry_rules() {
     );
     // Definitions belong to one namespace.
     let default = request(&app, "GET", "/api/search-attributes", Value::Null).await;
-    assert_eq!(default.1["custom_attributes"], json!([]));
+    assert_eq!(default.1["custom_attributes"], json!({}));
 
     let (status, duplicate) = scoped(
         "POST",

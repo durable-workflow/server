@@ -27,7 +27,7 @@
 //!   its transaction, and uses the raw key as an update's request id.
 use super::command_context::CommandRequest;
 use super::execution::Runtime;
-use super::laravel_validation::{Rule, rule_errors};
+use super::validation::{self, Rule, Rules};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError};
 use axum::http::StatusCode;
@@ -36,15 +36,15 @@ use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = "durable-workflow.v2.bridge-adapter-outcome.contract";
 
-const EVENT_RULES: &[(&str, &[Rule])] = &[
+const EVENT_RULES: &Rules = &[
     ("action", &[Rule::Required, Rule::String]),
     ("idempotency_key", &[Rule::Required, Rule::String, Rule::Max(255)]),
-    ("target", &[Rule::Required, Rule::Array]),
-    ("input", &[Rule::Nullable, Rule::Array]),
-    ("correlation", &[Rule::Nullable, Rule::Array]),
+    ("target", &[Rule::Required, Rule::Object]),
+    ("input", &[Rule::Nullable, Rule::ListOrObject]),
+    ("correlation", &[Rule::Nullable, Rule::Object]),
 ];
 
-const START_RULES: &[(&str, &[Rule])] = &[
+const START_RULES: &Rules = &[
     ("workflow_type", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_id", &[Rule::Nullable, Rule::String, Rule::Max(128), Rule::Pattern(routing_name)]),
     ("task_queue", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
@@ -52,12 +52,12 @@ const START_RULES: &[(&str, &[Rule])] = &[
     ("duplicate_policy", &[Rule::Nullable, Rule::String, Rule::In(&["reject_duplicate", "use_existing"])]),
 ];
 
-const SIGNAL_RULES: &[(&str, &[Rule])] = &[
+const SIGNAL_RULES: &Rules = &[
     ("workflow_id", &[Rule::Required, Rule::String, Rule::Max(128), Rule::Pattern(routing_name)]),
     ("signal_name", &[Rule::Required, Rule::String, Rule::Max(255)]),
 ];
 
-const UPDATE_RULES: &[(&str, &[Rule])] = &[
+const UPDATE_RULES: &Rules = &[
     ("workflow_id", &[Rule::Required, Rule::String, Rule::Max(128), Rule::Pattern(routing_name)]),
     ("update_name", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("wait_for", &[Rule::Nullable, Rule::String, Rule::In(&["accepted", "completed"])]),
@@ -74,18 +74,10 @@ fn routing_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
-fn no_custom(_: &str, _: Rule) -> Option<&'static str> {
-    None
-}
-
-/// The rule failures for `body`, as Laravel's `errors()->toArray()`, or
-/// `None` when every rule passes.
-fn errors(body: &Value, rules: &[(&str, &[Rule])]) -> Option<Value> {
-    let errors: Map<String, Value> = rule_errors(body, rules, no_custom)
-        .into_iter()
-        .filter(|(_, messages)| !messages.is_empty())
-        .map(|(field, messages)| (field, json!(messages)))
-        .collect();
+/// The rule failures for `body`, or `None` when every rule passes.
+fn errors(body: &Value, rules: &Rules) -> Option<Value> {
+    let errors: Map<String, Value> =
+        validation::errors(body, rules).into_iter().map(|(field, messages)| (field, json!(messages))).collect();
     (!errors.is_empty()).then_some(Value::Object(errors))
 }
 
@@ -135,22 +127,6 @@ fn with_workflow_id(target: &Value, workflow_id: &str) -> Value {
         fields.entry("workflow_id").or_insert_with(|| json!(workflow_id));
     }
     target
-}
-
-/// `arrayValue`: the field when it is an array, else an empty one.
-fn array_value(body: &Value, field: &str) -> Value {
-    match body.get(field) {
-        Some(value @ (Value::Object(_) | Value::Array(_))) => value.clone(),
-        _ => json!([]),
-    }
-}
-
-fn empty(value: &Value) -> bool {
-    match value {
-        Value::Object(fields) => fields.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        _ => true,
-    }
 }
 
 fn hex(digest: &[u8]) -> String {
@@ -315,7 +291,7 @@ impl Event<'_> {
     /// The target of a signal or update, refused when malformed or not a
     /// workflow of this namespace. `None` lets the command run; its own
     /// transaction answers a duplicate.
-    async fn command_guard(&self, action: &str, rules: &[(&str, &[Rule])], noun: &str) -> Result<Option<(StatusCode, Value)>> {
+    async fn command_guard(&self, action: &str, rules: &'static Rules, noun: &str) -> Result<Option<(StatusCode, Value)>> {
         let target = &self.target;
         if let Some(errors) = errors(target, rules) {
             return self.rejected(action, "malformed_payload", json!({"message":format!("Bridge {noun} target is malformed."),
@@ -437,14 +413,14 @@ pub(crate) async fn webhook(runtime: &Runtime, request: &CommandRequest, adapter
     if !routing_name(adapter) || adapter.len() > ADAPTER_MAX_BYTES {
         return rejected(adapter, None, None, "unsupported_routing", json!({"message":"Bridge adapter route is unsupported."}));
     }
-    let body = super::laravel_validation::request_fields(body);
+    let body = super::validation::request_fields(body);
     if let Some(errors) = errors(&body, EVENT_RULES) {
         return rejected(adapter, None, None, "malformed_payload", json!({"message":"Bridge event payload is malformed.","errors":errors}));
     }
     let action = body["action"].as_str().unwrap_or_default();
     let key = body["idempotency_key"].as_str().unwrap_or_default();
-    let correlation = Some(array_value(&body, "correlation")).filter(|value| !empty(value)).unwrap_or(Value::Null);
-    let event = Event { runtime, request, body: &body, adapter, key, target: array_value(&body, "target"), correlation };
+    let correlation = Some(&body["correlation"]).filter(|value| value.as_object().is_some_and(|fields| !fields.is_empty())).cloned().unwrap_or(Value::Null);
+    let event = Event { runtime, request, body: &body, adapter, key, target: Some(&body["target"]).filter(|value| value.is_object()).cloned().unwrap_or_else(|| json!({})), correlation };
     match action {
         "start_workflow" => event.start().await,
         "signal_workflow" => event.signal().await,

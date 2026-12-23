@@ -39,7 +39,7 @@ pub(super) fn validate(command: &Value) -> Result<()> {
     let Some(name) = command["signal_name"].as_str() else {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_name"));
     };
-    super::laravel_validation::operation_name(name, "signal")?;
+    super::validation::operation_name(name, "signal")?;
     if name.trim().is_empty() || name.chars().count() > MAX_ID_CHARS {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_name"));
     }

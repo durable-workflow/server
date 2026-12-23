@@ -1523,9 +1523,7 @@ where
         let payload = json!({"workflow_command_id":command_id,"workflow_instance_id":workflow_id,"workflow_run_id":run_id,
             "workflow_class":DB::string(existing, "workflow_class")?,"workflow_type":workflow_type,"business_key":business_key,
             "visibility_labels":DB::optional_document_row(existing, "visibility_labels")?,
-            // An empty PHP array projects as a list.
-            "memo":if memo.is_empty() { json!([]) } else { Value::Object(memo) },
-            "search_attributes":[],"outcome":outcome,"rejection_reason":rejection});
+            "memo":memo,"search_attributes":{},"outcome":outcome,"rejection_reason":rejection});
         Self::append(tx, &run_id, event, payload, None, Some(&command_id)).await?;
         tx.summary_changed(&run_id);
         let mut body = json!({"workflow_id":workflow_id,"run_id":run_id,"workflow_type":workflow_type,"namespace":namespace,
@@ -1563,9 +1561,7 @@ where
                 portable,
             ));
         }
-        let memo = super::memos::read_stored(self.memo_codec.clone(), stored).await?;
-        // PHP projects an empty memo map as an empty JSON array.
-        Ok(if memo.as_object().is_some_and(Map::is_empty) { json!([]) } else { memo })
+        super::memos::read_stored(self.memo_codec.clone(), stored).await
     }
 
     #[cfg(test)]
@@ -2099,7 +2095,7 @@ where
         if verified.is_some_and(|target| target.run_id != current_run || parameters != Some(&target.contract)) {
             return Err(super::signal_payloads::stale_validation());
         }
-        let mut validation_errors = json!([]);
+        let mut validation_errors = json!({});
         let mut rejection = if !active {
             Some((
                 StatusCode::CONFLICT,
@@ -2243,7 +2239,7 @@ where
         if let Some(digest) = digest {
             Self::record_command_intent(tx, &command_id, self.namespace.as_ref(), digest).await?;
         }
-        Ok(Ok(json!({"workflow_id":workflow_id,"run_id":current_run,"resolved_run_id":current_run,"requested_run_id":null,"signal_name":name,"command_id":command_id,"command_sequence":command_sequence,"workflow_type":workflow_type,"command_status":"accepted","command_source":source,"target_scope":"instance","outcome":"signal_received","reason":null,"rejection_reason":null,"validation_errors":[]})))
+        Ok(Ok(json!({"workflow_id":workflow_id,"run_id":current_run,"resolved_run_id":current_run,"requested_run_id":null,"signal_name":name,"command_id":command_id,"command_sequence":command_sequence,"workflow_type":workflow_type,"command_status":"accepted","command_source":source,"target_scope":"instance","outcome":"signal_received","reason":null,"rejection_reason":null,"validation_errors":{}})))
     }
 
     /// A refused signal's durable admission record: its rejected command,
@@ -2402,7 +2398,7 @@ where
         Ok(json!({"workflow_id":workflow_id,"run_id":run,"resolved_run_id":run,"requested_run_id":null,"signal_name":retained_name.unwrap_or_else(|| name.to_owned()),
             "command_id":command_id,"command_sequence":DB::optional_number(command, "command_sequence")?,"workflow_type":DB::optional_string(command, "workflow_type")?,
             "command_status":DB::string(command, "status")?,"command_source":"control_plane","target_scope":"instance",
-            "outcome":DB::optional_string(command, "outcome")?,"reason":null,"rejection_reason":null,"validation_errors":[],
+            "outcome":DB::optional_string(command, "outcome")?,"reason":null,"rejection_reason":null,"validation_errors":{},
             "retained":true,"intent_verified":intent == super::command_intent::Intent::Same}))
     }
 
@@ -2962,7 +2958,7 @@ where
         // the configured default is not capped.
         let timeout = match body.get("timeout_seconds") {
             None | Some(Value::Null) => default_wait,
-            Some(value) => super::laravel_validation::integer(value)
+            Some(value) => value.as_i64()
                 .filter(|t| (0..=60).contains(t))
                 .and_then(|t| u64::try_from(t).ok())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_poll_timeout"))?,
@@ -4164,8 +4160,8 @@ where
             let leased_at = now();
             #[cfg(test)]
             let leased_at = self.test_claim_at.unwrap_or_else(now);
-            // PHP exports an empty task payload as an array. Normalize it
-            // after validating the offer digest and before binding the claim.
+            // Read after validating the offer digest and before binding the
+            // claim: a payload an importer stored empty is a list or null.
             if matches!(kind, "workflow" | "activity") && !task_payload.is_object() {
                 if !task_payload.is_null() && !task_payload.as_array().is_some_and(Vec::is_empty) {
                     return Err(refuse(StatusCode::CONFLICT, "invalid_workflow_task_payload"));
@@ -4502,6 +4498,20 @@ where
                     }
                 }
             }
+            #[cfg(test)]
+            if let Some(request) = poll_request {
+                super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Claimed).await;
+            }
+            // Reading a long history can use up the lease before the worker
+            // has the task (Server #2160). The lease then starts here.
+            if kind == "workflow" {
+                let renewed = self.cancellation_lease_expiry(&run)?;
+                if renewed - expires >= chrono::Duration::seconds(1) {
+                    Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
+                        .bind(DB::bind_time(renewed)).bind(&task_id).execute(&mut **tx).await?;
+                    claim["lease_expires_at"] = json!(super::cooperative::timestamp(renewed));
+                }
+            }
             if let Some(request_id) = request_id {
                 Self::query("INSERT INTO dw_poll_receipts(worker_id,kind,request_id,task_id,attempt,response,expires_at,namespace) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
                     .bind(worker_id).bind(kind).bind(request_id).bind(&task_id).bind(attempt).bind(DB::document(&claim)).bind(DB::bind_time(after(120))).bind(self.namespace.as_ref()).execute(&mut **tx).await?;
@@ -4820,7 +4830,7 @@ where
             && (failure
                 .get("reason")
                 .and_then(Value::as_str)
-                .map(super::task_failures::php_trim)
+                .map(str::trim)
                 .is_some_and(|reason| matches!(reason, "version_marker_incompatible_range" | "activity_retry_policy_mismatch"))
                 // Published Rust Workers report their replay error in the
                 // message, without synthesizing PHP reason/sequence fields.
@@ -4873,7 +4883,7 @@ where
             fields.insert(super::task_failures::CONSECUTIVE_FAULTS.into(), json!(faults));
             for (field, target) in [("type", "failure_type"), ("reason", "failure_reason"), ("sequence", "failure_sequence")] {
                 let value = match failure.get(field) {
-                    Some(Value::String(value)) => Some(super::task_failures::php_trim(value)).filter(|value| !value.is_empty()).map(Value::from),
+                    Some(Value::String(value)) => Some(value.trim()).filter(|value| !value.is_empty()).map(Value::from),
                     value => value.filter(|value| value.is_i64()).cloned(),
                 };
                 match value {
@@ -5234,7 +5244,6 @@ where
                 }
                 "upsert_search_attributes" => {
                     reject_fields(command, &["type", "attributes", "attribute_types"])?;
-                    super::search_attribute_upserts::validate_shape(command, index)?;
                 }
                 "upsert_memo" => {
                     reject_fields(command, &["type", "entries"])?;
@@ -5428,7 +5437,7 @@ where
                         vec!["An abandoned remote activity requires a finite schedule_to_close_timeout.".to_owned()]));
                 }
             }
-            if let Some(error) = super::laravel_validation::failure_messages(errors) {
+            if let Some(error) = super::validation::failure(errors) {
                 return Err(error);
             }
         }
@@ -7466,11 +7475,11 @@ where
             return Ok(());
         };
         let mut payload = DB::document_row(&event, "payload")?;
-        let recorded = super::history_meter::php_json_len(&payload);
+        let recorded = super::history_meter::json_len(&payload);
         super::command_context::worker_terminal(&mut payload, &DB::string(&event, "event_type")?, worker);
         // The event was charged as recorded; the attribution's growth is
         // charged before the update (Workflow #930).
-        tx.charge_bytes(super::history_meter::php_json_len(&payload).saturating_sub(recorded))?;
+        tx.charge_bytes(super::history_meter::json_len(&payload).saturating_sub(recorded))?;
         // The only in-place history change: a cached read would miss it.
         tx.scope_history = None;
         Self::query("UPDATE workflow_history_events SET payload=$1 WHERE id=$2")

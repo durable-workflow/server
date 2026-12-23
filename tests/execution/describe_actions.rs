@@ -21,8 +21,8 @@ async fn describe_reports_php_actions_and_fields() {
             "can_terminate":true,"can_repair":true,"can_archive":false,
             "can_redrive":false,"redrive_blocked_reason":"run_not_failed"})
     );
-    assert_eq!(open["memo"], json!([]));
-    assert_eq!(open["search_attributes"], json!([]));
+    assert_eq!(open["memo"], json!({}));
+    assert_eq!(open["search_attributes"], json!({}));
     assert_eq!(open["updates_scope"], "selected_run");
     assert_eq!(open["updates"], json!([]));
     assert_eq!(open["compatibility_status"], "compatible");
@@ -82,7 +82,7 @@ async fn run_list_matches_php_entries() {
         ("compatibility_supported_in_fleet", json!(true)),
         ("compatibility_fleet_reason", Value::Null),
         ("closed_at", Value::Null),
-        ("memo", json!([])),
+        ("memo", json!({})),
     ] {
         assert_eq!(entry[field], expected, "{field}: {entry}");
         assert!(entry.get(field).is_some(), "{field}");

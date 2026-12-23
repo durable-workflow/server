@@ -74,229 +74,6 @@ pub(super) fn task_problem_badge(problem: bool, liveness: Option<&str>, wait: Op
     json!({"code":code,"label":label,"description":description,"tone":tone,"badge_visible":true})
 }
 
-/// PHP's `json_encode` of a decoded payload with `JSON_UNESCAPED_SLASHES`,
-/// from the stored text so that key order is the stored order.
-struct PhpJson<'a> {
-    bytes: &'a [u8],
-    at: usize,
-    out: String,
-}
-
-impl PhpJson<'_> {
-    fn space(&mut self) {
-        while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_whitespace() {
-            self.at += 1;
-        }
-    }
-
-    fn string(&mut self) -> Option<String> {
-        // Returns the decoded text; the caller decides how to emit it.
-        let start = self.at + 1;
-        let mut end = start;
-        while end < self.bytes.len() && self.bytes[end] != b'"' {
-            end += if self.bytes[end] == b'\\' { 2 } else { 1 };
-        }
-        let raw = std::str::from_utf8(self.bytes.get(self.at..=end)?).ok()?;
-        self.at = end + 1;
-        serde_json::from_str::<String>(raw).ok()
-    }
-
-    fn emit_string(&mut self, text: &str) {
-        self.out.push('"');
-        for character in text.chars() {
-            match character {
-                '"' => self.out.push_str("\\\""),
-                '\\' => self.out.push_str("\\\\"),
-                '\u{8}' => self.out.push_str("\\b"),
-                '\u{c}' => self.out.push_str("\\f"),
-                '\n' => self.out.push_str("\\n"),
-                '\r' => self.out.push_str("\\r"),
-                '\t' => self.out.push_str("\\t"),
-                character if character.is_ascii() && (character as u32) >= 0x20 => self.out.push(character),
-                character => {
-                    let mut units = [0; 2];
-                    for unit in character.encode_utf16(&mut units) {
-                        self.out.push_str(&format!("\\u{unit:04x}"));
-                    }
-                }
-            }
-        }
-        self.out.push('"');
-    }
-
-    fn number(&mut self) -> Option<()> {
-        let start = self.at;
-        while self.at < self.bytes.len() && matches!(self.bytes[self.at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-            self.at += 1;
-        }
-        let text = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
-        if text.parse::<i64>().is_ok() {
-            self.out.push_str(text);
-            return Some(());
-        }
-        let value: f64 = text.parse().ok()?;
-        self.out.push_str(&php_float(value));
-        Some(())
-    }
-
-    /// One object, its members in stored order.
-    fn object(&mut self) -> Option<()> {
-        self.at += 1;
-        self.out.push('{');
-        let mut first = true;
-        loop {
-            self.space();
-            if *self.bytes.get(self.at)? == b'}' {
-                self.at += 1;
-                break;
-            }
-            if *self.bytes.get(self.at)? == b',' {
-                self.at += 1;
-                self.space();
-            }
-            if !first {
-                self.out.push(',');
-            }
-            first = false;
-            let key = self.string()?;
-            self.emit_string(&key);
-            self.space();
-            if *self.bytes.get(self.at)? != b':' {
-                return None;
-            }
-            self.at += 1;
-            self.out.push(':');
-            self.value()?;
-        }
-        self.out.push('}');
-        Some(())
-    }
-
-    fn array(&mut self) -> Option<()> {
-        self.at += 1;
-        self.out.push('[');
-        let mut first = true;
-        loop {
-            self.space();
-            if *self.bytes.get(self.at)? == b']' {
-                self.at += 1;
-                break;
-            }
-            if *self.bytes.get(self.at)? == b',' {
-                self.at += 1;
-            }
-            if !first {
-                self.out.push(',');
-            }
-            first = false;
-            self.value()?;
-        }
-        self.out.push(']');
-        Some(())
-    }
-
-    fn value(&mut self) -> Option<()> {
-        self.space();
-        match *self.bytes.get(self.at)? {
-            b'{' => self.object()?,
-            b'[' => self.array()?,
-            b'"' => {
-                let text = self.string()?;
-                self.emit_string(&text);
-            }
-            b't' | b'f' | b'n' => {
-                for word in ["true", "false", "null"] {
-                    if self.bytes[self.at..].starts_with(word.as_bytes()) {
-                        self.out.push_str(word);
-                        self.at += word.len();
-                        return Some(());
-                    }
-                }
-                return None;
-            }
-            _ => self.number()?,
-        }
-        Some(())
-    }
-}
-
-/// PHP's `json_encode` of a float under `serialize_precision = -1`: the
-/// shortest digits, fixed notation unless the decimal point falls before
-/// four leading zeros or after fifteen digits, and `.0` on integral values.
-fn php_float(value: f64) -> String {
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let digits = mantissa.replace('.', "");
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let point = exponent + 1;
-    let sign = if value.is_sign_negative() && value != 0.0 { "-" } else { "" };
-    if point < -3 || point > 15 {
-        let mantissa = if digits.len() == 1 { format!("{digits}.0") } else { format!("{}.{}", &digits[..1], &digits[1..]) };
-        format!("{sign}{mantissa}e{}{}", if exponent < 0 { '-' } else { '+' }, exponent.abs())
-    } else if point <= 0 {
-        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
-    } else if digits.len() as i32 <= point {
-        format!("{sign}{digits}{}.0", "0".repeat((point - digits.len() as i32) as usize))
-    } else {
-        format!("{sign}{}.{}", &digits[..point as usize], &digits[point as usize..])
-    }
-}
-
-/// The re-encoded payload, its top-level keys in stored order and whether
-/// PHP decodes it to a list.
-fn payload_shape(raw: Option<&str>) -> (String, Vec<String>, bool, usize) {
-    let decoded: Value = raw.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or(Value::Null);
-    let raw = raw.unwrap_or("");
-    let keys = match &decoded {
-        Value::Object(_) => {
-            // Top-level keys in their stored order.
-            let mut keys = Vec::new();
-            let mut parser = PhpJson { bytes: raw.as_bytes(), at: 0, out: String::new() };
-            parser.space();
-            parser.at += 1;
-            loop {
-                parser.space();
-                match parser.bytes.get(parser.at) {
-                    Some(b'"') => {}
-                    Some(b',') => {
-                        parser.at += 1;
-                        continue;
-                    }
-                    _ => break,
-                }
-                let Some(key) = parser.string() else { break };
-                keys.push(key);
-                parser.space();
-                parser.at += 1;
-                parser.out.clear();
-                if parser.value().is_none() {
-                    break;
-                }
-            }
-            keys
-        }
-        Value::Array(items) => (0..items.len()).map(|index| index.to_string()).collect(),
-        _ => vec![],
-    };
-    let list = match &decoded {
-        Value::Array(_) => true,
-        Value::Object(_) => keys.iter().enumerate().all(|(index, key)| *key == index.to_string()),
-        _ => true,
-    };
-    let encoded = match &decoded {
-        Value::Object(_) | Value::Array(_) => {
-            let mut parser = PhpJson { bytes: raw.as_bytes(), at: 0, out: String::new() };
-            match parser.value() {
-                Some(()) => parser.out,
-                None => "{}".into(),
-            }
-        }
-        _ => "[]".into(),
-    };
-    let count = keys.len();
-    (encoded, keys, list, count)
-}
-
 /// PHP's `TaskRepairPolicy` predicates on one task row.
 struct TaskState {
     status: String,
@@ -457,7 +234,6 @@ where
         }
         Ok(snapshots)
     }
-
 
     /// `WorkerCompatibilityFleet::summaryForNamespace`.
     fn fleet_summary(&self, snapshots: &[(String, Option<String>, Vec<String>, DateTime<Utc>)]) -> Value {
@@ -772,13 +548,14 @@ where
             return Ok(Value::Null);
         };
         let raw = DB::optional_string(&event, "payload_text")?;
-        let (encoded, keys, list, count) = payload_shape(raw.as_deref());
+        let payload: Value = raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_else(|| json!({}));
+        let encoded = payload.to_string();
+        let keys: Vec<&String> = payload.as_object().map(|fields| fields.keys().collect()).unwrap_or_default();
         let summary = json!({"included":include,"encoding":"json","size_bytes":encoded.len(),
-            "top_level_type":if list { "list" } else { "object" },"top_level_key_count":count,
+            "top_level_type":"object","top_level_key_count":keys.len(),
             "top_level_keys":keys.iter().take(PAYLOAD_KEY_LIMIT).collect::<Vec<_>>(),
             "top_level_keys_truncated":keys.len() > PAYLOAD_KEY_LIMIT,"preview_max_bytes":PREVIEW_BYTES});
         let preview = include.then(|| {
-            // PHP's substr cuts bytes; a cut character becomes invalid UTF-8.
             let mut end = encoded.len().min(PREVIEW_BYTES);
             while !encoded.is_char_boundary(end) {
                 end -= 1;
@@ -1267,7 +1044,7 @@ fn diagnostics_payload(view: Diagnostics<'_>) -> Value {
     json!({"generated_at":json_time(Some(at)),"workflow_id":run.workflow_id,
         "run_id":run.run_id,"namespace":namespace,"diagnostic_status":diagnostic_status,"execution":execution,
         "pending_workflow_tasks":pending_tasks,"pending_activities":activities,"task_queue":task_queue,
-        "activity_task_queues":if activity_queues.is_empty() { json!([]) } else { Value::Object(activity_queues) },
+        "activity_task_queues":activity_queues,
         "recent_failures":failures,"recent_failures_truncated":truncated,
         "latest_workflow_task_failure":latest_failure,
         "compatibility":compact(json!({"run":{"compatibility":run.compatibility,
@@ -1449,22 +1226,6 @@ fn activity_routing_findings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn payload_summaries_reencode_as_php_json_encode_does() {
-        let stored = "{\"z\":\"a/b\",\"\u{e9}\":\"\u{3bb}\",\"n\":1.50,\"i\":7,\"x\":[1,{\"k\":null}]}";
-        let (encoded, keys, list, count) = payload_shape(Some(stored));
-        let escaped = format!("{{\"z\":\"a/b\",\"{0}u00e9\":\"{0}u03bb\",\"n\":1.5,\"i\":7,\"x\":[1,{{\"k\":null}}]}}", '\\');
-        assert_eq!(encoded, escaped);
-        assert_eq!((keys, list, count), (vec!["z".to_owned(), "\u{e9}".into(), "n".into(), "i".into(), "x".into()], false, 5));
-        assert!(payload_shape(Some("[1,2]")).2);
-        assert_eq!(payload_shape(Some("null")).0, "[]");
-        for (value, php) in [(100.0, "100.0"), (1e25, "1.0e+25"), (0.0001, "0.0001"), (1e-5, "1.0e-5"), (1e14, "100000000000000.0"),
-            (1e15, "1.0e+15"), (-2.5, "-2.5"), (0.0, "0.0"), (123456789012345678.0, "1.2345678901234568e+17")]
-        {
-            assert_eq!(php_float(value), php, "{value}");
-        }
-    }
 
     #[test]
     fn badges_follow_workflow_task_problem() {

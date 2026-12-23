@@ -130,8 +130,8 @@ async fn handler_failures_retry_and_deadlines_expire() {
     let attempts = retried["service_call_attempts"].as_array().unwrap();
     assert_eq!(attempts.iter().map(|attempt| attempt["retry_scheduled"].clone()).collect::<Vec<_>>(),
         [json!(true), json!(true), json!(false)], "{retried}");
-    assert_eq!((attempts[0]["status"].clone(), attempts[0]["scheduled_backoff_seconds"].clone(), attempts[2]["status"].clone()),
-        (json!("started"), json!(0), json!("failed")));
+    assert_eq!((attempts[0]["status"].clone(), attempts[0]["scheduled_backoff_seconds"].as_f64(), attempts[2]["status"].clone()),
+        (json!("started"), Some(0.0), json!("failed")));
     assert!(retried["started_at"].is_string() && retried["metadata"]["last_retry_failure"].is_object(), "{retried}");
 
     let (_, noretry) = execute(&app, "broken-noretry", json!({})).await;
@@ -225,7 +225,7 @@ async fn shared_admission_limits_count_per_boundary() {
         definition
     };
     catalog(&app, &[
-        ("rated", with_policy("async", json!({"rate_limit": {"requests_per_minute": 2, "retry_after_seconds": "7"}}))),
+        ("rated", with_policy("async", json!({"rate_limit": {"requests_per_minute": 2, "retry_after_seconds": 7}}))),
         ("held-sync", with_policy("sync", json!({"concurrency_limit": {"max_in_flight": 1}}))),
     ]).await;
 
@@ -394,7 +394,7 @@ async fn catalog_reads_list_the_recorded_calls() {
         shown["failure_type"].clone(), shown["linked_run_ref"].clone(), shown["deadline_policy"].clone()),
         (json!({"namespace": "partner", "workflow_instance_id": "wf-caller", "workflow_run_id": null, "in_observer_namespace": false}),
             json!(true), Value::Null, Value::Null, json!({"namespace": "default", "workflow_instance_id": second["linked_workflow_instance_id"],
-                "workflow_run_id": second["linked_workflow_run_id"], "in_observer_namespace": true}), json!([])));
+                "workflow_run_id": second["linked_workflow_run_id"], "in_observer_namespace": true}), json!({})));
     let (status, refused_shown) = request(&app, "GET", &format!("/api/service-catalog/calls/{}", refused["service_call_id"].as_str().unwrap()),
         Value::Null).await;
     assert_eq!((status, refused_shown["outcome"].clone()), (StatusCode::OK, json!("rejected_forbidden")));
