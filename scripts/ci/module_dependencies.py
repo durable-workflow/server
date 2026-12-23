@@ -23,11 +23,20 @@ GROUP = re.compile(r"\buse (?:super|crate::runtime)::\{(.*?)\};", re.S)
 TEST_MODULE = re.compile(r"^([ \t]*)#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))? )?mod \w+\s*\{\n", re.M)
 
 
+def git(*arguments, stdin=""):
+    return subprocess.run(["git", *arguments], input=stdin, capture_output=True, text=True, check=True).stdout
+
+
+def commit(name):
+    """The commit's ID. The name goes through stdin, so it can't be an option."""
+    found = re.match(r"([0-9a-f]{40,64}) commit ", git("cat-file", "--batch-check", stdin=f"{name}^{{commit}}\n"))
+    if not found:
+        sys.exit(f"{name} isn't a commit of this repository.")
+    return found[1]
+
+
 def sources(revision):
     """The text of each module at the revision, without comments and tests."""
-    def git(*arguments):
-        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=True).stdout
-
     modules = collections.defaultdict(str)
     for path in git("ls-tree", "-r", "--name-only", revision, ROOT).splitlines():
         name = path[len(ROOT):-3]
@@ -64,34 +73,37 @@ def dependencies(modules):
     return edges
 
 
+def finished(start, edges, seen):
+    """The unseen modules reachable from start, each after what it uses."""
+    order, stack = [], [(start, iter(sorted(edges[start])))]
+    seen.add(start)
+    while stack:
+        name, rest = stack[-1]
+        following = next((other for other in rest if other not in seen), None)
+        if following is None:
+            order.append(name)
+            stack.pop()
+        else:
+            seen.add(following)
+            stack.append((following, iter(sorted(edges[following]))))
+    return order
+
+
 def cycles(edges):
-    """Maps each module to its strongly connected component (Kosaraju)."""
+    """Maps each module to the group of modules that all reach each other (Kosaraju)."""
     order, seen = [], set()
     for start in edges:
-        stack = [(start, iter(sorted(edges[start])))] if start not in seen else []
-        seen.add(start)
-        while stack:
-            name, rest = stack[-1]
-            following = next((other for other in rest if other not in seen), None)
-            if following is None:
-                order.append(name)
-                stack.pop()
-            else:
-                seen.add(following)
-                stack.append((following, iter(sorted(edges[following]))))
-    back = collections.defaultdict(set)
+        if start not in seen:
+            order += finished(start, edges, seen)
+    back = {name: set() for name in edges}
     for name, used in edges.items():
         for other in used:
             back[other].add(name)
-    component = {}
+    group, seen = {}, set()
     for start in reversed(order):
-        stack = [start] if start not in component else []
-        while stack:
-            name = stack.pop()
-            if name not in component:
-                component[name] = start
-                stack.extend(other for other in back[name] if other not in component)
-    return component
+        if start not in seen:
+            group.update(dict.fromkeys(finished(start, back, seen), start))
+    return group
 
 
 def measure(modules):
@@ -105,7 +117,7 @@ def measure(modules):
 
 def main():
     base, head = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "HEAD"
-    before, after = measure(sources(base)), measure(sources(head))
+    before, after = measure(sources(commit(base))), measure(sources(commit(head)))
     print(f"Dependencies inside cycles: {len(before[0])} before, {len(after[0])} now")
     print(f"Modules in the largest cycle: {before[1]} before, {after[1]} now")
     print(f"Modules that add methods to Store: {before[2]} before, {after[2]} now")
