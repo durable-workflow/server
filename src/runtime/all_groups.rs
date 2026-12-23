@@ -433,12 +433,6 @@ impl AllHistory {
         Ok(closes)
     }
 
-    pub(super) fn complete(&self) -> bool {
-        self.groups
-            .values()
-            .all(|group| group.members.len() == group.size)
-    }
-
     /// Read the group immediately before the reported outcome. The earliest
     /// failure owns the enclosing uniform group, including any inner group.
     pub(super) fn cancel_remaining_plan(
@@ -814,7 +808,7 @@ mod tests {
 
         changed["condition_wait_occurrence_id"] = wait["condition_wait_occurrence_id"].clone();
         assert!(history.apply("ConditionWaitOpened", &changed));
-        assert!(history.complete());
+        assert!(history.groups.values().all(|group| group.members.len() == group.size));
         assert!(history.apply("ConditionWaitSatisfied", &changed));
     }
 }

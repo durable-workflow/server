@@ -36,6 +36,10 @@ If a change touches the API, change its description in
 If it touches the text of a page in [`docs/`](docs/), say what is true now, and
 leave the history to the release notes.
 
+Many modules in `src/runtime` depend on each other in circles, which makes them
+hard to change. CI refuses a change that adds to that. To see what yours does,
+commit it and run `python3 scripts/ci/module_dependencies.py origin/main`.
+
 ## Where things are
 
 | Folder | What's in it |

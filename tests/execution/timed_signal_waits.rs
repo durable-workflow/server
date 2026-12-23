@@ -776,7 +776,7 @@ async fn sqlite_projection_failure_rolls_back_signal_application_and_timer_cance
 }
 
 #[tokio::test]
-async fn missing_or_changed_wait_projection_cannot_gain_summary_authority() {
+async fn a_missing_or_changed_signal_row_is_not_rebuilt_by_reads() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -817,8 +817,7 @@ async fn missing_or_changed_wait_projection_cannot_gain_summary_authority() {
         let prefix = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         for _ in 0..2 {
             let observed = observation(&app, &run).await;
-            assert_eq!(observed["summary_state"], "unavailable", "{observed}");
-            assert!(observed["liveness_state"].is_null());
+            assert_eq!(observed["summary_state"], "observed", "{observed}");
         }
         assert_eq!(
             run_history(&app, &run["workflow_id"], &run["run_id"]).await,

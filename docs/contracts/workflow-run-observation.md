@@ -149,37 +149,39 @@ history. A summary persistence failure rolls back the owning transition,
 including its lease and attempt counter. Summaries retain the run's source
 timestamp, and active duration stays null until closure.
 
-The active classifier covers native task-only histories, ordinary condition and
-direct-signal waits, activity/timer waits, admitted sequential children and
-accepted updates. A condition remains waiting after signal receipt and claim,
-until the worker applies that input. Direct signal receipt makes its workflow
-task ready. The stored summary retains the current external wait's identity and
-source independently of task liveness. Each family's component qualification
-remains distinct from full observation API acceptance.
+## Open runs
 
-The already admitted two-member mixed activity/timer selection uses its
-individual waits. Activity liveness takes precedence while an authoritative
-activity remains open, followed by timer liveness and the selected workflow
-task. The first terminal member must have an immediately following
-`SelectionResolved` that binds its physical event ID, event type, durable
-operation identity and original selection metadata. A later loser cannot
-author a second winner. The bounded history reader checks these relationships
-across its sixteen-event pages. Open waits use the published rounded-millisecond
-opening timestamp and original wait identity in the committing transaction.
-Activity waits use their actual scheduled/started history clock. Activity start can
-therefore move the activity behind an earlier timer. Missing rows stay absent.
-Activity/timer [all-groups](parallel-all-groups.md), including nested barriers,
-retain individual waits without a selection winner. Other grouped leaf families,
-nested selection and remaining timeout-backed shapes stay unqualified.
+Every open run has a summary while its history is complete. It's written in the
+transaction that changes the run, from the run's tasks and from the wait rows in
+`workflow_run_waits`. An event of a type that it doesn't use changes only the
+counters. A run without a summary is therefore a fault, and system health
+reports it.
 
-Each summary refresh checks open wait projections against complete typed
-history. A missing or inconsistent projection makes the summary unavailable
-in that committing transition. Observation reads neither rebuild nor audit it.
-Other timeout-backed waits, unsupported concurrent wait families,
-compatibility/fleet classification and queue transport diagnostics remain open. These states
-remove the earlier summary in the committing transaction and expose unavailable
-measurements until their classifier is implemented. Independent wait projections
-retain their existing qualification.
+`liveness_state` says why the run doesn't stand still:
+
+| State | Meaning |
+| --- | --- |
+| `workflow_task_ready`, `workflow_task_leased`, and the same for `activity`, `timer` and other tasks | A worker can take this task, or has it |
+| `waiting_for_child`, `waiting_for_condition`, `waiting_for_signal` | The run waits for this step |
+| `timer_scheduled` | A timer is running |
+| `activity_running_without_task` | A worker runs the activity; its task is already closed |
+| `waiting_for_service_call` | A service call hasn't answered yet |
+| `waiting_for_cancellation` | The run or one of its scopes was cancelled, and the Server waits until its steps have stopped. `wait_deadline_at` says how long at most |
+| `workflow_task_claim_failed`, and the same for other tasks | No worker could claim the task |
+| `workflow_replay_blocked` | The workflow's code can't replay the run's history |
+| `repair_needed` | Nothing the Server knows of will continue the run |
+
+If several steps are open, the summary names one of them: an update first, then an
+activity, a timer, a child, a condition and a signal. Of several conditions or
+signals it names the latest.
+
+The repair pass gives a run in `repair_needed` a new task, with or without a build
+ID. If the workflow takes that turn and still waits for nothing, the pass doesn't
+repeat it: `repair_blocked_reason` is then `repair_had_no_effect`. The run stays
+visible as `repair_needed`, and an operator can still repair it by hand.
+
+A summary shows the wait rows as they are stored. Reading an observation neither
+rebuilds nor checks them.
 
 The execution controls can also write their observations as JSON lines:
 `DW_TEST_SUMMARY_REFERENCE=/path/to/evidence.jsonl` records stored counters and

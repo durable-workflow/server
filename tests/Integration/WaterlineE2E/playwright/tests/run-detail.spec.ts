@@ -1,49 +1,39 @@
 import { readFile } from 'node:fs/promises';
 import { authFile, envelopeResult, expect, openRun, tableRegion, test } from './fixtures';
 
-// Parity rows 22 to 45: the run summary, history and timeline with paging,
+// Parity rows 22 to 45: the run summary, steps and history with paging,
 // activities with their attempts and retry policy, failures, queries and the
 // history export.
 test.describe('run detail', () => {
   test.use({ storageState: authFile('viewer') });
 
-  test('history pages forward and the timeline charts the loaded events', async ({ page }) => {
+  test('the steps and the history page forward together', async ({ page }) => {
     await openRun(page, 'py-long-history');
     await expect(page.getByRole('heading', { level: 1, name: 'e2e.long-history' })).toBeVisible();
     await expect(page.getByText(/Completed/).first()).toBeVisible();
 
+    const steps = page.getByRole('list', { name: 'Steps of this run' });
+    await expect(steps.getByRole('listitem').first()).toContainText('e2e.step');
     await page.getByRole('tab', { name: /History/ }).click();
     const history = page.getByRole('list', { name: 'History events' });
-    await expect(page.getByText('100 events loaded')).toBeVisible();
-    await expect(history.getByRole('listitem')).toHaveCount(100);
-    await expect(history).toContainText('WorkflowStarted');
+    await expect(page.getByText('500 events loaded')).toBeVisible();
+    await expect(history.getByRole('listitem')).toHaveCount(500);
 
-    await page.getByRole('button', { name: 'Load more events' }).click();
-    await expect(page.getByText(/^(1\d\d) events loaded$/)).toBeVisible();
-    const total = await history.getByRole('listitem').count();
-    expect(total).toBeGreaterThan(100);
+    await page.getByRole('button', { name: 'Load more steps' }).click();
+    await expect(steps.getByRole('listitem')).toHaveCount(180);
     // Loading more kept the first page and added the rest, ending the run.
     await expect(history.getByRole('listitem').first()).toContainText('#1');
     await expect(history.getByRole('listitem').last()).toContainText('WorkflowCompleted');
     await expect(page.getByRole('button', { name: 'Load more events' })).toHaveCount(0);
-
-    // The timeline charts the forty activities from what is loaded.
-    await page.getByRole('tab', { name: 'Timeline' }).click();
-    const chart = page.getByRole('group', { name: 'Activities and timers' });
-    await expect(chart).toBeVisible();
-    await expect(chart.getByRole('img')).toHaveCount(40);
-  });
-
-  test('a fresh run page tells the timeline it has only the first history page', async ({ page }) => {
-    await openRun(page, 'py-long-history');
-    await page.getByRole('tab', { name: 'Timeline' }).click();
-    await expect(page.getByText('The timeline uses the 100 history events loaded so far. Load more history to extend it.')).toBeVisible();
-    await expect(page.getByRole('group', { name: 'Activities and timers' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Load more steps' })).toHaveCount(0);
   });
 
   test('a failed run shows its failure, activity attempts and retry policy', async ({ page }) => {
     await openRun(page, 'py-payment-declined');
     await expect(page.getByRole('heading', { level: 1, name: 'e2e.payment' })).toBeVisible();
+    const charge = page.getByRole('list', { name: 'Steps of this run' }).getByRole('listitem').filter({ hasText: 'e2e.charge-card' });
+    await expect(charge).toContainText('Failed attempt 3');
+    await expect(charge).toContainText('card declined for order-py-payment-declined');
     const failures = page.getByRole('region', { name: 'Failures' });
     await expect(failures).toContainText('card declined for order-py-payment-declined');
     await expect(failures).toContainText('PaymentDeclined');
@@ -79,7 +69,7 @@ test.describe('run detail', () => {
   test('a Go run waiting on a timer answers a query', async ({ page }) => {
     await openRun(page, 'go-order-timer');
     await expect(page.getByRole('heading', { level: 1, name: 'e2e.go-order' })).toBeVisible();
-    await expect(page.getByRole('region', { name: 'Summary' })).toContainText('Timer');
+    await expect(page.getByRole('list', { name: 'Steps of this run' })).toContainText('Wait 1 hour');
     await page.getByRole('tab', { name: 'Timers' }).click();
     await expect(tableRegion(page, 'Timers')).toContainText('3600 s');
 

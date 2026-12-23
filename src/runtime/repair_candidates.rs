@@ -7,11 +7,12 @@ use serde_json::{Value, json};
 /// `TaskRepairPolicy::SCAN_LIMIT`.
 pub(super) const SCAN_LIMIT: usize = 25;
 
-/// `missingTaskRunQuery`: open runs without a next task that need repair, or
+/// `missingTaskRunQuery`: open runs without a next task that need repair, unless
+/// the last one had no effect, or
 /// that wait for children which have all closed while no workflow task is open.
 macro_rules! missing_task_runs {
     () => {
-        "(liveness_state='repair_needed' OR (liveness_state='waiting_for_child' \
+        "((liveness_state='repair_needed' AND COALESCE(repair_blocked_reason,'')<>'repair_had_no_effect') OR (liveness_state='waiting_for_child' \
          AND NOT EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=workflow_run_summaries.id \
            AND t.task_type='workflow' AND t.status IN ('ready','leased')) \
          AND EXISTS (SELECT 1 FROM workflow_links l WHERE l.parent_workflow_run_id=workflow_run_summaries.id \

@@ -45,7 +45,7 @@ async def start_runs(client: Client) -> None:
     starts = [("e2e.greeting", workflow_id, [f"guest {workflow_id[-3:]}"]) for workflow_id in GREETINGS]
     starts += [("e2e.payment", workflow_id, [f"order-{workflow_id}"]) for workflow_id in PAYMENTS]
     starts += [("e2e.approval", workflow_id, [workflow_id]) for workflow_id in APPROVALS]
-    starts.append(("e2e.long-history", "py-long-history", [40]))
+    starts.append(("e2e.long-history", "py-long-history", [180]))
     for workflow_type, workflow_id, arguments in starts:
         await client.start_workflow(
             workflow_type=workflow_type,

@@ -314,7 +314,7 @@ store_methods! {
             return Ok(Projected::Current);
         };
         tx.summary_savepoint().await?;
-        Self::project_deferred_run_summary(tx, run_id).await?;
+        Self::project_run_summary(tx, run_id).await?;
         #[cfg(test)]
         let guarded = !tx.summary_guard_off;
         #[cfg(not(test))]

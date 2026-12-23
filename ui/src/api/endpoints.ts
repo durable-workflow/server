@@ -38,7 +38,7 @@ export const PAGE_SIZE = {
   taskQueues: 50,
   schedules: 50,
   scheduleHistory: 100,
-  history: 100,
+  history: 500,
   runs: 100,
   activities: 100,
   serviceCatalog: 25,
