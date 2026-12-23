@@ -61,7 +61,7 @@ function page(direction: 'next' | 'previous'): void {
       <button type="button" class="button button--small" :disabled="list.loading.value" @click="list.load()">Refresh</button>
     </header>
 
-    <form class="panel panel__body" aria-label="Schedule filters" @submit.prevent="apply">
+    <form v-if="rows.length > 0 || filtered" class="panel panel__body" aria-label="Schedule filters" @submit.prevent="apply">
       <div class="grid grid--filters">
         <div class="field">
           <label for="s-status">Status</label>
@@ -76,9 +76,9 @@ function page(direction: 'next' | 'previous'): void {
           <input id="s-type" v-model="draft.workflowType" type="text" autocomplete="off" />
         </div>
         <div class="field">
-          <label for="s-query">Visibility query</label>
+          <label for="s-query">Query</label>
           <input id="s-query" v-model="draft.query" type="search" autocomplete="off" aria-describedby="s-query-hint" />
-          <p id="s-query-hint" class="field__hint">Equality predicates joined by AND, for example <code>TaskQueue = 'billing'</code>.</p>
+          <p id="s-query-hint" class="field__hint">For example <code>TaskQueue = 'billing'</code>. Join several with AND.</p>
         </div>
       </div>
       <div class="button-row">
