@@ -1871,10 +1871,12 @@ mod tests {
         let flavor = Flavor::detect(&mut connection).await.unwrap();
         // The tables whose columns or indexes the step changes.
         let mut tables = flavor.previous_catalog().unwrap();
+        connection.execute("SET FOREIGN_KEY_CHECKS=0").await.unwrap();
         for (table, _) in UNUSED_INDEXES {
             connection.execute(AssertSqlSafe(format!("DROP TABLE {table}"))).await.unwrap();
             connection.execute(AssertSqlSafe(tables.remove(table).unwrap())).await.unwrap();
         }
+        connection.execute("SET FOREIGN_KEY_CHECKS=1").await.unwrap();
         for statement in child_summary_objects(flavor) {
             connection.execute(AssertSqlSafe(statement)).await.unwrap();
         }
