@@ -571,11 +571,12 @@ where
                 }
                 _ => UpdateFleet::default(),
             };
-            let replay_blocked = payload["replay_blocked"] == true;
+            let blocked_since = DB::optional_instant(row, "blocked_since")?;
+            let replay_blocked = blocked_since.is_some();
             let wait_kind = payload_text("workflow_wait_kind");
             let resume = payload_text("resume_source_kind");
             let summary_text = if replay_blocked {
-                "Workflow replay blocked."
+                "No worker could replay the run yet; it is tried again."
             } else if state.lease_expired(at) {
                 "Workflow task lease expired; waiting for recovery."
             } else if state.dispatch_failed() {
@@ -618,7 +619,7 @@ where
                 "connection":DB::optional_string(row,"connection")?,"queue":queue,
                 "workflow_wait_kind":wait_kind,"workflow_open_wait_id":payload_text("open_wait_id"),
                 "workflow_resume_source_kind":resume,"workflow_resume_source_id":payload_text("resume_source_id"),
-                "replay_blocked":replay_blocked,"replay_blocked_reason":payload_text("replay_blocked_reason")});
+                "replay_blocked":replay_blocked,"blocked_since":json_time(blocked_since)});
             if let Some(faults) = payload[super::task_failures::CONSECUTIVE_FAULTS].as_i64().filter(|faults| *faults > 0) {
                 projected["consecutive_fault_count"] = faults.into();
             }
@@ -786,7 +787,7 @@ where
             };
             failures.push(compact(json!({"failure_id":failure_id,"source_kind":DB::optional_string(row,"source_kind")?,
                 "source_id":DB::optional_string(row,"source_id")?,"propagation_kind":DB::optional_string(row,"propagation_kind")?,
-                "failure_category":DB::optional_string(row,"failure_category")?,"exception_class":DB::optional_string(row,"exception_class")?,
+                "failure_category":DB::optional_string(row,"failure_category")?,"exception_class":super::failure_commands::recorded_class(DB::optional_string(row,"exception_class")?),
                 "message":DB::optional_string(row,"message")?,"non_retryable":DB::number(row,"non_retryable")? != 0,
                 "handled":DB::number(row,"handled")? != 0,"created_at":json_time(DB::optional_instant(row,"created_at")?),
                 "supporting_event":supporting})));
@@ -795,7 +796,7 @@ where
     }
 
     async fn latest_task_failure(&self, run_id: &str) -> Result<Value> {
-        let Some(task) = Self::query("SELECT id,last_error,payload,updated_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='failed' ORDER BY updated_at DESC LIMIT 1")
+        let Some(task) = Self::query("SELECT id,last_error,payload,blocked_since,updated_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1")
             .bind(run_id).fetch_optional(&self.pool).await?
         else {
             return Ok(Value::Null);
@@ -803,9 +804,9 @@ where
         let payload = DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null);
         let text = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
         Ok(compact(json!({"task_id":DB::string(&task,"id")?,"message":DB::optional_string(&task,"last_error")?,
-            "type":text(&payload["failure_type"]).or_else(|| text(&payload["replay_blocked_failure_type"])),
+            "type":text(&payload["failure_type"]),
             "reason":text(&payload["failure_reason"]),"sequence":payload["failure_sequence"].as_i64(),
-            "replay_blocked":payload["replay_blocked"] == true,"recorded_at":json_time(DB::optional_instant(&task,"updated_at")?)})))
+            "replay_blocked":DB::optional_instant(&task,"blocked_since")?.is_some(),"recorded_at":json_time(DB::optional_instant(&task,"updated_at")?)})))
     }
 
     /// `WorkflowRunDiagnostics::pendingWorkflowRoutingFindings`.
@@ -1320,7 +1321,7 @@ fn pending_task_view(task: &Value) -> Value {
         "workflow_open_wait_id":task["workflow_open_wait_id"],
         "workflow_resume_source_kind":task["workflow_resume_source_kind"],
         "workflow_resume_source_id":task["workflow_resume_source_id"],"replay_blocked":task["replay_blocked"],
-        "replay_blocked_reason":task["replay_blocked_reason"],"task_missing":task["task_missing"],
+        "blocked_since":task["blocked_since"],"task_missing":task["task_missing"],
         "expected_task_id":task["expected_task_id"],"synthetic":task["synthetic"]}))
 }
 
@@ -1407,7 +1408,7 @@ fn findings(payload: &Value) -> Vec<Value> {
             "message":execution.get("liveness_reason").cloned().unwrap_or_else(|| json!("Workflow replay is blocked."))}));
     }
     if tasks.iter().any(|task| task["replay_blocked"] == true) {
-        findings.push(json!({"severity":"error","code":"workflow_replay_blocked","message":"A pending workflow task is replay-blocked."}));
+        findings.push(json!({"severity":"error","code":"workflow_replay_blocked","message":"No worker could replay a workflow task of this run yet. The Server keeps trying."}));
     }
     if let Some(task) = tasks.iter().find(|task| task["compatibility"].is_string() && task.get("compatibility_supported_in_fleet").is_some_and(|value| value != true)) {
         let compatibility = task["compatibility"].as_str().unwrap_or_default();

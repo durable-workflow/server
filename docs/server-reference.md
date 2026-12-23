@@ -16,7 +16,7 @@ restarts.
 Pin an immutable version tag or digest for production change control.
 
 ```bash
-export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.28.0}"
+export DW_SERVER_IMAGE="${DW_SERVER_IMAGE:-durableworkflow/server:3.75.0}"
 export DW_AUTH_TOKEN=dev-token
 docker volume create durable-workflow-sqlite
 
@@ -71,6 +71,62 @@ upgrades.
 The [Helm chart](../k8s/helm/durable-workflow/README.md#read-only-root-filesystems)
 configures the tested mounts for its standard deployments.
 
+### Official Image + MySQL or PostgreSQL
+
+Use this path to run the image against a MySQL or PostgreSQL database that you
+run yourself. The database user needs no special rights. The Server waits until
+the database accepts connections, and creates its tables on the first start.
+
+With MySQL:
+
+<!-- first-start:mysql -->
+```bash
+docker network create durable-workflow
+docker run -d --name durable-workflow-mysql --network durable-workflow \
+  -v durable-workflow-mysql:/var/lib/mysql \
+  -e MYSQL_DATABASE=durable_workflow \
+  -e MYSQL_USER=workflow \
+  -e MYSQL_PASSWORD=choose-a-password \
+  -e MYSQL_RANDOM_ROOT_PASSWORD=yes \
+  mysql:8.4
+docker run -d --name durable-workflow-server --network durable-workflow \
+  -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token \
+  -e DB_CONNECTION=mysql \
+  -e DB_HOST=durable-workflow-mysql \
+  -e DB_DATABASE=durable_workflow \
+  -e DB_USERNAME=workflow \
+  -e DB_PASSWORD=choose-a-password \
+  "$DW_SERVER_IMAGE"
+```
+<!-- /first-start:mysql -->
+
+With PostgreSQL:
+
+<!-- first-start:postgres -->
+```bash
+docker network create durable-workflow
+docker run -d --name durable-workflow-postgres --network durable-workflow \
+  -v durable-workflow-postgres:/var/lib/postgresql \
+  -e POSTGRES_DB=durable_workflow \
+  -e POSTGRES_USER=workflow \
+  -e POSTGRES_PASSWORD=choose-a-password \
+  postgres:18
+docker run -d --name durable-workflow-server --network durable-workflow \
+  -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token \
+  -e DB_CONNECTION=pgsql \
+  -e DB_HOST=durable-workflow-postgres \
+  -e DB_DATABASE=durable_workflow \
+  -e DB_USERNAME=workflow \
+  -e DB_PASSWORD=choose-a-password \
+  "$DW_SERVER_IMAGE"
+```
+<!-- /first-start:postgres -->
+
+If the Server doesn't start, `docker logs durable-workflow-server` says what is
+wrong and what to do.
+
 ### Official Image + Compose
 
 Use this path when you want a source-free stack: the native server backed by
@@ -124,7 +180,6 @@ sign in with `DW_AUTH_TOKEN`:
 
 ```bash
 export DW_WATERLINE_ENABLED=true
-export DW_WATERLINE_COOKIE_SECURE=false # plain HTTP, development only
 
 docker compose -f docker-compose.published.yml up -d --wait
 ```
@@ -189,16 +244,15 @@ Persistence and backups:
   `server_storage`, such as a shared mount, keeps its objects outside these
   volumes. Copy and verify that directory as part of the same recovery point.
 
-Back up with the Server stopped, as the native logical-backup procedure
-requires. Include stored routines (`--routines` carries the checkpoint catalog
-function) and restore into an empty database with `--binary-mode`:
+Back up with the Server stopped, and restore into an empty database with
+`--binary-mode`:
 
 ```bash
 docker compose --env-file durable-workflow.prod.env \
   -f docker-compose.published.yml stop server
 docker compose --env-file durable-workflow.prod.env \
   -f docker-compose.published.yml exec -T mysql \
-  sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --quick --hex-blob --no-tablespaces --routines --set-gtid-purged=OFF "$MYSQL_DATABASE"' \
+  sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --quick --hex-blob --no-tablespaces --set-gtid-purged=OFF "$MYSQL_DATABASE"' \
   > durable-workflow-$(date +%Y%m%d%H%M%S).sql
 docker compose --env-file durable-workflow.prod.env \
   -f docker-compose.published.yml up -d --wait
@@ -218,24 +272,11 @@ Upgrade order:
 5. Confirm `/api/ready`, `/api/cluster/info`, and worker registration before
    shifting external traffic.
 
-Patch releases within a native minor line keep the schema, so the steps above
-are enough. A release whose notes announce a schema change refuses to start on
-the older schema (`native_schema_upgrade_required`). For that release, stop the
-Server, back up, and run the new image's `schema-upgrade` once before step 4:
-
-```bash
-docker compose --env-file durable-workflow.prod.env \
-  -f docker-compose.published.yml stop server
-docker compose --env-file durable-workflow.prod.env \
-  -f docker-compose.published.yml run --rm --no-deps server schema-upgrade
-```
-
-See [Native schema upgrades](native-crate.md#native-schema-upgrades) for the
-upgrade report and refusals. If MySQL refuses the stored code with
-`native_child_checkpoint_trigger_privilege_required`, apply the
-`schema-checkpoint-ddl` output as `root`, as the `schema-install` service does,
-and rerun `schema-upgrade`
-([child summary checkpoints](native-crate.md#child-summary-checkpoints-on-mysql-and-mariadb)).
+Patch releases within a minor line keep the schema, so the steps above are
+enough. A release whose notes announce a schema change refuses to start on the
+earlier schema (`native_schema_upgrade_required`). For that release, stop the
+Server, back up, and run the new image's `schema-upgrade` once before step 4, as
+[Upgrading the Server](upgrading.md) shows.
 
 The image generates an internal runtime key automatically. Set `DW_SERVER_KEY`
 only if your deployment needs that key to remain stable across container
@@ -254,10 +295,9 @@ native API replicas behind a stateless load balancer on one external MySQL or
 PostgreSQL database, with independently scaled external SDK workers. Each
 replica runs the API and its maintenance (timers, schedules, repair and
 retention) in one process and coordinates through the database, so the shape
-has no Redis, queue worker, scheduler or bootstrap process. Prepare the schema
-once before the replicas start: `schema-bootstrap`, plus the staged checkpoint
-DDL on MySQL when the application account cannot create it. Route the load
-balancer on `/api/ready`; sticky sessions are not required.
+has no Redis, queue worker, scheduler or bootstrap process. The first replica on
+an empty database creates the tables. Route the load balancer on `/api/ready`;
+sticky sessions are not required.
 
 Replacing replicas one at a time is supported between patch releases of one
 native minor line, which share a schema. A release that changes the schema is
@@ -307,9 +347,8 @@ curl http://localhost:8080/api/ready
 
 Use Docker Compose v2.20 or later. The default project
 `durable-workflow-server-native-dev` uses the published Native stack and creates
-its own volumes. Native starts after the MySQL schema preparation services
-finish. To migrate an existing PHP database, follow the
-[Native takeover runbook](rust-server-upgrade-takeover.md).
+its own volumes. To move the database of a PHP Server, see
+[From the PHP Server](upgrading.md#from-the-php-server).
 
 ### Using the CLI
 
@@ -414,6 +453,16 @@ curl -X POST $SERVER/api/workflows \
 }
 ```
 
+<a id="json-input"></a>
+**`input` in plain JSON.** A list holds the arguments. An object is the only
+argument, so `"input": {"order_id": "order-42"}` is the same as
+`"input": [{"order_id": "order-42"}]`. The workflow gets the values as sent:
+names, spaces, empty texts and empty objects don't change. An object with
+exactly `codec` and `blob`, or `codec` and `external_payload`, is a payload
+envelope instead. The same holds for signals, queries, updates, standalone
+activities, stream messages and the webhook bridge. A schedule's `input` must be
+an envelope.
+
 ### 4. Register a Worker
 
 Before polling, register the worker with the server:
@@ -477,13 +526,20 @@ Without heartbeats the registration goes stale after a few missed intervals.
 Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
 until the worker sends a heartbeat or registers again. A poll that carries the
 current `registration_token` counts as a heartbeat, so a worker that polls with
-its token goes on after an outage. A registration that was superseded or
-deregistered stays over: its worker has to register again.
+its token goes on after an outage. A registration that was superseded stays
+over: its worker has to register again.
+
+If the Server has no record of the worker, every worker route except the
+activity task routes answers `worker_not_registered`. That happens after a
+start with an empty database, after somebody deregistered the worker, or when
+the Server deleted a registration without heartbeats
+(`DW_WORKER_REGISTRATION_RETENTION_SECONDS`). Nobody else holds the ID then, so
+the worker can register again. The result of an activity is still accepted.
 
 A heartbeat doesn't end the worker's own held polls. Registering the same
 `worker_id` again does: the earlier registration's polls return
-`stale_worker_registration`. So does a heartbeat that reports a different
-process in `process_metrics`.
+`stale_worker_registration`. A heartbeat that reports a different process in
+`process_metrics` ends only the polls that carry no `registration_token`.
 
 **Registering a `worker_id` again** replaces the earlier registration. The
 Server can't tell whether the process behind it has died, is the same process
@@ -1197,28 +1253,39 @@ successor. The repair closes the old turn at the recorded release and
 redispatches that same task so it can claim a new turn. The active cancellation
 deadline still applies.
 
-#### Recovering a replay-blocked run
+#### A run that no worker can replay
 
-When a worker reports that it cannot replay a run's history, for example after
-a deployment changed a condition key or a recorded command, the workflow task
-stays failed. The run and its history are kept. Workers are not offered that
-task again until an operator repairs the run. Deploy a compatible worker first, then
-send `POST /api/workflows/{id}/repair`. Repair makes the same task ready again
-on the same run with a higher attempt number. A signal or update that arrived
-before the failure is kept, and the replacement worker receives and consumes it.
+A changed workflow can fail to replay the history of a run that started with the
+old code, for example because a condition key or a recorded command is different.
+The run is then blocked. It stays open and keeps its history, and the Server tries
+it again by itself, for as long as it takes. The pause between two tries grows from
+a second to at most five minutes.
 
-A pending timer, a pending or running activity, an open child workflow and a
-waiting update don't stop a repair. They go on, and the repaired run sees their
-outcome. If more than one task of the run is blocked, one repair makes them all
-ready again. A run whose
-cancellation is requested can be repaired until its cleanup time is over. The
-task carries the request if it wasn't delivered yet, and the cleanup deadline
-stays the same.
+**What to do:** run a worker that can replay the history, for example by rolling
+back the change. That is all. When a new worker process registers on the task
+queue, the Server tries the blocked runs of that queue within about a minute.
 
-| Answer | Meaning | What to do |
-| --- | --- | --- |
-| `422 development_workflow_task_repair_active_work_unqualified` | The run has another ready or leased workflow task, for example because a timer fired or a signal arrived. `blocking_task_id` names it, and nothing changed | Let a worker that can replay the history run that task. If it's blocked too, repair the run then |
-| `409 cancellation_deadline_expired` | The run was cancelled and its cleanup time is over, so the Server is closing it | Nothing. The run can't be repaired |
+To see blocked runs, list the workflows with `task_attention=true` or look at
+`task_attention` in the run's description:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | `workflow_replay_blocked` |
+| `message`, `failure_type` | What the worker reported last |
+| `blocked_since` | The first of the failed tries in a row |
+| `consecutive` | How many tries in a row have failed |
+| `next_try_at` | When the Server offers the run again. `null` while a worker has it |
+| `workflow_task_id` | The task that is offered again |
+| `next_step` | What helps, in one sentence |
+
+`POST /api/workflows/{id}/repair` tries a blocked run now instead of at
+`next_try_at`. It changes nothing else, so a run that is repaired without a worker
+that can replay it is blocked again after the next try.
+
+Signals and updates that arrive meanwhile are kept. Timers, activities and child
+workflows go on, and when one of them ends, the run gets another try at once. A
+cancelled run can go on until its cleanup time is over; after that a repair answers
+`409 cancellation_deadline_expired`.
 
 #### Signal-with-start
 
@@ -1330,9 +1397,8 @@ A query answer carries the value in `result` and its Avro frame in
 envelope, as the PHP, Python and Rust SDKs do, gets that `result` returned as
 sent. A worker that sends only `result_envelope`, as the Go SDK does, gets the
 envelope projected into `result` with the run description's preview rules:
-int64 values stay exact JSON integers, bytes become
-`{"$type":"bytes","base64":"…"}`, and an empty map or one with integer-like
-keys becomes `{"$type":"map","entries":[…]}`. A protected frame becomes
+int64 values stay exact JSON integers, and bytes become
+`{"$type":"bytes","base64":"…"}`. A protected frame becomes
 `{"$type":"protected","version":1}` and is never opened. `result` stays `null`
 for an external payload reference, a frame that does not decode, or a blob or
 projection larger than the 256 KiB query result budget. Read `result_envelope`
@@ -1535,7 +1601,7 @@ curl -X POST $SERVER/api/activities \
 `activity_id` is optional: up to 128 letters, digits, `.`, `_`, `:` or `-`;
 the server generates one when it is omitted. `task_queue` defaults to
 `default`. `activity_class` is a free-form label for describe and list.
-`input` is a positional argument list or a payload envelope. `business_key`,
+`input` is [plain JSON](#json-input) or a payload envelope. `business_key`,
 `retry_policy` (`max_attempts`, `backoff_seconds`,
 `non_retryable_error_types`) and the timeouts
 `start_to_close_timeout_seconds`, `schedule_to_start_timeout_seconds`,
@@ -1749,8 +1815,11 @@ each consecutive accepted fault, and includes up to 255 milliseconds of
 stable per-run jitter, capped at 60 seconds. A task created after successful
 progress begins with a fresh count. Run describe exposes the selected pending
 retry in `workflow_task_retry`. That view and run diagnostics show its
-`consecutive_fault_count` and `available_at`. Replay holds
-and waiting-for-history acknowledgements use their own paths.
+`consecutive_fault_count` and `available_at`. The retry is the same task with a
+higher attempt number. If the worker can't replay the run's history, the pause
+grows up to five minutes, see
+[A run that no worker can replay](#a-run-that-no-worker-can-replay). A
+waiting-for-history acknowledgement isn't a fault.
 
 A continue-as-new refused as `promoted_build_unavailable` and reported with
 that failure reason backs off on the same schedule. An accepted build-id or
@@ -1836,8 +1905,11 @@ heartbeat and close carry it too; a session request without it is refused with
 workflow task with the token the activity request carried. An administrator
 can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
 no worker's token.
-This proof applies to every worker by default. Upgrade workers before upgrading
-the Server. `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
+This proof applies to every worker by default. Workers need the PHP SDK 3.49.0,
+the Python SDK 2.42.0 or the Rust SDK 5.11.1, or later. An older one is refused when it
+registers, with `409 worker_sdk_too_old` and the version it needs. Programs that only
+start workflows or ask about them can use older versions.
+`DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
 compatibility opt-down that requires the token only from declaring workers;
 non-declaring workers retain the cross-worker authorization exposure while it
 is selected.
@@ -1868,9 +1940,21 @@ never removed, nor is a silent registration that still holds an unexpired
 task lease. Removal retires the registration like deregistration; the
 worker's runs, pinned build ids, rollouts and pending tasks stay, so
 `GET /api/task-queues/{name}/build-ids` still reports a pinned build with
-pending tasks as `no_compatible_worker` after its last worker is removed. To
-remove a worker by hand at any time, call `DELETE /api/workers/{workerId}`
-with an admin token, or let the worker deregister itself on shutdown.
+pending tasks as `no_compatible_worker` after its last worker is removed.
+
+**To take work away from a worker**, choose by what you want:
+
+| You want | Do this |
+| --- | --- |
+| To stop one worker | Stop its process, for example with `SIGTERM`. The SDKs then deregister the worker. |
+| To replace the workers of a build | [Start the new ones, promote them, and retire the old build](https://durable-workflow.com/docs/polyglot/worker-build-id-rollout/) |
+| To stop a bad build at once | `dw task-queue:drain QUEUE --build-id=BUILD`. Its workers get no new tasks. Its open runs wait until `dw task-queue:resume`, and no other build takes them over. |
+| To remove a dead worker from the list | `DELETE /api/workers/{workerId}` with an admin token, or `dw worker:deregister` |
+
+Deleting only removes the Server's record. It doesn't stop the process, and
+the tasks that the worker holds go to other workers. A worker that still runs
+gets `worker_not_registered` on its next request. Depending on its SDK version,
+it registers again and goes on, or it ends.
 
 The current server advertises worker protocol `1.20` by default. Worker-plane
 requests should send the highest `X-Durable-Workflow-Protocol-Version` their SDK
@@ -1938,8 +2022,8 @@ Server-owned cache keys and metric label sets are governed by the bounded-growth
 policy in `config/dw-bounded-growth.php`; the human-readable inventory lives in
 `docs/bounded-growth.md`.
 
-Native runs only as a standalone HTTP server process, so cluster discovery
-publishes no `topology` manifest; `native_unqualified.topology` says so.
+The Server runs only as a standalone HTTP process, so cluster discovery
+publishes no `topology` manifest.
 `DW_SERVER_TOPOLOGY_SHAPE=embedded` or `split_control_execution`, and
 `DW_SERVER_PROCESS_CLASS=scheduler_node` or `worker_node`, refuse startup (see
 the configuration audit table below). PHP Server 2.x published a `topology`
@@ -2473,7 +2557,7 @@ run for an occurrence already exists, a repeated fire of it records the skip
 occurrence, so its run gets a generated ULID. Runs started before this change
 keep their generated IDs.
 
-The native development [scalar summary draft](schedule-list-scalar-summary.md) adds
+Each item of the schedule list also has
 counters, latest-instance identity, a nullable current-run summary and the stored
 `last_skip_reason` / `last_skipped_at` pair. The reason is nullable complete text
 with at most 64 Unicode scalars / 256 UTF-8 bytes. The nullable UTC timestamp
@@ -2594,42 +2678,27 @@ resumed the queue and when. It is not a concurrency cap: a cap setting of `0`
 never pauses a queue. See
 [the contract](contracts/task-queue-activity-dispatch-pause.md).
 
-Task queue responses include an `admission` object so operators can separate
-worker-local capacity from server-side queue and query-task admission limits. Workflow
-and activity entries report active worker count, configured slots from worker
-registrations, leased and ready counts, available slots, optional server-side
-queue and namespace active lease caps, optional queue and namespace per-minute
-dispatch caps, optional downstream budget-group dispatch caps, and a status such as
-`accepting`, `throttled`, `saturated`, `no_slots`, or `no_active_workers`. Set
-`DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_QUEUE` and
-`DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_QUEUE` to cap active leases per
-namespace/task queue. Set `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE`
-and `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE` to cap active leases
-across all task queues in a namespace. Set `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE` and
-`DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE` to smooth downstream dispatch per
-namespace/task queue. Set `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE`
-and `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE` to smooth
-tenant-wide dispatch across all queues in a namespace, or use
-`DW_TASK_QUEUE_ADMISSION_OVERRIDES` for exact queue and namespace overrides
-keyed by `namespace:task_queue`, `namespace:*`, `task_queue`, or `*`. Override
-entries may set `workflow_tasks.max_active_leases`,
-`workflow_tasks.max_active_leases_per_namespace`,
-`workflow_tasks.max_dispatches_per_minute`,
-`workflow_tasks.max_dispatches_per_minute_per_namespace`,
-`workflow_tasks.dispatch_budget_group`,
-`workflow_tasks.max_dispatches_per_minute_per_budget_group`,
-`activity_tasks.max_active_leases`,
-`activity_tasks.max_active_leases_per_namespace`,
-`activity_tasks.max_dispatches_per_minute`, or
-`activity_tasks.max_dispatches_per_minute_per_namespace`,
-`activity_tasks.dispatch_budget_group`, or
-`activity_tasks.max_dispatches_per_minute_per_budget_group`. Give several
-queues the same `dispatch_budget_group` when they share a rate-limited
-downstream dependency and should consume one namespace-scoped per-minute
-budget without throttling every queue in the namespace. Query-task
-entries report `server.query_tasks.max_pending_per_queue`, approximate pending
-count, remaining capacity, cache-lock support, and whether the queue is
-`accepting`, `full`, or `unavailable`.
+Task queue responses include an `admission` object that shows whether the
+workers of a queue can take more work. The workflow and activity entries
+report the number of active workers, the slots that these workers registered,
+the leased and ready tasks, the available slots and a `status`:
+
+| `status` | Meaning |
+| --- | --- |
+| `accepting` | At least one slot is free. |
+| `saturated` | Every slot is taken. |
+| `no_slots` | The active workers registered no slots for this kind of task. |
+| `no_active_workers` | No worker with a fresh heartbeat polls the queue. |
+
+The Server itself doesn't limit leases or dispatches, so the `server_max_…` and
+`server_remaining_…` fields are `null`. It
+[refuses to start](#settings-native-refuses) with a setting that asks for
+such a limit. To run fewer tasks at a time, lower the slots of the workers. To
+hold a queue, pause its activity dispatch.
+
+The query-task entry reports the approximate number of pending queries on the
+queue, the limit, the capacity that is left in the namespace, and whether it is
+`accepting` or `full`.
 
 ### Search Attributes
 - `GET /api/search-attributes` — List search attributes
@@ -2978,6 +3047,8 @@ DW_WATERLINE_ENABLED=true
 DW_WATERLINE_PATH=/waterline
 ```
 
+While it is off, `/waterline/` answers 404 and names this setting.
+
 Then open `https://<server>/waterline/` and sign in with a Server token. The
 published `durableworkflow/server` images include the UI. A
 Server built from source without it refuses to start when
@@ -3002,7 +3073,7 @@ describes the cookie, the session document and the API behind the UI.
 |---------|---------|---------|
 | `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` (8 hours) | A session's absolute lifetime, from 300 to 86400. |
 | `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` (30 minutes) | How long a session may go unused, from 60 up to the lifetime. |
-| `DW_WATERLINE_COOKIE_SECURE` | `true` | Mark the cookie `Secure`. Set `false` only when browsers reach Waterline over plain HTTP, such as on a development machine. |
+| `DW_WATERLINE_COOKIE_SECURE` | by address | Whether the session cookie is `Secure`, so that browsers keep it only over HTTPS. Without the setting it is, except for a page on `http://localhost`. Set `false` only when browsers reach Waterline from another machine over plain HTTP. |
 | `DW_WATERLINE_ENV_NAME`, `DW_WATERLINE_ENV_COLOR` | (unset) | An environment badge, such as a red `production`. |
 
 **Use an origin of its own.** Serve Waterline on a dedicated origin (scheme,
@@ -3081,7 +3152,7 @@ Server without a strip-prefix middleware. A rewrite such as
 `proxy_pass http://server:8080/;` (with a trailing `/`) or a strip-prefix rule
 breaks the UI: the browser would ask for `/ops/waterline/assets/...`, and the
 Server would see `/assets/...`. Keep TLS on the proxy and leave
-`DW_WATERLINE_COOKIE_SECURE` at `true`. The proxy does not need to forward
+`DW_WATERLINE_COOKIE_SECURE` unset. The proxy does not need to forward
 anything under `/api` for the UI, which calls only `{path}/session` and
 `{path}/api/*`.
 
@@ -3190,10 +3261,22 @@ a deprecation warning.
 The cookie is `__Secure-dw_waterline_session`, with `HttpOnly`,
 `SameSite=Strict`, `Path={path}` and `Secure`. Browsers accept a `__Secure-`
 cookie only when it was set over HTTPS with `Secure`, so a sibling site
-cannot plant one. Set `DW_WATERLINE_COOKIE_SECURE=false` only when browsers
-reach the Server over plain HTTP, such as on a development machine; the
-cookie is then `dw_waterline_session`, without `Secure`. A request that
-carries the session cookie more than once is refused with `400` and
+cannot plant one.
+
+On `http://localhost`, or another loopback address, the cookie is
+`dw_waterline_session`, without `Secure`, because Safari doesn't keep a
+`Secure` cookie there. The Server recognizes such a page by the
+`X-DW-Page-Origin` header, which the UI sends with every request, and by
+`Origin`; without either, by `Host`. From any other page it ignores that cookie.
+The scheme and host that a proxy reports don't matter.
+
+A sign-in from a page on plain HTTP and another host is refused with `400` and
+`reason: "https_required"`, because the browser wouldn't keep the cookie. Use
+HTTPS. `DW_WATERLINE_COOKIE_SECURE=false` allows it, and then every page gets the
+cookie without `Secure`, and others on the network can read the token and the
+session. `true` makes the cookie `Secure` on `http://localhost` too.
+
+A request that carries the session cookie more than once is refused with `400` and
 `reason: "multiple_session_cookies"`.
 Its value is 256 random bits. The database stores only the value's SHA-256
 hash in `dw_waterline_sessions`, with the role, the subject and the session's
@@ -3254,8 +3337,8 @@ export DW_SERVER_IMAGE=durable-workflow-server:native-local
 PHP Server 2.x is retired. Use the
 [retirement and recovery notice](security/retired-php-server-2026-11-13.md)
 to recover an existing PHP Server deployment and the
-[Native takeover runbook](rust-server-upgrade-takeover.md) to move its database
-to native.
+[upgrade guide](upgrading.md#from-the-php-server) to move its database to
+native.
 
 #### Native long-poll capacity
 
@@ -3330,6 +3413,16 @@ how many request workers are busy.
   transition's turn is still `pool_timeout`. A producer or registration can
   therefore take about 35 seconds before it answers during a stall: give
   clients an HTTP timeout above that.
+- A transition that holds its turn for a second or longer is logged as
+  `{"event":"runtime_transition_held",...}`. `held_ms` is the whole time,
+  `begin_ms` the time its transaction took to begin, and `operation` the place
+  in the Server's source that asked for the turn. On SQLite, `commit_ms` is the
+  part spent in the commit, which waits for the disk. MySQL, MariaDB and
+  PostgreSQL pass the turn on before the commit, so it isn't counted there.
+- With SQLite, the running Server keeps SQLite's temporary data in memory and
+  creates no files for it in `/var/tmp` or `/tmp`. Schema upgrades sort more
+  data and may still use such files
+  ([#2102](https://github.com/durable-workflow/server/issues/2102)).
 - A connection idle for a second or more is pinged before checkout for at
   most one second. One the database has not answered by then is handed out,
   so the request waits on its own statements instead of the stall counting
@@ -3377,8 +3470,9 @@ caps, so `DW_POLLING_CACHE_PATH` is not needed.
 Across Compose, plain Docker, and Kubernetes, the supported bootstrap contract
 is the same: on MySQL, MariaDB or PostgreSQL, run the image's
 `schema-bootstrap` command once before starting the API replicas (SQLite
-creates its schema on first start). A replica never creates or upgrades its
-schema on start. `/api/health` is a liveness check; `/api/ready` is the
+creates its schema on first start). A single Server also creates it itself when
+it starts on an empty database. A replica never upgrades an existing schema on
+start. `/api/health` is a liveness check; `/api/ready` is the
 readiness check to gate workers and load balancers. It checks the database,
 the native schema and the in-process maintenance loop.
 
@@ -3394,7 +3488,7 @@ PHP Server 2.11.8 is the final PHP Server release. Its images and tags remain
 published only for migration and verification. Review the
 [PHP retirement and security notice](security/retired-php-server-2026-11-13.md)
 and rehearse the migration on a restored database copy.
-See the [Native takeover runbook](rust-server-upgrade-takeover.md).
+See [From the PHP Server](upgrading.md#from-the-php-server).
 
 The checked-in Helm chart selects its Native image and chart version separately
 in `resources/release/source-release.json`. Run
@@ -3601,7 +3695,7 @@ backend `pg_stat_ssl` result does not prove the client-to-pooler leg.
 
 Each PostgreSQL pool connection keeps up to
 `DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` server-side prepared statements (see
-the [prepared-statement cache](native-crate.md#prepared-statement-cache)).
+the [prepared-statement cache](database.md#prepared-statements)).
 Direct connections and session pooling keep those statements on one database
 session. Transaction and statement pooling are not qualified for the native
 Server. Qualify the exact published image, pooler version, authentication,
@@ -3670,9 +3764,9 @@ replace every Server process that uses it.
 | `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` | `false` | Serve workflow workers registered with `avro_json_strict_v1` and `avro_json_workflow_task_responses_v2` (or `_v1`) without ever sending them binary Avro; tasks they cannot read are marked and left to binary-capable workers. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` and `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON workflow workers](#strict-avro-json-workflow-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |
-| `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](native-crate.md#staged-workflow-patches). |
+| `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](workflow-tasks.md#staged-patches). |
 | `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING` | `false` | Let tracked claims author grouped workflow-turn inputs. Requires `DW_WORKFLOW_TURN_ENROLLMENT`. Accepts `true`, `false`, `1` or `0`; other values, or the setting on without enrollment, refuse startup. |
-| `DW_ORDERED_CONDITION_WAIT_AUTHORING` | (unset) | `1` or `true` lets new workflow leases open timed waits with durable input ordering. Enable only after every Server that can process the database understands ordered waits. See [rolling out durable input ordering](native-crate.md#rolling-out-durable-input-ordering-for-timed-waits). |
+| `DW_ORDERED_CONDITION_WAIT_AUTHORING` | (unset) | `1` or `true` lets new workflow leases open timed waits with durable input ordering. Enable only after every Server that can process the database understands ordered waits. See [rolling out durable input ordering](workflow-tasks.md#ordered-waits). |
 | `DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` | `3` | Lost leases after which an open workflow task is flagged for attention in task diagnostics and the workflow list. A value that is not a positive integer uses the default. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
 | `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |
@@ -3698,7 +3792,7 @@ replace every Server process that uses it.
 | `DW_ASYNC_RUN_SUMMARY` | `false` | MySQL, MariaDB and PostgreSQL. Set `1` or `true` to project a run's summary (`workflow_run_summaries`: liveness, wait, next task, history counts) after the transition commits instead of under the writer lock. The transition writes one `dw_run_summary_outbox` row in place of the projection, and a background projector on the maintenance connection recomputes the same row outside the lock. A projection is applied only while its outbox row is still the run's newest, so an older projection never overwrites a newer one. Run descriptions, observations, history exports, diagnostics, Waterline operator views, Prometheus metrics, the retention pass and operator repairs wait, at most 1 s, for the projections committed before they began, on any node. Direct database readers can see a summary up to about 100 ms old, while the projector gathers queued runs into one transaction; visibility lists read the runs themselves and are unaffected. The maintenance loop sweeps outbox rows left by a crash on its first tick after start and every 15 s while the setting is on. SQLite ignores it. Off by default. See [run summaries after commit](design/async-run-summary.md). |
 | `DW_WATERLINE_ENABLED` | `false` | Serve the [operator UI (Waterline)](#operator-ui-waterline), its sessions and its cookie-authenticated API under `DW_WATERLINE_PATH`. A Server built without the UI refuses to start with this on. |
 | `DW_WATERLINE_PATH` | `/waterline` | Absolute base path for Waterline, with no trailing slash, not under `/api` or `/metrics`. |
-| `DW_WATERLINE_COOKIE_SECURE` | `true` | Set `false` to drop `Secure` from the session cookie when browsers use plain HTTP. |
+| `DW_WATERLINE_COOKIE_SECURE` | by address | Whether the session cookie is `Secure`. Unset: yes, except for a page on `http://localhost`. |
 | `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` | Absolute session lifetime, from 300 to 86400 seconds. |
 | `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` | Idle timeout, from 60 seconds up to the lifetime; defaults to the lifetime when that is shorter. |
 | `DW_WATERLINE_ENV_NAME` | (unset) | Environment badge name shown by Waterline, at most 64 characters. Replaces `WATERLINE_ENV_NAME`, which is still read when this is unset. |

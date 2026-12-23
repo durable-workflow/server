@@ -311,7 +311,7 @@ async fn activity_history_snapshots_preserve_the_persisted_repair_counter() {
 }
 
 #[tokio::test]
-async fn initial_json_boundary_matches_frozen_admission_and_survives_cold_open() {
+async fn initial_json_is_stored_as_sent_and_survives_cold_open() {
     let fixture: Value =
         serde_json::from_str(include_str!("../Fixtures/memo-initial-json-v1.json")).unwrap();
     let database = TestDatabase::new().await;
@@ -349,46 +349,36 @@ async fn initial_json_boundary_matches_frozen_admission_and_survives_cold_open()
                 .unwrap(),
         )
         .unwrap();
-        if case["accepted"] == false {
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{original}");
-            assert_eq!(
-                request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null)
-                    .await
-                    .0,
-                StatusCode::NOT_FOUND
-            );
-        } else {
-            assert_eq!(status, StatusCode::CREATED, "{original}");
-            if let Some(bits) = case["expected_avro_double_bits"].as_str() {
-                let (_, history) = request(
-                    &app,
-                    "GET",
-                    &format!(
-                        "/api/workflows/{id}/runs/{}/history",
-                        original["run_id"].as_str().unwrap()
-                    ),
-                    Value::Null,
-                )
-                .await;
-                let events = history["events"].as_array().unwrap();
-                assert_eq!(events.len(), 2);
-                assert_eq!(events[0]["event_type"], "StartAccepted");
-                assert_eq!(events[1]["event_type"], "WorkflowStarted");
-                for event in events {
-                    let number = &event["payload"]["memo"]["metadata"];
-                    assert!(number.as_i64().is_none());
-                    assert_eq!(
-                        format!("{:016x}", number.as_f64().unwrap().to_bits().swap_bytes()),
-                        bits
-                    );
-                }
+        assert_eq!(status, StatusCode::CREATED, "{original}");
+        if let Some(bits) = case["expected_avro_double_bits"].as_str() {
+            let (_, history) = request(
+                &app,
+                "GET",
+                &format!(
+                    "/api/workflows/{id}/runs/{}/history",
+                    original["run_id"].as_str().unwrap()
+                ),
+                Value::Null,
+            )
+            .await;
+            let events = history["events"].as_array().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["event_type"], "StartAccepted");
+            assert_eq!(events[1]["event_type"], "WorkflowStarted");
+            for event in events {
+                let number = &event["payload"]["memo"]["metadata"];
+                assert!(number.as_i64().is_none());
+                assert_eq!(
+                    format!("{:016x}", number.as_f64().unwrap().to_bits().swap_bytes()),
+                    bits
+                );
             }
-            originals.push((
-                id,
-                original["run_id"].as_str().unwrap().to_owned(),
-                case["expected"].clone(),
-            ));
         }
+        originals.push((
+            id,
+            original["run_id"].as_str().unwrap().to_owned(),
+            case["expected"].clone(),
+        ));
     }
     let raw = r#"{"workflow_id":"memo-json-history","workflow_type":"echo","task_queue":"test","input":{"codec":"avro","blob":"wwHioz3/VYAiNwA="},"memo":{"metadata":{"map":{},"numeric":{"1":"one","0":"zero"}},"deleted":null}}"#;
     let response = app
@@ -424,13 +414,13 @@ async fn initial_json_boundary_matches_frozen_admission_and_survives_cold_open()
     for event in history["events"].as_array().unwrap().iter().take(2) {
         assert_eq!(
             event["payload"]["memo"],
-            json!({"metadata":{"map":[],"numeric":{"1":"one","0":"zero"}},"deleted":null})
+            json!({"metadata":{"map":{},"numeric":{"1":"one","0":"zero"}},"deleted":null})
         );
     }
     originals.push((
         "memo-json-history".into(),
         run.into(),
-        json!({"map":[], "numeric":["zero","one"]}),
+        json!({"map":{}, "numeric":{"1":"one","0":"zero"}}),
     ));
     runtime.close().await;
     drop(app);
@@ -458,10 +448,6 @@ async fn initial_memo_survives_cold_open_and_uses_the_same_sequence_portable_val
     let app = router(runtime.clone());
     let value = json!({"integer":9007199254740993_i64, "optional":null,
         "unicode":"memo λ", "false":false, "list":[], "map":{}, "double":7.0});
-    let mut projected = value.clone();
-    projected["map"] = json!([]);
-    let mut admitted_value = value.clone();
-    admitted_value["map"] = json!([]);
     let (status, admitted) = request(
         &app,
         "POST",
@@ -483,7 +469,7 @@ async fn initial_memo_survives_cold_open_and_uses_the_same_sequence_portable_val
     );
     let (status, original) = request(&app, "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{original}");
-    assert_eq!(original["memo"], json!({"metadata":projected}));
+    assert_eq!(original["memo"], json!({"metadata":value}));
     assert_eq!(
         original["memo"]["metadata"]["integer"].as_i64(),
         Some(9007199254740993)
@@ -494,7 +480,7 @@ async fn initial_memo_survives_cold_open_and_uses_the_same_sequence_portable_val
     for event in history["events"].as_array().unwrap().iter().take(2) {
         assert_eq!(
             event["payload"]["memo"],
-            json!({"metadata":admitted_value, "deleted":null})
+            json!({"metadata":value, "deleted":null})
         );
     }
 

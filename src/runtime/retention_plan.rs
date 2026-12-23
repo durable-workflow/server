@@ -218,7 +218,7 @@ pub(crate) struct PlanRequest {
 
 pub(super) fn plan_request(body: &Value) -> Result<PlanRequest> {
     let (mode, days) = requested_retention(body)?;
-    let normalized = super::start_request::normalized(body.clone());
+    let normalized = super::laravel_validation::request_fields(body.clone());
     let rules: &[(&str, &[Rule])] = &[
         ("scan_limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_SCAN_LIMIT)]),
         ("hold_scan_limit", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_HOLD_SCAN_LIMIT)]),
@@ -248,7 +248,7 @@ pub(crate) struct ApplyRequest {
 
 pub(super) fn apply_request(body: &Value) -> Result<ApplyRequest> {
     let (mode, days) = requested_retention(body)?;
-    let normalized = super::start_request::normalized(body.clone());
+    let normalized = super::laravel_validation::request_fields(body.clone());
     let rules: &[(&str, &[Rule])] = &[
         ("policy_revision", &[Rule::Required, Rule::String, Rule::Max(100)]),
         ("plan_revision", &[Rule::Required, Rule::String, Rule::Max(100)]),

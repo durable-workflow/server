@@ -343,7 +343,7 @@ async fn authored_calls_to_a_missing_or_refusing_target_fail_with_typed_failures
     for event in &events {
         let payload = &event["payload"];
         assert_eq!((payload["status"].clone(), payload["exception_class"].clone(), payload["code"].clone()),
-            (json!("failed"), json!("RuntimeException"), json!(0)), "{payload}");
+            (json!("failed"), Value::Null, json!(0)), "{payload}");
         assert!(payload["message"].as_str().is_some_and(|message| !message.is_empty()), "{payload}");
         assert_eq!(payload["exception"]["type"], payload["exception_type"], "{payload}");
     }
@@ -414,7 +414,7 @@ async fn a_failed_update_fails_its_call_and_a_query_failure_reaches_the_caller()
     let history = run_history(&app, &task.0["workflow_id"], &task.0["run_id"]).await;
     let closed = service_events(&history);
     assert_eq!(kinds(&closed), [json!("ServiceCallStarted"), json!("ServiceCallFailed")], "{history}");
-    assert_eq!(closed[1]["payload"]["exception_type"], "RuntimeException", "{history}");
+    assert_eq!(closed[1]["payload"]["exception_type"], "handler_failed", "{history}");
     assert!(closed[1]["payload"]["message"].as_str().is_some_and(|message| message.contains("closed as terminated")), "{history}");
     assert_eq!(cold_history(&database, &caller_run).await, events);
     runtime.close().await;

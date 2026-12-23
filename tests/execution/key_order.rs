@@ -1,9 +1,7 @@
 use super::*;
 
-// Plain JSON input keeps document order, as published PHP's
-// PayloadEnvelopeResolver and Avro::toDatum encode it, and several invalid
-// search attributes on a start are reported in request order. The key-order
-// fixture records the same answers against published 2.11.7.
+// Plain JSON is stored as sent (Server #2107), in its order, and several
+// invalid search attributes on a start are reported in request order.
 
 async fn started(app: &Router, id: &str, input: Value) -> (StatusCode, Value) {
     request(app, "POST", "/api/workflows",
@@ -17,38 +15,16 @@ async fn stored_input(app: &Router, id: &str) -> (Value, Value) {
 }
 
 #[tokio::test]
-async fn plain_input_keeps_document_order_like_php() {
+async fn plain_input_keeps_document_order() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
 
-    // A nested map is encoded in document order: PHP's exact blob.
+    // A nested map is encoded in document order, not sorted.
     let (status, body) = started(&app, "nested-map", json!([{"zeta": 1, "alpha": {"yak": 2, "bee": 3}}, "x"])).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(stored_input(&app, "nested-map").await.1,
         json!("wwHioz3/VYAiNwwEDgQIemV0YQQCCmFscGhhDgQGeWFrBAQGYmVlBAYAAAoCeAA="));
-
-    // An object input is its values in document order (array_values).
-    for (id, input, values) in [
-        ("object-integer-keys", json!({"1": "a", "0": "b"}), json!(["a", "b"])),
-        ("object-named-keys", json!({"second": "b", "first": "a"}), json!(["b", "a"])),
-    ] {
-        let (status, body) = started(&app, id, input).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(stored_input(&app, id).await.0, values, "{id}");
-    }
-
-    // A nested object with an integer key is not a list unless its keys are
-    // 0 to n-1 in document order; PHP's serializer refuses it.
-    for (id, input) in [("nested-integer-keys", json!([{"1": "a", "0": "b"}])), ("nested-integer-key", json!([{"1": "a"}]))] {
-        let (status, body) = started(&app, id, input).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert_eq!(body["reason"], "validation_failed", "{body}");
-        assert_eq!(body["message"], "invalid_map_key: Avro Value maps require string keys; keys are never stringified.");
-        assert_eq!(body["errors"], json!({"workflow_type":
-            ["invalid_map_key: Avro Value maps require string keys; keys are never stringified."]}));
-        assert_eq!(request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null).await.0, StatusCode::NOT_FOUND);
-    }
 
     // A signal's plain arguments are stored the same way.
     let run = body_run(&app, "nested-map").await;
@@ -59,6 +35,117 @@ async fn plain_input_keeps_document_order_like_php() {
     let received: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalReceived").collect();
     assert_eq!(received[0]["payload"]["arguments"]["blob"], json!("wwHioz3/VYAiNwwCDgQIemV0YQQCCmFscGhhBAQAAA=="));
 
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// The values a stored Avro envelope holds, in their stored order.
+fn arguments(envelope: &Value) -> Payload {
+    ValueCodec::new().unwrap().decode(envelope["blob"].as_str().unwrap()).unwrap()
+}
+
+/// The Avro value of a JSON value: every object is a map.
+fn payload(value: &Value) -> Payload {
+    match value {
+        Value::Null => Payload::Null,
+        Value::Bool(value) => Payload::Boolean(*value),
+        Value::Number(value) => value.as_i64().map_or_else(|| Payload::Double(value.as_f64().unwrap()), Payload::Long),
+        Value::String(value) => Payload::String(value.clone()),
+        Value::Array(values) => Payload::Array(values.iter().map(payload).collect()),
+        Value::Object(values) => Payload::Map(values.iter().map(|(key, value)| (key.clone(), payload(value))).collect()),
+    }
+}
+
+/// What used to change on the way: member names, space around a text, an
+/// empty text, an empty object, and names that are numbers.
+fn order() -> Value {
+    json!({"order_id":"order-001","text":"  indented\n","empty":"","options":{},"by_position":{"0":"a","1":"b"},
+        "by_number":{"7":"g"},"list":[" y ","",{}],"codec":"h264"})
+}
+
+// An object is one argument, wherever plain input is read, and nothing in it
+// changes. A list holds the arguments.
+#[tokio::test]
+async fn json_input_arrives_as_it_was_sent() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "worker", json!(["echo"]), json!(["act"])).await;
+    let one = payload(&json!([order()]));
+
+    for (id, input, expected) in [
+        ("object", order(), json!([order()])),
+        ("list", json!([order(), " a ", ""]), json!([order(), " a ", ""])),
+        ("empty-object", json!({}), json!([{}])),
+        ("empty-list", json!([]), json!([])),
+        ("only-a-codec", json!({"codec":"h264"}), json!([{"codec":"h264"}])),
+    ] {
+        let (status, body) = started(&app, id, input).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (_, run) = request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null).await;
+        assert_eq!(arguments(&run["input_envelope"]), payload(&expected), "{id}");
+        assert_eq!(run["input"], expected, "{id}");
+    }
+
+    let last_signal = async |id: &str| {
+        let run = body_run(&app, id).await;
+        let history = run_history(&app, &json!(id), &run).await;
+        let received = history.as_array().unwrap().iter().rfind(|event| event["event_type"] == "SignalReceived").unwrap().clone();
+        arguments(&received["payload"]["arguments"])
+    };
+    let run = body_run(&app, "object").await;
+    for path in ["/api/workflows/object/signal/go".to_owned(), format!("/api/workflows/object/runs/{}/signal/go", run.as_str().unwrap())] {
+        let (status, body) = request(&app, "POST", &path, json!({"input": order()})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(last_signal("object").await, one, "{path}");
+    }
+    let (status, body) = request(&app, "POST", "/api/workflows/both/signal-with-start/go",
+        json!({"workflow_type":"echo","task_queue":"test","input":order(),"signal_input":order(),"request_id":"both"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(last_signal("both").await, one);
+    let (_, run) = request(&app, "GET", "/api/workflows/both", Value::Null).await;
+    assert_eq!(arguments(&run["input_envelope"]), one);
+
+    let (status, body) = request(&app, "POST", "/api/bridge-adapters/webhook/shop", json!({"action":"start_workflow","idempotency_key":"k1",
+        "target":{"workflow_type":"echo","workflow_id":"bridged","task_queue":"test"},"input":order()})).await;
+    assert!(status.is_success(), "{body}");
+    let (_, run) = request(&app, "GET", "/api/workflows/bridged", Value::Null).await;
+    assert_eq!(arguments(&run["input_envelope"]), one);
+
+    let (status, body) = request(&app, "POST", "/api/activities",
+        json!({"activity_id":"alone","activity_type":"act","task_queue":"test","input":order()})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let task = poll(&app, "worker", "activity").await;
+    assert_eq!(arguments(&task["arguments"]), one, "{task}");
+
+    // An envelope is recognized by its codec beside a payload, and a wrong
+    // codec there is still refused.
+    for codec in ["json", "avro-json"] {
+        let (status, body) = started(&app, "refused", json!({"codec":codec,"blob":"x"})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body["errors"]["input.codec"][0].as_str().unwrap().starts_with("unsupported_payload_codec"), "{body}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// A memo keeps its values too, at a start and in a schedule.
+#[tokio::test]
+async fn a_memo_is_read_back_as_it_was_sent() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let memo = json!({"note":" a ","empty":"","order":order()});
+    let (status, body) = request(&app, "POST", "/api/workflows",
+        json!({"workflow_id":" noted ","workflow_type":"echo","task_queue":"test","memo":memo})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (_, run) = request(&app, "GET", "/api/workflows/noted", Value::Null).await;
+    assert_eq!(run["memo"], memo);
+    let (status, body) = request(&app, "POST", "/api/schedules", json!({"schedule_id":"noted","spec":{"intervals":[{"every":"PT1H"}]},
+        "action":{"workflow_type":"echo","task_queue":"test"},"memo":memo})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (_, schedule) = request(&app, "GET", "/api/schedules/noted", Value::Null).await;
+    assert_eq!(schedule["memo"], memo, "{schedule}");
     runtime.close().await;
     database.remove().await;
 }

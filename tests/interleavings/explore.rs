@@ -46,7 +46,7 @@ pub(crate) struct Found {
 struct Outcome {
     /// Fingerprint and enabled actions of the state the prefix reached;
     /// `None` when the state was seen before.
-    expanded: Option<(u64, Vec<Action>)>,
+    expanded: Expanded,
     prefix: Vec<Action>,
     failure: Option<(Failure, String)>,
     /// The explicit steps taken, and whether each did anything.
@@ -89,6 +89,10 @@ pub(crate) struct Summary {
     pub(crate) diverged: usize,
     /// Orderings the budget left unexplored.
     pub(crate) waiting: usize,
+    /// Orderings that ended in a failure, so what follows them wasn't seen.
+    pub(crate) failed: usize,
+    /// Clock steps that went past a nearby deadline.
+    pub(crate) stretched: usize,
     /// Coverage by step type.
     pub(crate) steps: BTreeMap<String, Covered>,
 }
@@ -111,16 +115,28 @@ impl Summary {
 
     /// What was really explored: one line for the scenario, one per step type.
     pub(crate) fn coverage(&self) -> String {
-        let rest = if self.waiting == 0 { "every reachable state seen".to_owned() } else { format!("{} orderings left when the budget ended", self.waiting) };
+        let ended = self.failed + self.diverged;
+        let failed = format!("{ended} orderings ended in a failure, and what follows them wasn't explored");
+        let rest = match (self.states - ended, self.waiting, ended) {
+            (0, _, 0) => "nothing was explored".to_owned(),
+            (0, ..) => format!("nothing was explored: {failed}"),
+            (_, 0, 0) => "every reachable state seen".to_owned(),
+            (_, 0, _) => failed,
+            (_, waiting, 0) => format!("{waiting} orderings left when the budget ended"),
+            (_, waiting, _) => format!("{waiting} orderings left when the budget ended; {failed}"),
+        };
         let mut text = format!(
             "coverage {} on {}: {} orderings reached a new state, {} a known one, {} walks, {} diverged; {rest}",
             self.scenario,
             harness::backend(),
-            self.states,
+            self.states - ended,
             self.merged,
             self.walks,
             self.diverged,
         );
+        if self.stretched > 0 {
+            text.push_str(&format!("\n  {} clock steps went past a nearby deadline, so the order before it wasn't explored there", self.stretched));
+        }
         for (label, step) in &self.steps {
             text.push_str(&format!(
                 "\n  {label}: took effect in {} orderings, {} of them with at least two steps after it; did nothing {} times",
@@ -189,7 +205,7 @@ fn panic_failure(payload: Box<dyn std::any::Any + Send>) -> Failure {
 /// `parent` is the state that all steps but the last reached when they were
 /// first explored. Reaching another one means a step did something else this
 /// time, or nothing, and the search isn't exploring what it reports.
-async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option<u64>, seen: Arc<Mutex<HashSet<u64>>>) -> Outcome {
+async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option<Vec<String>>, seen: Arc<Mutex<HashSet<u64>>>) -> Outcome {
     match guarded(branch_execution(scenario, prefix.clone(), parent, seen)).await {
         Ok((effects, Ok(expanded))) => Outcome { expanded, prefix, failure: None, effects },
         Ok((effects, Err(failure))) => Outcome { expanded: None, prefix, failure: Some(failure), effects },
@@ -200,12 +216,12 @@ async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option
 /// The invariant that a replayed prefix reaches the state it reached before.
 pub(crate) const REPLAYED: &str = "prefix-replays";
 
-type Expanded = Option<(u64, Vec<Action>)>;
+type Expanded = Option<(Vec<String>, Vec<Action>)>;
 
 async fn branch_execution(
     scenario: &'static Scenario,
     prefix: Vec<Action>,
-    parent: Option<u64>,
+    parent: Option<Vec<String>>,
     seen: Arc<Mutex<HashSet<u64>>>,
 ) -> (Vec<(Action, bool)>, Result<Expanded, (Failure, String)>) {
     let mut world = World::open(scenario, true).await;
@@ -222,7 +238,7 @@ async fn branch_execution(
 async fn branch_steps(
     world: &mut World,
     prefix: Vec<Action>,
-    parent: Option<u64>,
+    parent: Option<Vec<String>>,
     seen: Arc<Mutex<HashSet<u64>>>,
 ) -> Result<Expanded, Failure> {
     world.checking = false;
@@ -233,26 +249,62 @@ async fn branch_steps(
         }
         world.server.specs = true;
         world.observe().await?;
-        if parent.is_some_and(|parent| parent != world.fingerprint()) && !model::skipped(REPLAYED) {
-            return Err(fail(REPLAYED, "replaying these steps, without the last, reached another state than when they were first explored"));
+        if let Some(parent) = parent
+            && !model::skipped(REPLAYED)
+            && let Some(difference) = difference(&parent, &world.state())
+        {
+            return Err(fail(REPLAYED, format!(
+                "replaying these steps, without the last, reached another state than when they were first explored: {difference}")));
         }
         world.checking = true;
         world.perform(last).await?;
     }
     world.checking = true;
     world.observe().await?;
-    let fingerprint = world.fingerprint();
+    let (state, fingerprint) = (world.state(), world.fingerprint());
     if !seen.lock().unwrap().insert(fingerprint) {
         return Ok(None);
     }
     let enabled = world.enabled();
     world.drain().await?;
-    Ok(Some((fingerprint, enabled)))
+    Ok(Some((state, enabled)))
+}
+
+/// The parts of two states that only one of them has.
+pub(crate) fn difference(first: &[String], now: &[String]) -> Option<String> {
+    let only = |these: &[String], those: &[String]| {
+        let mut rest = those.to_vec();
+        these.iter().filter(|part| match rest.iter().position(|other| other == *part) {
+            Some(at) => { rest.remove(at); false }
+            None => true,
+        }).cloned().collect::<Vec<_>>().join("; ")
+    };
+    (first != now).then(|| format!("first [{}], now [{}]", only(first, now), only(now, first)))
 }
 
 /// What replaying `prefix` reports when its parent's state was `parent`.
-pub(crate) async fn replayed_from(scenario: &'static Scenario, prefix: Vec<Action>, parent: u64) -> Option<Failure> {
+pub(crate) async fn replayed_from(scenario: &'static Scenario, prefix: Vec<Action>, parent: Vec<String>) -> Option<Failure> {
     branch(scenario, prefix, Some(parent), Arc::default()).await.failure.map(|(failure, _)| failure)
+}
+
+/// The state that `prefix` reaches, or why it ended.
+pub(crate) async fn reached(scenario: &'static Scenario, prefix: Vec<Action>) -> Vec<String> {
+    let run = async {
+        let mut world = World::open(scenario, true).await;
+        world.checking = false;
+        let mut result = Ok(());
+        for action in prefix {
+            if result.is_ok() { result = world.perform(action).await; }
+        }
+        if result.is_ok() { result = world.observe().await; }
+        let state = world.state();
+        world.close().await;
+        result.map(|()| state)
+    };
+    match guarded(run).await {
+        Ok(Ok(state)) => state,
+        Ok(Err(failure)) | Err(failure) => vec![format!("{}: {}", failure.invariant, failure.message)],
+    }
 }
 
 /// A seeded random walk of at most `steps` explicit steps, checked
@@ -410,9 +462,14 @@ async fn found(scenario: &'static Scenario, prefix: Vec<Action>, failure: Failur
 /// Explores one scenario: breadth-first over distinct states, then random walks.
 pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summary {
     let started = Instant::now();
+    let stretched = super::model::STRETCHED.load(std::sync::atomic::Ordering::Relaxed);
     let seen = Arc::new(Mutex::new(HashSet::new()));
     // Each ordering, with the state its parent reached.
-    let mut queue: VecDeque<(Vec<Action>, Option<u64>)> = VecDeque::from([(Vec::new(), None)]);
+    let mut queue: VecDeque<(Vec<Action>, Option<Vec<String>>)> = VecDeque::from([(Vec::new(), None)]);
+    if !scenario.opening.is_empty() {
+        let step = |label: &str| scenario.parse(label).unwrap_or_else(|| panic!("{}: no step {label}", scenario.name));
+        queue.push_front((scenario.opening.split(',').map(step).collect(), None));
+    }
     let mut summary = Summary {
         scenario: scenario.name,
         states: 0,
@@ -424,6 +481,8 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         merged: 0,
         diverged: 0,
         waiting: 0,
+        failed: 0,
+        stretched: 0,
         steps: BTreeMap::new(),
     };
     let mut told = Instant::now();
@@ -453,6 +512,10 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         summary.cover(scenario, &outcome.effects, outcome.expanded.is_some());
         if let Some((failure, diagnosis)) = outcome.failure {
             summary.diverged += usize::from(failure.invariant == REPLAYED);
+            if failure.invariant == REPLAYED {
+                eprintln!("diverged {}: {}", scenario.trace(&outcome.prefix), failure.message);
+            }
+            summary.failed += usize::from(failure.invariant != REPLAYED);
             if invariants.insert(failure.invariant) {
                 let how = format!("breadth-first search, depth {} (state {})", outcome.prefix.len(), summary.states + 1);
                 summary.found.push(found(scenario, outcome.prefix, failure, diagnosis, how).await);
@@ -469,7 +532,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         for action in enabled {
             let mut next = outcome.prefix.clone();
             next.push(action);
-            queue.push_back((next, Some(state)));
+            queue.push_back((next, Some(state.clone())));
         }
     }
     summary.waiting = queue.len();
@@ -489,6 +552,7 @@ pub(crate) async fn explore(scenario: &'static Scenario, budget: Budget) -> Summ
         }
     }
     summary.elapsed = started.elapsed();
+    summary.stretched = super::model::STRETCHED.load(std::sync::atomic::Ordering::Relaxed) - stretched;
     summary
 }
 

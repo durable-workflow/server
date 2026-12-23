@@ -20,7 +20,7 @@ underlying contract remains authoritative for shape evolution.
 **Shipped** (Server #1746). The native Server runs the whole Nexus surface:
 service calls written in workflow code, the client service-call routes and
 the caller history. Its `GET /api/cluster/info` reports `capabilities.nexus:
-true` and publishes `nexus_contract`, and its worker protocol lists
+true`, and its worker protocol lists
 `start_service_operation` in
 `worker_protocol.server_capabilities.supported_workflow_task_commands`, with
 `nexus_cooperative_cancellation: true` and
@@ -41,7 +41,7 @@ refused:
 
 | `exception_type` | When |
 |---|---|
-| `invocable_carrier_unavailable` | The operation is an invocable carrier (`invocable_http`) whose binding names no carrier the operator configured in `DW_INVOCABLE_CARRIERS_PATH` for the target namespace. Configured carriers run (see `service_execution`). Native does not publish `invocable_carrier_contract`, which describes the PHP Server's external-executor mappings. |
+| `invocable_carrier_unavailable` | The operation is an invocable carrier (`invocable_http`) whose binding names no carrier the operator configured in `DW_INVOCABLE_CARRIERS_PATH` for the target namespace. Configured carriers run (see `service_execution`). |
 | `issued_activity_unavailable` | The `activity_execution` binding names an already issued activity (`activity_execution_id`, or an owning workflow), which no lane runs for a workflow caller. |
 
 A request payload stored by reference (`{codec, external_payload}`) is read
@@ -69,89 +69,7 @@ A transient storage outage refuses the caller's completion with a retryable
 
 The slices that built this are in
 `docs/design/native-authored-service-calls.md`. The rest of this document
-describes the contract the published PHP 2.x Server defined, which native's
-`nexus: true` now means.
-
-## Machine-readable contract
-
-The authoritative machine-readable contract is published from
-`GET /api/cluster/info` at `nexus_contract`:
-
-- `schema: durable-workflow.v2.nexus.contract`
-- `version: 2`
-- `result_schema: durable-workflow.v2.nexus-runtime.result`
-- `parity_target` — the parity name and the per-pair-integration
-  guarantee Nexus replaces.
-- `underlying_execution_contract` — the schema string of the contract
-  (`durable-workflow.v2.service-execution.contract`) that owns the
-  lifecycle / outcome / handler-binding shape.
-- `addressing` — the field set callers use to identify a Nexus
-  operation, the caller workflow run, and the durable call id.
-- `wire_surface` — every HTTP route an SDK must call (registration,
-  invocation, describe, cancel, caller-side history index).
-- `operation_modes`, `lifecycle_statuses`, `outcomes`,
-  `handler_binding_kinds` — re-exports of the underlying
-  service-execution contract's enumerations, kept in lock-step.
-- `retry_durability` — the durability and retry contract a Nexus call
-  inherits from the durable record.
-- `namespace_acl_enforcement` — the points where the boundary gate
-  enforces target-namespace ACLs.
-- `multi_namespace_caller_pattern` — the contract that one Nexus
-  service in namespace B serves callers from any A1..An without
-  per-caller registration.
-- `caller_history_surface` — the per-workflow caller-indexed view of
-  outbound Nexus calls.
-- `artifact_policy`, `required_matrix`, `required_scenarios`,
-  `scenario_evidence_requirements`, and `coverage_gate` — the
-  published-artifact conformance cells and pass evidence a host runner
-  must exercise before Nexus can count as passing product evidence.
-- `host_runner_contract` — on native,
-  `scripts/conformance/native-sdk-published-artifacts.sh --scope nexus
-  --result-dir <result-dir>`, which writes `nexus-result.json`. It drives the
-  service-call surface through the published PHP and Python SDK clients and
-  the CLI, and runs authored caller workflows for PHP→PHP, PHP→Python,
-  Python→PHP and Python→Python, each invoking its service exactly once across
-  a SIGKILL and cold replay of the caller's worker. `retired_runner` names
-  the PHP-stack handoff at `scripts/conformance/nexus-published-artifacts.sh`,
-  retired in Server #1727, and `native_runners` lists the native runners. If
-  a host reaches this handoff but leaves required cells uncovered, the
-  handoff records focused `not_covered` findings with `runnerBlocked=false`
-  rather than another runner-blocked ledger row.
-- `result_gate` and `finding_policy` — the pass requirements and
-  root-cause routing for failures, unsupported cells, and coverage gaps.
-  The gate rejects `pass` when any required artifact version is missing,
-  rolling, or placeholder-like (`latest`, `current`, `head`, `1.x`, and
-  similar), when any required artifact source is missing, source-like, or on
-  the wrong published channel for the artifact (`durableworkflow/server` image,
-  `durable-workflow/cli` release asset, Packagist Workflow/Waterline package,
-  or PyPI `durable-workflow` package), when `artifact_source_verification`
-  does not prove that each exact source resolved to a downloadable public
-  asset, package, or image manifest,
-  when pass scenarios omit their advertised scenario-specific evidence,
-  when the shared-service tenant invocation cells omit the concrete
-  request, response, service-call record, or caller-history evidence used
-  to prove that `tenant-a` and `tenant-b` reached the same shared
-  `Greeter.greet` endpoint,
-  when PHP/Python service-call matrix cells omit caller workflow id/run id,
-  caller and service SDK language, operation name, request payload,
-  response-or-failure surface, durable service-call id, artifact tuple, or
-  published `durable-workflow/sdk` PHP caller-process evidence plus
-  Workflow PHP and Python service-worker execution evidence,
-  when replay evidence omits call ids, caller-history rows, target
-  service logs, restart timing, a single-invocation count, or a
-  duplicate-call assertion, when cancellation evidence omits
-  caller-history rows, target service logs, cancellation timing, the
-  measured propagation duration, documented-window confirmation, or the
-  typed cancellation observed by the service,
-  when adversarial refusal cells omit request, response, no-dispatch
-  evidence, caller-history query evidence, successful caller-history query
-  status, or proven caller-history state, when retry-attempt visibility or
-  authorization non-disclosure evidence contradicts the Nexus contract, when the
-  source-free evidence field is omitted, or when the evidence reports local
-  product source checkouts as artifacts under test.
-- `sdk_implementation_notes` — the rules SDKs must follow when wiring
-  Nexus calls and Nexus services into workflow code.
-- `out_of_scope` — the surfaces explicitly outside the Nexus contract.
+describes the contract behind `nexus: true`.
 
 ## Built-in SDK client coverage
 
@@ -462,10 +380,7 @@ SDKs implementing Nexus calls and Nexus services MUST:
 ## Cross-references
 
 - Underlying execution contract:
-  `durable-workflow.v2.service-execution.contract`, named by
-  `nexus_contract.underlying_execution_contract`. PHP Server 2.x also
-  exported it from `GET /api/cluster/info` at `service_execution_contract`;
-  the native Server doesn't.
+  `durable-workflow.v2.service-execution.contract`.
 - Cross-namespace service-call lifecycle and outcome contract:
   `docs/architecture/workflow-service-calls-architecture.md` in the
   workflow runtime.
@@ -474,5 +389,3 @@ SDKs implementing Nexus calls and Nexus services MUST:
   runtime.
 - Auth composition contract:
   `docs/contracts/auth-composition.md` for principal resolution.
-- Parity tracker row that owns the Nexus capability:
-  `docs/temporal-compatibility-parity.md`.

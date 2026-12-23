@@ -79,7 +79,7 @@ async fn system_metrics_count_a_failed_workflow_task_and_the_namespace_state_lik
         ("workflow_runs", 2),
         ("open_workflow_runs", 2),
         ("worker_registrations", 1),
-        ("workflow_tasks", 3),
+        ("workflow_tasks", 2),
         ("pending_workflow_tasks", 2),
         ("workflow_commands", 2),
         ("schedules", 0),
@@ -98,7 +98,7 @@ async fn system_metrics_bound_the_failure_series_and_report_server_wide_summary_
     for index in 0..21 {
         start_type(&app, &format!("bounded-{index:02}"), &format!("type-{index:02}")).await;
     }
-    database.execute("UPDATE workflow_tasks SET status='failed', attempt_count=1 WHERE task_type='workflow'").await;
+    database.execute("UPDATE workflow_tasks SET last_error='metrics failure', attempt_count=1 WHERE task_type='workflow'").await;
     database.execute("UPDATE workflow_tasks SET attempt_count=3 WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_type='type-20')").await;
     database.execute("DELETE FROM workflow_run_summaries WHERE id IN (SELECT id FROM workflow_runs WHERE workflow_type='type-05')").await;
 

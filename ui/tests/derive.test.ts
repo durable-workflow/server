@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { ActivityRecord, HistoryEvent, RunObservation } from '@/api/types';
-import { eventSummary, runDiagnostics, signalsFromHistory, timelineRows, timersFromHistory } from '@/run/derive';
+import type { ActivityRecord, HistoryEvent, RunDebug, RunObservation, WorkflowDescribe } from '@/api/types';
+import { formatTimestamp } from '@/lib/format';
+import { eventSummary, runDiagnostics, signalsFromHistory, timersFromHistory } from '@/run/derive';
 
 const events: HistoryEvent[] = [
   { sequence: 1, event_type: 'WorkflowStarted', timestamp: '2026-12-11T10:00:00Z', payload: { workflow_type: 'Order' } },
@@ -24,17 +25,30 @@ describe('history derivations', () => {
   it('lists received signals with their input', () => {
     expect(signalsFromHistory(events)).toEqual([expect.objectContaining({ name: 'approve', input: ['yes'], sequence: 3 })]);
   });
-
-  it('builds timeline rows in start order', () => {
-    const activities = [
-      { id: 'a1', sequence: 5, type: 'Charge', status: 'completed', started_at: '2026-12-11T10:00:05Z', closed_at: '2026-12-11T10:00:06Z' },
-    ] as ActivityRecord[];
-    const rows = timelineRows(activities, timersFromHistory(events));
-    expect(rows.map((row) => row.id)).toEqual(['timer-t1', 'activity-a1']);
-  });
 });
 
 describe('runDiagnostics', () => {
+  it('says why a run is blocked, since when, and when the next try is', () => {
+    const describe = {
+      task_attention: {
+        reason: 'workflow_replay_blocked', message: 'replay failed at sequence 1', blocked_since: '2026-12-11T10:00:00Z',
+        consecutive: 4, next_try_at: '2026-12-11T10:09:00Z', next_step: 'Run a worker with code that can replay this run.',
+      },
+    } as unknown as WorkflowDescribe;
+    const debug = { latest_workflow_task_failure: { attempt_count: 4 }, pending_workflow_tasks: [{ attempt_count: 4 }] } as unknown as RunDebug;
+    const shown = runDiagnostics({ describe, observation: null, debug, activities: [] });
+    expect(shown.map((item) => item.id)).toEqual(['replay-blocked']);
+    expect(shown[0]!.title).toContain(formatTimestamp('2026-12-11T10:00:00Z'));
+    expect(shown[0]!.detail).toBe(
+      `replay failed at sequence 1 Run a worker with code that can replay this run. Failed tries: 4. Next try: ${formatTimestamp('2026-12-11T10:09:00Z')}.`,
+    );
+  });
+
+  it('does not call an ordinary failure a replay failure', () => {
+    const debug = { latest_workflow_task_failure: { attempt_count: 1, replay_blocked: false }, pending_workflow_tasks: [] } as unknown as RunDebug;
+    expect(runDiagnostics({ describe: null, observation: null, debug, activities: [] })).toEqual([]);
+  });
+
   it('flags repeated activity failures and long condition waits with the fixed thresholds', () => {
     const activities = [
       { id: 'a1', sequence: 2, type: 'Charge', status: 'running', attempts: [1, 2, 3].map((n) => ({ id: `x${n}`, attempt_number: n, status: 'failed' })) },

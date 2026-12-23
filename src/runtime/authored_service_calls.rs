@@ -281,16 +281,16 @@ impl Authored<'_> {
         });
         if !accepted || call.status == "failed" {
             let failure = failure_payload(&surface);
-            for key in ["type", "class", "message", "code"] {
-                let name = match key { "type" => "exception_type", "class" => "exception_class", other => other };
+            for key in ["type", "message", "code"] {
+                let name = if key == "type" { "exception_type" } else { key };
                 payload[name] = failure[key].clone();
             }
             payload["exception"] = failure;
         }
         if call.status == "cancelled" {
             let message = string_from(at(&surface, "failure_message")).unwrap_or_else(|| "Service operation cancelled.".into());
-            let failure = json!({"class": "RuntimeException", "type": "service_call_cancelled", "message": message, "code": 0});
-            for (name, key) in [("exception_type", "type"), ("exception_class", "class"), ("message", "message"), ("code", "code")] {
+            let failure = json!({"type": "service_call_cancelled", "message": message, "code": 0});
+            for (name, key) in [("exception_type", "type"), ("message", "message"), ("code", "code")] {
                 payload[name] = failure[key].clone();
             }
             payload["exception"] = failure;
@@ -321,7 +321,7 @@ fn failure_payload(surface: &Value) -> Value {
         .or_else(|| string_from(at(surface, "message")))
         .or_else(|| string_from(at(surface, "reason")))
         .unwrap_or_else(|| "Service operation failed.".into());
-    json!({"class": "RuntimeException", "type": kind, "message": message, "code": 0})
+    json!({"type": kind, "message": message, "code": 0})
 }
 
 /// `ServiceCallWorkflowDelivery::terminalPayload`: the admission event's
@@ -377,8 +377,8 @@ fn terminal_payload(call: &Call, admission: &Value) -> Value {
         let message = string_from(at(&failure, "typed_error_message"))
             .or_else(|| call.failure_message.clone())
             .unwrap_or_else(|| "Service operation failed.".into());
-        for (key, value) in [("exception_type", json!(kind)), ("exception_class", json!("RuntimeException")), ("message", json!(message)),
-            ("code", json!(0)), ("exception", json!({"class": "RuntimeException", "type": kind, "message": message, "code": 0}))]
+        for (key, value) in [("exception_type", json!(kind)), ("message", json!(message)),
+            ("code", json!(0)), ("exception", json!({"type": kind, "message": message, "code": 0}))]
         {
             payload[key] = value;
         }

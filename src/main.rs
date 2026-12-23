@@ -457,13 +457,30 @@ fn auth_driver_allowed(driver: &str, release: bool) -> Result<(), &'static str> 
 /// grow with it.
 const THREAD_STACK_BYTES: usize = 64 * 1024 * 1024;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    tokio::runtime::Builder::new_multi_thread()
+fn main() -> std::process::ExitCode {
+    let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(THREAD_STACK_BYTES)
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()
+        .map_err(Into::into)
+        .and_then(|runtime| runtime.block_on(run()));
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", durable_workflow_server::runtime::explain(&*error));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// A schema command's refusal: the stable reason on a line of its own, for
+/// scripts, then what it means and what to do.
+fn print_refusal(reason: &str) {
+    eprintln!("{reason}");
+    if let Some(advice) = durable_workflow_server::runtime::advice(reason) {
+        eprintln!("{advice}");
+    }
 }
 
 /// `backup-hold release --owner <uuid>` and `backup-hold inspect`: what a
@@ -543,44 +560,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return history_archive_command();
     }
     if let Some(command) = env::args().nth(1) {
-        if env::args().count() != 2
-            || !matches!(
-                command.as_str(),
-                "schema-bootstrap"
-                    | "schema-check"
-                    | "schema-upgrade"
-                    | "schema-checkpoint-ddl"
-                    | "upgrade-inspect"
-                    | "upgrade-queue-inspect"
-                    | "upgrade-payload-inspect"
-                    | "upgrade-fingerprint"
-                    | "upgrade-prepare-sqlite"
-                    | "upgrade-takeover"
-            )
-        {
-            return Err("unknown development command".into());
+        if env::args().count() != 2 || !matches!(command.as_str(), "schema-bootstrap" | "schema-check" | "schema-upgrade") {
+            return Err(format!(
+                "unknown command {command}. The commands are schema-bootstrap, schema-check, schema-upgrade, backup-hold and history-archive."
+            ).into());
         }
         let backend = env::var("DB_CONNECTION").unwrap_or_default();
-        if command == "schema-checkpoint-ddl" {
-            use durable_workflow_server::runtime::schema_upgrade;
-            if !matches!(backend.as_str(), "mysql" | "mariadb") {
-                return Err("schema-checkpoint-ddl requires DB_CONNECTION=mysql or mariadb".into());
-            }
-            return match schema_upgrade::mysql_checkpoint_ddl(mysql_options()?).await {
-                Ok(ddl) => {
-                    print!("{ddl}");
-                    Ok(())
-                }
-                Err(error) => {
-                    let reason = match error {
-                        RuntimeError::Refused { reason, .. } => reason,
-                        _ => "storage_unavailable",
-                    };
-                    eprintln!("{reason}");
-                    Err("checkpoint DDL export refused".into())
-                }
-            };
-        }
         if command == "schema-upgrade" {
             use durable_workflow_server::runtime::schema_upgrade;
             let result = match backend.as_str() {
@@ -606,208 +591,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         RuntimeError::Refused { reason, .. } => reason,
                         _ => "storage_unavailable",
                     };
-                    eprintln!("{reason}");
+                    print_refusal(reason);
                     Err("native schema upgrade refused".into())
                 }
             };
-        }
-        if command == "upgrade-prepare-sqlite" {
-            if backend != "sqlite" {
-                return Err("upgrade-prepare-sqlite requires DB_CONNECTION=sqlite".into());
-            }
-            let path = env::var("DB_DATABASE").map_err(|_| "DB_DATABASE is required")?;
-            return match durable_workflow_server::runtime::upgrade::prepare_sqlite_source(&path).await
-            {
-                Ok(report) => {
-                    println!("{report}");
-                    Ok(())
-                }
-                Err(error) => {
-                    let reason = match error {
-                        RuntimeError::Refused { reason, .. } => reason,
-                        _ => "upgrade_prepare_unavailable",
-                    };
-                    eprintln!("{reason}");
-                    Err("SQLite source preparation refused".into())
-                }
-            };
-        }
-        if command == "upgrade-takeover" {
-            use durable_workflow_server::runtime::upgrade::{
-                queue_binding::QueueSourceConfig, takeover,
-            };
-            if !matches!(backend.as_str(), "sqlite" | "pgsql" | "mysql" | "mariadb") {
-                eprintln!("upgrade_takeover_backend_unqualified");
-                return Err("upgrade takeover refused".into());
-            }
-            let fingerprint = env::var("DW_UPGRADE_BACKUP_FINGERPRINT")
-                .map_err(|_| "DW_UPGRADE_BACKUP_FINGERPRINT is required")?;
-            // The original Laravel queue transport, as for upgrade-queue-inspect.
-            let (connection, default_connection, default_queue) = (
-                env::var("DW_RUST_UPGRADE_QUEUE_CONNECTION")
-                    .map_err(|_| "original queue connection is required")?,
-                env::var("DW_RUST_UPGRADE_QUEUE_DEFAULT_CONNECTION")
-                    .map_err(|_| "original default queue connection is required")?,
-                env::var("DW_RUST_UPGRADE_QUEUE_DEFAULT_QUEUE")
-                    .map_err(|_| "original default transport queue is required")?,
-            );
-            let queues = QueueSourceConfig {
-                connection: &connection,
-                default_connection: &default_connection,
-                default_queue: &default_queue,
-            };
-            let result = if backend == "pgsql" {
-                takeover::take_over_postgres(postgres_options()?, &fingerprint, &queues).await
-            } else if backend != "sqlite" {
-                takeover::take_over_mysql(mysql_options()?, &fingerprint, &queues).await
-            } else {
-                let path = env::var("DB_DATABASE").map_err(|_| "DB_DATABASE is required")?;
-                takeover::take_over_sqlite(&path, &fingerprint, &queues).await
-            };
-            return match result {
-                Ok(report) => {
-                    println!("{report}");
-                    Ok(())
-                }
-                Err(error) => {
-                    let reason = match error {
-                        RuntimeError::Refused { reason, .. } => reason,
-                        _ => "upgrade_takeover_unavailable",
-                    };
-                    eprintln!("{reason}");
-                    Err("upgrade takeover refused".into())
-                }
-            };
-        }
-        if command == "upgrade-fingerprint" {
-            use durable_workflow_server::runtime::upgrade::fingerprint;
-            let result = match backend.as_str() {
-                "sqlite" => {
-                    let path = env::var("DB_DATABASE").map_err(|_| "DB_DATABASE is required")?;
-                    fingerprint::fingerprint_sqlite_cli(&path).await
-                }
-                "mysql" | "mariadb" => fingerprint::fingerprint_mysql(mysql_options()?).await,
-                "pgsql" => fingerprint::fingerprint_postgres(postgres_options()?).await,
-                _ => {
-                    return Err(
-                        "upgrade fingerprint requires DB_CONNECTION=sqlite, pgsql, mysql or mariadb"
-                            .into(),
-                    );
-                }
-            };
-            return match result {
-                Ok(report) => {
-                    println!("{report}");
-                    Ok(())
-                }
-                Err(error) => {
-                    let reason = match error {
-                        RuntimeError::Refused { reason, .. } => reason,
-                        _ => "upgrade_fingerprint_unavailable",
-                    };
-                    eprintln!("{reason}");
-                    Err("upgrade source fingerprint refused".into())
-                }
-            };
-        }
-        if matches!(
-            command.as_str(),
-            "upgrade-inspect" | "upgrade-queue-inspect" | "upgrade-payload-inspect"
-        ) {
-            use durable_workflow_server::runtime::upgrade::{
-                self, queue_binding::QueueSourceConfig,
-            };
-            // Apache's allocation setting is process-global and write-once.
-            // This standalone command sets its small ceiling before any Avro
-            // decoder is constructed; the HTTP runtime keeps its own policy.
-            if command == "upgrade-payload-inspect"
-                && apache_avro::util::max_allocation_bytes(65536) != 65536
-            {
-                return Err("upgrade_inline_codec_budget_unavailable".into());
-            }
-            // These describe the original Laravel queue transport, not SDK
-            // task queues or a newly selected native execution destination.
-            let queue_options = if command == "upgrade-queue-inspect" {
-                Some((
-                    env::var("DW_RUST_UPGRADE_QUEUE_CONNECTION")
-                        .map_err(|_| "original queue connection is required")?,
-                    env::var("DW_RUST_UPGRADE_QUEUE_DEFAULT_CONNECTION")
-                        .map_err(|_| "original default queue connection is required")?,
-                    env::var("DW_RUST_UPGRADE_QUEUE_DEFAULT_QUEUE")
-                        .map_err(|_| "original default transport queue is required")?,
-                ))
-            } else {
-                None
-            };
-            let queues =
-                queue_options
-                    .as_ref()
-                    .map(
-                        |(connection, default_connection, default_queue)| QueueSourceConfig {
-                            connection,
-                            default_connection,
-                            default_queue,
-                        },
-                    );
-            let result = match backend.as_str() {
-                "sqlite" => {
-                    let path = env::var("DB_DATABASE").map_err(|_| "DB_DATABASE is required")?;
-                    upgrade::inspect_sqlite_cli(
-                        &path,
-                        queues.as_ref(),
-                        command == "upgrade-payload-inspect",
-                    )
-                    .await
-                }
-                "mysql" | "mariadb" => {
-                    if command == "upgrade-payload-inspect" {
-                        upgrade::inspect_mysql_payloads(mysql_options()?).await
-                    } else {
-                        match queues.as_ref() {
-                            Some(config) => {
-                                upgrade::inspect_mysql_queues(mysql_options()?, config).await
-                            }
-                            None => upgrade::inspect_mysql(mysql_options()?).await,
-                        }
-                    }
-                }
-                "pgsql" => {
-                    if command == "upgrade-payload-inspect" {
-                        upgrade::inspect_postgres_payloads(postgres_options()?).await
-                    } else {
-                        match queues.as_ref() {
-                            Some(config) => {
-                                upgrade::inspect_postgres_queues(postgres_options()?, config).await
-                            }
-                            None => upgrade::inspect_postgres(postgres_options()?).await,
-                        }
-                    }
-                }
-                _ => {
-                    return Err(
-                        "upgrade inspection requires DB_CONNECTION=sqlite, pgsql, mysql or mariadb"
-                            .into(),
-                    );
-                }
-            };
-            match result {
-                Ok(report) => {
-                    println!("{report}");
-                    if report["status"] == "unqualified" {
-                        eprintln!("upgrade_source_payload_metadata_unqualified");
-                        return Err("upgrade source inspection refused".into());
-                    }
-                }
-                Err(error) => {
-                    let reason = match error {
-                        RuntimeError::Refused { reason, .. } => reason,
-                        _ => "upgrade_inspection_unavailable",
-                    };
-                    eprintln!("{reason}");
-                    return Err("upgrade source inspection refused".into());
-                }
-            }
-            return Ok(());
         }
         let result = match backend.as_str() {
             "pgsql" => {
@@ -855,8 +642,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 RuntimeError::Database(_) if tls_required => database_tls::CONNECTION_FAILED.reason,
                 _ => "storage_unavailable",
             };
-            eprintln!("{reason}");
-            return Err("development schema command refused".into());
+            print_refusal(reason);
+            return Err("schema command refused".into());
         }
         println!("{{\"backend\":\"{backend}\",\"schema_version\":2,\"status\":\"ready\"}}");
         return Ok(());
@@ -980,7 +767,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metrics_token = metrics_token_setting()?;
     let viewer_token = native_token_setting("DW_VIEWER_TOKEN")?;
     let token = auth_setting("DW_AUTH_TOKEN", "WORKFLOW_SERVER_AUTH_TOKEN")?
-        .ok_or("DW_AUTH_TOKEN (or WORKFLOW_SERVER_AUTH_TOKEN) is required")?;
+        .ok_or("DW_AUTH_TOKEN (or WORKFLOW_SERVER_AUTH_TOKEN) is required. Set it to a secret of your own. Clients and workers send it to the Server.")?;
     if token.trim().is_empty() {
         return Err("DW_AUTH_TOKEN must not be empty".into());
     }

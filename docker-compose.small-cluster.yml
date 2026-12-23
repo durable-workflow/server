@@ -3,9 +3,8 @@ name: durable-workflow-server-small-cluster
 # Two Native Server replicas on one external MySQL or PostgreSQL database
 # behind a stateless load balancer. Each replica runs the API and maintenance
 # in one process, so the cluster has no Redis, queue worker, scheduler or
-# bootstrap job. schema-plan prepares the schema once before either replica
-# starts; on MySQL, schema-install applies any staged checkpoint DDL as the
-# database administrator, as in docker-compose.published.yml.
+# bootstrap job. The first replica to start creates the tables, and the other
+# one waits for it.
 #
 # scripts/smoke-small-cluster.sh runs this file once per database profile
 # (mysql, pgsql). Its rolling mode starts both replicas on
@@ -43,61 +42,14 @@ x-server-healthcheck: &server-healthcheck
   retries: 60
 
 x-server-dependencies: &server-dependencies
-  schema-plan:
-    condition: service_completed_successfully
-  schema-install:
-    condition: service_completed_successfully
+  mysql:
+    condition: service_healthy
+    required: false
+  pgsql:
+    condition: service_healthy
     required: false
 
 services:
-  schema-plan:
-    image: ${DW_SMALL_CLUSTER_SCHEMA_IMAGE:-${DW_SMALL_CLUSTER_PREDECESSOR_IMAGE:-${DW_SMALL_CLUSTER_IMAGE:?Set the Native Server image the small-cluster smoke runs}}}
-    environment: *server-database
-    depends_on:
-      mysql:
-        condition: service_healthy
-        required: false
-      pgsql:
-        condition: service_healthy
-        required: false
-    volumes:
-      - schema_plan:/app/storage
-    entrypoint: [bash, -ec]
-    command:
-      - |
-        umask 077
-        plan=/app/storage/checkpoint.sql
-        errors=/app/storage/bootstrap.stderr
-        : > "$$plan"
-        if durable-workflow-server schema-bootstrap 2>"$$errors"; then
-          exit 0
-        fi
-        if grep -Fxq native_child_checkpoint_trigger_privilege_required "$$errors"; then
-          durable-workflow-server schema-checkpoint-ddl >"$$plan"
-        else
-          cat "$$errors" >&2
-          exit 1
-        fi
-
-  schema-install:
-    image: ${DW_SMALL_CLUSTER_MYSQL_IMAGE:-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b}
-    profiles: ["mysql"]
-    user: "1000:1000"
-    network_mode: service:mysql
-    depends_on:
-      schema-plan:
-        condition: service_completed_successfully
-    environment:
-      MYSQL_PWD: ${DB_ROOT_PASSWORD:-root}
-    volumes:
-      - schema_plan:/plan:ro
-    entrypoint: [sh, -ec]
-    command:
-      - |
-        if [ -s /plan/checkpoint.sql ]; then
-          mysql --protocol=TCP --host=127.0.0.1 --user=root --batch < /plan/checkpoint.sql
-        fi
-
   server-a:
     image: ${DW_SMALL_CLUSTER_SERVER_A_IMAGE:-${DW_SMALL_CLUSTER_IMAGE:?Set the Native Server image the small-cluster smoke runs}}
     ports:
@@ -166,6 +118,9 @@ services:
   mysql:
     image: ${DW_SMALL_CLUSTER_MYSQL_IMAGE:-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b}
     profiles: ["mysql"]
+    # The rolling check starts released images, and those before 3.75.1 create
+    # triggers.
+    command: ["--log-bin-trust-function-creators=1"]
     environment:
       MYSQL_DATABASE: ${DB_DATABASE:-durable_workflow}
       MYSQL_USER: ${DB_USERNAME:-workflow}
@@ -191,5 +146,4 @@ services:
       retries: 60
 
 volumes:
-  schema_plan:
   server_storage:

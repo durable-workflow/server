@@ -153,12 +153,12 @@ pub(super) async fn closed_receipt(
     assert_eq!(payload["terminal_reason"], reason);
     assert_eq!(payload["failure_category"], "application");
     assert_eq!(payload["non_retryable"], true);
-    assert_eq!(payload["exception_class"], "RuntimeException");
+    assert!(payload.get("exception_class").is_none());
     assert_eq!(payload["message"], result.1["failure_message"]);
     assert_eq!(payload["code"], 0);
     assert_eq!(
         payload["exception"],
-        json!({"class":"RuntimeException","message":result.1["failure_message"],
+        json!({"message":result.1["failure_message"],
         "code":0,"file":"","line":0,"trace":[],"properties":[]})
     );
     assert!(payload.get("sequence").is_none());
@@ -276,9 +276,10 @@ async fn worker_terminal(failed: bool) {
     let opened = finish_task(
         &app,
         &initial,
-        json!([{"type":"open_condition_wait","condition_key":"finish",
+        json!([{"type":"start_timer","delay_seconds":10},
+        {"type":"open_condition_wait","condition_key":"finish",
         "condition_definition_fingerprint":format!("sha256:{}","a".repeat(64)),
-        "condition_wait_occurrence_id":"terminal-condition","timeout_seconds":10}]),
+        "condition_wait_occurrence_id":"terminal-condition"}]),
     )
     .await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);

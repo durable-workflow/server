@@ -420,7 +420,7 @@ async fn assert_signal_checkpoint(clocked: bool, declared: bool, track_turns: bo
             json!({"worker_id":"signal-worker","task_queue":"test","history_page_size":1,"timeout_seconds":2}), "1.20").await;
         assert_eq!(status, StatusCode::OK, "{replacement}");
         let replacement = replacement["task"].clone();
-        assert_ne!(replacement["task_id"], task["task_id"]);
+        assert_eq!(replacement["task_id"], task["task_id"]);
         assert_eq!(replacement["task_id"], refusal["next_task_id"]);
         assert_eq!(replacement["workflow_task_attempt"].as_i64(), task["workflow_task_attempt"].as_i64().map(|attempt| attempt + 1));
         replacement

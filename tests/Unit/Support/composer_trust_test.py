@@ -120,7 +120,7 @@ class ComposerInventoryTest(unittest.TestCase):
     def test_removing_a_guard_fails_although_the_sink_is_unchanged(self) -> None:
         work = Path(tempfile.mkdtemp(prefix="dw-composer-guards-"))
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        relative = "scripts/conformance/worker-versioning-mixed.Dockerfile"
+        relative = "scripts/conformance/native-sdk-published-artifacts.Dockerfile"
         source = (ROOT / relative).read_text().split("\n")
         guard = next(i for i, line in enumerate(source) if GUARDS["checked-ca"].pattern.search(line))
         (work / relative).parent.mkdir(parents=True)

@@ -13,11 +13,8 @@ provider-failover promises. On Kubernetes, use the
   SQLite is not a clustered persistence backend.
 - Each replica runs the API and the maintenance loop in one process. There is
   no Redis, queue worker, scheduler or separate maintenance runner.
-- The schema is prepared once, before any replica starts, with the image's
-  `schema-bootstrap` command. On MySQL, a scoped Server account that cannot
-  create the checkpoint triggers gets the staged DDL from
-  `schema-checkpoint-ddl`, which a database administrator applies first, as in
-  [`docker-compose.published.yml`](../docker-compose.published.yml).
+- The first replica that starts on an empty database creates the tables. The
+  others wait for it. The database user needs rights on tables only.
 - External SDK workers scale independently of the replicas.
 
 ## Rationale
@@ -40,9 +37,8 @@ match the database.
   the roll.
 - **A release whose notes announce a schema change** is a stop-the-world
   upgrade. Stop every replica, back up the database, run the new image's
-  `schema-upgrade`, then start the replicas on the new image.
-- To move a PHP 2.x deployment to Native, follow the
-  [Native takeover runbook](rust-server-upgrade-takeover.md).
+  `schema-upgrade`, then start the replicas on the new image. See
+  [Upgrading the Server](upgrading.md), also for the PHP Server.
 
 ## CI Harness
 
@@ -51,7 +47,6 @@ match the database.
 [Small Cluster Smoke](../.github/workflows/small-cluster.yml) workflow, once on
 MySQL and once on PostgreSQL. Each run starts:
 
-- `schema-plan`, plus `schema-install` on MySQL, which prepare the schema once;
 - two Native replicas, `server-a` and `server-b`;
 - an nginx load balancer in front of them;
 - MySQL or PostgreSQL as the shared database.

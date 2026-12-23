@@ -64,7 +64,6 @@ async fn configured_roles_precede_protocol_namespace_and_preserve_original_peer(
             "redacted"
         );
         assert!(!cluster.to_string().contains(token));
-        assert_eq!(cluster["qualified_for_php_takeover"], false);
     }
     for (token, role, worker) in [
         ("worker-token", "worker", false),

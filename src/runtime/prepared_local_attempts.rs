@@ -278,8 +278,8 @@ fn report(raw: &Value) -> Option<Value> {
         "failed" => {
             let message = raw["message"].as_str()?;
             let exception_type = match raw.get("exception_type") {
-                None => "RuntimeException",
-                Some(value) => value.as_str().filter(|text| !text.trim().is_empty() && text.len() <= 255)?,
+                None => None,
+                Some(value) => Some(value.as_str().filter(|text| !text.trim().is_empty() && text.len() <= 255)?),
             };
             let non_retryable = match raw.get("non_retryable") {
                 None => false,
@@ -618,9 +618,9 @@ store_methods! {
             return Ok(refused(&body, &["worker_claim_capability"], Capability::Prepared));
         };
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
-        if !Self::lease_owner_fresh(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await? {
+        if let Some(reason) = Self::lease_owner_refusal(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await? {
             tx.rollback().await?;
-            return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": "stale_worker_registration"}))));
+            return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": reason}))));
         }
         let answer = if recover {
             self.recover_in(&mut tx, &task, &owner, task_attempt, sequence, raw).await?
@@ -1552,7 +1552,7 @@ store_methods! {
         let exception = crate::codec::ValueCodec::new()
             .and_then(|codec| codec.encode(&crate::codec::Value::String(message.clone())))
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "local_activity_codec_unavailable"))?;
-        let failure = json!({"type": null, "class": "RuntimeException", "message": message, "code": 0});
+        let failure = json!({"type": null, "class": null, "message": message, "code": 0});
         let base = |row: &DB::Row| -> Result<Value> {
             let mut payload = local_event(json!({
                 "activity_execution_id": execution_id,
@@ -1607,7 +1607,7 @@ store_methods! {
                 ("retry_available_at", json!(super::cancellation_scopes::iso(available))), ("retry_backoff_seconds", json!(backoff)),
                 ("retry_after_attempt_id", json!(attempt_id)), ("retry_after_attempt", json!(count)), ("retry_reason", json!(reason)),
                 ("max_attempts", json!(max)), ("retry_policy", policy.clone()), ("timeout_kind", json!(kind)),
-                ("exception_type", Value::Null), ("exception_class", json!("RuntimeException")), ("message", json!(message)),
+                ("exception_type", Value::Null), ("exception_class", Value::Null), ("message", json!(message)),
                 ("code", json!(0)), ("exception", failure.clone()),
             ] {
                 payload[field] = value;
@@ -1617,13 +1617,13 @@ store_methods! {
             ("ActivityRetryScheduled", payload)
         } else {
             let failure_id = id();
-            let (category, propagation, class) = match kind {
-                Some(_) => ("timeout", "timeout", "Workflow\\V2\\Exceptions\\ActivityTimeoutException"),
-                None => ("activity", "activity", "RuntimeException"),
+            let (category, propagation) = match kind {
+                Some(_) => ("timeout", "timeout"),
+                None => ("activity", "activity"),
             };
             tx.charge_rows(1)?;
-            Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,FALSE,FALSE,$6,$7,'',0,'',$8,$9)")
-                .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(propagation).bind(category).bind(class)
+            Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,FALSE,FALSE,'',$6,'',0,'',$7,$8)")
+                .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(propagation).bind(category)
                 .bind(super::workflow_failures::stored_message(&message).as_ref())
                 .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
             let stored_exception = if kind.is_some() { None } else { Some(exception.as_str()) };
@@ -1635,8 +1635,8 @@ store_methods! {
             payload["failure_id"] = json!(failure_id);
             payload["failure_category"] = json!(category);
             payload["message"] = json!(message);
-            payload["exception_class"] = json!(class);
             if let Some(kind) = kind {
+                payload["exception_type"] = json!(super::failure_commands::ACTIVITY_TIMED_OUT);
                 payload["timeout_kind"] = json!(kind);
                 for field in ["schedule_deadline_at", "close_deadline_at", "schedule_to_close_deadline_at", "heartbeat_deadline_at"] {
                     payload[field] = json!(DB::optional_instant(&row, field)?.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, false)));
@@ -1863,7 +1863,8 @@ store_methods! {
             return Ok(refused(&body, &["original_prepared_local_claim"], Capability::Prepared));
         }
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
-        let current = Self::lease_owner_fresh(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await?;
+        let lost = Self::lease_owner_refusal(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await?;
+        let current = lost.is_none();
         let answer = match operation {
             // A dead, drained or replaced registration may still report the
             // stop its surviving supervisor joined.
@@ -1873,7 +1874,7 @@ store_methods! {
             Operation::Outcome => {
                 let received = Self::outcome_receipt_exists(&mut tx, &attempt).await?;
                 if !current && !received {
-                    json!({"recorded": false, "reason": "stale_worker_registration"})
+                    json!({"recorded": false, "reason": lost})
                 } else {
                     self.record_outcome(&mut tx, attempt_id, &owner, task_attempt, report.as_ref(), exception.as_deref()).await?
                 }
@@ -1884,7 +1885,7 @@ store_methods! {
                 let mut answer = self.observe(&mut tx, attempt_id, &owner, task_attempt, renew, heartbeat).await?;
                 if !current && answer["active"] == true {
                     for (field, value) in [("active", json!(false)), ("renewed", json!(false)), ("heartbeat_recorded", json!(false)),
-                        ("stop_required", json!(true)), ("reason", json!("stale_worker_registration"))]
+                        ("stop_required", json!(true)), ("reason", json!(lost))]
                     {
                         answer[field] = value;
                     }
@@ -2279,7 +2280,7 @@ store_methods! {
             let non_retryable = report["non_retryable"] == true
                 || policy["non_retryable_error_types"].as_array().is_some_and(|types| types.contains(&exception_type));
             let message = report["message"].clone();
-            let failure = json!({"type": exception_type, "class": exception_type, "message": message, "code": 0});
+            let failure = json!({"type": exception_type, "class": null, "message": message, "code": 0});
             close_attempt("failed").execute(&mut **tx).await?;
             if !non_retryable && count < max {
                 let backoff = policy["backoff_seconds"].as_array()
@@ -2317,7 +2318,7 @@ store_methods! {
                     ("retry_available_at", json!(super::cancellation_scopes::iso(available))), ("retry_backoff_seconds", json!(backoff)),
                     ("retry_after_attempt_id", json!(attempt_id)), ("retry_after_attempt", json!(count)), ("retry_reason", json!("failure")),
                     ("max_attempts", json!(max)), ("retry_policy", policy.clone()), ("timeout_kind", Value::Null),
-                    ("exception_type", exception_type.clone()), ("exception_class", exception_type.clone()), ("message", message.clone()),
+                    ("exception_type", exception_type.clone()), ("exception_class", Value::Null), ("message", message.clone()),
                     ("code", json!(0)), ("exception", failure.clone()),
                 ] {
                     payload[field] = value;
@@ -2329,9 +2330,8 @@ store_methods! {
             } else {
                 let failure_id = id();
                 tx.charge_rows(1)?;
-                Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,'activity','activity',CASE WHEN $4='true' THEN TRUE ELSE FALSE END,FALSE,$5,$6,'',0,'',$7,$8)")
+                Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,'activity','activity',CASE WHEN $4='true' THEN TRUE ELSE FALSE END,FALSE,'',$5,'',0,'',$6,$7)")
                     .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(if non_retryable { "true" } else { "false" })
-                    .bind(exception_type.as_str().unwrap_or("RuntimeException"))
                     .bind(super::workflow_failures::stored_message(message.as_str().unwrap_or_default()).as_ref())
                     .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
                 Self::query("UPDATE activity_executions SET status='failed',exception=$1,closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
@@ -2341,7 +2341,7 @@ store_methods! {
                 let mut payload = base(&row, &closed)?;
                 for (field, value) in [
                     ("failure_id", json!(failure_id)), ("failure_category", json!("activity")), ("non_retryable", json!(non_retryable)),
-                    ("exception_type", exception_type.clone()), ("exception_class", exception_type.clone()), ("message", message.clone()),
+                    ("exception_type", exception_type.clone()), ("exception_class", Value::Null), ("message", message.clone()),
                     ("code", json!(0)), ("exception", failure.clone()),
                 ] {
                     payload[field] = value;

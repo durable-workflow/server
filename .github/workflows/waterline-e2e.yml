@@ -91,4 +91,5 @@ jobs:
           SERVER_IMAGE: ${{ env.RESOURCE_SCOPE }}:server
           # Absolute, or Compose reads it as a named volume.
           WATERLINE_E2E_RESULTS: ${{ github.workspace }}/waterline-e2e-results
+          WATERLINE_E2E_TLS: ${{ runner.temp }}
         run: docker compose -p "$RESOURCE_SCOPE" -f tests/Integration/WaterlineE2E/compose.yml --profile run down --volumes --remove-orphans --rmi local || true

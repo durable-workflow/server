@@ -39,7 +39,8 @@ The explorer interleaves these steps:
 | `register-again` | the worker holding the activity registers its ID again, as after an outage, and reports the activity with its new token |
 | `overlapping-worker` | another process registers the ID, and the one holding the activity goes on with its first token |
 | `restart-worker` | the worker holding the activity dies and its ID registers again: nobody reports the activity |
-| `advance-clock` | moves the clock to the next timer or scheduled retry |
+| `block-replay`, `repair` | the worker reports that it can't replay the turn; an operator repairs the run during the pause |
+| `advance-clock` | moves the clock to the next timer, scheduled retry or end of a blocked task's pause |
 
 After its explicit steps, every execution drains. It sends the events not yet
 sent. The worker then takes every task it can without moving the clock. Then
@@ -50,9 +51,10 @@ until the run closes or nothing changes.
 
 | Invariant | Holds when |
 | --- | --- |
-| `liveness` | a waiting run always has a workflow task, activity, timer or scheduled retry that can wake it |
+| `liveness` | a waiting run always has a workflow task, activity, child, timer or scheduled retry that can wake it |
 | `signal-delivered` | an accepted signal that the bound contract declares has a task to deliver it, once the worker has drained |
-| `update-closes` | every accepted update completes or fails |
+| `update-closes` | every accepted update completes or fails; once the workflow has seen the run's cancellation, it closes with the run and needs no task |
+| `cleanup-runs` | a cancelled run whose worker takes every task never runs into the end of its cleanup time |
 | `admission` | an open, bound run accepts a signal or update that its contract declares |
 | `history-sequence`, `history-append-only` | history has no gaps and is never rewritten |
 | `one-terminal-event` | there is exactly one terminal event, and it comes last (see below for the only events allowed after it) |
@@ -63,6 +65,7 @@ until the run closes or nothing changes.
 | `turn-accepted` | the Server accepts a turn the script built from the task's own history |
 | `attempts-within-policy` | no activity attempt is delivered beyond what its retry policy allows (Server #2033) |
 | `attempt-survives-registration` | registering again adds no history, and the old and new tokens can both renew the held attempt exactly when it could be renewed before (Server #2033) |
+| `replay-blocks`, `blocked-run-shows`, `repair-tries-now` | after a worker couldn't replay a turn, the same task is offered again by itself; the run says that it's blocked for as long; a repair offers the task at once and changes nothing else (Server #2109) |
 | `published-spec` | every request and response validates against the published specs |
 | `server-error` | there is no 5xx response and no failed maintenance tick |
 
@@ -89,12 +92,19 @@ allow these, and nothing else:
 - **Queries.** A query waits behind a leased workflow task, and a ready
   workflow task holds it until a worker takes that turn
   (`src/runtime/queries.rs`). The explorer's worker finishes those turns
-  before it takes the query, including after the clock has moved.
+  before it takes the query, including after the clock has moved. A query
+  sent during a turn reaches the Server before that turn ends: the step waits
+  for it. Finishing the turn first is a step of its own.
 - **A task per wake.** An activity's outcome records a workflow task even
   when one is already ready. Only parallel groups coalesce
   (`src/runtime/selections.rs`). A task that stayed ready while another
   turn ran may therefore name a wake that turn already consumed. The
   resume-context check accepts that wake, provided the history records it.
+- **The first task tried again.** A run's first task names no source. When a
+  worker couldn't replay it, a later task can take its turn before the first is
+  offered again, and then its history holds events that woke other tasks. The
+  check accepts that, provided the task named no source before either. Every
+  task that is leased again must name the source it named the last time.
 
 ## Exploration
 
@@ -104,10 +114,14 @@ allow these, and nothing else:
   task and activity, and which events have been sent. Each new state is
   drained once. A state already seen is pruned, together with everything
   under it.
+- **Openings.** A scenario can name the steps to the state it is about, when
+  the search would reach that state late or never. The search then starts from
+  there as well as from nothing. Orderings that change the opening itself are
+  left to the other start and to the walks.
 - **Replayed prefixes.** Before its last step, each ordering must be in the
   state that its earlier steps reached when they were first explored.
   Otherwise the run fails with `prefix-replays`, because the search would no
-  longer explore what it reports.
+  longer explore what it reports. The failure names what differs.
 - **Seeded random walks.** Walks use SplitMix64, so the same seed gives the
   same walk. Each walk ends with a drain.
 - **Shrinking.** For each broken invariant, the explorer deletes chunks of
@@ -126,6 +140,20 @@ DW_EXPLORER_REPLAY='scope-cancel:register[s],start,poll-workflow,turn-step,turn-
 ```
 
 `replay` prints every exchange of that ordering.
+
+With `DW_EXPLORER_REPEAT=200`, the same command runs the steps 200 times and
+fails if they reach different states. It prints what differs. Use it for a
+`prefix-replays` finding: either the Server decides something by chance, or
+the steps depend on how long they take.
+
+A clock step that would end within five seconds of another deadline goes on
+until two seconds after it, for that reason. The order in which the step ends
+before that deadline is then missing, so the coverage counts such steps. Give
+the scenario deadlines that lie further apart, so that both orders are explored.
+
+Leases run in real time too, and a cancelled run's lease lasts only ten
+seconds. A finding names its slowest exchange, which tells whether the machine
+stalled.
 
 ## What a run covered
 
@@ -194,6 +222,7 @@ of that kind.
 | #1968 | #1976 | `signal-handler`, `activity-signal` | depth 0 (state 1) | seed `0x6c66b0986467bcf3`, 3 steps | `resume-context` | the first leased task, with no explicit steps |
 | #1969 | #1976, with `DW_EXPLORER_SKIP=resume-context` | `signal-handler` | depth 1 (state 3) | seed `0x6c66b0986467bcf3`, 3 steps | `signal-delivered` | `register[s+u]` (search), `register[s+q]` (walk) |
 | #2063 | the group fix of #2063 | `group-update` | depth 8 (state 33) | not tried alone | `liveness` | `register[u],start,update:bump=2,poll-workflow,turn-step,turn-step,advance-clock,advance-clock` |
+| #2063, a held update's task stayed open | the follow-up fix of #2063 | `cancel-child-update` | its opening (state 1) | not tried alone | `liveness` | `start,register[u],poll-workflow,turn-step,request-cancellation,poll-workflow,turn-step` |
 
 ## Adding a scenario
 

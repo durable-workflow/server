@@ -51,10 +51,10 @@ const DURABLE_STATE: [(&str, &str); 16] = [
     ("workflow_stream_items", "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE namespace=$1)+(SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE namespace=$2)"),
 ];
 
-/// The namespace's failed workflow tasks, joined to their runs.
+/// The namespace's workflow tasks whose last try failed, joined to their runs.
 macro_rules! failed_tasks {
     () => {
-        "FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.namespace=$1 AND t.task_type='workflow' AND t.status='failed' AND t.attempt_count>0"
+        "FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.namespace=$1 AND t.task_type='workflow' AND t.status IN ('ready','leased') AND t.last_error IS NOT NULL AND t.attempt_count>0"
     };
 }
 

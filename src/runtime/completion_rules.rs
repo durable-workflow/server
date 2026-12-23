@@ -380,7 +380,7 @@ pub(super) fn checked(mut body: Value, protocol: Option<&str>) -> Result<Value> 
     }
     // Preserve opaque flag IDs while normalizing the existing fields.
     let flag_proposal = body.as_object_mut().and_then(|fields| fields.remove(super::sdk_behavior_flags::PROPOSAL));
-    let mut body = super::start_request::normalized(body);
+    let mut body = super::laravel_validation::request_fields(body);
     if let Some(proposal) = flag_proposal {
         body[super::sdk_behavior_flags::PROPOSAL] = proposal;
     }

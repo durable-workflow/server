@@ -19,7 +19,7 @@ its application time. Advance the original message cursor only forward, once
 per applicable update, with the published MessageCursorAdvanced shape.
 
 The message is `Workflow run closed as REASON before accepted update NAME could
-be applied.` The exception class is RuntimeException. Keep the published event
+be applied.` It has no exception class, because no program raised it. Keep the published event
 fields, zero code and empty trace/properties exactly. Retain the originating
 terminal task snapshot when one exists. Closure shares the terminal transition's
 transaction: a failure while recording any update must roll back the terminal
@@ -44,7 +44,12 @@ uses the original cleanup deadline and does not invent a task snapshot.
 Accepted updates remain pending during cleanup and close only with their
 original run. A worker isn't given their tasks from the workflow's first turn
 after the request on, and an update completed after the request goes back to
-the queue (Server #2063). The root request, delivery identity and deadline cannot be replaced
+the queue (Server #2063). From that turn on, the updates have no open workflow
+task. The Server closes a ready one when the turn is leased, and one that a
+worker still holds when it comes back or its lease ends. A task that no worker
+gets would otherwise stand in for the workflow's next turn, for example when
+the child it waits for ends, and signals and queries would wait behind it. The
+workflow, its signals and its queries go on without it. The root request, delivery identity and deadline cannot be replaced
 by a duplicate request. Failure to record an update outcome rolls back the root
 closure, update, leases, failures, history, cursor and summary together. After a
 successful close, cold retries retain the first failed outcome and stale update

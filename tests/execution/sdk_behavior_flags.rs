@@ -137,7 +137,7 @@ async fn an_advancing_completion_applies_flags_to_the_carried_turn_only() {
     assert_eq!(status, StatusCode::OK, "{failure}");
     let replacement = claim(&app, poll_request(worker, "flag-replacement")).await;
     assert_eq!(replacement["task_id"], failure["next_task_id"]);
-    assert_ne!(replacement["task_id"], first["task_id"]);
+    assert_eq!(replacement["task_id"], first["task_id"]);
     assert_eq!(replacement["workflow_task_turn"], first["workflow_task_turn"]);
     assert_eq!(replacement[EFFECTIVE], json!([]));
     assert!(replacement["history_events"].as_array().unwrap().iter().any(|event| event["event_type"] == "VersionMarkerRecorded"));

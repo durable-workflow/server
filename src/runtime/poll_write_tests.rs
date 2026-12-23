@@ -519,123 +519,73 @@ store_methods! {
             tx.rollback().await.unwrap();
         }
     }
-    /// Re-projecting a stored summary updates its row in place (Server #1683).
-    /// The checkpoint triggers watch every summary write, so a checkpoint row
-    /// counts them: an update fires one trigger, where MySQL's former
-    /// `REPLACE` deleted the row and inserted it again and fired two.
+    /// Re-projecting a stored summary writes its row once and changes nothing
+    /// for an unchanged run (Server #1683).
     async fn qualify_summary_projection_in_place(&self, run_id: &str) {
         let mut tx = self.begin().await.unwrap();
         Self::project_run_summary(&mut tx, run_id).await.unwrap();
         assert!(Self::projection_snapshot(&mut tx, run_id).await.unwrap().is_some(), "seed a stored summary first");
-        Self::query("DELETE FROM dw_child_summary_checkpoints WHERE run_id=$1")
-            .bind(run_id).execute(&mut *tx).await.unwrap();
-        Self::query("INSERT INTO dw_child_summary_checkpoints(run_id,generation,verified_generation,history_sequence,group_id) VALUES ($1,0,0,0,'in-place')")
-            .bind(run_id).execute(&mut *tx).await.unwrap();
         let before = Self::projection_snapshot(&mut tx, run_id).await.unwrap();
         let (projected, counts) = super::sql_counts::measure(Self::project_run_summary(&mut tx, run_id)).await;
         projected.unwrap();
         assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL), 1);
         assert_eq!(Self::projection_snapshot(&mut tx, run_id).await.unwrap(), before, "an unchanged run keeps its stored row");
-        let generation = Self::scalar("SELECT generation FROM dw_child_summary_checkpoints WHERE run_id=$1")
-            .bind(run_id).fetch_one(&mut *tx).await.unwrap();
-        assert_eq!(generation, 1, "one in-place update, not a delete and an insert ({})", DB::NAME);
         tx.rollback().await.unwrap();
     }
+    /// A projection writes every column, whatever the stored row holds, and an
+    /// open run always gets one.
     pub(super) async fn qualify_summary_projection_bytes(&self) {
         let input = crate::codec::ValueCodec::new().unwrap()
             .encode(&crate::codec::Value::Array(vec![])).unwrap();
         let run = self.start(json!({"workflow_id":"projection-bytes","workflow_type":"projection",
             "task_queue":"projection","input":{"codec":"avro","blob":input}}), BTreeMap::new(), None, None).await.unwrap();
         let run_id = run["run_id"].as_str().unwrap();
-        self.qualify_projection_census_passes(run_id,run["workflow_id"].as_str().unwrap()).await;
-        // Keep transport classification far from a live clock boundary while
-        // the two reference paths run one after another.
+        // Keep the task's transport state far from a live clock boundary.
         Self::query("UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00' WHERE workflow_run_id=$1")
             .bind(run_id).execute(&self.pool).await.unwrap();
-        let mut tx = self.begin().await.unwrap();
-        let (fast, old) = Self::compare_projection_bytes(&mut tx, run_id).await.unwrap();
-        assert!(fast < old, "an ordinary ready run must issue fewer statements: {fast}/{old}");
-        tx.rollback().await.unwrap();
-        // Both insert and conflict paths compare every stored column with the
-        // exact predecessor. Poison old nullable fields to prove they clear.
-        for remove in [false,true] {
+        for damage in [
+            "DELETE FROM workflow_run_summaries WHERE id=$1",
+            "UPDATE workflow_run_summaries SET wait_kind='stale',wait_reason='stale',open_wait_id='stale',resume_source_kind='stale',resume_source_id='stale',next_task_id='stale',next_task_type='stale',next_task_status='stale',next_task_at='2000-01-01 00:00:00',next_task_lease_expires_at='2000-01-01 00:00:00' WHERE id=$1",
+        ] {
             let mut tx = self.begin().await.unwrap();
-            if remove {
-                Self::query("DELETE FROM workflow_run_summaries WHERE id=$1")
-                    .bind(run_id).execute(&mut *tx).await.unwrap();
-            } else {
-                Self::query("UPDATE workflow_run_summaries SET wait_kind='stale',wait_reason='stale',open_wait_id='stale',resume_source_kind='stale',resume_source_id='stale',next_task_id='stale',next_task_type='stale',next_task_status='stale',next_task_at='2000-01-01 00:00:00',next_task_lease_expires_at='2000-01-01 00:00:00' WHERE id=$1")
-                    .bind(run_id).execute(&mut *tx).await.unwrap();
-            }
-            Self::compare_projection_bytes(&mut tx, run_id).await.unwrap();
+            Self::project_run_summary(&mut tx, run_id).await.unwrap();
+            let expected = Self::projection_snapshot(&mut tx, run_id).await.unwrap();
+            assert!(expected.is_some());
+            Self::query(damage).bind(run_id).execute(&mut *tx).await.unwrap();
+            Self::project_run_summary(&mut tx, run_id).await.unwrap();
+            assert_eq!(Self::projection_snapshot(&mut tx, run_id).await.unwrap(), expected);
             tx.rollback().await.unwrap();
         }
         self.qualify_summary_projection_absence(run_id,run["workflow_id"].as_str().unwrap()).await;
         self.qualify_summary_projection_in_place(run_id).await;
-        // Every column is compared on the same database/transaction. These
-        // are stored-row classifier controls, not producer/admission claims.
+        // Whatever the rows hold, the open run has a summary.
         for sql in [
-            "UPDATE workflow_tasks SET status='leased',lease_owner='projection',lease_expires_at='2035-01-01 00:00:00' WHERE workflow_run_id=$1",
-            "UPDATE workflow_tasks SET status='leased',lease_owner='projection',lease_expires_at='2000-01-01 00:00:00' WHERE workflow_run_id=$1",
-            "UPDATE workflow_tasks SET repair_count=1 WHERE workflow_run_id=$1",
             "UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1",
-            "UPDATE workflow_runs SET compatibility='unqualified' WHERE id=$1",
-            "UPDATE workflow_runs SET status='completed',closed_reason='completed',closed_at='2035-01-01 00:00:00' WHERE id=$1",
+            "UPDATE workflow_tasks SET status='failed' WHERE workflow_run_id=$1",
+            "UPDATE workflow_tasks SET compatibility='build-a' WHERE workflow_run_id=$1",
+            "UPDATE workflow_runs SET compatibility='build-a' WHERE id=$1",
+            "DELETE FROM workflow_tasks WHERE workflow_run_id=$1",
+            "UPDATE workflow_history_events SET event_type='UnknownEvent' WHERE workflow_run_id=$1 AND sequence=1",
         ] {
             let mut tx = self.begin().await.unwrap();
+            Self::query("DELETE FROM workflow_run_summaries WHERE id=$1").bind(run_id).execute(&mut *tx).await.unwrap();
             Self::query(sql).bind(run_id).execute(&mut *tx).await.unwrap();
-            Self::compare_projection_bytes(&mut tx, run_id).await.unwrap();
+            Self::project_run_summary(&mut tx, run_id).await.unwrap();
+            assert!(Self::projection_snapshot(&mut tx, run_id).await.unwrap().is_some(), "{sql}");
             tx.rollback().await.unwrap();
         }
-        let mut tx = self.begin().await.unwrap();
-        Self::query("UPDATE workflow_tasks SET status='failed',payload=$1,last_error='retained replay error' WHERE workflow_run_id=$2")
-            .bind(DB::document(&json!({"replay_blocked":true,"replay_blocked_reason":"worker_reported_replay_failure"})))
-            .bind(run_id).execute(&mut *tx).await.unwrap();
-        Self::compare_projection_bytes(&mut tx, run_id).await.unwrap();
-        tx.rollback().await.unwrap();
-        for (kind, status, source, available) in [
-            ("other", "open", "pending", false),
-            ("condition", "resolved", "timed_out", false),
-            ("signal", "resolved", "timed_out", false),
-            ("condition", "resolved", "satisfied", true),
-            ("timer", "resolved", "fired", true),
-            ("activity", "resolved", "completed", true),
-            ("child", "resolved", "completed", false),
-            ("update", "resolved", "completed", false),
-        ] {
-            let mut tx = self.begin().await.unwrap();
-            Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,status,source_status) VALUES ($1,$2,$3,'census-control',0,$4,$5,$6)")
-                .bind(super::store::id()).bind(run_id).bind(run["workflow_id"].as_str().unwrap())
-                .bind(kind).bind(status).bind(source).execute(&mut *tx).await.unwrap();
-            Self::compare_projection_bytes(&mut tx, run_id).await.unwrap();
-            assert_eq!(Self::scalar("SELECT COUNT(*) FROM workflow_run_summaries WHERE id=$1").bind(run_id).fetch_one(&mut *tx).await.unwrap() != 0,
-                available, "{kind}/{status}/{source}");
-            tx.rollback().await.unwrap();
+        for kind in ["other", "condition", "signal", "timer", "activity", "child", "update"] {
+            for (status, source) in [("open", "pending"), ("resolved", "timed_out"), ("resolved", "completed")] {
+                let mut tx = self.begin().await.unwrap();
+                Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,status,source_status) VALUES ($1,$2,$3,'control',0,$4,$5,$6)")
+                    .bind(super::store::id()).bind(run_id).bind(run["workflow_id"].as_str().unwrap())
+                    .bind(kind).bind(status).bind(source).execute(&mut *tx).await.unwrap();
+                Self::query("DELETE FROM workflow_run_summaries WHERE id=$1").bind(run_id).execute(&mut *tx).await.unwrap();
+                Self::project_run_summary(&mut tx, run_id).await.unwrap();
+                assert!(Self::projection_snapshot(&mut tx, run_id).await.unwrap().is_some(), "{kind}/{status}/{source}");
+                tx.rollback().await.unwrap();
+            }
         }
-        self.register(json!({"worker_id":"projection-worker","task_queue":"projection-activity","runtime":"php",
-            "supported_workflow_types":["projection-activity"],"supported_activity_types":["projection-activity"]}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
-        let input = crate::codec::ValueCodec::new().unwrap()
-            .encode(&crate::codec::Value::Array(vec![])).unwrap();
-        let activity_run = self.start(json!({"workflow_id":"projection-activity","workflow_type":"projection-activity",
-            "task_queue":"projection-activity","input":{"codec":"avro","blob":input}}), BTreeMap::new(), None, None).await.unwrap();
-        let task = self.poll(json!({"worker_id":"projection-worker","task_queue":"projection-activity","timeout_seconds":0}), "workflow", "1.20").await.unwrap()["task"].clone();
-        self.complete_or_checkpoint(task["task_id"].as_str().unwrap(), json!({"lease_owner":"projection-worker",
-            "workflow_task_attempt":task["workflow_task_attempt"],"commands":[{"type":"schedule_activity",
-                "activity_type":"projection-activity","arguments":{"codec":"avro","blob":input}}]}),
-            std::sync::Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None, None).await.unwrap();
-        let mut tx = self.begin().await.unwrap();
-        let run_id = activity_run["run_id"].as_str().unwrap();
-        Self::query("UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00' WHERE workflow_run_id=$1")
-            .bind(run_id).execute(&mut *tx).await.unwrap();
-        Self::compare_projection_bytes(&mut tx, run_id).await.unwrap();
-        // A genuine scheduled activity's history still requires its wait,
-        // even when the census proves there is no corresponding stored row.
-        Self::query("DELETE FROM workflow_run_waits WHERE workflow_run_id=$1 AND kind='activity'")
-            .bind(run_id).execute(&mut *tx).await.unwrap();
-        Self::compare_projection_bytes(&mut tx, run_id).await.unwrap();
-        assert_eq!(Self::scalar("SELECT COUNT(*) FROM workflow_run_summaries WHERE id=$1").bind(run_id).fetch_one(&mut *tx).await.unwrap(), 0);
-        tx.rollback().await.unwrap();
     }
 }
 

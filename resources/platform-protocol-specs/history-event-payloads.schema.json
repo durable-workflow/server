@@ -6,7 +6,7 @@
   "type": "object",
   "x-durable-workflow-catalog-entry": "history_event_payloads",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 20,
+  "x-durable-workflow-catalog-version": 21,
   "x-durable-workflow-evolution-rule": "parallel_primitive_only",
   "x-durable-workflow-object-families": [
     {
@@ -54,6 +54,38 @@
     }
   },
   "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
+                "const": "ActivityFailed"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "ActivityFailed"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/ActivityFailed"
+          }
+        }
+      }
+    },
     {
       "if": {
         "anyOf": [
@@ -1049,6 +1081,25 @@
       ]
     },
     "payloads": {
+      "ActivityFailed": {
+        "type": "object",
+        "description": "The last attempt of an activity failed. The activity's worker was lost if failure_reason is present here, at the top level. In an event of an old Server without it, a lost worker shows as exception_class Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException here. Neither exception_type nor any member of exception says so, because the activity's own code can fill them.",
+        "additionalProperties": true,
+        "properties": {
+          "failure_reason": {
+            "type": "string",
+            "description": "Written only by the Server: the worker's lease ran out, or the worker deregistered.",
+            "enum": ["lease_expired", "worker_deregistered"]
+          },
+          "exception_type": {
+            "type": ["string", "null"]
+          },
+          "exception_class": {
+            "type": ["string", "null"],
+            "description": "The class that the activity's code raised. Absent or null if no program raised the failure."
+          }
+        }
+      },
       "ChildWorkflowAwaited": {
         "type": "object",
         "description": "A selection that awaits a child workflow names the child it now waits on.",

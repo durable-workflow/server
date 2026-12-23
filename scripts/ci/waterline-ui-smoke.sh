@@ -27,7 +27,7 @@ cleanup() {
 trap cleanup EXIT
 
 serve_env=(env -i DW_RUST_EXPERIMENTAL=1 DW_AUTH_TOKEN=$token DW_VIEWER_TOKEN=$viewer
-  DW_WATERLINE_ENABLED=true DW_WATERLINE_PATH=$base DW_WATERLINE_COOKIE_SECURE=false
+  DW_WATERLINE_ENABLED=true DW_WATERLINE_PATH=$base
   DW_BIND_ADDRESS=127.0.0.1:$port DB_CONNECTION=sqlite)
 
 # Without a UI, enabling Waterline is refused before storage opens.

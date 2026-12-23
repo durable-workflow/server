@@ -2,10 +2,9 @@ name: Shared Server fixtures
 
 # Native Server qualification: the full Rust test suite on SQLite, the
 # execution and storage qualification suites on every supported MySQL,
-# MariaDB and PostgreSQL image, database TLS checks and the MySQL logical
-# backup round trip. Server #1721 retired the published PHP Server
-# comparison corpus that used to run here; upgrades from PHP 2.x databases
-# stay covered by the Rust takeover tests over the frozen layouts in upgrade/.
+# MariaDB and PostgreSQL image, database TLS checks, and upgrades of databases
+# that released Servers created. Server #1721 retired the published PHP Server
+# comparison corpus that used to run here.
 
 on:
   # Pull requests run without a path filter so that the terminal result always
@@ -60,7 +59,6 @@ on:
       - tests/Fixtures/HistoryBudget/**
       - tests/Fixtures/Normalization/**
       - tests/Fixtures/ScheduleVisibilityQuery/system-fields.json
-      - tests/Fixtures/ServerUpgrade/**
       - tests/Fixtures/cron/**
       - tests/Fixtures/external-payload-reference-v1.json
       - tests/Fixtures/history-archive-v1/**
@@ -141,7 +139,7 @@ jobs:
           RUNS_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: bash scripts/ci/shared-server-fixtures/changes.sh >> "$GITHUB_OUTPUT"
 
-  # The MySQL logical backup round trip uses the run-bound Server executable.
+  # The upgrade of released databases uses the run-bound Server executable.
   native-debug-build:
     needs: changes
     if: ${{ needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
@@ -390,6 +388,7 @@ jobs:
             "$MYSQL_IMAGE" -h fixture-mysql -uroot -pfixture-disposable-password \
             -e 'CREATE DATABASE native_ref CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci'
           docker run --rm --user="$(id -u):$(id -g)" --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
+            -e RUST_MIN_STACK=8388608 \
             -e DW_NATIVE_PART -e DW_EXECUTION_SHARDS \
             -e DW_MYSQL_GROUP_COMMIT \
             -e DW_ASYNC_RUN_SUMMARY \
@@ -408,7 +407,7 @@ jobs:
             if [ "$DW_NATIVE_PART" = native-tests ]; then
               /target/debug/postgres-qualification runtime::mysql:: --ignored \
                 --skip runtime::mysql::tests::bootstrap_child \
-                --skip runtime::mysql::tests::binlogged_checkpoint_upgrade_resumes_with_scoped_trigger_definer \
+                --skip runtime::mysql::tests::a_binlogged_database_runs_without_triggers_until_an_administrator_adds_them \
                 --nocapture --test-threads=2 > /evidence/mysql-tests.txt || exit 1
             fi
             selection=/evidence/execution-shard$suffix.txt
@@ -492,33 +491,30 @@ jobs:
           path: fixture-summary
           retention-days: 1
 
-  # Server #1514: a Native MySQL database must survive mysqldump and a restore
-  # into an empty database on the MySQL 8.4 image the issue used. `fresh`
-  # dumps a database this build bootstrapped; `repair` dumps one that the
-  # published 3.35.0 image bootstrapped with terminated trigger bodies, after
-  # this build repairs them. The restored copy must pass schema-check and fire
-  # every checkpoint trigger. If the schema upgrades, the rollback test first
-  # restores the pre-upgrade backup for 3.35.0.
-  mysql-logical-backup:
-    name: mysql-logical-backup (${{ matrix.mode }})
+  # Server #2140: databases that released Servers created, with open runs in
+  # them, upgraded by this build. It also restores the backups from before and
+  # after the upgrade, and kills the upgrade on MySQL and MariaDB.
+  schema-upgrade:
+    name: schema-upgrade (${{ matrix.database }})
     needs: [changes, native-debug-build]
     if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        mode: [fresh, repair]
-    env:
-      RESOURCE_SCOPE: dw-backup-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.mode }}
-      MYSQL_IMAGE: mirror.gcr.io/library/mysql@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902
-      PREIMAGE_IMAGE: ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
+        database: [sqlite, mysql, mariadb, pgsql]
+        include:
+          - database: mysql
+            image: ghcr.io/durable-workflow/ci-mysql@sha256:62fb722c78b24245ddff1796a0fcee4a49cc5b87e0aaaf20c92d1da9e0a2497b
+          - database: mariadb
+            image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
+          - database: pgsql
+            image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Pull the pinned images, retrying registry errors
-        run: bash scripts/ci/pull-images.sh "$MYSQL_IMAGE" "$NATIVE_RUST_IMAGE" "$PREIMAGE_IMAGE"
       - name: Require a successful native debug producer
         env:
           NATIVE_BUILD_RESULT: ${{ needs.native-debug-build.result }}
@@ -539,25 +535,22 @@ jobs:
       - name: Verify and install this run's native debug server
         run: |
           set -euo pipefail
-          mkdir -p backup-evidence rust-target/debug
-          node scripts/ci/native-debug-artifact.mjs verify native-debug-build > backup-evidence/native-debug-build.json
+          mkdir -p upgrade-evidence rust-target/debug
+          node scripts/ci/native-debug-artifact.mjs verify native-debug-build > upgrade-evidence/native-debug-build.json
           install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server
-      - name: Dump, restore and check the Native MySQL database
+      - name: Upgrade the databases of released Servers
         env:
           SERVER_BIN: rust-target/debug/durable-workflow-server
-          MODE: ${{ matrix.mode }}
-        run: bash scripts/ci/mysql-logical-backup.sh "$MODE" "backup-evidence/$MODE"
-      - name: Retire owned backup resources
-        if: always()
-        run: |
-          docker rm -f "$RESOURCE_SCOPE-native" "$RESOURCE_SCOPE-source" "$RESOURCE_SCOPE-target" >/dev/null 2>&1 || true
-          docker network rm "$RESOURCE_SCOPE-net" >/dev/null 2>&1 || true
-      - name: Keep the backup round trip evidence
+          DATABASE: ${{ matrix.database }}
+          DATABASE_IMAGE: ${{ matrix.image }}
+          SCHEMA_UPGRADE_SCOPE: dw-up-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.database }}
+        run: python3 scripts/ci/schema_upgrade.py "$DATABASE"
+      - name: Keep the reports and the Servers' logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: mysql-logical-backup-${{ matrix.mode }}-${{ github.run_attempt }}
-          path: backup-evidence
+          name: schema-upgrade-${{ matrix.database }}-${{ github.run_attempt }}
+          path: upgrade-evidence
           retention-days: 7
           if-no-files-found: ignore
 
@@ -661,6 +654,7 @@ jobs:
           docker network create "$runtime_network"
           docker network connect --alias fixture-pg-runtime "$runtime_network" "$RESOURCE_SCOPE-db"
           docker run -d --init --name "$rust_runner" --user="$(id -u):$(id -g)" \
+            -e RUST_MIN_STACK=8388608 \
             --network "$RESOURCE_SCOPE" --cpus=2 --memory=8g --memory-swap=8g \
             -e DW_NATIVE_PART -e DW_EXECUTION_SHARDS \
             -e DW_TEST_POSTGRES_URL=postgres://fixture:fixture-disposable-password@fixture-pg:5432/native_tests \
@@ -961,7 +955,7 @@ jobs:
       - native-debug-build
       - native-postgres-test-build
       - mysql-native-execution
-      - mysql-logical-backup
+      - schema-upgrade
       - postgres-native-execution
       - native-tests
     if: ${{ always() }}

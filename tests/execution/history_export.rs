@@ -160,6 +160,6 @@ async fn history_export_serves_signal_waits_and_failures_like_php() {
     assert_eq!((failed["type"].clone(), failed["summary"].clone()), (json!("WorkflowFailed"), json!("Workflow failed: run failed.")));
     assert_eq!((failed["failure"]["propagation_kind"].clone(), failed["failure"]["handled"].clone()), (json!("terminal"), json!(false)));
     assert_eq!((failed["exception_resolved_class"].clone(), failed["exception_resolution_source"].clone()),
-        (json!("RuntimeException"), json!("recorded_class")));
+        (Value::Null, json!("unresolved")));
     assert!(timeline.iter().any(|entry| entry["summary"] == "Applied signal go."));
 }

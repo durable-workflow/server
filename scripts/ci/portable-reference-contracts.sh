@@ -12,7 +12,7 @@ image="$(bash "$root/scripts/ci/php-contract-tools.sh" "$stage")"
 
 tests=(
   WorkerProtocolOpenApiContractTest.php OpenApiDocumentEvolutionTest.php
-  NativePublishedComposeContractTest.php PublishedServerAutoSelectionTest.php
+  NativePublishedComposeContractTest.php
   ReleaseImageContinuationTest.php ReleaseImageImmutabilityGuardTest.php
 )
 

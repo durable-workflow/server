@@ -91,6 +91,9 @@ async fn waterline_routes_do_not_exist_while_it_is_disabled() {
     for path in ["/waterline", "/waterline/", "/waterline/api/workflows", "/waterline/session"] {
         let reply = send(&app, "GET", path, &[("authorization", "Bearer operator-token")], None).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}: {}", reply.body);
+        // It says why, and which setting turns it on (Server #2105).
+        assert_eq!(reply.body["reason"], "waterline_disabled", "{path}: {}", reply.body);
+        assert!(reply.body["message"].as_str().unwrap().contains("DW_WATERLINE_ENABLED=true"), "{path}: {}", reply.body);
     }
     assert_eq!(session_rows(&database).await, 0);
     runtime.close().await;
@@ -430,7 +433,7 @@ async fn the_base_path_and_cookie_settings_shape_the_cookie() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let mut custom = settings("/ops/ui");
-    custom.cookie_secure = false;
+    custom.cookie_secure = Some(false);
     custom.session_ttl_seconds = 600;
     custom.session_idle_seconds = 120;
     custom.environment = Some(WaterlineEnvironment { name: "staging".into(), color: "orange".into() });
@@ -451,6 +454,90 @@ async fn the_base_path_and_cookie_settings_shape_the_cookie() {
         let reply = send(&app, "POST", path, &[], Some(json!({"token": VIEWER}))).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}: {}", reply.body);
         assert!(reply.headers.get("set-cookie").is_none());
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #2123: Safari doesn't keep a `Secure` cookie on `http://localhost`.
+#[tokio::test]
+async fn a_page_on_localhost_gets_a_cookie_without_secure_and_no_other_page_may_use_it() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(configured(runtime.clone()));
+    let names = |reply: &Reply| -> Vec<(String, bool, bool)> {
+        reply.headers.get_all("set-cookie").iter().map(|cookie| {
+            let cookie = cookie.to_str().unwrap();
+            (cookie.split('=').next().unwrap().to_owned(), cookie.ends_with("; Secure"), cookie.contains("; Max-Age=0;"))
+        }).collect()
+    };
+    let plain = |cleared| ("dw_waterline_session".to_owned(), false, cleared);
+    let secure = |cleared| ("__Secure-dw_waterline_session".to_owned(), true, cleared);
+    let body = json!({"token": "operator-token"});
+
+    // On this machine: directly, and through a proxy that changes `Host`.
+    let mut session = String::new();
+    for page in [
+        &[("host", "localhost:8080"), ("origin", "http://localhost:8080"), ("x-dw-page-origin", "http://localhost:8080")][..],
+        &[("host", "server:8080"), ("origin", "null"), ("x-dw-page-origin", "http://127.0.0.1")],
+        &[("host", "[::1]:8080")],
+    ] {
+        let reply = send(&app, "POST", "/waterline/session", page, Some(body.clone())).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{page:?}: {}", reply.body);
+        assert_eq!(names(&reply), [plain(false), secure(true)], "{page:?}");
+        session = reply.session();
+        let mut headers = page.to_vec();
+        headers.push(("cookie", &session));
+        assert_eq!(send(&app, "GET", "/waterline/api/workflows", &headers, None).await.status, StatusCode::OK, "{page:?}");
+    }
+
+    // Behind HTTPS the cookie is `Secure`, whatever the proxy does to
+    // `Host`, and a session planted under the other name is ignored.
+    for page in [
+        &[("host", "waterline.example.com"), ("x-dw-page-origin", "https://waterline.example.com")][..],
+        &[("host", "localhost:8080"), ("x-dw-page-origin", "https://waterline.example.com")],
+        &[("host", "localhost:8080"), ("origin", "https://waterline.example.com")],
+        &[("host", "waterline.example.com")],
+    ] {
+        let mut planted = page.to_vec();
+        planted.push(("cookie", &session));
+        for path in ["/waterline/session", "/waterline/api/workflows"] {
+            let reply = send(&app, "GET", path, &planted, None).await;
+            assert_eq!((reply.status, names(&reply)), (StatusCode::UNAUTHORIZED, vec![secure(true)]), "{page:?}: {}", reply.body);
+        }
+        let reply = send(&app, "POST", "/waterline/session", page, Some(body.clone())).await;
+        assert_eq!((reply.status, names(&reply)), (StatusCode::CREATED, vec![secure(false)]), "{page:?}: {}", reply.body);
+        // The link to a history export names no page, only the `Host`.
+        let own = reply.session();
+        let reply = send(&app, "GET", "/waterline/session", &[page[0], ("cookie", &own)], None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{page:?}: {}", reply.body);
+    }
+
+    // Plain HTTP from another machine: the browser wouldn't keep the cookie,
+    // so the sign-in says so.
+    let remote = [("host", "10.0.0.5:8080"), ("origin", "http://10.0.0.5:8080")];
+    let reply = send(&app, "POST", "/waterline/session", &remote, Some(body.clone())).await;
+    assert_eq!((reply.status, &reply.body["reason"]), (StatusCode::BAD_REQUEST, &json!("https_required")), "{}", reply.body);
+    assert_eq!(names(&reply), []);
+
+    // Signing out on this machine clears both names.
+    let local = [("host", "localhost:8080"), ("cookie", session.as_str())];
+    let csrf = send(&app, "GET", "/waterline/session", &local, None).await.csrf();
+    let reply = send(&app, "DELETE", "/waterline/session", &[local[0], local[1], ("x-dw-csrf-token", &csrf)], None).await;
+    assert_eq!((reply.status, names(&reply)), (StatusCode::NO_CONTENT, vec![plain(true), secure(true)]));
+    assert_eq!(send(&app, "GET", "/waterline/session", &local, None).await.status, StatusCode::UNAUTHORIZED);
+
+    // The setting decides for every page.
+    for (setting, page, status, cookie) in [
+        (true, [("host", "localhost:8080"), ("origin", "http://localhost:8080")], StatusCode::CREATED, vec![secure(false)]),
+        (false, remote, StatusCode::CREATED, vec![plain(false)]),
+        (true, remote, StatusCode::BAD_REQUEST, vec![]),
+    ] {
+        let mut custom = settings("/waterline");
+        custom.cookie_secure = Some(setting);
+        let app = router(configured(runtime.clone()).with_waterline(Some(custom)));
+        let reply = send(&app, "POST", "/waterline/session", &page, Some(body.clone())).await;
+        assert_eq!((reply.status, names(&reply)), (status, cookie), "{setting}: {}", reply.body);
     }
     runtime.close().await;
     database.remove().await;

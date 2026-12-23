@@ -202,7 +202,7 @@ async fn a_start_without_the_option_keeps_the_hard_timeout_unchanged() {
     let history = run_history(&app, &json!("tc-default"), &run).await;
     let timed_out = terminal(&history, "WorkflowTimedOut");
     let keys: Vec<&str> = timed_out.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["failure_id", "timeout_kind", "failure_category", "message", "exception_class",
+    assert_eq!(keys, ["failure_id", "timeout_kind", "failure_category", "message", "exception_type",
         "execution_deadline_at", "run_deadline_at", "task"]);
     assert_eq!(timed_out["message"], "Workflow execution deadline expired at 2000-01-01T00:00:00+00:00.");
     let (_, observed) = request(&app, "GET", &format!("/api/workflows/tc-default/runs/{}/observation", run.as_str().unwrap()), Value::Null).await;

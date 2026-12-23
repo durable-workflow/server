@@ -45,6 +45,13 @@ describe('ApiClient', () => {
     expect(del?.headers[csrf]).toBe('csrf-1');
   });
 
+  it('names its origin on every request, for the Server to choose the session cookie', async () => {
+    const { client, requests } = signedInClient(() => json(200, {}));
+    await client.signIn({ token: TOKEN });
+    await client.get('/workflows');
+    expect(requests.map((request) => request.headers['x-dw-page-origin'])).toEqual([location.origin, location.origin]);
+  });
+
   it('sends the control-plane and namespace headers on API requests but not session requests', async () => {
     const { client, requests } = signedInClient(() => json(200, {}));
     await client.signIn({ token: TOKEN });
@@ -205,7 +212,7 @@ describe('createApi', () => {
     expect(urls[0]?.searchParams.get('next_page_token')).toBe('tok');
     expect(urls[1]?.searchParams.get('page_size')).toBe('100');
     expect(urls[2]?.searchParams.get('page_size')).toBe('50');
-    expect(urls[3]?.searchParams.get('page_size')).toBe('100');
+    expect(urls[3]?.searchParams.get('page_size')).toBe('500');
   });
 
   it('asks for a bounded workflow count', async () => {

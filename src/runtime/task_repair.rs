@@ -17,6 +17,10 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+/// How many blocked runs one registration brings forward. The others come by
+/// themselves, five minutes after their last try at the latest.
+const SOONER_LIMIT: i64 = 500;
+
 /// `TaskRepairPolicy::readyTaskNeedsRedispatch` or `leaseExpired` for one
 /// task row, as of `at`.
 pub(super) fn needs_recovery<DB: Backend>(task: &DB::Row, at: DateTime<Utc>) -> Result<bool>
@@ -58,18 +62,6 @@ where
         .or(DB::optional_instant(task, "created_at")?)
         .map(|reference| available.filter(|available| *available > reference).unwrap_or(reference));
     Ok(available.is_none_or(|available| available <= at) && reference.is_some_and(|reference| reference <= cutoff))
-}
-
-/// `TaskRepair::replayBlocked`: a failed workflow task whose payload marks
-/// its replay blocked.
-pub(super) fn replay_blocked<DB: Backend>(task: &DB::Row) -> Result<bool>
-where
-    usize: ColumnIndex<DB::Row>,
-    for<'r> i64: Decode<'r, DB>,
-{
-    Ok(DB::string(task, "task_type")? == "workflow"
-        && DB::string(task, "status")? == "failed"
-        && DB::optional_document_row(task, "payload")?.is_some_and(|payload| payload["replay_blocked"] == true))
 }
 
 /// `recoverableTask`'s order: earliest available, then created, then id.
@@ -177,13 +169,13 @@ where
             },
             error => error,
         })?;
-        if let Some(task) = Self::query(DB::RANGE_REPAIR_TASK_SQL)
-            .bind(&run_id)
-            .bind(self.namespace.as_ref())
-            .fetch_optional(&mut *tx)
-            .await?
-        {
-            let response = Self::repair_replay_blocked(&mut tx, workflow_id, &run, &task, &context, codec).await?;
+        // A blocked run is tried again by itself. Repair means now.
+        if let Some(task) = Self::try_blocked_run_now(&mut tx, &run).await? {
+            let identity = (DB::string(&task, "id")?, "workflow".to_owned());
+            let liveness = Some("workflow_replay_blocked");
+            let payload = super::worker_incarnations::repair_command_payload(codec, liveness.map(str::to_owned), None, Some(identity)).await?;
+            let recorded = Repair { liveness, wait_kind: None, payload: &payload, task: Some(&task), target: None };
+            let response = Self::record_repair(&mut tx, workflow_id, &run, &context, recorded).await?;
             tx.commit().await?;
             self.wake.notify_waiters();
             return Ok((StatusCode::OK, response));
@@ -208,9 +200,10 @@ where
         let task = match (recovered_turn, &summary) {
             (Some(task), _) => Some(task),
             (None, Some(summary)) if liveness.as_deref() == Some("repair_needed") => Self::recover_task(&mut tx, &run, summary).await?,
-            // Without a summary, or with one that sees nothing wrong, the
-            // run's own tasks and history decide (Server #2063).
-            (None, _) => match Self::recover_lost_wake(&mut tx, &run, summary.is_none()).await? {
+            // Where the summary sees nothing wrong, the run's own tasks and
+            // history decide (Server #2063). A cancelled run whose steps have
+            // all stopped gets its turn even without an outcome.
+            (None, _) => match Self::recover_lost_wake(&mut tx, &run, liveness.as_deref().is_none_or(|state| state == "waiting_for_cancellation")).await? {
                 Some(task_id) => Some(Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?),
                 None => None,
             },
@@ -283,7 +276,7 @@ where
             return Ok(None);
         };
         let payload = DB::document_row(&task, "payload")?;
-        if DB::string(&task, "id")? != task_id || payload["replay_blocked"] == true
+        if DB::string(&task, "id")? != task_id
             || payload[super::task_failures::CONSECUTIVE_FAULTS].as_i64().is_none_or(|count| count < 1)
         {
             return Ok(None);
@@ -700,138 +693,47 @@ where
         Ok(None)
     }
 
-    /// Explicit recovery of a worker-reported replay blockage: the original
-    /// failed task becomes ready again on the same run, as
-    /// `TaskRepair::recoverFailedReplayTask` does.
-    ///
-    /// A received signal or accepted update is not active work. It is
-    /// committed history the replacement worker replays, and usually the very
-    /// input the blocked task carried. Repair keeps its row and the task's
-    /// signal or update fields, so the repaired task delivers it, as
-    /// published PHP repairs it (Server #1685).
-    ///
-    /// Repair refuses while the run has another ready or leased workflow task
-    /// that runs workflow code: that task continues the run. It is the only
-    /// open work that stands in the way (Server #2057). An update's task
-    /// doesn't continue the run, and waits behind the repaired one (#2063). A timer, an activity or a child takes the same
-    /// transition lock as the repair. One that finishes first has left its own
-    /// workflow task, so the repair is refused. One that finishes later wakes
-    /// the run as it does beside any ready task, and a claim still leases one
-    /// workflow task of a run at a time.
-    ///
-    /// The run's cancellation request is on the run, and every claim reads it
-    /// from there, so the repaired task carries a request that wasn't
-    /// delivered yet (Server #2060). The cleanup deadline doesn't move, and
-    /// `active_run` has already refused a run whose deadline has passed.
-    async fn repair_replay_blocked(
-        tx: &mut Transaction<'_, DB>,
-        workflow_id: &str,
-        run: &DB::Row,
-        task: &DB::Row,
-        context: &Value,
-        codec: Arc<Semaphore>,
-    ) -> Result<Value> {
-        let run_id = DB::string(run, "id")?;
-        let wait_kind = Self::repairable_wait(tx, workflow_id, &run_id).await?;
-        let kept = Self::retire_other_blocked_tasks(tx, run, task).await?;
-        let task = kept.as_ref().unwrap_or(task);
-        let task_id = DB::string(task, "id")?;
-        let repair_count = DB::number(task, "repair_count")?
-            .checked_add(1)
-            .filter(|count| *count <= DB::REPAIR_COUNTER_MAX)
-            .ok_or_else(|| refuse(StatusCode::CONFLICT, "repair_count_exhausted"))?;
-        let payload = super::worker_incarnations::repair_payload(
-            codec,
-            task_id.clone(),
-            "workflow_replay_blocked",
-            wait_kind,
-        )
-        .await?;
-        let mut task_payload = DB::document_row(task, "payload")?;
-        task_payload
-            .as_object_mut()
-            .ok_or_else(|| refuse(StatusCode::CONFLICT, "invalid_workflow_task_payload"))?
-            .retain(|key, _| !key.starts_with("replay_blocked"));
-        let repaired_at = now();
-        Self::query("UPDATE workflow_tasks SET status='ready',payload=$1,leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,repair_count=$2,repair_available_at=NULL,last_error=NULL,updated_at=$3,ready_origin_at=$4 WHERE id=$5")
-            .bind(DB::document(&task_payload)).bind(repair_count).bind(DB::bind_time(repaired_at)).bind(DB::bind_time(repaired_at)).bind(&task_id).execute(&mut **tx).await?;
-        let repaired = Self::query("SELECT * FROM workflow_tasks WHERE id=$1")
-            .bind(&task_id)
-            .fetch_one(&mut **tx)
-            .await?;
-        let recorded = Repair { liveness: Some("workflow_replay_blocked"), wait_kind, payload: &payload, task: Some(&repaired), target: None };
-        let response = Self::record_repair(tx, workflow_id, run, context, recorded).await?;
-        // `TaskDispatcher::markDispatched`: PHP dispatches a replay-blocked
-        // run's repaired task after the commit, as it does an overdue one.
+    /// Offers the waiting tasks of a blocked run now. Returns the one that runs
+    /// the workflow, or an update's if there is no other.
+    async fn try_blocked_run_now(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<Option<DB::Row>> {
         let at = now();
-        Self::query("UPDATE workflow_tasks SET last_dispatch_attempt_at=$1,last_dispatched_at=$2,last_dispatch_error=NULL,repair_available_at=NULL WHERE id=$3 AND status='ready'")
-            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&task_id).execute(&mut **tx).await?;
-        Ok(response)
-    }
-
-    /// Leaves one blocked task to repair, because a run has one open task that
-    /// runs the workflow. A timer that fired, a signal or an update that came
-    /// while the run was blocked can have left more. The others stay failed and
-    /// aren't repaired: a turn reads what finished from its history, and each
-    /// completion gives the next waiting signal or update its own task, in the
-    /// order they came (`next_message_task`).
-    ///
-    /// Returns the task to repair if it isn't `first`. An update's task doesn't
-    /// run the workflow, so it is only repaired when it is the only kind.
-    async fn retire_other_blocked_tasks(tx: &mut Transaction<'_, DB>, run: &DB::Row, first: &DB::Row) -> Result<Option<DB::Row>> {
-        let (run_id, namespace) = (DB::string(run, "id")?, DB::string(run, "namespace")?);
-        let updates = |task: &DB::Row| Ok::<_, RuntimeError>(super::updates::carries_update(&DB::document_row(task, "payload")?));
-        let mut kept: Option<DB::Row> = None;
-        let mut kept_payload = DB::document_row(first, "payload")?;
-        // The query returns the earliest blocked task. Each round takes one
-        // out of it, and the kept one goes back at the end.
-        while let Some(task) = Self::query(DB::RANGE_REPAIR_TASK_SQL).bind(&run_id).bind(&namespace).fetch_optional(&mut **tx).await? {
-            let payload = DB::document_row(&task, "payload")?;
-            let mut retired = payload.clone();
-            retired.as_object_mut().ok_or_else(|| refuse(StatusCode::CONFLICT, "invalid_workflow_task_payload"))?
-                .retain(|key, _| !key.starts_with("replay_blocked"));
-            Self::query("UPDATE workflow_tasks SET payload=$1,repair_available_at=NULL,updated_at=$2 WHERE id=$3")
-                .bind(DB::document(&retired)).bind(DB::bind_time(now())).bind(DB::string(&task, "id")?).execute(&mut **tx).await?;
-            let better = match &kept {
-                None => true,
-                Some(kept) => updates(kept)? && !updates(&task)?,
-            };
-            if better {
-                (kept, kept_payload) = (Some(task), payload);
-            }
-        }
-        if let Some(kept) = &kept {
-            Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")
-                .bind(DB::document(&kept_payload)).bind(DB::string(kept, "id")?).execute(&mut **tx).await?;
-        }
-        Ok(kept)
-    }
-
-    /// Refuses the repair of a blocked run that has another open workflow task,
-    /// and names what the run waits on otherwise.
-    async fn repairable_wait(tx: &mut Transaction<'_, DB>, workflow_id: &str, run_id: &str) -> Result<Option<&'static str>> {
-        for open in Self::query("SELECT id,status,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
-            .bind(run_id).fetch_all(&mut **tx).await?
+        let mut offered: Option<DB::Row> = None;
+        for task in Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' AND blocked_since IS NOT NULL ORDER BY available_at,id")
+            .bind(DB::string(run, "id")?).fetch_all(&mut **tx).await?
         {
-            if super::updates::carries_update(&DB::optional_document_row(&open, "payload")?.unwrap_or(Value::Null)) {
-                continue;
+            Self::recover_task_row(tx, run, &task, at).await?;
+            let task_id = DB::string(&task, "id")?;
+            Self::query("UPDATE workflow_tasks SET available_at=$1,last_dispatch_attempt_at=$2,last_dispatched_at=$3,last_dispatch_error=NULL WHERE id=$4")
+                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&task_id).execute(&mut **tx).await?;
+            let update = |task: &DB::Row| Ok::<_, RuntimeError>(super::updates::carries_update(&DB::document_row(task, "payload")?));
+            if match &offered { None => true, Some(first) => update(first)? && !update(&task)? } {
+                offered = Some(Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut **tx).await?);
             }
-            let task_id = DB::string(&open, "id")?;
-            return Err(RuntimeError::Protocol {
-                status: StatusCode::UNPROCESSABLE_ENTITY,
-                response: json!({
-                    "workflow_id": workflow_id, "run_id": run_id, "blocking_task_id": task_id, "blocking_task_status": DB::string(&open, "status")?,
-                    // Clients match on this reason (Server #2060).
-                    "reason": "development_workflow_task_repair_active_work_unqualified",
-                    "message": format!("The run already has an open workflow task ({task_id}), so it needs no repair. Run a worker that can replay its history, and it continues with that task. If that task is blocked too, repair the run then."),
-                }),
-            });
         }
-        let activities = Self::scalar("SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1 AND status IN ('pending','running')")
-            .bind(run_id).fetch_one(&mut **tx).await?;
-        Ok((activities > 0).then_some("activity"))
+        Ok(offered)
     }
 
+    /// A new worker process on `queue` may have the code that can replay the
+    /// blocked runs. They are tried within the next minute, but none of them
+    /// more than once a minute, however often workers restart.
+    pub(super) async fn try_blocked_runs_sooner(tx: &mut Transaction<'_, DB>, namespace: &str, queue: &str) -> Result<()> {
+        let (at, minute) = (now(), Duration::minutes(1));
+        let waiting = Self::query("SELECT id,workflow_run_id,available_at,updated_at FROM workflow_tasks \
+            WHERE status='ready' AND available_at>$1 AND namespace=$2 AND queue=$3 AND task_type='workflow' AND blocked_since IS NOT NULL \
+            ORDER BY available_at DESC,id LIMIT $4")
+            .bind(DB::bind_time(at + minute)).bind(namespace).bind(queue).bind(SOONER_LIMIT).fetch_all(&mut **tx).await?;
+        for task in &waiting {
+            let run_id = DB::string(task, "workflow_run_id")?;
+            let failed_at = DB::optional_instant(task, "updated_at")?.unwrap_or(at);
+            let sooner = (at + minute * super::task_failures::spread(&run_id) as i32 / 256).max(failed_at + minute);
+            if sooner < DB::instant(task, "available_at")? {
+                Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2")
+                    .bind(DB::bind_time(sooner)).bind(DB::string(task, "id")?).execute(&mut **tx).await?;
+                tx.summary_changed(&run_id);
+            }
+        }
+        Ok(())
+    }
     /// The accepted repair command, its `RepairRequested` event and PHP's
     /// response.
     async fn record_repair(

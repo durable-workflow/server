@@ -175,7 +175,7 @@ REQUIRED_PHASES = {
 
 # The Native services in docker-compose.failover-rehearsal.yml. Each API node
 # runs its own maintenance, so there is no queue worker, scheduler or Redis.
-NATIVE_SERVICES = {"schema-plan", "schema-install", "server-a", "server-b", "load-balancer", "mysql"}
+NATIVE_SERVICES = {"server-a", "server-b", "load-balancer", "mysql"}
 RUNNING_SERVICES = ("server-a", "server-b", "load-balancer", "mysql")
 
 # Native's public run status (visibility::status_bucket). Native does not

@@ -334,7 +334,7 @@ fn php_string(value: &Value) -> Option<&str> {
 pub(super) struct UpdateFailure<'a> {
     pub(super) update_id: &'a str,
     message: &'a str,
-    exception_class: &'a str,
+    exception_class: Option<&'a str>,
     exception_type: Option<&'a str>,
     non_retryable: bool,
     category: &'static str,
@@ -347,14 +347,14 @@ pub(super) fn update_failure(command: &Value) -> Result<UpdateFailure<'_>> {
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
     let message = php_string(&command["message"])
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
-    let exception_class = php_string(&command["exception_class"]).unwrap_or("RuntimeException");
+    let exception_class = php_string(&command["exception_class"]);
     let exception_type = php_string(&command["exception_type"]);
     // Unknown external class names are not PHP inheritance declarations. Keep
     // the original name while applying the published portable message rules.
-    let category = super::failure_commands::category(exception_class, message);
+    let category = super::failure_commands::category(exception_class.unwrap_or_default(), message);
     let non_retryable = command["non_retryable"]
         .as_bool()
-        .unwrap_or_else(|| super::failure_commands::default_non_retryable(exception_class));
+        .unwrap_or_else(|| super::failure_commands::default_non_retryable(exception_class.unwrap_or_default()));
     Ok(UpdateFailure {
         update_id,
         message,
@@ -513,7 +513,7 @@ where
             ));
         }
         // `WorkflowController::update`'s rules, on the trimmed request.
-        let request = super::start_request::normalized(body.clone());
+        let request = super::laravel_validation::request_fields(body.clone());
         let rules: &[(&str, &[Rule])] = &[
             ("request_id", &[Rule::Nullable, Rule::String, Rule::Max(255),
                 Rule::Pattern(super::command_requests::unreserved_request_id)]),
@@ -928,6 +928,8 @@ where
                 .await?;
                 return Ok(UpdateAdmitted::Rejected { update_id, outcome });
             }
+            let accepted_at = now();
+            Box::pin(Self::settle_timers_before(tx, &run_id, accepted_at)).await?;
             // Published PHP admits an update whenever its run is active. It is
             // queued behind an earlier signal that is not applied yet
             // (`UpdateCommandGate::blockingSignal`).
@@ -946,7 +948,6 @@ where
             let message_sequence = DB::number(&instance, "last_message_sequence")?
                 .checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "message_sequence_exhausted"))?;
-            let accepted_at = now();
             Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,workflow_type,payload_codec,payload,command_sequence,message_sequence,accepted_at,context,request_id) VALUES ($1,$2,$3,$4,'update','control_plane','accepted',$5,'avro',$6,$7,$8,$9,$10,$11)")
                 .bind(&command_id).bind(workflow_id).bind(&run_id).bind(&run_id).bind(DB::string(&run, "workflow_type")?)
                 .bind(prepared.command()).bind(command_sequence).bind(message_sequence).bind(DB::bind_time(accepted_at))
@@ -1535,7 +1536,7 @@ where
         let closed;
         if let Some(failure) = failure {
             let failure = if protected {
-                UpdateFailure { message: "Protected update execution failed.", exception_class: "ProtectedUpdateFailed",
+                UpdateFailure { message: "Protected update execution failed.", exception_class: Some("ProtectedUpdateFailed"),
                     exception_type: protected_update_failure_type(failure.exception_type), ..failure }
             } else {
                 failure
@@ -1544,7 +1545,7 @@ where
             let closed_at = now();
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_command',$3,'update',$4,$5,$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,'',$8,$9)")
                 .bind(&failure_id).bind(&run_id).bind(&command_id).bind(failure.category)
-                .bind(failure.exception_class).bind(super::workflow_failures::stored_message(failure.message).as_ref()).bind(if failure.non_retryable {"true"} else {"false"})
+                .bind(failure.exception_class.unwrap_or_default()).bind(super::workflow_failures::stored_message(failure.message).as_ref()).bind(if failure.non_retryable {"true"} else {"false"})
                 .bind(DB::bind_time(closed_at)).bind(DB::bind_time(closed_at)).execute(&mut **tx).await?;
             let mut completed = payload;
             completed["failure_id"] = json!(failure_id);
@@ -1740,11 +1741,7 @@ where
     /// Without such a turn, which only an earlier Server leaves out, the
     /// update's completion creates it (`release_update_behind_cancellation`).
     pub(super) async fn update_waits_behind_wake(executor: &mut DB::Connection, run_id: &str, task_id: &str) -> Result<bool> {
-        let cancelled = Self::query("SELECT cancellation_requested_at FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL")
-            .bind(run_id).fetch_optional(&mut *executor).await?;
-        if let Some(run) = cancelled
-            && Self::turn_since(&mut *executor, run_id, DB::optional_instant(&run, "cancellation_requested_at")?).await?
-        {
+        if Self::updates_held(&mut *executor, run_id).await? {
             return Ok(true);
         }
         let tasks = Self::query("SELECT status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND id<>$2")
@@ -1765,6 +1762,53 @@ where
             }
         }
         Ok(false)
+    }
+
+    /// Whether the run's accepted updates can no longer be delivered: its
+    /// cancellation was requested, and the workflow has had a turn since.
+    pub(super) async fn updates_held(executor: &mut DB::Connection, run_id: &str) -> Result<bool> {
+        let cancelled = Self::query("SELECT cancellation_requested_at FROM workflow_runs WHERE id=$1 AND cancellation_request_command_id IS NOT NULL")
+            .bind(run_id).fetch_optional(&mut *executor).await?;
+        match cancelled {
+            Some(run) => Self::turn_since(executor, run_id, DB::optional_instant(&run, "cancellation_requested_at")?).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Closes the ready update tasks of a run whose updates are held. The
+    /// updates stay accepted and close with the run, which needs no task.
+    ///
+    /// This is the one place that decides it. A held task must not stay open:
+    /// everything that asks whether a run has an open workflow task would
+    /// count one that no worker ever gets. Signals would wait behind it,
+    /// queries too, and a lost wake-up wouldn't be found. A task that a worker
+    /// still holds follows when it comes back or its lease runs out. Then the
+    /// signals that waited behind it get their turn.
+    pub(super) async fn retire_held_updates(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        if !Self::updates_held(tx, run_id).await? {
+            return Ok(());
+        }
+        let (mut retired, at) = (false, now());
+        for task in Self::query("SELECT id,status,lease_expires_at,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let held = DB::string(&task, "status")? == "leased" && DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires > at);
+            if held || !carries_update(&DB::optional_document_row(&task, "payload")?.unwrap_or(Value::Null)) {
+                continue;
+            }
+            let task_id = DB::string(&task, "id")?;
+            Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,updated_at=$1 WHERE id=$2")
+                .bind(DB::bind_time(now())).bind(&task_id).execute(&mut **tx).await?;
+            Self::query("UPDATE workflow_run_waits SET task_backed=FALSE,task_id=NULL,task_type=NULL,task_status=NULL,updated_at=$1 WHERE workflow_run_id=$2 AND task_id=$3 AND kind='update' AND status='open'")
+                .bind(DB::bind_time(now())).bind(run_id).bind(&task_id).execute(&mut **tx).await?;
+            retired = true;
+        }
+        if retired {
+            let run = Self::query("SELECT queue FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+            Self::enqueue_next_message(tx, run_id, &DB::string(&run, "queue")?, super::wait_history::HeldWaits::Scoped).await?;
+            tx.summary_changed(run_id);
+        }
+        Ok(())
     }
 
     /// Server #1811: whether the task writes the run's open logical turn.
@@ -1876,6 +1920,7 @@ where
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(tx, run_id, ordinal, &task_id).await?;
         }
+        Self::retire_held_updates(tx, run_id).await?;
         Ok(json!({"task_id":task_id,"workflow_task_attempt":attempt.as_i64().map_or(Value::Null, Value::from),
             "error":error,
             "reason":reason,"protocol_version":super::WORKER_PROTOCOL_VERSION,

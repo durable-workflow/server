@@ -209,9 +209,10 @@ impl TimerScheduler {
                         if healthy.swap(success,Ordering::Relaxed) && !success {
                             eprintln!("runtime_scheduler_storage_unavailable");
                         }
-                        // Server #1683: run summaries a crash left in the
-                        // outbox, on the first tick after start and then
-                        // every sweep interval while DW_ASYNC_RUN_SUMMARY is on.
+                        // Server #1683: run summaries that a crash or an upgrade
+                        // left in the outbox, from the first tick after start
+                        // on, and then every sweep interval while
+                        // DW_ASYNC_RUN_SUMMARY is on.
                         let swept = match &*storage {
                             Storage::Sqlite(store) => { let store = store.for_maintenance(); if store.run_summaries.sweep_due() { Some(store.sweep_run_summary_outbox().await) } else { None } },
                             Storage::Postgres(store) => { let store = store.for_maintenance(); if store.run_summaries.sweep_due() { Some(store.sweep_run_summary_outbox().await) } else { None } },
@@ -1025,8 +1026,8 @@ impl Runtime {
     ) -> Result<Self> {
         Self::validate_token(&token)?;
         let policy = match lease_credential_policy {
-            Some(policy) => super::lease_credentials::LeaseCredentialPolicy::load_explicit(policy),
-            None => super::lease_credentials::LeaseCredentialPolicy::load_configured(),
+            Some(policy) => super::lease_policy::LeaseCredentialPolicy::load_explicit(policy),
+            None => super::lease_policy::LeaseCredentialPolicy::load_configured(),
         };
         policy
             .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_worker_lease_credential_configuration"))?;
@@ -1435,29 +1436,14 @@ impl Runtime {
     );
     delegate!(mark_external_fetched(expected: &crate::external_payload::Reference) -> Result<()>);
     delegate!(database_live() -> bool);
-    /// PHP's `AvroPayloadEnvelopeResolver` for command input: absent, null or
-    /// empty input is no arguments and any list or object other than an
-    /// envelope is its values, both encoded here. An envelope is left as sent.
+    /// The arguments in a plain JSON `input`, encoded
+    /// (`super::start_request::plain_arguments`). `None` for an envelope.
     async fn plain_arguments(&self, body: &Value) -> Result<Option<String>> {
-        self.plain_arguments_or(body, || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_arguments")).await
-    }
-
-    /// The plain input in document order (`super::plain_input`), or
-    /// `refusal` where PHP's serializer fails with `invalid_map_key`.
-    async fn plain_arguments_or(
-        &self,
-        body: &Value,
-        refusal: impl FnOnce() -> super::RuntimeError,
-    ) -> Result<Option<String>> {
         super::input_envelope::check(body)?;
-        let arguments = match super::start_request::input(body) {
-            super::start_request::Input::Envelope => return Ok(None),
-            super::start_request::Input::Empty => Vec::new(),
-            super::start_request::Input::Values(values) => match values.into_iter().map(super::plain_input::ordered).collect() {
-                Some(arguments) => arguments,
-                None => return Err(refusal()),
-            },
+        let Some(arguments) = super::start_request::plain_arguments(body) else {
+            return Ok(None);
         };
+        let arguments = arguments.into_iter().map(super::plain_input::ordered).collect();
         let blob = super::queries::encode_ordered_arguments(
             self.signal_codec.clone(),
             crate::codec::OrderedValue::Array(arguments),
@@ -1599,24 +1585,10 @@ impl Runtime {
         bridge: bool,
     ) -> Result<(Value, super::memos::PreparedMemo, Option<super::external_resolution::PreparedExternal>)> {
         // PHP validates the request before it reads the memo or the input.
-        let mut body = super::start_request::normalized(body);
+        let mut body = super::laravel_validation::request_fields(body);
         super::input_envelope::transport(&body)?;
         super::start_request::validate(&body)?;
-        // Core's start reports the serializer's `invalid_map_key` under
-        // `workflow_type`, as the controller reports Core's LogicException.
-        let plain = if bridge {
-            self.plain_arguments(&body).await?
-        } else {
-            self.plain_arguments_or(&body, || {
-                super::laravel_validation::failure_messages(vec![(
-                    "workflow_type".to_owned(),
-                    vec![super::plain_input::INVALID_MAP_KEY.to_owned()],
-                )])
-                .expect("one message")
-            })
-            .await?
-        };
-        match plain {
+        match self.plain_arguments(&body).await? {
             Some(blob) => body["input"] = json!({"codec": "avro", "blob": blob}),
             // PHP 2.5.14 answers an undecodable start blob with a 500
             // (server#601); native refuses it as PHP's signal does.
@@ -2011,7 +1983,7 @@ impl Runtime {
         allow_protected: bool,
     ) -> Result<(Value, super::signal_payloads::PreparedSignal, Option<super::external_resolution::PreparedExternal>)> {
         use super::signal_payloads::PreparedSignal;
-        let body = super::start_request::normalized(body);
+        let body = super::laravel_validation::request_fields(body);
         super::input_envelope::transport(&body)?;
         super::laravel_validation::operation_name(name, "signal")?;
         super::command_requests::signal(&body)?;
@@ -2064,7 +2036,7 @@ impl Runtime {
         body: Value,
         context: Value,
     ) -> Result<(StatusCode, Value)> {
-        let body = super::start_request::normalized(body);
+        let body = super::laravel_validation::request_fields(body);
         let intake = super::signal_with_start::Intake::split(workflow_id, &body)?;
         let (start, memo, mut start_external) = self.prepare_start(intake.start, false).await?;
         if let Some(payload) = &mut start_external {
@@ -2209,7 +2181,7 @@ impl Runtime {
         bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
         trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
-        let body = super::start_request::normalized(body);
+        let body = super::laravel_validation::request_fields(body);
         super::input_envelope::transport(&body)?;
         super::laravel_validation::operation_name(name, "update")?;
         super::command_requests::update(&body)?;
@@ -2266,7 +2238,7 @@ impl Runtime {
         // `validateOperationName`, `workflowBound`, then `input` =>
         // nullable|array; other request fields are ignored, as in PHP.
         // Laravel trims strings and turns empty ones into null first.
-        let body = super::start_request::normalized(body);
+        let body = super::laravel_validation::request_fields(body);
         super::input_envelope::transport(&body)?;
         let invalid = |field: &'static str, message: &'static str| {
             let mut error = super::laravel_validation::failure(vec![(field, vec![message])]).expect("one message");
@@ -2567,6 +2539,8 @@ impl Runtime {
             match liveness.renew().await? {
                 super::poll_liveness::Renewal::Fresh => request.timeout = liveness.left(),
                 super::poll_liveness::Renewal::Aged if packet.is_none() => break Ok(Delivery::Offer(None)),
+                super::poll_liveness::Renewal::Gone =>
+                    return Err(refuse(StatusCode::CONFLICT, super::worker_refusals::NOT_REGISTERED)),
                 _ => break outcome,
             }
         };

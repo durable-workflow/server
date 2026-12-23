@@ -11,30 +11,36 @@ async fn repairs(app: &Router, started: &Value) -> Vec<Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == "RepairRequested").cloned().collect()
 }
 
-// Published PHP repairs only what the run's summary says needs repair:
-// an overdue ready task is redispatched, an expired workflow-task lease
-// returns to ready, a healthy run records that no repair was needed, and a
-// closed run's repair is a durable rejection.
+// A repair changes only what the run's summary says needs one: an expired
+// workflow-task lease returns to ready, a healthy run records that no repair
+// was needed, and a closed run's repair is a durable rejection.
 #[tokio::test]
-async fn repair_follows_the_run_summary_like_php() {
+async fn repair_follows_the_run_summary() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let overdue = start(&app, "repair-overdue").await;
     database.execute(sqlx::AssertSqlSafe(format!(
         "UPDATE workflow_tasks SET available_at='{OLD}',created_at='{OLD}',last_dispatched_at='{OLD}',last_dispatch_attempt_at='{OLD}'"
     ))).await;
+    // A task that no worker has taken yet needs no repair (Server #2129).
+    let (status, waiting) = repair(&app, "repair-overdue").await;
+    assert_eq!((status, waiting["outcome"].clone()), (StatusCode::OK, json!("repair_not_needed")), "{waiting}");
+    // One whose worker vanished does.
+    database.execute(sqlx::AssertSqlSafe(format!(
+        "UPDATE workflow_tasks SET status='leased',lease_owner='gone',leased_at='{OLD}',lease_expires_at='{OLD}'"
+    ))).await;
     let (status, dispatched) = repair(&app, "repair-overdue").await;
     assert_eq!(status, StatusCode::OK, "{dispatched}");
     assert_eq!((dispatched["outcome"].clone(), dispatched["command_status"].clone()), (json!("repair_dispatched"), json!("accepted")));
     assert_eq!(dispatched["control_plane"]["operation"], "repair");
-    let event = &repairs(&app, &overdue).await[0]["payload"];
+    let event = &repairs(&app, &overdue).await[1]["payload"];
     assert_eq!((event["liveness_state"].clone(), event["wait_kind"].clone()), (json!("repair_needed"), json!("workflow-task")), "{event}");
     assert_eq!((event["task_type"].clone(), event["task"]["repair_count"].clone()), (json!("workflow"), json!(1)), "{event}");
-    // The repair dispatched the task, so it is no longer overdue.
+    // The repair offered the task again.
     let (status, again) = repair(&app, "repair-overdue").await;
     assert_eq!((status, again["outcome"].clone()), (StatusCode::OK, json!("repair_not_needed")), "{again}");
-    let second = &repairs(&app, &overdue).await[1]["payload"];
-    assert!(second["task_id"].is_null() && second.get("task").is_none(), "{second}");
+    let last = &repairs(&app, &overdue).await[2]["payload"];
+    assert!(last["task_id"].is_null() && last.get("task").is_none(), "{last}");
 
     // The overdue run completes.
     register(&app, "worker", json!(["echo"]), json!([])).await;
@@ -64,7 +70,7 @@ async fn repair_follows_the_run_summary_like_php() {
         [&json!(false), &json!("rejected"), &json!("rejected_not_active"), &json!("run_not_active")]
     );
     assert!(rejected["command_id"].is_string());
-    assert_eq!(repairs(&app, &overdue).await.len(), 2, "two accepted repairs, no event for the rejection");
+    assert_eq!(repairs(&app, &overdue).await.len(), 3, "three accepted repairs, no event for the rejection");
 }
 
 // Published PHP's repair command recovers a run whose task was lost

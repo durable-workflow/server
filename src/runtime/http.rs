@@ -1567,13 +1567,6 @@ async fn cluster(
 ) -> Result<Json<Value>> {
     let auth_composition: Value = serde_json::from_str(include_str!("auth-composition.v1.json"))
         .expect("valid bundled carrier auth composition contract");
-    // Published PHP's `PrincipalAttributionContract::manifest()`, identical in
-    // Server 2.5.14, 2.10.0 and 2.11.0. Native records the authenticated
-    // principal as it describes. Its `host_runner_contract` names the native
-    // runners; the PHP-stack runner it named was retired in server#1727.
-    let principal_attribution: Value =
-        serde_json::from_str(include_str!("principal-attribution-contract.v2.json"))
-            .expect("valid bundled principal attribution contract");
     // Server 2.11.1's service catalog read contract. Native serves its eight
     // reads; the SDK requires this advertisement before calling them.
     let service_catalog: Value =
@@ -1616,7 +1609,7 @@ async fn cluster(
     Ok(Json(
         json!({"version": super::cluster_info::version(), "implementation": "rust", "development": super::cluster_info::build_identity().0,
         "capabilities": control_capabilities, "structural_limits": structural_limits,
-        "discovery": super::cluster_info::discovery(), "native_unqualified": super::cluster_info::unqualified(),
+        "discovery": super::cluster_info::discovery(),
         "server_id": super::payload_discovery::server_id(), "default_namespace": "default",
         "namespace": namespace, "limits": limits,
         "supported_sdk_versions": super::cluster_info::supported_sdk_versions(),
@@ -1627,11 +1620,9 @@ async fn cluster(
             "worker_runtimes": super::worker_admission::worker_runtimes(),
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
         "auth_composition_contract": auth_composition,
-        "principal_attribution_contract": principal_attribution,
         "service_catalog_read_contract": service_catalog,
-        "nexus_contract": super::cluster_info::nexus_contract(),
         "message_streams_contract": super::message_streams::manifest(),
-        "payload_codec": "avro", "qualified_for_php_takeover": false}),
+        "payload_codec": "avro"}),
     ))
 }
 
@@ -1667,7 +1658,7 @@ async fn append_message(
     Path((workflow_id, stream)): Path<(String, String)>,
     body: ControlBody<MessageStreamAppend>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(body) = body.0;
+    let body = body.0;
     let normalized = super::laravel_rules::normalize(&body);
     let context = request.context(&body, &workflow_id, "message_stream_append", metadata(&[
         ("stream_name", Some(json!(stream))),
@@ -1712,7 +1703,7 @@ fn update_context(request: &CommandRequest, body: &Value, workflow_id: &str, nam
 async fn start(
     Extension(runtime): Extension<Runtime>,
     command: CommandRequest,
-    Json(super::memo_json::StartBody(mut body)): Json<super::memo_json::StartBody>,
+    Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let observability_context = super::observability_context::take(&mut body);
     // PHP names the target `pending` until the start assigns an id.
@@ -2157,7 +2148,7 @@ async fn signal_current(
     Path((workflow_id, name)): Path<(String, String)>,
     body: ControlBody<CurrentRun>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime
@@ -2181,7 +2172,7 @@ async fn signal_with_start(
     Path((workflow_id, name)): Path<(String, String)>,
     body: ControlBody<SignalWithStart>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     super::observability_context::take(&mut body);
     let queue = body.get("task_queue").filter(|queue| !queue.is_null()).cloned().unwrap_or(json!("default"));
     let context = request.context(&body, &workflow_id, "signal_with_start", metadata(&[
@@ -2206,7 +2197,7 @@ async fn update_current(
     Path((workflow_id, name)): Path<(String, String)>,
     body: ControlBody<Update>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
@@ -2244,7 +2235,7 @@ async fn update_run(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     body: ControlBody<SelectedRunUpdate>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = update_context(&request, &body, &workflow_id, &name);
     let (status, result) = runtime
@@ -2262,7 +2253,7 @@ async fn signal_run(
     Path((workflow_id, run_id, name)): Path<(String, String, String)>,
     body: ControlBody<SelectedRun>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let super::memo_json::StartBody(mut body) = body.0;
+    let mut body = body.0;
     let trace_parent = runtime.take_command_trace_parent(&mut body);
     let context = signal_context(&request, &body, &workflow_id, &name);
     let response = runtime

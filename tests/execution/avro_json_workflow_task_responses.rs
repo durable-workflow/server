@@ -527,6 +527,9 @@ async fn shortened_pages(app: &Router) {
     let mut events: Vec<Value> = task["history_events"].as_array().unwrap().clone();
     let mut token = task["next_history_page_token"].clone();
     while token.is_string() {
+        // Only a worker heard from lately gets JSON, and only JSON pages are cut.
+        let (status, beat) = request(app, "POST", "/api/worker/heartbeat", json!({"worker_id":worker.id})).await;
+        assert_eq!(status, StatusCode::OK, "{beat}");
         let body = with_token(&worker, json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
             "next_history_page_token":token,"history_page_size":50}));
         let (status, page) = post(app, &task_path(&task, "history"), body).await;

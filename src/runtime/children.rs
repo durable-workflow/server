@@ -2,7 +2,7 @@
 //! A retried child keeps the call under a new link (`child_retries`).
 //! Flat child-only all groups keep their path on every physical child link.
 use super::schedule_storage::iso8601;
-use super::transaction::{ChildSummaryChange, Transaction};
+use super::transaction::Transaction;
 use super::{
     Result,
     backend::Backend,
@@ -40,7 +40,6 @@ pub(super) enum ChildResolution<'a> {
 pub(super) enum ChildParentResume {
     New,
     Existing { id: String, status: String },
-    UpdateOnly,
 }
 
 fn requested_id(command: &Value) -> Result<Option<&str>> {
@@ -245,7 +244,6 @@ where
         } else {
             None
         };
-        let mut deferred = false;
         for task in &tasks {
             let status = DB::string(task, "status")?;
             // An ordinary ready task replays the parent. A leased task may
@@ -260,13 +258,13 @@ where
             // A replacement that owns an open turn reads the same frozen cut.
             // A later group outcome needs a task eligible for the next turn.
             if group_wake.is_some() && (status != "ready" || frozen_writer.as_deref() == Some(id.as_str())) {
-                deferred = true;
                 continue;
             }
             return Ok(ChildParentResume::Existing { id, status });
         }
-        // Update tasks do not replay the root workflow.
-        Ok(if cancelling && !deferred { ChildParentResume::UpdateOnly } else { ChildParentResume::New })
+        // An update's task doesn't run the workflow, so the parent needs its
+        // own turn beside it, to deliver a cancellation as well (Server #2063).
+        Ok(ChildParentResume::New)
     }
 
     /// A child link whose call row agrees with it, and its recorded parent-close
@@ -707,35 +705,26 @@ where
                 for field in [
                     "failure_id",
                     "failure_category",
-                    "exception_class",
                     "message",
                 ] {
                     payload[field] = failure[field].clone();
+                }
+                for field in ["exception_type", "exception_class"] {
+                    if !failure[field].is_null() {
+                        payload[field] = failure[field].clone();
+                    }
                 }
                 if matches!(resolution, ChildResolution::Failed(_)) {
                     if failure["non_retryable"] == true {
                         payload["non_retryable"] = json!(true);
                     }
-                    for field in ["exception_type", "exception"] {
-                        if !failure[field].is_null() {
-                            payload[field] = failure[field].clone();
-                        }
+                    if !failure["exception"].is_null() {
+                        payload["exception"] = failure["exception"].clone();
                     }
                 }
             }
         }
         super::selections::merge(&mut payload, &parallel);
-        let previous_sequence = if event_type == "ChildRunCompleted"
-            && parallel["parallel_group_kind"] == "child"
-            && !super::selections::is_selection(&parallel)
-            && payload["child_run_number"] == 1
-            && DB::string(&parent, "status")? == "waiting"
-            && tx.summary_is_unchanged(&parent_run)
-        {
-            Some(DB::number(&parent, "last_history_sequence")?)
-        } else {
-            None
-        };
         let event_id = Self::append_returning(tx, &parent_run, event_type, payload, None, None).await?;
         if Self::cancel_remaining_siblings(
             tx, &parent_run, &parallel, matches!(resolution, ChildResolution::Completed(_)),
@@ -749,9 +738,6 @@ where
         if (matches!(resolution, ChildResolution::Completed(_)) || super::all_groups::settles(&parallel))
             && !Self::all_groups_closed(tx, &parent_run, &parallel).await?
         {
-            if let Some(previous_sequence) = previous_sequence {
-                tx.summary_child_completed(&parent_run, ChildSummaryChange { previous_sequence, event_id });
-            }
             return Ok(());
         }
         if super::selections::is_selection(&parallel) {
@@ -776,7 +762,6 @@ where
         };
         let parent_resume = Self::child_parent_resume(tx, &parent, group_wake.as_ref()).await?;
         let (task_id, task_status) = match parent_resume {
-            ChildParentResume::UpdateOnly => return Ok(()),
             ChildParentResume::Existing { id, status } => (id, status),
             ChildParentResume::New => {
                 let mut resume = json!({"workflow_wait_kind":"child","child_call_id":call_id,"child_workflow_run_id":child_run,
@@ -861,7 +846,7 @@ where
         let failure = match failure {
             Some(row) => Some((
                 DB::number(&row, "non_retryable_flag")? != 0,
-                DB::optional_string(&row, "exception_class")?,
+                super::failure_commands::recorded_class(DB::optional_string(&row, "exception_class")?),
             )),
             None => None,
         };

@@ -277,8 +277,8 @@ test('the producer shares only three files with pinned actions and bounded reten
   assert.match(producer, /- name: Retire the owned debug build containers\n {8}if: always\(\)\n {8}run: \|\n {10}docker rm -f "\$RESOURCE_SCOPE-clean" "\$RESOURCE_SCOPE-build"/);
 });
 
-test('the backup consumer verifies the same-run artifact before installing the executable', () => {
-  const block = workflowJob('mysql-logical-backup');
+test('the upgrade test verifies the same-run artifact before installing the executable', () => {
+  const block = workflowJob('schema-upgrade');
   assert.ok(block.includes('needs: [changes, native-debug-build]'));
   assert.match(block, /if: \$\{\{ !cancelled\(\) && needs\.changes\.outputs\.run == 'true' && needs\.changes\.outputs\.full != 'false' \}\}/);
   const download = block.slice(block.indexOf("      - name: Fetch this run's native debug server"),
@@ -295,7 +295,7 @@ test('the backup consumer verifies the same-run artifact before installing the e
 
 test('consumer preflight refuses a failed producer or missing identity before download', () => {
   for (const [id, producer, prefix, fetch] of [
-    ['mysql-logical-backup', 'native-debug-build', 'native-debug-build', "      - name: Fetch this run's native debug server"],
+    ['schema-upgrade', 'native-debug-build', 'native-debug-build', "      - name: Fetch this run's native debug server"],
     ['mysql-native-execution', 'native-postgres-test-build', 'native-postgres-tests', "      - name: Fetch this run's PostgreSQL test executables"],
     ['postgres-native-execution', 'native-postgres-test-build', 'native-postgres-tests', "      - name: Fetch this run's PostgreSQL test executables"],
   ]) {
@@ -386,7 +386,7 @@ for (const part of ['native-tests', 'native-tests-b']) {
     const expected = part === 'native-tests' ? [
       ['postgres-qualification', 'runtime::mysql::', '--ignored', '--skip',
         'runtime::mysql::tests::bootstrap_child', '--skip',
-        'runtime::mysql::tests::binlogged_checkpoint_upgrade_resumes_with_scoped_trigger_definer',
+        'runtime::mysql::tests::a_binlogged_database_runs_without_triggers_until_an_administrator_adds_them',
         '--nocapture', '--test-threads=2'],
     ] : [];
     expected.push(['execution', '--list', '--format', 'terse'],

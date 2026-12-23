@@ -235,12 +235,12 @@ pub(super) fn php_array(value: Value) -> Value {
 }
 
 /// `FailureFactory::normalizePayload` of PHP's external worker failure: the
-/// reported class (`RuntimeException` when absent), type, message and a
+/// reported class and type, null when absent (Server #2114), message and a
 /// JSON integer code, then the optional fields PHP keeps. The stack trace
 /// and the classification flags are validated but not kept.
 fn normalized_failure(failure: &Value) -> Result<Value> {
     let mut normalized = json!({
-        "class": failure["class"].as_str().unwrap_or("RuntimeException"),
+        "class": failure["class"].as_str(),
         "type": failure["type"].as_str(),
         "message": failure["message"],
         "code": failure["code"].as_i64().unwrap_or(0),
@@ -312,12 +312,12 @@ pub(super) fn snapshot_failure(stored: &Value) -> Value {
 }
 
 /// `ActivityOutcomeRecorder`: a result over the payload ceiling fails its
-/// activity with PHP's structural-limit exception instead.
+/// activity as `structural_limit_exceeded` instead.
 pub(super) async fn structural_failure(
     exceeded: &super::memo_limits::Exceeded,
     semaphore: Arc<Semaphore>,
 ) -> Result<(Value, String)> {
-    let failure = json!({"class":"Workflow\\V2\\Exceptions\\StructuralLimitExceededException",
+    let failure = json!({"type":super::failure_commands::STRUCTURAL_LIMIT_EXCEEDED,
         "message":exceeded.message,"code":0});
     let stored = failure.clone();
     let permit = semaphore
@@ -344,7 +344,7 @@ pub(super) async fn prepare_failure(
     body: &Value,
     semaphore: Arc<Semaphore>,
 ) -> Result<(Value, String)> {
-    let body = super::start_request::normalized(body.clone());
+    let body = super::laravel_validation::request_fields(body.clone());
     validate_failure(&body)?;
     let normalized = normalized_failure(&body["failure"])?;
     let stored = normalized.clone();
@@ -519,7 +519,7 @@ where
             let failure_id = super::store::id();
             let (category, file) = if limit.is_some() { ("structural_limit", "") } else { ("activity", "external-worker") };
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,'activity',$4,$5,$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,$8,0,$9,$10)")
-                .bind(&failure_id).bind(&run_id).bind(&activity_id).bind(category).bind(failure["class"].as_str().unwrap_or("RuntimeException"))
+                .bind(&failure_id).bind(&run_id).bind(&activity_id).bind(category).bind(failure["class"].as_str().unwrap_or_default())
                 .bind(super::workflow_failures::stored_message(failure["message"].as_str().unwrap()).as_ref()).bind(if non_retryable {"true"} else {"false"}).bind(file)
                 .bind(DB::bind_time(closed_at)).bind(DB::bind_time(closed_at)).execute(&mut *tx).await?;
             let updated = Self::query("SELECT * FROM activity_executions WHERE id=$1")
@@ -540,9 +540,6 @@ where
             retain_causes(&mut payload, causes.as_ref());
             payload["activity"]["exception"] = snapshot_failure(&failure);
             if let Some(limit) = &limit {
-                // PHP's own exception payload, with the limit beside it.
-                payload["exception"] = json!({"message":limit.message,"code":0});
-                payload["activity"]["exception"] = payload["exception"].clone();
                 payload.as_object_mut().unwrap().extend(limit.fields().as_object().unwrap().clone());
             }
             payload["task"] = json!({"id":task_id,"type":"activity","status":"leased",

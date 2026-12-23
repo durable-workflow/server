@@ -44,6 +44,10 @@ services:
         condition: service_healthy
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${WATERLINE_E2E_TLS:?Set the directory with tls.crt and tls.key}:/etc/nginx/tls:ro
+    # Another name for this machine, which a browser doesn't take for it.
+    extra_hosts:
+      - "waterline.test:127.0.0.1"
     ports:
       - "${WATERLINE_E2E_PROXY_PORT:-0}:8080"
 
@@ -89,8 +93,7 @@ services:
     image: ${COMPOSE_PROJECT_NAME}-playwright
     build: ./playwright
     # The browser shares the proxy's network namespace, so it opens the UI
-    # at http://localhost:8080: a secure context that keeps the Server's
-    # default __Secure- session cookie.
+    # at http://localhost:8080, as on the Server's own machine.
     network_mode: service:proxy
     depends_on: [proxy]
     shm_size: 1gb

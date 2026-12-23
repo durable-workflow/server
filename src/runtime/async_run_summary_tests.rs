@@ -181,11 +181,28 @@ store_methods! {
         assert_eq!(restarted.outbox_rows(&run).await, 0);
         assert_eq!(restarted.stored_summary(&run).await, restarted.inline_summary(&run).await);
 
-        // With the switch off, only the first tick sweeps.
+        // With the switch off, the ticks sweep until nothing is left.
         let off = self.clone_with_summaries(RunSummaries::new(false));
+        let mut queued = Vec::new();
+        for index in 0..70 {
+            let started = off.start(json!({"workflow_id":format!("queued-{index}"),"workflow_type":"echo","task_queue":"queued","input":{"codec":"avro","blob":"wwHioz3/VYAiNwwA"}}),
+                BTreeMap::new(), None, None).await.unwrap();
+            queued.push(started["run_id"].as_str().unwrap().to_owned());
+        }
+        Self::query("DELETE FROM workflow_run_summaries").execute(&self.pool).await.unwrap();
+        for run in queued.iter().map(String::as_str).chain(["a-run-that-is-gone"]) {
+            Self::query("INSERT INTO dw_run_summary_outbox(run_id) VALUES ($1)").bind(run).execute(&self.pool).await.unwrap();
+        }
         assert!(off.run_summaries.sweep_due());
-        assert_eq!(off.sweep_run_summary_outbox().await.unwrap(), 0);
+        assert_eq!(off.sweep_run_summary_outbox().await.unwrap(), 64, "one tick takes a part");
+        assert!(off.run_summaries.sweep_due());
+        assert_eq!(off.sweep_run_summary_outbox().await.unwrap(), 7);
         assert!(!off.run_summaries.sweep_due());
+        for run in &queued {
+            assert_eq!(off.outbox_rows(run).await, 0);
+            assert!(off.stored_summary(run).await.is_some());
+            assert_eq!(off.stored_summary(run).await, off.inline_summary(run).await);
+        }
     }
 
     fn clone_with_summaries(&self, summaries: RunSummaries<DB>) -> Self {
@@ -276,11 +293,37 @@ store_methods! {
             "without the guard the older projection wins, so this qualification would fail");
     }
 
+    /// Retention deletes a run whose summary is being computed. The
+    /// projection ends without an error, and leaves nothing to try again.
+    pub(super) async fn qualify_async_run_summary_of_a_deleted_run(&self) {
+        let store = self.deferring(true);
+        let run = store.seed_unpinned_turn("rsum-deleted").await.run_id;
+        let gate = Arc::new(super::commit_handoff_tests::CommitGate { entered: Default::default(), resume: Default::default() });
+        let inner = store.pool.begin_with(DB::ASYNC_SUMMARY_BEGIN.unwrap()).await.unwrap();
+        let mut tx = Transaction::new(inner, store.history_budget, Default::default(), None, None);
+        tx.summary_gate = Some(gate.clone());
+        let held_run = run.clone();
+        let held = tokio::spawn(async move {
+            let outcome = Store::<DB>::project_outbox_run(&mut tx, &held_run).await;
+            tx.commit().await.unwrap();
+            outcome
+        });
+        tokio::time::timeout(DECISIVE, gate.entered.notified()).await.expect("the run was read");
+        for sql in ["DELETE FROM workflow_instances WHERE current_run_id=$1", "DELETE FROM workflow_runs WHERE id=$1"] {
+            assert_eq!(DB::affected(Self::query(sql).bind(&run).execute(&store.pool).await.unwrap()), 1, "{sql}");
+        }
+        gate.resume.notify_one();
+        assert_eq!(tokio::time::timeout(DECISIVE, held).await.unwrap().unwrap().unwrap(), Projected::Applied);
+        assert_eq!(store.stored_summary(&run).await, None);
+        assert_eq!(store.outbox_rows(&run).await, 0);
+    }
+
     pub(super) async fn qualify_async_run_summary(&self) {
         self.qualify_async_run_summary_equivalence().await;
         self.qualify_async_run_summary_repair().await;
         self.qualify_async_run_summary_projector().await;
         self.qualify_async_run_summary_out_of_order().await;
+        self.qualify_async_run_summary_of_a_deleted_run().await;
     }
 }
 

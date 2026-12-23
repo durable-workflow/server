@@ -153,7 +153,8 @@ store_methods! {
             .bind(self.namespace.as_ref()).bind(request.owner).bind(request.registration_token)
             .fetch_optional(&mut **tx).await?;
         if registration.is_none() {
-            return Err(refuse(StatusCode::CONFLICT, "stale_worker_registration"));
+            let reason = Self::registration_refusal(&mut **tx, self.namespace.as_ref(), request.owner, super::worker_refusals::STALE).await?;
+            return Err(refuse(StatusCode::CONFLICT, reason));
         }
         Ok((task, payload, delivery))
     }

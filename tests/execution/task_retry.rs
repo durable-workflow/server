@@ -68,14 +68,14 @@ async fn ordinary_retry_survives_restarts_with_routing_attempts_and_original_his
     assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
     assert_eq!(accepted.1["recorded"], true);
     assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND attempt_count=1 AND connection='retry-connection' AND queue='test' AND priority=3 AND fairness_key='retry-class' AND fairness_weight=7").await, 1);
-    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='failed' AND last_error='temporary processor unavailable λ' AND lease_expires_at IS NULL").await, 1);
+    assert_eq!(accepted.1["next_task_id"], original["task_id"], "the same task is offered again");
+    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND last_error='temporary processor unavailable λ' AND lease_owner IS NULL AND lease_expires_at IS NULL AND blocked_since IS NULL").await, 1);
     drop(app);
     first.close().await;
     let second = database.open().await.unwrap();
     let app = router(second.clone());
     let next = poll_with_timeout(&app, "retry-worker", "workflow", 5).await;
-    assert_eq!(next["task_id"], accepted.1["next_task_id"]);
-    assert_ne!(next["task_id"], original["task_id"]);
+    assert_eq!(next["task_id"], original["task_id"]);
     assert_eq!(next["run_id"], started["run_id"]);
     assert_eq!(next["workflow_task_attempt"], 2);
     assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='leased' AND attempt_count=2 AND connection='retry-connection' AND queue='test' AND priority=3 AND fairness_key='retry-class' AND fairness_weight=7").await, 1);
@@ -118,6 +118,7 @@ async fn ordinary_retry_survives_restarts_with_routing_attempts_and_original_his
     assert_eq!(history.as_array().unwrap().len(), 3);
     assert_eq!(history[2]["event_type"], "WorkflowCompleted");
     assert_eq!(poll(&app, "retry-worker", "workflow").await, Value::Null);
+    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks").await, 1);
     let terminal = report(&app, &last, failure(&last)).await;
     assert_eq!(terminal.0, StatusCode::CONFLICT);
     assert_eq!(terminal.1["reason"], "run_closed");
@@ -151,7 +152,7 @@ async fn targeted_retry_repair_advances_one_task_and_retains_the_receipt() {
 
     let missing_key = request(&a, "POST", &path, json!({"retry_task_id":retry})).await;
     assert_eq!(missing_key.0, StatusCode::UNPROCESSABLE_ENTITY);
-    let other = request(&a, "POST", &path, json!({"request_id":"old-task", "retry_task_id":first["task_id"]})).await;
+    let other = request(&a, "POST", &path, json!({"request_id":"old-task", "retry_task_id":started["run_id"]})).await;
     assert_eq!((other.0, &other.1["outcome"]), (StatusCode::OK, &json!("repair_not_needed")), "{}", other.1);
     assert!(poll(&a, "retry-repair-worker", "workflow").await.is_null());
 
@@ -165,7 +166,7 @@ async fn targeted_retry_repair_advances_one_task_and_retains_the_receipt() {
     assert_eq!(retained.1["command_id"], recorded.1["command_id"]);
     assert_eq!(retained.1["command_sequence"], recorded.1["command_sequence"]);
 
-    let conflict = request(&b, "POST", &path, json!({"request_id":"retry-after-deploy", "retry_task_id":first["task_id"]})).await;
+    let conflict = request(&b, "POST", &path, json!({"request_id":"retry-after-deploy", "retry_task_id":started["run_id"]})).await;
     assert_eq!((conflict.0, &conflict.1["reason"]), (StatusCode::CONFLICT, &json!("request_id_conflict")), "{}", conflict.1);
     let next = poll(&b, "retry-repair-worker", "workflow").await;
     assert_eq!(next["task_id"], retry);
@@ -210,7 +211,7 @@ async fn duplicate_failures_from_two_runtimes_create_one_retry() {
             "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow'"
         )
         .await,
-        2
+        1
     );
     let next = poll_with_timeout(&a, "retry-worker", "workflow", 5).await;
     assert_eq!(next["task_id"], accepted.1["next_task_id"]);
@@ -265,7 +266,7 @@ async fn invalid_reports_leave_the_original_lease_usable() {
     start(&app, "retry-refusals").await;
     let task = poll(&app, "retry-worker", "workflow").await;
     // Replay-blocking reports are recorded, as PHP does; see
-    // `every_replay_blocking_failure_is_recorded_without_a_retry_like_php`.
+    // `every_replay_blocking_failure_offers_the_same_task_again`.
     for value in [
         json!({"message":"temporary","sequence":0}),
         json!({"message":"temporary","type":7}),
@@ -310,7 +311,7 @@ async fn invalid_reports_leave_the_original_lease_usable() {
 }
 
 #[tokio::test]
-async fn published_rust_replay_reports_keep_absent_fields_and_require_original_task_repair() {
+async fn published_rust_replay_reports_keep_absent_fields_and_the_original_task() {
     for (index, reason) in [
         "version_marker_incompatible_range",
         "activity_retry_policy_mismatch",
@@ -330,7 +331,8 @@ async fn published_rust_replay_reports_keep_absent_fields_and_require_original_t
                 "message":format!("non-deterministic workflow replay ({reason}) at sequence Some(1): recorded workflow command differs from current code")}});
         let accepted = report(&app, &task, body.clone()).await;
         assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
-        assert_eq!(accepted.1["next_task_id"], Value::Null);
+        assert_eq!(accepted.1["next_task_id"], task["task_id"]);
+        hold(&database).await;
         assert_eq!(report(&app, &task, body).await.0, StatusCode::CONFLICT);
         assert_eq!(
             poll(&app, "rust-replay-worker", "workflow").await,
@@ -384,7 +386,7 @@ async fn published_rust_replay_reports_keep_absent_fields_and_require_original_t
 }
 
 #[tokio::test]
-async fn worker_reported_range_failure_requires_explicit_original_task_repair_across_restarts() {
+async fn a_repair_tries_a_blocked_run_now_across_restarts() {
     let database = TestDatabase::new().await;
     let first = database.open().await.unwrap();
     let app = router(first.clone());
@@ -413,7 +415,8 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
     let accepted = report(&app, &task, body.clone()).await;
     assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
     assert_eq!(accepted.1["recorded"], true);
-    assert_eq!(accepted.1["next_task_id"], Value::Null);
+    assert_eq!(accepted.1["next_task_id"], task["task_id"]);
+    hold(&database).await;
     let blocked_summary =
         run_observation_active_summaries::observe(&app, "default", &started).await;
     assert_eq!(blocked_summary["liveness_state"], "workflow_replay_blocked");
@@ -425,15 +428,7 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
         blocked_summary["history_event_count"],
         prefix.as_array().unwrap().len()
     );
-    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='failed' AND attempt_count=1 AND repair_count=0 AND lease_expires_at IS NULL").await, 1);
-    assert_eq!(
-        rows(
-            &database,
-            "SELECT COUNT(*) FROM workflow_tasks WHERE status IN ('ready','leased')"
-        )
-        .await,
-        0
-    );
+    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND blocked_since IS NOT NULL AND attempt_count=1 AND repair_count=0 AND lease_expires_at IS NULL").await, 1);
     assert_eq!(
         rows(
             &database,
@@ -462,14 +457,6 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
     assert_eq!(
         report(&app, &task, body.clone()).await.0,
         StatusCode::CONFLICT
-    );
-    assert_eq!(
-        rows(
-            &database,
-            "SELECT COUNT(*) FROM workflow_tasks WHERE status='failed'"
-        )
-        .await,
-        1
     );
     assert_eq!(
         run_history(&app, &started["workflow_id"], &started["run_id"]).await,
@@ -520,7 +507,7 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
     assert_eq!(
         rows(
             &database,
-            "SELECT COUNT(*) FROM workflow_tasks WHERE status='failed' AND repair_count=0"
+            "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND repair_count=0"
         )
         .await,
         1
@@ -540,7 +527,7 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
     assert_eq!(
         rows(
             &database,
-            "SELECT COUNT(*) FROM workflow_tasks WHERE status='failed' AND lease_expires_at IS NULL"
+            "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND lease_expires_at IS NULL"
         )
         .await,
         1
@@ -573,12 +560,13 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
     assert_eq!(repaired["outcome"], "repair_dispatched");
     let repaired_summary =
         run_observation_active_summaries::observe(&app, "default", &started).await;
-    assert_eq!(repaired_summary["liveness_state"], "workflow_task_ready");
-    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_run_summaries WHERE task_problem=TRUE AND repair_blocked_reason='repair_not_needed' AND next_task_status='ready'").await, 1);
+    // The run stays blocked until a worker gets past the failure.
+    assert_eq!(repaired_summary["liveness_state"], "workflow_replay_blocked");
+    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_run_summaries WHERE task_problem=TRUE AND repair_blocked_reason='unsupported_history' AND next_task_status='ready'").await, 1);
     assert_eq!(repaired["target_scope"], "instance");
     assert_eq!(repaired["requested_run_id"], Value::Null);
     assert_eq!(repaired["resolved_run_id"], started["run_id"]);
-    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND attempt_count=1 AND repair_count=1 AND lease_owner IS NULL AND lease_expires_at IS NULL AND last_error IS NULL").await, 1);
+    assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND attempt_count=1 AND repair_count=1 AND lease_owner IS NULL AND lease_expires_at IS NULL AND last_error IS NOT NULL").await, 1);
     // PHP dispatches the repaired task, so it is not overdue right after.
     assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND repair_count=1 AND last_dispatched_at>=updated_at AND last_dispatch_attempt_at=last_dispatched_at").await, 1);
     assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_commands WHERE command_type='repair' AND target_scope='instance' AND requested_workflow_run_id IS NULL").await, 1);
@@ -618,10 +606,6 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
             ("task_type".into(), Payload::String("workflow".into())),
         ]))
     );
-    // As in PHP, repairing again records that no repair was needed.
-    let again = request(&app, "POST", &repair_path, json!({})).await;
-    assert_eq!(again.0, StatusCode::OK, "{}", again.1);
-    assert_eq!(again.1["outcome"], "repair_not_needed");
     assert_eq!(
         report(&app, &task, body.clone()).await.0,
         StatusCode::CONFLICT
@@ -662,7 +646,7 @@ async fn worker_reported_range_failure_requires_explicit_original_task_repair_ac
 }
 
 #[tokio::test]
-async fn two_nodes_commit_one_range_repair_with_server_derived_audit_identity() {
+async fn two_nodes_repair_a_blocked_run_with_server_derived_audit_identity() {
     let database = TestDatabase::new().await;
     let first = database.open().await.unwrap();
     let second = database.open().await.unwrap();
@@ -686,12 +670,8 @@ async fn two_nodes_commit_one_range_repair_with_server_derived_audit_identity() 
         request(&a, "POST", &path, spoof),
         request(&b, "POST", &path, json!({}))
     );
-    // One repair dispatches the task. As in PHP, the other then finds
-    // nothing to repair and records that.
     assert_eq!((left.0, right.0), (StatusCode::OK, StatusCode::OK), "{} {}", left.1, right.1);
-    let mut outcomes = [left.1["outcome"].clone(), right.1["outcome"].clone()];
-    outcomes.sort_by_key(|outcome| outcome.to_string());
-    assert_eq!(outcomes, [json!("repair_dispatched"), json!("repair_not_needed")]);
+    assert_eq!([&left.1["outcome"], &right.1["outcome"]], ["repair_dispatched"; 2], "both offer the one task");
     assert_eq!(
         rows(
             &database,
@@ -703,7 +683,7 @@ async fn two_nodes_commit_one_range_repair_with_server_derived_audit_identity() 
     assert_eq!(
         rows(
             &database,
-            "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND repair_count=1"
+            "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND repair_count=2"
         )
         .await,
         1
@@ -722,13 +702,11 @@ async fn two_nodes_commit_one_range_repair_with_server_derived_audit_identity() 
     database.remove().await;
 }
 
-// Published PHP records every failure `workflowTaskFailureBlocksReplay`
-// matches, not only the range cases: a structured replay reason, an SDK's
-// nondeterminism error, or an encoding failure after the server refused the
-// completion. The task stays failed with its replay block and no retry, and
-// the run waits for repair.
+// Every failure that says that the worker can't replay the history: a structured
+// replay reason, an SDK's nondeterminism error, or an encoding failure after the
+// Server refused the completion. The same task is offered again after a pause.
 #[tokio::test]
-async fn every_replay_blocking_failure_is_recorded_without_a_retry_like_php() {
+async fn every_replay_blocking_failure_offers_the_same_task_again() {
     for (index, failure) in [
         json!({"type":"DurableWorkflow\\Exception\\NonDeterministicWorkflow","message":"Recorded command differs.",
             "reason":"workflow_nondeterministic","sequence":1}),
@@ -748,8 +726,7 @@ async fn every_replay_blocking_failure_is_recorded_without_a_retry_like_php() {
         let body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"failure":failure});
         let accepted = report(&app, &task, body).await;
         assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
-        assert_eq!((accepted.1["recorded"].clone(), accepted.1["next_task_id"].clone()), (json!(true), Value::Null), "{}", accepted.1);
-        assert_eq!(poll(&app, "replay-worker", "workflow").await, Value::Null, "no retry task");
+        assert_eq!((&accepted.1["recorded"], &accepted.1["next_task_id"]), (&json!(true), &task["task_id"]), "{}", accepted.1);
         assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, prefix);
         let path = format!("/api/workflows/{}/runs/{}/debug", started["workflow_id"].as_str().unwrap(), started["run_id"].as_str().unwrap());
         let (status, debug) = request(&app, "GET", &path, Value::Null).await;
@@ -778,7 +755,7 @@ fn drifted_replay(task: &Value, reason: &str) -> Value {
 
 /// Admits the message that wakes the run's open condition wait and returns
 /// its update id, if any.
-async fn send_message(app: &Router, workflow: &str, consumer: &str) -> Value {
+pub(super) async fn send_message(app: &Router, workflow: &str, consumer: &str) -> Value {
     let (path, wait_for) = if consumer == "update" {
         (format!("/api/workflows/{workflow}/update/set"), json!("accepted"))
     } else {
@@ -790,7 +767,7 @@ async fn send_message(app: &Router, workflow: &str, consumer: &str) -> Value {
     receipt["update_id"].clone()
 }
 
-fn event_count(history: &Value, kind: &str) -> usize {
+pub(super) fn event_count(history: &Value, kind: &str) -> usize {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).count()
 }
 
@@ -827,14 +804,15 @@ async fn replay_blocked_message_task_repairs_on_the_same_run_and_delivers_its_me
         }
         let blocked = report(&app, &task, drifted_replay(&task, reason)).await;
         assert_eq!(blocked.0, StatusCode::OK, "{}", blocked.1);
-        assert_eq!((blocked.1["recorded"].clone(), blocked.1["next_task_id"].clone()), (json!(true), Value::Null), "{}", blocked.1);
-        assert_eq!(poll(&app, "message-worker", "workflow").await, Value::Null, "no task while blocked");
+        assert_eq!((&blocked.1["recorded"], &blocked.1["next_task_id"]), (&json!(true), &task["task_id"]), "{}", blocked.1);
+        hold(&database).await;
+        assert_eq!(poll(&app, "message-worker", "workflow").await, Value::Null, "no try during the pause");
         let after_block = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
         assert_eq!(&after_block.as_array().unwrap()[..prefix.as_array().unwrap().len()], prefix.as_array().unwrap());
         assert_eq!(event_count(&after_block, "WorkflowFailed") + event_count(&after_block, "UpdateFailed"), 0);
         assert_eq!(rows(&database, "SELECT COUNT(*) FROM workflow_signal_records WHERE status='received'").await
             + rows(&database, "SELECT COUNT(*) FROM workflow_updates WHERE status='accepted'").await, 1);
-        // A fresh process holds the same block.
+        // A fresh process goes on with the same pause.
         drop(app);
         first.close().await;
         let second = database.open().await.unwrap();
@@ -878,7 +856,7 @@ async fn replay_blocked_message_task_repairs_on_the_same_run_and_delivers_its_me
     }
 }
 
-async fn unsafe_poll(app: &Router, kind: &str) -> Value {
+pub(super) async fn unsafe_poll(app: &Router, kind: &str) -> Value {
     let (status, body) = request_protocol(app, "POST", &format!("/api/worker/{kind}-tasks/poll"),
         json!({"worker_id":"unsafe-worker","task_queue":"test","timeout_seconds":0}), "1.20").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -886,7 +864,7 @@ async fn unsafe_poll(app: &Router, kind: &str) -> Value {
 }
 
 /// A worker with the run's cancellation, `finish` and the activity type.
-async fn repair_worker(app: &Router) {
+pub(super) async fn repair_worker(app: &Router) {
     let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({
         "worker_id":"unsafe-worker","task_queue":"test","runtime":"php","capabilities":["cooperative_cancellation","workflow_updates"],
         "supported_workflow_types":["echo"],"supported_activity_types":["activity-echo"],
@@ -897,32 +875,37 @@ async fn repair_worker(app: &Router) {
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
-async fn repair(app: &Router, workflow: &str) -> (StatusCode, Value) {
+pub(super) async fn repair(app: &Router, workflow: &str) -> (StatusCode, Value) {
     request(app, "POST", &format!("/api/workflows/{workflow}/repair"), json!({})).await
 }
 
 /// Reports the run's leased task as replay blocked.
-async fn block(app: &Router, task: &Value) {
+pub(super) async fn block(app: &Router, task: &Value) {
     let blocked = report(app, task, drifted_replay(task, "condition_wait_key_mismatch")).await;
     assert_eq!((blocked.0, blocked.1["recorded"].clone()), (StatusCode::OK, json!(true)), "{}", blocked.1);
 }
 
+/// Makes the pause of every blocked task so long that only a repair ends it.
+pub(super) async fn hold(database: &TestDatabase) {
+    database.execute("UPDATE workflow_tasks SET available_at='2037-01-01 00:00:00' WHERE status='ready' AND blocked_since IS NOT NULL").await;
+}
+
 /// The workflow's ready and leased workflow tasks.
-async fn open_tasks(app: &Router, workflow: &str) -> usize {
+pub(super) async fn open_tasks(app: &Router, workflow: &str) -> usize {
     let (status, debug) = request(app, "GET", &format!("/api/workflows/{workflow}/debug"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{debug}");
     debug["pending_workflow_tasks"].as_array().unwrap().iter()
         .filter(|task| matches!(task["status"].as_str(), Some("ready" | "leased"))).count()
 }
 
-async fn blocked_tasks(database: &TestDatabase, app: &Router, workflow: &str) -> bool {
+pub(super) async fn blocked_tasks(database: &TestDatabase, app: &Router, workflow: &str) -> bool {
     summaries_settled(database).await;
     let (status, debug) = request(app, "GET", &format!("/api/workflows/{workflow}/debug"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{debug}");
     debug["execution"]["liveness_state"] == "workflow_replay_blocked"
 }
 
-async fn wait_for_event(app: &Router, started: &Value, kind: &str) {
+pub(super) async fn wait_for_event(app: &Router, started: &Value, kind: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while event_count(&run_history(app, &started["workflow_id"], &started["run_id"]).await, kind) == 0 {
         assert!(tokio::time::Instant::now() < deadline, "no {kind}");
@@ -930,13 +913,19 @@ async fn wait_for_event(app: &Router, started: &Value, kind: &str) {
     }
 }
 
-fn timed_wait(seconds: i64) -> Value {
+pub(super) fn timed_wait(seconds: i64) -> Value {
     let mut wait = condition_wait();
     wait["timeout_seconds"] = json!(seconds);
     wait
 }
 
-fn completes_run() -> Value {
+/// A timer beside the wait. A wait's own time limit would wait for the message
+/// that arrived before it (Server #2109).
+fn timer(seconds: i64) -> Value {
+    json!({"type":"start_timer","delay_seconds":seconds})
+}
+
+pub(super) fn completes_run() -> Value {
     json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])
 }
 
@@ -951,7 +940,7 @@ async fn a_blocked_run_is_repaired_beside_its_pending_timer_and_running_activity
     let started = start(&app, "beside-open-work").await;
     let opener = unsafe_poll(&app, "workflow").await;
     let opened = finish_task(&app, &opener,
-        json!([{"type":"schedule_activity","activity_type":"activity-echo","arguments":envelope(Payload::Array(vec![]))}, timed_wait(4)])).await;
+        json!([{"type":"schedule_activity","activity_type":"activity-echo","arguments":envelope(Payload::Array(vec![]))}, timer(4), condition_wait()])).await;
     assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
     let activity = unsafe_poll(&app, "activity").await;
     assert!(activity["task_id"].is_string(), "{activity}");
@@ -975,38 +964,36 @@ async fn a_blocked_run_is_repaired_beside_its_pending_timer_and_running_activity
     database.remove().await;
 }
 
-// The timer that fires first leaves its own workflow task. The repair then
-// names that task and changes nothing. When that task is blocked as well, one
-// repair frees the run.
+// A timer that fires during the pause gets the run a turn at once. When that one
+// is blocked as well, the run goes on with the task that waits, and with its
+// growing pause.
 #[tokio::test]
-async fn a_repair_names_the_open_workflow_task_that_continues_the_run() {
+async fn a_timer_that_fires_during_the_pause_tries_the_run_at_once() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     repair_worker(&app).await;
     let started = start(&app, "woken-by-timer").await;
     let opener = unsafe_poll(&app, "workflow").await;
-    assert_eq!(finish_task(&app, &opener, json!([timed_wait(2)])).await.0, StatusCode::OK);
+    assert_eq!(finish_task(&app, &opener, json!([timer(2), condition_wait()])).await.0, StatusCode::OK);
     send_message(&app, "woken-by-timer", "signal").await;
     let first = unsafe_poll(&app, "workflow").await;
     block(&app, &first).await;
+    hold(&database).await;
     wait_for_event(&app, &started, "TimerFired").await;
     let before = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
-    let refused = repair(&app, "woken-by-timer").await;
-    assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
-    assert_eq!(refused.1["reason"], "development_workflow_task_repair_active_work_unqualified");
     let woken = unsafe_poll(&app, "workflow").await;
-    assert_ne!(woken["task_id"], first["task_id"], "{woken}");
-    assert_eq!((&refused.1["blocking_task_id"], &refused.1["blocking_task_status"]), (&woken["task_id"], &json!("ready")), "{}", refused.1);
-    assert!(refused.1["message"].as_str().unwrap().contains(woken["task_id"].as_str().unwrap()), "{}", refused.1);
-    assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, before);
-    // The old worker blocks that task too.
-    block(&app, &woken).await;
+    assert!(woken["task_id"].is_string() && woken["task_id"] != first["task_id"], "{woken}");
+    let blocked = report(&app, &woken, drifted_replay(&woken, "condition_wait_key_mismatch")).await;
+    assert_eq!((blocked.0, &blocked.1["next_task_id"]), (StatusCode::OK, &Value::Null), "{}", blocked.1);
+    assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, before, "a failed try records nothing");
+    assert_eq!(open_tasks(&app, "woken-by-timer").await, 1);
+    let (_, described) = request(&app, "GET", "/api/workflows/woken-by-timer", Value::Null).await;
+    assert_eq!((&described["task_attention"]["workflow_task_id"], &described["task_attention"]["consecutive"]), (&first["task_id"], &json!(2)), "{described}");
     let repaired = repair(&app, "woken-by-timer").await;
     assert_eq!((repaired.0, &repaired.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", repaired.1);
-    assert_eq!(open_tasks(&app, "woken-by-timer").await, 1);
-    assert!(!blocked_tasks(&database, &app, "woken-by-timer").await, "one repair is enough for both blocked tasks");
     let resumed = unsafe_poll(&app, "workflow").await;
+    assert_eq!(resumed["task_id"], first["task_id"], "{resumed}");
     let next = finish_task(&app, &resumed, json!([timed_wait(600)])).await;
     assert_eq!(next.0, StatusCode::OK, "{}", next.1);
     assert!(!blocked_tasks(&database, &app, "woken-by-timer").await);
@@ -1015,8 +1002,8 @@ async fn a_repair_names_the_open_workflow_task_that_continues_the_run() {
 }
 
 // Server #2063: an update's task doesn't continue the workflow. So it doesn't
-// stop a repair while it waits, and when it was blocked too, the update gets a
-// new task after the repair. The workflow gets its turn first in both cases.
+// stop a repair while it waits, and when it was blocked too, it's tried after the
+// workflow's turn. The workflow goes first in both cases.
 #[tokio::test]
 async fn an_update_does_not_stop_the_repair_of_a_blocked_run_and_is_not_lost_in_it() {
     for update_blocked in [false, true] {
@@ -1026,12 +1013,13 @@ async fn an_update_does_not_stop_the_repair_of_a_blocked_run_and_is_not_lost_in_
         repair_worker(&app).await;
         let started = start(&app, "blocked-with-update").await;
         let opener = unsafe_poll(&app, "workflow").await;
-        assert_eq!(finish_task(&app, &opener, json!([timed_wait(2)])).await.0, StatusCode::OK);
+        assert_eq!(finish_task(&app, &opener, json!([timer(2), condition_wait()])).await.0, StatusCode::OK);
         let update = send_message(&app, "blocked-with-update", "update").await;
         if update_blocked {
             let handler = unsafe_poll(&app, "workflow").await;
             assert_eq!(handler["workflow_update_id"], update, "{handler}");
             block(&app, &handler).await;
+            hold(&database).await;
         }
         wait_for_event(&app, &started, "TimerFired").await;
         let turn = unsafe_poll(&app, "workflow").await;
@@ -1039,10 +1027,7 @@ async fn an_update_does_not_stop_the_repair_of_a_blocked_run_and_is_not_lost_in_
         block(&app, &turn).await;
         let repaired = repair(&app, "blocked-with-update").await;
         assert_eq!((repaired.0, &repaired.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{update_blocked}: {}", repaired.1);
-        // An update's task that isn't blocked stays open beside the repaired
-        // one. A blocked one is retired, and the update gets a new task after
-        // the workflow's turn.
-        assert_eq!(open_tasks(&app, "blocked-with-update").await, if update_blocked { 1 } else { 2 }, "{update_blocked}");
+        assert_eq!(open_tasks(&app, "blocked-with-update").await, 2, "{update_blocked}");
         let resumed = unsafe_poll(&app, "workflow").await;
         assert_eq!(resumed["task_id"], turn["task_id"], "{update_blocked}: {resumed}");
         let next = finish_task(&app, &resumed, json!([timed_wait(600)])).await;
@@ -1058,11 +1043,10 @@ async fn an_update_does_not_stop_the_repair_of_a_blocked_run_and_is_not_lost_in_
     }
 }
 
-// A signal that comes while the run is blocked gets its own task, and that one
-// can be blocked too. One repair leaves one open task, as in a run that was
-// never blocked, and the signals still arrive once each and in order.
+// Signals that come during the pause wait for the blocked task, and the run gets
+// them once each and in order.
 #[tokio::test]
-async fn one_repair_leaves_one_open_task_and_loses_no_signal() {
+async fn signals_during_the_pause_wait_for_the_blocked_task() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -1077,20 +1061,17 @@ async fn one_repair_leaves_one_open_task_and_loses_no_signal() {
     let started = start(&app, "blocked-twice").await;
     let opener = unsafe_poll(&app, "workflow").await;
     block(&app, &opener).await;
+    hold(&database).await;
     let first = signal().await;
-    let turn = unsafe_poll(&app, "workflow").await;
-    assert_eq!(turn["workflow_command_id"], first, "{turn}");
-    block(&app, &turn).await;
     let second = signal().await;
-    let turn = unsafe_poll(&app, "workflow").await;
-    block(&app, &turn).await;
+    assert_eq!(unsafe_poll(&app, "workflow").await, Value::Null);
+    assert_eq!(open_tasks(&app, "blocked-twice").await, 1);
     let repaired = repair(&app, "blocked-twice").await;
     assert_eq!((repaired.0, &repaired.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{}", repaired.1);
-    assert_eq!(open_tasks(&app, "blocked-twice").await, 1);
-    assert!(!blocked_tasks(&database, &app, "blocked-twice").await, "no task is left blocked");
     let resumed = unsafe_poll(&app, "workflow").await;
     assert_eq!(resumed["task_id"], opener["task_id"], "{resumed}");
     assert_eq!(finish_task(&app, &resumed, json!([condition_wait()])).await.0, StatusCode::OK);
+    assert!(!blocked_tasks(&database, &app, "blocked-twice").await);
     for sent in [&first, &second] {
         let turn = unsafe_poll(&app, "workflow").await;
         assert_eq!(&turn["workflow_command_id"], sent, "{turn}");
@@ -1162,10 +1143,8 @@ async fn a_blocked_run_is_repaired_with_its_requested_cancellation() {
     }
 }
 
-// Two Servers race the timer against the repair. If the timer commits first,
-// its task continues the run and the repair changes nothing. If the repair
-// does, the blocked task is ready again. Either way only one worker holds the
-// run at a time, and the run completes.
+// Two Servers race the timer against the repair. Either way only one worker holds
+// the run at a time, and the run completes.
 #[tokio::test]
 async fn a_timer_that_fires_during_a_repair_leaves_one_turn_at_a_time() {
     let database = TestDatabase::new().await;
@@ -1174,12 +1153,11 @@ async fn a_timer_that_fires_during_a_repair_leaves_one_turn_at_a_time() {
     let a = router(first.clone());
     let b = router(second.clone());
     repair_worker(&a).await;
-    let mut outcomes = std::collections::BTreeSet::new();
     for round in 0..12_u64 {
         let workflow = format!("race-{round}");
         let started = start(&a, &workflow).await;
         let opener = unsafe_poll(&a, "workflow").await;
-        let opened = finish_task(&a, &opener, json!([timed_wait(1)])).await;
+        let opened = finish_task(&a, &opener, json!([timer(1), condition_wait()])).await;
         assert_eq!(opened.0, StatusCode::OK, "{}", opened.1);
         let due = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         send_message(&a, &workflow, "signal").await;
@@ -1189,17 +1167,10 @@ async fn a_timer_that_fires_during_a_repair_leaves_one_turn_at_a_time() {
         // From well before the timer is due to well after it.
         tokio::time::sleep_until(due - std::time::Duration::from_millis(200) + std::time::Duration::from_millis(30 * round)).await;
         let answer = repair(if round % 2 == 0 { &a } else { &b }, &workflow).await;
-        outcomes.insert(answer.0.as_u16());
+        assert_eq!((answer.0, &answer.1["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "round {round}: {}", answer.1);
         wait_for_event(&b, &started, "TimerFired").await;
         let open = open_tasks(&b, &workflow).await;
-        if answer.0 == StatusCode::OK {
-            assert_eq!(answer.1["outcome"], "repair_dispatched", "round {round}: {}", answer.1);
-            assert!((1..=2).contains(&open), "round {round}: {open} open tasks");
-        } else {
-            assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY, "round {round}: {}", answer.1);
-            assert_eq!(open, 1, "round {round}");
-            assert_ne!(answer.1["blocking_task_id"], task["task_id"], "round {round}: {}", answer.1);
-        }
+        assert!((1..=2).contains(&open), "round {round}: {open} open tasks");
         let mut turns = Vec::new();
         loop {
             assert!(turns.len() < 4, "round {round}: {turns:?}");
@@ -1215,10 +1186,8 @@ async fn a_timer_that_fires_during_a_repair_leaves_one_turn_at_a_time() {
                 break;
             }
         }
-        assert_eq!(turns.contains(&task["task_id"]), answer.0 == StatusCode::OK, "round {round}: {turns:?}");
         assert_eq!(unsafe_poll(&a, "workflow").await, Value::Null, "round {round}");
     }
-    eprintln!("repair answers: {outcomes:?}");
     first.close().await;
     second.close().await;
     database.remove().await;

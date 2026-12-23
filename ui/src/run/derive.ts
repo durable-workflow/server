@@ -8,7 +8,7 @@ import type {
   WaitRecord,
   WorkflowDescribe,
 } from '@/api/types';
-import type { TimelineRow } from '@/components/TimelineChart.vue';
+import { formatTimestamp } from '@/lib/format';
 
 /**
  * Pure helpers for the run page. They read only what the Server returned and
@@ -124,34 +124,6 @@ export function signalsFromHistory(events: HistoryEvent[]): SignalView[] {
     });
 }
 
-/** Range bars for activities and timers (row 26). */
-export function timelineRows(activities: ActivityRecord[], timers: TimerView[]): TimelineRow[] {
-  const rows: TimelineRow[] = [];
-  for (const activity of activities) {
-    const start = activity.started_at ?? activity.created_at;
-    if (!start) continue;
-    rows.push({
-      id: `activity-${activity.id}`,
-      label: `#${activity.sequence} ${activity.type}`,
-      start,
-      end: activity.closed_at ?? null,
-      status: activity.status,
-    });
-  }
-  for (const timer of timers) {
-    if (!timer.scheduledAt) continue;
-    rows.push({
-      id: `timer-${timer.id}`,
-      label: `Timer${timer.kind ? ` (${timer.kind.replaceAll('_', ' ')})` : ''}`,
-      start: timer.scheduledAt,
-      end: timer.closedAt,
-      status: timer.status === 'fired' ? 'completed' : timer.status === 'cancelled' ? 'cancelled' : 'waiting',
-    });
-  }
-  rows.sort((left, right) => Date.parse(left.start) - Date.parse(right.start));
-  return rows;
-}
-
 /** Thresholds that were Waterline settings, now fixed UI defaults (row 40). */
 export const DIAGNOSTIC_DEFAULTS = {
   activityFailureRepeats: 3,
@@ -226,28 +198,41 @@ export function runDiagnostics(input: {
     });
   }
 
-  const latest = debug?.latest_workflow_task_failure;
-  if (latest) {
-    const replay = JSON.stringify(latest).toLowerCase().includes('replay');
-    const attempts = num(latest.attempt_count) ?? num(latest.attempt);
-    if (replay) {
-      results.push({
-        id: 'replay-blocked',
-        severity: 'bad',
-        title: 'Replay blocked',
-        detail: 'A worker could not replay this run\'s history. Deploy a compatible worker, then repair the run.',
-      });
-    } else if (attempts !== null && attempts >= DIAGNOSTIC_DEFAULTS.workflowTaskFailureAttempts) {
-      results.push({
-        id: 'workflow-task-failures',
-        severity: 'bad',
-        title: 'Workflow task keeps failing',
-        detail: `The workflow task failed ${attempts} times.`,
-      });
-    }
+  const attention = describe?.task_attention;
+  const blocked = attention?.reason === 'workflow_replay_blocked';
+  if (attention && blocked) {
+    results.push({
+      id: 'replay-blocked',
+      severity: 'bad',
+      title: `Replay blocked since ${formatTimestamp(attention.blocked_since)}`,
+      detail: [
+        attention.message,
+        attention.next_step,
+        `Failed tries: ${attention.consecutive ?? 1}.`,
+        attention.next_try_at ? `Next try: ${formatTimestamp(attention.next_try_at)}.` : 'A worker is trying it now.',
+      ].filter(Boolean).join(' '),
+    });
+  } else if (attention) {
+    results.push({
+      id: 'lease-lost',
+      severity: 'warn',
+      title: 'Workers keep losing the workflow task',
+      detail: `The task's lease ran out ${attention.consecutive ?? 'several'} times in a row before a worker finished it. Look for workers that crash or need too long for it.`,
+    });
   }
 
-  for (const task of debug?.pending_workflow_tasks ?? []) {
+  const latest = debug?.latest_workflow_task_failure;
+  const failures = latest ? num(latest.attempt_count) ?? num(latest.attempt) : null;
+  if (!blocked && failures !== null && failures >= DIAGNOSTIC_DEFAULTS.workflowTaskFailureAttempts) {
+    results.push({
+      id: 'workflow-task-failures',
+      severity: 'bad',
+      title: 'Workflow task keeps failing',
+      detail: `The workflow task failed ${failures} times.`,
+    });
+  }
+
+  for (const task of blocked ? [] : debug?.pending_workflow_tasks ?? []) {
     const attempts = num(task.attempt_count);
     if (attempts !== null && attempts >= DIAGNOSTIC_DEFAULTS.workflowTaskFailureAttempts && !results.some((item) => item.id === 'workflow-task-failures')) {
       results.push({

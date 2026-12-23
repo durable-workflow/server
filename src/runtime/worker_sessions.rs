@@ -1082,8 +1082,8 @@ store_methods! {
         let Some(token) = token else {
             // `DW_WORKER_LEASE_CREDENTIAL=required` (the default) requires
             // the token from every worker, as on its task leases.
-            let required = super::lease_credentials::LeaseCredentialPolicy::configured()
-                == super::lease_credentials::LeaseCredentialPolicy::Required;
+            let required = super::lease_policy::LeaseCredentialPolicy::configured()
+                == super::lease_policy::LeaseCredentialPolicy::Required;
             let declared = required || Self::query(REGISTRATION_CAPABILITIES)
                 .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut **tx).await?
                 .map(|row| DB::optional_document_row(&row, "capabilities")).transpose()?.flatten()

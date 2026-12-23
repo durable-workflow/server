@@ -253,6 +253,8 @@ mod retry_message_tasks;
 mod signal_applied_values;
 #[path = "execution/update_admission.rs"]
 mod update_admission;
+#[path = "execution/cancellation_beside_messages.rs"]
+mod cancellation_beside_messages;
 #[path = "execution/updates_beside_wakes.rs"]
 mod updates_beside_wakes;
 #[path = "execution/update_wake_order.rs"]
@@ -438,8 +440,12 @@ mod run_observation_updates;
 #[path = "execution/waiting_history.rs"]
 mod waiting_history;
 
+#[path = "execution/inputs_in_time.rs"]
+mod inputs_in_time;
 #[path = "execution/task_retry.rs"]
 mod task_retry;
+#[path = "execution/blocked_runs.rs"]
+mod blocked_runs;
 
 #[path = "execution/selections.rs"]
 mod selections;
@@ -510,6 +516,8 @@ mod trace_command_links;
 #[path = "execution/workflow_poll_requests.rs"]
 mod workflow_poll_requests;
 
+#[path = "execution/worker_without_a_record.rs"]
+mod worker_without_a_record;
 #[path = "execution/worker_poll_fence.rs"]
 mod worker_poll_fence;
 #[path = "execution/activity_cancellation_ack.rs"]
@@ -601,6 +609,8 @@ mod update_deadlocks;
 mod same_run_workflow_claims;
 #[path = "execution/condition_update_signals.rs"]
 mod condition_update_signals;
+#[path = "execution/open_run_summaries.rs"]
+mod open_run_summaries;
 
 /// The Server's wall-clock windows that a test can outlast on a slow runner,
 /// with the value this binary opens its runtimes with. A registration counts
@@ -898,14 +908,7 @@ pub(crate) async fn summaries_settled(database: &TestDatabase) {
     }
 }
 
-/// Base tables only, as SQLite's `type='table'` already lists. A view stores
-/// no rows of its own. The MySQL schema's one view, `dw_child_summary_catalog`,
-/// always returns the single row of its catalog function, and counting it ran
-/// that function's `information_schema.TRIGGERS` scan, which covers every
-/// schema on the server. On MariaDB the count then failed with error 1684
-/// ("skipped since its definition is being modified by concurrent DDL
-/// statement") while the other test running in parallel dropped or created
-/// its database (Server #1204).
+/// Base tables only, as SQLite's `type='table'` already lists.
 async fn table_counts(database: &TestDatabase) -> Vec<(String, i64)> {
     let tables = text_rows(database,
         "SELECT name, name FROM sqlite_master WHERE type='table' ORDER BY name",
@@ -4862,19 +4865,19 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
         ["before_claim", "pending_timer", "leased_activity"].map(|phase| (command, phase))
     }) {
         // Published PHP runs both commands through one implementation.
-        let (closed, requested_event, terminal_event, exception) = if command == "cancel" {
+        let (closed, requested_event, terminal_event, failure_type) = if command == "cancel" {
             (
                 "cancelled",
                 "CancelRequested",
                 "WorkflowCancelled",
-                "Workflow\\V2\\Exceptions\\WorkflowCancelledException",
+                "workflow_cancelled",
             )
         } else {
             (
                 "terminated",
                 "TerminateRequested",
                 "WorkflowTerminated",
-                "Workflow\\V2\\Exceptions\\WorkflowTerminatedException",
+                "workflow_terminated",
             )
         };
         let database = TestDatabase::new().await;
@@ -4986,7 +4989,7 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
             accepted["command_id"]
         );
         assert_eq!(terminal["payload"]["reason"], "parity cancellation λ");
-        assert_eq!(terminal["payload"]["exception_class"], exception);
+        assert_eq!(terminal["payload"]["exception_type"], failure_type);
         assert_eq!(
             database
                 .terminal_failure_count(

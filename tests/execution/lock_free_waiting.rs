@@ -115,10 +115,8 @@ async fn held_polls_observe_work_and_removed_registrations_from_another_node() {
         .await
         .expect("a held poll ends when another node removes its registration")
         .unwrap();
-    // `WorkerPollFence`: published 2.11.1 ends a held poll whose registration
-    // is gone with 200 stale_worker_registration (worker-poll-fence fixture).
-    assert_eq!(status, StatusCode::OK, "{refused}");
-    assert_eq!((refused["poll_status"].clone(), refused["task"].clone()), (json!("stale_worker_registration"), Value::Null), "{refused}");
+    // A held poll whose registration is gone says so (Server #2144).
+    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("worker_not_registered")), "{refused}");
     node_a.close().await;
     node_b.close().await;
     database.remove().await;

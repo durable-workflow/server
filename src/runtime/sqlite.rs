@@ -111,6 +111,12 @@ async fn open_once(database: &str) -> Result<SqlitePool> {
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Full)
                 .foreign_keys(true)
+                // A claim runs under a savepoint. Once it has changed more than
+                // 64 KiB of pages, SQLite moves the savepoint's journal to a
+                // file in /var/tmp, and a busy disk then stops every writer,
+                // also when the database is in memory (Server #2102). Schema
+                // upgrades sort more and open connections of their own.
+                .pragma("temp_store", "MEMORY")
                 .busy_timeout(Duration::from_secs(5)),
         )
         .await?;
@@ -148,10 +154,7 @@ async fn inspect(connection: &mut SqliteConnection) -> Result<bool> {
     if initialized {
         schema::verify(connection).await?;
     } else if !objects.is_empty() {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            "existing_database_requires_qualified_takeover",
-        ));
+        return Err(super::schema_upgrade::not_ours(objects.iter().any(|(_, name)| name == "workflow_runs")));
     }
     Ok(initialized)
 }
@@ -192,7 +195,11 @@ mod pool_tests {
                 .fetch_one(&mut *connection)
                 .await
                 .unwrap();
-            assert_eq!((journal.as_str(), synchronous, foreign_keys), ("wal", 2, 1));
+            let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!((journal.as_str(), synchronous, foreign_keys, temp_store), ("wal", 2, 1, 2));
             sqlx::query("CREATE TABLE pool_write_probe(id INTEGER PRIMARY KEY)")
                 .execute(&mut *connection)
                 .await

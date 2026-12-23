@@ -648,6 +648,9 @@ async fn claimed_input_after_timeout_fire_does_not_satisfy_or_cancel_that_wait()
         receive(&app, namespace, &run).await;
         let task = claim(&app, namespace, "condition-worker", 0).await;
         assert_eq!(task["resume_source_kind"], "workflow_signal");
+        // Servers before 3.75.1 fired the timer although the signal came first
+        // (Server #2109), and runs with such a history go on.
+        database.execute("UPDATE workflow_signal_records SET received_at=(SELECT MAX(fire_at) FROM workflow_run_timers)").await;
         wait_for_fire(&app, namespace, &run).await;
         observed(&database, &app, namespace, &run).await;
         let done = finish(&app, namespace, &task, close(false)).await;
@@ -816,7 +819,7 @@ async fn root_cancellation_keeps_the_original_condition_identity_and_deadline() 
 }
 
 #[tokio::test]
-async fn missing_or_changed_condition_projection_stays_unavailable_without_read_repair() {
+async fn a_missing_or_changed_condition_row_is_not_rebuilt_by_reads() {
     for missing in [false, true] {
         let (database, runtime, app) = setup("default").await;
         let run = open(&app, "default", "condition-authority", 60).await;
@@ -831,8 +834,7 @@ async fn missing_or_changed_condition_projection_stays_unavailable_without_read_
         let prefix = read(&app, "default", &run, "history").await;
         for _ in 0..2 {
             let observation = read(&app, "default", &run, "observation").await;
-            assert_eq!(observation["summary_state"], "unavailable", "{observation}");
-            assert!(observation["liveness_state"].is_null());
+            assert_eq!(observation["summary_state"], "observed", "{observation}");
         }
         assert_eq!(read(&app, "default", &run, "history").await, prefix);
         runtime.close().await;

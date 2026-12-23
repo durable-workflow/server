@@ -154,10 +154,11 @@ const SUMMARY_TIMES: &[&str] = &["started_at", "sort_timestamp", "closed_at", "a
 /// `RepairBlockedReason::metadata`.
 fn repair_blocked(code: Option<&str>) -> Value {
     let (label, description, tone, visible) = match code {
-        Some("unsupported_history") => ("Replay Blocked", "Repair is blocked because only unsupported diagnostic history remains.", "dark", true),
+        Some("unsupported_history") => ("Replay Blocked", "No worker could replay the run's history yet. The Server keeps trying, and a repair tries at once.", "dark", true),
         Some("waiting_for_compatible_worker") => ("Compat Blocked", "Repair is blocked because the task is waiting for a compatible worker.", "warning", true),
         Some("selected_run_not_current") => ("Historical Run", "Repair is blocked because the selected run is no longer current.", "secondary", false),
         Some("run_closed") => ("Run Closed", "Repair is blocked because the selected run is already closed.", "secondary", false),
+        Some("repair_had_no_effect") => ("Repair Had No Effect", "The last repair changed nothing, so the Server doesn't repeat it. You can still repair the run by hand.", "warning", true),
         Some("repair_not_needed") => ("Repair Not Needed", "Repair is blocked because the run already has a healthy durable resume path.", "secondary", false),
         _ => return Value::Null,
     };
@@ -715,8 +716,9 @@ where
         let wait = self.first_time("SELECT wait_started_at FROM workflow_run_summaries WHERE namespace=$1 AND status_bucket='running' AND wait_started_at IS NOT NULL ORDER BY wait_started_at LIMIT 1",
             &[], "wait_started_at", None).await?;
         // Workflow 2.24.0 (#1154): open runs whose workflow task cannot replay.
-        let blocked = self.first_time("SELECT updated_at,started_at FROM workflow_run_summaries WHERE namespace=$1 AND liveness_state='workflow_replay_blocked' ORDER BY COALESCE(updated_at,started_at) LIMIT 1",
-            &[], "updated_at", Some("started_at")).await?;
+        let blocked = self.first_time("SELECT t.blocked_since FROM workflow_run_summaries s JOIN workflow_tasks t ON t.workflow_run_id=s.id \
+            WHERE s.namespace=$1 AND s.liveness_state='workflow_replay_blocked' AND t.status IN ('ready','leased') AND t.blocked_since IS NOT NULL ORDER BY t.blocked_since LIMIT 1",
+            &[], "blocked_since", None).await?;
         Ok(json!({
             "total": self.tally("SELECT COUNT(*) FROM workflow_run_summaries WHERE namespace=$1", &[]).await?,
             "current": self.tally(summaries!("is_current_run=TRUE"), &[]).await?,

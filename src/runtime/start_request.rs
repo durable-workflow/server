@@ -86,17 +86,6 @@ fn custom_message(field: &str, rule: Rule) -> Option<&'static str> {
     })
 }
 
-/// Laravel's TrimStrings and ConvertEmptyStringsToNull, applied to every
-/// string in the request as the middleware does.
-pub(super) fn normalized(value: Value) -> Value {
-    match value {
-        Value::String(_) => super::laravel_validation::normalized(Some(&value)).unwrap_or(Value::Null),
-        Value::Array(items) => Value::Array(items.into_iter().map(normalized).collect()),
-        Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, value)| (key, normalized(value))).collect()),
-        other => other,
-    }
-}
-
 /// `PayloadCodecContract::canonicalize`.
 fn payload_codec(value: &Value) -> Result<()> {
     match super::input_envelope::codec_refusal(value) {
@@ -208,47 +197,25 @@ fn every_backend_accepts_the_start_api_maximum_beyond_2038() {
         Err(super::RuntimeError::Protocol { status: StatusCode::UNPROCESSABLE_ENTITY, .. })));
 }
 
-/// `PayloadEnvelopeResolver::looksLikeEnvelope`, with the external payload
-/// reference PHP's transport middleware resolves first. Keys are sorted.
-pub(super) fn envelope_keys(keys: &[&str]) -> bool {
-    matches!(keys, ["blob", "codec"] | ["codec", "external_storage"] | ["codec", "external_payload"])
-}
-
-/// PHP's input: absent, null or an empty list starts with no arguments; an
-/// explicit envelope is kept; any other list or object is its values.
-pub(super) enum Input<'a> {
-    Empty,
-    Envelope,
-    Values(Vec<&'a Value>),
-}
-
-pub(super) fn input(body: &Value) -> Input<'_> {
+/// The arguments in `input`: a list holds them, and an object is the only one.
+/// `None` for a payload envelope, which holds them encoded.
+pub(super) fn plain_arguments(body: &Value) -> Option<Vec<&Value>> {
     match body.get("input") {
-        None | Some(Value::Null) => Input::Empty,
-        Some(Value::Array(items)) if items.is_empty() => Input::Empty,
-        Some(Value::Array(items)) => Input::Values(items.iter().collect()),
-        Some(Value::Object(fields)) => {
-            let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            if envelope_keys(&keys) {
-                Input::Envelope
-            } else if fields.is_empty() {
-                Input::Empty
-            } else {
-                Input::Values(fields.values().collect())
-            }
-        }
-        Some(_) => Input::Envelope,
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(items)) => Some(items.iter().collect()),
+        Some(input @ Value::Object(fields)) if !super::input_envelope::is_envelope(fields) => Some(vec![input]),
+        Some(_) => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::laravel_validation::request_fields;
     use super::*;
     use serde_json::json;
 
     fn errors(body: Value) -> Value {
-        match validate(&normalized(body)) {
+        match validate(&request_fields(body)) {
             Err(super::super::RuntimeError::Protocol { response, .. }) => response["errors"].clone(),
             other => panic!("{other:?}"),
         }
@@ -309,7 +276,7 @@ mod tests {
 
     #[test]
     fn valid_requests_take_php_defaults() {
-        let request = validate(&normalized(json!({"workflow_type":" t ","task_queue":"  ","business_key":"","fairness_key":" Tenant-A ",
+        let request = validate(&request_fields(json!({"workflow_type":" t ","task_queue":"  ","business_key":"","fairness_key":" Tenant-A ",
             "priority":"4","fairness_weight":7,"execution_timeout_seconds":"60","foo":1}))).unwrap();
         assert_eq!(request, StartRequest {
             workflow_id: None, workflow_type: "t".into(), task_queue: "default".into(), business_key: None, use_existing: false,
@@ -341,12 +308,15 @@ mod tests {
     }
 
     #[test]
-    fn plain_input_is_its_values() {
-        assert!(matches!(input(&json!({})), Input::Empty));
-        assert!(matches!(input(&json!({"input":[]})), Input::Empty));
-        assert!(matches!(input(&json!({"input":{"codec":"avro","blob":"x"}})), Input::Envelope));
-        assert!(matches!(input(&json!({"input":{"codec":"avro","external_payload":{}}})), Input::Envelope));
-        assert!(matches!(input(&json!({"input":{"codec":"avro"}})), Input::Values(values) if values == [&json!("avro")]));
-        assert!(matches!(input(&json!({"input":[1,"a"]})), Input::Values(values) if values.len() == 2));
+    fn a_list_holds_the_arguments_and_an_object_is_the_only_one() {
+        let (none, one) = (Vec::<&Value>::new(), json!({"order_id":"order-001"}));
+        assert_eq!(plain_arguments(&json!({})), Some(none.clone()));
+        assert_eq!(plain_arguments(&json!({"input":[]})), Some(none));
+        assert_eq!(plain_arguments(&json!({"input":[1,"a"]})), Some(vec![&json!(1), &json!("a")]));
+        assert_eq!(plain_arguments(&json!({"input":one})), Some(vec![&one]));
+        assert_eq!(plain_arguments(&json!({"input":{}})), Some(vec![&json!({})]));
+        assert_eq!(plain_arguments(&json!({"input":{"codec":"h264"}})), Some(vec![&json!({"codec":"h264"})]));
+        assert_eq!(plain_arguments(&json!({"input":{"codec":"avro","blob":"x"}})), None);
+        assert_eq!(plain_arguments(&json!({"input":{"codec":"avro","external_payload":{}}})), None);
     }
 }

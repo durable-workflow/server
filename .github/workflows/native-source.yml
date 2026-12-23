@@ -106,8 +106,6 @@ jobs:
           python scripts/ci/test_command_key_legacy_fixture.py
           python -I scripts/ci/test_command_key_upgrade_seed.py
           python -m unittest discover -s tests/Unit/Support -p 'single_region_failover*test.py'
-          python -m unittest tests/Unit/Support/php_replay_published_test.py tests/Unit/Support/php_condition_wait_test.py
-          python -m unittest tests/Unit/Support/go_replay_aggregate_test.py
 
       - name: Check bounded Native SBOM components
         run: |
@@ -122,6 +120,11 @@ jobs:
 
       - name: Require versioned worker OpenAPI evolution
         run: bash scripts/ci/check-worker-openapi-reference.sh "$BASE_SHA"
+
+      - name: Require that modules depend on each other no more than before
+        run: |
+          python -I scripts/ci/test_module_dependencies.py
+          python -I scripts/ci/module_dependencies.py "$BASE_SHA"
 
       - name: Run portable repository contracts without Laravel source
         run: bash scripts/ci/portable-reference-contracts.sh

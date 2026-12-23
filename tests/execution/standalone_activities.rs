@@ -142,8 +142,8 @@ async fn a_standalone_activity_failure_or_timeout_fails_its_host_run_like_php() 
     let history = run_history(&app, &json!("sa-3"), &timed["workflow_run_id"]).await;
     assert_eq!(kinds(&history), ["StartAccepted", "WorkflowStarted", "ActivityScheduled", "ActivityTimedOut", "WorkflowFailed"]);
     let workflow_failed = last(&history, "WorkflowFailed");
-    assert_eq!(workflow_failed["exception_class"], "Workflow\\V2\\Exceptions\\ActivityTimeoutException");
-    assert_eq!((workflow_failed["failure_category"].clone(), workflow_failed["exception_type"].clone()),
+    assert_eq!(workflow_failed["exception_type"], "activity_timed_out");
+    assert_eq!((workflow_failed["failure_category"].clone(), workflow_failed["exception_class"].clone()),
         (json!("timeout"), Value::Null), "{workflow_failed}");
     assert_eq!(workflow_failed["exception"]["trace"], json!([]), "{workflow_failed}");
     let path = format!("/api/workflows/sa-3/runs/{}", timed["workflow_run_id"].as_str().unwrap());
@@ -195,7 +195,7 @@ async fn portable_activity_failures_keep_the_recorded_class_and_replay_payload()
         let (status, describe) = request(&app, "GET", &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{describe}");
         assert_eq!(describe["failure"]["failure_type"], kind);
-        assert_eq!(describe["failure"]["exception_class"], "RuntimeException");
+        assert_eq!(describe["failure"]["exception_class"], Value::Null);
         assert_eq!(describe["failure"]["activity_failures"][0]["failure_type"], kind);
 
         let (status, history) = request(&app, "GET", &format!("{path}/history"), Value::Null).await;
@@ -208,7 +208,7 @@ async fn portable_activity_failures_keep_the_recorded_class_and_replay_payload()
         let (status, bundle) = request(&app, "GET", &format!("{path}/history/export"), Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{bundle}");
         assert_eq!(bundle["failures"][0]["failure_type"], kind);
-        assert_eq!(bundle["failures"][0]["exception_class"], "RuntimeException");
+        assert_eq!(bundle["failures"][0]["exception_class"], Value::Null);
         let exported = bundle["history_events"].as_array().unwrap().iter().find(|event| event["type"] == "ActivityFailed").unwrap();
         assert_eq!(exported["payload"], event["payload"]);
     }

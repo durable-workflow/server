@@ -74,21 +74,21 @@ async fn python_sdk_failures_are_recorded_like_php() {
             1,
             json!({"message":" no type ","code":"12","retryable":true,"cancelled":false,"diagnostics":{"k":"v"}}),
             json!({"event_type":"ActivityFailed","exception":{"type":null,"message":"no type","code":0,"diagnostics":{"k":"v"}},
-                "exception_class":"RuntimeException","exception_type":null,"message":"no type","code":0,
+                "exception_class":null,"exception_type":null,"message":"no type","code":0,
                 "non_retryable":false,"activity_exception":{"type":null,"message":"no type","code":0,"diagnostics":{"k":"v"}}}),
         ),
         (
             1,
             json!({"message":"php sdk","type":"RuntimeException","non_retryable":true,"details":{}}),
             json!({"event_type":"ActivityFailed","exception":{"type":"RuntimeException","message":"php sdk","code":0,"details":[],"non_retryable":true},
-                "exception_class":"RuntimeException","exception_type":"RuntimeException","message":"php sdk","code":0,
+                "exception_class":null,"exception_type":"RuntimeException","message":"php sdk","code":0,
                 "non_retryable":true,"activity_exception":{"type":"RuntimeException","message":"php sdk","code":0,"details":[],"non_retryable":true}}),
         ),
         (
             1,
             json!({"message":"plain","type":"T","details":"plain text"}),
             json!({"event_type":"ActivityFailed","exception":{"type":"T","message":"plain","code":0,"details":{"codec":"avro","blob":"plain text"}},
-                "exception_class":"RuntimeException","exception_type":"T","message":"plain","code":0,
+                "exception_class":null,"exception_type":"T","message":"plain","code":0,
                 "non_retryable":false,"activity_exception":{"type":"T","message":"plain","code":0,"details":"plain text"}}),
         ),
     ];
@@ -98,6 +98,20 @@ async fn python_sdk_failures_are_recorded_like_php() {
         assert_eq!(body["recorded"], true, "{index}: {body}");
         assert_eq!(recorded(&event), expected, "{index}");
     }
+}
+
+/// Server #2114: SDKs recognise a lost worker by the event's own
+/// `failure_reason`, so a worker's report never sets it.
+#[tokio::test]
+async fn a_report_cannot_pass_as_a_lost_worker() {
+    let ((status, body), event) = fail_with("not-a-lost-worker", 1,
+        json!({"message":"m","type":"activity_lease_expired","failure_reason":"lease_expired"})).await;
+    assert!(status != StatusCode::OK || event["event_type"] == "ActivityFailed" && event["payload"].get("failure_reason").is_none(),
+        "{body}: {event}");
+    let ((status, body), event) = fail_with("the-type-alone", 1, json!({"message":"m","type":"activity_lease_expired"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(event["payload"]["exception_type"], "activity_lease_expired", "{event}");
+    assert!(event["payload"].get("failure_reason").is_none(), "{event}");
 }
 
 #[tokio::test]
