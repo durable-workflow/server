@@ -132,12 +132,7 @@ pub(super) fn validate_child(command: &Value, protected_arguments: bool) -> Resu
     Ok(())
 }
 
-const PARENT_CLOSE_POLICIES: [&str; 4] = [
-    "abandon",
-    "request_cancel",
-    "request_cancellation",
-    "terminate",
-];
+const PARENT_CLOSE_POLICIES: [&str; 3] = ["abandon", "request_cancellation", "terminate"];
 const CANCELLATION_POLICIES: [&str; 3] = ["try_cancel", "wait_cancellation_completed", "abandon"];
 
 /// A child's parent-close and cancellation policies.
@@ -187,7 +182,7 @@ pub(super) fn policies(command: &Value) -> Result<ChildPolicies> {
         return Err(error);
     }
     if parent_close.as_deref().is_some_and(|value| !PARENT_CLOSE_POLICIES.contains(&value)) {
-        let message = "The parent_close_policy must be one of: abandon, request_cancel, request_cancellation, terminate.";
+        let message = "The parent_close_policy must be one of: abandon, request_cancellation, terminate.";
         return Err(super::validation::invalid("commands.0.parent_close_policy", message));
     }
     Ok(ChildPolicies {

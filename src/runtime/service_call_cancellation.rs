@@ -67,9 +67,7 @@ pub(super) const TARGET_INSTANCE_SQL: &str = "SELECT current_run_id FROM workflo
 /// A run's live workflow-task claims.
 pub(super) const LIVE_CLAIMS_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' AND lease_expires_at>$2 ORDER BY id";
 /// The workers registered on a queue.
-pub(super) const QUEUE_WORKERS_SQL: &str = "SELECT worker_id,runtime,sdk_version,build_id,status,last_heartbeat_at,supported_workflow_types,workflow_definition_fingerprints,capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 ORDER BY worker_id";
-/// A run's start, for the definition fingerprint it was pinned to.
-pub(super) const STARTED_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1";
+pub(super) const QUEUE_WORKERS_SQL: &str = "SELECT worker_id,runtime,sdk_version,build_id,status,last_heartbeat_at,supported_workflow_types,capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 ORDER BY worker_id";
 /// The latest released workflow tasks of a run, which hold a waiting delivery.
 pub(super) const HELD_TASKS_SQL: &str = "SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY created_at DESC,id DESC LIMIT 20";
 /// The open `workflow_run` calls linked to a run that continues as new.
@@ -77,7 +75,7 @@ pub(super) const CONTINUED_CALLS_SQL: &str = "SELECT c.*,d.call_deadline_at FROM
 
 /// The context a propagated cancel records on the target
 /// (`CommandContext::controlPlane`).
-fn control_plane_context() -> Value {
+pub(crate) fn control_plane_context() -> Value {
     json!({"caller": {"type": "control_plane", "label": "Control Plane"}, "auth": {"status": "not_applicable", "method": "none"}})
 }
 
@@ -233,7 +231,6 @@ struct Worker {
     build_id: Option<String>,
     types: Vec<String>,
     capabilities: Vec<String>,
-    fingerprints: Value,
     view: Value,
 }
 
@@ -359,7 +356,6 @@ store_methods! {
                 build_id: DB::optional_string(&row, "build_id")?,
                 types: string_list(DB::optional_document_row(&row, "supported_workflow_types")?),
                 capabilities: string_list(capabilities.clone()),
-                fingerprints: DB::optional_document_row(&row, "workflow_definition_fingerprints")?.unwrap_or(Value::Null),
                 view: json!({"worker_id": DB::string(&row, "worker_id")?, "runtime": DB::optional_string(&row, "runtime")?,
                     "sdk_version": DB::optional_string(&row, "sdk_version")?, "build_id": DB::optional_string(&row, "build_id")?,
                     "capabilities": capabilities.unwrap_or(json!([]))}),
@@ -488,19 +484,8 @@ store_methods! {
             }
             claims.push(Self::claim_view(claim)?);
         }
-        let pinned = match Self::query(STARTED_SQL).bind(&run_id).fetch_optional(&mut **tx).await? {
-            Some(row) => {
-                let started = DB::document_row(&row, "payload")?;
-                (started["workflow_definition_fingerprint_source"] == "worker")
-                    .then(|| started["workflow_definition_fingerprint"].as_str().map(|text| text.trim().to_owned()).unwrap_or_default())
-            }
-            None => None,
-        };
         let matching: Vec<&Worker> = workers.iter().filter(|worker| worker.fresh && worker.types.contains(&kind)
-            && (compatibility.is_none() || worker.build_id == compatibility)
-            && pinned.as_ref().is_none_or(|recorded| !recorded.is_empty()
-                && at(&worker.fingerprints, &kind).as_str().is_some_and(|advertised| advertised.trim() == recorded)))
-            .collect();
+            && (compatibility.is_none() || worker.build_id == compatibility)).collect();
         if live.is_empty() && !matching.iter().any(|worker| required.iter().all(|capability| worker.capabilities.iter().any(|item| item == capability))) {
             retryable = matching.is_empty();
             unavailable.push(if retryable { "target_matching_worker_unavailable" } else { "target_worker_cancellation_not_supported" });
@@ -682,24 +667,24 @@ store_methods! {
     pub(crate) async fn cancel_linked_workflow(&self, tx: &mut Transaction<'_, DB>, call: &Call, reason: Option<&str>) -> Result<Value> {
         let instance = call.linked_instance.clone().unwrap_or_default();
         let reason = reason.unwrap_or("service_call_cancelled").to_owned();
-        let blob = crate::runtime::cooperative::encode_command_now(json!({"reason": reason}))?;
         let target = self.in_namespace(call.target_namespace.as_deref().unwrap_or("default"));
-        let answer = target.close_workflow_in(tx, crate::runtime::cancellation::TerminalCommand::Cancel, &instance, None,
-            Some(reason), Some(blob), Some(control_plane_context())).await;
+        let answer = target.request_cancellation_in(tx, &instance, None, Some(reason.clone()),
+            crate::runtime::cooperative::DEFAULT_CLEANUP_SECONDS, std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            Some(control_plane_context()), None).await;
         let (status, mut result) = match answer {
             Ok(answer) => answer,
             Err(RuntimeError::Refused { status, reason }) if status.is_client_error() => {
                 return Ok(json!({"accepted": false, "workflow_instance_id": instance, "workflow_id": instance,
                     "workflow_command_id": null, "reason": reason, "status": status.as_u16()}));
             }
-            Err(RuntimeError::Protocol { status, response }) if status.is_client_error() => (status, response),
+            Err(RuntimeError::Protocol { status, response }) => (status, response),
             Err(error) => return Err(error),
         };
-        let accepted = status == StatusCode::OK;
-        let command_reason = result["reason"].clone();
-        let rejection = result["rejection_reason"].clone();
+        let accepted = status.is_success();
+        let rejection = result["reason"].clone();
+        let request = result["cancellation_request"]["request_id"].clone();
         for (key, value) in [("accepted", json!(accepted)), ("workflow_instance_id", json!(instance)),
-            ("workflow_command_id", result["command_id"].clone()), ("command_reason", command_reason),
+            ("workflow_command_id", request), ("command_reason", json!(reason)),
             ("reason", if accepted { Value::Null } else { rejection }), ("status", json!(status.as_u16()))]
         {
             result[key] = value;
@@ -721,7 +706,7 @@ mod tests {
     #[test]
     fn mysql_converts_the_cancellation_statements() {
         for (sql, positions) in [(CALLER_EVENTS_SQL, 1), (CALLER_CALL_SQL, 4), (TARGET_RUN_SQL, 3), (TARGET_INSTANCE_SQL, 2),
-            (LIVE_CLAIMS_SQL, 2), (QUEUE_WORKERS_SQL, 2), (STARTED_SQL, 1), (HELD_TASKS_SQL, 1), (CONTINUED_CALLS_SQL, 1),
+            (LIVE_CLAIMS_SQL, 2), (QUEUE_WORKERS_SQL, 2), (HELD_TASKS_SQL, 1), (CONTINUED_CALLS_SQL, 1),
             (REPLAY_EVENTS_SQL, 1)]
         {
             assert_eq!(sqlx::MySql::statement(sql).matches('?').count(), positions, "{sql}");

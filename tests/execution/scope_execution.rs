@@ -283,7 +283,7 @@ async fn a_cancelled_scope_keeps_its_request_and_records_a_competing_root() {
         (json!("existing"), steps[0]["payload"]["request_id"].clone()));
 
     // The run's request reaches the outer scope and conflicts at the inner.
-    let (status, body) = request(&app, "POST", &format!("/api/workflows/scope-conflict/runs/{}/request-cancellation",
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/scope-conflict/runs/{}/cancel",
         run["run_id"].as_str().unwrap()), json!({"reason": "shutting down", "cleanup_timeout_seconds": 300})).await;
     assert!(status.is_success(), "{status} {body}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
@@ -528,7 +528,7 @@ async fn run_cancellation_waits_out_a_shielded_scope(first: Member) {
     assert_eq!(status, StatusCode::OK, "{body}");
     let scheduled = std::time::Instant::now();
 
-    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let (status, accepted) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason": "shutting down", "cleanup_timeout_seconds": 300})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let request_id = accepted["cancellation_request"]["request_id"].clone();

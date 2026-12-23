@@ -47,7 +47,7 @@ async fn a_scope_delivers_at_a_parallel_group_it_already_authored() {
     let (status, body) = call(&app, &first, "complete", json!({"commands": [timer(&scope, 0), timer(&scope, 1)]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-group/request-cancellation", json!({"cleanup_timeout_seconds": 60})).await;
+    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-group/cancel", json!({"cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let scope_request = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested")

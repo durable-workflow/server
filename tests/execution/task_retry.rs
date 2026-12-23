@@ -1095,7 +1095,7 @@ async fn a_blocked_run_is_repaired_with_its_requested_cancellation() {
         let started = start(&app, "cancelled-and-blocked").await;
         let opener = unsafe_poll(&app, "workflow").await;
         assert_eq!(finish_task(&app, &opener, json!([timed_wait(600)])).await.0, StatusCode::OK);
-        let requested = request(&app, "POST", "/api/workflows/cancelled-and-blocked/request-cancellation",
+        let requested = request(&app, "POST", "/api/workflows/cancelled-and-blocked/cancel",
             json!({"reason":"stop","cleanup_timeout_seconds":300})).await;
         assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
         let mut task = unsafe_poll(&app, "workflow").await;

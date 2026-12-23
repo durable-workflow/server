@@ -72,7 +72,7 @@ An authenticated Native runtime with `DW_OBSERVABILITY_CONTEXT_ENABLED=true`
 advertises the `start`, `signal`, `update`, and `cancel` operations and its supported claim types in
 `worker_protocol.server_capabilities.observability_context`. The flag defaults
 to off. A client sends the same version 1 `observability_context` envelope
-on workflow start, signal, update, and cooperative `request-cancellation` requests.
+on workflow start, signal, update, and cancel requests.
 The Native profile accepts a W3C version `00`
 `traceparent` with nonzero trace and parent identifiers. It discards
 `tracestate` and baggage, and ignores malformed or oversized carriers. The

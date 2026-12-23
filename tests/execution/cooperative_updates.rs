@@ -58,7 +58,7 @@ async fn request_root(app: &Router, budget: i64) -> Value {
     let response = request(
         app,
         "POST",
-        "/api/workflows/cooperative-update/request-cancellation",
+        "/api/workflows/cooperative-update/cancel",
         json!({"reason":"original root λ","cleanup_timeout_seconds":budget}),
     )
     .await;
@@ -117,7 +117,7 @@ async fn verify_closed(
     let duplicate = request(
         app,
         "POST",
-        "/api/workflows/cooperative-update/request-cancellation",
+        "/api/workflows/cooperative-update/cancel",
         json!({"reason":"replacement","cleanup_timeout_seconds":3600}),
     )
     .await;

@@ -485,6 +485,8 @@ paths:
         offers it again at next_try_at. The other members are message,
         failure_type, blocked_since, consecutive, workflow_task_id and
         next_step.
+        An open run that was asked to stop has cancellation_request, whose
+        cleanup_deadline_at is the time at which it closes at the latest.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -589,18 +591,7 @@ paths:
     post:
       tags: [workflows]
       operationId: cancelWorkflow
-      parameters:
-        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
-        - $ref: "#/components/parameters/WorkflowIdPath"
-      requestBody: { $ref: "#/components/requestBodies/ReasonObject" }
-      responses:
-        "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
-        default: { $ref: "#/components/responses/ControlPlaneError" }
-  /workflows/{workflowId}/request-cancellation:
-    post:
-      tags: [workflows]
-      operationId: requestWorkflowCancellation
-      summary: Request cooperative cancellation with bounded workflow cleanup.
+      summary: Ask the current run to stop. It gets the time to clean up and closes as cancelled.
       x-durable-workflow-minimum-worker-protocol-version: "1.20"
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
@@ -622,11 +613,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ControlPlaneError" }
         default: { $ref: "#/components/responses/ControlPlaneError" }
-  /workflows/{workflowId}/runs/{runId}/request-cancellation:
+  /workflows/{workflowId}/runs/{runId}/cancel:
     post:
       tags: [workflows]
-      operationId: requestWorkflowRunCancellation
-      summary: Request cooperative cancellation of the selected current run.
+      operationId: cancelWorkflowRun
+      summary: Ask the selected current run to stop. It gets the time to clean up and closes as cancelled.
       x-durable-workflow-minimum-worker-protocol-version: "1.20"
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
@@ -772,6 +763,8 @@ paths:
         offers it again at next_try_at. The other members are message,
         failure_type, blocked_since, consecutive, workflow_task_id and
         next_step.
+        An open run that was asked to stop has cancellation_request, whose
+        cleanup_deadline_at is the time at which it closes at the latest.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -2132,15 +2125,21 @@ components:
       allOf:
         - $ref: "#/components/schemas/ControlPlaneEnvelope"
         - type: object
-          required: [workflow_id, run_id, accepted, duplicate, run_status, cancellation_request]
+          required: [workflow_id, run_id, accepted, duplicate, outcome, run_status, cancellation_request]
           properties:
             workflow_id: { type: string, minLength: 1 }
             run_id: { type: string, minLength: 1 }
             accepted: { type: boolean, const: true }
             duplicate: { type: boolean }
+            outcome:
+              description: cancelled when there was nothing to clean up and the run closed at once.
+              enum: [cancellation_requested, cancelled]
             run_status: { type: string }
             cancellation_request:
-              $ref: "./worker-protocol-api.openapi.yaml#/components/schemas/CooperativeCancellationRequest"
+              description: null when the run closed at once.
+              oneOf:
+                - $ref: "./worker-protocol-api.openapi.yaml#/components/schemas/CooperativeCancellationRequest"
+                - type: "null"
     JsonObject:
       type: object
       additionalProperties: true

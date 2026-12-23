@@ -395,7 +395,7 @@ async fn run_observation_timers_cancel_atomically_with_projection_failure() {
     let before = history(&app, "default", &run).await;
     database.execute("CREATE TRIGGER reject_timer_wait BEFORE UPDATE ON workflow_run_waits BEGIN SELECT RAISE(ABORT, 'timer projection write failed'); END").await;
     let path = format!(
-        "/api/workflows/timer-cancel/runs/{}/cancel",
+        "/api/workflows/timer-cancel/runs/{}/terminate",
         run["run_id"].as_str().unwrap()
     );
     let body = json!({"reason":"stop timer λ"});

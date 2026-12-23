@@ -30,7 +30,7 @@ const show = computed(() => ({
   signal: canWrite.value && actions.value.can_signal === true,
   update: canWrite.value && actions.value.can_update === true,
   repair: canWrite.value && actions.value.can_repair === true,
-  cancel: canWrite.value && actions.value.can_cancel === true,
+  cancel: canWrite.value && actions.value.can_cancel === true && !props.describe.cancellation_request,
   terminate: canWrite.value && actions.value.can_terminate === true,
   archive: canWrite.value && actions.value.can_archive === true,
   redrive: canWrite.value && actions.value.can_redrive === true,
@@ -166,14 +166,14 @@ const copy: Record<Confirmed, { title: string; message: string; label: string; t
   },
   cancel: {
     title: 'Cancel run?',
-    message: 'This immediately closes the current active run as cancelled without cooperative cleanup. External side effects that already completed are not undone.',
+    message: 'This asks the workflow to stop. It can clean up first and has 10 minutes for that, then the Server closes the run.',
     label: 'Cancel run',
     tone: 'warning',
     reason: true,
   },
   terminate: {
     title: 'Terminate run?',
-    message: 'This forcibly closes the current active run as terminated and stops cooperative cleanup. External side effects that already completed are not undone.',
+    message: 'This closes the run at once. The workflow can\'t clean up. External side effects that already completed are not undone.',
     label: 'Terminate run',
     tone: 'danger',
     reason: true,
@@ -229,7 +229,7 @@ async function confirmedDone(): Promise<void> {
   const response = lastResponse.value;
   const messages: Record<Confirmed, string> = {
     repair: response?.outcome === 'repair_dispatched' ? 'The run\'s next task is offered now.' : 'Repair recorded. No new task was needed.',
-    cancel: 'Cancel recorded.',
+    cancel: response?.outcome === 'cancelled' ? 'Run cancelled.' : 'Cancellation requested.',
     terminate: 'Terminate recorded.',
     archive: response?.outcome === 'archive_not_needed' ? 'The run was already archived.' : 'Run archived.',
     redrive: 'Redrive started a new run from the failed run\'s completed steps.',

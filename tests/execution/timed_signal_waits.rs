@@ -529,7 +529,7 @@ async fn root_cancellation_preserves_original_signal_timeout_metadata() {
         StatusCode::OK
     );
     let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let path = "/api/workflows/cancel-timed-wait/cancel";
+    let path = "/api/workflows/cancel-timed-wait/terminate";
     assert_eq!(
         request(
             &app,

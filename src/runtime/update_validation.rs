@@ -226,7 +226,6 @@ pub(super) struct ValidationRequest<'a> {
     pub(super) workflow_type: &'a str,
     pub(super) task_queue: &'a str,
     pub(super) compatibility: Option<&'a str>,
-    pub(super) fingerprint: Option<&'a str>,
     pub(super) name: &'a str,
     pub(super) request_id: &'a str,
     pub(super) arguments: &'a str,
@@ -238,8 +237,8 @@ pub(super) struct ValidationRequest<'a> {
 impl ValidationRequest<'_> {
     fn matches(&self, worker: &Registration) -> bool {
         match self.signal_contract {
-            Some(contract) => worker.serves_signal(self.workflow_type, self.compatibility, self.fingerprint, contract),
-            None => worker.serves(self.workflow_type, self.name, self.compatibility, self.fingerprint, self.protected),
+            Some(contract) => worker.serves_signal(self.workflow_type, self.compatibility, contract),
+            None => worker.serves(self.workflow_type, self.name, self.compatibility, self.protected),
         }
     }
 }
@@ -259,27 +258,24 @@ struct Registration {
     workflow_types: Vec<String>,
     contracts: Value,
     build_id: Option<String>,
-    fingerprints: Value,
 }
 
 impl Registration {
-    /// `workerMatchesRun` and the type, contract, build and fingerprint
+    /// `workerMatchesRun` and the type, contract and build
     /// parts of `workerMatchesTask`.
-    fn serves(&self, workflow_type: &str, name: &str, compatibility: Option<&str>, fingerprint: Option<&str>, protected: bool) -> bool {
+    fn serves(&self, workflow_type: &str, name: &str, compatibility: Option<&str>, protected: bool) -> bool {
         let command_field = if protected { "updates" } else { CONTRACT_FIELD };
         (!protected || self.protected)
             && self.workflow_types.iter().any(|kind| kind == workflow_type)
             && self.contracts[workflow_type].is_object()
             && string_list(&self.contracts[workflow_type][command_field]).iter().any(|declared| declared == name)
             && compatibility.is_none_or(|required| self.build_id.as_deref() == Some(required))
-            && fingerprint.is_none_or(|recorded| self.fingerprints[workflow_type].as_str() == Some(recorded))
     }
 
-    fn serves_signal(&self, workflow_type: &str, compatibility: Option<&str>, fingerprint: Option<&str>, contract: &Value) -> bool {
+    fn serves_signal(&self, workflow_type: &str, compatibility: Option<&str>, contract: &Value) -> bool {
         self.protected_signals
             && self.workflow_types.iter().any(|kind| kind == workflow_type)
             && self.build_id.as_deref() == compatibility
-            && fingerprint.is_none_or(|recorded| self.fingerprints[workflow_type].as_str() == Some(recorded))
             && self.contracts[workflow_type]["signal_contracts"].as_array()
                 .is_some_and(|entries| entries.contains(contract))
     }
@@ -340,7 +336,6 @@ where
             workflow_types: string_list(&DB::optional_document_row(row, "supported_workflow_types")?.unwrap_or(Value::Null)),
             contracts: DB::optional_document_row(row, "workflow_command_contracts")?.unwrap_or(Value::Null),
             build_id: DB::optional_string(row, "build_id")?.filter(|build| !build.is_empty()),
-            fingerprints: DB::optional_document_row(row, "workflow_definition_fingerprints")?.unwrap_or(Value::Null),
         })
     }
 
@@ -456,7 +451,6 @@ where
             workflow_type: &target.workflow_type,
             task_queue: &target.task_queue,
             compatibility: target.compatibility.as_deref(),
-            fingerprint: target.fingerprint.as_deref(),
             name,
             request_id: &request_id,
             arguments,
@@ -503,9 +497,9 @@ where
         }
         let task_id = id();
         let at = now();
-        Self::query("INSERT INTO workflow_update_validation_tasks(id,idempotency_key,namespace,workflow_instance_id,workflow_run_id,workflow_type,task_queue,compatibility,workflow_definition_fingerprint,update_name,request_id,input_hash,payload_codec,arguments,command_context,status,attempt_count,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'avro',$13,$14,'pending',0,$15,$16)")
+        Self::query("INSERT INTO workflow_update_validation_tasks(id,idempotency_key,namespace,workflow_instance_id,workflow_run_id,workflow_type,task_queue,compatibility,update_name,request_id,input_hash,payload_codec,arguments,command_context,status,attempt_count,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'avro',$12,$13,'pending',0,$14,$15)")
             .bind(&task_id).bind(&key).bind(self.namespace.as_ref()).bind(request.workflow_id).bind(request.run_id)
-            .bind(request.workflow_type).bind(request.task_queue).bind(request.compatibility).bind(request.fingerprint)
+            .bind(request.workflow_type).bind(request.task_queue).bind(request.compatibility)
             .bind(stored_name).bind(request.request_id).bind(input_hash).bind(request.arguments)
             .bind(request.signal_contract.or(request.context).map(DB::document)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
             .execute(&mut *tx)
@@ -705,15 +699,14 @@ where
 
     fn validator_matches_task(worker: &Registration, task: &DB::Row) -> Result<bool> {
         let compatibility = DB::optional_string(task, "compatibility")?;
-        let fingerprint = DB::optional_string(task, "workflow_definition_fingerprint")?;
         let workflow_type = DB::string(task, "workflow_type")?;
         let name = DB::string(task, "update_name")?;
         if name.is_empty() {
             let contract = DB::document_row(task, "command_context")?;
-            return Ok(worker.serves_signal(&workflow_type, compatibility.as_deref(), fingerprint.as_deref(), &contract));
+            return Ok(worker.serves_signal(&workflow_type, compatibility.as_deref(), &contract));
         }
         Ok(worker.serves(&workflow_type, &name,
-            compatibility.as_deref(), fingerprint.as_deref(),
+            compatibility.as_deref(),
             super::updates::protected_update_arguments(&DB::string(task, "arguments")?)))
     }
 
@@ -853,7 +846,7 @@ where
             DB::string(task, "id")?, DB::string(task, "workflow_run_id")?, DB::string(task, "status")?,
             DB::number(task, "attempt_count")?, DB::optional_string(task, "lease_owner")?,
             DB::optional_instant(task, "lease_expires_at")?, DB::optional_string(task, "compatibility")?,
-            DB::optional_string(task, "workflow_definition_fingerprint")?, DB::string(task, "workflow_type")?,
+            DB::string(task, "workflow_type")?,
             DB::string(task, "update_name")?, DB::string(task, "input_hash")?,
         ))
     }
@@ -1887,7 +1880,7 @@ mod tests {
     fn an_update_skips_validation_only_when_every_worker_states_its_validators() {
         let worker = |contract: Value| Registration {
             worker_id: "w".into(), fresh: true, capable: true, protected: false, protected_signals: false,
-            workflow_types: vec!["t".into()], contracts: json!({"t":contract}), build_id: None, fingerprints: Value::Null,
+            workflow_types: vec!["t".into()], contracts: json!({"t":contract}), build_id: None,
         };
         let ask = |contracts: &[Value]| {
             let workers: Vec<_> = contracts.iter().cloned().map(worker).collect();
@@ -1922,13 +1915,11 @@ mod tests {
             workflow_types: vec!["t".into()],
             contracts: json!({"t":{"update_validators":["check"]}}),
             build_id: Some("b1".into()),
-            fingerprints: json!({"t":"sha256:f"}),
         };
-        assert!(worker.serves("t", "check", None, None, false));
-        assert!(worker.serves("t", "check", Some("b1"), Some("sha256:f"), false));
-        assert!(!worker.serves("t", "other", None, None, false));
-        assert!(!worker.serves("u", "check", None, None, false));
-        assert!(!worker.serves("t", "check", Some("b2"), None, false));
-        assert!(!worker.serves("t", "check", None, Some("sha256:g"), false));
+        assert!(worker.serves("t", "check", None, false));
+        assert!(worker.serves("t", "check", Some("b1"), false));
+        assert!(!worker.serves("t", "other", None, false));
+        assert!(!worker.serves("u", "check", None, false));
+        assert!(!worker.serves("t", "check", Some("b2"), false));
     }
 }

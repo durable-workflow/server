@@ -1764,7 +1764,7 @@ async fn immediate_root_cancellation_retains_each_nested_member_and_original_tim
     let cancelled = request(
         &app,
         "POST",
-        "/api/workflows/cancel-all/cancel",
+        "/api/workflows/cancel-all/terminate",
         json!({"reason":"cancel original all barrier"}),
     )
     .await;
@@ -1902,7 +1902,7 @@ async fn full_batch_boundary_keeps_bounded_wait_reads_and_every_original_member(
         let cancelled = request(
             &app,
             "POST",
-            "/api/workflows/bounded-all/cancel",
+            "/api/workflows/bounded-all/terminate",
             json!({"reason":"retire original bounded barrier"}),
         )
         .await;

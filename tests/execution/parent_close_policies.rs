@@ -2,9 +2,10 @@ use super::*;
 
 // Workflow 2.9.0 `ParentClosePolicyEnforcer`: whenever a parent run closes
 // (completed, failed, cancelled, terminated or timed out), each child still
-// open under `request_cancel` or `terminate` is cancelled or terminated
-// through `WorkflowStub::attemptCancel` / `attemptTerminate`, and the parent
-// records `ParentClosePolicyApplied`. An `abandon` child keeps running.
+// open under `request_cancellation` or `terminate` is asked to cancel or
+// terminated, and the parent records `ParentClosePolicyApplied`. A child that no
+// worker has picked up closes as cancelled at once. An `abandon` child keeps
+// running.
 
 fn types(history: &Value) -> Vec<String> {
     history
@@ -37,8 +38,14 @@ async fn parent_with_child(app: &Router, parent: &str, policy: &str, close: &str
     } else {
         start(app, parent).await
     };
-    let task = poll(app, "parent-worker", "workflow").await;
-    let (status, body) = finish_task(app, &task, json!([child_with(policy)])).await;
+    let (status, body) = if policy == "request_cancellation" {
+        cooperative_worker(app, "parent-worker").await;
+        let task = cooperative_poll(app, "parent-worker").await;
+        cooperative_finish(app, &task, json!([child_with(policy)])).await
+    } else {
+        let task = poll(app, "parent-worker", "workflow").await;
+        finish_task(app, &task, json!([child_with(policy)])).await
+    };
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = run_history(app, &json!(parent), &started["run_id"]).await;
     let scheduled = history
@@ -61,11 +68,24 @@ async fn parent_with_child(app: &Router, parent: &str, policy: &str, close: &str
 /// starts children alongside other commands); a run taken over from PHP may
 /// be there, so the test gives the parent that next task directly.
 async fn close_parent(app: &Router, database: &TestDatabase, parent: &str, close: &str) {
-    if matches!(close, "cancel" | "terminate") {
+    if close == "terminate" {
         let (status, body) =
-            request(app, "POST", &format!("/api/workflows/{parent}/{close}"), json!({"reason":"parent closes"})).await;
+            request(app, "POST", &format!("/api/workflows/{parent}/terminate"), json!({"reason":"parent closes"})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         return;
+    }
+    // No worker takes the request, so the cleanup time ends the parent.
+    if close == "cancel" {
+        let (status, body) = request(app, "POST", &format!("/api/workflows/{parent}/cancel"),
+            json!({"reason":"parent closes","cleanup_timeout_seconds":1})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        for _ in 0..200 {
+            if request(app, "GET", &format!("/api/workflows/{parent}"), Value::Null).await.1["is_terminal"] == true {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the cleanup time closes the parent");
     }
     if close == "timeout" {
         let (status, body) = request(app, "POST", &format!("/api/workflows/{parent}/update/set"),
@@ -98,12 +118,12 @@ async fn close_parent(app: &Router, database: &TestDatabase, parent: &str, close
 #[tokio::test]
 async fn every_parent_close_applies_its_open_childs_parent_close_policy() {
     for (close, closed_reason, policy) in [
-        ("complete", "completed", "request_cancel"),
+        ("complete", "completed", "request_cancellation"),
         ("complete", "completed", "terminate"),
         ("complete", "completed", "abandon"),
         ("fail", "failed", "terminate"),
         ("cancel", "cancelled", "terminate"),
-        ("terminate", "terminated", "request_cancel"),
+        ("terminate", "terminated", "request_cancellation"),
         ("timeout", "timed_out", "terminate"),
     ] {
         let label = format!("{close}/{policy}");
@@ -191,7 +211,7 @@ async fn a_policy_close_applies_the_childs_own_policies_in_turn() {
     let app = router(runtime.clone());
     update_worker(&app, "parent-worker").await;
     register(&app, "child-worker", json!(["child"]), json!([])).await;
-    let (parent, child_id, child_run) = parent_with_child(&app, "nested-parent", "request_cancel", "terminate").await;
+    let (parent, child_id, child_run) = parent_with_child(&app, "nested-parent", "terminate", "terminate").await;
     let child_task = poll(&app, "child-worker", "workflow").await;
     assert_eq!(child_task["run_id"], child_run);
     let (status, body) = finish_task(&app, &child_task, json!([child_with("terminate")])).await;
@@ -214,21 +234,20 @@ async fn a_policy_close_applies_the_childs_own_policies_in_turn() {
     let child_history = run_history(&app, &child_id, &child_run).await;
     let child_types = types(&child_history);
     let tail = &child_types[child_types.len() - 3..];
-    assert_eq!(tail, ["CancelRequested", "WorkflowCancelled", "ParentClosePolicyApplied"], "{child_history}");
+    assert_eq!(tail, ["TerminateRequested", "WorkflowTerminated", "ParentClosePolicyApplied"], "{child_history}");
     let applied = child_history.as_array().unwrap().last().unwrap();
     assert_eq!(
         applied["payload"],
         json!({"child_instance_id": grandchild_id, "child_run_id": grandchild_run, "policy": "terminate",
-            "reason": "Parent workflow closed (cancelled); parent-close policy: terminate."})
+            "reason": "Parent workflow closed (terminated); parent-close policy: terminate."})
     );
     let grandchild = run_history(&app, &grandchild_id, &grandchild_run).await;
     assert_eq!(types(&grandchild), ["WorkflowStarted", "TerminateRequested", "WorkflowTerminated"]);
     assert_eq!(
         grandchild[1]["payload"]["reason"],
-        "Parent workflow closed (cancelled); parent-close policy: terminate."
+        "Parent workflow closed (terminated); parent-close policy: terminate."
     );
-    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_child_calls WHERE status='cancelled'").await, 1);
-    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_child_calls WHERE status='terminated'").await, 1);
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_child_calls WHERE status='terminated'").await, 2);
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_runs WHERE status IN ('pending','running','waiting')").await, 0);
     runtime.close().await;
     database.remove().await;
@@ -332,6 +351,12 @@ async fn assert_parent_close_origin(app: &Router, database: &TestDatabase, insta
     context
 }
 
+/// Marks every workflow task as one that a worker had once, so that its run may
+/// have something to clean up.
+async fn picked_up(database: &TestDatabase) {
+    database.execute("UPDATE workflow_tasks SET leased_at=created_at WHERE task_type='workflow' AND leased_at IS NULL").await;
+}
+
 /// The children a run's history scheduled, in order.
 fn scheduled_children(history: &Value) -> Vec<(Value, Value)> {
     history
@@ -347,16 +372,15 @@ fn scheduled_children(history: &Value) -> Vec<(Value, Value)> {
 // a cooperative request of its own closes whatever `request_cancellation`
 // children are open. It records one policy-owned root after its terminal
 // event, and each child takes a descendant request under it, which its next
-// workflow task carries. Every close applies it: complete and fail in the
-// batch that starts the child, terminate (here with two children) and
-// cancel over HTTP, and a run deadline.
+// workflow task carries. Terminate (here with two children) and a run deadline
+// apply it. A parent that completes or fails in the batch that starts the child
+// closes it at once, as no worker had it.
 #[tokio::test]
 async fn a_closed_parent_gives_its_request_cancellation_children_its_own_root() {
     for (close, terminal, closed_reason, count_children) in [
         ("complete", "WorkflowCompleted", "completed", 1),
         ("fail", "WorkflowFailed", "failed", 1),
         ("terminate", "WorkflowTerminated", "terminated", 2),
-        ("cancel", "WorkflowCancelled", "cancelled", 1),
         ("timeout", "WorkflowTimedOut", "timed_out", 1),
     ] {
         let database = TestDatabase::new().await;
@@ -376,9 +400,23 @@ async fn a_closed_parent_gives_its_request_cancellation_children_its_own_root() 
         }
         let (status, body) = cooperative_finish(&app, &task, json!(commands)).await;
         assert_eq!(status, StatusCode::OK, "{close}: {body}");
+        if matches!(close, "complete" | "fail") {
+            let history = run_history(&app, &json!("origin-parent"), &started["run_id"]).await;
+            let kinds = types(&history);
+            assert_eq!(kinds[kinds.len() - 2..], [terminal, "ParentClosePolicyApplied"], "{close}: {history}");
+            let (child_instance, child_run) = scheduled_children(&history).remove(0);
+            assert_eq!(history.as_array().unwrap().last().unwrap()["payload"], json!({"child_instance_id": child_instance, "child_run_id": child_run,
+                "policy": "request_cancellation", "reason": format!("Parent workflow closed ({closed_reason}); parent-close policy: request_cancellation.")}));
+            let child_history = run_history(&app, &child_instance, &child_run).await;
+            assert_eq!(types(&child_history), ["WorkflowStarted", "CancelRequested", "WorkflowCancelled"], "{close}: {child_history}");
+            runtime.close().await;
+            database.remove().await;
+            continue;
+        }
+        picked_up(&database).await;
         match close {
-            "terminate" | "cancel" => {
-                let (status, body) = request(&app, "POST", &format!("/api/workflows/origin-parent/{close}"),
+            "terminate" => {
+                let (status, body) = request(&app, "POST", "/api/workflows/origin-parent/terminate",
                     json!({"reason":"parent closes"})).await;
                 assert_eq!(status, StatusCode::OK, "{close}: {body}");
             }
@@ -450,6 +488,7 @@ async fn a_policy_close_gives_a_request_cancellation_grandchild_the_childs_own_r
     assert_eq!(child_task["run_id"], child_run);
     let (status, body) = cooperative_finish(&app, &child_task, json!([child_with("request_cancellation")])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    picked_up(&database).await;
     close_parent(&app, &database, "nested-origin", "terminate").await;
 
     let parent_history = run_history(&app, &json!("nested-origin"), &parent["run_id"]).await;
@@ -482,6 +521,7 @@ async fn a_parent_request_without_its_context_refuses_the_childs_request() {
     let (status, body) = cooperative_finish(&app, &task, json!([child_with("request_cancellation")])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     database.execute("UPDATE workflow_runs SET cancellation_request_command_id='01missingrequest0000000000' WHERE workflow_instance_id='lost-context'").await;
+    picked_up(&database).await;
     let (status, body) = request(&app, "POST", "/api/workflows/lost-context/terminate", json!({"reason":"parent closes"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = run_history(&app, &json!("lost-context"), &started["run_id"]).await;
@@ -504,7 +544,7 @@ async fn a_parent_request_without_its_context_refuses_the_childs_request() {
 // its predecessor PHP's close does not follow.
 #[tokio::test]
 async fn a_policy_close_reaches_a_child_that_continued_as_new() {
-    for (policy, verb, status) in [("terminate", "terminate", "terminated"), ("request_cancel", "cancel", "cancelled")] {
+    for policy in ["terminate", "request_cancellation"] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
@@ -526,8 +566,13 @@ async fn a_policy_close_reaches_a_child_that_continued_as_new() {
         assert_eq!((last["payload"]["child_instance_id"].clone(), last["payload"]["child_run_id"].clone()),
             (child_id.clone(), continued["run_id"].clone()), "{policy}: {last}");
         let (_, described) = request(&app, "GET", &format!("/api/workflows/{child}"), Value::Null).await;
-        assert_eq!((described["run_id"].clone(), described["status"].clone()),
-            (continued["run_id"].clone(), json!(status)), "{policy} ({verb}): {described}");
+        assert_eq!(described["run_id"], continued["run_id"], "{policy}: {described}");
+        if policy == "terminate" {
+            assert_eq!(described["status"], "terminated", "{described}");
+        } else {
+            // The run before it did something, so this one is asked.
+            assert!(described["is_terminal"] == false && described["cancellation_request"].is_object(), "{described}");
+        }
         runtime.close().await;
         database.remove().await;
     }
@@ -649,7 +694,8 @@ async fn a_root_conflict_records_the_rejected_request_on_the_child() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let history = run_history(&app, &json!("conflict-parent"), &started["run_id"]).await;
     let (child_id, child_run) = scheduled_children(&history).remove(0);
-    let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", child_id.as_str().unwrap()),
+    picked_up(&database).await;
+    let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", child_id.as_str().unwrap()),
         json!({"reason":"child asked first"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let (status, body) = request(&app, "POST", "/api/workflows/conflict-parent/terminate", json!({"reason":"parent closes"})).await;

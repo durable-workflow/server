@@ -75,7 +75,7 @@ struct CheckedQueryPoll<'a> {
     proof: &'a str,
 }
 
-pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,w.capabilities,w.capability_manifest,w.build_id,w.workflow_definition_fingerprints,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
+pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,w.capabilities,w.capability_manifest,w.build_id,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
 const STAGED_PATCH_REFUSALS: &str = "_server_staged_patch_refusals";
 
 const LEASED_WORKFLOW_TASKS: &str = "SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$2)";
@@ -858,7 +858,6 @@ where
                 "contract": parameters,
                 "require_build_match": build.is_some() || super::query_route::declares_queries(&started),
                 "build": build,
-                "fingerprint": super::definition_routing::worker_fingerprint(&started),
             });
         }
         // `WorkflowQueryTaskBroker`: the task keeps the request's command
@@ -1322,17 +1321,8 @@ where
             return Ok(false);
         }
         let build = DB::optional_string(worker, "build_id")?;
-        if protected["require_build_match"] == true
-            && super::query_route::trimmed(build.as_deref()) != protected["build"].as_str()
-        {
-            return Ok(false);
-        }
-        let fingerprints = DB::optional_document_row(worker, "workflow_definition_fingerprints")?
-            .unwrap_or_default();
-        let workflow_type = task["workflow_type"].as_str().unwrap_or_default();
-        Ok(protected["fingerprint"].as_str().is_none_or(|expected| {
-            super::query_route::trimmed(fingerprints[workflow_type].as_str()) == Some(expected)
-        }))
+        Ok(protected["require_build_match"] != true
+            || super::query_route::trimmed(build.as_deref()) == protected["build"].as_str())
     }
 
     async fn query_has_live_lease(

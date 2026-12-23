@@ -134,6 +134,8 @@ export interface WorkflowDescribe {
   run_number?: number;
   is_terminal: boolean;
   closed_reason?: string | null;
+  /** Only an open run that was asked to stop has it. */
+  cancellation_request?: { requested_at: string | null; cleanup_deadline_at: string | null; delivered_at: string | null } | null;
   continued_from_run_id?: string | null;
   payload_codec?: string | null;
   input?: Json;

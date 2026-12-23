@@ -323,7 +323,7 @@ async fn activity_heartbeat_on_cancelled_run_still_requires_registration_token()
     let app = router(runtime.clone());
     let (token, activity) = declaring_activity_lease(&app, "cancelled-hb-worker", "keyed-cancelled-hb").await;
     let task_id = activity["task_id"].as_str().unwrap();
-    let (cancel_status, cancel_body) = request(&app, "POST", "/api/workflows/keyed-cancelled-hb/cancel", json!({})).await;
+    let (cancel_status, cancel_body) = request(&app, "POST", "/api/workflows/keyed-cancelled-hb/terminate", json!({})).await;
     assert_eq!(cancel_status, StatusCode::OK, "{cancel_body}");
 
     let lease = json!({"lease_owner":"cancelled-hb-worker","activity_attempt_id":activity["activity_attempt_id"]});

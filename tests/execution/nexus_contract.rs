@@ -171,7 +171,7 @@ async fn a_caller_whose_cancellation_needs_the_nexus_capability_goes_only_to_a_w
     // A worker that serves cooperative cancellation without the Nexus
     // capability joins the caller's queue after the call.
     register_worker(&app, "default", "older-worker", "test", "echo", json!(["cooperative_cancellation"])).await;
-    let (status, requested) = request(&app, "POST", "/api/workflows/gated-caller/request-cancellation",
+    let (status, requested) = request(&app, "POST", "/api/workflows/gated-caller/cancel",
         json!({"reason": "shutting down", "cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
 
@@ -200,7 +200,7 @@ async fn a_caller_without_an_open_nexus_call_keeps_its_cooperative_workers() {
     };
     let (status, body) = complete(&app, "default", &task, json!([{"type": "open_signal_wait", "signal_name": "go"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, requested) = request(&app, "POST", "/api/workflows/plain-caller/request-cancellation",
+    let (status, requested) = request(&app, "POST", "/api/workflows/plain-caller/cancel",
         json!({"reason": "shutting down", "cleanup_timeout_seconds": 60})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
     let resumed = claim(&app, "default", "older-worker", "test").await;

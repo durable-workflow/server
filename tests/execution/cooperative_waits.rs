@@ -58,7 +58,7 @@ async fn a_run_parked_in_a_signal_wait_takes_cancellation_there_and_cleans_up() 
     let parked = finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await;
     assert_eq!(parked.0, StatusCode::OK, "{}", parked.1);
 
-    let response = request(&app, "POST", "/api/workflows/parked-wait/request-cancellation",
+    let response = request(&app, "POST", "/api/workflows/parked-wait/cancel",
         json!({"reason":"stop parked","cleanup_timeout_seconds":30})).await;
     assert_eq!(response.0, StatusCode::ACCEPTED, "{}", response.1);
     let pending = response.1["cancellation_request"].clone();
@@ -104,7 +104,7 @@ async fn cooperative_worker(app: &Router) {
 }
 
 async fn request_root(app: &Router, workflow: &str) -> Value {
-    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/request-cancellation"),
+    let requested = request(app, "POST", &format!("/api/workflows/{workflow}/cancel"),
         json!({"reason":"timer boundary","cleanup_timeout_seconds":60})).await;
     assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
     requested.1["cancellation_request"]["request_id"].clone()
