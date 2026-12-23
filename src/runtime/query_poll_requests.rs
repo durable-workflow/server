@@ -191,12 +191,6 @@ where
     /// Whether a newer request from the same worker has replaced this one,
     /// read without the transition lock. The claim confirms it under the lock
     /// with `poll_request_is_current`, which this mirrors.
-    pub(super) async fn poll_request_superseded(&self, keys: &PollKeys) -> Result<bool> {
-        self.poll_request_superseded_on(&mut *self.pool.acquire().await?, keys).await
-    }
-
-    /// [`poll_request_superseded`](Self::poll_request_superseded) on a
-    /// connection the caller holds (a held query poll's probe; Server #1355).
     pub(super) async fn poll_request_superseded_on(&self, connection: &mut DB::Connection, keys: &PollKeys) -> Result<bool> {
         let Some(row) = Self::query(DB::QUERY_CACHE_GET)
             .bind(&keys.current)

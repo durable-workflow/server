@@ -1670,19 +1670,6 @@ impl Runtime {
         }
     }
 
-    /// The store's append alone, without the service's checks: tests of the
-    /// store's own guard call it.
-    #[cfg(test)]
-    pub(crate) async fn store_append_message(&self, workflow_id: &str, stream: &str, message_id: &str, blob: &str)
-        -> Result<(StatusCode, Value)> {
-        let (codec, structural, context) = (self.signal_codec.clone(), self.structural, json!({}));
-        match &*self.storage {
-            Storage::Sqlite(store) => store.append_message(workflow_id, stream, message_id, "avro", blob, &context, codec, structural).await,
-            Storage::Postgres(store) => store.append_message(workflow_id, stream, message_id, "avro", blob, &context, codec, structural).await,
-            Storage::MySql(store) => store.append_message(workflow_id, stream, message_id, "avro", blob, &context, codec, structural).await,
-        }
-    }
-
     /// The request rules, then `AvroPayloadEnvelopeResolver::resolve`: no
     /// input is an empty argument list, plain values are encoded, and an
     /// inline envelope keeps its exact bytes.
