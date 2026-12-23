@@ -131,7 +131,7 @@ fn seen(history: &Value) -> Vec<String> {
         Some(match event["event_type"].as_str().unwrap() {
             "SignalApplied" => format!("signal {}", payload["signal_name"].as_str().unwrap()),
             "UpdateApplied" => format!("update {}", payload["update_name"].as_str().unwrap()),
-            kind @ ("ActivityCompleted" | "TimerFired" | "UpdateCompleted" | "ConditionWaitSatisfied") => kind.to_owned(),
+            kind @ ("ActivityCompleted" | "TimerFired" | "ChildRunCompleted" | "UpdateCompleted" | "ConditionWaitSatisfied") => kind.to_owned(),
             _ => return None,
         })
     }).collect()
@@ -166,6 +166,28 @@ async fn one_task_holds_everything_that_arrived_before_it() {
     assert_eq!(done["run_status"], "completed", "{done}");
     assert!(lab.poll("w", "workflow").await.is_null());
     lab.close().await;
+}
+
+// The same after a timer and after a child workflow.
+#[tokio::test]
+async fn a_timer_or_a_child_and_what_came_after_it_share_a_task() {
+    let timer = json!([{"type": "start_timer", "delay_seconds": 0}]);
+    let child = json!([{"type": "start_child_workflow", "workflow_type": "echo", "arguments": envelope(Payload::Array(vec![]))}]);
+    for (step, ended) in [(timer, "TimerFired"), (child, "ChildRunCompleted")] {
+        let lab = Lab::new(step).await;
+        if ended == "ChildRunCompleted" {
+            let child = lab.claim("w").await;
+            assert_ne!(child["run_id"], lab.run["run_id"], "{child}");
+            lab.completes(&child, json!([completes_run()])).await;
+        }
+        lab.signal("go").await;
+        let update = lab.update("set").await;
+        let task = lab.claim("w").await;
+        assert_eq!(seen(&task["history_events"]), [ended, "signal go", "update set"], "{task}");
+        lab.completes(&task, json!([answered(&update), completes_run()])).await;
+        assert_eq!(lab.open_tasks().await, 0);
+        lab.close().await;
+    }
 }
 
 #[tokio::test]
