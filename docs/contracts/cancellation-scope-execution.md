@@ -130,6 +130,8 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `duplicate: true`. A worker that cannot acknowledge, or never saw the
   cancellation, therefore still releases its scope (Server #1991). The same
   holds for the cancellation of a whole run (Server #2165).
+  An activity that waits for its next attempt has no worker that could report
+  a stop, so its cancellation is final at once.
 - A delivery still held when its `authority_deadline_at` passes can no
   longer be delivered: `prepare` and `deliver` answer 409
   `cancellation_scope_authority_expired`. If the run is then waiting with no

@@ -771,6 +771,57 @@ async fn hold(app: &Router, workflow: &str, cleanup_timeout_seconds: i64) -> Hel
     Held { run, leased, request_id, delivering, at }
 }
 
+/// Server #2165: a scope is cancelled while its activity waits for the next
+/// attempt. Nothing runs that could report a stop, so the delivery doesn't
+/// wait for one, whatever ended the last attempt and whether or not history
+/// still holds it.
+#[tokio::test]
+async fn a_scope_is_cancelled_between_two_attempts() {
+    for (attempts, timed_out) in [(1, false), (1, true), (12, false), (12, true)] {
+        let database = TestDatabase::new().await;
+        let app = scoped_app(&database).await;
+        register_scope_workers(&app).await;
+        start(&app, "between").await;
+        let first = claim(&app, "scope-worker", "test").await;
+        let scope = open_scope(&app, &first, 1, "root").await;
+        let mut waited = activity(&scope);
+        waited["cancellation_policy"] = json!("wait_cancellation_completed");
+        waited["start_to_close_timeout"] = json!(300);
+        waited["retry_policy"] = json!({"max_attempts": 100, "backoff_seconds": [60]});
+        let (status, body) = complete(&app, &first, json!([waited, {"type": "open_signal_wait", "signal_name": "stop"}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for attempt in 1..=attempts {
+            database.execute("UPDATE workflow_tasks SET available_at='2020-01-02 03:04:05.000000' WHERE task_type='activity' AND status='ready'").await;
+            let leased = activity_poll(&app).await;
+            assert_eq!(leased["attempt_number"], attempt, "{leased}");
+            if timed_out && attempt == attempts {
+                activity_cancellation_ack::time_out_attempt(&database).await;
+            } else {
+                let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/fail", leased["task_id"].as_str().unwrap()),
+                    json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"],
+                        "failure": {"message": "refused", "type": "ConnectionError"}}), PROTOCOL).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        }
+        let (status, body) = request(&app, "POST", "/api/workflows/between/signal/stop", json!([])).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let signalled = claim(&app, "scope-worker", "test").await;
+        let (status, body) = complete(&app, &signalled, json!([cancel(&scope)])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let delivering = claim(&app, "scope-worker", "test").await;
+        let history = run_history(&app, &delivering["workflow_id"], &delivering["run_id"]).await;
+        let at = boundary(&scope, &requested(&history)["request_id"], 2, "activity");
+        assert_eq!(task_call(&app, &delivering, "cancellation-scopes/prepare", at.clone()).await.0, StatusCode::OK);
+        let (status, delivered) = task_call(&app, &delivering, "cancellation-scopes/deliver", at).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{attempts} attempts, timed out: {timed_out}: {delivered}");
+        database.execute("UPDATE workflow_tasks SET available_at='2020-01-02 03:04:05.000000' WHERE task_type='activity' AND status='ready'").await;
+        assert!(activity_poll(&app).await.is_null(), "a cancelled activity isn't tried again");
+        let history = run_history(&app, &delivering["workflow_id"], &delivering["run_id"]).await;
+        let cancelled = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityCancelled").count();
+        assert_eq!(cancelled, 1, "{history}");
+    }
+}
+
 /// The delivering claim ends waiting for history.
 async fn wait_for_history(app: &Router, task: &Value) -> Value {
     let (status, body) = task_call(app, task, "fail",

@@ -2882,6 +2882,20 @@ store_methods! {
         Ok(Event { id: event_id, sequence: 0, kind: "ActivityCancelled".into(), payload: Arc::new(payload), command_id: Some(request_id.to_owned()) })
     }
 
+    /// The tasks of one activity that no worker has finished. An activity that
+    /// waits for its next attempt has a new one.
+    pub(super) async fn open_activity_tasks(tx: &mut Transaction<'_, DB>, run_id: &str, execution_id: &str) -> Result<Vec<String>> {
+        let mut open = Vec::new();
+        for task in Self::query("SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status IN ('ready','leased')")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            if DB::document_row(&task, "payload")?["activity_execution_id"] == execution_id {
+                open.push(DB::string(&task, "id")?);
+            }
+        }
+        Ok(open)
+    }
+
     /// Cancel the execution and the current task. A pending retry's previous
     /// attempt already ended and keeps its recorded outcome.
     pub(super) async fn cancel_activity_execution(
@@ -2904,14 +2918,7 @@ store_methods! {
         } else if let (true, Some(attempt)) = (running, attempt) {
             DB::string(attempt, "workflow_task_id")?
         } else {
-            let mut open = Vec::new();
-            for task in Self::query("SELECT id,status,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status IN ('ready','leased')")
-                .bind(run_id).fetch_all(&mut **tx).await?
-            {
-                if DB::document_row(&task, "payload")?["activity_execution_id"] == execution_id.as_str() {
-                    open.push(DB::string(&task, "id")?);
-                }
-            }
+            let open = Self::open_activity_tasks(tx, run_id, &execution_id).await?;
             let [task] = open.as_slice() else {
                 return Err(no(if scope.is_some() {
                     "cancellation_scope_activity_fence_not_recorded"
@@ -2926,7 +2933,7 @@ store_methods! {
         let mut attempt_snapshot = Value::Null;
         if let Some(attempt) = attempt {
             let attempt_id = DB::string(attempt, "id")?;
-            if !matches!(DB::string(attempt, "status")?.as_str(), "cancelled" | "completed" | "failed") {
+            if DB::string(attempt, "status")? == "running" {
                 Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
                     .bind(DB::bind_time(at)).bind(&attempt_id).execute(&mut **tx).await?;
             }
@@ -3456,8 +3463,8 @@ store_methods! {
 }
 
 /// `ActivityCancellationCompletion::resolved`: the started attempt closed
-/// on its own before any fence, the fence won before any attempt started,
-/// or the original owner acknowledged the stop.
+/// on its own before any fence, the fence won before any attempt started or
+/// between two attempts, or the original owner acknowledged the stop.
 fn activity_resolved(events: &[Event], facts: &RunFacts, execution_id: &str) -> bool {
     let Some(scheduled) = events.iter().find(|event| event.kind == "ActivityScheduled" && event.payload["activity_execution_id"] == execution_id) else {
         return false;
@@ -3508,7 +3515,19 @@ fn activity_resolved(events: &[Event], facts: &RunFacts, execution_id: &str) -> 
         return cancelled.payload["activity_attempt"].is_null()
             && !events.iter().any(|event| event.kind == "ActivityStarted" && event.payload["activity_execution_id"] == execution_id);
     }
+    // The attempt had failed, timed out or lost its worker, and the activity
+    // waited for the next one: nothing runs that could report a stop.
+    if attempt_had_ended(&cancelled.payload) {
+        return true;
+    }
     stop_receipt(events, facts, cancelled).is_some()
+}
+
+/// Whether an `ActivityCancelled` names an attempt that had already ended:
+/// the cancellation marks only a running attempt as cancelled. The activity
+/// waited for its next attempt then, and no worker can report a stop.
+pub(super) fn attempt_had_ended(cancelled: &Value) -> bool {
+    matches!(cancelled["activity_attempt"]["status"].as_str(), Some("failed" | "expired"))
 }
 
 /// `ActivityCancellationCompletion::stopReceipt`.

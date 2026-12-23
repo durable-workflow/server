@@ -826,8 +826,8 @@ where
 
     /// `ActivityCancellationCompletion::resolved` for one execution under
     /// the request: it resolved before this request cancelled it, it was
-    /// cancelled before any attempt started, or the cancelled attempt's
-    /// worker acknowledged the stop.
+    /// cancelled before any attempt started or between two attempts, or the
+    /// cancelled attempt's worker acknowledged the stop.
     pub(super) async fn activity_cancellation_resolved(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -846,7 +846,8 @@ where
             match DB::string(&row, "event_type")?.as_str() {
                 "ActivityCancelled" => {
                     cancelled = true;
-                    attempt = payload["activity_attempt_id"].as_str().map(str::to_owned);
+                    attempt = payload["activity_attempt_id"].as_str()
+                        .filter(|_| !super::cancellation_scopes::attempt_had_ended(&payload)).map(str::to_owned);
                 }
                 _ => {}
             }
@@ -889,11 +890,17 @@ where
         let local = DB::optional_document_row(&activity, "activity_options")?
             .is_some_and(|options| options["execution_mode"] == "local");
         if let Some(attempt_id) = &attempt_id {
-            Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2 AND activity_execution_id=$3 AND workflow_run_id=$4")
+            // Between two attempts, the last one keeps its own end.
+            Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2 AND activity_execution_id=$3 AND workflow_run_id=$4 AND status='running'")
                 .bind(DB::bind_time(at)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
             let attempt = Self::query("SELECT * FROM activity_attempts WHERE id=$1 AND activity_execution_id=$2 AND workflow_run_id=$3")
                 .bind(attempt_id).bind(&activity_id).bind(run_id).fetch_one(&mut **tx).await?;
-            let live = DB::string(&attempt, "workflow_task_id")?;
+            let mut live = DB::string(&attempt, "workflow_task_id")?;
+            if DB::string(&attempt, "status")? != "cancelled"
+                && let Some(next) = Self::open_activity_tasks(tx, run_id, &activity_id).await?.pop()
+            {
+                live = next;
+            }
             // A prepared local attempt's task is the workflow claim hosting
             // it: PHP cancels only an activity task, so that claim stays.
             // The task keeps its owner and attempt count, as PHP's does.
@@ -902,7 +909,7 @@ where
                     .bind(&live).bind(run_id).execute(&mut **tx).await?;
             }
             attempt_snapshot = json!({"id":attempt_id,"activity_execution_id":activity_id,"task_id":live,
-                "attempt_number":DB::number(&attempt,"attempt_number")?,"status":"cancelled",
+                "attempt_number":DB::number(&attempt,"attempt_number")?,"status":DB::string(&attempt,"status")?,
                 "lease_owner":DB::optional_string(&attempt,"lease_owner")?,
                 "started_at":DB::optional_instant(&attempt,"started_at")?,"closed_at":DB::optional_instant(&attempt,"closed_at")?});
             task_id = (!local).then_some(live);
