@@ -49,23 +49,15 @@ The command prints one JSON line. `"status":"upgraded"` means that it's done,
 runs the command for you: see
 [Native schema upgrades](../k8s/helm/durable-workflow/README.md#native-schema-upgrades).
 
-### MySQL: use the administrator once
+On MySQL, the command can add a line like this one:
 
-Up to 3.75.1, the Server kept triggers, a view and a function in a MySQL or
-MariaDB database. 3.76.0 removes them. MySQL lets an ordinary user remove only
-the ones it created itself. In the published Compose file, `root` created them,
-so run the upgrade to 3.76.0 as `root`:
-
-```bash
-read -rs DB_PASSWORD; export DB_PASSWORD   # type the password of root, DB_ROOT_PASSWORD in the Compose file
-docker compose -f docker-compose.published.yml run --rm --no-deps \
-  -e DB_USERNAME=root -e DB_PASSWORD server schema-upgrade
-unset DB_PASSWORD
+```text
+This user may not remove the view and the function dw_child_summary_catalog. The Server doesn't use them, and they can stay. …
 ```
 
-If the user lacks a right, the command changes nothing and says
-`native_schema_upgrade_rights_required`. The Server itself needs only the
-ordinary user, before and after the upgrade.
+The upgrade is complete all the same. The line appears if the Server once ran
+as an administrator of the database, for example `root`, and now has an
+ordinary user. An installation from the published Compose file doesn't show it.
 
 ### If the upgrade is interrupted
 
@@ -185,7 +177,7 @@ is listed in the same guide, under
 | `native_schema_too_old` | [Upgrade with 3.75.1 first](#from-358-or-older) |
 | `database_of_php_server` | [Take the database over with 3.75.1 first](#from-the-php-server) |
 | `native_schema_upgrade_incomplete` | Run `schema-upgrade` again |
-| `native_schema_upgrade_rights_required` | Run `schema-upgrade` as the [administrator of the database](#mysql-use-the-administrator-once) |
+| `native_schema_upgrade_rights_required` | Give the database user the rights `TRIGGER` and `DROP` on the database, and run `schema-upgrade` again |
 | `native_initialization_busy` | Another Server creates or upgrades the tables. Wait until it has finished |
 | `native_schema_newer_than_binary` | A newer version upgraded the database. Start that version, or [go back](#going-back) |
 | `native_schema_catalog_mismatch`, `native_migration_history_mismatch` | Somebody changed the tables, or a backup was restored in part. Restore a complete backup |

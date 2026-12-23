@@ -65,10 +65,8 @@ first_start() {
     sleep 1
   done
   curl -fsS "http://127.0.0.1:$port/api/ready" >/dev/null
-  if [[ "$database" = mysql ]]; then
-    # Its ordinary user may not create triggers. One line says what to do.
-    [[ "$(grep -c '^Warning: .*log_bin_trust_function_creators=1' "$work/server.log")" = 1 ]] || { cat "$work/server.log" >&2; return 1; }
-  elif grep -q 'log_bin_trust_function_creators\|TRIGGER' "$work/server.log"; then
+  # An ordinary user is enough: nothing asks for more rights.
+  if grep -qi 'log_bin_trust_function_creators\|trigger' "$work/server.log"; then
     cat "$work/server.log" >&2
     return 1
   fi

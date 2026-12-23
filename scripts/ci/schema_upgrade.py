@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Upgrades databases of released Servers to this build (Server #2140).
 
-usage: schema_upgrade.py {sqlite|mysql|mariadb|pgsql} OUTPUT_DIR [SOURCE...]
+usage: schema_upgrade.py {sqlite|mysql|mariadb|pgsql} [SOURCE...]
+
+It writes its report and the Servers' logs to `upgrade-evidence`.
 
 Each source release starts on an empty database and starts five runs. One
 completes, the others stay open: before their first task, on an activity, on a
@@ -55,6 +57,7 @@ DATABASES = {
     "pgsql": "mirror.gcr.io/library/postgres:17",
 }
 BRIDGE = "3.75.1"
+OUT = pathlib.Path("upgrade-evidence")
 SCOPE = os.environ.get("SCHEMA_UPGRADE_SCOPE", "dw-schema-upgrade")
 PASSWORD = secrets.token_hex(16)
 TOKEN = secrets.token_hex(16)
@@ -117,17 +120,23 @@ class Database:
     def sql(self, sql, database="", check=True):
         return self.inside(*self.client(self.name if database == "" else database), stdin=sql.encode(), check=check)
 
+    def sqlite(self, sql):
+        """The rows of the query, and the file with everything from its log."""
+        files = docker("run", "--rm", *self.volume(), "--entrypoint=tar", IMAGES[BRIDGE], "-C", "/app/database", "-c", ".").stdout
+        with tempfile.TemporaryDirectory() as copy, tarfile.open(fileobj=io.BytesIO(files)) as archive:
+            archive.extractall(copy, filter="data")
+            file = pathlib.Path(copy) / pathlib.Path(FILE).name
+            connection = sqlite3.connect(file)
+            try:
+                rows = [[str(value) for value in row] for row in connection.execute(sql)]
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            finally:
+                connection.close()
+            return rows, file.read_bytes()
+
     def rows(self, sql):
         if self.kind == "sqlite":
-            # The Server keeps the file open, so read a copy of it and its log.
-            files = docker("run", "--rm", *self.volume(), "--entrypoint=tar", IMAGES[BRIDGE], "-C", "/app/database", "-c", ".").stdout
-            with tempfile.TemporaryDirectory() as copy, tarfile.open(fileobj=io.BytesIO(files)) as archive:
-                archive.extractall(copy, filter="data")
-                connection = sqlite3.connect(pathlib.Path(copy) / pathlib.Path(FILE).name)
-                try:
-                    return [[str(value) for value in row] for row in connection.execute(sql)]
-                finally:
-                    connection.close()
+            return self.sqlite(sql)[0]
         return [re.split(r"[|\t]", line) for line in self.sql(sql).stdout.decode().splitlines()]
 
     def create(self, name):
@@ -141,12 +150,12 @@ class Database:
             self.sql(f"DROP DATABASE IF EXISTS {name}", database=None)
             self.sql(f"CREATE DATABASE {name}", database=None)
         else:
-            self.sql(f"DROP DATABASE IF EXISTS {name}; CREATE DATABASE {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", database=None)
+            self.sql(f"DROP DATABASE IF EXISTS {name}; CREATE DATABASE {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+                     f"CREATE USER IF NOT EXISTS owner IDENTIFIED BY '{PASSWORD}'; GRANT ALL ON {name}.* TO owner", database=None)
 
     def dump(self):
         if self.kind == "sqlite":
-            # Every Server is stopped, so nothing may be left in the log.
-            return docker("run", "--rm", *self.volume(), "--entrypoint=sh", IMAGES[BRIDGE], "-c", f"test ! -s {FILE}-wal && cat {FILE}").stdout
+            return self.sqlite("SELECT 1")[1]
         if self.kind == "pgsql":
             text = self.inside("pg_dump", "-h127.0.0.1", "-Upostgres", self.name).stdout
             # pg_dump writes a random \\restrict key into each dump.
@@ -162,11 +171,11 @@ class Database:
         else:
             self.inside(*self.client(name), stdin=dump)
 
-    def flags(self, name=None):
+    def flags(self, name=None, administrator=True):
         name = name or self.name
         if self.kind == "sqlite":
             return [*self.volume(name), "-eDB_CONNECTION=sqlite", f"-eDB_DATABASE={FILE}"]
-        port, user = (5432, "postgres") if self.kind == "pgsql" else (3306, "root")
+        port, user = (5432, "postgres") if self.kind == "pgsql" else (3306, "root" if administrator else "owner")
         return [f"-eDB_CONNECTION={'pgsql' if self.kind == 'pgsql' else 'mysql'}", "-eDB_HOST=db", f"-eDB_PORT={port}",
                 f"-eDB_DATABASE={name}", f"-eDB_USERNAME={user}", f"-eDB_PASSWORD={PASSWORD}"]
 
@@ -177,9 +186,13 @@ class Release:
     def __init__(self, version):
         self.version = version
         self.php = version.startswith("2.")
+        # Up to 3.75.1, an administrator could create the stored code on MySQL and
+        # MariaDB, as in the published Compose file. This build needs none.
+        self.administrator = True
         self.flags = ["-eDW_AUTH_DRIVER=token", f"-eDW_AUTH_TOKEN={TOKEN}", f"-eDW_SERVER_KEY={KEY}", "-eDW_RUST_EXPERIMENTAL=1"]
         self.image = IMAGES.get(version)
         if self.image is None:
+            self.administrator = False
             binary = os.path.realpath(os.environ["SERVER_BIN"])
             self.image = os.environ["NATIVE_RUST_IMAGE"]
             self.flags += ["-v", f"{binary}:/usr/local/bin/server-under-test:ro", "--user=1000:1000", "-eDW_BIND_ADDRESS=0.0.0.0:8080", "-eDW_RUST_MAINTENANCE_LOOP=1",
@@ -188,14 +201,15 @@ class Release:
             self.flags += ["-eDW_TASK_DISPATCH_MODE=poll", "-eAPP_ENV=local"]
 
     def command(self, database, *command, name=None, extra=(), check=True):
-        return docker("run", "--rm", "--network", SCOPE, *database.flags(name), *self.flags, *extra, self.image, *command, check=check)
+        return docker("run", "--rm", "--network", SCOPE, *database.flags(name, self.administrator), *self.flags, *extra, self.image, *command, check=check)
 
     def start(self, database):
         if self.php:
             self.command(database, "server-bootstrap")
             docker("run", "-d", "--name", f"{SCOPE}-queue", "--network", SCOPE, *database.flags(), *self.flags, self.image,
                    "php", "artisan", "queue:work", "--sleep=1", "--tries=3")
-        docker("run", "-d", "--name", f"{SCOPE}-server", "--network", SCOPE, "-p", "127.0.0.1:0:8080", *database.flags(), *self.flags, self.image)
+        docker("run", "-d", "--name", f"{SCOPE}-server", "--network", SCOPE, "-p", "127.0.0.1:0:8080",
+               *database.flags(administrator=self.administrator), *self.flags, self.image)
         port = docker("port", f"{SCOPE}-server", "8080/tcp").stdout.decode().split(":")[-1].strip()
         api = Api(f"http://127.0.0.1:{port}")
         until(f"{self.version} is ready", lambda: self.alive() and api.ready())
@@ -330,7 +344,7 @@ def kill_upgrade(database, build):
                                "-e", "BEGIN; SELECT COUNT(*) FROM workflow_run_summaries; DO SLEEP(4)"], stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     name = f"{SCOPE}-killed"
-    docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(), *build.flags, build.image, "schema-upgrade")
+    docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(administrator=False), *build.flags, build.image, "schema-upgrade")
     waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'DROP TRIGGER%'"
     until("the upgrade waits among its statements", lambda: database.rows(waiting) == [["1"]], 4)
     docker("kill", "--signal=KILL", name)
@@ -413,7 +427,7 @@ def clean():
 
 
 if __name__ == "__main__":
-    kind, OUT, versions = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3:] or list(IMAGES)
+    kind, versions = sys.argv[1], sys.argv[2:] or list(IMAGES)
     DATABASE = os.environ.get("DATABASE_IMAGE") or DATABASES.get(kind, "")
     OUT.mkdir(parents=True, exist_ok=True)
     clean()

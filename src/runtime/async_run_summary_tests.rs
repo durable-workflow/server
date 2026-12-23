@@ -293,11 +293,37 @@ store_methods! {
             "without the guard the older projection wins, so this qualification would fail");
     }
 
+    /// Retention deletes a run whose summary is being computed. The
+    /// projection ends without an error, and leaves nothing to try again.
+    pub(super) async fn qualify_async_run_summary_of_a_deleted_run(&self) {
+        let store = self.deferring(true);
+        let run = store.seed_unpinned_turn("rsum-deleted").await.run_id;
+        let gate = Arc::new(super::commit_handoff_tests::CommitGate { entered: Default::default(), resume: Default::default() });
+        let inner = store.pool.begin_with(DB::ASYNC_SUMMARY_BEGIN.unwrap()).await.unwrap();
+        let mut tx = Transaction::new(inner, store.history_budget, Default::default(), None, None);
+        tx.summary_gate = Some(gate.clone());
+        let held_run = run.clone();
+        let held = tokio::spawn(async move {
+            let outcome = Store::<DB>::project_outbox_run(&mut tx, &held_run).await;
+            tx.commit().await.unwrap();
+            outcome
+        });
+        tokio::time::timeout(DECISIVE, gate.entered.notified()).await.expect("the run was read");
+        for sql in ["DELETE FROM workflow_instances WHERE current_run_id=$1", "DELETE FROM workflow_runs WHERE id=$1"] {
+            assert_eq!(DB::affected(Self::query(sql).bind(&run).execute(&store.pool).await.unwrap()), 1, "{sql}");
+        }
+        gate.resume.notify_one();
+        assert_eq!(tokio::time::timeout(DECISIVE, held).await.unwrap().unwrap().unwrap(), Projected::Applied);
+        assert_eq!(store.stored_summary(&run).await, None);
+        assert_eq!(store.outbox_rows(&run).await, 0);
+    }
+
     pub(super) async fn qualify_async_run_summary(&self) {
         self.qualify_async_run_summary_equivalence().await;
         self.qualify_async_run_summary_repair().await;
         self.qualify_async_run_summary_projector().await;
         self.qualify_async_run_summary_out_of_order().await;
+        self.qualify_async_run_summary_of_a_deleted_run().await;
     }
 }
 
