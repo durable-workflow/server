@@ -66,6 +66,27 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.25.0 / Server 3.77.1 (native)
+
+Chart 6.25.0 selects [native Server 3.77.1](../../../../docs/releases/3.77.1.md).
+**It needs new SDKs, and only a backup leads back to 3.76.0.** Read the release
+notes before you start. They list the settings to look at, and what changes for
+activities and for `cancel`.
+
+1. **Get the new workers ready** with Go 1.27.0, PHP 3.70.0, Python 2.64.0, Rust
+   6.17.0 or TypeScript 0.7.0, but don't start them yet: they refuse 3.76.0.
+2. **Upgrade the Server from chart 6.24.0:** stop it, make a backup, and start the
+   new version, as in [Native schema upgrades](../README.md#native-schema-upgrades).
+   From an older chart, go to 6.24.0 first.
+3. **Start the new workers right after it.** Until then, open workflows wait.
+
+- **Pods stop within seconds.** They used to wait for the polls of the workers, up to
+  30 seconds. `native.terminationGracePeriodSeconds` is now 30 by default instead of
+  70. If you set it yourself, you can remove it. If you set `image.tag` to 3.76.0,
+  set it to 70.
+- **A `DW_WORKER_POLL_TIMEOUT` in `config.extraEnv`** no longer needs a longer grace
+  period.
+
 ### Chart 6.24.0 / Server 3.76.0 (native)
 
 Chart 6.24.0 selects [native Server 3.76.0](../../../../docs/releases/3.76.0.md).

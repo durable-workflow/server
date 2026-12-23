@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.24.0
+version: 6.25.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.76.0"
+appVersion: "3.77.1"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.com/docs/deployment/
 sources:
@@ -28,16 +28,14 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.76.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.77.1"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
     - kind: changed
-      description: "Selects Server 3.76.0 (native), which upgrades its own database when it starts. Make a backup first: 3.75.x can't read the upgraded database (#2140)."
-    - kind: removed
-      description: "Databases from before Server 3.59.0 are refused unchanged. Upgrade them with chart 6.23.0 first."
-    - kind: fixed
-      description: "MySQL and MariaDB no longer need triggers or an extra command to prepare the database (#2140)."
+      description: "Selects Server 3.77.1 (native), which needs new SDKs: Go 1.27.0, PHP 3.70.0, Python 2.64.0, Rust 6.17.0 or TypeScript 0.7.0. Update the Server first and the workers right after it."
     - kind: changed
-      description: "Values are unchanged. See docs/UPGRADING.md."
+      description: "The first new pod upgrades the database of 3.76.0. Make a backup first: 3.76.0 can't read the upgraded database. An older database is refused unchanged."
+    - kind: changed
+      description: "native.terminationGracePeriodSeconds is 30 by default instead of 70, because a stopping Server ends the polls of waiting workers at once (#2173)."

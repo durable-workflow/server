@@ -112,9 +112,8 @@ class NativeModeTest(unittest.TestCase):
         self.assertEqual(container["livenessProbe"]["tcpSocket"], {"port": "http"})
         self.assertNotIn("httpGet", container["livenessProbe"])
         self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/api/ready")
-        # A worker poll may ask to be held for up to 60 seconds, after a
-        # preStop sleep that lets routing move off the pod first (Server #608).
-        self.assertEqual(pod["terminationGracePeriodSeconds"], 70)
+        # The preStop sleep lets routing move off the pod first (Server #608).
+        self.assertEqual(pod["terminationGracePeriodSeconds"], 30)
         self.assertEqual(container["lifecycle"], {"preStop": {"exec": {"command": ["/bin/sleep", "5"]}}})
         self.assertEqual(pod["securityContext"]["runAsUser"], 1000)
         self.assertEqual(pod["securityContext"]["fsGroup"], 1000)
@@ -187,8 +186,8 @@ class NativeModeTest(unittest.TestCase):
             "auth.authToken is required in native mode": ["--set-string", "auth.authToken="],
             "auth.principalTokens is not supported": ["--set-string", "auth.principalTokens=[]"],
             'config.auth.driver "none" is not supported': ["--set-string", "config.auth.driver=none"],
-            "must exceed native.preStopSleepSeconds (5) plus DW_WORKER_POLL_TIMEOUT": [
-                "--set-string", "config.extraEnv.DW_WORKER_POLL_TIMEOUT=66",
+            "native.terminationGracePeriodSeconds (30) must exceed native.preStopSleepSeconds (30)": [
+                "--set", "native.preStopSleepSeconds=30",
             ],
             "More than one native Server replica": ["--set", "server.replicaCount=2"],
             "native.storage.existingClaim: native keeps external payload objects": [
@@ -211,11 +210,10 @@ class NativeModeTest(unittest.TestCase):
                 self.assertIn(message, result.stderr)
 
         accepted = render(
-            "--set-string", "config.extraEnv.DW_WORKER_POLL_TIMEOUT=70",
-            "--set", "native.terminationGracePeriodSeconds=76",
+            "--set", "native.preStopSleepSeconds=30", "--set", "native.terminationGracePeriodSeconds=31",
         )
         server = named(accepted, "Deployment", "-server")
-        self.assertEqual(server["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 76)
+        self.assertEqual(server["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 31)
         without_sleep = render("--set", "native.preStopSleepSeconds=0")
         container = named(without_sleep, "Deployment", "-server")["spec"]["template"]["spec"]["containers"][0]
         self.assertNotIn("lifecycle", container)
