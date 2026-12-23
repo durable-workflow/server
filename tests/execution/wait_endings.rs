@@ -905,6 +905,43 @@ async fn a_condition_met_before_a_cancellation_request_ends_its_wait() {
     database.remove().await;
 }
 
+/// The run's cancellation is requested while a worker has a task that was
+/// handed out before. The worker answers that it still waits, and gets another
+/// task with the request. Once it was handed the request, it can wait on
+/// inside a shielded scope: no further task comes.
+#[tokio::test]
+async fn a_cancellation_requested_during_a_task_that_waits_on_gets_its_own() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    let waits_on = json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "still waiting"}});
+    for stands in [Alone, Race, AllWithStep] {
+        let label = format!("{stands:?}");
+        let mut case = Case::new(&app, &database, &format!("late-request-{label}"), stands, false, Arrives::Signal).await;
+        let first = case.claim().await.unwrap();
+        case.complete(&first, (0..case.members.len()).map(|index| case.command(index)).collect()).await.unwrap();
+        case.signal().await;
+        let held = case.claim().await.unwrap();
+        assert!(held["cancellation_request"].is_null(), "{label}: {held}");
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+            json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let (status, body) = worker_call(&app, &held, "fail", waits_on.clone()).await;
+        assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{label}: {body}");
+        assert!(body["next_task_id"].is_string(), "{label}: {body}");
+        let task = case.claim().await.unwrap();
+        assert!(task["cancellation_request"].is_object(), "{label}: {task}");
+        let (status, body) = worker_call(&app, &task, "fail", waits_on.clone()).await;
+        assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{label}: {body}");
+        assert_eq!(case.no_task().await, Ok(()), "{label}");
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/terminate", case.workflow), json!({"reason": "seen"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// What Server 3.76.0 leaves after a signal that leaves condition `a` false:
 /// its wait has ended, and the workflow has opened it again at `sequence` with
 /// the time that remained. Returns the ID of the first wait.

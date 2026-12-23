@@ -43,7 +43,9 @@ for the end of a condition.
 
 A worker whose conditions are all false, and which has nothing else to record,
 reports the task as failed with the type `WorkflowTaskWaitingForHistory`. The
-Server then closes the task, and the run waits.
+Server then closes the task, and the run waits. If the run's cancellation was
+requested after the task was handed out, the Server creates one more task, which
+carries the request.
 
 A condition that is true when the workflow reaches it is opened and named in the
 same completion, directly after each other. Its wait gets no timer. It waits for

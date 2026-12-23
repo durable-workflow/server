@@ -4834,10 +4834,10 @@ where
         // Server #1807: a pending run cancellation does not refuse the
         // acknowledgement, as PHP accepts it. A worker whose only open waits
         // are inside a shielded scope cannot deliver the request there. The
-        // acknowledgement below leaves the request undelivered and creates no
-        // task for it (only `resume_undelivered_cancellation`, after a
-        // completion, would), so a shielded member's resolution wakes the
-        // run and the request is delivered at its next wait outside the scope.
+        // acknowledgement below leaves a request that the worker was handed
+        // undelivered and creates no task for it, so a shielded member's
+        // resolution wakes the run and the request is delivered at its next
+        // wait outside the scope.
         if waiting {
             Self::every_update_answered(&mut tx, &run_id, &[]).await?;
         }
@@ -4936,8 +4936,14 @@ where
         // completes a task. A run that started before its worker registered
         // learns here which signals it takes, and gets the next one's task.
         Self::bind_update_contract(&mut tx, &task).await?;
+        let queue = DB::string(&run, "queue")?;
+        // A worker that saw the request and waits is inside a shielded scope.
+        // One that was handed its task before the request gets another task.
+        if Self::cancellation_requested_since_claim(&mut tx, &run, &payload).await? {
+            Self::resume_undelivered_cancellation(&mut tx, &run_id, &task, &queue).await?;
+        }
         // PHP releases the run and schedules its next message together.
-        Self::enqueue_next_message(&mut tx, &run_id, &DB::string(&run, "queue")?, None, true).await?;
+        Self::enqueue_next_message(&mut tx, &run_id, &queue, None, true).await?;
         // A stop receipt that arrived during this claim wakes the scope
         // delivery the claim held.
         Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?;
