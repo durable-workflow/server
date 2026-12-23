@@ -140,10 +140,6 @@ fn pay() -> Value {
         "arguments":envelope(Payload::Array(vec![Payload::String("ada".into())]))}])
 }
 
-fn wait() -> Value {
-    json!([{"type":"open_signal_wait","signal_name":"approve"}])
-}
-
 async fn accept(app: &Router, name: &str, document: &Value) -> Value {
     let (status, dry) = namespaces::scoped(app, "default", "POST", ROUTE, json!({"bundle":document,"dry_run":true})).await;
     assert_eq!((status, &dry["eligibility"]["errors"]), (StatusCode::OK, &json!([])), "{name}: {dry}");

@@ -2726,7 +2726,7 @@ where
             }
         }
         let runtime = text(&body, "runtime")?;
-        let mut registration = super::worker_management::Registration::parse(&body)?;
+        let registration = super::worker_management::Registration::parse(&body)?;
         let supplied_contracts = body
             .get("workflow_command_contracts")
             .map(|contracts| {
