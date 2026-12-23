@@ -57,7 +57,7 @@ pub(super) fn worker_runtimes() -> Value {
 /// (`condition_waits.rs`). An older worker expects the Server to end it after
 /// each signal. `cluster_info` announces the same versions.
 pub(super) const MINIMUM_SDKS: [(&str, &str, &str); 5] = [
-    ("go", "Go", "1.26.0"), ("php", "PHP", "3.70.0"), ("python", "Python", "2.63.0"),
+    ("go", "Go", "1.27.0"), ("php", "PHP", "3.70.0"), ("python", "Python", "2.64.0"),
     ("rust", "Rust", "6.17.0"), ("typescript", "TypeScript", "0.7.0"),
 ];
 
@@ -72,6 +72,13 @@ fn sdk_too_old(sdk_version: Option<&str>) -> Option<Value> {
         "message": format!("{language} SDK {version} can't complete tasks on this Server. Upgrade to {minimum} or later."),
         "sdk_version": sdk_version, "minimum_sdk_version": minimum,
     }))
+}
+
+/// Whether a registration is from the previous release and wouldn't be admitted
+/// now. Its worker is still polling when the Server is upgraded first. It gets
+/// no workflow task, and registering again tells it why.
+pub(super) fn outdated<DB: super::backend::Backend>(registration: &DB::Row) -> Result<bool> {
+    Ok(sdk_too_old(DB::optional_string(registration, "sdk_version")?.as_deref()).is_some())
 }
 
 const MANIFEST_REQUIRED: &[Rule] = &[Required, Array, RequiredArrayKeys(AFFINITY)];
@@ -385,13 +392,13 @@ mod tests {
     #[test]
     fn a_released_sdk_that_expects_the_server_to_end_its_waits_is_too_old() {
         for (version, message) in [
-            ("durable-workflow-go/1.25.3", "Go SDK 1.25.3 can't complete tasks on this Server. Upgrade to 1.26.0 or later."),
+            ("durable-workflow-go/1.26.0", "Go SDK 1.26.0 can't complete tasks on this Server. Upgrade to 1.27.0 or later."),
             ("durable-workflow-php/3.69.1", "PHP SDK 3.69.1 can't complete tasks on this Server. Upgrade to 3.70.0 or later."),
             ("durable-workflow-typescript/0.6.2", "TypeScript SDK 0.6.2 can't complete tasks on this Server. Upgrade to 0.7.0 or later."),
         ] {
             assert_eq!(sdk_too_old(Some(version)).unwrap()["message"], message);
         }
-        for version in [None, Some(""), Some("durable-workflow-php/3.70.0"), Some("durable-workflow-python/2.63.0rc1"),
+        for version in [None, Some(""), Some("durable-workflow-php/3.70.0"), Some("durable-workflow-python/2.64.0rc1"),
             Some("durable-workflow-rust/6.18.0"), Some("durable-workflow-php/source-development"), Some("durable-workflow-python/unknown"),
             Some("durable-workflow-php"), Some("2.0.0"), Some("my-worker/1.0.0")] {
             assert!(sdk_too_old(version).is_none(), "{version:?}");

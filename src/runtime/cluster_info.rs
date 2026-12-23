@@ -136,9 +136,9 @@ pub(super) fn discovery() -> Value {
 /// enforces (`worker_admission::MINIMUM_SDKS`).
 /// Programs without a worker may use older versions.
 const CLIENT_RANGES: [(&str, &str, &str); 6] = [
-    ("go", "sdk-go", ">=1.26.0,<2.0.0"),
+    ("go", "sdk-go", ">=1.27.0,<2.0.0"),
     ("php", "sdk-php", ">=3.70.0,<4.0.0"),
-    ("python", "sdk-python", ">=2.63.0,<3.0.0"),
+    ("python", "sdk-python", ">=2.64.0,<3.0.0"),
     ("rust", "sdk-rust", ">=6.17.0,<7.0.0"),
     ("typescript", "sdk-typescript", ">=0.7.0,<1.0.0"),
     ("cli", "cli", ">=2.0.0,<3.0.0"),
@@ -263,7 +263,7 @@ mod tests {
         }
         assert_eq!(ranges.as_object().unwrap().len(), 6);
         assert_eq!(compatibility["clients"].as_object().unwrap().len(), 6);
-        assert_eq!(ranges, json!({"go": ">=1.26.0,<2.0.0", "php": ">=3.70.0,<4.0.0", "python": ">=2.63.0,<3.0.0",
+        assert_eq!(ranges, json!({"go": ">=1.27.0,<2.0.0", "php": ">=3.70.0,<4.0.0", "python": ">=2.64.0,<3.0.0",
             "rust": ">=6.17.0,<7.0.0", "typescript": ">=0.7.0,<1.0.0", "cli": ">=2.0.0,<3.0.0"}));
     }
 

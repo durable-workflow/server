@@ -4359,6 +4359,9 @@ where
             .map(Arc::new)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "worker_not_registered"))?,
         };
+        if kind == "workflow" && super::worker_admission::outdated::<DB>(&worker)? {
+            return Err(refuse(StatusCode::CONFLICT, super::worker_refusals::NOT_REGISTERED));
+        }
         if DB::string(&worker, "task_queue")? != queue {
             return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
         }

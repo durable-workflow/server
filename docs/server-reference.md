@@ -1904,10 +1904,16 @@ heartbeat and close carry it too; a session request without it is refused with
 workflow task with the token the activity request carried. An administrator
 can still remove any worker with `DELETE /api/workers/{workerId}`, which needs
 no worker's token.
-This proof applies to every worker by default. Workers need the PHP SDK 3.49.0,
-the Python SDK 2.42.0 or the Rust SDK 5.11.1, or later. An older one is refused when it
-registers, with `409 worker_sdk_too_old` and the version it needs. Programs that only
+This proof applies to every worker by default.
+
+Workers need the Go SDK 1.27.0, the PHP SDK 3.70.0, the Python SDK 2.64.0, the
+Rust SDK 6.17.0 or the TypeScript SDK 0.7.0, or later. An older one is refused
+when it registers, with `409 worker_sdk_too_old` and the version it needs. One
+that registered before the Server was updated gets no more workflow tasks: its
+poll answers `409 worker_not_registered`, and a workflow task that it still
+holds goes to another worker. It can finish its activities. Programs that only
 start workflows or ask about them can use older versions.
+
 `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
 compatibility opt-down that requires the token only from declaring workers;
 non-declaring workers retain the cross-worker authorization exposure while it
