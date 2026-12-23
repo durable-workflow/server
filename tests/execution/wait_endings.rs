@@ -1198,15 +1198,19 @@ async fn an_activity_and_a_child_hold_the_cancellation_of_their_group_until_both
 
             let mut at = json!({"sequence": case.base, "call_kind": "parallel", "sequence_span": 2});
             for ended in 0..3 {
-                let (task, body) = deliver(&mut case, &mut at).await;
-                assert_eq!(body["delivered"], ended == 2, "{} after {ended}: {body}", case.workflow);
-                if ended == 2 {
-                    let body = case.complete(&task, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
-                    assert_eq!(body["run_status"], "cancelled", "{body}");
-                    break;
-                }
-                if scoped {
-                    case.complete(&task, Vec::new()).await.unwrap();
+                // An activity in a scope wakes the workflow only when nothing
+                // else holds the scope: the child does, so no task comes yet.
+                if !(ended == 1 && scoped && !child_first) {
+                    let (task, body) = deliver(&mut case, &mut at).await;
+                    assert_eq!(body["delivered"], ended == 2, "{} after {ended}: {body}", case.workflow);
+                    if ended == 2 {
+                        let body = case.complete(&task, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
+                        assert_eq!(body["run_status"], "cancelled", "{body}");
+                        break;
+                    }
+                    if scoped {
+                        case.complete(&task, Vec::new()).await.unwrap();
+                    }
                 }
                 assert_eq!(case.no_task().await, Ok(()), "{} after {ended}", case.workflow);
                 if child_first == (ended == 0) {
