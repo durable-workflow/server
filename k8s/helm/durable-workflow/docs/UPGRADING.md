@@ -66,6 +66,24 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.24.0 / Server 3.76.0 (native)
+
+Chart 6.24.0 selects [native Server 3.76.0](../../../../docs/releases/3.76.0.md).
+The chart's values are unchanged, but **the database schema changes, and only a
+backup leads back to 3.75.x**.
+
+1. **From chart 6.23.0 or another one with Server 3.59.0 or later:** stop the
+   Server, make a backup, and run `schema-upgrade` once, as in
+   [Native schema upgrades](../README.md#native-schema-upgrades).
+2. **From an older chart:** do the same with chart 6.23.0 first, and then with
+   6.24.0. If you skip that, the hook fails without changing anything, and its log
+   says `native_schema_too_old` with the image to use.
+
+- **MySQL and MariaDB:** the triggers and their `schema-checkpoint-ddl` command are
+  gone. The Server's own database user is enough for the upgrade.
+- Read the release notes for what else changes, first of all for very old workers,
+  which are now refused.
+
 ### Chart 6.23.0 / Server 3.75.1 (native)
 
 Chart 6.23.0 selects [native Server 3.75.1](../../../../docs/releases/3.75.1.md).
@@ -901,7 +919,7 @@ To return to the earlier Server after the schema changes, restore its
 pre-upgrade database backup before starting it.
 
 For a new native install using a binlogged MySQL or MariaDB instance, follow
-the [database preparation procedure](../README.md#mysql-or-mariadb-with-binary-logging).
+the [database preparation procedure](https://github.com/durable-workflow/server/blob/3.75.1/k8s/helm/durable-workflow/README.md#mysql-or-mariadb-with-binary-logging).
 
 ### Chart 5.3.0 / Server 3.17.1 (native)
 
