@@ -572,7 +572,7 @@ mod tests {
             "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":[CAPABILITY],
             "capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
                 "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},
-                "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"}}}), Some("1.20"));
+                "sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"}}}));
         let token = register().await.unwrap()["registration_token"].as_str().unwrap().to_owned();
         let codec = ValueCodec::new().unwrap();
         let answer = json!({"task": {"arguments": binary(&codec, &Payload::Long(1))}});

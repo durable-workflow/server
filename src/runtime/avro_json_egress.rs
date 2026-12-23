@@ -591,9 +591,7 @@ mod tests {
                     "supported_workflow_types":["echo"],"supported_activity_types":["echo"],
                     "capabilities":capabilities,
                 }),
-                &QueryTaskConfig::default(),
-                Some("1.20"),
-            )
+                &QueryTaskConfig::default())
             .await
             .unwrap();
         registration["registration_token"]

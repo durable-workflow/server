@@ -51,7 +51,7 @@ store_methods! {
         let capabilities = if enabled { json!([CAPABILITY]) } else { json!([]) };
         self.register(json!({"worker_id":worker,"task_queue":queue,"runtime":"rust",
             "supported_workflow_types":["delivery"],"supported_activity_types":["delivery"],
-            "capabilities":capabilities}), &QueryTaskConfig::default(), Some("1.20")).await.unwrap()
+            "capabilities":capabilities}), &QueryTaskConfig::default()).await.unwrap()
     }
 
     async fn delivery_test_workflow(&self, name: &str, task: &Value, command: Value) {

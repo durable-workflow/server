@@ -381,7 +381,7 @@ mod tests {
         off.register(json!({"worker_id":"strict","task_queue":"strict","runtime":"php",
             "supported_workflow_types":["echo"],"supported_activity_types":[],
             "capabilities":[super::super::avro_json_strict::CAPABILITY, egress::CAPABILITY]}),
-            &super::super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::super::QueryTaskConfig::default()).await.unwrap();
         let input = json!({"codec":"avro","blob":ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap()});
         off.start(json!({"workflow_id":"strict-run","workflow_type":"echo","task_queue":"strict","input":input}),
             Default::default(), None, None).await.unwrap();

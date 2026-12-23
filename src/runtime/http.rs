@@ -2219,7 +2219,7 @@ async fn register(
     let protocol = request_protocol(&headers)?;
     let mut body = super::worker_admission::normalize_registration(&raw, protocol.trim())
         .map_err(worker_refusal)?;
-    let turns = runtime.workflow_turn_negotiation() && protocol.trim() == super::WORKER_PROTOCOL_VERSION
+    let turns = runtime.workflow_turn_negotiation()
         && super::workflow_turns::supported(&raw["capability_manifest"]);
     let child_inputs = turns && super::workflow_turns::child_inputs_supported(&raw["capability_manifest"]);
     let group_inputs = turns && super::workflow_turns::group_inputs_supported(&raw["capability_manifest"]);
@@ -2277,7 +2277,7 @@ async fn register(
         return Err(worker_refusal(refusal));
     }
     let confirmation = super::avro_json_strict::confirmation(runtime.strict_phases(), &body);
-    let registered = runtime.register(body, Some(protocol)).await.map_err(worker_refusal)?;
+    let registered = runtime.register(body).await.map_err(worker_refusal)?;
     let mut response = worker_envelope(registered, capabilities());
     if strict {
         response["avro_json_strict"] = confirmation;
@@ -2658,10 +2658,9 @@ async fn show_worker_session(Extension(runtime): Extension<Runtime>, Path(sessio
 
 async fn worker_heartbeat(
     Extension(runtime): Extension<Runtime>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
-    runtime.worker_heartbeat(body, Some(request_protocol(&headers)?)).await.map(Json)
+    runtime.worker_heartbeat(body).await.map(Json)
 }
 fn metrics_config(runtime: &Runtime) -> super::operator_metrics::MetricsConfig {
     super::operator_metrics::MetricsConfig {

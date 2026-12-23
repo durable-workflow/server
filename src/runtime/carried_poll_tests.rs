@@ -46,7 +46,7 @@ store_methods! {
         for worker in ["owner", "other"] {
             self.register(json!({"worker_id":worker,"task_queue":"carried","runtime":"php",
                 "supported_workflow_types":["carried"],"supported_activity_types":["carried"]}),
-                &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+                &super::QueryTaskConfig::default()).await.unwrap();
         }
     }
 

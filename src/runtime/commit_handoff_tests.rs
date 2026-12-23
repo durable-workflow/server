@@ -276,7 +276,7 @@ store_methods! {
         let input = json!({"codec":"avro","blob":ValueCodec::new().unwrap().encode(&Payload::Array(vec![])).unwrap()});
         self.register(json!({"worker_id":"authored-once-worker","task_queue":"authored-once","runtime":"php",
             "supported_workflow_types":["probe"],"supported_activity_types":[]}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let started = self.start(json!({"workflow_id":"authored-once","workflow_type":"probe","task_queue":"authored-once","input":input}),
             Default::default(), None, None).await.unwrap();
         let claimed = self.poll(json!({"worker_id":"authored-once-worker","task_queue":"authored-once","timeout_seconds":0}),

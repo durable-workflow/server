@@ -94,7 +94,7 @@ impl Stall {
     }
 
     async fn register(&self, worker: &str) -> Result<Value> {
-        self.store.register(registration(worker), &QueryTaskConfig::default(), Some("1.20")).await
+        self.store.register(registration(worker), &QueryTaskConfig::default()).await
     }
 
     async fn enqueue_activity(&self, queue: &str) {
@@ -343,7 +343,7 @@ async fn qualification_query_readiness_leaves_registration_a_connection_during_a
         stall.store.register(json!({"worker_id":"stall-query","task_queue":"stall-query","runtime":"php",
             "supported_workflow_types":["stall"],"supported_activity_types":[],"capabilities":["query_tasks"],
             "workflow_command_contracts":{"stall":{"queries":["stall"],"query_contracts":[{"name":"stall","parameters":[]}]}}}),
-            &config, Some("1.20")).await.unwrap();
+            &config).await.unwrap();
         let pause = pause_workflow_poll("stall-query", PollPoint::QueryReadiness);
         let store = stall.store.clone();
         let body = json!({"worker_id":"stall-query","task_queue":"stall-query","timeout_seconds":8});

@@ -41,7 +41,7 @@ store_methods! {
             "capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.18"},
                 "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":entry,
                 "sticky_history_suffix":{"supported":true,"minimum_protocol_version":"1.18","version":1}}}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         let task = self.poll(json!({"worker_id":workflow,"task_queue":workflow,"timeout_seconds":0}), "workflow", "1.20")
             .await.unwrap()["task"].clone();
         assert_eq!(task["workflow_id"], workflow);

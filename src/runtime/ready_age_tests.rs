@@ -38,7 +38,7 @@ store_methods! {
     async fn ready_age_registration(&self) {
         self.register(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","runtime":"php",
             "supported_workflow_types":["ready-age-workflow"],"supported_activity_types":["ready-age-activity"]}),
-            &super::QueryTaskConfig::default(), None).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
     }
 
     async fn ready_age_retire(&self, task: &str) {

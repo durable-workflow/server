@@ -122,7 +122,7 @@ store_methods! {
         assert_eq!(self.poll_work_family_count(true).await, 12);
         assert_eq!(self.poll_work_count("SELECT COUNT(*) FROM dw_poll_receipts").await, 13);
         self.register(json!({"worker_id":"bounds-worker","task_queue":"bounds","runtime":"php",
-            "supported_workflow_types":["bounds"],"supported_activity_types":["bounds"]}), &super::QueryTaskConfig::default(), None).await.unwrap();
+            "supported_workflow_types":["bounds"],"supported_activity_types":["bounds"]}), &super::QueryTaskConfig::default()).await.unwrap();
         let body = json!({"worker_id":"bounds-worker","task_queue":"bounds","poll_request_id":"receipt-019","timeout_seconds":0});
         let mut tx = self.begin().await.unwrap();
         assert!(self.claim_in(&mut tx, &body, "activity", "1.20", None, None).await.unwrap().is_none());

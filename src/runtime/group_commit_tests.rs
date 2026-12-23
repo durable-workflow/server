@@ -97,7 +97,7 @@ store_methods! {
         self.register(json!({"worker_id":name, "task_queue":name, "runtime":"php",
             "supported_workflow_types":["grouped"], "supported_activity_types":["activity"], "capabilities":["local_activities"],
             "capability_manifest":{"local_activities":{"supported":true}}}),
-            &super::QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &super::QueryTaskConfig::default()).await.unwrap();
         self.start(json!({"workflow_id":name, "workflow_type":"grouped", "task_queue":name, "input":empty}),
             BTreeMap::new(), None, None).await.unwrap();
         let task = self.poll(json!({"worker_id":name,"task_queue":name,"timeout_seconds":0}), "workflow", "1.20")

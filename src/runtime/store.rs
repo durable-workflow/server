@@ -2709,7 +2709,6 @@ where
         &self,
         body: Value,
         config: &super::QueryTaskConfig,
-        protocol: Option<&str>,
     ) -> Result<Value> {
         let worker_id = text(&body, "worker_id")?;
         let queue = text(&body, "task_queue")?;
@@ -2728,7 +2727,6 @@ where
         }
         let runtime = text(&body, "runtime")?;
         let mut registration = super::worker_management::Registration::parse(&body)?;
-        registration.record_protocol(protocol);
         let supplied_contracts = body
             .get("workflow_command_contracts")
             .map(|contracts| {

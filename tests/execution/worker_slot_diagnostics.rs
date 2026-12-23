@@ -51,7 +51,7 @@ async fn a_busy_workflow_uses_fresh_slots_from_workers_that_can_take_its_definit
     assert_eq!(busy(&app,"waiting-workflow-slots").await[0]["eligible_worker_count"], 2);
     let (_, worker) = request(&app,"GET","/api/workers/missing",Value::Null).await;
     assert_eq!(worker["task_slots"]["workflow_available"], 0);
-    assert_eq!(worker["process_metrics"], json!({"_worker_protocol_version":"1.20"}));
+    assert_eq!(worker["process_metrics"], json!({}));
     heartbeat(&app,"missing",json!({"workflow_available":null})).await;
     let rounded = (chrono::Utc::now() + chrono::Duration::seconds(2)).format("%Y-%m-%d %H:%M:%S");
     database.execute(sqlx::AssertSqlSafe(format!(

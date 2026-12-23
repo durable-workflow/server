@@ -60,7 +60,7 @@ store_methods! {
         self.register(json!({"worker_id":"count-worker","task_queue":"counted","runtime":"php",
             "supported_workflow_types":["counted"],"supported_activity_types":[],"capabilities":["query_tasks"],
             "workflow_command_contracts":{"counted":{"queries":["counted"],"query_contracts":[{"name":"counted","parameters":[]}]}}}),
-            &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &QueryTaskConfig::default()).await.unwrap();
     }
 
     fn count_reset(&self) { self.test_transitions.store(0, Ordering::Relaxed); }
@@ -192,7 +192,7 @@ store_methods! {
     pub(super) async fn qualify_same_run_fence(&self) {
         self.register(json!({"worker_id":"fence-worker","task_queue":"fenced","runtime":"php",
             "supported_workflow_types":["counted"],"supported_activity_types":[]}),
-            &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &QueryTaskConfig::default()).await.unwrap();
         let started = self.start(json!({"workflow_id":"same-run-fence","workflow_type":"counted","task_queue":"fenced","input":input()}),
             BTreeMap::new(), None, None).await.unwrap();
         let run_id = started["run_id"].as_str().unwrap();
@@ -350,7 +350,7 @@ store_methods! {
     pub(super) async fn qualify_fenced_registration_reuse(&self) {
         let registration = json!({"worker_id":"fence-reuse","task_queue":"fence-reuse","runtime":"php",
             "supported_workflow_types":["fence-reuse"],"supported_activity_types":["fence-reuse"]});
-        self.register(registration.clone(),&QueryTaskConfig::default(),Some("1.20")).await.unwrap();
+        self.register(registration.clone(),&QueryTaskConfig::default()).await.unwrap();
         let super::worker_poll_fence::PollAdmission::Fenced(fence) = self.admit_worker_poll("fence-reuse","fence-reuse").await.unwrap()
             else { panic!("fresh registration must admit its original poll"); };
         let mut tx = self.begin().await.unwrap();
@@ -363,7 +363,7 @@ store_methods! {
         tx.rollback().await.unwrap();
         // No process or clock change is needed: native re-registration rotates
         // the authority token even inside the same stored second.
-        self.register(registration,&QueryTaskConfig::default(),Some("1.20")).await.unwrap();
+        self.register(registration,&QueryTaskConfig::default()).await.unwrap();
         let mut tx = self.begin().await.unwrap();
         assert!(self.fenced_claim_registration(&mut tx,&fence,"fence-reuse").await.unwrap().is_none());
         tx.rollback().await.unwrap();
@@ -392,7 +392,7 @@ store_methods! {
         use super::poll_sweeps::Kind;
         self.register(json!({"worker_id":"reads-worker","task_queue":"reads","runtime":"php",
             "supported_workflow_types":["reads"],"supported_activity_types":["reads"]}),
-            &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &QueryTaskConfig::default()).await.unwrap();
         // An empty workflow poll with a request ID, and an empty activity poll
         // that takes the first-readiness probe.
         for (kind, body) in [

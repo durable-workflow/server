@@ -31,7 +31,7 @@ store_methods! {
         self.register(json!({"worker_id":WORKER,"task_queue":QUEUE,"runtime":"php",
             "supported_workflow_types":["probe"],"supported_activity_types":[],"capabilities":["query_tasks"],
             "workflow_command_contracts":{"probe":{"queries":["probe"],"query_contracts":[{"name":"probe","parameters":[]}]}}}),
-            &QueryTaskConfig::default(), Some("1.20")).await.unwrap();
+            &QueryTaskConfig::default()).await.unwrap();
         self.start(json!({"workflow_id":WORKFLOW,"workflow_type":"probe","task_queue":QUEUE,"input":input()}),
             BTreeMap::new(), None, None).await.unwrap();
         let task = self.poll(json!({"worker_id":WORKER,"task_queue":QUEUE,"timeout_seconds":0}), "workflow", "1.20").await.unwrap();
