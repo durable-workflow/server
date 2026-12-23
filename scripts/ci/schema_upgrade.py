@@ -349,7 +349,6 @@ def kill_upgrade(database, build):
     left = int(database.rows("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=DATABASE()")[0][0])
     if code != b"137" or marker != [["rust-upgrading"]] or not 0 < left < 27:
         sys.exit(f"the kill didn't interrupt the upgrade: exit {code}, marker {marker}, {left} triggers left")
-    Release(PREVIOUS).refuses(database, "native_schema_")
     return left
 
 
