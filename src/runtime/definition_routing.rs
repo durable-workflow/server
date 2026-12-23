@@ -26,15 +26,6 @@ fn trimmed(value: Option<&str>) -> Option<String> {
     value.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
 }
 
-/// The definition fingerprint a worker must advertise to serve this run: the
-/// one its worker cohort recorded. Workflow records the fingerprint of the
-/// embedded application's class, without a source. No SDK worker advertises
-/// that one, so an imported run is not pinned to it (Server #2037).
-pub(super) fn worker_fingerprint(started: &Value) -> Option<&str> {
-    started["workflow_definition_fingerprint"].as_str().map(str::trim)
-        .filter(|recorded| !recorded.is_empty() && started["workflow_definition_fingerprint_source"] == "worker")
-}
-
 fn has_capability(capabilities: &Value, capability: &str) -> bool {
     capabilities.as_array().is_some_and(|items| items.iter().any(|item| item == capability))
 }
