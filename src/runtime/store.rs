@@ -417,6 +417,9 @@ pub(super) struct Store<DB: Backend> {
     pub(super) workflow_task_lost_lease_attention_threshold: i64,
     /// How long a claimed activity task stays leased (DW_ACTIVITY_TASK_TIMEOUT).
     pub(super) activity_task_lease_seconds: i64,
+    /// How many attempts an activity gets when its policy names no number
+    /// (DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS); none means no limit.
+    pub(super) activity_default_attempts: Option<i64>,
     /// How long a completion wait for an update lasts by default.
     pub(super) update_wait_seconds: i64,
     pub(super) search_attribute_limit: i64,
@@ -801,6 +804,7 @@ where
                 .filter(|threshold| *threshold > 0)
                 .unwrap_or(super::task_attention::DEFAULT_THRESHOLD),
             activity_task_lease_seconds: 300,
+            activity_default_attempts: None,
             update_wait_seconds: 10,
             search_attribute_limit: 100,
             worker_stale_after_seconds: 30,
@@ -861,6 +865,7 @@ where
             workflow_task_lease_seconds: self.workflow_task_lease_seconds,
             workflow_task_lost_lease_attention_threshold: self.workflow_task_lost_lease_attention_threshold,
             activity_task_lease_seconds: self.activity_task_lease_seconds,
+            activity_default_attempts: self.activity_default_attempts,
             update_wait_seconds: self.update_wait_seconds,
             search_attribute_limit: self.search_attribute_limit,
             worker_stale_after_seconds: self.worker_stale_after_seconds,
@@ -901,6 +906,12 @@ where
     pub(super) fn with_strict_workflow(&self, config: Option<super::avro_json_strict_workflow::Config>) -> Self {
         let mut store = self.in_namespace(&self.namespace);
         store.strict_workflow = config;
+        store
+    }
+
+    pub(super) fn with_activity_default_attempts(&self, attempts: Option<i64>) -> Self {
+        let mut store = self.in_namespace(&self.namespace);
+        store.activity_default_attempts = attempts;
         store
     }
 
@@ -5255,6 +5266,7 @@ where
         let run_id = DB::string(task, "workflow_run_id")?;
         let activity_id = DB::string(activity, "id")?;
         let policy = DB::optional_document_row(activity, "retry_policy")?.unwrap_or(Value::Null);
+        Self::drop_old_attempt(tx, activity, attempt).await?;
         Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=$1 WHERE activity_execution_id=$2 AND status='running'")
             .bind(DB::bind_time(started_at)).bind(&activity_id).execute(&mut **tx).await?;
         Self::query("INSERT INTO activity_attempts(id,activity_execution_id,workflow_run_id,workflow_task_id,attempt_number,status,lease_owner,lease_expires_at,started_at) VALUES ($1,$2,$3,$4,$5,'running',$6,$7,$8)")
@@ -6889,7 +6901,8 @@ where
                 }
                 None => envelope(command, "arguments")?,
             };
-            let policy = super::activity_failures::retry_policy(command)?;
+            let scheduled = super::activity_attempts::scheduled_policy(command, self.activity_default_attempts)?;
+            let policy = scheduled.policy.clone();
             let scheduled_at = now();
             let schedule_deadline = super::activity_deadlines::deadline(
                 policy.as_ref().unwrap_or(&Value::Null),
@@ -6905,6 +6918,7 @@ where
             // worker session; its snapshot and the scope's members read it
             // from there.
             let mut activity_options = activity_options;
+            scheduled.open_record(&mut activity_options);
             self.capture_activity_timeout_fallback(tx, policy.as_ref().unwrap_or(&Value::Null), &mut activity_options).await?;
             if let Some(policy) = command.get("cancellation_policy").filter(|policy| !policy.is_null()) {
                 activity_options.get_or_insert_with(|| json!({}))["cancellation_policy"] = policy.clone();
@@ -8174,6 +8188,12 @@ where
         run_id: &str,
         activity_id: &str,
     ) -> Result<(Value, Value)> {
+        let options = Self::query("SELECT activity_options FROM activity_executions WHERE id=$1")
+            .bind(activity_id).fetch_optional(&mut **tx).await?
+            .map(|row| DB::optional_document_row(&row, "activity_options")).transpose()?.flatten();
+        if let Some(late) = super::activity_attempts::late_heartbeat(options.as_ref()) {
+            return Ok(late);
+        }
         let event = Self::query(DB::ACTIVITY_HEARTBEAT_CHECKPOINT_SQL)
             .bind(run_id)
             .bind(activity_id)
@@ -8380,18 +8400,21 @@ where
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         event_type: &str,
-        payload: Value,
+        mut payload: Value,
         task_id: Option<&str>,
         command_id: Option<&str>,
         recorded_at: Option<DateTime<Utc>>,
         command_snapshot: bool,
     ) -> Result<String> {
+        if Self::record_activity_step(tx, run_id, event_type, &mut payload, task_id, recorded_at.unwrap_or_else(now)).await? {
+            return Ok(id());
+        }
         let sequence = Self::allocate_history_sequence(tx, run_id).await?;
         Self::record_allocated(tx, run_id, sequence, event_type, payload, task_id, command_id, recorded_at, command_snapshot).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn record_allocated(
+    pub(super) async fn record_allocated(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         sequence: i64,
@@ -8663,6 +8686,16 @@ where
         }
         if payload["activity"]["arguments"].is_null() {
             payload["activity"].as_object_mut().unwrap().remove("arguments");
+        }
+        // History names what the code named; the policy in force stands
+        // beside it (Server #2106).
+        let (named, in_force) = super::activity_attempts::recorded_policy(
+            DB::optional_document_row(activity, "retry_policy")?,
+            DB::optional_document_row(activity, "activity_options")?.as_ref(),
+        );
+        payload["activity"]["retry_policy"] = named;
+        if let Some(in_force) = in_force {
+            payload["activity"][super::activity_attempts::IN_FORCE] = in_force;
         }
         if payload["activity"]["retry_policy"].is_null() {
             // A legacy absent snapshot stays absent in its durable history.
@@ -9450,6 +9483,8 @@ fn capabilities_template() -> Value {
     value[super::worker_admission::PARALLEL_GROUP_POLICIES] = json!({
         "supported": true, "version": 1, "policies": super::all_groups::ADMITTED_POLICIES,
     });
+    // Server #2106: a policy may leave out the number of attempts.
+    value[super::activity_attempts::CAPABILITY] = json!(true);
     // Deadline-triggered timeout cleanup, version 1 (Server #1201).
     if let Some(advertised) = super::timeout_cleanup::advertisement() {
         value[super::timeout_cleanup::CAPABILITY] = advertised;

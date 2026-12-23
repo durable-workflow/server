@@ -554,8 +554,8 @@ coming back after an outage, or is still running beside the new one. So:
   isn't delivered again meanwhile.
 - If that lease ends without a result, because the process did die, the
   activity's `retry_policy` decides, as for any expired lease: the next
-  attempt is scheduled after its backoff, or the activity fails. Without a
-  retry policy an activity has one attempt, so it fails.
+  attempt is scheduled after its backoff, or the activity fails because that
+  was its last attempt. See [Activity attempts](#activity-attempts).
 
 The wait is the activity lease, 300 seconds unless `DW_ACTIVITY_TASK_TIMEOUT`
 says otherwise, counted from the last heartbeat or renewal. A
@@ -770,6 +770,39 @@ schedule-to-start budgets cannot exceed schedule-to-close or start-to-close
 where those outer budgets are present. `start_child_workflow` accepts child
 workflow `retry_policy`, `execution_timeout_seconds`, and
 `run_timeout_seconds`; the run timeout cannot exceed the execution timeout.
+<a id="activity-attempts"></a>
+
+**Activity attempts.** An activity without a `retry_policy` is tried until it
+succeeds. After a failed attempt it waits 1 second, then 2, 4, 8, 16, 32 and 64,
+and from the eighth attempt on 100 seconds. This is also what happens when its
+worker is lost or an attempt runs into its `start_to_close_timeout` or
+`heartbeat_timeout`. It ends with:
+
+- a failure that the worker reports as `non_retryable`, or whose type is in the
+  policy's `non_retryable_error_types`;
+- `max_attempts` in the policy. `1` means a single attempt;
+- `schedule_to_close_timeout`, the limit for all attempts and waits together;
+- `schedule_to_start_timeout`, if no worker takes the activity in time;
+- a cancellation.
+
+A policy may name only a part. Without `max_attempts` there is no limit, and
+without `backoff_seconds` the waits above apply. A policy with `max_attempts`
+and no `backoff_seconds` tries again at once. `DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS`
+gives the whole Server another default. The Server applies the default when it
+schedules the activity: `retry_policy` in `ActivityScheduled` holds what the code
+named, and `effective_retry_policy` beside it what applies. `max_attempts: null`
+means no limit. A local activity runs inside the workflow task and has one
+attempt unless its policy says otherwise.
+
+History holds the first ten attempts of an activity one by one, and the last.
+The event that ends the activity gives the number of attempts in
+`activity.attempt_count` and the last error in `last_failure`; the last
+`ActivityStarted` names the attempts in between in `attempts_not_recorded`. While
+the activity is open, `last_failure` in the run's activities, and in
+`retrying_activities` of the run itself, has the latest error and
+`next_attempt_at`. When a worker is lost and the activity will be tried again,
+the Server logs `activity_worker_lost` with the attempt and that time.
+
 `non_retryable` is only a failure outcome flag on `fail_workflow` and
 `fail_update`. HTTP transport retry policy is configured by clients outside the
 workflow-task command payload.
@@ -1606,8 +1639,8 @@ the server generates one when it is omitted. `task_queue` defaults to
 `non_retryable_error_types`) and the timeouts
 `start_to_close_timeout_seconds`, `schedule_to_start_timeout_seconds`,
 `schedule_to_close_timeout_seconds` and `heartbeat_timeout_seconds` have
-their in-workflow meaning. Without a retry policy an activity makes one
-attempt.
+their in-workflow meaning. Without a retry policy an activity is
+[tried until it succeeds](#activity-attempts).
 
 A new run answers `201` with `activity_id`, `activity_execution_id`, the host
 `workflow_id` and `workflow_run_id`, `status: "running"`, the deadlines,
@@ -3808,6 +3841,7 @@ replace every Server process that uses it.
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |
 | `DW_QUERY_TASK_TTL_SECONDS` | `180` | Retention floor for query-task result rows. Effective retention is `max(60, DW_QUERY_TASK_TTL_SECONDS, DW_QUERY_TASK_TIMEOUT + max(1, DW_QUERY_TASK_LEASE_TIMEOUT) + 60)` seconds. Retention does not extend query execution authority. |
 | `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). |
+| `DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS` | (unset) | How many attempts an activity gets when its retry policy names no `max_attempts`. Unset, there is no limit. `1` is the default of Server 3.76 and earlier. Applies to activities scheduled from then on. See [Activity attempts](#activity-attempts). |
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, an integer from 1 to 86400 seconds; any other value refuses startup. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |

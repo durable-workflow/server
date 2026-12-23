@@ -83,7 +83,7 @@ async fn a_redriven_run_carries_its_correlated_replay_anchor() {
 
     // A redrive whose link no longer agrees proves no anchor; the fresh start
     // never stands in for it.
-    finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
+    finish_task(&app, &task, json!([{"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"b","arguments":envelope(Payload::Array(vec![]))}])).await;
     complete_activity(&app, &poll(&app, "worker", "activity").await).await;
     database.execute("UPDATE workflow_links SET sequence=99 WHERE link_type='redrive'").await;
     let unproved = poll(&app, "worker", "workflow").await;

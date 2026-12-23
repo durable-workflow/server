@@ -23,7 +23,7 @@ fn text(value: &str) -> Value {
 }
 
 fn activity(kind: &str) -> Value {
-    json!({"type":"schedule_activity","activity_type":kind,"arguments":envelope(Payload::Array(vec![]))})
+    json!({"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":kind,"arguments":envelope(Payload::Array(vec![]))})
 }
 
 fn member(base: i64, index: i64, kind: &str) -> Value {

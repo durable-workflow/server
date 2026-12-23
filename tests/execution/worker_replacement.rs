@@ -180,7 +180,7 @@ async fn an_attempt_started_before_registering_again_is_reported_with_either_tok
                 let database = TestDatabase::new().await;
                 let app = router(database.open().await.unwrap());
                 let old = Process::register(&app, "worker", admits, json!([])).await;
-                let (started, task) = old.begin(&case, Value::Null).await;
+                let (started, task) = old.begin(&case, retries(1)).await;
                 let before = history(&app, &started).await;
 
                 let new = Process::register(&app, "worker", admits, json!([])).await;
@@ -218,7 +218,7 @@ async fn either_token_renews_the_lease() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let old = Process::start(&app).await;
-    let (_, task) = old.begin("renewed", Value::Null).await;
+    let (_, task) = old.begin("renewed", retries(1)).await;
     let mut lease = String::new();
     let mut processes = vec![old.clone()];
     for _ in 0..3 {
@@ -245,7 +245,7 @@ async fn either_token_renews_the_lease() {
 // neither token reports the attempt any more.
 #[tokio::test]
 async fn a_lease_that_ends_after_a_restart_follows_the_retry_policy() {
-    for (workflow, policy, allowed) in [("no-policy", Value::Null, 1), ("one-attempt", retries(1), 1), ("two-attempts", retries(2), 2)] {
+    for (workflow, policy, allowed) in [("one-attempt", retries(1), 1), ("two-attempts", retries(2), 2)] {
         let database = TestDatabase::new().await;
         let app = router(database.open().await.unwrap());
         let mut processes = vec![Process::start(&app).await];
@@ -321,7 +321,7 @@ async fn registering_in_a_loop_leaves_one_running_attempt() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let old = Process::start(&app).await;
-    let (started, task) = old.begin("loop", Value::Null).await;
+    let (started, task) = old.begin("loop", retries(1)).await;
     let mut counts = Vec::new();
     for registrations in [1, 40] {
         for _ in 0..registrations {
@@ -346,14 +346,14 @@ async fn registering_in_a_loop_leaves_one_running_attempt() {
 // take or finish anything the new process runs.
 #[tokio::test]
 async fn an_overlapping_deploy_lets_the_old_process_finish_only_its_own_activity() {
-    for policy in [Value::Null, retries(2)] {
+    for policy in [retries(1), retries(2)] {
         let database = TestDatabase::new().await;
         let app = router(database.open().await.unwrap());
         let old = Process::start(&app).await;
         let (started, first) = old.begin("deploy", policy).await;
         let new = Process::start(&app).await;
 
-        let (other, second) = new.begin("deploy-next", Value::Null).await;
+        let (other, second) = new.begin("deploy-next", retries(1)).await;
         assert!(!old.completes(&second).await, "the new process's activity");
         // Naming its own attempt on another task opens nothing either.
         let mut crossed = second.clone();
@@ -385,7 +385,7 @@ async fn another_workers_token_never_reports_the_attempt() {
     let app = router(database.open().await.unwrap());
     let old = Process::start(&app).await;
     let mut stranger = Process::register(&app, "stranger", true, json!([])).await;
-    let (_, task) = old.begin("stranger", Value::Null).await;
+    let (_, task) = old.begin("stranger", retries(1)).await;
     for registered_again in [false, true] {
         if registered_again {
             Process::start(&app).await;
@@ -413,7 +413,7 @@ async fn a_claim_without_a_registration_accepts_only_the_current_token() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let old = Process::without_admission(&app).await;
-    let (started, task) = old.begin("before-upgrade", Value::Null).await;
+    let (started, task) = old.begin("before-upgrade", retries(1)).await;
     let strip = match &database {
         TestDatabase::Postgres { .. } => "UPDATE workflow_tasks SET payload=REPLACE(payload::text,'registration_digest','earlier_digest')::json WHERE status='leased'",
         _ => "UPDATE workflow_tasks SET payload=REPLACE(payload,'registration_digest','earlier_digest') WHERE status='leased'",
@@ -462,7 +462,7 @@ async fn a_workflow_task_returns_to_the_queue_beside_a_running_activity() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let old = Process::start(&app).await;
-    let (_, activity) = old.begin("beside", Value::Null).await;
+    let (_, activity) = old.begin("beside", retries(1)).await;
     start(&app, "taken-back").await;
     let first = old.poll("workflow", "first").await;
     let new = Process::start(&app).await;
@@ -514,9 +514,9 @@ async fn deregistration_ends_only_what_that_registration_started() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let old = Process::start(&app).await;
-    let (left, first) = old.begin("left-over", Value::Null).await;
+    let (left, first) = old.begin("left-over", retries(1)).await;
     let new = Process::start(&app).await;
-    let (own, second) = new.begin("own", Value::Null).await;
+    let (own, second) = new.begin("own", retries(1)).await;
     // The replaced registration has nothing left to deregister.
     let (status, stale) = old.deregister().await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
@@ -554,7 +554,7 @@ async fn removing_the_worker_ends_every_attempt_under_its_id() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let old = Process::start(&app).await;
-    let (left, first) = old.begin("removed-old", Value::Null).await;
+    let (left, first) = old.begin("removed-old", retries(1)).await;
     let new = Process::start(&app).await;
     let (own, second) = new.begin("removed-new", retries(2)).await;
     let (status, removed) = request(&app, "DELETE", "/api/workers/worker", Value::Null).await;
@@ -684,9 +684,9 @@ async fn a_left_over_activity_neither_blocks_nor_makes_a_carried_poll() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let old = Process::without_admission(&app).await;
-    let (_, first) = old.begin("carried-old", Value::Null).await;
+    let (_, first) = old.begin("carried-old", retries(1)).await;
     let new = Process::without_admission(&app).await;
-    let (own, second) = new.begin("carried-new", Value::Null).await;
+    let (own, second) = new.begin("carried-new", retries(1)).await;
     let carry = |id: &str| json!({"result":envelope(Payload::Null),
         "workflow_poll":{"worker_id":"worker","task_queue":"test","timeout_seconds":0,"poll_request_id":id}});
     let (status, done) = new.send("activity", &second, "complete", carry("carried-new")).await;
@@ -722,7 +722,7 @@ async fn a_standalone_activity_survives_a_registration_and_follows_its_policy() 
     let app = router(database.open().await.unwrap());
     let old = Process::start(&app).await;
     let mut tasks = Vec::new();
-    for (id, policy) in [("sa-done", Value::Null), ("sa-once", Value::Null), ("sa-twice", retries(2))] {
+    for (id, policy) in [("sa-done", retries(1)), ("sa-once", retries(1)), ("sa-twice", retries(2))] {
         let mut body = json!({"activity_id":id,"activity_type":"act","task_queue":"test"});
         if !policy.is_null() {
             body["retry_policy"] = policy;

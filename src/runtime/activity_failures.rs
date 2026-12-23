@@ -476,7 +476,7 @@ where
         let selection_member = super::selections::is_selection(&metadata);
         let policy = DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
         super::activity_deadlines::validate_policy(&policy)?;
-        let max = policy["max_attempts"].as_i64().unwrap_or(1);
+        let max = super::activity_attempts::max_attempts(&policy);
         // Class/type filters use exact PHP matching. Preserve the original
         // report's flag in its payload; the derived terminal classification
         // also accounts for the immutable execution policy.
@@ -486,12 +486,8 @@ where
             || policy["non_retryable_error_types"].as_array().is_some_and(|types| {
                 types.contains(&failure["class"]) || types.contains(&failure["type"])
             });
-        let terminal = non_retryable || count >= max;
-        let backoff = policy["backoff_seconds"]
-            .as_array()
-            .and_then(|values| values.get((count - 1) as usize).or_else(|| values.last()))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let terminal = non_retryable || super::activity_attempts::exhausted(&policy, count);
+        let backoff = super::activity_attempts::wait_after(&policy, count);
         let closed_at = now();
         let available = chrono::Duration::try_seconds(backoff)
             .and_then(|duration| closed_at.checked_add_signed(duration))
@@ -643,7 +639,9 @@ where
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(
-            json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":true,"reason":null,"next_task_id":retry_task}),
+            json!({"task_id":task_id,"activity_attempt_id":attempt_id,"outcome":"failed","recorded":true,"reason":null,"next_task_id":retry_task,
+                // For the worker's log: which attempt failed and when the next one is due.
+                "attempt_number":count,"max_attempts":max,"next_attempt_at":super::cooperative::timestamp(available)}),
         )
     }
 }

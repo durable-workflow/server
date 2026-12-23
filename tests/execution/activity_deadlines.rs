@@ -265,7 +265,7 @@ async fn namespace_attempt_default_is_snapshotted_and_explicit_timeouts_win() {
     assert_eq!(status, StatusCode::CREATED, "{standalone}");
     assert_eq!(standalone["schedule_to_start_deadline_at"], Value::Null);
     let fresh = poll("activity").await;
-    assert_eq!(fresh["retry_policy"]["max_attempts"], 1);
+    assert_eq!(fresh["retry_policy"].get("max_attempts"), Some(&Value::Null));
     let fresh_run = standalone["workflow_run_id"].as_str().unwrap();
     let (status, history) = scoped("GET", &format!("/api/workflows/new-attempt-default/runs/{fresh_run}/history"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{history}");

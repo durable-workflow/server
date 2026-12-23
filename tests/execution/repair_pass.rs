@@ -159,7 +159,7 @@ async fn repair_pass_creates_deadline_tasks_settles_leases_and_reports_failures(
     // A running activity whose lease expired.
     let started = start(&app, "activity").await;
     let task = poll(&app, "worker", "workflow").await;
-    let command = json!({"type":"schedule_activity","activity_type":"act","arguments":envelope(Payload::Array(vec![]))});
+    let command = json!({"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"act","arguments":envelope(Payload::Array(vec![]))});
     assert_eq!(finish_task(&app, &task, json!([command])).await.0, StatusCode::OK);
     let activity = poll(&app, "worker", "activity").await;
     assert!(activity["task_id"].is_string(), "{activity}");

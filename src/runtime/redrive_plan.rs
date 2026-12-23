@@ -316,9 +316,18 @@ pub(super) fn valid_retry_history(events: &[&Event]) -> bool {
                 let (Some(current_attempt), Some(current_task)) = (current_attempt, current_task) else {
                     return false;
                 };
+                // The attempts after the tenth and before the last are only
+                // counted (Server #2106).
+                let skipped = match &payload["attempts_not_recorded"] {
+                    Value::Null => 0,
+                    gap if gap["first"].as_i64() == Some(number + 1) && phase == "retry" =>
+                        gap["last"].as_i64().map_or(0, |last| last - number).max(0),
+                    _ => return false,
+                };
+                number += skipped;
                 if !matches!(phase, "start" | "retry") || attempts.contains(current_attempt) || tasks.contains(current_task)
                     || payload["attempt_number"].as_i64() != Some(number + 1)
-                    || (number > 0 && next_task != Some(current_task))
+                    || (number > 0 && skipped == 0 && next_task != Some(current_task))
                     || !matches_task(Some(current_task)) {
                     return false;
                 }
@@ -1280,6 +1289,23 @@ mod tests {
         let mut snapshot = history.clone();
         snapshot[5].payload["activity_attempt"] = json!({"id":"a2","task_id":"t1"});
         assert_eq!(plan_of("failed", &snapshot).err(), Some("invalid_activity_retry_history"));
+    }
+
+    // Server #2106: the attempts between the tenth and the last are counted.
+    #[test]
+    fn plan_reuses_an_activity_whose_later_attempts_are_only_counted() {
+        let mut history = retried_history();
+        history[4].payload["attempt_number"] = json!(9);
+        history[4].payload["attempts_not_recorded"] = json!({"first":2,"last":8});
+        history[4].task_id = Some("t9".into());
+        history[5].payload["attempt_number"] = json!(9);
+        history[5].task_id = Some("t9".into());
+        assert_eq!(plan_of("failed", &history).unwrap().0, 2);
+        for gap in [json!({"first":3,"last":8}), json!({"first":2,"last":7}), json!({"first":2})] {
+            let mut changed = history.clone();
+            changed[4].payload["attempts_not_recorded"] = gap.clone();
+            assert_eq!(plan_of("failed", &changed).err(), Some("invalid_activity_retry_history"), "{gap}");
+        }
     }
 
     fn update(kind: &str, sequence: Option<i64>, extra: Value) -> Event {

@@ -2,14 +2,15 @@
 import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import PanelSection from '@/components/PanelSection.vue';
-import type { HistoryEvent } from '@/api/types';
+import type { HistoryEvent, WaitRecord } from '@/api/types';
 import { errorText } from '@/lib/composables';
 import { formatClock, formatDay } from '@/lib/format';
-import { STEP_LABELS, stepBars, stepDuration, stepsFromHistory, type Step, type StepState } from './steps';
+import { STEP_LABELS, stepBars, stepDuration, stepsFromHistory, withLatestAttempts, type Step, type StepState } from './steps';
 
 /** The run as a list of steps: what it did, what it's doing, and what failed. */
 const props = defineProps<{
   events: HistoryEvent[];
+  waits?: WaitRecord[];
   loaded: boolean;
   loading: boolean;
   error: unknown;
@@ -21,7 +22,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ more: []; retry: [] }>();
 
-const steps = computed(() => stepsFromHistory(props.events, props.closed && !props.hasMore));
+const steps = computed(() => withLatestAttempts(stepsFromHistory(props.events, props.closed && !props.hasMore), props.waits ?? []));
 const bars = computed(() => stepBars(steps.value, props.closedAt));
 const firstDay = computed(() => formatDay(props.startedAt ?? steps.value[0]?.start ?? null));
 

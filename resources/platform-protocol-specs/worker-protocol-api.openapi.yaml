@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "118"
+  version: "119"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2580,6 +2580,13 @@ components:
             acknowledgement, because only that registration may propose. It is never offered by a worker.
         activity_failure_cause_chain:
           $ref: "#/components/schemas/ActivityFailureCauseChainCapability"
+        unlimited_activity_attempts:
+          type: boolean
+          const: true
+          description: >-
+            Optional. A schedule_activity command may leave out retry_policy or its max_attempts. The activity then has no
+            limit on attempts, unless the operator set DW_ACTIVITY_DEFAULT_MAX_ATTEMPTS, and waits 1, 2, 4 up to 100 seconds
+            if it names no backoff_seconds. Absent means that such an activity has one attempt.
         observability_context:
           type: object
           required: [supported, schema, version]
@@ -4958,7 +4965,10 @@ components:
                 lease_expires_at: { type: string, format: date-time }
                 payload_codec: { type: string, const: avro }
                 arguments: true
-                retry_policy: { type: [object, "null"], additionalProperties: true }
+                retry_policy:
+                  type: [object, "null"]
+                  additionalProperties: true
+                  description: The policy in force. With unlimited_activity_attempts, max_attempts is null for an activity without a limit.
                 deadlines: { type: object, additionalProperties: true }
                 worker_session:
                   $ref: "./worker-sessions-runtime.schema.json#/$defs/workerSessionTaskAffinity"

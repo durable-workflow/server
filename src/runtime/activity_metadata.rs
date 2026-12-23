@@ -313,8 +313,14 @@ fn event_activity(event: &Value) -> Option<Value> {
     if nested.get("execution_mode").is_some() || nested.get("local_activity").is_some() {
         snapshot["local_activity"] = json!(local(nested));
     }
-    if array(&nested["retry_policy"]) {
-        snapshot["retry_policy"] = nested["retry_policy"].clone();
+    // `retry_policy` may name only a part of the policy in force.
+    for field in ["retry_policy", super::activity_attempts::IN_FORCE] {
+        if array(&nested[field]) {
+            snapshot["retry_policy"] = nested[field].clone();
+        }
+    }
+    if payload["last_failure"].is_object() {
+        snapshot["last_failure"] = payload["last_failure"].clone();
     }
     let nested_path = path(nested);
     if !nested_path.is_empty() {
@@ -725,9 +731,10 @@ pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
     }
     let null = Value::Null;
     let mut activities = Vec::new();
-    for (id, state) in states {
+    for (id, mut state) in states {
         let execution = executions_by_id.get(id.as_str()).copied();
         let row = execution.unwrap_or(&null);
+        super::activity_attempts::past_history(&mut state, row);
         let mut presented: Vec<_> = attempts
             .get(&id)
             .into_iter()
@@ -755,6 +762,8 @@ pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
             "attempt_id":first(&[&state["attempt_id"], &latest["id"]]),"worker_attempt_id":latest["worker_attempt_id"],
             "attempt_count":state["attempt_count"].as_i64().or_else(|| latest["attempt_number"].as_i64()).unwrap_or(0),
             "retry_policy":first(&[&state["retry_policy"], &row["retry_policy"]]),
+            "last_failure":first(&[&state["last_failure"],
+                &super::activity_attempts::last_failure(&row["activity_options"], string(&row["status"]).unwrap_or_default())]),
             "parallel_group_path":first(&[&state["parallel_group_path"], &json!([])]),
             "last_heartbeat_at":first(&[&state["last_heartbeat_at"], &latest["last_heartbeat_at"]]),
             "last_heartbeat_progress":progress(&first(&[&state["last_heartbeat_progress"], &latest["last_heartbeat_progress"]])),

@@ -620,7 +620,7 @@ async fn external_activity_result_retains_only_after_live_authority_and_survives
             task["task_id"].as_str().unwrap()
         );
         assert_eq!(json_request(&app, "POST", &path, "worker-token", completion(task, json!([
-            {"type":"schedule_activity","activity_type":"activity-echo","arguments":envelope(Payload::Array(vec![]))}
+            {"type":"schedule_activity","retry_policy":{"max_attempts":1},"activity_type":"activity-echo","arguments":envelope(Payload::Array(vec![]))}
         ]))).await.0, StatusCode::OK);
         let (_, delivery) = json_request(
             &app,

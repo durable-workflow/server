@@ -718,6 +718,7 @@ async fn fail_fast_activity_group_applies_only_the_first_terminal_timeout() {
     let initial = claim_tracked_group(&app, worker, "initial", 0).await;
     let mut commands = all_activities(2);
     commands[0]["retry_policy"] = json!({"max_attempts": 2, "backoff_seconds": [0]});
+    commands[1]["retry_policy"] = json!({"max_attempts": 1});
     for command in commands.as_array_mut().unwrap() {
         command["start_to_close_timeout"] = json!(300);
     }

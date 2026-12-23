@@ -113,7 +113,7 @@ async fn a_standalone_activity_failure_or_timeout_fails_its_host_run_like_php() 
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     register(&app, "worker", json!([]), json!(["greet"])).await;
-    let (_, started) = start_activity(&app, json!({"activity_id":"sa-2","activity_type":"greet","task_queue":"test"})).await;
+    let (_, started) = start_activity(&app, json!({"activity_id":"sa-2","activity_type":"greet","task_queue":"test","retry_policy":{"max_attempts":1}})).await;
     let task = poll(&app, "worker", "activity").await;
     let path = format!("/api/worker/activity-tasks/{}/fail", task["task_id"].as_str().unwrap());
     let (status, failed) = request(&app, "POST", &path, json!({"lease_owner":task["lease_owner"],
@@ -175,7 +175,7 @@ async fn portable_activity_failures_keep_the_recorded_class_and_replay_payload()
         })).await;
         assert_eq!(status, StatusCode::CREATED, "{worker}");
         let (status, started) = start_activity(&app, json!({
-            "activity_id": id, "activity_type": "greet", "task_queue": queue,
+            "activity_id": id, "activity_type": "greet", "task_queue": queue, "retry_policy": {"max_attempts": 1},
         })).await;
         assert_eq!(status, StatusCode::CREATED, "{started}");
         let (status, offered) = request(&app, "POST", "/api/worker/activity-tasks/poll", json!({

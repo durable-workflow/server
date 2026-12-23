@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "24"
+  version: "25"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -480,6 +480,12 @@ paths:
         active poller or whose exact type no active poller advertises.
         A pending workflow-task fault retry includes workflow_task_retry with
         task_id, available_at, and consecutive_fault_count.
+        The optional array retrying_activities names up to 25 open activities
+        whose last attempt failed, each with activity_execution_id,
+        activity_type, status, attempt_count, max_attempts (null for no limit)
+        and last_failure. last_failure has attempt, kind (failure, timeout or
+        worker_lost), type, message, at, and next_attempt_at while the activity
+        waits for its next attempt.
         task_attention is null or says what needs a look. With the reason
         workflow_replay_blocked, no worker could replay the run, and the Server
         offers it again at next_try_at. The other members are message,
@@ -767,6 +773,12 @@ paths:
         queue has no active poller or whose exact type no active poller advertises.
         A pending workflow-task fault retry includes workflow_task_retry with
         task_id, available_at, and consecutive_fault_count.
+        The optional array retrying_activities names up to 25 open activities
+        whose last attempt failed, each with activity_execution_id,
+        activity_type, status, attempt_count, max_attempts (null for no limit)
+        and last_failure. last_failure has attempt, kind (failure, timeout or
+        worker_lost), type, message, at, and next_attempt_at while the activity
+        waits for its next attempt.
         task_attention is null or says what needs a look. With the reason
         workflow_replay_blocked, no worker could replay the run, and the Server
         offers it again at next_try_at. The other members are message,

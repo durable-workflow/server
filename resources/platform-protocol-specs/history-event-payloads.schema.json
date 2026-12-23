@@ -61,6 +61,166 @@
             "required": ["event_type"],
             "properties": {
               "event_type": {
+                "const": "ActivityScheduled"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "ActivityScheduled"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/ActivityScheduled"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
+                "const": "ActivityStarted"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "ActivityStarted"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/ActivityStarted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
+                "const": "ActivityCompleted"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "ActivityCompleted"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/ActivityCompleted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
+                "const": "ActivityTimedOut"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "ActivityTimedOut"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/ActivityTimedOut"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
+                "const": "ActivityCancelled"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "ActivityCancelled"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/ActivityCancelled"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
                 "const": "ActivityFailed"
               }
             }
@@ -1080,12 +1240,91 @@
         "ServiceOperationScheduled"
       ]
     },
+    "activityAttemptFailure": {
+      "type": "object",
+      "description": "The last failed attempt of an activity that was tried more than once.",
+      "additionalProperties": true,
+      "required": ["attempt", "kind"],
+      "properties": {
+        "attempt": { "type": "integer", "minimum": 1 },
+        "kind": {
+          "type": "string",
+          "description": "failure: the activity's code raised it. timeout: a time limit ended the attempt. worker_lost: the worker's lease ran out, or it deregistered.",
+          "enum": ["failure", "timeout", "worker_lost"]
+        },
+        "type": { "type": ["string", "null"] },
+        "message": { "type": ["string", "null"], "description": "At most 2,000 characters." },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    },
     "payloads": {
+      "ActivityScheduled": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "activity": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "retry_policy": {
+                "type": ["object", "null"],
+                "description": "What the workflow code named. Compare a replayed command with this one."
+              },
+              "effective_retry_policy": {
+                "type": "object",
+                "description": "The policy in force, if the code left a part of it to the Server. max_attempts null means no limit.",
+                "additionalProperties": true,
+                "properties": {
+                  "max_attempts": { "type": ["integer", "null"], "minimum": 1 }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ActivityStarted": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "attempts_not_recorded": {
+            "type": "object",
+            "description": "History holds the first ten attempts of an activity and the last. These, between them, have no events.",
+            "required": ["first", "last"],
+            "additionalProperties": true,
+            "properties": {
+              "first": { "type": "integer", "minimum": 1 },
+              "last": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      },
+      "ActivityCompleted": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "last_failure": { "$ref": "#/$defs/activityAttemptFailure" }
+        }
+      },
+      "ActivityTimedOut": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "last_failure": { "$ref": "#/$defs/activityAttemptFailure" }
+        }
+      },
+      "ActivityCancelled": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "last_failure": { "$ref": "#/$defs/activityAttemptFailure" }
+        }
+      },
       "ActivityFailed": {
         "type": "object",
         "description": "The last attempt of an activity failed. The activity's worker was lost if failure_reason is present here, at the top level. In an event of an old Server without it, a lost worker shows as exception_class Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException here. Neither exception_type nor any member of exception says so, because the activity's own code can fill them.",
         "additionalProperties": true,
         "properties": {
+          "last_failure": { "$ref": "#/$defs/activityAttemptFailure" },
           "failure_reason": {
             "type": "string",
             "description": "Written only by the Server: the worker's lease ran out, or the worker deregistered.",
