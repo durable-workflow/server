@@ -1,1 +1,1 @@
-Self-hosted durable workflow server: Go, PHP, Python, Rust, TypeScript SDKs over HTTP. No cluster.
+Self-hosted server for durable workflows in Go, PHP, Python, Rust and TypeScript, over HTTP.

@@ -113,16 +113,18 @@ async fn wait_positions_are_chronological_and_written_only_when_a_wait_moves() {
     let writes = position_writes(&database).await;
     assert!(writes.iter().all(|(id, _)| *id == second_signal), "{writes:?}");
 
-    // Positions stored by another projector converge on the chronological
-    // ordinal, and only those rows are written.
+    // The next wait that opens puts wrong positions right, and writes only
+    // those rows besides its own.
     set_wait(&database, &late_timer, "2026-01-01 00:00:01", 9).await;
     set_wait(&database, &early_timer, "2026-01-01 00:00:03", 7).await;
     database.execute("DELETE FROM wait_position_writes").await;
     let received = signal(&app, "default", &run).await;
     assert_eq!(received.0, StatusCode::ACCEPTED, "{}", received.1);
     let task = claim(&app, "default").await;
-    let closed = finish(&app, "default", &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
-    assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
+    let known: Vec<String> = kinds(&database).await.into_iter().map(|(id, _)| id).collect();
+    let third = finish(&app, "default", &task, json!([{"type":"open_signal_wait","signal_name":"payload"}])).await;
+    assert_eq!(third.0, StatusCode::OK, "{}", third.1);
+    let third_signal = kinds(&database).await.into_iter().map(|(id, _)| id).find(|id| !known.contains(id)).unwrap();
     let positions: Vec<(String, String)> = waits(&database)
         .await
         .into_iter()
@@ -130,10 +132,9 @@ async fn wait_positions_are_chronological_and_written_only_when_a_wait_moves() {
         .collect();
     assert_eq!(
         positions,
-        expected(&[(&late_timer, "0"), (&first_signal, "1"), (&early_timer, "2"), (&second_signal, "3")])
+        expected(&[(&late_timer, "0"), (&first_signal, "1"), (&early_timer, "2"), (&second_signal, "3"), (&third_signal, "4")])
     );
-    assert_eq!(
-        position_writes(&database).await,
-        expected(&[(&early_timer, "7>2"), (&late_timer, "9>0")])
-    );
+    let mut writes = position_writes(&database).await;
+    writes.retain(|(id, _)| *id != third_signal);
+    assert_eq!(writes, expected(&[(&early_timer, "7>2"), (&late_timer, "9>0")]));
 }

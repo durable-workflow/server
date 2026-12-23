@@ -299,7 +299,13 @@ impl HeldTurn {
         let held = end.saturating_duration_since(self.since);
         (held >= Self::LONG).then(|| json!({"event":"runtime_transition_held","held_ms":millis(held),"begin_ms":self.begin.map(millis),
             "commit_ms":self.commit.map(|commit| millis(end.saturating_duration_since(commit))),
-            "operation":format!("{}:{}", self.at.file(), self.at.line())}))
+            "operation":format!("{}:{}", Self::source(self.at.file()), self.at.line())}))
+    }
+
+    /// The path inside this crate. A program that embeds the Server compiles
+    /// it with the path of its own build machine in front.
+    fn source(file: &str) -> &str {
+        file.rfind("src/runtime/").map_or(file, |start| &file[start..])
     }
 }
 
@@ -339,7 +345,8 @@ mod held_turn_tests {
         turn.commit = Some(turn.since + Duration::from_millis(500));
         let report = turn.report(turn.since + Duration::from_millis(5300)).unwrap();
         assert_eq!(report, json!({"event":"runtime_transition_held","held_ms":5300,"begin_ms":7,"commit_ms":4800,
-            "operation":format!("{}:{}", file!(), at.line())}));
+            "operation":format!("src/runtime/store.rs:{}", at.line())}));
+        assert_eq!(HeldTurn::source("/build/git/checkouts/server-1/abc/src/runtime/repair_pass.rs"), "src/runtime/repair_pass.rs");
     }
 
     #[tokio::test]
@@ -2766,7 +2773,7 @@ where
     /// in Core's order, that can advance the run. With the signal a task
     /// just attempted, only one that follows it (`signalFollows`); none
     /// otherwise, so a signal the task left received is not offered again.
-    async fn next_eligible_signal(
+    pub(super) async fn next_eligible_signal(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
         attempted: Option<&str>,
