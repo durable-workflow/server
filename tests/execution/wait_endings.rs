@@ -547,7 +547,8 @@ impl<'a> Case<'a> {
             return Err(format!("the run doesn't close as {expected}: {}", body["run_status"]));
         }
         let history = self.history().await;
-        if of(&history, event).len() != 1 || !of(&history, "SelectionResolved").is_empty() {
+        let decided = of(&history, "SelectionResolved").iter().any(|event| event["payload"]["selection_group_base_sequence"] == self.base);
+        if of(&history, event).len() != 1 || decided {
             return Err("history gives another reason".to_owned());
         }
         self.no_task().await
@@ -602,14 +603,6 @@ impl<'a> Case<'a> {
     }
 }
 
-/// The cells that fail, each with its issue. An earlier signal makes no
-/// difference in any of them.
-const FAILING: &[(&[Stands], Arrives, u32)] = &[
-    // A cancellation isn't delivered at a group with a condition, a signal
-    // wait or a child workflow.
-    (&[Race, SecondRound, RaceOlder, All, AllWithStep, Nested, SignalRace], Arrives::Cancellation, 2049),
-];
-
 const COLUMNS: [Arrives; 8] = [Arrives::Signal, Arrives::Update, Arrives::Cancellation, Arrives::ScopeCancellation,
     Arrives::Timer, Arrives::Child, Arrives::Activity, Arrives::Limit];
 
@@ -627,9 +620,8 @@ async fn row(stands: Stands) {
         for arrives in COLUMNS.into_iter().filter(|arrives| stands.takes(*arrives)) {
             let mut case = Case::new(&app, &database, &format!("{stands:?}-{earlier}-{arrives:?}"), stands, earlier, arrives).await;
             let outcome = case.run().await;
-            let issue = FAILING.iter().find(|(rows, column, _)| rows.contains(&stands) && *column == arrives).map(|(.., issue)| *issue);
-            if outcome.is_ok() != issue.is_none() {
-                wrong.push(format!("{stands:?}, earlier={earlier}, {arrives:?}: {outcome:?} (known: {issue:?})\n    {}\n    {}",
+            if outcome.is_err() {
+                wrong.push(format!("{stands:?}, earlier={earlier}, {arrives:?}: {outcome:?}\n    {}\n    {}",
                     case.log.join("; "), names(&case.history().await)));
             }
             // Nothing of this cell is left for the next one.
@@ -913,6 +905,43 @@ async fn a_condition_met_before_a_cancellation_request_ends_its_wait() {
     database.remove().await;
 }
 
+/// The run's cancellation is requested while a worker has a task that was
+/// handed out before. The worker answers that it still waits, and gets another
+/// task with the request. Once it was handed the request, it can wait on
+/// inside a shielded scope: no further task comes.
+#[tokio::test]
+async fn a_cancellation_requested_during_a_task_that_waits_on_gets_its_own() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    let waits_on = json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "still waiting"}});
+    for stands in [Alone, Race, AllWithStep] {
+        let label = format!("{stands:?}");
+        let mut case = Case::new(&app, &database, &format!("late-request-{label}"), stands, false, Arrives::Signal).await;
+        let first = case.claim().await.unwrap();
+        case.complete(&first, (0..case.members.len()).map(|index| case.command(index)).collect()).await.unwrap();
+        case.signal().await;
+        let held = case.claim().await.unwrap();
+        assert!(held["cancellation_request"].is_null(), "{label}: {held}");
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+            json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let (status, body) = worker_call(&app, &held, "fail", waits_on.clone()).await;
+        assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{label}: {body}");
+        assert!(body["next_task_id"].is_string(), "{label}: {body}");
+        let task = case.claim().await.unwrap();
+        assert!(task["cancellation_request"].is_object(), "{label}: {task}");
+        let (status, body) = worker_call(&app, &task, "fail", waits_on.clone()).await;
+        assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{label}: {body}");
+        assert_eq!(case.no_task().await, Ok(()), "{label}");
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/terminate", case.workflow), json!({"reason": "seen"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// What Server 3.76.0 leaves after a signal that leaves condition `a` false:
 /// its wait has ended, and the workflow has opened it again at `sequence` with
 /// the time that remained. Returns the ID of the first wait.
@@ -959,6 +988,10 @@ async fn reopened_by_3_76_0(case: &Case<'_>, sequence: i64) -> Value {
     execute(format!("UPDATE workflow_run_timers SET status='cancelled' WHERE id='{timer}'")).await;
     let payload = if matches!(case.database, TestDatabase::Postgres { .. }) { "payload::text" } else { "payload" };
     let cast = if matches!(case.database, TestDatabase::Postgres { .. }) { "::json" } else { "" };
+    // The first timer keeps its own task, which is cancelled.
+    execute(format!("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,queue,connection,task_type,status,payload,available_at,created_at,updated_at) \
+        SELECT 'K{}',workflow_run_id,namespace,queue,connection,task_type,'cancelled',payload,available_at,created_at,updated_at FROM workflow_tasks \
+        WHERE workflow_run_id='{run}' AND task_type='timer' AND status='ready' AND {payload} LIKE '%{timer}%'", &timer[1..])).await;
     execute(format!("UPDATE workflow_tasks SET payload=REPLACE(REPLACE({payload},'{timer}','{next_timer}'),'{wait}','{next_wait}'){cast} \
         WHERE workflow_run_id='{run}' AND task_type='timer' AND status='ready' AND {payload} LIKE '%{timer}%'")).await;
     execute(format!("UPDATE workflow_run_waits SET wait_id='{next_wait}',sequence={sequence},resume_source_id='{next_timer}' \
@@ -1025,6 +1058,249 @@ async fn a_condition_that_3_76_0_opened_again_ends_like_any_other() {
             case.complete(&last, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
         }
     }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// A group whose step has ended and whose condition 3.76.0 has opened again
+/// behind the group. The group is still open, so the cancellation of its scope
+/// or of the run is delivered at it and ends the wait.
+#[tokio::test]
+async fn a_cancellation_ends_a_group_whose_condition_3_76_0_opened_again() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for scoped in [true, false] {
+        let mut case = Case::new(&app, &database, &format!("cancelled-from-3-76-{scoped}"), AllWithStep, false, Arrives::Activity).await;
+        case.members[0].limited = true;
+        let first = case.claim().await.unwrap();
+        if scoped {
+            let (status, opened) = worker_call(&app, &first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+            assert_eq!(status, StatusCode::OK, "{opened}");
+            case.scope = opened["scope_id"].clone();
+            case.base = 2;
+        }
+        case.complete(&first, vec![case.command(0), case.command(1)]).await.unwrap();
+        case.step_ends().await;
+        case.signal().await;
+        let unmet = case.claim().await.unwrap();
+        case.complete(&unmet, Vec::new()).await.unwrap();
+        reopened_by_3_76_0(&case, case.base + 2).await;
+
+        let mut at = json!({"sequence": case.base, "call_kind": "parallel", "sequence_span": 2});
+        let routes: &[_] = if scoped {
+            case.signal().await;
+            let task = case.claim().await.unwrap();
+            case.complete(&task, vec![json!({"type": "request_scope_cancellation", "scope_id": case.scope, "reason": "stop",
+                "cleanup_timeout_seconds": 300})]).await.unwrap();
+            at["scope_id"] = case.scope.clone();
+            at["request_id"] = of(&case.history().await, "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
+            &[("cancellation-scopes/prepare", "prepared"), ("cancellation-scopes/deliver", "delivered")]
+        } else {
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+                json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            at["request_id"] = body["cancellation_request"]["request_id"].clone();
+            &[("deliver-cancellation", "delivered")]
+        };
+        let task = case.claim().await.unwrap();
+        for (route, done) in routes {
+            let (status, body) = worker_call(&app, &task, route, at.clone()).await;
+            assert_eq!((status, &body[done]), (StatusCode::OK, &json!(true)), "{body}");
+        }
+        // Its time limit went with it, and a cleanup step isn't its condition's.
+        let refused = case.complete(&task, vec![resolve(&json!(case.base + 2))]).await.unwrap_err();
+        assert!(refused.contains("409 \"condition_wait_"), "{refused}");
+        let limits = of(&case.history().await, "TimerCancelled").iter().map(|event| event["payload"]["sequence"].clone()).collect::<Vec<_>>();
+        assert_eq!(limits, [json!(case.base), json!(case.base + 2)], "{scoped}");
+        case.complete(&task, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
+        let (status, body) = request(&app, "GET", &format!("/api/workflows/{}", case.workflow), Value::Null).await;
+        assert_eq!((status, &body["status"]), (StatusCode::OK, &json!(if scoped { "completed" } else { "cancelled" })), "{body}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Delivers the cancellation of the run or, if one is open, of the scope.
+async fn deliver(case: &mut Case<'_>, at: &mut Value) -> (Value, Value) {
+    let task = case.claim().await.unwrap();
+    let route = if case.scope.is_null() {
+        at["request_id"] = task["cancellation_request"]["request_id"].clone();
+        "deliver-cancellation"
+    } else {
+        at["scope_id"] = case.scope.clone();
+        at["request_id"] = of(&task["history_events"], "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
+        let (_, body) = worker_call(case.app, &task, "cancellation-scopes/prepare", at.clone()).await;
+        assert_eq!(body["prepared"], true, "{body}");
+        "cancellation-scopes/deliver"
+    };
+    let (_, body) = worker_call(case.app, &task, route, at.clone()).await;
+    (task, body)
+}
+
+/// The cancelled child workflow completes, or cleans up and ends cancelled.
+async fn child_ends(app: &Router, completes: bool) {
+    let child = poll_queue(app, "c", "children", "workflow").await;
+    if !completes {
+        let (status, body) = worker_call(app, &child, "deliver-cancellation", json!({"sequence": 1, "call_kind": "timer",
+            "request_id": child["cancellation_request"]["request_id"]})).await;
+        assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{body}");
+    }
+    let end = json!({"type": "complete_workflow", "result": envelope(Payload::Null)});
+    let (status, body) = worker_call(app, &child, "complete", json!({"commands": [end]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A child workflow that has to end first (`wait_cancellation_completed`)
+/// holds the cancellation of its race or group. The other members end at once.
+/// When the child has ended, however it did, the workflow gets its task, the
+/// cancellation is delivered, and nothing wins the race.
+#[tokio::test]
+async fn a_child_holds_the_cancellation_of_its_group_until_it_ends() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for (stands, scoped) in [(Race, false), (AllWithStep, false), (ScopeRace, true)] {
+        for completes in [true, false] {
+            let mut case = Case::new(&app, &database, &format!("held-{stands:?}-{completes}"), stands, false, Arrives::Child).await;
+            for member in &mut case.members {
+                member.limited = member.name == "a";
+            }
+            let first = case.claim().await.unwrap();
+            if scoped {
+                let (status, opened) = worker_call(&app, &first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+                assert_eq!(status, StatusCode::OK, "{opened}");
+                case.scope = opened["scope_id"].clone();
+            }
+            let mut commands: Vec<_> = (0..case.members.len()).map(|index| case.command(index)).collect();
+            for command in commands.iter_mut().filter(|command| command["type"] == "start_child_workflow") {
+                command["cancellation_policy"] = json!("wait_cancellation_completed");
+            }
+            case.complete(&first, commands).await.unwrap();
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+                json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let mut at = json!({"sequence": case.base, "call_kind": "parallel", "sequence_span": 2});
+            let (task, held) = deliver(&mut case, &mut at).await;
+            assert_eq!((&held["delivered"], &held["claim_released"]), (&json!(false), &json!(!scoped)), "{}: {held}", case.workflow);
+            if scoped {
+                case.complete(&task, Vec::new()).await.unwrap();
+            }
+            assert_eq!(case.no_task().await, Ok(()), "{}", case.workflow);
+
+            child_ends(&app, completes).await;
+            let (task, delivered) = deliver(&mut case, &mut at).await;
+            assert_eq!(delivered["delivered"], true, "{}: {delivered}", case.workflow);
+            let body = case.complete(&task, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
+            assert_eq!(body["run_status"], "cancelled", "{body}");
+            let history = case.history().await;
+            assert!(of(&history, "SelectionResolved").is_empty(), "{}: {}", case.workflow, names(&history));
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// An activity and a child workflow in one group both hold the cancellation.
+/// The first one that stops brings a task, whose delivery the other one holds.
+#[tokio::test]
+async fn an_activity_and_a_child_hold_the_cancellation_of_their_group_until_both_end() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for scoped in [false, true] {
+        for child_first in [false, true] {
+            let mut case = Case::new(&app, &database, &format!("both-{scoped}-{child_first}"), AllWithStep, false, Arrives::Child).await;
+            case.members[0].kind = "activity";
+            let first = case.claim().await.unwrap();
+            if scoped {
+                let (status, opened) = worker_call(&app, &first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+                assert_eq!(status, StatusCode::OK, "{opened}");
+                case.scope = opened["scope_id"].clone();
+                case.base = 2;
+            }
+            let mut commands = vec![case.command(0), case.command(1)];
+            for command in &mut commands {
+                command["cancellation_policy"] = json!("wait_cancellation_completed");
+            }
+            commands[0]["start_to_close_timeout"] = json!(300);
+            case.complete(&first, commands).await.unwrap();
+            let activity = poll_queue(&app, "w", "test", "activity").await;
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/request-cancellation", case.workflow),
+                json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+            let mut at = json!({"sequence": case.base, "call_kind": "parallel", "sequence_span": 2});
+            for ended in 0..3 {
+                // An activity in a scope wakes the workflow only when nothing
+                // else holds the scope: the child does, so no task comes yet.
+                if !(ended == 1 && scoped && !child_first) {
+                    let (task, body) = deliver(&mut case, &mut at).await;
+                    assert_eq!(body["delivered"], ended == 2, "{} after {ended}: {body}", case.workflow);
+                    if ended == 2 {
+                        let body = case.complete(&task, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
+                        assert_eq!(body["run_status"], "cancelled", "{body}");
+                        break;
+                    }
+                    if scoped {
+                        case.complete(&task, Vec::new()).await.unwrap();
+                    }
+                }
+                assert_eq!(case.no_task().await, Ok(()), "{} after {ended}", case.workflow);
+                if child_first == (ended == 0) {
+                    child_ends(&app, false).await;
+                } else {
+                    let (status, body) = activity_cancellation_ack::acknowledge(&app, &activity["task_id"], &activity["activity_attempt_id"],
+                        &activity["lease_owner"], &at["request_id"]).await;
+                    assert_eq!((status, &body["acknowledged"]), (StatusCode::OK, &json!(true)), "{}: {body}", case.workflow);
+                }
+            }
+            let history = case.history().await;
+            assert_eq!((of(&history, "ActivityCancelled").len(), of(&history, "ChildRunCancelled").len()), (1, 1), "{}: {}", case.workflow, names(&history));
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// A workflow starts two races in one task, and their conditions come true in
+/// it. Both are decided there, and it cancels both losers, whose IDs only the
+/// Server knows so far. An ID that names another step is refused.
+#[tokio::test]
+async fn one_completion_starts_and_decides_two_races_and_cancels_their_losers() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    let mut case = Case::new(&app, &database, "two-races", Race, false, Arrives::Signal).await;
+    let task = case.claim().await.unwrap();
+    let mut commands = Vec::new();
+    for base in [1, 3] {
+        case.base = base;
+        commands.extend([case.command(0), case.command(1)]);
+    }
+    commands.push(json!({"type": "record_side_effect", "result": envelope(Payload::Null)}));
+    for base in [1, 3] {
+        commands.push(resolve(&json!(base + 1)));
+        commands.push(json!({"type": "cancel_selection_operation", "selection_group_id": format!("select-calls:{base}:2"), "member_key": "step",
+            "member_index": 0, "member_base_sequence": base, "member_size": 1, "operation_kind": "timer"}));
+    }
+    let mut wrong = commands.clone();
+    wrong.last_mut().unwrap()["operation_identity"] = json!("another");
+    let refused = case.complete(&task, wrong).await.unwrap_err();
+    assert!(refused.contains("409 \"selection_cancellation_member_mismatch\""), "{refused}");
+    commands.push(json!({"type": "complete_workflow", "result": envelope(Payload::Null)}));
+    let body = case.complete(&task, commands).await.unwrap();
+    assert_eq!(body["run_status"], "completed", "{body}");
+    let history = case.history().await;
+    let timers: Vec<_> = of(&history, "TimerScheduled").iter().map(|event| event["payload"]["timer_id"].clone()).collect();
+    let cancelled: Vec<_> = of(&history, "SelectionOperationCancelled").iter().map(|event| event["payload"]["operation_identity"].clone()).collect();
+    assert_eq!((timers.len(), &cancelled), (2, &timers), "{}", names(&history));
+    let winners: Vec<_> = of(&history, "SelectionResolved").iter().map(|event| event["payload"]["member_key"].clone()).collect();
+    assert_eq!(winners, [json!("a"), json!("a")], "{}", names(&history));
     runtime.close().await;
     database.remove().await;
 }

@@ -43,10 +43,13 @@ for the end of a condition.
 
 A worker whose conditions are all false, and which has nothing else to record,
 reports the task as failed with the type `WorkflowTaskWaitingForHistory`. The
-Server then closes the task, and the run waits.
+Server then closes the task, and the run waits. If the run's cancellation was
+requested after the task was handed out, the Server creates one more task, which
+carries the request.
 
 A condition that is true when the workflow reaches it is opened and named in the
-same completion. Its wait gets no timer.
+same completion, directly after each other. Its wait gets no timer. It waits for
+nothing, so the Server also records it while the run holds a cancellation request.
 
 If a member of a race is decided when the race begins, it wins at once and
 nothing else starts: the worker opens and names only that condition, without the
@@ -62,7 +65,7 @@ together.
 | Its condition is true | `ConditionWaitSatisfied` |
 | Its time limit passes | `TimerFired` with the wait's `condition_wait_id` |
 | Another member wins its race | `SelectionResolved` |
-| A cancellation reaches it | `CooperativeCancellationDelivered` at the wait, or `ConditionWaitCancelled` in a cancelled scope |
+| A cancellation reaches it | `CooperativeCancellationDelivered` at the wait or at its race or group, or `ConditionWaitCancelled` in a cancelled scope |
 
 What is recorded first counts. A signal or an update that arrived before the time
 limit is evaluated first, also when its task comes after the limit

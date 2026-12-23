@@ -195,6 +195,60 @@ fn in_group(mut command: Value, index: i64, select: bool) -> Value {
     command
 }
 
+// A condition that is already true waits for nothing, so it can precede the
+// cancellation's delivery and stand in the cleanup. A wait that stays open can't.
+#[tokio::test]
+async fn a_condition_that_is_already_true_is_recorded_beside_a_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let ends = |sequence: i64| json!({"type":"resolve_condition_wait","sequence":sequence});
+    let mut limited = condition();
+    limited["timeout_seconds"] = json!(3600);
+    for way in ["before the claim", "during the claim", "checkpoint", "scope"] {
+        let workflow = format!("already-true {way}").replace(' ', "-");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let (request_id, mut task) = if way == "during the claim" {
+            let task = claim(&app, &run).await;
+            (cancel(&app, &workflow).await, task)
+        } else {
+            (cancel(&app, &workflow).await, claim(&app, &run).await)
+        };
+        let mut next = 1;
+        let mut first = limited.clone();
+        if way == "scope" {
+            first["cancellation_scope_id"] = json!(opens(&app, &task, 1, "root", true).await);
+            next = 2;
+        }
+        let commands = json!([first, ends(next)]);
+        if way == "checkpoint" {
+            checkpoints(&app, &task, "c", next, &commands).await;
+        } else {
+            completes(&app, &task, commands).await;
+            task = claim(&app, &run).await;
+        }
+        delivers(&app, &task, &request_id, next + 1).await;
+        // Neither a wait that stays open nor one beside the end of an older one.
+        for refused in [json!([condition()]), json!([condition(), ends(next)]), json!([condition(), clean(), ends(next + 2)])] {
+            let (status, body) = call(&app, &task, "complete", json!({"commands":refused})).await;
+            assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("cancellation_cleanup_command_not_available")),
+                "{workflow}: {refused}: {body}");
+        }
+        completes(&app, &task, json!([limited, ends(next + 2), clean()])).await;
+        finish_clean(&app).await;
+        closes_cancelled(&app, &claim(&app, &run).await).await;
+        let history = run_history(&app, &json!(workflow), &run).await;
+        for event in ["ConditionWaitOpened", "ConditionWaitSatisfied"] {
+            let sequences: Vec<_> = payloads(&history, event).iter().map(|payload| payload["sequence"].as_i64().unwrap()).collect();
+            assert_eq!(sequences, [next, next + 2], "{workflow}, {event}: {history}");
+        }
+        assert!(payloads(&history, "TimerScheduled").is_empty(), "{workflow}: {history}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// What a task can end in that no worker may write once the run holds a
 /// cancellation request, with the reason of its refusal.
 fn refused_endings() -> Vec<(&'static str, Value, &'static str)> {

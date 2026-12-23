@@ -108,7 +108,8 @@ pub(super) struct Waits {
     /// Condition openings by explicit id.
     condition_openings: HashMap<String, Opening>,
     /// Ids a `SignalWaitCancelled`, or a scope's `ConditionWaitCancelled`,
-    /// names (`ScopedWaitCancellation::cancelled`).
+    /// names (`ScopedWaitCancellation::cancelled`), and the signal waits at
+    /// which the run's cancellation was delivered.
     scope_cancelled: HashSet<String>,
     /// The history sequence of each signal's `SignalReceived`.
     received: HashMap<String, i64>,
@@ -123,6 +124,14 @@ fn string(value: &Value) -> Option<String> {
 /// PHP's `(int)` casts it, so `"1.0"` and `"1e0"` read as 1.
 fn int(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str().and_then(super::php_value::int_cast))
+}
+
+/// Whether the run's cancellation was delivered at a boundary that holds this
+/// step.
+fn delivered_at(delivery: &Value, sequence: i64) -> bool {
+    [("sequence", "sequence_span"), ("operation_sequence", "operation_sequence_span")].into_iter().any(|(base, span)| {
+        int(&delivery[base]).is_some_and(|base| sequence >= base && sequence - base < int(&delivery[span]).unwrap_or(1).max(1))
+    })
 }
 
 /// Whether a cancelled selection's member range holds a sequence.
@@ -225,6 +234,20 @@ impl Waits {
                     }
                 }
             }
+            // The run's cancellation ends the signal waits at its boundary.
+            "CooperativeCancellationDelivered" => {
+                for wait in &mut self.signals {
+                    if matches!(wait.status, SignalStatus::Open | SignalStatus::Received)
+                        && wait.sequence.is_some_and(|sequence| delivered_at(payload, sequence))
+                    {
+                        wait.status = SignalStatus::Cancelled;
+                        self.scope_cancelled.insert(wait.id.clone());
+                        if let Some(list) = open.get_mut(&wait.name) {
+                            list.retain(|open| *open != wait.id);
+                        }
+                    }
+                }
+            }
             "SignalReceived" | "SignalApplied" => {
                 if event == "SignalReceived"
                     && let Some(signal) = string(&payload["signal_id"])
@@ -314,13 +337,13 @@ impl Waits {
     /// Server #2053: the workflow raised the run's cancellation at this
     /// boundary, which ends the condition waits it covers.
     fn cancellation_delivered(&mut self, at: i64, payload: &Value) {
-        let within = |sequence: i64, base: &str, span: &str| {
-            int(&payload[base]).is_some_and(|base| sequence >= base && sequence - base < int(&payload[span]).unwrap_or(1).max(1))
-        };
+        let openings: Vec<_> = self.condition_openings.values().map(|opening| &opening.payload).collect();
+        let covered: Vec<_> = self.conditions.iter().filter_map(|wait| wait.sequence)
+            .filter(|sequence| delivered_at(payload, *sequence))
+            .map(|sequence| super::previous_release::last_opening(openings.iter().copied(), sequence))
+            .collect();
         for wait in &mut self.conditions {
-            if wait.sequence.is_some_and(|sequence| {
-                within(sequence, "sequence", "sequence_span") || within(sequence, "operation_sequence", "operation_sequence_span")
-            }) {
+            if wait.sequence.is_some_and(|sequence| covered.contains(&sequence)) {
                 wait.end(End::Fenced, at);
             }
         }

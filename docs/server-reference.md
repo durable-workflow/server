@@ -846,7 +846,9 @@ completion may carry only these commands: `schedule_activity`,
 `signal_external_workflow`, `resolve_condition_wait`, `complete_workflow` and
 `fail_workflow`. They are accepted both before the cancellation is delivered
 and during cleanup, because a workflow can take such a step before the wait at
-which it sees the cancellation. Any other command is refused with
+which it sees the cancellation. `open_condition_wait` is accepted if the next
+command resolves that wait: the condition was already true, so nothing waits.
+Any other command is refused with
 `422 cancellation_cleanup_command_not_available`, and nothing is recorded.
 If the cancellation was requested while the worker ran the task, the refusal
 also ends that claim: the answer is `409 task_not_leased` with the reason in
@@ -1942,7 +1944,8 @@ when it registers, with `409 worker_sdk_too_old` and the version it needs. One
 that registered before the Server was updated gets no more workflow tasks: its
 poll answers `409 worker_not_registered`, and a workflow task that it still
 holds goes to another worker. It can finish its activities. Programs that only
-start workflows or ask about them can use older versions.
+start workflows or ask about them can use older versions. An SDK used from its
+source, with version `0.0.0`, is admitted.
 
 `DW_WORKER_LEASE_CREDENTIAL=declared` is an explicit, temporary
 compatibility opt-down that requires the token only from declaring workers;
@@ -2267,7 +2270,9 @@ closure state that stopped their leased task.
 
 For a two-member activity/timer selection, a worker can send
 `cancel_selection_operation` with the recorded selection group, losing member
-coordinates, and durable operation identity. Native preserves the recorded
+coordinates, and durable operation identity. The identity may be left out, for
+example for a loser that the same completion starts. `SelectionOperationCancelled`
+records it. A completion can start any number of selections. Native preserves the recorded
 `SelectionResolved` winner. If the loser is still open, Native cancels it and
 records `SelectionOperationCancelled` in the same fenced completion. A losing
 operation that already settled keeps its outcome. The command applies during
