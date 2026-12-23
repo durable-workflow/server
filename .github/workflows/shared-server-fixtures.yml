@@ -544,7 +544,7 @@ jobs:
           DATABASE: ${{ matrix.database }}
           DATABASE_IMAGE: ${{ matrix.image }}
           SCHEMA_UPGRADE_SCOPE: dw-up-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.database }}
-        run: python3 scripts/ci/schema_upgrade.py "$DATABASE" upgrade-evidence
+        run: python3 scripts/ci/schema_upgrade.py "$DATABASE"
       - name: Keep the reports and the Servers' logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

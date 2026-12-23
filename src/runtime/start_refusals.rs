@@ -37,9 +37,8 @@ const TEXTS: [(&str, &str); 16] = [
     ("native_schema_upgrade_required",
      "This database belongs to an earlier Server version. Stop every Server, make a backup, and run the command schema-upgrade once with this version."),
     ("native_schema_upgrade_rights_required",
-     "This database user may not remove the triggers, the view or the function that 3.75.1 and older kept in the database. Keep every Server \
-      stopped and run the command schema-upgrade again with DB_USERNAME and DB_PASSWORD of the database's administrator, for example root. \
-      The Server itself doesn't need that user."),
+     "This database user may not remove the triggers that 3.75.1 and older kept in the database. Nothing has changed. Give the user the rights \
+      TRIGGER and DROP on this database, and run the command schema-upgrade again."),
     ("postgres_public_schema_required",
      "The PostgreSQL user works in another schema than 'public'. Set its search_path to public, or use a user that has the default one."),
     ("unsupported_rust_schema",

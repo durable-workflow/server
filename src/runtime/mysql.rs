@@ -20,6 +20,8 @@ pub const LEDGER_SQL: &str ="CREATE TABLE IF NOT EXISTS _sqlx_migrations (versio
 /// triggers on each of these tables (#2129).
 const CHILD_SUMMARY_TABLE: &str = "dw_child_summary_checkpoints";
 const CHILD_SUMMARY_PREFIX: &str = "dw_child_summary_";
+/// The name of both the view and the function.
+const CHILD_SUMMARY_CATALOG: &str = "dw_child_summary_catalog";
 const CHILD_SUMMARY_WATCHED: [&str; 9] = ["history", "wait", "call", "link", "task", "failure", "signal", "current", "summary"];
 
 #[derive(Clone, Copy)]
@@ -215,6 +217,12 @@ async fn stored_code(connection: &mut MySqlConnection) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The stored code that must not be in a current database: all but what
+/// [`remove`] may have left.
+async fn foreign_code(connection: &mut MySqlConnection) -> Result<Vec<String>> {
+    Ok(stored_code(connection).await?.into_iter().filter(|name| name != CHILD_SUMMARY_CATALOG).collect())
+}
+
 async fn catalog(connection: &mut MySqlConnection) -> Result<Catalog> {
     let mut result = Catalog::new();
     for name in table_names(connection).await? {
@@ -284,7 +292,7 @@ async fn history(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()>
 pub(super) async fn verify_history(connection: &mut MySqlConnection) -> Result<()> {
     let flavor = Flavor::detect(connection).await?;
     history(connection, flavor).await?;
-    match stored_code(connection).await?.is_empty() {
+    match foreign_code(connection).await?.is_empty() {
         true => Ok(()),
         false => Err(mismatch()),
     }
@@ -293,7 +301,7 @@ pub(super) async fn verify_history(connection: &mut MySqlConnection) -> Result<(
 pub(super) async fn verify(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
     initialized(connection).await?;
     history(connection, flavor).await?;
-    if !stored_code(connection).await?.is_empty() || catalog(connection).await? != flavor.expected() {
+    if !foreign_code(connection).await?.is_empty() || catalog(connection).await? != flavor.expected() {
         return Err(mismatch());
     }
     Ok(())
@@ -355,21 +363,11 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
     }
 }
 
-/// The statements that remove what [`CHILD_SUMMARY_TABLE`] says, each with
-/// the error for an object that isn't there. The table goes last: a trigger
-/// without it would make every write to the trigger's table fail.
-///
-/// The function goes first, because a user is most likely to lack the right
-/// for it: MySQL lets only an administrator drop what an administrator
-/// created. A user without the right is told so even if there is no function,
-/// so `code`, the names in the database, decides whether to try.
-fn removals(code: &[String]) -> Vec<(String, Option<u16>)> {
+/// The statements that remove [`CHILD_SUMMARY_TABLE`] and its triggers, each
+/// with the error for an object that isn't there. The table goes last: a
+/// trigger without it would make every write to the trigger's table fail.
+fn removals() -> Vec<(String, Option<u16>)> {
     let mut statements = Vec::new();
-    let catalog = format!("{CHILD_SUMMARY_PREFIX}catalog");
-    if code.contains(&catalog) {
-        statements.push((format!("DROP FUNCTION {catalog}"), Some(1305)));
-        statements.push((format!("DROP VIEW IF EXISTS {catalog}"), None));
-    }
     // 3.75.1 and older replaced a trigger by way of a second one, `_repair`.
     for suffix in ["", "_repair"] {
         for table in CHILD_SUMMARY_WATCHED {
@@ -414,9 +412,10 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     Ok(resumed)
 }
 
-/// Removes the tables and the stored code that this schema no longer has.
+/// Removes the table, the triggers and the stored code that this schema no
+/// longer has.
 async fn remove(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
-    for (statement, absent) in removals(&stored_code(connection).await?) {
+    for (statement, absent) in removals() {
         match connection.execute(AssertSqlSafe(statement)).await {
             Ok(_) => changed = true,
             Err(error) if absent.is_some() && database_error(&error) == absent => {}
@@ -428,6 +427,24 @@ async fn remove(connection: &mut MySqlConnection, flavor: Flavor, mut changed: b
                 return Err(refuse(StatusCode::CONFLICT, "native_schema_upgrade_rights_required"));
             }
             Err(error) => return Err(error.into()),
+        }
+    }
+    // MySQL lets only an administrator drop what belongs to an administrator,
+    // for example if the Server once ran as `root`. Nothing uses these two, so
+    // they may stay. The view goes first: it reads the function.
+    if stored_code(connection).await?.iter().any(|name| name == CHILD_SUMMARY_CATALOG) {
+        for kind in ["VIEW", "FUNCTION"] {
+            match connection.execute(AssertSqlSafe(format!("DROP {kind} IF EXISTS {CHILD_SUMMARY_CATALOG}"))).await {
+                Ok(_) => {}
+                Err(error) if missing_right(&error) => {
+                    eprintln!(
+                        "This user may not remove the view and the function {CHILD_SUMMARY_CATALOG}. The Server doesn't use them, and they can stay. \
+                         An administrator can remove them with: DROP VIEW IF EXISTS {CHILD_SUMMARY_CATALOG}; DROP FUNCTION IF EXISTS {CHILD_SUMMARY_CATALOG};"
+                    );
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(())
@@ -1833,16 +1850,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
-        let code = [format!("{CHILD_SUMMARY_PREFIX}catalog")];
-        let last = removals(&code).len();
-        // Before the first statement, between the function and the view, among
-        // the triggers, before the table, and after everything.
-        for stop in [0, 1, 2, 3, 28, 29, last - 1, last] {
+        let last = removals().len();
+        // Before the first statement, among the triggers, before the table, and
+        // after it. `last + 1` also removes the view.
+        for stop in [0, 1, 27, 28, last - 1, last, last + 1] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
-            for (statement, absent) in removals(&code).into_iter().take(stop) {
+            let view = (format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), None);
+            for (statement, absent) in removals().into_iter().chain([view]).take(stop) {
                 if let Err(error) = connection.execute(AssertSqlSafe(statement)).await {
                     assert_eq!(database_error(&error), absent);
                 }
@@ -1882,10 +1899,11 @@ mod tests {
         }
     }
 
-    /// The function belongs to an administrator, as in the published Compose
-    /// file. Neither a user that may only write rows and change tables nor, on
-    /// MySQL, the owner of the database may drop it. The former version still
-    /// runs after the refusal, and the administrator finishes the upgrade.
+    /// The triggers, the view and the function belong to an administrator,
+    /// because the Server once ran as one. The owner of the database upgrades
+    /// it all the same: MySQL doesn't let it drop the view and the function,
+    /// and they stay. A user without the right to triggers is refused before
+    /// the first change, and the former version still runs.
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
     async fn qualification_schema_upgrade_without_the_rights_changes_nothing() {
@@ -1895,7 +1913,8 @@ mod tests {
             let (mut connection, flavor) = previous_database(&db).await;
             if !code {
                 // Server #2105: 3.75.0 and 3.75.1 ran without the stored code.
-                for (statement, _) in removals(&stored_code(&mut connection).await.unwrap()).into_iter().take(2 + 27) {
+                let stored = [format!("DROP VIEW {CHILD_SUMMARY_CATALOG}"), format!("DROP FUNCTION {CHILD_SUMMARY_CATALOG}")];
+                for statement in stored.into_iter().chain(removals().into_iter().take(27).map(|(statement, _)| statement)) {
                     connection.execute(AssertSqlSafe(statement)).await.unwrap();
                 }
             }
@@ -1914,14 +1933,19 @@ mod tests {
             let before = (catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap());
             let result = upgrade(db.options.clone().username(&user).password(&password)).await;
             admin.execute(AssertSqlSafe(format!("DROP USER '{user}'@'%'"))).await.unwrap();
-            if code && (rights == tables || matches!(flavor, Flavor::MySql)) {
+            let mut left = Vec::new();
+            if code && rights == tables {
                 upgrade_refused(result, "native_schema_upgrade_rights_required");
                 assert_eq!((catalog(&mut connection).await.unwrap(), stored_code(&mut connection).await.unwrap()), before);
                 assert_eq!(marker_of(&markers(&mut connection).await.unwrap(), flavor).unwrap(), Marker::Previous);
                 upgrade(db.options.clone()).await.unwrap();
             } else {
                 assert_eq!(result.unwrap().1, flavor.previous().version, "{rights}");
+                if code && matches!(flavor, Flavor::MySql) {
+                    left = vec![CHILD_SUMMARY_CATALOG; 2];
+                }
             }
+            assert_eq!(stored_code(&mut connection).await.unwrap(), left);
             upgraded(&db, &mut connection).await;
             for open in [admin, connection] {
                 open.close().await.unwrap();
