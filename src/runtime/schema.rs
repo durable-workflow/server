@@ -1,6 +1,5 @@
 //! The SQLite schema: one complete file for a new database and one step from
 //! the schema before it.
-use axum::http::StatusCode;
 use sqlx::{
     Connection, SqlSafeStr, SqliteConnection,
     migrate::{Migration, MigrationType, Migrator},
@@ -9,7 +8,7 @@ use sqlx::{
 use std::sync::OnceLock;
 use tokio::sync::OnceCell;
 
-use super::{Result, refuse, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
+use super::{Result, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
 
 /// The schema of Server 3.76.0.
 pub(super) const PREVIOUS: Previous = Previous {
