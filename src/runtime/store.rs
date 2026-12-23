@@ -3723,7 +3723,7 @@ where
                 // other no-task answer: a live lease a duplicate committed
                 // under the same request ID replays instead.
                 Err(error) if super::worker_poll_fence::is_stale_claim(&error) => {
-                    return self.no_task_answer(&body, poll_request.as_ref(), super::worker_poll_fence::STALE, encoding).await;
+                    return self.no_task_answer(&body, poll_request.as_ref(), super::worker_refusals::STALE, encoding).await;
                 }
                 other => other?,
             };

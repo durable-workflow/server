@@ -15,7 +15,8 @@
 //! were recovered, is never renewed: its poll stays stale. A registration that
 //! is gone answers `worker_not_registered` (Server #2144).
 use super::backend::Backend;
-use super::worker_poll_fence::{FENCE_ROW, NOT_REGISTERED, STALE, WorkerPollFence};
+use super::worker_poll_fence::{FENCE_ROW, WorkerPollFence};
+use super::worker_refusals::{NOT_REGISTERED, STALE};
 use super::{Result, execution::Storage, refuse, store::now, text};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};

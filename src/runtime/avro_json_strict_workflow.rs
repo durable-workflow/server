@@ -319,7 +319,7 @@ pub(super) fn admission(enabled: bool, token: Option<&str>, authority: Option<bo
         });
     }
     if authority == Some(false) {
-        return Err(refuse(StatusCode::CONFLICT, super::worker_poll_fence::STALE));
+        return Err(refuse(StatusCode::CONFLICT, super::worker_refusals::STALE));
     }
     Ok(())
 }

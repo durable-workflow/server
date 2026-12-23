@@ -1826,7 +1826,7 @@ where
             .as_deref()
             .is_none_or(|proof| task["registration_incarnation"] != proof)
         {
-            return Ok(Some(Self::registration_refusal(connection, namespace, owner, super::worker_poll_fence::STALE).await?));
+            return Ok(Some(Self::registration_refusal(connection, namespace, owner, super::worker_refusals::STALE).await?));
         }
         // Database reads can consume the remaining lease. Recheck against a
         // fresh clock after observing current registration authority.

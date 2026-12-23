@@ -554,7 +554,7 @@ store_methods! {
         poll_status: &str,
     ) -> Result<Option<Value>> {
         let (worker_id, queue) = (super::text(body, "worker_id")?, super::text(body, "task_queue")?);
-        let remembered = poll_status != super::worker_poll_fence::STALE || !self.polls_as_active_registration(body).await?;
+        let remembered = poll_status != super::worker_refusals::STALE || !self.polls_as_active_registration(body).await?;
         #[cfg(debug_assertions)]
         super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Terminal).await;
         let mut tx = self.begin().await?;
