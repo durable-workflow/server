@@ -23,6 +23,10 @@ pub enum PollPoint {
     /// (holding the transition queue and a connection) and before its first
     /// statement (Server #1355).
     Claiming,
+    /// A workflow poll's claim that has leased its task and built the answer,
+    /// before it records that answer (Server #2160).
+    #[cfg(test)]
+    Claimed,
     /// A held query-task poll's readiness probe, before it borrows its
     /// connection; keyed by the poll's worker ID (Server #1355).
     QueryReadiness,

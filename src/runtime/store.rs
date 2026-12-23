@@ -4502,6 +4502,20 @@ where
                     }
                 }
             }
+            #[cfg(test)]
+            if let Some(request) = poll_request {
+                super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Claimed).await;
+            }
+            // Reading a long history can use up the lease before the worker
+            // has the task (Server #2160). The lease then starts here.
+            if kind == "workflow" {
+                let renewed = self.cancellation_lease_expiry(&run)?;
+                if renewed - expires >= chrono::Duration::seconds(1) {
+                    Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
+                        .bind(DB::bind_time(renewed)).bind(&task_id).execute(&mut **tx).await?;
+                    claim["lease_expires_at"] = json!(super::cooperative::timestamp(renewed));
+                }
+            }
             if let Some(request_id) = request_id {
                 Self::query("INSERT INTO dw_poll_receipts(worker_id,kind,request_id,task_id,attempt,response,expires_at,namespace) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
                     .bind(worker_id).bind(kind).bind(request_id).bind(&task_id).bind(attempt).bind(DB::document(&claim)).bind(DB::bind_time(after(120))).bind(self.namespace.as_ref()).execute(&mut **tx).await?;
