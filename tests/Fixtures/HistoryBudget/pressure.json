@@ -11,14 +11,5 @@
   {"name":"byte-warning","env":{"DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD":"13","DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD":"7"},"counters":[0,7,0],"pressure":"approaching","dimensions":["size_bytes"]},
   {"name":"byte-hard","env":{"DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD":"13","DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD":"7"},"counters":[0,13,0],"pressure":"continue_as_new_recommended","dimensions":["size_bytes"]},
   {"name":"fan-out-warning","env":{"DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD":"3","DW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD":"2"},"counters":[0,0,2],"pressure":"approaching","dimensions":["fan_out"]},
-  {"name":"fan-out-hard","env":{"DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD":"3","DW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD":"2"},"counters":[0,0,3],"pressure":"continue_as_new_recommended","dimensions":["fan_out"]},
-  {"name":"legacy-event","env":{"WORKFLOW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"3","WORKFLOW_V2_HISTORY_EVENT_WARNING_THRESHOLD":"2"},"counters":[2,0,0],"pressure":"approaching","dimensions":["event_count"]},
-  {"name":"primary-wins","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"5","DW_V2_HISTORY_EVENT_WARNING_THRESHOLD":"4","WORKFLOW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"1"},"counters":[3,0,0],"pressure":"ok","dimensions":[]},
-  {"name":"primary-null-falls-back","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"(null)","WORKFLOW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"3"},"counters":[3,0,0],"pressure":"continue_as_new_recommended","dimensions":["event_count"]},
-  {"name":"legacy-null-disables","env":{"WORKFLOW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"null"},"counters":[99999,0,0],"pressure":"ok","dimensions":[]},
-  {"name":"negative-disables","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"-4"},"counters":[99999,0,0],"pressure":"ok","dimensions":[]},
-  {"name":"numeric-prefix-cast","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"5tail","DW_V2_HISTORY_EVENT_WARNING_THRESHOLD":"2.9"},"counters":[2,0,0],"pressure":"approaching","dimensions":["event_count"]},
-  {"name":"quoted-scientific-cast","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"\"2e1\""},"counters":[20,0,0],"pressure":"continue_as_new_recommended","dimensions":["event_count"]},
-  {"name":"typed-boolean-cast","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"true"},"counters":[1,0,0],"pressure":"continue_as_new_recommended","dimensions":["event_count"]},
-  {"name":"invalid-primary-disables-instead-of-legacy","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"invalid","WORKFLOW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"1"},"counters":[99999,0,0],"pressure":"ok","dimensions":[]}
+  {"name":"fan-out-hard","env":{"DW_V2_CONTINUE_AS_NEW_FAN_OUT_THRESHOLD":"3","DW_V2_HISTORY_FAN_OUT_WARNING_THRESHOLD":"2"},"counters":[0,0,3],"pressure":"continue_as_new_recommended","dimensions":["fan_out"]}
 ]

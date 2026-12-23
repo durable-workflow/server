@@ -153,16 +153,11 @@ pub(super) fn supported_sdk_versions() -> Value {
     )
 }
 
-/// `client_compatibility` (published PHP's `ClientCompatibility::info`, schema
-/// version 2), citing only protocols native serves: the auth composition
-/// contract, the control plane with its request contract, and the worker
-/// protocol. Their identities are read from the values cluster info serves, so
-/// the block cannot cite one native does not. PHP's skew refusal matrix and
-/// external execution contracts are not published by native, so they are not
-/// cited: the CLI checks every protocol the block requires.
-pub(super) fn client_compatibility(auth_composition: &Value, request_contract: &Value) -> Value {
-    let identity = |contract: &Value| json!({"schema": contract["schema"], "version": contract["version"]});
-    let served = ["auth_composition.version", "control_plane.version", "control_plane.request_contract"];
+/// `client_compatibility`: the protocols a client needs, which are the control
+/// plane with its request contract and the worker protocol. `dw` checks every
+/// protocol the block requires.
+pub(super) fn client_compatibility(request_contract: &Value) -> Value {
+    let served = ["control_plane.version", "control_plane.request_contract"];
     let mut clients = serde_json::Map::new();
     // PHP's order (sdk-php, cli, sdk-python, sdk-rust), then sdk-go and
     // sdk-typescript, which published PHP never listed.
@@ -181,9 +176,8 @@ pub(super) fn client_compatibility(auth_composition: &Value, request_contract: &
         "top_level_version_role": "informational",
         "fail_closed": true,
         "required_protocols": {
-            "auth_composition": identity(auth_composition),
             "control_plane": {"version": "2", "header": "X-Durable-Workflow-Control-Plane-Version",
-                "request_contract": identity(request_contract)},
+                "request_contract": {"schema": request_contract["schema"], "version": request_contract["version"]}},
             "worker_protocol": {"version": super::WORKER_PROTOCOL_VERSION, "header": "X-Durable-Workflow-Protocol-Version"},
         },
         "clients": clients,
@@ -245,8 +239,7 @@ mod tests {
     }
 
     fn served_compatibility() -> Value {
-        let auth: Value = serde_json::from_str(include_str!("auth-composition.v1.json")).unwrap();
-        client_compatibility(&auth, &super::super::visibility::request_contract())
+        client_compatibility(&super::super::visibility::request_contract())
     }
 
     #[test]
@@ -274,9 +267,8 @@ mod tests {
         let required = compatibility["required_protocols"].as_object().unwrap();
         let mut keys: Vec<&str> = required.keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, ["auth_composition", "control_plane", "worker_protocol"]);
+        assert_eq!(keys, ["control_plane", "worker_protocol"]);
         // The identities are the ones cluster info serves beside the block.
-        assert_eq!(required["auth_composition"], json!({"schema": "durable-workflow.v2.auth-composition.contract", "version": 1}));
         assert_eq!(required["control_plane"]["request_contract"],
             json!({"schema": "durable-workflow.v2.control-plane-request.contract", "version": 1}));
         assert_eq!(required["worker_protocol"], json!({"version": super::super::WORKER_PROTOCOL_VERSION,

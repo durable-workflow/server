@@ -30,6 +30,9 @@ use sqlx::AssertSqlSafe;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+/// `DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS` when it is unset.
+pub(super) const DEFAULT_LOOP_THROTTLE_SECONDS: u64 = 5;
+
 /// `TaskRepairPolicy::scanLimit()`.
 const SCAN_LIMIT: usize = 25;
 

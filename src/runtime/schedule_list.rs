@@ -1138,15 +1138,10 @@ where
     }
 }
 
-/// PHP signs continuation tokens with its application key, which the image
-/// entrypoint takes from `DW_SERVER_KEY`, then `APP_KEY`. Native reads the
-/// same two. Where PHP would generate a container-local key, native uses its
-/// auth token, so tokens stay valid across restarts and nodes.
+/// What signs continuation tokens: `DW_SERVER_KEY`, or the auth token, so
+/// that a token stays valid across restarts and nodes.
 fn token_secret(runtime: &Runtime) -> String {
-    ["DW_SERVER_KEY", "APP_KEY"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|key| !key.is_empty()))
-        .unwrap_or_else(|| runtime.token.to_string())
+    crate::settings::text("DW_SERVER_KEY").unwrap_or_else(|| runtime.token.to_string())
 }
 
 /// `GET /api/schedules`.

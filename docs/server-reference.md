@@ -1420,7 +1420,7 @@ Every query failure has the query response shape (`workflow_id`, `run_id`,
 | 422 | `invalid_query_arguments` | The arguments do not match the declared query contract; `validation_errors` lists each problem. |
 | 409 | `query_worker_unavailable` | No active worker on the task queue accepts query tasks. The request first waits up to `DW_QUERY_TASK_TIMEOUT` for one to register. Start or register a query-capable worker. |
 | 409 | `query_worker_incompatible` | Query-capable workers exist, but none advertise the workflow type, the run's build compatibility or its recorded definition fingerprint. Refused at once. Deploy a compatible worker. |
-| 429 | `query_task_queue_full` | The task queue already holds `DW_QUERY_TASK_MAX_PENDING_PER_QUEUE` pending queries. Retry later. |
+| 429 | `query_task_queue_full` | The task queue already holds 1024 pending queries. Retry later. |
 | 413 | `query_snapshot_exceeds_budget` | The run's history is larger than one query snapshot. |
 | 409 | worker-supplied, default `query_rejected` | The worker failed the query; `message` carries its explanation. |
 | 504 | `query_task_not_claimed` | No compatible worker claimed the query before its deadline, for example because every worker was busy. If the route disappeared meanwhile, the route's 409 reason is returned instead. Safe to retry. |
@@ -2005,26 +2005,7 @@ addition. The run's history route and the history export show the event as
 recorded. See
 [the late `workflow_sequence` on a worker's `SignalReceived`](contracts/signal-received-late-sequence.md).
 
-Long-poll wake-ups use short-lived cache-backed signal keys plus periodic
-reprobes. Multi-node deployments therefore need a shared cache backend for
-prompt wake behavior; without one, correctness still comes from the periodic
-database recheck, but wake latency will regress toward the forced recheck
-interval.
-
-Server-owned cache keys and metric label sets are governed by the bounded-growth
-policy in `config/dw-bounded-growth.php`; the human-readable inventory lives in
-`docs/bounded-growth.md`.
-
-The Server runs only as a standalone HTTP process, so cluster discovery
-publishes no `topology` manifest.
-`DW_SERVER_TOPOLOGY_SHAPE=embedded` or `split_control_execution`, and
-`DW_SERVER_PROCESS_CLASS=scheduler_node` or `worker_node`, refuse startup (see
-the configuration audit table below). PHP Server 2.x published a `topology`
-manifest with a role vocabulary, process-class assignments and a matching-role
-block, gated routes with `topology_role_unavailable`, and added a topology
-summary to `/api/health` and `/api/ready`. The native Server has none of these.
-
-Those runtime-serving write and poll routes also fail closed on bootstrap
+The runtime-serving write and poll routes fail closed on bootstrap
 blockers. If database connectivity or workflow-table migrations are not ready,
 the workflow index, workflow start/mutation routes, bridge-adapter traffic, and
 worker-protocol traffic return `503` with `reason: "workflow_v2_blocked"` plus
@@ -2041,7 +2022,7 @@ operator metrics snapshot from `GET /api/system/operator-metrics`.
 Default cluster discovery, liveness, readiness, and runtime bootstrap admission
 never build this full snapshot. Their database and CPU work stays fixed as
 workflow history and ready-task cardinality grow. Default discovery retains the
-compatibility, capability, control-plane, worker-protocol, auth-composition,
+compatibility, capability, control-plane, worker-protocol,
 limits, and static contract manifests required by public SDK and CLI preflight. Use
 `GET /api/system/health` or `GET /api/system/operator-metrics` when detailed
 backlog, projection, history, command-contract, and fleet diagnostics are
@@ -2054,10 +2035,8 @@ Its `worker_protocol` holds only `version`, `server_capabilities` and
 `external_task_input_contract` or `external_task_result_contract`, and
 `capabilities.external_executor_config_contract` and
 `capabilities.invocable_carrier_contract` are `false`. Activity handler
-mappings are not supported: setting `DW_EXTERNAL_EXECUTOR_CONFIG_PATH` or
-`DW_EXTERNAL_EXECUTOR_CONFIG_OVERLAY` refuses startup (see the configuration
-audit table below), and activity polls carry no `task.external_executor`
-block. To run work behind an HTTPS endpoint, use a service-call carrier (see
+mappings are not supported, and activity polls carry no
+`task.external_executor` block. To run work behind an HTTPS endpoint, use a service-call carrier (see
 [invocable carriers](#invocable-carriers)), which Native sends itself, or run
 an ordinary activity worker that calls the endpoint. The envelope shapes a
 service-call carrier exchanges (`external-task-input` and
@@ -2674,9 +2653,7 @@ the leased and ready tasks, the available slots and a `status`:
 | `no_active_workers` | No worker with a fresh heartbeat polls the queue. |
 
 The Server itself doesn't limit leases or dispatches, so the `server_max_…` and
-`server_remaining_…` fields are `null`. It
-[refuses to start](#settings-native-refuses) with a setting that asks for
-such a limit. To run fewer tasks at a time, lower the slots of the workers. To
+`server_remaining_…` fields are `null`. To run fewer tasks at a time, lower the slots of the workers. To
 hold a queue, pause its activity dispatch.
 
 The query-task entry reports the approximate number of pending queries on the
@@ -2695,9 +2672,7 @@ Run detail exposes `history_event_count`, `history_size_bytes`,
 pressure. The default warning is 8,000 events, 4 MiB of serialized history,
 or fan-out of 160. Continue-as-new is recommended at 10,000 events, 5 MiB,
 or fan-out of 200. Reaching any one dimension changes the pressure state.
-The Server does not cap history per run. `DW_MAX_HISTORY_EVENTS` has no
-effect: no Server release has read it, so setting it does not limit anything.
-Continue-as-new from workflow code is what bounds a long-lived history.
+The Server does not cap history per run. Continue-as-new from workflow code is what bounds a long-lived history.
 
 Plan a continuation when a run reaches `approaching`. Carry the state needed
 by the next run explicitly through the SDK's continue-as-new command, and
@@ -2961,13 +2936,10 @@ curl -H "Authorization: Bearer operator-secret" \
 Existing deployments can keep `DW_AUTH_TOKEN`. When no role tokens
 are configured, that legacy token keeps full API access. Once any role token is
 configured, the legacy token is treated as an admin token and no longer grants
-worker-plane access. Native requires `DW_AUTH_TOKEN` and has no role-only mode:
-it refuses to start with `DW_AUTH_BACKWARD_COMPATIBLE=false`.
+worker-plane access. `DW_AUTH_TOKEN` is always required.
 
-The native Server does not read named principal tokens. It refuses to start
-when `DW_PRINCIPAL_TOKENS` (or `WORKFLOW_SERVER_PRINCIPAL_TOKENS`) is set to
-anything but an empty value. For stable actor names, issue each actor its own
-runtime credential with its own `subject`, as described next.
+For stable actor names, issue each actor its own runtime credential with its
+own `subject`, as described next.
 
 Hosts that need to provision and revoke namespace credentials without a
 Server restart can enable the database-backed credential store:
@@ -2998,26 +2970,12 @@ The admin surface also supports list, show,
 `DELETE /api/runtime-credentials/{id}`. Keep a static admin credential for
 recovery; database credentials cannot grant the `admin` role.
 
-### Signature Authentication
-
-The native Server has no signature authentication. It refuses to start with
-`DW_AUTH_DRIVER=signature`, and it ignores `DW_SIGNATURE_KEY` and the
-role-scoped `DW_WORKER_SIGNATURE_KEY`, `DW_OPERATOR_SIGNATURE_KEY` and
-`DW_ADMIN_SIGNATURE_KEY`. Use bearer tokens: the role-scoped tokens above, or
-runtime credentials.
+### Without Authentication
 
 Set `DW_AUTH_DRIVER=none` to disable authentication (development only). It
-admits every request as an administrator. The native 3.x release image
-refuses `none`, under `DW_AUTH_DRIVER` or `WORKFLOW_SERVER_AUTH_DRIVER`,
-before it opens storage or binds its port; only a native development build
-accepts it.
-
-### Custom Auth Providers
-
-The native Server has no pluggable auth-provider class: it refuses to start
-with a non-empty `DW_AUTH_PROVIDER` (the retired PHP Server's Laravel
-`App\Contracts\AuthProvider` hook). Use token authentication
-above, with role-scoped credentials.
+admits every request as an administrator. A release image refuses `none`
+before it opens storage or binds its port; only a development build accepts
+it.
 
 ### Operator UI (Waterline)
 
@@ -3443,12 +3401,8 @@ how many request workers are busy.
   namespaces, now fail after 45 seconds of silence, as PostgreSQL already
   fails them after 30. Schema bootstrap and upgrade connections opened
   outside the pools keep no reply bound.
-- The per-namespace variants, `DW_WORKER_LONG_POLL_MAX_CONCURRENT_PER_NAMESPACE`
-  and `DW_QUERY_TASK_POLL_MAX_CONCURRENT_PER_NAMESPACE`, are still ignored by
-  native.
 
-There is no shared lock directory: each native process enforces its own
-caps, so `DW_POLLING_CACHE_PATH` is not needed.
+Each Server process enforces its own caps.
 
 Across Compose, plain Docker, and Kubernetes, the supported bootstrap contract
 is the same: on MySQL, MariaDB or PostgreSQL, run the image's
@@ -3692,66 +3646,40 @@ be unavailable. This remains a read probe: `write_capacity_verified=false`.
 Use an actual workflow canary to verify writes and the complete worker path.
 The runtime's lightweight bootstrap guard remains connection-only.
 
-Workflow runtime tuning uses `DW_*` environment variables. The environment
-compatibility catalog in `resources/server-environment-contract.json` records
-the setting names, defaults, and legacy aliases. Native startup audits
-these settings and identifies any values it cannot honor. Use the Native
-configuration and database settings described in this reference when
-provisioning a new Server.
-
-Rules — every `DW_*` name is stable across minor versions. Additions are
-fine; renames require a major bump with the old name alias-honored for
-one major. Set `DW_ENV_AUDIT_STRICT=1` to fail container boot when the
-audit finds drift.
-
-Admission policy values must be JSON objects. The queue admission, namespace
-request, namespace durable-state and external-payload namespace maps reject
-malformed JSON, arrays, scalars and explicit `null` at startup, regardless of `DW_ENV_AUDIT_STRICT`. An omitted setting or
-`{}` retains its empty-map default. A supplied `DW_*` value takes precedence
-over its legacy alias even when it is invalid; an invalid primary does not
-silently select the legacy policy. The error names the selected variable
-without printing its value. Correct that variable and restart every replica
-that uses it.
-
 #### Environment variable reference
 
-Native startup audits every `DW_*` setting in the environment compatibility
-catalog and gives each one of three dispositions:
+The Server reads its `DW_*` environment variables once, at startup. To change
+a setting, restart or replace every Server process that uses it.
 
-- **Honored:** native reads the setting. The tables below give its native
-  meaning.
-- **Refused unless default:** native refuses to start unless the setting is
-  unset or keeps the listed value. The startup error names the setting, the
-  accepted value and the reason. See
-  [settings native refuses](#settings-native-refuses).
-- **Ignored:** native accepts any value and changes nothing. See
-  [settings native ignores](#settings-native-ignores).
-
-Native reads its environment once, at startup. To change a setting, restart or
-replace every Server process that uses it.
+- A blank value counts as unset.
+- A switch takes `true`, `false`, `1` or `0`.
+- A value of the wrong kind or outside its range stops the Server from
+  starting. The error names the setting and never repeats its value.
+- A `DW_*` name the Server doesn't know has no effect. Startup logs a warning
+  that lists such names, and `DW_ENV_AUDIT_STRICT=1` makes it an error.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |
-| `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | `true` or `1` accepts a caller's W3C `traceparent` on workflow start, signal, update and cancellation, delivers it on opted-in workflow and activity polls, and advertises `worker_protocol.server_capabilities.observability_context`. Any other value leaves it off. See [native trace origins](observability-context.md#native-trace-origins-and-command-links). |
-| `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` | `false` | Admit a v1 `failure.causes` list on remote activity failure reports and advertise `worker_protocol.server_capabilities.activity_failure_cause_chain` in cluster discovery and registration responses. Accepts `true`, `false`, `1` or `0`; other values refuse startup. Turning it off later keeps retained lists and their reader restriction. See [Remote activity failure causes](contracts/activity-failure-cause-chain.md#discovery-and-rollout). |
-| `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` | `false` | Send activity `task.arguments` as an Avro JSON envelope to a worker that registered `avro_json_activity_arguments_v2` or `avro_json_activity_arguments_v1` and polls with its `registration_token`, falling back to the binary envelope on any bound or authority mismatch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See the [activity-poll contract](contracts/avro-json-activity-poll.md). |
-| `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
-| `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
-| `DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on `POST /api/workflows/{id}/message-streams/{stream}/messages` and advertise `capabilities.avro_json_message_stream_input_v1` in cluster discovery. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON message-stream input](#avro-json-message-stream-input). |
-| `DW_AVRO_JSON_UPDATE_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on both update routes, `POST /api/workflows/{id}/update/{name}` and `POST /api/workflows/{id}/runs/{runId}/update/{name}`, and advertise `capabilities.avro_json_update_input_v1` in cluster discovery. Independent of the signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON update input](#avro-json-update-input). |
-| `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON signal input](#avro-json-signal-input). |
-| `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
-| `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in every payload member a workflow worker writes: workflow-task completion and checkpoint commands, the activity continuation's result and commands, and the query completion's `result_envelope`. Advertise `capabilities.avro_json_workflow_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [Avro JSON workflow-worker input](#avro-json-workflow-worker-input). |
-| `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` | `false` | Send every payload of a workflow-task response as Avro JSON to a worker that registered `avro_json_workflow_task_responses_v2` or `avro_json_workflow_task_responses_v1` and sends its `registration_token`, falling back to binary for the whole response on any authority, payload or bound mismatch. History pages over the response bound are shortened instead. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or `true` without workflow-worker input, refuse startup. See [Avro JSON workflow-task responses](#avro-json-workflow-task-responses). |
-| `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` | `false` | Serve activity workers registered with `avro_json_strict_v1` without ever sending them binary Avro. Requires `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON activity workers](#strict-avro-json-activity-workers). |
-| `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` | `false` | Serve workflow workers registered with `avro_json_strict_v1` and `avro_json_workflow_task_responses_v2` (or `_v1`) without ever sending them binary Avro; tasks they cannot read are marked and left to binary-capable workers. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` and `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`. Accepts `true`, `false`, `1` or `0`; other values, or the switch on without both of those, refuse startup. See [Strict Avro JSON workflow workers](#strict-avro-json-workflow-workers). |
+| `DW_OBSERVABILITY_CONTEXT_ENABLED` | `false` | Accept a caller's W3C `traceparent` on workflow start, signal, update and cancellation, deliver it on opted-in workflow and activity polls, and advertise `worker_protocol.server_capabilities.observability_context`. See [native trace origins](observability-context.md#native-trace-origins-and-command-links). |
+| `DW_ACTIVITY_FAILURE_CAUSES_ENABLED` | `false` | Admit a v1 `failure.causes` list on remote activity failure reports and advertise `worker_protocol.server_capabilities.activity_failure_cause_chain` in cluster discovery and registration responses. Turning it off later keeps retained lists and their reader restriction. See [Remote activity failure causes](contracts/activity-failure-cause-chain.md#discovery-and-rollout). |
+| `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` | `false` | Send activity `task.arguments` as an Avro JSON envelope to a worker that registered `avro_json_activity_arguments_v2` or `avro_json_activity_arguments_v1` and polls with its `registration_token`, falling back to the binary envelope on any bound or authority mismatch. See the [activity-poll contract](contracts/avro-json-activity-poll.md). |
+| `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the keyed current-run signal route and advertise `capabilities.avro_json_signal_input_v1` in cluster discovery. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on the selected-run signal route, `POST /api/workflows/{id}/runs/{runId}/signal/{name}`, and advertise `capabilities.avro_json_selected_run_signal_input_v1` in cluster discovery. Independent of the keyed switch. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on `POST /api/workflows/{id}/message-streams/{stream}/messages` and advertise `capabilities.avro_json_message_stream_input_v1` in cluster discovery. Independent of the other Avro JSON switches. See [Avro JSON message-stream input](#avro-json-message-stream-input). |
+| `DW_AVRO_JSON_UPDATE_INPUT_ENABLED` | `false` | Accept an Avro JSON `input` envelope on both update routes, `POST /api/workflows/{id}/update/{name}` and `POST /api/workflows/{id}/runs/{runId}/update/{name}`, and advertise `capabilities.avro_json_update_input_v1` in cluster discovery. Independent of the signal switches. See [Avro JSON update input](#avro-json-update-input). |
+| `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` | `false` | Accept an Avro JSON `signal_input` envelope on `POST /api/workflows/{id}/signal-with-start/{name}` and advertise `capabilities.avro_json_signal_with_start_input_v1` in cluster discovery. The start `input` stays binary. Independent of the other signal switches. See [Avro JSON signal input](#avro-json-signal-input). |
+| `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in the activity completion `result`, the activity failure's `failure.details` and the activity heartbeat `details`, and advertise `capabilities.avro_json_activity_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. See [Avro JSON activity-worker input](#avro-json-activity-worker-input). |
+| `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` | `false` | Accept an Avro JSON envelope in every payload member a workflow worker writes: workflow-task completion and checkpoint commands, the activity continuation's result and commands, and the query completion's `result_envelope`. Advertise `capabilities.avro_json_workflow_worker_input_v1` in cluster discovery. Stored payloads stay binary. Independent of the other Avro JSON switches. See [Avro JSON workflow-worker input](#avro-json-workflow-worker-input). |
+| `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` | `false` | Send every payload of a workflow-task response as Avro JSON to a worker that registered `avro_json_workflow_task_responses_v2` or `avro_json_workflow_task_responses_v1` and sends its `registration_token`, falling back to binary for the whole response on any authority, payload or bound mismatch. History pages over the response bound are shortened instead. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`. On without it, the Server refuses to start. See [Avro JSON workflow-task responses](#avro-json-workflow-task-responses). |
+| `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` | `false` | Serve activity workers registered with `avro_json_strict_v1` without ever sending them binary Avro. Requires `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. On without both of those, the Server refuses to start. See [Strict Avro JSON activity workers](#strict-avro-json-activity-workers). |
+| `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` | `false` | Serve workflow workers registered with `avro_json_strict_v1` and `avro_json_workflow_task_responses_v2` (or `_v1`) without ever sending them binary Avro; tasks they cannot read are marked and left to binary-capable workers. Requires `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` and `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`. On without both of those, the Server refuses to start. See [Strict Avro JSON workflow workers](#strict-avro-json-workflow-workers). |
 | `DW_EXTERNAL_PAYLOAD_COMPLETION_MAX_BYTES` | (unset) | Distinct bytes permitted across immutable upload slots in one leased completion; defaults to `DW_EXTERNAL_PAYLOAD_MAX_BYTES`. |
 | `DW_BIND_ADDRESS` | `127.0.0.1:8080` (the native image sets `0.0.0.0:8080`) | Address and port the native HTTP server listens on. |
-| `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. Accepts `true`, `false`, `1` or `0`; other values refuse startup. See [staged workflow patches](workflow-tasks.md#staged-patches). |
-| `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING` | `false` | Let tracked claims author grouped workflow-turn inputs. Requires `DW_WORKFLOW_TURN_ENROLLMENT`. Accepts `true`, `false`, `1` or `0`; other values, or the setting on without enrollment, refuse startup. |
+| `DW_WORKFLOW_TURN_ENROLLMENT` | `false` | Admit new runs using logical workflow turns and let operators stage and activate workflow patches. See [staged workflow patches](workflow-tasks.md#staged-patches). |
+| `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING` | `false` | Let tracked claims author grouped workflow-turn inputs. Requires `DW_WORKFLOW_TURN_ENROLLMENT`. On without enrollment, the Server refuses to start. |
 | `DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD` | `3` | Lost leases after which an open workflow task is flagged for attention in task diagnostics and the workflow list. A value that is not a positive integer uses the default. |
 | `DW_SERVER_ID` | the host name | Identifier for this Server process, reported as `server_id` in cluster discovery. |
-| `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, native uses `APP_KEY`, then `DW_AUTH_TOKEN`, so tokens stay valid across restarts. Give every replica the same value. |
+| `DW_SERVER_KEY` | (unset) | Key that signs schedule list continuation tokens. Unset, the Server uses `DW_AUTH_TOKEN`. Give every replica the same value. |
 | `DW_AUTH_DRIVER` | `token` | `token`, the only driver a release image accepts. `none` admits every request as an administrator and only a development build accepts it. Any other value, including `signature`, refuses startup. |
 | `DW_AUTH_TOKEN` | (required) | Shared bearer token. Native refuses to start without it. With no role token set it has full access; once a role token is set it acts as an admin token and no longer reaches the worker plane. |
 | `DW_WORKER_TOKEN` | (unset) | Bearer token for worker registration, deregistration, polling, heartbeat, and completion. |
@@ -3777,10 +3705,11 @@ replace every Server process that uses it.
 | `DW_WATERLINE_COOKIE_SECURE` | by address | Whether the session cookie is `Secure`. Unset: yes, except for a page on `http://localhost`. |
 | `DW_WATERLINE_SESSION_TTL_SECONDS` | `28800` | Absolute session lifetime, from 300 to 86400 seconds. |
 | `DW_WATERLINE_SESSION_IDLE_SECONDS` | `1800` | Idle timeout, from 60 seconds up to the lifetime; defaults to the lifetime when that is shorter. |
-| `DW_WATERLINE_ENV_NAME` | (unset) | Environment badge name shown by Waterline, at most 64 characters. Replaces `WATERLINE_ENV_NAME`, which is still read when this is unset. |
-| `DW_WATERLINE_ENV_COLOR` | `neutral` | Badge color: `blue`, `green`, `orange`, `purple`, `red`, `yellow` or `neutral`. Needs `DW_WATERLINE_ENV_NAME`. Replaces `WATERLINE_ENV_COLOR`. |
+| `DW_WATERLINE_ENV_NAME` | (unset) | Environment badge name shown by Waterline, at most 64 characters. |
+| `DW_WATERLINE_ENV_COLOR` | `neutral` | Badge color: `blue`, `green`, `orange`, `purple`, `red`, `yellow` or `neutral`. Needs `DW_WATERLINE_ENV_NAME`. |
 | `DW_WORKER_POLL_TIMEOUT` | `30` | Seconds the server holds a poll open. |
-| `DW_WORKER_LONG_POLL_MAX_CONCURRENT` | (unset) | Node-wide cap on held workflow and activity long-poll waits. A poll that would wait past it is answered at once with `429 long_poll_capacity_exhausted` and `Retry-After: 1`. Unset or not a number, waits are unbounded; `0` refuses every wait. See [Native long-poll capacity](#native-long-poll-capacity). |
+| `DW_QUERY_TASK_POLL_TIMEOUT` | `5` | Longest a query-task poll is held, in seconds. |
+| `DW_WORKER_LONG_POLL_MAX_CONCURRENT` | (unset) | Node-wide cap on held workflow and activity long-poll waits. A poll that would wait past it is answered at once with `429 long_poll_capacity_exhausted` and `Retry-After: 1`. Unset, waits are unbounded; `0` refuses every wait. See [Native long-poll capacity](#native-long-poll-capacity). |
 | `DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS` | (unset) | Request-pool database connections that worker poll probes leave free for health, readiness and control-plane requests. Unset, none are reserved; the held-poll work listed under [native long-poll capacity](#native-long-poll-capacity) still leaves the request pool's last connection free. |
 | `DW_QUERY_TASK_POLL_MAX_CONCURRENT` | (unset) | Node-wide cap on held query-task and update-validation poll waits, separate from `DW_WORKER_LONG_POLL_MAX_CONCURRENT` so idle workflow and activity polls cannot starve live queries. A pending query is still claimed before a poll waits. Unset, waits are unbounded. |
 | `DW_EXPIRED_WORKFLOW_TASK_RECOVERY_SCAN_LIMIT` | `5` | Most workflow tasks leased to each stale worker that one poll probe recovers, at least 1. |
@@ -3790,24 +3719,34 @@ replace every Server process that uses it.
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |
 | `DW_QUERY_TASK_TTL_SECONDS` | `180` | Retention floor for query-task result rows. Effective retention is `max(60, DW_QUERY_TASK_TTL_SECONDS, DW_QUERY_TASK_TIMEOUT + max(1, DW_QUERY_TASK_LEASE_TIMEOUT) + 60)` seconds. Retention does not extend query execution authority. |
 | `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). |
-| `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, an integer from 1 to 86400 seconds; any other value refuses startup. |
+| `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, from 1 to 86400 seconds. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
 | `DW_WORKER_HEARTBEAT_INTERVAL_SECONDS` | `10` | Cadence in seconds advertised to SDK workers for fleet heartbeats, kept between 1 and 3600. |
-| `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history, an integer from 1 to 365 days; namespaces can override it. Any other value refuses startup. |
+| `DW_HISTORY_RETENTION_DAYS` | `30` | Default retention for closed-run history, from 1 to 365 days; namespaces can override it. |
 | `DW_MAX_PAYLOAD_BYTES` | `2097152` | Max serialized bytes for a single payload, advertised as `limits.max_payload_bytes` in cluster discovery. |
 | `DW_EXTERNAL_PAYLOAD_MAX_BYTES` | `67108864` | Max encoded bytes accepted by the authenticated runtime external-payload transport. |
 | `DW_EXTERNAL_PAYLOAD_REQUEST_TIMEOUT` | `30` | Advertised upload/fetch request-timeout budget in seconds. |
 | `DW_EXTERNAL_PAYLOAD_UPLOAD_EXPIRY` | `3600` | Seconds an unclaimed uploaded reference remains valid. |
 | `DW_MAX_MEMO_BYTES` | `262144` | Max serialized bytes for a schedule's memo, advertised as `limits.max_memo_bytes` in cluster discovery. A workflow run's memo is bounded by `DW_V2_LIMIT_MEMO_SIZE_BYTES`. |
 | `DW_MAX_SEARCH_ATTRIBUTES` | `100` | Max search attributes per workflow. |
+| `DW_MAX_SEARCH_ATTRIBUTE_KEY_LENGTH` | `128` | Longest name of a search attribute, in characters. |
+| `DW_MAX_SEARCH_ATTRIBUTE_VALUE_BYTES` | `2048` | Bytes of one search attribute value. |
+| `DW_EXTERNAL_PAYLOAD_MAX_BYTES_PER_NAMESPACE`, `DW_EXTERNAL_PAYLOAD_MAX_OBJECTS_PER_NAMESPACE` | (unset) | Bytes and objects of external payloads each namespace may store. Unset, only the hard limits apply. |
+| `DW_EXTERNAL_PAYLOAD_HARD_MAX_BYTES_PER_NAMESPACE`, `DW_EXTERNAL_PAYLOAD_HARD_MAX_OBJECTS_PER_NAMESPACE` | (unset) | Upper bounds that also hold for the overrides. |
+| `DW_EXTERNAL_PAYLOAD_NAMESPACE_OVERRIDES` | `{}` | JSON object with a namespace's own limits, such as `{"billing":{"max_bytes":1073741824,"max_objects":10000}}`. |
+| `DW_STORAGE_ADMISSION_FILE`, `DW_STORAGE_ADMISSION_SOURCE`, `DW_STORAGE_ADMISSION_MAX_AGE_SECONDS` | (unset), (unset), `15` | Stop new work before the disk is full. See [storage admission](storage-admission.md). |
+| `DW_TASK_DELIVERY_SEAL_KEYS` | (unset) | Keys that seal task delivery offers; unset, the Server makes no offers. See [task delivery offers](contracts/task-delivery-offers.md). |
+| `DW_UPDATE_VALIDATION_TIMEOUT` | `10` | Seconds an update waits for a worker to validate it. |
+| `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` | `5` | Seconds a worker has to answer a validation task it claimed. |
+| `DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` | `200` | Prepared statements kept on each MySQL, MariaDB or PostgreSQL connection, from 0 to 4095. See [prepared statements](database.md#prepared-statements). |
+| `DW_NATIVE_POLL_SWEEP_INTERVAL_MS`, `DW_NATIVE_POLL_SWEEP_BATCH_SIZE` | `1000`, `256` | How often expired poll answers are deleted, and how many at a time. |
 | `DW_MAX_PENDING_ACTIVITIES` | `2000` | Advertised as `limits.max_pending_activities` in cluster discovery. The per-run cap native enforces is `DW_V2_LIMIT_PENDING_ACTIVITIES`. |
 | `DW_MAX_PENDING_CHILDREN` | `2000` | Advertised as `limits.max_pending_children` in cluster discovery. The per-run cap native enforces is `DW_V2_LIMIT_PENDING_CHILDREN`. |
 | `DW_COMPRESSION_ENABLED` | `true` | gzip- or deflate-encode JSON responses of 1024 bytes or more when the request's `Accept-Encoding` allows it. |
-| `DW_ENV_AUDIT_STRICT` | `0` | `1` makes startup refuse when the audit finds unknown or legacy `DW_*` names. |
+| `DW_ENV_AUDIT_STRICT` | `false` | Refuse to start when the environment holds a `DW_*` name the Server doesn't know. |
 
-These workflow-engine settings use the `DW_V2_*` prefix. Native also reads
-each one's `WORKFLOW_V2_*` legacy name when the `DW_V2_*` name is unset.
+These workflow-engine settings use the `DW_V2_*` prefix.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |
@@ -3827,78 +3766,11 @@ each one's `WORKFLOW_V2_*` legacy name when the `DW_V2_*` name is unset.
 | `DW_V2_LIMIT_PENDING_UPDATES` | `500` | Accepted updates a run may hold. |
 | `DW_V2_LIMIT_PAYLOAD_SIZE_BYTES` | `2097152` | Bytes of one serialized payload. |
 | `DW_V2_LIMIT_MEMO_SIZE_BYTES` | `262144` | Bytes of a workflow run's memo. |
-| `DW_V2_LIMIT_HISTORY_TRANSACTION_SIZE` | `5000` | History events one workflow-task completion or Waterline v1 projection import may write. |
-| `DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES` | four workflow-task completion caps, `134217728` by default | History bytes one workflow-task completion or Waterline v1 projection import may write. Zero disables this dimension. Unset, native uses four times `limits.max_workflow_task_completion_bytes` (never below 16 MiB), so a completion the wire cap admits, whose scheduled activities repeat their arguments in history, can be recorded. A completion over any history-transaction limit is refused with `409` and names `limit_kind`, `current_value` and `configured_limit`. |
+| `DW_V2_LIMIT_HISTORY_TRANSACTION_SIZE` | `5000` | History events one workflow-task completion may write. |
+| `DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES` | four workflow-task completion caps, `134217728` by default | History bytes one workflow-task completion may write. Zero disables this dimension. Unset, native uses four times `limits.max_workflow_task_completion_bytes` (never below 16 MiB), so a completion the wire cap admits, whose scheduled activities repeat their arguments in history, can be recorded. A completion over any history-transaction limit is refused with `409` and names `limit_kind`, `current_value` and `configured_limit`. |
+| `DW_V2_LIMIT_HISTORY_TRANSACTION_ROWS` | `20000` | Rows one workflow-task completion may write: history events, the run position each one advances, and local activities. Zero disables this dimension. |
 | `DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS` | `5` | Minimum seconds between throttled task-repair passes, shared across scopes in the same process. `0` disables the throttle. |
 | `DW_V2_MATCHING_ROLE_QUEUE_WAKE` | `true` | `false` or `0` turns off the maintenance loop's repair pass, which recovers expired and orphaned tasks. Timers, schedules and deadlines still fire. Native has no separate repair process, so leave it unset. |
-
-##### Settings native refuses
-
-Native refuses to start unless each of these settings is unset or keeps the
-listed value.
-
-| Reason | Settings and accepted values |
-| --- | --- |
-| Native runs only as a standalone HTTP server process. | `DW_MODE`: unset or `service`<br />`DW_SERVER_PROCESS_CLASS`: unset or not `scheduler_node` or `worker_node`<br />`DW_SERVER_TOPOLOGY_SHAPE`: unset or not `embedded` or `split_control_execution` |
-| Native hands tasks only to polling workers. | `DW_TASK_DISPATCH_MODE`: unset or `poll` |
-| Native serves `default` to requests that name no namespace. | `DW_DEFAULT_NAMESPACE`: unset or `default` |
-| Native has only its built-in token authentication. It has no auth-provider hook, no named principal tokens and no role-only mode. | `DW_AUTH_PROVIDER`: unset or empty<br />`DW_PRINCIPAL_TOKENS`: unset or empty<br />`DW_AUTH_BACKWARD_COMPATIBLE`: unset or `true` |
-| Native never trusts forwarded attribution headers. | `DW_TRUST_FORWARDED_ATTRIBUTION_HEADERS`: unset or `false` |
-| Native implements one worker protocol version. | `DW_WORKER_PROTOCOL_VERSION`: unset or the version in cluster discovery's `worker_protocol.version` |
-| Native has no external executor configuration. | `DW_EXTERNAL_EXECUTOR_CONFIG_PATH`: unset or empty<br />`DW_EXTERNAL_EXECUTOR_CONFIG_OVERLAY`: unset or empty |
-| Native has no task admission limits. | `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_QUEUE`, `DW_WORKFLOW_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE`, `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE`, `DW_WORKFLOW_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE`, `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_QUEUE`, `DW_ACTIVITY_TASK_MAX_ACTIVE_LEASES_PER_NAMESPACE`, `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE`, `DW_ACTIVITY_TASK_MAX_DISPATCHES_PER_MINUTE_PER_NAMESPACE`: unset, empty or not a positive number<br />`DW_TASK_QUEUE_ADMISSION_OVERRIDES`: unset or `{}` |
-| Native has no namespace request admission limits. | `DW_NAMESPACE_MAX_CONCURRENT_REQUESTS`, `DW_NAMESPACE_HARD_MAX_CONCURRENT_REQUESTS`, `DW_NAMESPACE_MAX_REQUESTS_PER_MINUTE`, `DW_NAMESPACE_HARD_MAX_REQUESTS_PER_MINUTE`: unset or empty<br />`DW_NAMESPACE_ADMISSION_OVERRIDES`: unset or `{}` |
-| Native has no namespace durable-state limits. | `DW_NAMESPACE_DURABLE_LIMITS`, `DW_NAMESPACE_DURABLE_HARD_LIMITS`, `DW_NAMESPACE_DURABLE_OVERRIDES`: unset or `{}` |
-| Native has no service boundary policy. | `DW_SERVICE_BOUNDARY_CROSS_NAMESPACE_DEFAULT`: unset or `allow`<br />`DW_SERVICE_BOUNDARY_NAMESPACE_OVERRIDES`: unset or `{}`<br />`DW_SERVICE_BOUNDARY_MAX_IN_FLIGHT`, `DW_SERVICE_BOUNDARY_HARD_MAX_IN_FLIGHT`, `DW_SERVICE_BOUNDARY_NAMESPACE_MAX_IN_FLIGHT`, `DW_SERVICE_BOUNDARY_RATE_LIMIT_PER_MINUTE`, `DW_SERVICE_BOUNDARY_HARD_RATE_LIMIT_PER_MINUTE`, `DW_SERVICE_BOUNDARY_NAMESPACE_RATE_LIMIT_PER_MINUTE`: unset or empty |
-| Native cannot apply a changed pending query task cap. | `DW_QUERY_TASK_MAX_PENDING_PER_QUEUE`: unset or `1024` |
-| Native cannot apply a changed metrics series limit. | `DW_METRICS_PROMETHEUS_ACTIVITY_SERIES_LIMIT`, `DW_METRICS_PROMETHEUS_TASK_QUEUE_SERIES_LIMIT`, `DW_METRICS_PROMETHEUS_WORKFLOW_SERIES_LIMIT`: unset or `100`<br />`DW_METRICS_WORKFLOW_TASK_FAILURE_TYPE_LIMIT`: unset or `20` |
-| Native cannot apply a changed Nexus operation limit. | `DW_MAX_NEXUS_OPERATIONS_PER_CALLER`: unset or `200`<br />`DW_MAX_OPERATION_NAME_LENGTH`: unset or `256` |
-| Native stores external payloads only on its local disk. | `DW_EXTERNAL_PAYLOAD_S3_BUCKET`: unset or empty |
-| Native does not publish package provenance. | `DW_EXPOSE_PACKAGE_PROVENANCE`: unset or `false` |
-| Native does not run Workflow 1 workflows. | `DW_V1_ENABLED`: unset or `false` |
-| Native has no memo migration recovery mode. | `DW_WORKFLOW_MEMO_MIGRATION_RECOVERY`: unset or empty |
-| Native keeps workflow tables on its one database connection. | `DW_STORAGE_CONNECTION`: unset, empty or the `DB_CONNECTION` name |
-| Native does not convert pre-UTC schedule timestamps. | `DW_V2_LEGACY_SCHEDULE_STORAGE_TIMEZONE`: unset or empty |
-| Native pins runs to registered worker build ids only; it has no server-wide compatibility markers. | `DW_V2_NAMESPACE`, `DW_V2_CURRENT_COMPATIBILITY`, `DW_V2_SUPPORTED_COMPATIBILITIES`, `DW_V2_COMPATIBILITY_NAMESPACE`: unset or empty<br />`DW_V2_COMPATIBILITY_HEARTBEAT_TTL`: unset or `30` |
-| Native always pins runs to their recorded workflow definition. | `DW_V2_PIN_TO_RECORDED_FINGERPRINT`: unset or `true` |
-| Native cannot apply a changed structural limit. | `DW_V2_LIMIT_COMMAND_BATCH_SIZE`: unset or `1000` |
-| Native cannot apply changed task repair timing. | `DW_V2_TASK_REPAIR_REDISPATCH_AFTER_SECONDS`: unset or `3`<br />`DW_V2_TASK_REPAIR_SCAN_LIMIT`: unset or `25`<br />`DW_V2_TASK_REPAIR_FAILURE_BACKOFF_MAX_SECONDS`: unset or `60` |
-| Native does not report a multi-node declaration. | `DW_V2_MULTI_NODE`: unset or `false` |
-| Native does not validate worker fleet compatibility. | `DW_V2_FLEET_VALIDATION_MODE`: unset or not `fail` |
-| Native reports no payload codec issues. New payloads are always Avro. | `DW_SERIALIZER`: unset, empty or `avro` |
-
-The admission, durable-state and service-boundary maps must also be JSON
-objects: malformed JSON, arrays, scalars and explicit `null` refuse startup,
-as described above.
-
-##### Settings native ignores
-
-Native accepts these settings with any value and they change nothing:
-
-| Settings | Why native ignores them |
-| --- | --- |
-| `DW_SIGNATURE_KEY`, `DW_WORKER_SIGNATURE_KEY`, `DW_OPERATOR_SIGNATURE_KEY`, `DW_ADMIN_SIGNATURE_KEY` | Native has no signature authentication; it refuses `DW_AUTH_DRIVER=signature`. |
-| `DW_CALLER_TYPE_HEADER`, `DW_CALLER_LABEL_HEADER`, `DW_AUTH_STATUS_HEADER`, `DW_AUTH_METHOD_HEADER` | Native never reads forwarded attribution headers. |
-| `DW_WORKER_POLL_INTERVAL_MS`, `DW_WORKER_POLL_SIGNAL_CHECK_INTERVAL_MS`, `DW_WAKE_SIGNAL_TTL_SECONDS`, `DW_POLLING_CACHE_PATH` | Native wakes held polls in process and keeps no polling cache. |
-| `DW_WORKER_LONG_POLL_MAX_CONCURRENT_PER_NAMESPACE`, `DW_QUERY_TASK_POLL_MAX_CONCURRENT_PER_NAMESPACE` | Native's long-poll caps are node-wide only. |
-| `DW_MAX_TASKS_PER_POLL` | A native poll leases at most one task. |
-| `DW_SQLITE_CLAIM_LOCK_TTL_SECONDS`, `DW_SQLITE_CLAIM_LOCK_WAIT_SECONDS` | Native's SQLite backend has no cache-backed claim gate. |
-| `DW_DUE_TIMER_RECOVERY_SCAN_LIMIT`, `DW_EXPIRED_WORKFLOW_TASK_RECOVERY_TTL_SECONDS` | Native has no per-poll timer recovery scan and no recovery pass interval. |
-| `DW_MAX_HISTORY_EVENTS` | No Server release reads it and history per run is not capped. Bound long histories with continue-as-new. |
-| `DW_EXTERNAL_PAYLOAD_S3_ACCESS_KEY_ID`, `DW_EXTERNAL_PAYLOAD_S3_SECRET_ACCESS_KEY`, `DW_EXTERNAL_PAYLOAD_S3_SESSION_TOKEN`, `DW_EXTERNAL_PAYLOAD_S3_REGION`, `DW_EXTERNAL_PAYLOAD_S3_ENDPOINT`, `DW_EXTERNAL_PAYLOAD_S3_USE_PATH_STYLE_ENDPOINT` | Native stores external payloads only on its local disk; it refuses a non-empty `DW_EXTERNAL_PAYLOAD_S3_BUCKET`. |
-| `DW_OBSERVABILITY_BAGGAGE_ALLOWLIST` | Native trace origins carry only `traceparent` and discard baggage. |
-| `DW_PACKAGE_PROVENANCE_PATH` | Native does not publish package provenance. |
-| `DW_BOOTSTRAP_RETRIES`, `DW_BOOTSTRAP_DELAY_SECONDS` | Native has no bootstrap entrypoint. It waits at startup until its database is reachable or the process is stopped. |
-| `DW_V2_TASK_DISPATCH_MODE` | Native hands tasks only to polling workers. |
-| `DW_V2_UPDATE_WAIT_POLL_INTERVAL_MS` | Native has no update-stage poll interval setting. |
-| `DW_V2_GUARDRAILS_BOOT`, `DW_V2_LIMIT_WARNING_THRESHOLD_PERCENT` | Native has no boot-time guardrail report and no structural limit warnings. |
-| `DW_V2_LIMIT_SEARCH_ATTRIBUTE_SIZE_BYTES` | Native bounds search attributes with `DW_MAX_SEARCH_ATTRIBUTES`, `DW_MAX_SEARCH_ATTRIBUTE_KEY_LENGTH` and `DW_MAX_SEARCH_ATTRIBUTE_VALUE_BYTES`. |
-| `DW_V2_VALIDATE_CACHE_BACKEND`, `DW_V2_CACHE_VALIDATION_MODE` | Native has no long-poll cache backend to validate. |
-| `DW_V2_TENANCY_ORGANIZATION`, `DW_V2_TENANCY_PROJECT`, `DW_V2_TENANCY_ENVIRONMENT` | Native reports no tenancy labels. |
-
-Legacy `WORKFLOW_*`, `WORKFLOW_V2_*` and `ACTIVITY_*` names are still honored
-as fallbacks. The startup audit logs a rename hint for each one it sees, and
-`DW_ENV_AUDIT_STRICT=1` refuses to start with any of them.
 
 ## Writing Workers
 

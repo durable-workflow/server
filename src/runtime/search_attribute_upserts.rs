@@ -3,7 +3,7 @@
 //! the namespace's registered types and resolves its storage type. The
 //! Workflow package's `UpsertSearchAttributesCall` then normalizes the values,
 //! and `SearchAttributeUpsertService` stores them as typed rows.
-use std::{collections::BTreeMap, env};
+use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Timelike, Utc};
@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 use super::{
-    Result, backend::Backend, laravel_validation::failure_messages, memo_limits, refuse,
+    Result, backend::Backend, laravel_validation::failure_messages, refuse,
     transaction::Transaction,
     store::{Store, now},
 };
@@ -62,29 +62,11 @@ pub(super) struct Limits {
 }
 
 impl Limits {
-    pub(super) fn from_env() -> Result<Self> {
-        let read = |primary: &str, legacy: &str, default: i64| -> Result<i64> {
-            let value = |key: &str| match env::var(key) {
-                Ok(value) => Ok(Some(value)),
-                Err(env::VarError::NotPresent) => Ok(None),
-                Err(env::VarError::NotUnicode(_)) => {
-                    Err(refuse(StatusCode::BAD_REQUEST, "invalid_search_attribute_configuration"))
-                }
-            };
-            let primary = value(primary)?.filter(|value| !memo_limits::typed_null(value));
-            Ok(match primary.or(value(legacy)?) {
-                Some(value) => memo_limits::cast_integer(&value),
-                None => default,
-            })
-        };
-        Ok(Self {
-            key_length: read("DW_MAX_SEARCH_ATTRIBUTE_KEY_LENGTH", "WORKFLOW_MAX_SEARCH_ATTRIBUTE_KEY_LENGTH", 128)?,
-            value_bytes: read(
-                "DW_MAX_SEARCH_ATTRIBUTE_VALUE_BYTES",
-                "WORKFLOW_MAX_SEARCH_ATTRIBUTE_VALUE_BYTES",
-                2048,
-            )?,
-        })
+    pub(super) fn from_env() -> Self {
+        Self {
+            key_length: crate::settings::integer("DW_MAX_SEARCH_ATTRIBUTE_KEY_LENGTH").unwrap_or(128),
+            value_bytes: crate::settings::integer("DW_MAX_SEARCH_ATTRIBUTE_VALUE_BYTES").unwrap_or(2048),
+        }
     }
 
     fn keyword_bytes(&self) -> i64 {
@@ -626,7 +608,7 @@ pub(super) fn start_search_attributes(
     let Some(attributes) = attribute_map(&json!({"attributes": value})).filter(|attributes| !attributes.is_empty()) else {
         return Ok(None);
     };
-    let types = validate(definitions, &attributes, &Map::new(), &Limits::from_env()?).map_err(|messages| {
+    let types = validate(definitions, &attributes, &Map::new(), &Limits::from_env()).map_err(|messages| {
         failure_messages(vec![("search_attributes".to_owned(), messages)]).expect("messages")
     })?;
     Ok(Some(StartSearchAttributes { authored: attributes, types }))
@@ -887,7 +869,7 @@ where
             .iter()
             .map(|row| Ok((DB::string(row, "name")?, DB::string(row, "type")?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let types = validate(&definitions, &attributes, &declared, &Limits::from_env()?).map_err(|messages| {
+        let types = validate(&definitions, &attributes, &declared, &Limits::from_env()).map_err(|messages| {
             failure_messages(vec![(format!("commands.{index}.attributes"), messages)]).expect("messages")
         })?;
         let prepared = prepare(&attributes, &types, &format!("commands.{index}.attributes"))?;

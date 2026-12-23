@@ -295,7 +295,7 @@ async fn reserved_connections_keep_readiness_fast_under_unbounded_waits() {
 async fn unset_settings_leave_every_wait_unbounded() {
     let database = TestDatabase::new().await;
     // Unset in the environment, as PHP outside its CLI server.
-    assert_eq!(Settings::from_lookup(|_| None), Settings::default());
+    assert_eq!(Settings::from_env(), Settings::default());
     let app = router(database.open().await.unwrap());
     workers(&app).await;
     let mut polls: Vec<_> = (0..12).map(|_| spawn_poll(&app, "default", WORKFLOW, "worker", 1)).collect();

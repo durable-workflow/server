@@ -24,6 +24,9 @@ pub(super) const AUTHORED_WAIT_SQL: &str = "SELECT payload FROM workflow_history
 /// Scope openings, delivered scope boundaries and service call events.
 pub(super) const AUTHORED_SCOPES_SQL: &str = "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','CancellationScopeDelivered','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled')";
 
+/// How long a closed run is kept, unless its namespace says otherwise.
+pub(super) const DEFAULT_RETENTION_DAYS: i64 = 30;
+
 /// The SDKs whose replay skips every member of a parallel group that was
 /// cancelled before it was scheduled. Go's replay takes such a group as one
 /// step, and any other runtime keeps that count (Server #2050).
@@ -731,7 +734,7 @@ where
             memo_codec: Arc::new(Semaphore::new(1)),
             memo_size_limit: Some(262_144),
             history_budget: super::history_budget::Config::default(),
-            default_history_retention_days: crate::config_audit::DEFAULT_HISTORY_RETENTION_DAYS,
+            default_history_retention_days: DEFAULT_RETENTION_DAYS,
             activity_failure_causes: false,
             invocable_carriers: Arc::default(),
             strict_workflow: None,
@@ -739,10 +742,7 @@ where
             #[cfg(debug_assertions)]
             grouped_timeout_fixture: Default::default(),
             workflow_task_lease_seconds: 60,
-            workflow_task_lost_lease_attention_threshold: std::env::var("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .filter(|threshold| *threshold > 0)
+            workflow_task_lost_lease_attention_threshold: crate::settings::integer("DW_V2_WORKFLOW_TASK_LOST_LEASE_ATTENTION_THRESHOLD")
                 .unwrap_or(super::task_attention::DEFAULT_THRESHOLD),
             activity_task_lease_seconds: 300,
             update_wait_seconds: 10,
@@ -752,7 +752,7 @@ where
             workflow_task_recovery_scan_limit: 5,
             repair_codec: Arc::new(Semaphore::new(1)),
             repair_pass_at: Arc::default(),
-            repair_loop_throttle_seconds: crate::config_audit::DEFAULT_REPAIR_LOOP_THROTTLE_SECONDS,
+            repair_loop_throttle_seconds: super::repair_pass::DEFAULT_LOOP_THROTTLE_SECONDS,
             poll_sweep_config: super::poll_sweeps::Config::default(),
             poll_sweeps: Arc::default(),
             storage_admission: Arc::default(),

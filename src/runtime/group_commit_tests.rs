@@ -382,10 +382,3 @@ async fn sqlite_group_commit_qualifies() {
     store.qualify_group_commit().await;
     store.close().await;
 }
-
-#[test]
-fn the_switch_is_read_from_its_documented_name() {
-    let source = include_str!("group_commit.rs");
-    assert!(source.contains(r#"std::env::var("DW_MYSQL_GROUP_COMMIT")"#), "the paired harness looks for this read");
-    assert!(crate::config_audit::NATIVE_HONORED.iter().any(|setting| setting.name == "DW_MYSQL_GROUP_COMMIT"));
-}

@@ -6,13 +6,11 @@ use super::{
     Result, RuntimeError,
     backend::Backend,
     laravel_validation::{failure, normalized, present},
-    memo_limits,
     store::{Store, now},
 };
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::env;
 
 /// PHP's `SearchAttributeDefinition::SYSTEM_ATTRIBUTES`.
 pub(super) const SYSTEM_ATTRIBUTES: [(&str, &str); 11] = [
@@ -54,22 +52,9 @@ const ALLOWED_TYPES: [&str; 8] = [
 ];
 const DEFAULT_LIMIT: i64 = 100;
 
-/// `server.limits.max_search_attributes`: DW-primary, WORKFLOW-legacy, cast
-/// to an integer as Laravel's env() and PHP's (int) do.
-pub(super) fn configured_limit() -> Result<i64> {
-    let read = |key| match env::var(key) {
-        Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => Err(super::refuse(
-            StatusCode::BAD_REQUEST,
-            "invalid_search_attribute_configuration",
-        )),
-    };
-    let primary = read("DW_MAX_SEARCH_ATTRIBUTES")?.filter(|value| !memo_limits::typed_null(value));
-    Ok(match primary.or(read("WORKFLOW_MAX_SEARCH_ATTRIBUTES")?) {
-        Some(value) => memo_limits::cast_integer(&value),
-        None => DEFAULT_LIMIT,
-    })
+/// How many search attributes a workflow may have.
+pub(super) fn configured_limit() -> i64 {
+    crate::settings::integer("DW_MAX_SEARCH_ATTRIBUTES").unwrap_or(DEFAULT_LIMIT)
 }
 
 fn system_attributes() -> Value {

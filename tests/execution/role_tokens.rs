@@ -51,20 +51,6 @@ async fn configured_roles_precede_protocol_namespace_and_preserve_original_peer(
     ] {
         let (status, cluster) = call(&app, token, "GET", "/api/cluster/info", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{cluster}");
-        let manifest = &cluster["auth_composition_contract"];
-        assert_eq!(
-            manifest["schema"],
-            "durable-workflow.v2.auth-composition.contract"
-        );
-        assert_eq!(manifest["version"], 1);
-        assert_eq!(manifest["scope"], "external_execution_carriers");
-        assert_eq!(manifest["precedence"]["connection_values"],
-            json!(["flag", "named_profile", "environment", "selected_profile", "default"]));
-        assert_eq!(manifest["auth_material"]["token"]["status"], "supported");
-        assert_eq!(
-            manifest["auth_material"]["token"]["effective_config_value"],
-            "redacted"
-        );
         assert!(!cluster.to_string().contains(token));
     }
     for (token, role, worker) in [

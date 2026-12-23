@@ -342,7 +342,6 @@ function pullRequest(change) {
   mkdirSync(join(root, dirname(classifierWrapper)), {recursive: true});
   for (const file of [classifierWrapper, 'scripts/ci/shared-server-fixtures/changes.mjs']) copyFileSync(file, join(root, file));
   write('README.md', 'base\n');
-  write('resources/server-environment-contract.json', '{}\n');
   write('tests/Fixtures/Execution/case.json', '{}\n');
   git('add', '-A');
   git('commit', '-q', '-m', 'base');
@@ -533,7 +532,6 @@ for (const [label, change, expected] of [
   ['the database TLS qualification runs the fixtures', ({write}) => write('scripts/conformance/native-database-tls.sh', '#!/bin/sh\n'), 'run=true'],
   ['other conformance helpers skip the fixtures', ({write}) => write('scripts/conformance/proxy-target.mjs', 'export {};\n'), 'run=false'],
   ['shared contract test changes run the fixtures', ({write}) => write('tests/Unit/SharedServerFixturesResultTest.mjs', 'export {};\n'), 'run=true'],
-  ['the shared environment contract runs the fixtures', ({write}) => write('resources/server-environment-contract.json', '{"prefix":"DW_"}\n'), 'run=true'],
   ['codec fixtures run the fixtures', ({write}) => write('tests/Fixtures/CodecRegression/value.json', '{}\n'), 'run=true'],
   ['activity metadata fixtures run the fixtures', ({write}) => write('tests/Fixtures/ActivityMetadataProjection/v1.json', '{}\n'), 'run=true'],
   ['history budget fixtures run the fixtures', ({write}) => write('tests/Fixtures/HistoryBudget/pressure.json', '{}\n'), 'run=true'],

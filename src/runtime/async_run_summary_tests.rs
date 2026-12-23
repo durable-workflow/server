@@ -349,7 +349,4 @@ fn async_run_summary_is_off_by_default_and_ignored_by_sqlite() {
     assert!(<sqlx::Postgres as Backend>::ASYNC_SUMMARY_BEGIN.unwrap().contains("READ COMMITTED"));
     assert!(<sqlx::MySql as Backend>::ASYNC_SUMMARY_BEGIN.unwrap().contains("READ COMMITTED"));
     assert!(!RunSummaries::<sqlx::Sqlite>::new(false).enabled());
-    assert!(crate::config_audit::NATIVE_HONORED.iter().any(|setting| setting.name == "DW_ASYNC_RUN_SUMMARY"));
-    let source = include_str!("async_run_summary.rs");
-    assert!(source.contains(r#"std::env::var("DW_ASYNC_RUN_SUMMARY")"#), "the paired harness looks for this read");
 }

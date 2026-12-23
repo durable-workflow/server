@@ -113,8 +113,7 @@ struct TimerScheduler {
 /// `DW_V2_MATCHING_ROLE_QUEUE_WAKE=false` or `0` still turns it off, as it
 /// turns off PHP's.
 fn maintenance_repair_enabled() -> bool {
-    matches!(std::env::var("DW_RUST_MAINTENANCE_LOOP").as_deref(), Ok("1" | "true"))
-        && !matches!(std::env::var("DW_V2_MATCHING_ROLE_QUEUE_WAKE").as_deref(), Ok("false" | "0"))
+    crate::settings::flag("DW_RUST_MAINTENANCE_LOOP", false) && crate::settings::flag("DW_V2_MATCHING_ROLE_QUEUE_WAKE", true)
 }
 
 impl TimerScheduler {
@@ -876,20 +875,6 @@ impl Runtime {
             .map_err(|error| refuse(StatusCode::SERVICE_UNAVAILABLE, error.reason()))
     }
 
-    fn configured_history_retention_days() -> Result<i64> {
-        crate::config_audit::history_retention_days(|name| {
-            std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
-        })
-        .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_history_retention_configuration"))
-    }
-
-    fn configured_repair_loop_throttle_seconds() -> Result<u64> {
-        crate::config_audit::repair_loop_throttle_seconds(|name| {
-            std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
-        })
-        .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_repair_loop_throttle_configuration"))
-    }
-
     pub async fn open(database: &str, token: String) -> Result<Self> {
         Self::open_database(DatabaseOptions::Sqlite(database), token, None).await
     }
@@ -988,14 +973,15 @@ impl Runtime {
         Self::validate_token(&token)?;
         let offer_keys = Self::configured_offer_keys()?;
         let external = super::ExternalPayloadConfig::from_env()?;
-        let queries = super::QueryTaskConfig::from_env()?;
-        let poll_sweeps = super::poll_sweeps::Config::from_env()?;
-        let limit = super::memo_limits::configured_limit()?;
-        let structural = super::StructuralLimits::from_env()?;
-        let history_budget = super::history_budget::Config::from_env()?;
-        let search_attribute_limit = super::search_attributes::configured_limit()?;
-        let default_history_retention_days = Self::configured_history_retention_days()?;
-        let repair_loop_throttle_seconds = Self::configured_repair_loop_throttle_seconds()?;
+        let queries = super::QueryTaskConfig::from_env();
+        let poll_sweeps = super::poll_sweeps::Config::from_env();
+        let limit = super::memo_limits::configured_limit();
+        let structural = super::StructuralLimits::from_env();
+        let history_budget = super::history_budget::Config::from_env();
+        let search_attribute_limit = super::search_attributes::configured_limit();
+        let default_history_retention_days = crate::settings::integer("DW_HISTORY_RETENTION_DAYS").unwrap_or(super::store::DEFAULT_RETENTION_DAYS);
+        let repair_loop_throttle_seconds = crate::settings::integer("DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS")
+            .map_or(super::repair_pass::DEFAULT_LOOP_THROTTLE_SECONDS, i64::unsigned_abs);
         // Server #1746 (slice 4): the operator's invocable carriers, in the
         // store before the service-call recovery loop starts, so the loop's
         // first pass already sees them. `main` validates the same file
@@ -2683,18 +2669,8 @@ impl Runtime {
             Storage::MySql(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
         };
         (rows.memo, rows.memo_payload) = super::memos::export(self.signal_codec.clone(), memo).await?;
-        let setting = |names: [&str; 2]| {
-            names
-                .iter()
-                .find_map(|name| std::env::var(name).ok())
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
-        let signing = setting(["DW_V2_HISTORY_EXPORT_SIGNING_KEY", "WORKFLOW_V2_HISTORY_EXPORT_SIGNING_KEY"]).filter(|_| signed).map(|key| {
-            super::history_export::Signing {
-                key,
-                key_id: setting(["DW_V2_HISTORY_EXPORT_SIGNING_KEY_ID", "WORKFLOW_V2_HISTORY_EXPORT_SIGNING_KEY_ID"]),
-            }
+        let signing = crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY").filter(|_| signed).map(|key| {
+            super::history_export::Signing { key, key_id: crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY_ID") }
         });
         let exported_at = super::task_queues::json_time(Some(super::store::now()));
         let exported_at = exported_at.as_str().unwrap_or_default().to_owned();

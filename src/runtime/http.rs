@@ -30,9 +30,7 @@ pub(super) struct AuthenticatedPrincipal {
 }
 
 pub fn router(runtime: Runtime) -> Router {
-    let request_metrics = HttpRequestMetrics::new(matches!(
-        std::env::var("DW_HTTP_ACCESS_LOG").as_deref(), Ok("1" | "true"),
-    ));
+    let request_metrics = HttpRequestMetrics::new(crate::settings::flag("DW_HTTP_ACCESS_LOG", false));
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/ready", get(ready))
@@ -1356,8 +1354,6 @@ async fn cluster(
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Json<Value>> {
-    let auth_composition: Value = serde_json::from_str(include_str!("auth-composition.v1.json"))
-        .expect("valid bundled carrier auth composition contract");
     // Server 2.11.1's service catalog read contract. Native serves its eight
     // reads; the SDK requires this advertisement before calling them.
     let service_catalog: Value =
@@ -1368,7 +1364,7 @@ async fn cluster(
     let limits = super::payload_discovery::limits()?;
     let structural_limits = runtime.cluster_structural_limits(&metrics_config(&runtime)).await?;
     let request_contract = super::visibility::request_contract();
-    let client_compatibility = super::cluster_info::client_compatibility(&auth_composition, &request_contract);
+    let client_compatibility = super::cluster_info::client_compatibility(&request_contract);
     let mut control_capabilities = super::cluster_info::capabilities();
     super::avro_json_ingress::advertise(&runtime, &mut control_capabilities);
     // Server #2017: every worker answer but a registration's carries the same
@@ -1410,7 +1406,6 @@ async fn cluster(
             "answer_capabilities": answer_capabilities, "answer_capabilities_digest": answer_capabilities_digest,
             "worker_runtimes": super::worker_admission::worker_runtimes(),
             "negotiation": super::cluster_info::worker_protocol_negotiation()},
-        "auth_composition_contract": auth_composition,
         "service_catalog_read_contract": service_catalog,
         "message_streams_contract": super::message_streams::manifest(),
         "payload_codec": "avro"}),

@@ -103,38 +103,27 @@ pub(crate) fn transport_manifest() -> Value {
     })
 }
 
-/// `server.limits`, from the settings native enforces. The two pending counts
-/// are reported as PHP reports them; neither server enforces them.
+/// `server.limits`. The two pending counts are only reported; the limits
+/// that apply are `DW_V2_LIMIT_PENDING_*`.
 pub(super) fn limits() -> Result<Value> {
-    let attributes = super::search_attribute_upserts::Limits::from_env()?;
+    let attributes = super::search_attribute_upserts::Limits::from_env();
     Ok(json!({
         "max_payload_bytes": super::payload_limits::max_payload_bytes(),
         "max_workflow_task_completion_bytes": super::payload_limits::max_completion_bytes(),
         "max_memo_bytes": super::schedules::max_memo_bytes(),
-        "max_search_attributes": super::search_attributes::configured_limit()?,
+        "max_search_attributes": super::search_attributes::configured_limit(),
         "max_search_attribute_key_length": attributes.key_length,
         "max_search_attribute_value_bytes": attributes.value_bytes,
-        // The configured 256 is refused if changed (config audit); native
-        // caps names at their 255-character columns (Server #607).
+        // Names are capped at their 255-character columns (Server #607).
         "max_operation_name_length": super::laravel_validation::MAX_OPERATION_NAME_BYTES,
-        "max_pending_activities": setting("DW_MAX_PENDING_ACTIVITIES", "WORKFLOW_MAX_PENDING_ACTIVITIES", 2000),
-        "max_pending_children": setting("DW_MAX_PENDING_CHILDREN", "WORKFLOW_MAX_PENDING_CHILDREN", 2000),
+        "max_pending_activities": crate::settings::integer("DW_MAX_PENDING_ACTIVITIES").unwrap_or(2000),
+        "max_pending_children": crate::settings::integer("DW_MAX_PENDING_CHILDREN").unwrap_or(2000),
     }))
 }
 
-/// `(int) EnvAuditor::env(primary, legacy, default)`.
-fn setting(primary: &str, legacy: &str, default: i64) -> i64 {
-    let primary = std::env::var(primary).ok().filter(|value| !super::memo_limits::typed_null(value));
-    primary
-        .or_else(|| std::env::var(legacy).ok())
-        .map_or(default, |value| super::memo_limits::cast_integer(&value))
-}
-
-/// `DW_SERVER_ID`, else the host name, as PHP's `server.server_id` reads it.
+/// `DW_SERVER_ID`, else the host name.
 pub(super) fn server_id() -> String {
-    let primary = std::env::var("DW_SERVER_ID").ok().filter(|value| !super::memo_limits::typed_null(value));
-    primary
-        .or_else(|| std::env::var("WORKFLOW_SERVER_ID").ok())
+    crate::settings::text("DW_SERVER_ID")
         .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|name| name.trim().to_owned()))
         .or_else(|| std::env::var("HOSTNAME").ok())
         .unwrap_or_default()
@@ -169,7 +158,7 @@ pub(super) fn threshold(policy: &Value) -> i64 {
     match &policy["threshold_bytes"] {
         Value::Null => super::payload_limits::max_payload_bytes() as i64,
         Value::Number(number) => number.as_i64().unwrap_or_else(|| number.as_f64().unwrap_or(0.0) as i64),
-        Value::String(text) => super::memo_limits::cast_integer(text),
+        Value::String(text) => text.trim().parse().unwrap_or(0),
         Value::Bool(value) => i64::from(*value),
         _ => 1,
     }

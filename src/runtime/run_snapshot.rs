@@ -97,12 +97,7 @@ static WRITES: [AtomicU64; KINDS] = [AtomicU64::new(0), AtomicU64::new(0), Atomi
 /// `DW_TRANSITION_RUN_SNAPSHOT`: on unless set to `0` or `false`.
 pub(super) fn configured() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("DW_TRANSITION_RUN_SNAPSHOT").map(|value| value.trim().to_ascii_lowercase()).as_deref(),
-            Ok("0" | "false")
-        )
-    })
+    *ENABLED.get_or_init(|| crate::settings::flag("DW_TRANSITION_RUN_SNAPSHOT", true))
 }
 
 /// Every statement template [`Store::query`](super::store::Store) prepares.

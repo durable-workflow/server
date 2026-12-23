@@ -38,7 +38,10 @@ const NOT_ADVERTISED: &str = "Worker registration does not advertise synchronous
 /// how long a worker's claim lasts.
 pub(super) fn timeouts() -> (i64, i64) {
     static TIMEOUTS: OnceLock<(i64, i64)> = OnceLock::new();
-    *TIMEOUTS.get_or_init(|| crate::config_audit::update_validation_timeouts(|key| std::env::var(key).ok()))
+    *TIMEOUTS.get_or_init(|| (
+        crate::settings::integer("DW_UPDATE_VALIDATION_TIMEOUT").unwrap_or(10),
+        crate::settings::integer("DW_UPDATE_VALIDATION_LEASE_TIMEOUT").unwrap_or(5),
+    ))
 }
 
 /// `WorkerProtocol::serverCapabilities()['synchronous_update_validation']`.

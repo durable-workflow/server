@@ -28,7 +28,6 @@ on:
       - scripts/conformance/native-database-tls.sh
       - tests/Unit/SharedServerFixtures*.mjs
       - tests/Unit/NativeDebugArtifactTest.mjs
-      - resources/server-environment-contract.json
       - resources/platform-protocol-specs/carried-poll-v1-vectors.json
       - resources/platform-protocol-specs/workflow-task-completion-limits-v1-vectors.json
       - resources/platform-protocol-specs/command-key-legacy-v1-vectors.json

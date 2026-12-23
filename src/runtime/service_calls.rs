@@ -1591,7 +1591,7 @@ store_methods! {
             .map(|row| Ok((DB::string(row, "name")?, DB::string(row, "type")?)))
             .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
         let attributes: Map<String, Value> = entries(&attributes).into_iter().collect();
-        let limits = super::search_attribute_upserts::Limits::from_env()?;
+        let limits = super::search_attribute_upserts::Limits::from_env();
         super::search_attribute_upserts::validate(&definitions, &attributes, &Map::new(), &limits)
             .map(|_| ())
             .map_err(|messages| laravel_rules::failure(vec![("search_attributes".to_owned(), messages)]).expect("messages"))

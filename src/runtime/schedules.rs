@@ -203,11 +203,7 @@ pub(crate) fn php_json_len(value: &Value) -> usize {
 
 /// `server.limits.max_memo_bytes`.
 pub(super) fn max_memo_bytes() -> i64 {
-    std::env::var("DW_MAX_MEMO_BYTES")
-        .or_else(|_| std::env::var("WORKFLOW_MAX_MEMO_BYTES"))
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(256 * 1024)
+    crate::settings::integer("DW_MAX_MEMO_BYTES").unwrap_or(256 * 1024)
 }
 
 /// `ScheduleController::validateMemoSize`.

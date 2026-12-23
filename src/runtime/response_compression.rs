@@ -30,17 +30,10 @@ const INLINE_MAX_BYTES: usize = 256 * 1024;
 /// zlib's default level, which PHP's `gzencode` and `gzdeflate` use.
 const LEVEL: u8 = 6;
 
-/// `config('server.compression.enabled')`: `filter_var(DW_COMPRESSION_ENABLED
-/// ?? WORKFLOW_SERVER_COMPRESSION_ENABLED ?? true, FILTER_VALIDATE_BOOLEAN,
-/// FILTER_NULL_ON_FAILURE) ?? true`, read once.
+/// `DW_COMPRESSION_ENABLED`, read once.
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| configured(|name| std::env::var(name).ok()))
-}
-
-fn configured(lookup: impl Fn(&str) -> Option<String>) -> bool {
-    crate::config_audit::effective(lookup, "DW_COMPRESSION_ENABLED", Some("WORKFLOW_SERVER_COMPRESSION_ENABLED"))
-        .is_none_or(|value| value.filter_bool().unwrap_or(true))
+    *ENABLED.get_or_init(|| crate::settings::flag("DW_COMPRESSION_ENABLED", true))
 }
 
 /// The encodings advertised as `response_compression`.
@@ -201,21 +194,6 @@ mod tests {
         assert_eq!(preferred(&accept("br, zstd")), None);
         assert_eq!(preferred(&accept("identity")), None);
         assert_eq!(preferred(&accept("gzip;q=x")), None);
-    }
-
-    #[test]
-    fn setting_defaults_to_enabled_and_reads_the_legacy_name() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-        };
-        assert!(configured(env(&[])));
-        assert!(configured(env(&[("DW_COMPRESSION_ENABLED", "true")])));
-        assert!(!configured(env(&[("DW_COMPRESSION_ENABLED", "false")])));
-        assert!(!configured(env(&[("DW_COMPRESSION_ENABLED", "0")])));
-        assert!(!configured(env(&[("DW_COMPRESSION_ENABLED", "")])));
-        assert!(configured(env(&[("DW_COMPRESSION_ENABLED", "maybe")])));
-        assert!(!configured(env(&[("WORKFLOW_SERVER_COMPRESSION_ENABLED", "off")])));
-        assert!(configured(env(&[("DW_COMPRESSION_ENABLED", "on"), ("WORKFLOW_SERVER_COMPRESSION_ENABLED", "off")])));
     }
 
     fn app() -> Router {

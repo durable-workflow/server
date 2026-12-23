@@ -55,9 +55,6 @@ class NativePublishedComposeContractTest extends TestCase
         $server = Yaml::parse($this->read('docker-compose.published.yml'))['services']['server'];
         $environment = $server['environment'];
 
-        // Native refuses DW_AUTH_BACKWARD_COMPATIBLE=false and principal tokens.
-        $this->assertArrayNotHasKey('DW_AUTH_BACKWARD_COMPATIBLE', $environment);
-        $this->assertArrayNotHasKey('DW_PRINCIPAL_TOKENS', $environment);
         $this->assertSame('mysql', $environment['DB_CONNECTION']);
         $this->assertSame('mysql', $environment['DB_HOST']);
         foreach (['DW_AUTH_TOKEN', 'DW_WORKER_TOKEN', 'DW_OPERATOR_TOKEN', 'DW_ADMIN_TOKEN', 'DW_VIEWER_TOKEN'] as $token) {

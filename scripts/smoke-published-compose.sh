@@ -30,7 +30,6 @@ case "$PROFILE" in
     export APP_DEBUG="${APP_DEBUG:-false}"
     export DW_AUTH_DRIVER="${DW_AUTH_DRIVER:-token}"
     export DW_AUTH_TOKEN="$TOKEN"
-    export DW_AUTH_BACKWARD_COMPATIBLE="${DW_AUTH_BACKWARD_COMPATIBLE:-true}"
     ;;
   production)
     AUTH_TOKEN="${DW_ADMIN_TOKEN:-published-compose-admin-token}"
@@ -40,7 +39,6 @@ case "$PROFILE" in
     export DB_PASSWORD="${DB_PASSWORD:-published-compose-db-password}"
     export DB_ROOT_PASSWORD="${DB_ROOT_PASSWORD:-published-compose-root-password}"
     export DW_AUTH_DRIVER="${DW_AUTH_DRIVER:-token}"
-    export DW_AUTH_BACKWARD_COMPATIBLE="${DW_AUTH_BACKWARD_COMPATIBLE:-false}"
     # The native server requires a shared token and accepts it for every role,
     # so the production profile sets a strong one; it must not be dev-token.
     export DW_AUTH_TOKEN="${DW_AUTH_TOKEN:-published-compose-shared-token}"

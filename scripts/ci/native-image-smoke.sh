@@ -73,16 +73,14 @@ if [[ -z "$release_version" ]]; then
   grep -q 'requires DW_RUST_EXPERIMENTAL=1' <<<"$refusal"
   optin=(-e DW_RUST_EXPERIMENTAL=1)
 else
-  # A release image refuses the no-authentication driver, under either name,
-  # before it opens storage.
-  for name in DW_AUTH_DRIVER WORKFLOW_SERVER_AUTH_DRIVER; do
-    status=0
-    refusal=$(docker run --rm --platform "$platform" -v "$state:/app/database" -e DW_AUTH_TOKEN=$token \
-      -e "$name=none" -e DB_DATABASE=/app/database/no-auth.sqlite "$image" 2>&1) || status=$?
-    [[ "$status" != 0 ]]
-    grep -q 'refused in a release build' <<<"$refusal"
-    [[ ! -e "$state/no-auth.sqlite" ]]
-  done
+  # A release image refuses the no-authentication driver before it opens
+  # storage.
+  status=0
+  refusal=$(docker run --rm --platform "$platform" -v "$state:/app/database" -e DW_AUTH_TOKEN=$token \
+    -e DW_AUTH_DRIVER=none -e DB_DATABASE=/app/database/no-auth.sqlite "$image" 2>&1) || status=$?
+  [[ "$status" != 0 ]]
+  grep -q 'refused in a release build' <<<"$refusal"
+  [[ ! -e "$state/no-auth.sqlite" ]]
 fi
 
 # GET <path> from <host> port 8080 inside the job's network, with the bearer
