@@ -21,10 +21,16 @@ export interface AppContext {
 
 export const APP_CONTEXT: InjectionKey<AppContext> = Symbol('waterline-app');
 
+/** The stored choice, or what the system asks for. */
+function firstTheme(): 'light' | 'dark' {
+  const light = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches;
+  return readPref('theme', light ? 'light' : 'dark') === 'light' ? 'light' : 'dark';
+}
+
 export function createUiState(): Omit<AppContext, 'api' | 'session'> {
   const ui = reactive<UiState>({
-    theme: readPref('theme', 'dark') === 'light' ? 'light' : 'dark',
-    autoRefresh: readPref('auto-refresh', false),
+    theme: firstTheme(),
+    autoRefresh: readPref('auto-refresh', true),
     liveMessage: '',
   });
 

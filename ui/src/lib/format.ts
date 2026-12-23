@@ -7,6 +7,19 @@ export function formatTimestamp(value: string | null | undefined): string {
   return `${date.toISOString().replace('T', ' ').replace(/\.\d+Z$/, '').replace(/Z$/, '')} UTC`;
 }
 
+/** The time of day in UTC, `23:43:20`. */
+export function formatClock(value: string | null | undefined): string {
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(11, 19) : '–';
+}
+
+/** The day in UTC, `22 Dec 2026`. */
+export function formatDay(value: string | null | undefined): string {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return '–';
+  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+
 /** Short duration text: `<1s`, `42s`, `3m 05s`, `2h 10m`, `4d 03h`. */
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || Number.isNaN(ms)) return '–';
