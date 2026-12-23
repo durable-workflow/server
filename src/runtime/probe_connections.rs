@@ -347,33 +347,33 @@ mod tests {
                 &config, Some("1.20")).await.unwrap();
             // A poll that a busy machine keeps from its stop until its
             // deadline shows nothing. The next one tries again.
-            let answer = loop {
+            let (poll, release) = loop {
                 let request = format!("{worker}-{}", ulid::Ulid::new());
                 let pause = pause_workflow_poll(if kind == "query" { &worker } else { &request }, point);
-                let body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":1,"poll_request_id":request});
-                let mut poll = Box::pin(async {
+                let mut body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":1,"poll_request_id":request});
+                let (store, config) = (&store, &config);
+                let mut poll = Box::pin(async move {
                     if kind == "query" {
-                        let mut body = body.clone();
                         body.as_object_mut().unwrap().remove("poll_request_id");
-                        store.poll_query(body, &config, "1.20").await
+                        store.poll_query(body, config, "1.20").await
                     } else {
-                        store.poll(body.clone(), kind, "1.20").await
+                        store.poll(body, kind, "1.20").await
                     }
                 });
                 tokio::select! {
                     biased;
-                    reached = pause.reached => reached.unwrap(),
-                    answer = &mut poll => {
-                        assert_eq!(answer.unwrap()["poll_status"], "empty", "{kind}");
-                        continue;
+                    reached = pause.reached => {
+                        reached.unwrap();
+                        break (poll, pause.release);
                     }
+                    answer = &mut poll => assert_eq!(answer.unwrap()["poll_status"], "empty", "{kind}"),
                 }
-                // Held until the poll has answered: one that waits for the
-                // slot past its deadline fails with the pool timeout.
-                let _held = store.probe_slots.clone().acquire_owned().await.unwrap();
-                pause.release.send(()).unwrap();
-                break poll.await;
             };
+            // Held until the poll has answered: one that waits for the slot
+            // past its deadline fails with the pool timeout.
+            let _held = store.probe_slots.clone().acquire_owned().await.unwrap();
+            release.send(()).unwrap();
+            let answer = poll.await;
             assert_eq!(answer.unwrap()["poll_status"], "empty", "{kind}: answered at its deadline, without the read slot");
         }
         store.close().await;
