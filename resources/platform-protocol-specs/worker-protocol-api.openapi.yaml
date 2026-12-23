@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "124"
+  version: "126"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -352,26 +352,23 @@ x-durable-workflow-cooperative-cancellation-contract:
   delivery_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span]
   commands_while_cancellation_is_requested:
     description: >
-      The commands a workflow task completion may carry once the run holds a
-      cooperative cancellation request, before and after its delivery. A
-      workflow can take one of these steps before the wait at which it sees the
-      cancellation. Any other command is refused with
-      cancellation_cleanup_command_not_available. complete_update and
-      fail_update stay allowed: a task answers every update that its history
-      applies, also beside a cancellation.
+      A completion of a claim that carried the request may write every command,
+      before and after the delivery. The time for the cleanup is the only
+      limit. After the delivery, continue_as_new closes the run as cancelled
+      and starts no new run. Nothing that the cleanup starts receives the
+      delivered request.
     refused_command_ends_the_claim:
       description: >
         When the request came while a worker ran the task, the claim didn't
-        carry it. A refused command, or a command of a parallel group or a
-        selection, then ends that claim. The Server records nothing of the
-        completion and offers the task again at once, with the cancellation
-        request. It answers the ended claim with the fields below. The worker
-        drops the task. It must not send the completion again and must not
-        report a failure for the task, because the claim is over and another
-        worker may already hold the next one. refused_reason is for its logs.
-        A claim that carried the request is not ended: the same command is
-        refused with 422 and the reason named in refused_reason, and the task
-        stays leased.
+        carry it. A command that the cancellation should reach first then ends
+        that claim: a command of a parallel group or a selection, a child
+        workflow, or a wait that stays open. The Server records nothing of the
+        completion, except the commands up to its last record_local_activity.
+        It offers the task again at once, with the cancellation request, and
+        answers the ended claim with the fields below. The worker drops the
+        task. It must not send the completion again and must not report a
+        failure for the task, because the claim is over and another worker may
+        already hold the next one. refused_reason is for its logs.
       status: 409
       fields:
         reason: task_not_leased
@@ -380,8 +377,7 @@ x-durable-workflow-cooperative-cancellation-contract:
         task_id: The task's id.
         run_id: The run's id.
         workflow_task_attempt: The ended claim's attempt, as the worker sent it. The next delivery has the next number.
-        refused_reason: cancellation_cleanup_command_not_available or development_selection_cancellation_unqualified
-    accepted: [schedule_activity, start_timer, record_local_activity, record_side_effect, record_version_marker, upsert_memo, upsert_search_attributes, signal_external_workflow, complete_workflow, fail_workflow]
+        refused_reason: cancellation_requested
   next_sequence_after_parallel_delivery:
     description: >
       The sequence of the first command after a delivery at a parallel group.
@@ -918,7 +914,8 @@ paths:
         An identical retry reuses its history and scope identities without releasing or renewing the claim.
         A scope also opens while the run's cancellation is requested and not yet delivered. Unless it is shielded or a parent
         does not hold the request, it takes the request at once, and CancellationScopeRequested follows CancellationScopeOpened.
-        After the delivery, opening is refused with cancellation_scope_run_not_active.
+        A scope that the cleanup opens after the delivery starts open. Once the time for the cleanup is over, opening is
+        refused with cancellation_scope_run_not_active.
         This requires the optional installed CancellationScopeTaskBridge and does not advertise scope execution or delivery support.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
