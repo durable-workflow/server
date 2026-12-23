@@ -12,12 +12,12 @@ use sqlx::{
 
 use super::{Result, refuse, schema_upgrade::{Marker, Previous, VERSION}};
 
-/// The schema of Server 3.59.0 to 3.75.1.
+/// The schema of Server 3.76.0.
 const PREVIOUS: Previous = Previous {
-    version: 31,
-    checksum: "ba11e228edb2eec3f8522f28c4de1758377697673ff8af63885447621c66cb64d564ef0195d512c1f7ea073972f84c98",
+    version: 34,
+    checksum: "2cbff65bdc9d898b46d128679b5378f3cc477c66bc88871c3c6d27d7f2c7e0994428b66ac45a00afb1c187e14593b694",
 };
-const STEP: &str = include_str!("../../migrations/postgres/0034_from_3.59.sql");
+const STEP: &str = include_str!("../../migrations/postgres/0035_from_3.76.sql");
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Catalog = Vec<(String, String, Json<Value>)>;
 
@@ -1079,7 +1079,7 @@ mod tests {
         );
         let sequence = rows
             .iter()
-            .find(|(kind, name, _)| kind == "sequence" && name == "failed_jobs_id_seq")
+            .find(|(kind, name, _)| kind == "sequence" && name == "search_attribute_definitions_id_seq")
             .unwrap();
         assert_eq!(sequence.2.0["max"].as_i64(), Some(i64::MAX));
         for name in [
@@ -1343,7 +1343,7 @@ mod tests {
                 "native_schema_catalog_mismatch",
             ),
             (
-                "ALTER SEQUENCE jobs_id_seq INCREMENT BY 2",
+                "ALTER SEQUENCE search_attribute_definitions_id_seq INCREMENT BY 2",
                 "native_schema_catalog_mismatch",
             ),
             (
@@ -1352,11 +1352,11 @@ mod tests {
             ),
             // Neither needs a public function, so only trigger/rule catalog rows see them.
             (
-                "CREATE TRIGGER unexpected BEFORE UPDATE ON jobs FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+                "CREATE TRIGGER unexpected BEFORE UPDATE ON workflow_tasks FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
                 "native_schema_catalog_mismatch",
             ),
             (
-                "CREATE RULE unexpected AS ON DELETE TO jobs DO INSTEAD NOTHING",
+                "CREATE RULE unexpected AS ON DELETE TO workflow_tasks DO INSTEAD NOTHING",
                 "native_schema_catalog_mismatch",
             ),
         ] {
@@ -1479,18 +1479,17 @@ mod tests {
     }
 
     /// A database that says it's of the previous schema, with one of its
-    /// triggers. The upgrade tests with released images cover the real ones.
+    /// indexes. `scripts/ci/schema_upgrade.py` upgrades one of a released image.
     async fn previous_database(db: &Database) -> PgConnection {
         PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("
-            CREATE TABLE public.dw_child_summary_checkpoints (run_id varchar(26) PRIMARY KEY);
-            CREATE FUNCTION public.dw_track_child_summary_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;
-            CREATE TRIGGER dw_child_summary_task AFTER INSERT ON public.workflow_tasks FOR EACH ROW EXECUTE FUNCTION public.dw_track_child_summary_change();
-            {};
+            CREATE TABLE public.jobs (id bigserial PRIMARY KEY);
+            CREATE INDEX workflow_history_events_workflow_run_id_index ON public.workflow_history_events (workflow_run_id);
+            INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')",
-            super::super::schema_upgrade::BLOCKED_RUNS.join(";"), PREVIOUS.checksum, version=PREVIOUS.version)))
+            PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection
     }
@@ -1508,11 +1507,8 @@ mod tests {
             storage.unwrap().close().await;
         }
         PostgresStorage::check(db.options.clone()).await.unwrap();
-        // The first maintenance pass writes the summary of every open run.
-        let queued: Vec<String> = sqlx::query_scalar("SELECT run_id FROM dw_run_summary_outbox ORDER BY run_id").fetch_all(&mut connection).await.unwrap();
-        assert_eq!(queued, ["goes-on", "open", "update"]);
-        let (sql, expected) = super::super::schema_upgrade::TRIED_AGAIN;
-        assert_eq!(sqlx::query_scalar::<_, String>(sql).fetch_all(&mut connection).await.unwrap(), expected);
+        let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut connection).await.unwrap();
+        assert_eq!(kept, ["from before"]);
         assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), VERSION, "a second run only checks");
         connection.close().await.unwrap();
         db.remove().await;
@@ -1524,10 +1520,10 @@ mod tests {
         for (mutation, reason) in [
             ("ALTER TABLE workflow_namespaces ADD COLUMN unexpected text", "native_schema_catalog_mismatch"),
             ("UPDATE _sqlx_migrations SET checksum=decode('00','hex')", "native_migration_history_mismatch"),
-            ("UPDATE dw_server_schema SET version=30", "native_schema_too_old"),
+            ("UPDATE dw_server_schema SET version=31", "native_schema_too_old"),
             ("UPDATE dw_server_schema SET version=99", "native_schema_newer_than_binary"),
-            ("UPDATE dw_server_schema SET engine='rust-takeover:php-2.11.8',version=8", "database_of_php_server"),
-            ("DROP TABLE dw_server_schema", "database_of_php_server"),
+            ("UPDATE dw_server_schema SET engine='rust-takeover:php-2.11.8',version=8", "native_schema_too_old"),
+            ("DROP TABLE dw_server_schema", "native_schema_too_old"),
         ] {
             let db = Database::new().await;
             let mut connection = previous_database(&db).await;
