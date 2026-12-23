@@ -83,7 +83,9 @@ limit is evaluated first, also when its task comes after the limit
 - `history_sequence`: the last event of its history.
 - `resolved_at`: the task's `started_at`, which the Server sends with the task.
   Workflow time after the wait is this time. It is never earlier than the last
-  event of the task's history. After a time limit it is the time of `TimerFired`.
+  event of the task's history. This also holds after a race that the condition won.
+  After a time limit it is the time of `TimerFired`, and after a race that another
+  member won the time of `SelectionResolved`.
 
 ## Groups
 
