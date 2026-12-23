@@ -16,12 +16,11 @@
 //! order, as it does for PHP). A call read by identity is visible when the
 //! namespace called it or is its target; its payload references and Nexus
 //! result show only to the namespace that owns it.
-use super::laravel_rules::{self, Rule};
-use super::laravel_validation;
+use super::validation::{self, Rule};
 use super::service_endpoints::{endpoint_item, operation_item, service_item};
 use super::{Result, RuntimeError};
 use axum::http::StatusCode;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 const DEFAULT_PAGE_SIZE: i64 = 50;
 /// `ServiceCatalogReadContract::RELATED_LIMIT`.
@@ -65,7 +64,7 @@ impl Catalog {
         }
     }
 
-    /// The identity filters a list accepts, in PHP's order.
+    /// The identity filters a list accepts.
     fn identities(self) -> &'static [&'static str] {
         match self {
             Self::Endpoints => &[],
@@ -76,8 +75,8 @@ impl Catalog {
     }
 }
 
-/// PHP's `filters`: unknown keys first, then each rule in its order, then
-/// the bucket agreement. Returns the normalized query.
+/// The query's filters. Unknown keys are refused first, then each rule's
+/// failures, then buckets that disagree.
 fn filters(query: &[(String, String)], catalog: Catalog, detail: bool) -> Result<Value> {
     let mut rules: Vec<(&'static str, &'static [Rule])> = vec![("namespace", NAMESPACE)];
     if !detail {
@@ -95,33 +94,23 @@ fn filters(query: &[(String, String)], catalog: Catalog, detail: bool) -> Result
             unknown.push((key.clone(), vec!["Unsupported catalog filter.".into()]));
         }
     }
-    if let Some(error) = laravel_validation::failure_messages(unknown) {
+    if let Some(error) = validation::failure(unknown) {
         return Err(error);
     }
-    // A repeated key keeps its last value, as PHP's query parser does.
-    let mut body = Map::new();
-    for (key, value) in query {
-        body.insert(key.clone(), json!(value));
-    }
-    let body = laravel_rules::normalize(&Value::Object(body));
-    laravel_rules::validate(&body, &rules)?;
+    let body = validation::query_fields(query.iter().map(|(name, text)| (name.as_str(), text.as_str())), &rules);
+    validation::validate(&body, &rules)?;
     if let (Some(bucket), Some(status_bucket)) = (body["bucket"].as_str(), body["status_bucket"].as_str())
         && bucket != status_bucket
     {
-        return Err(laravel_validation::failure(vec![("bucket", vec!["Must match status_bucket when both are supplied."])])
-            .expect("a message"));
+        return Err(validation::invalid("bucket", "Must match status_bucket when both are supplied."));
     }
     Ok(body)
 }
 
-fn whole(value: &Value, default: i64) -> i64 {
-    value.as_str().and_then(|text| text.parse().ok()).unwrap_or(default)
-}
-
 /// The validated paging: the page, its size and the rows before it.
 fn paging(filters: &Value) -> (i64, i64, i64) {
-    let page = whole(&filters["page"], 1);
-    let per_page = whole(&filters["per_page"], DEFAULT_PAGE_SIZE);
+    let page = filters["page"].as_i64().unwrap_or(1);
+    let per_page = filters["per_page"].as_i64().unwrap_or(DEFAULT_PAGE_SIZE);
     (page, per_page, page.saturating_sub(1).saturating_mul(per_page))
 }
 
@@ -417,7 +406,7 @@ mod tests {
             json!({"data":[],"current_page":2,"per_page":2,"total":0,"last_page":1,"namespace":"default"}));
         assert_eq!(page(&[("per_page", "2")], Catalog::Services, 5).unwrap()["last_page"], 3);
         assert_eq!(page(&[], Catalog::Operations, 50).unwrap()["last_page"], 1);
-        assert_eq!(paging(&json!({"page": "3", "per_page": "20"})), (3, 20, 40));
+        assert_eq!(paging(&json!({"page": 3, "per_page": 20})), (3, 20, 40));
         let calls = page(&[("bucket", "open")], Catalog::Calls, 0).unwrap();
         assert_eq!([&calls["scope"], &calls["bucket"], &calls["status_bucket"], &calls["outcome"], &calls["namespace"]],
             [&json!("relevant"), &json!("open"), &json!("open"), &Value::Null, &json!("second")]);
@@ -425,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_fail_like_laravel() {
+    fn filters_name_what_is_wrong() {
         let fail = |pairs: &[(&str, &str)], catalog: Catalog, detail: bool| match filters(&query(pairs), catalog, detail) {
             Err(RuntimeError::Protocol { status, response }) => json!([status.as_u16(), response]),
             other => panic!("expected a refusal, got {other:?}"),

@@ -113,7 +113,7 @@ pub(super) struct Liveness<'a> {
 impl<'a> Liveness<'a> {
     /// `wait` is the poll's default wait.
     pub(super) fn of(storage: &'a Storage, body: &Value, wait: u64) -> Self {
-        let wait = body.get("timeout_seconds").and_then(super::laravel_validation::integer)
+        let wait = body.get("timeout_seconds").and_then(Value::as_i64)
             .and_then(|seconds| u64::try_from(seconds).ok()).unwrap_or(wait);
         Self { storage, body: body.clone(), arrived: now(), started: Instant::now(), wait, repeats: REPEATS }
     }

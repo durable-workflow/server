@@ -17,7 +17,7 @@
 //! holder of a session it never renews or closes. Native offers a session
 //! activity only to a registration that lists and supports `worker_sessions`
 //! (Server #1880).
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{self, Rule, Rules};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, store::now};
 use axum::http::StatusCode;
@@ -102,84 +102,31 @@ pub(super) fn capability() -> Value {
         "supported":true})
 }
 
-/// The controller's rules, after Laravel's TrimStrings and
-/// ConvertEmptyStringsToNull.
-fn validate(body: &Value, create: bool) -> Result<Value> {
-    use Rule::{Array, Boolean, Integer, Max, Min, Nullable, Required};
-    let body = super::laravel_rules::normalize(body);
-    let mut rules: Vec<(&str, &[Rule])> = vec![("worker_id", &[Required, Rule::String, Max(255)])];
-    if create {
-        rules.extend([
-            ("session_id", &[Required, Rule::String, Max(255)][..]),
-            ("connection", &[Nullable, Rule::String, Max(255)][..]),
-            ("queue", &[Nullable, Rule::String, Max(255)][..]),
-            ("requirements", &[Nullable, Array][..]),
-        ]);
-    }
-    rules.push(("lease_seconds", &[Nullable, Integer, Min(1), Max(MAX_LEASE_SECONDS)]));
-    if create {
-        rules.extend([
-            ("ttl_seconds", &[Nullable, Integer, Min(1), Max(MAX_TTL_SECONDS)][..]),
-            ("max_concurrent_activities", &[Nullable, Integer, Min(1), Max(MAX_CONCURRENT_ACTIVITIES)][..]),
-            ("create_if_missing", &[Nullable, Boolean][..]),
-            ("allow_reacquire_after_failure", &[Nullable, Boolean][..]),
-        ]);
-    }
-    rules.push(("registration_token", REGISTRATION_TOKEN_RULES));
-    let mut errors = rule_errors(&body, &rules, |_, _| None);
-    // `requirements.*`: each a string of at most 255 characters, reported
-    // after `requirements` itself.
-    if let Some(items) = body.get("requirements").and_then(Value::as_array) {
-        let at = errors.iter().position(|(field, _)| field == "requirements").map_or(errors.len(), |at| at + 1);
-        let item_errors: Vec<(String, Vec<String>)> = items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let field = format!("requirements.{index}");
-                let mut messages = Vec::new();
-                match item {
-                    Value::Null => {}
-                    Value::String(text) if text.chars().count() > 255 => {
-                        messages.push(format!("The {field} field must not be greater than 255 characters."));
-                    }
-                    Value::String(_) => {}
-                    _ => messages.push(format!("The {field} field must be a string.")),
-                }
-                (field, messages)
-            })
-            .collect();
-        errors.splice(at..at, item_errors);
-    }
-    if let Some(error) = failure_messages(errors) {
-        return Err(error);
-    }
+const CREATE_RULES: &Rules = &[
+    ("worker_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
+    ("session_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
+    ("connection", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
+    ("queue", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
+    ("requirements", &[Rule::Nullable, Rule::List]),
+    ("requirements.*", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
+    ("lease_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_LEASE_SECONDS)]),
+    ("ttl_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_TTL_SECONDS)]),
+    ("max_concurrent_activities", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_CONCURRENT_ACTIVITIES)]),
+    ("create_if_missing", &[Rule::Nullable, Rule::Boolean]),
+    ("allow_reacquire_after_failure", &[Rule::Nullable, Rule::Boolean]),
+    ("registration_token", REGISTRATION_TOKEN_RULES),
+];
+/// A heartbeat or a close.
+const LEASE_RULES: &Rules = &[
+    ("worker_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
+    ("lease_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_LEASE_SECONDS)]),
+    ("registration_token", REGISTRATION_TOKEN_RULES),
+];
+
+fn checked(body: &Value, rules: &Rules) -> Result<Value> {
+    let body = validation::request_fields(body.clone());
+    validation::validate(&body, rules)?;
     Ok(body)
-}
-
-/// `positiveInt`: an integer above zero, or a string of digits. A number
-/// written with a fraction, even an integral one, is not.
-fn positive_int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => number.as_i64().filter(|value| *value > 0),
-        Value::String(text) if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) => {
-            text.parse::<i64>().ok().filter(|value| *value > 0)
-        }
-        _ => None,
-    }
-}
-
-/// `boolValue`, as Laravel's `boolean` admits.
-fn bool_value(value: &Value, default: bool) -> bool {
-    match value {
-        Value::Bool(flag) => *flag,
-        Value::Number(number) => number.as_i64().map_or(default, |value| value == 1),
-        Value::String(text) => match text.as_str() {
-            "1" => true,
-            "0" => false,
-            _ => default,
-        },
-        _ => default,
-    }
 }
 
 /// The token registration returns (`bin2hex(random_bytes(16))`).
@@ -249,11 +196,11 @@ impl Options {
             connection: string_value(&body["connection"]),
             queue: string_value(&body["queue"]).or(fallback_queue),
             requirements,
-            lease_seconds: positive_int(&body["lease_seconds"]).unwrap_or(DEFAULT_LEASE_SECONDS),
-            ttl_seconds: positive_int(&body["ttl_seconds"]).unwrap_or(DEFAULT_TTL_SECONDS),
-            max_concurrent_activities: positive_int(&body["max_concurrent_activities"]).unwrap_or(DEFAULT_MAX_CONCURRENT_ACTIVITIES),
-            create_if_missing: bool_value(&body["create_if_missing"], true),
-            allow_reacquire_after_failure: bool_value(&body["allow_reacquire_after_failure"], true),
+            lease_seconds: body["lease_seconds"].as_i64().unwrap_or(DEFAULT_LEASE_SECONDS),
+            ttl_seconds: body["ttl_seconds"].as_i64().unwrap_or(DEFAULT_TTL_SECONDS),
+            max_concurrent_activities: body["max_concurrent_activities"].as_i64().unwrap_or(DEFAULT_MAX_CONCURRENT_ACTIVITIES),
+            create_if_missing: body["create_if_missing"].as_bool().unwrap_or(true),
+            allow_reacquire_after_failure: body["allow_reacquire_after_failure"].as_bool().unwrap_or(true),
         })
     }
 }
@@ -468,7 +415,7 @@ fn compact(options: &Options, session: Option<&Session>) -> Value {
 store_methods! {
     /// `POST /api/worker/sessions`.
     pub(crate) async fn create_worker_session(&self, body: Value) -> Result<Answer> {
-        let body = validate(&body, true)?;
+        let body = checked(&body, CREATE_RULES)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default().to_owned();
         let Some(worker) = Self::query(SESSION_REGISTRATION)
             .bind(self.namespace.as_ref()).bind(&worker_id).fetch_optional(&self.pool).await?
@@ -683,7 +630,7 @@ store_methods! {
             return Err(rejection("worker_capability_not_supported"));
         }
         let errors: Vec<_> = commands.iter().enumerate().flat_map(|(index, command)| normalizer_errors(index, command)).collect();
-        failure_messages(errors).map_or(Ok(()), Err)
+        validation::failure(errors).map_or(Ok(()), Err)
     }
 
     /// `admitActivity` inside a claim: acquire or reuse the activity's
@@ -819,7 +766,7 @@ store_methods! {
 
     /// `POST /api/worker/sessions/{sessionId}/heartbeat`.
     pub(crate) async fn heartbeat_worker_session(&self, session_id: &str, body: Value) -> Result<Answer> {
-        let body = validate(&body, false)?;
+        let body = checked(&body, LEASE_RULES)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default();
         let mut tx = self.begin().await?;
         if let Some(refused) = self.session_request_fence(&mut tx, worker_id, body["registration_token"].as_str(), "renewing").await? {
@@ -837,7 +784,7 @@ store_methods! {
                 with_session(self.snapshot(&mut tx, &session).await?))
         } else {
             let at = second(now());
-            let lease = super::laravel_validation::integer(&body["lease_seconds"]).unwrap_or(session.lease_seconds).max(1);
+            let lease = body["lease_seconds"].as_i64().unwrap_or(session.lease_seconds).max(1);
             session.lease_expires_at = Some(after(at, lease)?);
             session.last_heartbeat_at = Some(at);
             session.failure_reason = None;
@@ -850,7 +797,7 @@ store_methods! {
 
     /// `DELETE /api/worker/sessions/{sessionId}`.
     pub(crate) async fn close_worker_session(&self, session_id: &str, body: Value) -> Result<Answer> {
-        let body = validate(&body, false)?;
+        let body = checked(&body, LEASE_RULES)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default();
         let mut tx = self.begin().await?;
         if let Some(refused) = self.session_request_fence(&mut tx, worker_id, body["registration_token"].as_str(), "closing").await? {
@@ -1126,11 +1073,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn options_read_like_php() {
-        assert_eq!(positive_int(&json!("60")), Some(60));
-        assert_eq!(positive_int(&json!(7)), Some(7));
-        assert_eq!(positive_int(&serde_json::from_str::<Value>("7.0").unwrap()), None);
-        assert_eq!(positive_int(&json!("0")), None);
+    fn options_default_and_drop_repeated_requirements() {
         let options = Options::from(&json!({"session_id":"s","requirements":["gpu",null,"gpu","tpu"]}), Some("q".into())).unwrap();
         assert_eq!(options.requirements, ["gpu", "tpu"]);
         assert_eq!((options.queue.as_deref(), options.lease_seconds, options.ttl_seconds), (Some("q"), 120, 1800));

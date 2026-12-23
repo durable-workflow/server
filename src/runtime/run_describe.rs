@@ -147,15 +147,10 @@ where
         Ok(routed)
     }
 
-    /// `WorkflowRun::typedSearchAttributes`, sorted by key; PHP renders an
-    /// empty set as `[]`.
+    /// The run's search attributes, sorted by key.
     async fn typed_search_attributes(connection: &mut DB::Connection, run_id: &str) -> Result<Value> {
         let rows = Self::typed_rows(connection, run_id).await?;
-        Ok(if rows.is_empty() {
-            json!([])
-        } else {
-            Value::Object(rows.into_iter().map(|(key, value)| (key, value.json())).collect())
-        })
+        Ok(Value::Object(rows.into_iter().map(|(key, value)| (key, value.json())).collect()))
     }
 
     /// The rows `HistoryExport::forRun` reads for one run, as JSON.

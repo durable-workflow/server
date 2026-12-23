@@ -14,7 +14,7 @@
 //! An external payload reference as message input is refused for now:
 //! published PHP keeps it by reference and resolves it when history crosses
 //! to a worker, which native does not do yet.
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::store::{PreparedControlArguments, SignalWrite, Store, id, now};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, backend::Backend};
@@ -120,7 +120,7 @@ pub(super) fn valid_name(name: &str) -> bool {
 }
 
 fn invalid(field: &str, message: String) -> RuntimeError {
-    laravel_rules::failure(vec![(field.to_owned(), vec![message])]).expect("one message")
+    validation::invalid(field, message)
 }
 
 /// `validateStreamName`: a path stream name outside the pattern.
@@ -132,15 +132,14 @@ pub(super) fn check_path_name(name: &str) -> Result<()> {
     }
 }
 
-/// The append body's rules, after Laravel's normalization.
-const APPEND_RULES: &laravel_rules::Rules = &[
+const APPEND_RULES: &validation::Rules = &[
     ("message_id", &[Rule::Required, Rule::String, Rule::Max(191), Rule::Pattern(identifier)]),
-    ("input", &[Rule::Nullable, Rule::Array]),
+    ("input", &[Rule::Nullable, Rule::ListOrObject]),
     ("request_id", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
 ];
 
 pub(super) fn check_append(body: &Value) -> Result<()> {
-    laravel_rules::validate(body, APPEND_RULES)
+    validation::validate(body, APPEND_RULES)
 }
 
 /// `diagnosticMessageId`: a refused message id as diagnostics keep it.
@@ -169,19 +168,19 @@ fn hex(digest: impl AsRef<[u8]>) -> String {
     digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The worker protocol's message-stream fields on a completion, checked as
-/// PHP's first `validate` call does, before the completion's own rules.
-const COMPLETION_RULES: &laravel_rules::Rules = &[
-    ("message_stream_cursors", &[Rule::Nullable, Rule::Array, Rule::Max(100)]),
+/// The worker protocol's message-stream fields on a completion, checked
+/// before the completion's own rules.
+const COMPLETION_RULES: &validation::Rules = &[
+    ("message_stream_cursors", &[Rule::Nullable, Rule::List, Rule::Max(100)]),
     ("message_stream_cursors.*.stream_name", &[Rule::Required, Rule::String, Rule::Max(128)]),
     ("message_stream_cursors.*.through_position", &[Rule::Required, Rule::Integer, Rule::Min(0)]),
-    ("message_stream_waits", &[Rule::Nullable, Rule::Array, Rule::Max(100)]),
+    ("message_stream_waits", &[Rule::Nullable, Rule::List, Rule::Max(100)]),
     ("message_stream_waits.*.stream_name", &[Rule::Required, Rule::String, Rule::Max(128)]),
     ("message_stream_waits.*.after_position", &[Rule::Required, Rule::Integer, Rule::Min(0)]),
 ];
 
 pub(super) fn check_completion_fields(body: &Value) -> Result<()> {
-    laravel_rules::validate(&laravel_rules::normalize(body), COMPLETION_RULES)
+    validation::validate(&validation::request_fields(body.clone()), COMPLETION_RULES)
 }
 
 /// A completion's cursor advances and pending waits, in request order.
@@ -192,11 +191,7 @@ pub(super) struct Completion {
 
 impl Completion {
     pub(super) fn of(body: &Value) -> Self {
-        let list = |field: &str| match &body[field] {
-            Value::Array(items) => items.clone(),
-            Value::Object(items) => items.values().cloned().collect(),
-            _ => Vec::new(),
-        };
+        let list = |field: &str| body[field].as_array().cloned().unwrap_or_default();
         Self { cursors: list("message_stream_cursors"), waits: list("message_stream_waits") }
     }
 
@@ -668,12 +663,12 @@ where
             let (values, errors, diagnostics) = if oversized {
                 (vec![], json!({"arguments":[exceeded.message]}), exceeded.fields())
             } else {
-                (prepared.values.clone(), json!([]), json!({}))
+                (prepared.values.clone(), json!({}), json!({}))
             };
             let command = super::store::prepare_rejected_command(codec.clone(), INTERNAL_SIGNAL.into(), values,
                 errors.clone(), diagnostics, "signal_codec_unavailable").await?;
             let arguments = if oversized { super::queries::empty_arguments(codec).await? } else { prepared.arguments.clone() };
-            let row_errors = if oversized { errors } else { json!([]) };
+            let row_errors = if oversized { errors } else { json!({}) };
             Self::record_rejected_signal(tx, &write, "control_plane", None, "structural_limit_exceeded", &command, &arguments, &row_errors).await?;
             return Ok(Err(DeliveryRefusal { reason: "structural_limit_exceeded", fields: exceeded.answer_fields() }));
         }

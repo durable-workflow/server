@@ -121,16 +121,7 @@ macro_rules! visible_tasks {
     };
 }
 
-/// A float as PHP's `json_encode` writes it: whole values without a fraction.
-fn php_float(value: f64) -> Value {
-    if value.fract() == 0.0 && value.abs() < 9.0e15 {
-        json!(value as i64)
-    } else {
-        json!(value)
-    }
-}
-
-/// PHP's `round($value, 6)` for the finite sums reported here.
+/// A sum rounded to microseconds.
 fn round6(value: f64) -> f64 {
     (value * 1_000_000.0).round() / 1_000_000.0
 }
@@ -234,7 +225,7 @@ store_methods! {
             "schema": "durable-workflow.prometheus-metrics.v1",
             "generated_at": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
             "namespace": self.namespace.as_ref(),
-            "latency_buckets_seconds": BUCKETS.iter().map(|(_, bound)| php_float(*bound)).collect::<Vec<_>>(),
+            "latency_buckets_seconds": BUCKETS.iter().map(|(_, bound)| *bound).collect::<Vec<_>>(),
             "series": {"workflows": workflows.series, "activities": activities.series, "task_queues": queues.series},
             "series_count": series_count,
             "observed_series_count": observed,
@@ -270,7 +261,7 @@ store_methods! {
         }
         let sum = DB::optional_float(row, "latency_sum")?.unwrap_or_default();
         series.insert("latency_seconds".into(), json!({
-            "count": DB::number(row, "latency_count")?, "sum": php_float(round6(sum)), "buckets": buckets,
+            "count": DB::number(row, "latency_count")?, "sum": round6(sum), "buckets": buckets,
         }));
         Ok(Value::Object(series))
     }

@@ -17,7 +17,7 @@ async fn nexus_operation_reads_list_seeded_calls_newest_first() {
     ] {
         database.execute(sqlx::AssertSqlSafe(format!(
             "INSERT INTO workflow_service_calls(id,endpoint_name,service_name,operation_name,caller_namespace,caller_workflow_instance_id,caller_workflow_run_id,status,operation_mode,outcome_metadata,metadata,accepted_at,created_at,updated_at) \
-             VALUES ('{id}','billing','invoices','charge','{namespace}','caller-wf','{run}','completed','sync','{{}}','{{\"service_call_attempts\":[{{\"attempt\":1}},\"skip\"]}}','{accepted}','{accepted}','{accepted}')"
+             VALUES ('{id}','billing','invoices','charge','{namespace}','caller-wf','{run}','completed','sync','{{}}','{{\"service_call_attempts\":[{{\"attempt\":1}}]}}','{accepted}','{accepted}','{accepted}')"
         ))).await;
     }
     let (status, all) = request(&app, "GET", "/api/workflows/caller-wf/nexus-operations", Value::Null).await;
@@ -26,7 +26,7 @@ async fn nexus_operation_reads_list_seeded_calls_newest_first() {
     let ids: Vec<_> = all["nexus_operations"].as_array().unwrap().iter().map(|call| call["service_call_id"].clone()).collect();
     assert_eq!(ids, [json!("call-new"), json!("call-old")], "newest first, this namespace only");
     let newest = &all["nexus_operations"][0];
-    assert_eq!(newest["outcome_metadata"], json!([]), "an empty map renders as PHP's []");
+    assert_eq!(newest["outcome_metadata"], json!({}));
     assert_eq!((newest["retry_attempt_count"].clone(), newest["service_call_attempts"].clone()), (json!(1), json!([{"attempt":1}])));
     assert_eq!(newest["accepted_at"], json!("2026-10-25T06:00:05+00:00"));
     let (status, limited) = request(&app, "GET", "/api/workflows/caller-wf/nexus-operations?limit=1", Value::Null).await;

@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
 use super::{
-    Result, backend::Backend, laravel_validation::failure_messages, refuse,
+    Result, backend::Backend, validation::failure, refuse,
     transaction::Transaction,
     store::{Store, now},
 };
@@ -75,34 +75,11 @@ impl Limits {
     }
 }
 
-/// A decoded JSON object key that PHP turns into an integer array key.
-fn php_integer_key(key: &str) -> bool {
-    let digits = key.strip_prefix('-').unwrap_or(key);
-    let canonical = key == "0"
-        || (!digits.is_empty()
-            && !digits.starts_with('0')
-            && digits.bytes().all(|byte| byte.is_ascii_digit()));
-    canonical && key.parse::<i64>().is_ok()
-}
-
 fn is_scalar(value: &Value) -> bool {
     matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_))
 }
 
-fn is_int(value: &Value) -> bool {
-    value.as_i64().is_some()
-}
-
-/// PHP decodes `[]` and `{}` both to an empty array, which is a list.
-fn as_list(value: &Value) -> Option<Vec<Value>> {
-    match value {
-        Value::Array(items) => Some(items.clone()),
-        Value::Object(map) if map.is_empty() => Some(Vec::new()),
-        _ => None,
-    }
-}
-
-/// `WorkflowSearchAttribute::inferType` for a decoded JSON value.
+/// The type of an unregistered attribute's value.
 fn infer_type(value: &Value) -> &'static str {
     match value {
         Value::Bool(_) => "bool",
@@ -115,8 +92,7 @@ fn infer_type(value: &Value) -> &'static str {
                 "keyword"
             }
         }
-        Value::Array(_) | Value::Object(_) => "keyword_list",
-        Value::Null => "keyword",
+        _ => "keyword",
     }
 }
 
@@ -209,18 +185,14 @@ pub(super) fn validate(
     let mut messages = Vec::new();
     let mut types = BTreeMap::new();
     for (key, kind) in declared {
-        if php_integer_key(key) || !attributes.contains_key(key) {
+        if !attributes.contains_key(key) {
             messages.push("Declared search attribute types must name keys present in the attribute update.".to_owned());
             continue;
         }
         if kind.as_str().is_none_or(|kind| canonical_type(kind) != Some(kind)) {
             let shown = match kind {
                 Value::String(text) => text.clone(),
-                Value::Bool(true) => "1".to_owned(),
-                Value::Bool(false) => String::new(),
-                Value::Number(number) => number.to_string(),
-                Value::Null => "null".to_owned(),
-                Value::Array(_) | Value::Object(_) => "array".to_owned(),
+                other => other.to_string(),
             };
             messages.push(format!(
                 "Search attribute [{key}] declares unsupported type [{shown}]; allowed types are {}.",
@@ -228,8 +200,8 @@ pub(super) fn validate(
             ));
         }
     }
-    for (key, value) in php_order(attributes) {
-        if key.is_empty() || php_integer_key(key) {
+    for (key, value) in attributes {
+        if key.is_empty() {
             messages.push("Search attribute keys must be non-empty strings.".to_owned());
             continue;
         }
@@ -304,7 +276,7 @@ fn validate_declared_value(messages: &mut Vec<String>, key: &str, value: &Value,
             }
             _ => messages.push(format!("Search attribute [{key}] is registered as {kind} and must be a string.")),
         },
-        "int" if !is_int(value) => {
+        "int" if !value.is_i64() => {
             messages.push(format!("Search attribute [{key}] is registered as int and must be an integer."));
         }
         "float" if !value.is_number() => {
@@ -325,7 +297,7 @@ fn validate_declared_value(messages: &mut Vec<String>, key: &str, value: &Value,
             }
         }
         "keyword_list" => {
-            let Some(items) = as_list(value) else {
+            let Some(items) = value.as_array() else {
                 messages.push(format!(
                     "Search attribute [{key}] is registered as keyword_list and must be a list of strings."
                 ));
@@ -349,65 +321,42 @@ fn validate_declared_value(messages: &mut Vec<String>, key: &str, value: &Value,
     }
 }
 
-/// `UpsertSearchAttributesCall`: trimmed values, an empty string as a
-/// deletion, sorted keys. An error is the `LogicException` message that
-/// `WorkflowCommandNormalizer` reports for the command's attributes.
-fn normalized_call(attributes: &Map<String, Value>) -> std::result::Result<BTreeMap<String, Value>, String> {
+/// The attributes of one update, checked: null deletes its key. An error is
+/// the message reported for the command's attributes.
+fn checked_call(attributes: &Map<String, Value>) -> std::result::Result<BTreeMap<String, Value>, String> {
     if attributes.is_empty() {
         return Err("Upsert search attributes commands require a non-empty attributes object.".to_owned());
     }
-    let mut normalized = BTreeMap::new();
-    for (key, value) in php_order(attributes) {
-        if php_integer_key(key)
-            || key.is_empty()
+    let mut checked = BTreeMap::new();
+    for (key, value) in attributes {
+        if key.is_empty()
             || key.chars().count() > MAX_CALL_KEY_LENGTH
             || !key.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
         {
             return Err("Workflow v2 search attribute keys must be 1-64 URL-safe characters using letters, numbers, \".\", \"_\", \"-\", and \":\".".to_owned());
         }
-        let value = match value {
-            Value::Null => Value::Null,
-            Value::String(text) => {
-                let trimmed = php_trim(text);
-                if trimmed.chars().count() > MAX_STRING_LENGTH {
-                    return Err(format!("Workflow v2 search attribute [{key}] must be up to {MAX_STRING_LENGTH} characters."));
-                }
-                if trimmed.is_empty() { Value::Null } else { json!(trimmed) }
+        match value {
+            Value::String(text) if text.chars().count() > MAX_STRING_LENGTH => {
+                return Err(format!("Workflow v2 search attribute [{key}] must be up to {MAX_STRING_LENGTH} characters."));
             }
-            Value::Bool(_) | Value::Number(_) => value.clone(),
-            Value::Array(_) | Value::Object(_) => {
-                let items = as_list(value)
-                    .ok_or_else(|| format!("Workflow v2 search attribute [{key}] list value must be a JSON array."))?;
-                let mut list = Vec::with_capacity(items.len());
+            Value::Array(items) => {
                 for item in items {
                     let Value::String(text) = item else {
                         return Err(format!("Workflow v2 search attribute [{key}] list values must contain only strings."));
                     };
-                    let trimmed = php_trim(&text);
-                    if trimmed.chars().count() > MAX_KEYWORD_LENGTH {
+                    if text.chars().count() > MAX_KEYWORD_LENGTH {
                         return Err(format!(
                             "Workflow v2 search attribute [{key}] list values must be up to {MAX_KEYWORD_LENGTH} characters."
                         ));
                     }
-                    list.push(json!(trimmed));
                 }
-                Value::Array(list)
             }
-        };
-        normalized.insert(key.clone(), value);
+            Value::Object(_) => return Err(format!("Workflow v2 search attribute [{key}] list value must be a JSON array.")),
+            _ => {}
+        }
+        checked.insert(key.clone(), value.clone());
     }
-    Ok(normalized)
-}
-
-/// The order PHP visits a decoded object's keys in: the order the request
-/// wrote them, integer-like keys included.
-fn php_order(map: &Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
-    map.iter()
-}
-
-/// PHP's `trim`: spaces, tabs, newlines, carriage returns, NUL and vertical tabs.
-fn php_trim(text: &str) -> &str {
-    text.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b'])
+    Ok(checked)
 }
 
 /// One typed row: its type and the value for that type's column.
@@ -435,7 +384,7 @@ impl Typed {
         }
     }
 
-    /// `WorkflowSearchAttribute::getValue`, as PHP serializes it.
+    /// The value as it is answered.
     pub(super) fn json(&self) -> Value {
         match self {
             Self::String(text) | Self::Keyword(text) => json!(text),
@@ -460,13 +409,7 @@ impl Typed {
 
 /// `WorkflowSearchAttribute::setTypedValue` for a validated value.
 fn typed(value: &Value, kind: &str) -> Option<Typed> {
-    let text = || match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(true) => Some("1".to_owned()),
-        Value::Bool(false) => Some(String::new()),
-        _ => None,
-    };
+    let text = || value.as_str().map(str::to_owned);
     Some(match kind {
         "string" => Typed::String(text().filter(|text| text.chars().count() <= MAX_STRING_LENGTH)?),
         "keyword" => Typed::Keyword(text().filter(|text| text.chars().count() <= MAX_KEYWORD_LENGTH)?),
@@ -482,7 +425,7 @@ fn typed(value: &Value, kind: &str) -> Option<Typed> {
                 .collect::<Option<_>>()?,
         ),
         "int" => Typed::Int(value.as_i64()?),
-        "float" => Typed::Float(value.as_f64().filter(|_| value.is_number())?),
+        "float" => Typed::Float(value.as_f64()?),
         "bool" => Typed::Bool(value.as_bool()?),
         "datetime" => Typed::Datetime(value.as_str().and_then(parse_datetime)?),
         _ => return None,
@@ -505,14 +448,14 @@ impl StartSearchAttributes {
         let prepared = prepare(&self.authored, &self.types, "workflow_type")?;
         match attribute_set_refusal(prepared.rows.values()) {
             None => Ok(prepared),
-            Some(message) => Err(failure_messages(vec![("workflow_type".to_owned(), vec![message])]).expect("message")),
+            Some(message) => Err(super::validation::invalid("workflow_type", message)),
         }
     }
 }
 
-/// A validated, normalized upsert ready to store.
+/// A validated upsert ready to store.
 pub(super) struct PreparedUpsert {
-    /// Normalized values; `null` deletes the key.
+    /// The values; `null` deletes the key.
     pub(super) attributes: BTreeMap<String, Value>,
     /// `canonicalTypes`: the stored type of every typed key.
     pub(super) attribute_types: BTreeMap<String, &'static str>,
@@ -528,8 +471,8 @@ pub(super) fn prepare(
     field: &str,
 ) -> Result<PreparedUpsert> {
     let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands");
-    let attributes = normalized_call(attributes).map_err(|message| {
-        failure_messages(vec![(field.to_owned(), vec![message])]).expect("message")
+    let attributes = checked_call(attributes).map_err(|message| {
+        super::validation::invalid(field, message)
     })?;
     let mut rows = BTreeMap::new();
     for (key, kind) in attribute_types {
@@ -605,55 +548,13 @@ pub(super) fn start_search_attributes(
     definitions: &BTreeMap<String, String>,
     value: &Value,
 ) -> Result<Option<StartSearchAttributes>> {
-    let Some(attributes) = attribute_map(&json!({"attributes": value})).filter(|attributes| !attributes.is_empty()) else {
+    let Some(attributes) = value.as_object().filter(|attributes| !attributes.is_empty()) else {
         return Ok(None);
     };
-    let types = validate(definitions, &attributes, &Map::new(), &Limits::from_env()).map_err(|messages| {
-        failure_messages(vec![("search_attributes".to_owned(), messages)]).expect("messages")
+    let types = validate(definitions, attributes, &Map::new(), &Limits::from_env()).map_err(|messages| {
+        failure(vec![("search_attributes".to_owned(), messages)]).expect("messages")
     })?;
-    Ok(Some(StartSearchAttributes { authored: attributes, types }))
-}
-
-/// The upsert's `attributes`, as PHP decodes them: a JSON list becomes an
-/// array with integer keys, which the validator then refuses.
-fn attribute_map(command: &Value) -> Option<Map<String, Value>> {
-    match &command["attributes"] {
-        Value::Object(map) => Some(map.clone()),
-        Value::Array(items) => Some(items.iter().enumerate().map(|(index, item)| (index.to_string(), item.clone())).collect()),
-        _ => None,
-    }
-}
-
-/// Laravel's `commands.*.attribute_types` rules: `nullable|array`, each a string.
-pub(super) fn validate_shape(command: &Value, index: usize) -> Result<()> {
-    // Laravel shows a wildcard rule's expanded attribute as it is.
-    let field = format!("commands.{index}.attribute_types");
-    let messages = match &command["attribute_types"] {
-        Value::Null => Vec::new(),
-        Value::Object(types) => types
-            .iter()
-            .filter(|(_, kind)| !kind.is_string())
-            .map(|(key, _)| (format!("commands.{index}.attribute_types.{key}"), vec![format!("The {field}.{key} field must be a string.")]))
-            .collect(),
-        Value::Array(types) => types
-            .iter()
-            .enumerate()
-            .filter(|(_, kind)| !kind.is_string())
-            .map(|(key, _)| (format!("commands.{index}.attribute_types.{key}"), vec![format!("The {field}.{key} field must be a string.")]))
-            .collect(),
-        _ => vec![(format!("commands.{index}.attribute_types"), vec![format!("The {field} field must be an array.")])],
-    };
-    if let Some(error) = failure_messages(messages) {
-        return Err(error);
-    }
-    if !matches!(command["attributes"], Value::Null | Value::Object(_) | Value::Array(_)) {
-        return Err(failure_messages(vec![(
-            format!("commands.{index}.attributes"),
-            vec![format!("The commands.{index}.attributes field must be an array.")],
-        )])
-        .expect("one message"));
-    }
-    Ok(())
+    Ok(Some(StartSearchAttributes { authored: attributes.clone(), types }))
 }
 
 impl<DB: Backend> Store<DB>
@@ -810,7 +711,7 @@ where
         namespace: &str,
         value: &Value,
     ) -> Result<Option<StartSearchAttributes>> {
-        if attribute_map(&json!({"attributes": value})).is_none_or(|attributes| attributes.is_empty()) {
+        if value.as_object().is_none_or(Map::is_empty) {
             return Ok(None);
         }
         let definitions = Self::query("SELECT name,type FROM search_attribute_definitions WHERE namespace=$1")
@@ -836,10 +737,7 @@ where
     ) -> Result<()> {
         let run_id = DB::string(run, "id")?;
         let task_id = DB::string(task, "id")?;
-        // PHP fills in each upsert's registered types before its second
-        // capability check, so any upsert with attributes needs the capability
-        // (`validateWorkflowTaskSearchAttributeCommands`).
-        if command.get("attribute_types").is_some() || command["attributes"].is_object() || command["attributes"].is_array() {
+        if command.get("attribute_types").is_some() || !command["attributes"].is_null() {
             let worker_id = DB::optional_string(task, "lease_owner")?
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_not_leased"))?;
             let worker = Self::query("SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
@@ -860,7 +758,7 @@ where
                 });
             }
         }
-        let attributes = attribute_map(command).unwrap_or_default();
+        let attributes = command["attributes"].as_object().cloned().unwrap_or_default();
         let declared = command["attribute_types"].as_object().cloned().unwrap_or_default();
         let definitions = Self::query("SELECT name,type FROM search_attribute_definitions WHERE namespace=$1")
             .bind(self.namespace.as_ref())
@@ -870,7 +768,7 @@ where
             .map(|row| Ok((DB::string(row, "name")?, DB::string(row, "type")?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let types = validate(&definitions, &attributes, &declared, &Limits::from_env()).map_err(|messages| {
-            failure_messages(vec![(format!("commands.{index}.attributes"), messages)]).expect("messages")
+            failure(vec![(format!("commands.{index}.attributes"), messages)]).expect("messages")
         })?;
         let prepared = prepare(&attributes, &types, &format!("commands.{index}.attributes"))?;
         let existing = Self::typed_rows(&mut **tx, &run_id).await?;
@@ -889,16 +787,14 @@ where
         check_attribute_set(stored.values(), &json!(task_id), &json!(DB::number(task, "attempt_count")?))?;
         let workflow_id = DB::string(run, "workflow_instance_id")?;
         Self::write_typed_rows(tx, &run_id, &workflow_id, &prepared, sequence).await?;
-        // PHP serializes an empty map as a JSON list.
-        let object = |map: Map<String, Value>| if map.is_empty() { json!([]) } else { Value::Object(map) };
         Self::append(
             tx,
             &run_id,
             "SearchAttributesUpserted",
             json!({"sequence":sequence,
-                "attributes":object(prepared.attributes.into_iter().collect()),
-                "attribute_types":object(prepared.attribute_types.into_iter().map(|(key, kind)| (key, json!(kind))).collect()),
-                "merged":object(merged.into_iter().collect()),
+                "attributes":prepared.attributes,
+                "attribute_types":prepared.attribute_types,
+                "merged":merged,
                 "task":Self::task_snapshot(task)?}),
             Some(&task_id),
             None,
@@ -920,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn registered_declared_and_inferred_types_resolve_like_php() {
+    fn registered_declared_and_inferred_types_resolve() {
         let definitions = BTreeMap::from([
             ("Ratio".to_owned(), "double".to_owned()),
             ("Note".to_owned(), "text".to_owned()),
@@ -963,9 +859,9 @@ mod tests {
     }
 
     #[test]
-    fn validation_messages_match_php() {
-        // Except that an unregistered key beside a registered one is
-        // accepted (Server #571), so `Other` is not refused.
+    fn validation_names_every_refused_attribute() {
+        // An unregistered key beside a registered one is accepted
+        // (Server #571), so `Other` is not refused.
         let definitions = BTreeMap::from([("Count".to_owned(), "int".to_owned())]);
         let messages = validate(
             &definitions,
@@ -980,7 +876,7 @@ mod tests {
                 "Declared search attribute types must name keys present in the attribute update.",
                 "Search attribute [Count] declares type [keyword] but is registered as [int].",
                 "Search attribute key [1bad] must start with a letter and contain only letters, numbers, and underscores.",
-                "Search attribute keys must be non-empty strings.",
+                "Search attribute key [7] must start with a letter and contain only letters, numbers, and underscores.",
             ]
         );
         let declared = validate(
@@ -1006,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_values_are_trimmed_typed_and_sized_like_php() {
+    fn prepared_values_stay_as_sent_and_are_typed_and_sized() {
         let attributes = map(json!({"Tags": [" urgent ", "urgent"], "Name": "  ", "Count": 9_007_199_254_740_993_i64,
             "Ratio": 2, "At": "2026-10-08T12:34:56.123456Z", "Gone": null}));
         let types = BTreeMap::from([
@@ -1017,11 +913,11 @@ mod tests {
             ("Tags".to_owned(), "keyword_list"),
         ]);
         let prepared = prepare(&attributes, &types, "commands.0.attributes").unwrap();
-        assert_eq!(prepared.attributes["Tags"], json!(["urgent", "urgent"]));
-        // A blank string deletes its key but keeps its declared type.
-        assert_eq!(prepared.attributes["Name"], Value::Null);
+        assert_eq!(prepared.attributes["Tags"], json!([" urgent ", "urgent"]));
+        // Only null deletes a key.
+        assert_eq!(prepared.rows["Name"], Typed::Keyword("  ".into()));
         assert_eq!(prepared.attribute_types["Name"], "keyword");
-        assert!(!prepared.rows.contains_key("Name") && !prepared.rows.contains_key("Gone"));
+        assert!(!prepared.rows.contains_key("Gone"));
         assert_eq!(prepared.rows["Ratio"], Typed::Float(2.0));
         assert_eq!(prepared.rows["Count"], Typed::Int(9_007_199_254_740_993));
         assert_eq!(prepared.rows["At"].json(), json!("2026-10-08T12:34:56.123456Z"));
@@ -1033,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn datetimes_parse_as_carbon_reads_their_deterministic_forms() {
+    fn datetimes_parse_in_their_deterministic_forms() {
         let at = |text: &str| parse_datetime(text).map(|time| time.to_rfc3339_opts(SecondsFormat::Micros, true));
         for (text, stored) in [
             ("2026-10-08T12:34:56+02:00", "2026-10-08T10:34:56.000000Z"),

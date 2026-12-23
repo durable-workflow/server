@@ -10,7 +10,7 @@ use sqlx::{
     types::Json,
 };
 
-use super::{Result, refuse, schema_upgrade::{Marker, Previous, VERSION}};
+use super::{Result, refuse, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
 
 /// The schema of Server 3.76.0.
 const PREVIOUS: Previous = Previous {
@@ -19,7 +19,7 @@ const PREVIOUS: Previous = Previous {
 };
 const STEP: &str = include_str!("../../migrations/postgres/0035_from_3.76.sql");
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
-type Catalog = Vec<(String, String, Json<Value>)>;
+type Rows = Vec<(String, String, Json<Value>)>;
 
 macro_rules! status_candidates {
     ($status:literal, $limit:literal) => {
@@ -108,14 +108,39 @@ fn options(options: PgConnectOptions) -> PgConnectOptions {
         ])
 }
 
+/// What this Server creates, as PostgreSQL itself describes it. It has types,
+/// precision, defaults, indexes, foreign keys and the owners of sequences, but
+/// no rows and no positions of sequences.
+fn expected() -> Result<Rows> {
+    Ok(serde_json::from_str(include_str!("../../migrations/postgres/catalog.json"))?)
+}
+
+/// The names of the Server's tables and sequences.
+fn relations(expected: &Rows) -> Vec<String> {
+    expected.iter().filter(|(kind, ..)| kind == "relation").map(|(_, name, _)| name.clone()).collect()
+}
+
+fn parts(rows: Rows) -> Catalog {
+    rows.into_iter().map(|(kind, name, definition)| Part {
+        closed: kind != "index",
+        name: format!("{kind} {name}"),
+        definition: definition.0.to_string(),
+    }).collect()
+}
+
+/// The Server's tables as they are, with everything in them.
 async fn catalog(connection: &mut PgConnection) -> Result<Catalog> {
-    Ok(sqlx::query_as(CATALOG_QUERY).fetch_all(connection).await?)
+    Ok(parts(sqlx::query_as(CATALOG_QUERY).bind(relations(&expected()?)).fetch_all(connection).await?))
+}
+
+/// The names in the database that this Server needs for itself.
+async fn taken(connection: &mut PgConnection) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=ANY($1) ORDER BY c.relname")
+        .bind(relations(&expected()?)).fetch_all(connection).await?)
 }
 
 async fn empty(connection: &mut PgConnection) -> Result<bool> {
-    let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f','S')) OR EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public')")
-        .fetch_one(connection).await?;
-    Ok(!occupied)
+    Ok(taken(connection).await?.is_empty())
 }
 
 async fn marked(connection: &mut PgConnection) -> Result<bool> {
@@ -133,23 +158,12 @@ async fn verify_scope(connection: &mut PgConnection) -> Result<()> {
             "postgres_public_schema_required",
         ));
     }
-    // A PHP installation in another user schema must not be mistaken for an
-    // empty database merely because this development path fixes search_path.
-    let outside: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('public','information_schema') AND left(n.nspname,3)<>'pg_' AND c.relkind IN ('r','p','v','m','f','S')) OR EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('public','information_schema') AND left(n.nspname,3)<>'pg_')")
-        .fetch_one(connection).await?;
-    if outside {
-        return Err(refuse(StatusCode::CONFLICT, "database_not_empty"));
-    }
     Ok(())
 }
 
 /// The refusal for a database without a marker.
 async fn unowned(connection: &mut PgConnection) -> Result<super::RuntimeError> {
-    if empty(connection).await? {
-        return Ok(refuse(StatusCode::CONFLICT, "native_schema_not_initialized"));
-    }
-    let runs: bool = sqlx::query_scalar("SELECT to_regclass('public.workflow_runs') IS NOT NULL").fetch_one(connection).await?;
-    Ok(super::schema_upgrade::not_ours(runs))
+    Ok(super::schema_upgrade::unowned(&taken(connection).await?))
 }
 
 async fn marker(connection: &mut PgConnection) -> Result<Marker> {
@@ -171,19 +185,7 @@ pub(super) async fn verify_history(connection: &mut PgConnection) -> Result<()> 
 pub(super) async fn verify(connection: &mut PgConnection) -> Result<()> {
     verify_scope(connection).await?;
     verify_history(connection).await?;
-    // A canonical catalog is captured with PostgreSQL itself, not inferred
-    // from SQL text. It retains types, precision, defaults, indexes, foreign
-    // keys and sequence ownership while excluding live rows/sequence values.
-    let expected: Catalog =
-        serde_json::from_str(include_str!("../../migrations/postgres/catalog.json"))?;
-    let actual = catalog(connection).await?;
-    if actual != expected {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            "native_schema_catalog_mismatch",
-        ));
-    }
-    Ok(())
+    super::schema_upgrade::compare(&parts(expected()?), &catalog(connection).await?)
 }
 
 async fn preflight(connection: &mut PgConnection) -> Result<()> {
@@ -1063,9 +1065,7 @@ mod tests {
 
     #[test]
     fn compiled_catalog_preserves_long_object_identities_and_int64_limits() {
-        let rows: Catalog =
-            serde_json::from_str(include_str!("../../migrations/postgres/catalog.json"))
-                .unwrap();
+        let rows = expected().unwrap();
         let identities: std::collections::BTreeSet<_> =
             rows.iter().map(|(kind, name, _)| (kind, name)).collect();
         assert_eq!(
@@ -1155,15 +1155,15 @@ mod tests {
         assert!(PostgresStorage::check(db.options.clone()).await.is_err());
         let mut connection = db.connection().await;
         assert!(empty(&mut connection).await.unwrap());
-        sqlx::raw_sql("CREATE TABLE acknowledged_php_data (id bigint PRIMARY KEY,payload text NOT NULL); INSERT INTO acknowledged_php_data VALUES (9007199254740993,'preserve acknowledged input')")
+        sqlx::raw_sql("CREATE TABLE workflow_schedules (id bigint PRIMARY KEY,payload text NOT NULL); INSERT INTO workflow_schedules VALUES (9007199254740993,'preserve acknowledged input')")
             .execute(&mut connection).await.unwrap();
         let before = catalog(&mut connection).await.unwrap();
         refused(
             PostgresStorage::open(db.options.clone()).await,
-            "database_not_empty",
+            "database_table_exists",
         );
         assert_eq!(catalog(&mut connection).await.unwrap(), before);
-        let row: (i64, String) = sqlx::query_as("SELECT id,payload FROM acknowledged_php_data")
+        let row: (i64, String) = sqlx::query_as("SELECT id,payload FROM workflow_schedules")
             .fetch_one(&mut connection)
             .await
             .unwrap();
@@ -1175,28 +1175,43 @@ mod tests {
         db.remove().await;
     }
 
+    /// Somebody's own things: monitoring, tables, views, functions, another
+    /// schema, and an index, a trigger and settings on the Server's tables.
+    const ADDED: &str = "CREATE EXTENSION pg_stat_statements;
+        CREATE TABLE my_notes (id bigserial PRIMARY KEY,note text); INSERT INTO my_notes(note) VALUES ('mine');
+        CREATE VIEW my_view AS SELECT note FROM my_notes;
+        CREATE FUNCTION my_function() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+        CREATE SCHEMA reports; CREATE TABLE reports.workflow_runs (id bigint)";
+    const ADDED_TO_TABLES: &str = "CREATE INDEX my_index ON workflow_runs (created_at);
+        CREATE TRIGGER my_trigger BEFORE UPDATE ON workflow_tasks FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger();
+        ALTER TABLE workflow_tasks SET (autovacuum_vacuum_scale_factor=0.01)";
+
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL; run the qualification_ tests explicitly"]
-    async fn qualification_custom_schema_data_cannot_be_treated_as_empty() {
-        let db = Database::new().await;
-        let mut connection = db.connection().await;
-        sqlx::raw_sql("CREATE SCHEMA legacy_php; CREATE TABLE legacy_php.acknowledged (id bigint PRIMARY KEY); INSERT INTO legacy_php.acknowledged VALUES (9007199254740993)")
-            .execute(&mut connection).await.unwrap();
-        refused(
-            PostgresStorage::open(db.options.clone()).await,
-            "database_not_empty",
-        );
-        assert!(
-            empty(&mut connection).await.unwrap(),
-            "refusal created objects in public"
-        );
-        let id: i64 = sqlx::query_scalar("SELECT id FROM legacy_php.acknowledged")
-            .fetch_one(&mut connection)
-            .await
-            .unwrap();
-        assert_eq!(id, 9007199254740993);
-        connection.close().await.unwrap();
-        db.remove().await;
+    async fn qualification_what_somebody_added_does_not_stop_a_start() {
+        for previous in [false, true] {
+            let db = Database::new().await;
+            let mut connection = if previous { previous_database(&db).await } else { db.connection().await };
+            sqlx::raw_sql(ADDED).execute(&mut connection).await.unwrap();
+            if previous {
+                sqlx::raw_sql(ADDED_TO_TABLES).execute(&mut connection).await.unwrap();
+            }
+            // The first start, or the upgrade.
+            PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
+            if !previous {
+                sqlx::raw_sql(ADDED_TO_TABLES).execute(&mut connection).await.unwrap();
+            }
+            PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
+            PostgresStorage::check(db.options.clone()).await.unwrap();
+            sqlx::raw_sql("DROP EXTENSION pg_stat_statements; CREATE EXTENSION pg_stat_statements SCHEMA reports")
+                .execute(&mut connection).await.unwrap();
+            PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
+            let kept: (String, bool) = sqlx::query_as("SELECT note,to_regclass('public.my_index') IS NOT NULL FROM my_view")
+                .fetch_one(&mut connection).await.unwrap();
+            assert_eq!(kept, ("mine".to_owned(), true));
+            connection.close().await.unwrap();
+            db.remove().await;
+        }
     }
 
     #[tokio::test]
@@ -1335,24 +1350,19 @@ mod tests {
                 "native_schema_catalog_mismatch",
             ),
             (
-                "CREATE VIEW unknown_view AS SELECT 1 AS value",
-                "native_schema_catalog_mismatch",
-            ),
-            (
                 "ALTER SEQUENCE search_attribute_definitions_id_seq INCREMENT BY 2",
                 "native_schema_catalog_mismatch",
             ),
             (
-                "CREATE FUNCTION unexpected() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
-                "native_schema_catalog_mismatch",
-            ),
-            // Neither needs a public function, so only trigger/rule catalog rows see them.
-            (
-                "CREATE TRIGGER unexpected BEFORE UPDATE ON workflow_tasks FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+                "ALTER TABLE workflow_runs ADD COLUMN unexpected text NOT NULL",
                 "native_schema_catalog_mismatch",
             ),
             (
-                "CREATE RULE unexpected AS ON DELETE TO workflow_tasks DO INSTEAD NOTHING",
+                "ALTER TABLE workflow_runs ADD CONSTRAINT unexpected CHECK (id <> '')",
+                "native_schema_catalog_mismatch",
+            ),
+            (
+                "DROP TABLE runtime_external_payload_backup_hold CASCADE",
                 "native_schema_catalog_mismatch",
             ),
         ] {

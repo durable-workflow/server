@@ -42,21 +42,8 @@ fn string_value(value: &Value) -> Value {
     string(value).map_or(Value::Null, |text| json!(text))
 }
 
-/// `intValue`: an integer, or a numeric string cast as PHP casts it.
-fn int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => number.as_i64(),
-        Value::String(text) => text
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .or_else(|| text.trim().parse::<f64>().ok().filter(|number| number.is_finite()).map(|number| number as i64)),
-        _ => None,
-    }
-}
-
 fn int_value(value: &Value) -> Value {
-    int(value).map_or(Value::Null, |number| json!(number))
+    json!(value.as_i64())
 }
 
 fn first(values: &[&Value]) -> Value {
@@ -118,7 +105,7 @@ fn single_parallel_metadata(payload: &Value) -> Option<Value> {
         metadata.insert("selection_member_key".into(), member_key.clone());
     }
     for field in ["selection_member_index", "selection_member_base_sequence", "selection_member_size"] {
-        if let Some(number) = int(&payload[field]) {
+        if let Some(number) = payload[field].as_i64() {
             metadata.insert(field.into(), json!(number));
         }
     }
@@ -304,7 +291,7 @@ fn map_event(event: &Value, context: &Context<'_>) -> Value {
     put("retry_after_attempt_id", string_value(&payload["retry_after_attempt_id"]));
     put("retry_after_attempt", int_value(&payload["retry_after_attempt"]));
     put("timer_id", field(&timer, "id"));
-    put("delay_seconds", int(&payload["timeout_seconds"]).map_or_else(|| field(&timer, "delay_seconds"), |seconds| json!(seconds)));
+    put("delay_seconds", payload["timeout_seconds"].as_i64().map_or_else(|| field(&timer, "delay_seconds"), |seconds| json!(seconds)));
     put("child_call_id", field(&child, "child_call_id"));
     put("child_workflow_instance_id", field(&child, "instance_id"));
     put("child_workflow_run_id", field(&child, "run_id"));
@@ -377,7 +364,7 @@ fn map_event(event: &Value, context: &Context<'_>) -> Value {
 /// `fromActivityOutcomeRejection`.
 fn outcome_rejection(event: &Value, payload: &Value) -> Value {
     let activity_id = string_value(&payload["activity_execution_id"]);
-    let attempt = int(&payload["attempt_number"]);
+    let attempt = payload["attempt_number"].as_i64();
     let summary = format!(
         "Rejected {} outcome from activity attempt {}: {}.",
         string(&payload["outcome"]).unwrap_or("unknown"),
@@ -499,16 +486,16 @@ fn summary(
     let signal_name = string(&command["target_name"]).or_else(|| string(&payload["signal_name"]));
     let update_name = string(&command["target_name"]).or_else(|| string(&payload["update_name"]));
     let change_id = string(&payload["change_id"]);
-    let version = int(&payload["version"]);
+    let version = payload["version"].as_i64();
     let timer_kind = string(&payload["timer_kind"]);
     let child_label = display_label(
         first(&[&child["type"], &child["class"], &child["run_id"]]).as_str().unwrap_or("child workflow"),
     );
     let text = |name: &str| string(&payload[name]).unwrap_or("unknown").to_owned();
-    let timeout = int(&payload["timeout_seconds"]);
+    let timeout = payload["timeout_seconds"].as_i64();
     let condition_label = string(&payload["condition_key"]).map(|key| format!(" {key}")).unwrap_or_default();
     let member = || {
-        string(&payload["member_key"]).map_or_else(|| int(&payload["member_index"]).unwrap_or(0).to_string(), str::to_owned)
+        string(&payload["member_key"]).map_or_else(|| payload["member_index"].as_i64().unwrap_or(0).to_string(), str::to_owned)
     };
     let summary = match kind {
         "StartAccepted" => outcome.map_or_else(|| "Start accepted.".to_owned(), |outcome| format!("Start accepted as {outcome}.")),
@@ -621,7 +608,7 @@ fn summary(
         "ActivityHeartbeatRecorded" => format!("Recorded heartbeat for {activity_label}."),
         "ActivityRetryScheduled" => format!(
             "Scheduled retry {} for {activity_label}.",
-            int(&payload["retry_after_attempt"]).unwrap_or(0) + 1
+            payload["retry_after_attempt"].as_i64().unwrap_or(0) + 1
         ),
         "ActivityCompleted" => format!("Completed {activity_label}."),
         "ActivityFailed" => message.map_or_else(
@@ -690,7 +677,7 @@ fn summary(
             text("child_instance_id"),
             string(&payload["error"]).unwrap_or("unknown error")
         ),
-        "MessageCursorAdvanced" => format!("Message cursor advanced to {}.", int(&payload["new_position"]).unwrap_or(0)),
+        "MessageCursorAdvanced" => format!("Message cursor advanced to {}.", payload["new_position"].as_i64().unwrap_or(0)),
         "WorkflowCompleted" => "Workflow completed.".to_owned(),
         "WorkflowTimedOut" => {
             let timed_out = match payload["timeout_kind"].as_str() {
@@ -716,7 +703,7 @@ fn summary(
         "ScheduleTriggered" => format!(
             "Triggered by schedule {} (trigger #{}).",
             text("schedule_id"),
-            int(&payload["trigger_number"]).unwrap_or(0)
+            payload["trigger_number"].as_i64().unwrap_or(0)
         ),
         "ScheduleDeleted" => format!("Schedule {} deleted.", text("schedule_id")),
         "ScheduleTriggerSkipped" => format!(
@@ -780,7 +767,7 @@ fn command_metadata(
     let preview = snapshot_envelope.clone().unwrap_or_else(|| preview(blob, codec.as_str(), context));
     json!({
         "id": resolved_id,
-        "sequence": int(snap("sequence")).map_or_else(|| row("command_sequence").clone(), |sequence| json!(sequence)),
+        "sequence": snap("sequence").as_i64().map_or_else(|| row("command_sequence").clone(), |sequence| json!(sequence)),
         "type": first(&[snap("type"), row("command_type"), &payload["command_type"]]),
         "target_scope": first(&[snap("target_scope"), row("target_scope")]),
         "requested_run_id": first(&[snap("requested_run_id"), row("requested_workflow_run_id")]),
@@ -994,7 +981,7 @@ fn activity_metadata(
         "ActivityCancelled" | "ActivityCancellationAcknowledged" => json!("cancelled"),
         _ => string_value(row("status")),
     });
-    let attempt_count = int(snap("attempt_count")).map_or_else(
+    let attempt_count = snap("attempt_count").as_i64().map_or_else(
         || {
             if kind == "ActivityScheduled" {
                 if row("status") == "pending" && row("started_at").is_null() {
@@ -1028,7 +1015,7 @@ fn activity_metadata(
     json!({
         "id": string_value(snap("id")).or_null_then(|| resolved.clone()),
         "idempotency_key": string_value(snap("idempotency_key")).or_null_then(|| resolved.clone()),
-        "sequence": int(snap("sequence")).map_or_else(
+        "sequence": snap("sequence").as_i64().map_or_else(
             || if row("sequence").is_null() { int_value(&payload["sequence"]) } else { row("sequence").clone() },
             |sequence| json!(sequence)),
         "type": first(&[snap("type"), row("activity_type"), &payload["activity_type"]]),
@@ -1070,14 +1057,14 @@ fn timer_metadata(kind: &str, timer: Option<&Value>, payload: &Value, timer_id: 
     let row = |name: &str| timer.map_or(&Value::Null, |timer| &timer[name]);
     json!({
         "id": timer_id.map_or_else(|| row("id").clone(), |id| json!(id)),
-        "sequence": int(&payload["sequence"]).map_or_else(|| row("sequence").clone(), |sequence| json!(sequence)),
+        "sequence": payload["sequence"].as_i64().map_or_else(|| row("sequence").clone(), |sequence| json!(sequence)),
         "status": match kind {
             "TimerScheduled" => json!("pending"),
             "TimerFired" => json!("fired"),
             "TimerCancelled" => json!("cancelled"),
             _ => row("status").clone(),
         },
-        "delay_seconds": int(&payload["delay_seconds"]).map_or_else(|| row("delay_seconds").clone(), |seconds| json!(seconds)),
+        "delay_seconds": payload["delay_seconds"].as_i64().map_or_else(|| row("delay_seconds").clone(), |seconds| json!(seconds)),
         "fire_at": first(&[&payload["fire_at"], row("fire_at")]),
         "fired_at": if kind == "TimerScheduled" { Value::Null } else { first(&[&payload["fired_at"], row("fired_at")]) },
         "cancelled_at": if kind == "TimerCancelled" {
@@ -1175,9 +1162,9 @@ fn failure_metadata(kind: &str, failure: Option<&Value>, payload: &Value, failur
         _ => if row("handled").is_boolean() { row("handled").clone() } else { Value::Null },
     };
     let non_retryable = if payload.get("non_retryable").is_some_and(|value| !value.is_null()) {
-        truthy(&payload["non_retryable"])
+        payload["non_retryable"] == true
     } else {
-        truthy(row("non_retryable"))
+        *row("non_retryable") == true
     };
     json!({
         "id": id,
@@ -1192,23 +1179,11 @@ fn failure_metadata(kind: &str, failure: Option<&Value>, payload: &Value, failur
         "exception_resolved_class": string_value(row("exception_resolved_class")),
         "exception_resolution_source": string_value(row("exception_resolution_source")),
         "exception_resolution_error": string_value(row("exception_resolution_error")),
-        "exception_replay_blocked": truthy(row("exception_replay_blocked")),
+        "exception_replay_blocked": *row("exception_replay_blocked") == true,
         "message": first(&[&payload["message"], row("message")]),
         "file": string_value(row("file")),
         "line": int_value(row("line")),
     })
-}
-
-/// PHP's `(bool)` cast.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
-        Value::String(text) => !text.is_empty() && text != "0",
-        Value::Array(values) => !values.is_empty(),
-        Value::Object(fields) => !fields.is_empty(),
-    }
 }
 
 #[cfg(test)]

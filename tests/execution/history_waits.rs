@@ -130,10 +130,8 @@ async fn history_wait_validates_nullable_boolean_and_matches_the_requested_run_s
     let app = with_history_timeout(runtime.clone(), 8);
     let (path, _, _) = history_paths(&app, "scoped-history").await;
     for query in [
-        "wait_new_event=true",
-        "wait_new_event=false",
         "wait_new_event=2",
-        "wait_new_event%5B%5D=1",
+        "wait_new_event=yes",
     ] {
         let (status, page) = request(&app, "GET", &format!("{path}?{query}"), Value::Null).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {page}");

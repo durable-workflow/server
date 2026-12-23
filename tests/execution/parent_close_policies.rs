@@ -492,7 +492,7 @@ async fn a_parent_request_without_its_context_refuses_the_childs_request() {
         history.as_array().unwrap().last().unwrap()["payload"],
         json!({"child_instance_id": children[0].0, "child_run_id": children[0].1, "policy": "request_cancellation",
             "reason": "Parent workflow closed (terminated); parent-close policy: request_cancellation.",
-            "error": "cancellation_parent_context_unavailable", "request_diagnostics": [], "request_id": null, "cancellation": null})
+            "error": "cancellation_parent_context_unavailable", "request_diagnostics": {}, "request_id": null, "cancellation": null})
     );
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_commands WHERE command_type='request_cancellation'").await, 0);
     runtime.close().await;

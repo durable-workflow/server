@@ -109,7 +109,7 @@ async fn repair_pass_recovers_tasks_and_runs_like_php() {
     assert_eq!(counts(&throttled, &["throttled", "selected_total_candidates"]), [json!(true), json!(0)]);
 
     // An unthrottled pass returns the expired lease and creates the lost task.
-    let (status, full) = request(&app, "POST", PASS, json!({"respect_throttle": "0"})).await;
+    let (status, full) = request(&app, "POST", PASS, json!({"respect_throttle": false})).await;
     assert_eq!(status, StatusCode::OK, "{full}");
     assert_eq!(
         counts(&full, &["throttled", "selected_existing_task_candidates", "selected_missing_task_candidates", "repaired_existing_tasks", "repaired_missing_tasks", "dispatched_tasks"]),
@@ -215,7 +215,7 @@ async fn repair_pass_creates_deadline_tasks_settles_leases_and_reports_failures(
 
     let (status, invalid) = request(&app, "POST", PASS, json!({"run_ids": [""], "queue": "q".repeat(129)})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
-    assert_eq!(invalid["errors"]["run_ids.0"], json!(["The run_ids.0 field must be a string.", "The run_ids.0 field must be at least 1 characters."]));
+    assert_eq!(invalid["errors"]["run_ids.0"], json!(["The run_ids.0 field must be a string."]));
     assert_eq!(invalid["errors"]["queue"], json!(["The queue field must not be greater than 128 characters."]));
 }
 

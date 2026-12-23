@@ -35,9 +35,7 @@ async fn child_policies_are_validated_and_recorded_like_php() {
     let task = cooperative_parent(&app).await;
     for (field, value, messages) in [
         ("cancellation_policy", json!("never"), json!(["The selected commands.0.cancellation_policy is invalid."])),
-        // Laravel reports both rules an integer fails.
-        ("cancellation_policy", json!(1), json!(["The commands.0.cancellation_policy field must be a string.",
-            "The selected commands.0.cancellation_policy is invalid."])),
+        ("cancellation_policy", json!(1), json!(["The commands.0.cancellation_policy field must be a string."])),
         ("parent_close_policy", json!("orphan"),
             json!(["The parent_close_policy must be one of: abandon, request_cancel, request_cancellation, terminate."])),
     ] {
@@ -48,7 +46,6 @@ async fn child_policies_are_validated_and_recorded_like_php() {
         assert_eq!(refused["errors"][format!("commands.0.{field}")], messages, "{refused}");
     }
 
-    // Laravel trims the request, so padded values are accepted.
     let command = with(json!({"parent_close_policy":" request_cancellation ","cancellation_policy":"wait_cancellation_completed"}));
     let (status, applied) = finish_cooperative(&app, &task, json!([command])).await;
     assert_eq!(status, StatusCode::OK, "{applied}");

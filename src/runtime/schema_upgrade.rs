@@ -15,7 +15,7 @@ use sqlx::{
     Connection, SqliteConnection, migrate::Migration, mysql::MySqlConnectOptions, postgres::PgConnectOptions,
     sqlite::{SqliteConnectOptions, SqliteSynchronous},
 };
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use super::{Result, RuntimeError, refuse};
 
@@ -88,10 +88,46 @@ impl Marker {
     }
 }
 
-/// The refusal for a database that holds something but isn't this Server's.
-/// Only the PHP Server's has the table `workflow_runs` without a marker.
-pub(super) fn not_ours(workflow_runs: bool) -> RuntimeError {
-    refuse(StatusCode::CONFLICT, if workflow_runs { "native_schema_too_old" } else { "database_not_empty" })
+/// The refusal for a database without a marker, from the names in it that this
+/// Server needs for itself.
+pub(super) fn unowned(taken: &[String]) -> RuntimeError {
+    let reason = if taken.is_empty() {
+        "native_schema_not_initialized"
+    } else if taken.iter().any(|name| name == "workflow_runs") {
+        "native_schema_too_old"
+    } else {
+        eprintln!("Already in the database: {}", taken.join(", "));
+        "database_table_exists"
+    };
+    refuse(StatusCode::CONFLICT, reason)
+}
+
+/// One thing that this Server created: a table, a column, a constraint or an index.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Part {
+    pub(super) name: String,
+    pub(super) definition: String,
+    /// An additional column or constraint in a table of this Server is a change
+    /// of that table. An additional index isn't.
+    pub(super) closed: bool,
+}
+
+pub(super) type Catalog = BTreeSet<Part>;
+
+/// Refuses a database in which something of this Server is missing or changed,
+/// and prints what. What somebody added, like an index, a table, a view or an
+/// extension, is none of the Server's business (Server #2176).
+pub(super) fn compare(expected: &Catalog, actual: &Catalog) -> Result<()> {
+    let missing = expected.difference(actual);
+    let added = actual.difference(expected).filter(|part| part.closed);
+    let names: BTreeSet<&str> = missing.chain(added).map(|part| part.name.as_str()).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<&str> = names.iter().copied().take(10).collect();
+    let more = if names.len() > shown.len() { format!(", and {} more", names.len() - shown.len()) } else { String::new() };
+    eprintln!("Missing or changed in the database: {}{more}", shown.join(", "));
+    Err(refuse(StatusCode::CONFLICT, "native_schema_catalog_mismatch"))
 }
 
 /// Whether a start that was refused has to upgrade the database first. An
@@ -143,7 +179,7 @@ pub(super) async fn sqlite(database: &str) -> Result<i64> {
         .fetch_one(&mut *connection)
         .await?;
         if !owned {
-            return Err(super::schema::unowned(connection).await?);
+            return Err(unowned(&super::schema::taken(connection).await?));
         }
         Ok(())
     }
@@ -202,6 +238,25 @@ pub async fn upgrade_mysql(options: MySqlConnectOptions) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_added_index_is_no_change() {
+        let part = |name: &str, definition: &str, closed| Part { name: name.into(), definition: definition.into(), closed };
+        let own = Catalog::from([part("id", "text", true), part("by_id", "(id)", false)]);
+        for (added, removed, accepted) in [
+            (None, None, true),
+            (Some(part("somebody_s", "(id)", false)), None, true),
+            (Some(part("somebody_s", "text", true)), None, false),
+            (None, Some("id"), false),
+            (None, Some("by_id"), false),
+            (Some(part("by_id", "(id,name)", false)), Some("by_id"), false),
+        ] {
+            let mut actual = own.clone();
+            actual.retain(|part| Some(part.name.as_str()) != removed);
+            actual.extend(added.clone());
+            assert_eq!(compare(&own, &actual).is_ok(), accepted, "{added:?} {removed:?}");
+        }
+    }
 
     #[test]
     fn a_marker_says_what_to_do_next() {

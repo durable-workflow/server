@@ -14,7 +14,7 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use super::{
     Result, RuntimeError,
     backend::Backend,
-    laravel_rules::{Rule, Rules, failure, normalize, validate},
+    validation::{Rule, Rules, request_fields, validate},
     store::{Store, now},
 };
 
@@ -114,10 +114,10 @@ const CREDENTIAL_RULES: &Rules = &[
     ("token", &[Rule::Required, Rule::String, Rule::Min(32), Rule::Max(512)]),
     ("name", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
     ("subject", &[Rule::Required, Rule::String, Rule::Max(255)]),
-    ("roles", &[Rule::Required, Rule::Array, Rule::Min(1)]),
+    ("roles", &[Rule::Required, Rule::List, Rule::Min(1)]),
     ("roles.*", &[Rule::Required, Rule::String, Rule::In(&["operator", "worker", "metrics", "viewer"])]),
     ("tenant", &[Rule::Required, Rule::String, Rule::Max(128), Rule::Pattern(tenant_format)]),
-    ("claims", &[Rule::Sometimes, Rule::Array]),
+    ("claims", &[Rule::Sometimes, Rule::Object]),
     ("expires_at", &[Rule::Sometimes, Rule::Nullable, Rule::Date]),
 ];
 
@@ -127,7 +127,7 @@ const ROTATE_RULES: &Rules = &[
 ];
 
 fn invalid(field: &str, message: &str) -> RuntimeError {
-    failure(vec![(field.to_owned(), vec![message.to_owned()])]).expect("one message")
+    super::validation::invalid(field, message)
 }
 
 /// `validateCredentialId`.
@@ -139,9 +139,8 @@ fn credential_id(id: &str) -> Result<()> {
     if valid { Ok(()) } else { Err(invalid("credential_id", "The credential id format is invalid.")) }
 }
 
-/// `CarbonImmutable::parse(...)->utc()` for a validated date.
 fn date(value: &Value) -> Option<DateTime<Utc>> {
-    value.as_str().and_then(super::schedule_backfill::php_date)
+    value.as_str().and_then(super::validation::instant)
 }
 
 /// Carbon's `toIso8601String` in UTC.
@@ -180,13 +179,7 @@ struct Attributes {
 }
 
 fn attributes(body: &Value) -> Result<Attributes> {
-    let claims = match &body["claims"] {
-        Value::Array(items) if !items.is_empty() => {
-            return Err(invalid("claims", "The claims field must be a JSON object, not a list."));
-        }
-        Value::Object(map) => Value::Object(map.clone()),
-        _ => json!({}),
-    };
+    let claims = Some(body["claims"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     let mut roles: Vec<String> = body["roles"]
         .as_array()
         .into_iter()
@@ -222,9 +215,7 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     fn serialize_credential(row: &DB::Row) -> Result<Value> {
-        let claims = DB::optional_document_row(row, "claims")?
-            .filter(|claims| claims.as_object().is_some_and(|map| !map.is_empty()))
-            .unwrap_or_else(|| json!([]));
+        let claims = DB::optional_document_row(row, "claims")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
         Ok(json!({"id":DB::string(row,"id")?,"name":DB::optional_string(row,"name")?,"subject":DB::string(row,"subject")?,
             "roles":DB::document_row(row,"roles")?,"tenant":DB::string(row,"tenant")?,"claims":claims,
             "token_prefix":DB::string(row,"token_prefix")?,
@@ -293,7 +284,7 @@ where
     /// identical credential; different attributes conflict.
     pub(crate) async fn upsert_runtime_credential(&self, id: &str, body: Value) -> Result<(StatusCode, Value)> {
         credential_id(id)?;
-        let body = normalize(&body);
+        let body = request_fields(body.clone());
         validate(&body, CREDENTIAL_RULES)?;
         let attributes = attributes(&body)?;
         let mut tx = self.begin().await?;
@@ -302,12 +293,7 @@ where
             .fetch_optional(&mut *tx)
             .await?
         {
-            // PHP stores empty claims as an empty array.
-            let stored_claims: Value = match DB::optional_document_row(&row, "claims")? {
-                Some(Value::Array(items)) if items.is_empty() => json!({}),
-                Some(claims) => claims,
-                None => json!({}),
-            };
+            let stored_claims = DB::optional_document_row(&row, "claims")?.unwrap_or_else(|| json!({}));
             let stored_expiry: Option<DateTime<Utc>> = DB::optional_instant(&row, "expires_at")?;
             let matches = DB::optional_string(&row, "name")? == attributes.name
                 && DB::string(&row, "subject")? == attributes.subject
@@ -356,7 +342,7 @@ where
     /// restores a revoked credential.
     pub(crate) async fn rotate_runtime_credential(&self, id: &str, body: Value) -> Result<Value> {
         credential_id(id)?;
-        let body = normalize(&body);
+        let body = request_fields(body.clone());
         validate(&body, ROTATE_RULES)?;
         let token = body["token"].as_str().unwrap_or_default();
         let mut tx = self.begin().await?;

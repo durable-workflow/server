@@ -537,7 +537,6 @@ async fn invalid_initial_memo_is_refused_before_any_original_is_admitted() {
     for (index, memo) in [
         json!({"0":1}),
         json!({"bad key":1}),
-        json!([1]),
         json!({"large":"x".repeat(10_240)}),
         Value::Object(many),
     ]

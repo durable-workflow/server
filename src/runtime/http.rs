@@ -1,4 +1,4 @@
-use super::laravel_rules::Rule;
+use super::validation::Rule;
 use super::json_body::Json;
 use axum::{
     Extension, Router,
@@ -1407,14 +1407,13 @@ async fn activity_result(
     ))
 }
 
-/// The operation fields PHP records in a command context, without nulls;
-/// `[]` when there are none.
+/// The operation's fields that a command context keeps, without nulls.
 fn metadata(fields: &[(&str, Option<Value>)]) -> Value {
     let fields: serde_json::Map<String, Value> = fields
         .iter()
         .filter_map(|(name, value)| value.clone().filter(|value| !value.is_null()).map(|value| ((*name).to_owned(), value)))
         .collect();
-    if fields.is_empty() { json!([]) } else { Value::Object(fields) }
+    Value::Object(fields)
 }
 
 fn present(body: &Value, field: &str) -> Option<Value> {
@@ -1429,7 +1428,7 @@ async fn append_message(
     body: ControlBody<MessageStreamAppend>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let body = body.0;
-    let normalized = super::laravel_rules::normalize(&body);
+    let normalized = super::validation::request_fields(body.clone());
     let context = request.context(&body, &workflow_id, "message_stream_append", metadata(&[
         ("stream_name", Some(json!(stream))),
         ("message_id", present(&normalized, "message_id")),
@@ -1580,7 +1579,6 @@ async fn list_activities(
     Extension(runtime): Extension<Runtime>,
     Query(query): Query<std::collections::BTreeMap<String, String>>,
 ) -> Result<Json<Value>> {
-    let query = Value::Object(query.into_iter().map(|(key, value)| (key, Value::String(value))).collect());
     Ok(Json(runtime.standalone_activities(query).await?))
 }
 
@@ -1638,7 +1636,7 @@ async fn nexus_operations(
     run_id: Option<&str>,
     query: std::collections::HashMap<String, String>,
 ) -> Result<Json<Value>> {
-    let limit = super::nexus_operations::list_limit(query.get("limit").map(String::as_str));
+    let limit = super::nexus_operations::list_limit(query.get("limit").map(String::as_str))?;
     let calls = runtime.nexus_operations(workflow_id, run_id, limit).await?;
     Ok(Json(super::nexus_operations::listing(workflow_id, run_id, runtime.namespace(), limit, calls)))
 }
@@ -1882,7 +1880,7 @@ async fn request_cancellation_current(
     Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let trace_parent = runtime.take_command_trace_parent(&mut body);
-    let context = request.context(&body, &workflow_id, "request_cancellation", json!([]));
+    let context = request.context(&body, &workflow_id, "request_cancellation", json!({}));
     let (status, response) = runtime
         .request_cancellation(&workflow_id, None, body, Some(context), trace_parent.as_deref())
         .await?;
@@ -1896,7 +1894,7 @@ async fn request_cancellation_run(
     Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let trace_parent = runtime.take_command_trace_parent(&mut body);
-    let context = request.context(&body, &workflow_id, "request_cancellation", json!([]));
+    let context = request.context(&body, &workflow_id, "request_cancellation", json!({}));
     let (status, response) = runtime
         .request_cancellation(&workflow_id, Some(&run_id), body, Some(context), trace_parent.as_deref())
         .await?;
@@ -1973,7 +1971,6 @@ async fn read_update(
     Path((workflow_id, update_id)): Path<(String, String)>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let query = Value::Object(query.into_iter().map(|(field, value)| (field, Value::String(value))).collect());
     let (status, result) = runtime.read_update(&workflow_id, None, &update_id, &query).await?;
     Ok((status, Json(result)))
 }
@@ -1985,7 +1982,6 @@ async fn read_run_update(
     Path((workflow_id, run_id, update_id)): Path<(String, String, String)>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let query = Value::Object(query.into_iter().map(|(field, value)| (field, Value::String(value))).collect());
     let (status, result) = runtime.read_update(&workflow_id, Some(&run_id), &update_id, &query).await?;
     Ok((status, Json(result)))
 }
@@ -2065,8 +2061,6 @@ struct HistoryQuery {
     page_size: Option<i64>,
     next_page_token: Option<String>,
     wait_new_event: Option<String>,
-    #[serde(flatten)]
-    other: std::collections::HashMap<String, String>,
 }
 
 /// `GET /api/workflows/{workflow_id}/runs/{run_id}/activities`: one page of
@@ -2161,22 +2155,10 @@ async fn history(
     }
     // Match the current public history cursor's sequence/base64 contract.
     let after = decode_cursor(query.next_page_token.as_deref());
-    use super::laravel_validation::{self as validation, Rule};
-    // A bracketed value is an array in PHP, which the nullable boolean rule refuses.
-    let wait = if query.other.keys().any(|key| key.starts_with("wait_new_event[")) {
-        json!([])
-    } else {
-        validation::normalized(Some(&json!(query.wait_new_event))).unwrap_or_default()
-    };
-    let errors = validation::rule_errors(
-        &json!({"wait_new_event": wait}),
-        &[("wait_new_event", &[Rule::Nullable, Rule::Boolean])],
-        |_, _| None,
-    );
-    if let Some(error) = validation::failure_messages(errors) {
-        return Err(error);
-    }
-    let wait_seconds = if wait.as_str() == Some("1") { runtime.worker_poll_wait() } else { 0 };
+    const RULES: &super::validation::Rules = &[("wait_new_event", &[Rule::Nullable, Rule::Boolean])];
+    let wait = super::validation::query_fields(query.wait_new_event.as_deref().map(|text| ("wait_new_event", text)), RULES);
+    super::validation::validate(&wait, RULES)?;
+    let wait_seconds = if wait["wait_new_event"] == true { runtime.worker_poll_wait() } else { 0 };
     let body = runtime
         .history(&workflow_id, &run_id, after, page_size, wait_seconds)
         .await
@@ -2552,7 +2534,7 @@ async fn strict_workflow_poll(
 ) -> Result<Response> {
     let wait = match body.get("timeout_seconds") {
         None | Some(Value::Null) => default_wait,
-        Some(value) => super::laravel_validation::integer(value).and_then(|t| u64::try_from(t).ok()).unwrap_or(0),
+        Some(value) => value.as_i64().and_then(|t| u64::try_from(t).ok()).unwrap_or(0),
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
     let mut request = body.clone();
@@ -2734,12 +2716,12 @@ fn request_json(body: &[u8]) -> Result<Value> {
 }
 
 async fn retention_pass(Extension(runtime): Extension<Runtime>, body: axum::body::Bytes) -> Result<Response> {
-    let (limit, run_ids) = super::retention::pass_request(&request_json(&body)?, "run_ids")?;
+    let (limit, run_ids) = super::retention::pass_request(&request_json(&body)?, "run_ids", super::retention::RUN_IDS)?;
     Ok(pass_response(runtime.retention_pass(limit, run_ids).await?))
 }
 
 async fn activity_timeout_pass(Extension(runtime): Extension<Runtime>, body: axum::body::Bytes) -> Result<Response> {
-    let (limit, ids) = super::retention::pass_request(&request_json(&body)?, "execution_ids")?;
+    let (limit, ids) = super::retention::pass_request(&request_json(&body)?, "execution_ids", super::retention::EXECUTION_IDS)?;
     Ok(pass_response(runtime.activity_timeout_pass(limit, ids).await?))
 }
 
@@ -3168,8 +3150,7 @@ async fn deregister_fenced(
         }
     }
 }
-/// `WorkerController::pollWorkflowTasks`' request rules.
-pub(super) const WORKFLOW_POLL_RULES: &super::laravel_rules::Rules = &[
+pub(super) const WORKFLOW_POLL_RULES: &super::validation::Rules = &[
     ("worker_id", &[Rule::Required, Rule::String]),
     ("task_queue", &[Rule::Required, Rule::String]),
     ("build_id", &[Rule::Nullable, Rule::String]),
@@ -3177,12 +3158,11 @@ pub(super) const WORKFLOW_POLL_RULES: &super::laravel_rules::Rules = &[
     ("timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(60)]),
     ("history_page_size", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(1000)]),
     ("accept_history_encoding", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
-    ("task_kinds", &[Rule::Nullable, Rule::Array, Rule::Min(1), Rule::Max(2)]),
+    ("task_kinds", &[Rule::Nullable, Rule::List, Rule::Min(1), Rule::Max(2)]),
     ("task_kinds.*", &[Rule::String, Rule::Distinct, Rule::In(&["workflow", "update_validation"])]),
 ];
 
-/// `ActivityTaskController::poll`'s request rules.
-pub(super) const ACTIVITY_POLL_RULES: &super::laravel_rules::Rules = &[
+pub(super) const ACTIVITY_POLL_RULES: &super::validation::Rules = &[
     ("worker_id", &[Rule::Required, Rule::String]),
     ("task_queue", &[Rule::Required, Rule::String]),
     ("build_id", &[Rule::Nullable, Rule::String]),
@@ -3190,10 +3170,9 @@ pub(super) const ACTIVITY_POLL_RULES: &super::laravel_rules::Rules = &[
     ("timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(60)]),
 ];
 
-/// A poll's request rules, answered as PHP's worker plane answers a
-/// validation failure: in the worker envelope.
-fn poll_rules(body: &Value, rules: &super::laravel_rules::Rules) -> Result<()> {
-    super::laravel_rules::validate(&super::laravel_rules::normalize(body), rules).map_err(worker_refusal)
+/// Checks a poll. The answer to a failure has the worker envelope.
+fn poll_rules(body: &Value, rules: &super::validation::Rules) -> Result<()> {
+    super::validation::validate(&super::validation::request_fields(body.clone()), rules).map_err(worker_refusal)
 }
 
 async fn poll_workflow(
@@ -3288,7 +3267,7 @@ async fn poll_activity(
         // refused by the poll itself.
         let wait = match body.get("timeout_seconds") {
             None | Some(Value::Null) => wait,
-            Some(value) => super::laravel_validation::integer(value).and_then(|t| u64::try_from(t).ok()).unwrap_or(0),
+            Some(value) => value.as_i64().and_then(|t| u64::try_from(t).ok()).unwrap_or(0),
         };
         (limits, body.clone(), tokio::time::Instant::now() + std::time::Duration::from_secs(wait))
     });
@@ -3518,8 +3497,8 @@ async fn checkpoint_cancellation_scope(
     WorkflowWorkerBody(body, _, _): WorkflowWorkerBody<ScopeCheckpoint>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let protocol = request_protocol(&headers)?;
-    let normalized = super::laravel_rules::normalize(&body);
-    super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
+    let normalized = super::validation::request_fields(body.clone());
+    super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Scope);
     let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
@@ -3793,8 +3772,8 @@ async fn checkpoint_local_activities(
 ) -> Result<(StatusCode, Json<Value>)> {
     let body = request_json(&body)?;
     let protocol = request_protocol(&headers)?;
-    let normalized = super::laravel_rules::normalize(&body);
-    super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
+    let normalized = super::validation::request_fields(body.clone());
+    super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Local);
     let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
@@ -3895,8 +3874,8 @@ async fn checkpoint_local_group(
 ) -> Result<(StatusCode, Json<Value>)> {
     let mut body = request_json(&body)?;
     let protocol = request_protocol(&headers)?;
-    let normalized = super::laravel_rules::normalize(&body);
-    super::laravel_rules::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
+    let normalized = super::validation::request_fields(body.clone());
+    super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let mut checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Group);
     let mut invalid = false;
     if let Some(commands) = body.get_mut("commands").and_then(Value::as_array_mut) {
@@ -4098,20 +4077,14 @@ fn catalog_admin_route(path: &str) -> bool {
 type CatalogQuery = Query<Vec<(String, String)>>;
 type Created = Result<(StatusCode, Json<Value>)>;
 
-/// The input a catalog write validates: `$request->all()`.
-fn catalog_input(body: &[u8], query: &[(String, String)], level: super::service_endpoints::Level, create: bool) -> Result<Value> {
-    let rules = super::service_endpoints::rules_for(level, create);
-    Ok(super::service_endpoints::input(request_json(body)?, query, &rules))
-}
-
 /// `GET /api/service-endpoints`.
 async fn service_endpoints_index(Extension(runtime): Extension<Runtime>) -> Result<Json<Value>> {
     runtime.list_service_endpoints().await.map(Json)
 }
 
 /// `POST /api/service-endpoints`.
-async fn service_endpoint_store(Extension(runtime): Extension<Runtime>, Query(query): CatalogQuery, body: axum::body::Bytes) -> Created {
-    let input = catalog_input(&body, &query, super::service_endpoints::Level::Endpoint, true)?;
+async fn service_endpoint_store(Extension(runtime): Extension<Runtime>, body: axum::body::Bytes) -> Created {
+    let input = request_json(&body)?;
     Ok((StatusCode::CREATED, Json(runtime.create_service_endpoint(input).await?)))
 }
 
@@ -4122,10 +4095,9 @@ async fn service_endpoint_show(Extension(runtime): Extension<Runtime>, Path(endp
 async fn service_endpoint_update(
     Extension(runtime): Extension<Runtime>,
     Path(endpoint): Path<String>,
-    Query(query): CatalogQuery,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>> {
-    let input = catalog_input(&body, &query, super::service_endpoints::Level::Endpoint, false)?;
+    let input = request_json(&body)?;
     runtime.update_service_endpoint(&endpoint, input).await.map(Json)
 }
 
@@ -4140,10 +4112,9 @@ async fn services_index(Extension(runtime): Extension<Runtime>, Path(endpoint): 
 async fn service_store(
     Extension(runtime): Extension<Runtime>,
     Path(endpoint): Path<String>,
-    Query(query): CatalogQuery,
     body: axum::body::Bytes,
 ) -> Created {
-    let input = catalog_input(&body, &query, super::service_endpoints::Level::Service, true)?;
+    let input = request_json(&body)?;
     Ok((StatusCode::CREATED, Json(runtime.create_service(&endpoint, input).await?)))
 }
 
@@ -4154,10 +4125,9 @@ async fn service_show(Extension(runtime): Extension<Runtime>, Path((endpoint, se
 async fn service_update(
     Extension(runtime): Extension<Runtime>,
     Path((endpoint, service)): Path<(String, String)>,
-    Query(query): CatalogQuery,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>> {
-    let input = catalog_input(&body, &query, super::service_endpoints::Level::Service, false)?;
+    let input = request_json(&body)?;
     runtime.update_service(&endpoint, &service, input).await.map(Json)
 }
 
@@ -4172,10 +4142,9 @@ async fn operations_index(Extension(runtime): Extension<Runtime>, Path((endpoint
 async fn operation_store(
     Extension(runtime): Extension<Runtime>,
     Path((endpoint, service)): Path<(String, String)>,
-    Query(query): CatalogQuery,
     body: axum::body::Bytes,
 ) -> Created {
-    let input = catalog_input(&body, &query, super::service_endpoints::Level::Operation, true)?;
+    let input = request_json(&body)?;
     Ok((StatusCode::CREATED, Json(runtime.create_operation(&endpoint, &service, input).await?)))
 }
 
@@ -4189,10 +4158,9 @@ async fn operation_show(
 async fn operation_update(
     Extension(runtime): Extension<Runtime>,
     Path((endpoint, service, operation)): Path<(String, String, String)>,
-    Query(query): CatalogQuery,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>> {
-    let input = catalog_input(&body, &query, super::service_endpoints::Level::Operation, false)?;
+    let input = request_json(&body)?;
     runtime.update_operation([&endpoint, &service, &operation], input).await.map(Json)
 }
 
@@ -4208,12 +4176,11 @@ async fn operation_execute(
     Extension(runtime): Extension<Runtime>,
     Extension(authenticated): Extension<AuthenticatedPrincipal>,
     Path((endpoint, service, operation)): Path<(String, String, String)>,
-    Query(query): CatalogQuery,
     body: axum::body::Bytes,
 ) -> Created {
     let caller = super::service_calls::Caller::from_principal(&authenticated.principal);
     let (status, body) = runtime
-        .execute_service_operation([&endpoint, &service, &operation], request_json(&body)?, &query, caller)
+        .execute_service_operation([&endpoint, &service, &operation], request_json(&body)?, caller)
         .await?;
     Ok((status, Json(body)))
 }
@@ -4230,11 +4197,10 @@ async fn service_call_show(
 async fn service_call_cancel(
     Extension(runtime): Extension<Runtime>,
     Path((endpoint, service, operation, call)): Path<(String, String, String, String)>,
-    Query(query): CatalogQuery,
     body: axum::body::Bytes,
 ) -> Created {
     let (status, body) = runtime
-        .cancel_service_operation_call([&endpoint, &service, &operation], &call, request_json(&body)?, &query)
+        .cancel_service_operation_call([&endpoint, &service, &operation], &call, request_json(&body)?)
         .await?;
     Ok((status, Json(body)))
 }
@@ -4338,5 +4304,22 @@ mod worker_envelope_tests {
     fn bodies_that_are_not_utf8_pass_through() {
         assert_eq!(complete_worker_envelope(b"{\"a\":\"\xff\"}"), None);
         assert_eq!(complete_worker_envelope(b"{\"\xc3\x28\":1}"), None);
+    }
+}
+
+#[cfg(test)]
+mod export_download_tests {
+    use super::export_disposition;
+
+    #[test]
+    fn export_downloads_name_the_run_and_keep_the_exact_name() {
+        assert_eq!(
+            export_disposition("order-42", "01RUN"),
+            "attachment; filename=\"order-42-01RUN-history.json\"; filename*=UTF-8''order-42-01RUN-history.json"
+        );
+        assert_eq!(
+            export_disposition("café \"x\"/;", "r"),
+            "attachment; filename=\"caf___x___-r-history.json\"; filename*=UTF-8''caf%C3%A9%20%22x%22%2F%3B-r-history.json"
+        );
     }
 }

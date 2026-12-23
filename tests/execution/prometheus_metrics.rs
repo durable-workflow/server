@@ -30,7 +30,7 @@ async fn prometheus_summary_counts_runs_activities_and_queues_with_cumulative_la
     let app = router(runtime.clone());
     let empty = summary(&app).await;
     assert_eq!(empty["series"], json!({"workflows": [], "activities": [], "task_queues": []}));
-    assert_eq!(empty["latency_buckets_seconds"].to_string(), "[0.1,0.5,1,2.5,5,10,30,60,300,900]");
+    assert_eq!(empty["latency_buckets_seconds"].to_string(), "[0.1,0.5,1.0,2.5,5.0,10.0,30.0,60.0,300.0,900.0]");
     assert_eq!(
         [&empty["series_count"], &empty["observed_series_count_precision"]],
         [&json!(0), &json!("exact")]
@@ -77,13 +77,13 @@ async fn prometheus_summary_counts_runs_activities_and_queues_with_cumulative_la
         workflows[0],
         json!({"task_queue": "second", "workflow_type": "echo", "started_total": 1, "completed_total": 0,
             "failed_total": 0, "cancelled_total": 0, "terminated_total": 0, "running": 1,
-            "latency_seconds": {"count": 0, "sum": 0, "buckets": buckets([0; 10])}})
+            "latency_seconds": {"count": 0, "sum": 0.0, "buckets": buckets([0; 10])}})
     );
     assert_eq!(
         workflows[1],
         json!({"task_queue": "test", "workflow_type": "echo", "started_total": 1, "completed_total": 1,
             "failed_total": 0, "cancelled_total": 0, "terminated_total": 0, "running": 0,
-            "latency_seconds": {"count": 1, "sum": 2, "buckets": buckets([0, 0, 0, 1, 1, 1, 1, 1, 1, 1])}})
+            "latency_seconds": {"count": 1, "sum": 2.0, "buckets": buckets([0, 0, 0, 1, 1, 1, 1, 1, 1, 1])}})
     );
     assert_eq!(
         [&workflows[2]["terminated_total"], &workflows[2]["latency_seconds"]],

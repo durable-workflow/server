@@ -76,7 +76,7 @@ async fn workers_are_listed_with_their_registration_and_heartbeat_facts() {
         worker["workflow_definition_fingerprints"],
         json!({"listing": fingerprint})
     );
-    assert_eq!(worker["workflow_command_contracts"], json!([]));
+    assert_eq!(worker["workflow_command_contracts"], json!({}));
     assert_eq!(worker["build_id"], "build-λ");
     assert_eq!(
         worker["task_slots"],
@@ -90,7 +90,7 @@ async fn workers_are_listed_with_their_registration_and_heartbeat_facts() {
     assert_eq!(worker["status"], "active");
     assert_eq!(worker["heartbeat_interval_seconds"], Value::Null);
     let defaults = &listed[1];
-    assert_eq!(defaults["workflow_definition_fingerprints"], json!([]));
+    assert_eq!(defaults["workflow_definition_fingerprints"], json!({}));
     assert_eq!(defaults["supported_activity_types"], json!([]));
     assert_eq!(
         defaults["task_slots"],
@@ -101,8 +101,8 @@ async fn workers_are_listed_with_their_registration_and_heartbeat_facts() {
     assert_eq!(ours(&app, "?task_queue=queue-a").await.len(), 1);
     assert_eq!(
         ours(&app, "?task_queue=0").await.len(),
-        2,
-        "PHP ignores a falsy queue"
+        0,
+        "0 is the name of a queue"
     );
     assert_eq!(ours(&app, "?status=%20ACTIVE%20").await.len(), 2);
     assert!(ours(&app, "?status=stale").await.is_empty());

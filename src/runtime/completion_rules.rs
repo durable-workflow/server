@@ -1,61 +1,38 @@
-//! The transport rules published PHP 2.11.1 checks on a workflow task
-//! completion before anything else, ownership included
-//! (`WorkflowTaskCompletionValidation::rules` with the Workflow package's
-//! parallel metadata rules, in `WorkerController::completeWorkflowTask`).
-//!
-//! PHP validates the top-level fields once and the commands in chunks of 25,
-//! keeping each command's index. Laravel reports a chunk's errors rule by
-//! rule, each rule's expansions in data order, so native does the same. A
-//! wildcard attribute is named as written (`commands.0.type`); a named one is
-//! shown with spaces (`sticky cache.workflow id`).
-//!
-//! Once the rules pass, PHP turns digit strings in its integer fields into
-//! integers, so `"7"` is a valid delay.
-use super::laravel_validation::{Rule, default_message, integer, passes, present};
+//! The rules a workflow task completion is checked with before anything
+//! else, ownership included.
 use super::Result;
+use super::validation::{Rule, Rules, errors, failure};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy)]
-enum Check {
-    Rule(Rule),
-    Sometimes,
-    Prohibited,
-    /// `required_with`: the other field, relative to the same command, or
-    /// to the body for a top-level field.
-    RequiredWith(&'static str),
-    /// `array:keys`: an array with no other keys.
-    Keys(&'static [&'static str]),
+const REQ: Rule = Rule::Required;
+const NUL: Rule = Rule::Nullable;
+const STR: Rule = Rule::String;
+const LIST: Rule = Rule::List;
+const OBJ: Rule = Rule::Object;
+const INT: Rule = Rule::Integer;
+const BOOL: Rule = Rule::Boolean;
+const SOME: Rule = Rule::Sometimes;
+const NO: Rule = Rule::Prohibited;
+const fn min(least: i64) -> Rule {
+    Rule::Min(least)
 }
-
-const REQ: Check = Check::Rule(Rule::Required);
-const NUL: Check = Check::Rule(Rule::Nullable);
-const STR: Check = Check::Rule(Rule::String);
-const ARR: Check = Check::Rule(Rule::Array);
-const INT: Check = Check::Rule(Rule::Integer);
-const BOOL: Check = Check::Rule(Rule::Boolean);
-const SOME: Check = Check::Sometimes;
-const NO: Check = Check::Prohibited;
-const fn min(least: i64) -> Check {
-    Check::Rule(Rule::Min(least))
+const fn max(most: i64) -> Rule {
+    Rule::Max(most)
 }
-const fn max(most: i64) -> Check {
-    Check::Rule(Rule::Max(most))
+const fn one_of(values: &'static [&'static str]) -> Rule {
+    Rule::In(values)
 }
-const fn one_of(values: &'static [&'static str]) -> Check {
-    Check::Rule(Rule::In(values))
-}
-const STREAM: Check = Check::RequiredWith("workflow_stream");
-const STICKY: Check = Check::RequiredWith("sticky_cache");
-const CLEANUP: Check = Check::RequiredWith("cancellation_cleanup");
+const STREAM: Rule = Rule::RequiredWith("commands.*.workflow_stream");
+const STICKY: Rule = Rule::RequiredWith("sticky_cache");
+const CLEANUP: Rule = Rule::RequiredWith("commands.*.cancellation_cleanup");
 const OUTCOMES: &[&str] = &["completed", "failed", "timed_out", "cancelled"];
 const TIMEOUT_KINDS: &[&str] = &["start_to_close", "schedule_to_close", "heartbeat"];
 
-/// The rules outside `commands.*`, in PHP's order.
-const TOP: &[(&str, &[Check])] = &[
+const RULES: &Rules = &[
     ("lease_owner", &[REQ, STR]),
     ("workflow_task_attempt", &[REQ, INT, min(1)]),
-    ("commands", &[REQ, ARR, min(1)]),
-    ("sticky_cache", &[NUL, ARR]),
+    ("commands", &[REQ, LIST, min(1)]),
+    ("sticky_cache", &[NUL, OBJ]),
     ("sticky_cache.worker_id", &[STICKY, STR, max(255)]),
     ("sticky_cache.workflow_id", &[STICKY, STR, max(255)]),
     ("sticky_cache.run_id", &[STICKY, STR, max(255)]),
@@ -64,311 +41,165 @@ const TOP: &[(&str, &[Check])] = &[
     // Native only (Server #1017): the cached boundary of a worker that
     // advertises `sticky_history_suffix`.
     ("sticky_cache.history_last_sequence", &[NUL, INT, min(1)]),
-    ("sticky_cache.metrics", &[NUL, ARR]),
+    ("sticky_cache.metrics", &[NUL, OBJ]),
     ("sticky_cache.metrics.hit", &[NUL, INT, min(0)]),
     ("sticky_cache.metrics.miss", &[NUL, INT, min(0)]),
     ("sticky_cache.metrics.eviction", &[NUL, INT, min(0)]),
     ("sticky_cache.metrics.forced_cold_replay", &[NUL, INT, min(0)]),
-];
-
-/// The `commands.*.` rules, relative to one command, in PHP's order. Rules
-/// that are only `nullable` never fail and are left out.
-const COMMAND: &[(&str, &[Check])] = &[
-    ("type", &[REQ, STR]),
-    ("selection_group_id", &[SOME, STR]),
-    ("member_key", &[SOME, STR]),
-    ("member_index", &[SOME, INT, min(0)]),
-    ("member_base_sequence", &[SOME, INT, min(1)]),
-    ("member_size", &[SOME, INT, min(1)]),
-    ("operation_kind", &[SOME, STR]),
-    ("operation_identity", &[SOME, STR]),
-    ("cancellation_scope_id", &[SOME, STR, min(1), max(255)]),
-    ("cancellation_cleanup", &[SOME, REQ, Check::Keys(&["scope_id", "request_id", "delivery_history_event_id"])]),
-    ("cancellation_cleanup.scope_id", &[SOME, REQ, STR, max(255)]),
-    ("cancellation_cleanup.request_id", &[CLEANUP, STR, max(255)]),
-    ("cancellation_cleanup.delivery_history_event_id", &[CLEANUP, STR, max(255)]),
+    ("commands.*.type", &[REQ, STR]),
+    ("commands.*.selection_group_id", &[SOME, STR]),
+    ("commands.*.member_index", &[SOME, INT, min(0)]),
+    ("commands.*.member_base_sequence", &[SOME, INT, min(1)]),
+    ("commands.*.member_size", &[SOME, INT, min(1)]),
+    ("commands.*.operation_kind", &[SOME, STR]),
+    ("commands.*.operation_identity", &[SOME, STR]),
+    ("commands.*.cancellation_scope_id", &[SOME, STR, min(1), max(255)]),
+    ("commands.*.cancellation_cleanup", &[SOME, REQ, Rule::Members(&["scope_id", "request_id", "delivery_history_event_id"])]),
+    ("commands.*.cancellation_cleanup.scope_id", &[SOME, REQ, STR, max(255)]),
+    ("commands.*.cancellation_cleanup.request_id", &[CLEANUP, STR, max(255)]),
+    ("commands.*.cancellation_cleanup.delivery_history_event_id", &[CLEANUP, STR, max(255)]),
     // The open wait projection stores it as workflow_run_waits.target_type,
     // varchar(191) (Server #607).
-    ("activity_type", &[NUL, STR, max(191)]),
-    ("connection", &[NUL, STR, max(255)]),
-    ("queue", &[NUL, STR, max(255)]),
-    ("retry_policy", &[NUL, ARR]),
-    ("retry_policy.max_attempts", &[NUL, INT, min(1)]),
-    ("retry_policy.backoff_seconds", &[NUL, ARR]),
-    ("retry_policy.backoff_seconds.*", &[INT, min(0)]),
-    ("retry_policy.non_retryable_error_types", &[NUL, ARR]),
-    ("retry_policy.non_retryable_error_types.*", &[STR]),
-    ("start_to_close_timeout", &[NUL, INT, min(1)]),
-    ("schedule_to_start_timeout", &[NUL, INT, min(1)]),
-    ("schedule_to_close_timeout", &[NUL, INT, min(1)]),
-    ("heartbeat_timeout", &[NUL, INT, min(1)]),
-    ("execution_mode", &[NUL, STR, one_of(&["local"])]),
-    ("outcome", &[NUL, STR, one_of(OUTCOMES)]),
-    ("attempts", &[NUL, ARR, max(100)]),
-    ("attempts.*.attempt_id", &[NUL, STR, max(255)]),
-    ("attempts.*.attempt_number", &[REQ, INT, min(1)]),
-    ("attempts.*.outcome", &[REQ, STR, one_of(OUTCOMES)]),
-    ("attempts.*.duration_ms", &[NUL, INT, min(0)]),
-    ("attempts.*.message", &[NUL, STR]),
-    ("attempts.*.exception_type", &[NUL, STR, max(255)]),
-    ("attempts.*.non_retryable", &[NUL, BOOL]),
-    ("attempts.*.timeout_kind", &[NUL, STR, one_of(TIMEOUT_KINDS)]),
-    ("attempts.*.retry_reason", &[NUL, STR, one_of(&["failure", "timeout", "cold_replay"])]),
-    ("attempts.*.backoff_seconds", &[NUL, INT, min(0)]),
-    ("attempts.*.heartbeats", &[NUL, ARR, max(1000)]),
-    ("attempts.*.heartbeats.*.details", &[NUL, ARR]),
-    ("attempts.*.heartbeats.*.elapsed_ms", &[NUL, INT, min(0)]),
-    ("worker_session", &[NUL, ARR]),
-    ("worker_session.session_id", &[NUL, STR, max(255)]),
-    ("worker_session.connection", &[NUL, STR, max(255)]),
-    ("worker_session.queue", &[NUL, STR, max(255)]),
-    ("worker_session.requirements", &[NUL, ARR]),
-    ("worker_session.requirements.*", &[STR, max(255)]),
-    ("worker_session.lease_seconds", &[NUL, INT, min(1), max(super::worker_sessions::MAX_LEASE_SECONDS)]),
-    ("worker_session.ttl_seconds", &[NUL, INT, min(1), max(super::worker_sessions::MAX_TTL_SECONDS)]),
-    ("worker_session.max_concurrent_activities", &[NUL, INT, min(1), max(super::worker_sessions::MAX_CONCURRENT_ACTIVITIES)]),
-    ("worker_session.create_if_missing", &[NUL, BOOL]),
-    ("worker_session.allow_reacquire_after_failure", &[NUL, BOOL]),
-    ("execution_timeout_seconds", &[NUL, INT, min(1)]),
-    ("run_timeout_seconds", &[NUL, INT, min(1)]),
+    ("commands.*.activity_type", &[NUL, STR, max(191)]),
+    ("commands.*.connection", &[NUL, STR, max(255)]),
+    ("commands.*.queue", &[NUL, STR, max(255)]),
+    ("commands.*.retry_policy", &[NUL, OBJ]),
+    ("commands.*.retry_policy.max_attempts", &[NUL, INT, min(1)]),
+    ("commands.*.retry_policy.backoff_seconds", &[NUL, LIST]),
+    ("commands.*.retry_policy.backoff_seconds.*", &[INT, min(0)]),
+    ("commands.*.retry_policy.non_retryable_error_types", &[NUL, LIST]),
+    ("commands.*.retry_policy.non_retryable_error_types.*", &[STR]),
+    ("commands.*.start_to_close_timeout", &[NUL, INT, min(1)]),
+    ("commands.*.schedule_to_start_timeout", &[NUL, INT, min(1)]),
+    ("commands.*.schedule_to_close_timeout", &[NUL, INT, min(1)]),
+    ("commands.*.heartbeat_timeout", &[NUL, INT, min(1)]),
+    ("commands.*.execution_mode", &[NUL, STR, one_of(&["local"])]),
+    ("commands.*.outcome", &[NUL, STR, one_of(OUTCOMES)]),
+    ("commands.*.attempts", &[NUL, LIST, max(100)]),
+    ("commands.*.attempts.*.attempt_id", &[NUL, STR, max(255)]),
+    ("commands.*.attempts.*.attempt_number", &[REQ, INT, min(1)]),
+    ("commands.*.attempts.*.outcome", &[REQ, STR, one_of(OUTCOMES)]),
+    ("commands.*.attempts.*.duration_ms", &[NUL, INT, min(0)]),
+    ("commands.*.attempts.*.message", &[NUL, STR]),
+    ("commands.*.attempts.*.exception_type", &[NUL, STR, max(255)]),
+    ("commands.*.attempts.*.non_retryable", &[NUL, BOOL]),
+    ("commands.*.attempts.*.timeout_kind", &[NUL, STR, one_of(TIMEOUT_KINDS)]),
+    ("commands.*.attempts.*.retry_reason", &[NUL, STR, one_of(&["failure", "timeout", "cold_replay"])]),
+    ("commands.*.attempts.*.backoff_seconds", &[NUL, INT, min(0)]),
+    ("commands.*.attempts.*.heartbeats", &[NUL, LIST, max(1000)]),
+    ("commands.*.attempts.*.heartbeats.*.details", &[NUL, OBJ]),
+    ("commands.*.attempts.*.heartbeats.*.elapsed_ms", &[NUL, INT, min(0)]),
+    ("commands.*.worker_session", &[NUL, OBJ]),
+    ("commands.*.worker_session.session_id", &[NUL, STR, max(255)]),
+    ("commands.*.worker_session.connection", &[NUL, STR, max(255)]),
+    ("commands.*.worker_session.queue", &[NUL, STR, max(255)]),
+    ("commands.*.worker_session.requirements", &[NUL, LIST]),
+    ("commands.*.worker_session.requirements.*", &[STR, max(255)]),
+    ("commands.*.worker_session.lease_seconds", &[NUL, INT, min(1), max(super::worker_sessions::MAX_LEASE_SECONDS)]),
+    ("commands.*.worker_session.ttl_seconds", &[NUL, INT, min(1), max(super::worker_sessions::MAX_TTL_SECONDS)]),
+    ("commands.*.worker_session.max_concurrent_activities", &[NUL, INT, min(1), max(super::worker_sessions::MAX_CONCURRENT_ACTIVITIES)]),
+    ("commands.*.worker_session.create_if_missing", &[NUL, BOOL]),
+    ("commands.*.worker_session.allow_reacquire_after_failure", &[NUL, BOOL]),
+    ("commands.*.execution_timeout_seconds", &[NUL, INT, min(1)]),
+    ("commands.*.run_timeout_seconds", &[NUL, INT, min(1)]),
     // Server #1201: a child's own timeout cleanup allowance.
-    ("timeout_cleanup_seconds", &[NUL, INT, min(1), max(super::timeout_cleanup::MAX_ALLOWANCE_SECONDS)]),
-    ("workflow_type", &[NUL, STR, max(255)]),
-    ("delay_seconds", &[NUL, INT, min(0)]),
-    ("message", &[NUL, STR]),
-    ("timeout_kind", &[NUL, STR, one_of(TIMEOUT_KINDS)]),
-    ("payload_codec", &[NUL, STR]),
-    ("update_id", &[NUL, STR]),
+    ("commands.*.timeout_cleanup_seconds", &[NUL, INT, min(1), max(super::timeout_cleanup::MAX_ALLOWANCE_SECONDS)]),
+    ("commands.*.workflow_type", &[NUL, STR, max(255)]),
+    ("commands.*.delay_seconds", &[NUL, INT, min(0)]),
+    ("commands.*.message", &[NUL, STR]),
+    ("commands.*.timeout_kind", &[NUL, STR, one_of(TIMEOUT_KINDS)]),
+    ("commands.*.payload_codec", &[NUL, STR]),
+    ("commands.*.update_id", &[NUL, STR]),
     // A failure's class is stored as workflow_failures.exception_class,
     // varchar(255); a local activity record stores its exception_type
     // there (Server #607).
-    ("exception_class", &[NUL, STR, max(255)]),
-    ("exception_type", &[NUL, STR, max(255)]),
-    ("exception", &[NUL, ARR]),
-    ("failed_step_sequence", &[NUL, INT, min(1)]),
-    ("failed_activity_execution_id", &[NUL, STR, max(255)]),
-    ("change_id", &[NUL, STR]),
-    ("version", &[NUL, INT]),
-    ("min_supported", &[NUL, INT]),
-    ("max_supported", &[NUL, INT]),
-    ("attributes", &[NUL, ARR]),
-    ("attribute_types", &[NUL, ARR]),
-    ("attribute_types.*", &[STR]),
-    ("entries", &[NUL, ARR]),
-    ("non_retryable", &[NUL, BOOL]),
-    ("parent_close_policy", &[NUL, STR]),
-    ("cancellation_policy", &[NUL, STR, one_of(&["try_cancel", "wait_cancellation_completed", "abandon"])]),
-    ("condition_key", &[NUL, STR, max(191)]),
-    ("condition_definition_fingerprint", &[NUL, STR, max(191)]),
+    ("commands.*.exception_class", &[NUL, STR, max(255)]),
+    ("commands.*.exception_type", &[NUL, STR, max(255)]),
+    ("commands.*.exception", &[NUL, OBJ]),
+    ("commands.*.failed_step_sequence", &[NUL, INT, min(1)]),
+    ("commands.*.failed_activity_execution_id", &[NUL, STR, max(255)]),
+    ("commands.*.change_id", &[NUL, STR]),
+    ("commands.*.version", &[NUL, INT]),
+    ("commands.*.min_supported", &[NUL, INT]),
+    ("commands.*.max_supported", &[NUL, INT]),
+    ("commands.*.attributes", &[NUL, OBJ]),
+    ("commands.*.attribute_types", &[NUL, OBJ]),
+    ("commands.*.attribute_types.*", &[STR]),
+    ("commands.*.entries", &[NUL, OBJ]),
+    ("commands.*.non_retryable", &[NUL, BOOL]),
+    ("commands.*.parent_close_policy", &[NUL, STR]),
+    ("commands.*.cancellation_policy", &[NUL, STR, one_of(&["try_cancel", "wait_cancellation_completed", "abandon"])]),
+    ("commands.*.condition_key", &[NUL, STR, max(191)]),
+    ("commands.*.condition_definition_fingerprint", &[NUL, STR, max(191)]),
     // An open signal wait stores it as workflow_run_waits.target_name, varchar(191).
-    ("signal_name", &[NUL, STR, max(191)]),
-    ("timeout_seconds", &[NUL, INT, min(0)]),
-    ("endpoint_name", &[NUL, STR, max(191)]),
-    ("service_name", &[NUL, STR, max(191)]),
-    ("operation_name", &[NUL, STR, max(191)]),
-    ("namespace", &[NUL, STR, max(191)]),
-    ("caller_namespace", &[NUL, STR, max(191)]),
-    ("service_call_id", &[NUL, STR, max(191)]),
-    ("idempotency_key", &[NUL, STR, max(191)]),
-    ("mode_override", &[NUL, STR, one_of(&["sync", "async"])]),
-    ("wait_for", &[NUL, STR, one_of(&["accepted", "completed"])]),
-    ("wait_timeout_seconds", &[NUL, INT, min(0)]),
-    ("target_workflow_instance_id", &[NUL, STR, max(191)]),
-    ("target_workflow_run_id", &[NUL, STR, max(191)]),
-    ("business_key", &[NUL, STR, max(191)]),
-    ("labels", &[NUL, ARR]),
-    ("memo", &[NUL, ARR]),
-    ("search_attributes", &[NUL, ARR]),
-    ("duplicate_start_policy", &[NUL, STR, one_of(&["reject_duplicate", "return_existing_active"])]),
-    ("metadata", &[NUL, ARR]),
-    ("request_payload_reference", &[NUL, STR, max(191)]),
-    ("principal_subject", &[NO]),
-    ("principal_method", &[NO]),
-    ("principal_roles", &[NO]),
-    ("principal_tenant", &[NO]),
-    ("principal_claims", &[NO]),
-    // `WorkflowCommandNormalizer::parallelMetadataValidationRules`.
-    ("parallel_group_id", &[NUL, STR]),
-    ("parallel_group_kind", &[NUL, STR]),
-    ("parallel_group_mode", &[NUL, STR]),
-    ("parallel_group_base_sequence", &[NUL, INT, min(1)]),
-    ("parallel_group_size", &[NUL, INT, min(1)]),
-    ("parallel_group_index", &[NUL, INT, min(0)]),
-    ("selection_member_index", &[NUL, INT, min(0)]),
-    ("selection_member_base_sequence", &[NUL, INT, min(1)]),
-    ("selection_member_size", &[NUL, INT, min(1)]),
-    ("selection_member_kind", &[NUL, STR]),
-    ("parallel_group_path", &[NUL, ARR]),
-    ("parallel_group_path.*.parallel_group_id", &[REQ, STR]),
-    ("parallel_group_path.*.parallel_group_kind", &[REQ, STR]),
-    ("parallel_group_path.*.parallel_group_mode", &[NUL, STR]),
-    ("parallel_group_path.*.parallel_group_base_sequence", &[REQ, INT, min(1)]),
-    ("parallel_group_path.*.parallel_group_size", &[REQ, INT, min(1)]),
-    ("parallel_group_path.*.parallel_group_index", &[REQ, INT, min(0)]),
-    ("parallel_group_path.*.selection_member_index", &[NUL, INT, min(0)]),
-    ("parallel_group_path.*.selection_member_base_sequence", &[NUL, INT, min(1)]),
-    ("parallel_group_path.*.selection_member_size", &[NUL, INT, min(1)]),
-    ("parallel_group_path.*.selection_member_kind", &[NUL, STR]),
-    ("workflow_stream", &[NUL, ARR]),
-    ("workflow_stream.operation", &[STREAM, STR, one_of(&["append", "close", "error"])]),
-    ("workflow_stream.stream_name", &[STREAM, STR, max(191)]),
-    ("workflow_stream.command_identity", &[STREAM, STR, max(191)]),
-    ("workflow_stream.command_ordinal", &[STREAM, INT, min(0)]),
-    // `WorkflowStreamService::DEFAULT_MAX_ITEMS_PER_APPEND`.
-    ("workflow_stream.items", &[NUL, ARR, max(100)]),
-    ("workflow_stream.items.*", &[ARR]),
-    ("workflow_stream.items.*.payload_reference", &[NUL, STR, max(191)]),
-    ("workflow_stream.items.*.payload_codec", &[NUL, STR, max(64)]),
-    ("workflow_stream.items.*.idempotency_key", &[NUL, STR, max(191)]),
-    ("workflow_stream.items.*.item_type", &[NUL, STR, max(64)]),
-    ("workflow_stream.items.*.content_type", &[NUL, STR, max(191)]),
-    // `WorkflowStreamService::MAX_PENDING_ITEMS_MAX` and
-    // `RETENTION_SECONDS_MAX` (Server #774).
-    ("workflow_stream.max_pending_items", &[NUL, INT, min(1), max(10_000)]),
-    ("workflow_stream.error_reason", &[NUL, STR, max(191)]),
-    ("workflow_stream.retention_seconds", &[NUL, INT, min(1), max(2_592_000)]),
+    ("commands.*.signal_name", &[NUL, STR, max(191)]),
+    ("commands.*.timeout_seconds", &[NUL, INT, min(0)]),
+    ("commands.*.endpoint_name", &[NUL, STR, max(191)]),
+    ("commands.*.service_name", &[NUL, STR, max(191)]),
+    ("commands.*.operation_name", &[NUL, STR, max(191)]),
+    ("commands.*.namespace", &[NUL, STR, max(191)]),
+    ("commands.*.caller_namespace", &[NUL, STR, max(191)]),
+    ("commands.*.service_call_id", &[NUL, STR, max(191)]),
+    ("commands.*.idempotency_key", &[NUL, STR, max(191)]),
+    ("commands.*.mode_override", &[NUL, STR, one_of(&["sync", "async"])]),
+    ("commands.*.wait_for", &[NUL, STR, one_of(&["accepted", "completed"])]),
+    ("commands.*.wait_timeout_seconds", &[NUL, INT, min(0)]),
+    ("commands.*.target_workflow_instance_id", &[NUL, STR, max(191)]),
+    ("commands.*.target_workflow_run_id", &[NUL, STR, max(191)]),
+    ("commands.*.business_key", &[NUL, STR, max(191)]),
+    ("commands.*.labels", &[NUL, OBJ]),
+    ("commands.*.memo", &[NUL, OBJ]),
+    ("commands.*.search_attributes", &[NUL, OBJ]),
+    ("commands.*.duplicate_start_policy", &[NUL, STR, one_of(&["reject_duplicate", "return_existing_active"])]),
+    ("commands.*.metadata", &[NUL, OBJ]),
+    ("commands.*.request_payload_reference", &[NUL, STR, max(191)]),
+    ("commands.*.principal_subject", &[NO]),
+    ("commands.*.principal_method", &[NO]),
+    ("commands.*.principal_roles", &[NO]),
+    ("commands.*.principal_tenant", &[NO]),
+    ("commands.*.principal_claims", &[NO]),
+    ("commands.*.parallel_group_id", &[NUL, STR]),
+    ("commands.*.parallel_group_kind", &[NUL, STR]),
+    ("commands.*.parallel_group_mode", &[NUL, STR]),
+    ("commands.*.parallel_group_base_sequence", &[NUL, INT, min(1)]),
+    ("commands.*.parallel_group_size", &[NUL, INT, min(1)]),
+    ("commands.*.parallel_group_index", &[NUL, INT, min(0)]),
+    ("commands.*.selection_member_index", &[NUL, INT, min(0)]),
+    ("commands.*.selection_member_base_sequence", &[NUL, INT, min(1)]),
+    ("commands.*.selection_member_size", &[NUL, INT, min(1)]),
+    ("commands.*.selection_member_kind", &[NUL, STR]),
+    ("commands.*.parallel_group_path", &[NUL, LIST]),
+    ("commands.*.parallel_group_path.*.parallel_group_id", &[REQ, STR]),
+    ("commands.*.parallel_group_path.*.parallel_group_kind", &[REQ, STR]),
+    ("commands.*.parallel_group_path.*.parallel_group_mode", &[NUL, STR]),
+    ("commands.*.parallel_group_path.*.parallel_group_base_sequence", &[REQ, INT, min(1)]),
+    ("commands.*.parallel_group_path.*.parallel_group_size", &[REQ, INT, min(1)]),
+    ("commands.*.parallel_group_path.*.parallel_group_index", &[REQ, INT, min(0)]),
+    ("commands.*.parallel_group_path.*.selection_member_index", &[NUL, INT, min(0)]),
+    ("commands.*.parallel_group_path.*.selection_member_base_sequence", &[NUL, INT, min(1)]),
+    ("commands.*.parallel_group_path.*.selection_member_size", &[NUL, INT, min(1)]),
+    ("commands.*.parallel_group_path.*.selection_member_kind", &[NUL, STR]),
+    ("commands.*.workflow_stream", &[NUL, OBJ]),
+    ("commands.*.workflow_stream.operation", &[STREAM, STR, one_of(&["append", "close", "error"])]),
+    ("commands.*.workflow_stream.stream_name", &[STREAM, STR, max(191)]),
+    ("commands.*.workflow_stream.command_identity", &[STREAM, STR, max(191)]),
+    ("commands.*.workflow_stream.command_ordinal", &[STREAM, INT, min(0)]),
+    ("commands.*.workflow_stream.items", &[NUL, LIST, max(100)]),
+    ("commands.*.workflow_stream.items.*", &[OBJ]),
+    ("commands.*.workflow_stream.items.*.payload_reference", &[NUL, STR, max(191)]),
+    ("commands.*.workflow_stream.items.*.payload_codec", &[NUL, STR, max(64)]),
+    ("commands.*.workflow_stream.items.*.idempotency_key", &[NUL, STR, max(191)]),
+    ("commands.*.workflow_stream.items.*.item_type", &[NUL, STR, max(64)]),
+    ("commands.*.workflow_stream.items.*.content_type", &[NUL, STR, max(191)]),
+    // Server #774.
+    ("commands.*.workflow_stream.max_pending_items", &[NUL, INT, min(1), max(10_000)]),
+    ("commands.*.workflow_stream.error_reason", &[NUL, STR, max(191)]),
+    ("commands.*.workflow_stream.retention_seconds", &[NUL, INT, min(1), max(2_592_000)]),
 ];
 
-/// `WORKFLOW_TASK_COMMAND_VALIDATION_BATCH_SIZE`.
-const CHUNK: usize = 25;
-
-/// `normalizeWorkflowTaskCommandIntegerFields`.
-const INTEGER_FIELDS: &[&str] = &[
-    "start_to_close_timeout",
-    "schedule_to_start_timeout",
-    "schedule_to_close_timeout",
-    "heartbeat_timeout",
-    "execution_timeout_seconds",
-    "run_timeout_seconds",
-    "timeout_cleanup_seconds",
-    "delay_seconds",
-    "version",
-    "min_supported",
-    "max_supported",
-    "timeout_seconds",
-    "wait_timeout_seconds",
-    "failed_step_sequence",
-];
-const SESSION_INTEGER_FIELDS: &[&str] = &["lease_seconds", "ttl_seconds", "max_concurrent_activities"];
-
-/// Each concrete attribute a rule key names in `value`, with its value when
-/// present: `*` takes every element in order; a missing segment ends the
-/// expansion unless no `*` follows it, when the attribute is absent.
-fn expand<'a>(value: Option<&'a Value>, segments: &[&str], name: String, out: &mut Vec<(String, Option<&'a Value>)>) {
-    let Some((segment, rest)) = segments.split_first() else {
-        out.push((name, value));
-        return;
-    };
-    let join = |key: &str| if name.is_empty() { key.to_owned() } else { format!("{name}.{key}") };
-    if *segment == "*" {
-        match value {
-            Some(Value::Array(items)) => {
-                for (index, item) in items.iter().enumerate() {
-                    expand(Some(item), rest, join(&index.to_string()), out);
-                }
-            }
-            Some(Value::Object(items)) => {
-                for (key, item) in items {
-                    expand(Some(item), rest, join(key), out);
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-    let child = value.and_then(Value::as_object).and_then(|fields| fields.get(*segment));
-    if child.is_none() && rest.contains(&"*") {
-        return;
-    }
-    expand(child, rest, join(segment), out);
-}
-
-/// One attribute's messages, as Laravel's `validateAttribute` gives them.
-fn messages(display: &str, checks: &[Check], value: Option<&Value>, other: Option<(String, bool)>) -> Vec<String> {
-    let has = |wanted: fn(&Check) -> bool| checks.iter().any(wanted);
-    if has(|check| matches!(check, Check::Sometimes)) && value.is_none() {
-        return Vec::new();
-    }
-    let nullable = has(|check| matches!(check, Check::Rule(Rule::Nullable)));
-    let numeric = has(|check| matches!(check, Check::Rule(Rule::Integer)));
-    let array = has(|check| matches!(check, Check::Rule(Rule::Array) | Check::Keys(_)));
-    let mut found = Vec::new();
-    for check in checks {
-        let implicit = matches!(check, Check::Rule(Rule::Required) | Check::RequiredWith(_));
-        if !implicit && (value.is_none() || nullable && value.is_some_and(Value::is_null)) {
-            continue;
-        }
-        let failed = match *check {
-            Check::Sometimes | Check::Rule(Rule::Nullable) => None,
-            Check::Rule(rule) => (!passes(rule, value, numeric)).then(|| default_message(display, rule, numeric, array)),
-            Check::Prohibited => present(value).then(|| format!("The {display} field is prohibited.")),
-            Check::RequiredWith(_) => match &other {
-                Some((other, true)) if !present(value) => Some(format!("The {display} field is required when {other} is present.")),
-                _ => None,
-            },
-            Check::Keys(keys) => {
-                let fits = match value {
-                    Some(Value::Object(fields)) => fields.keys().all(|key| keys.contains(&key.as_str())),
-                    Some(Value::Array(items)) => items.is_empty(),
-                    _ => false,
-                };
-                (!fits).then(|| default_message(display, Rule::Array, numeric, array))
-            }
-        };
-        if let Some(message) = failed {
-            found.push(message);
-            if implicit {
-                break;
-            }
-        }
-    }
-    found
-}
-
-/// The field a `required_with` names, shown as Laravel shows it, and
-/// whether it is filled.
-fn other_field(checks: &[Check], scope: Option<&Value>, prefix: &str) -> Option<(String, bool)> {
-    checks.iter().find_map(|check| match check {
-        Check::RequiredWith(other) => {
-            let shown = if prefix.is_empty() { other.replace('_', " ") } else { format!("{prefix}.{other}") };
-            Some((shown, present(scope.and_then(|scope| scope.get(*other)))))
-        }
-        _ => None,
-    })
-}
-
-/// The errors for one set of rules over one value, rule by rule.
-fn errors(rules: &[(&str, &[Check])], scope: Option<&Value>, prefix: &str, found: &mut Vec<(String, Vec<String>)>) {
-    for (key, checks) in rules {
-        let segments: Vec<&str> = key.split('.').collect();
-        let mut attributes = Vec::new();
-        expand(scope, &segments, prefix.to_owned(), &mut attributes);
-        let other = other_field(checks, scope, prefix);
-        for (name, value) in attributes {
-            // A wildcard attribute is named as written; a named one with spaces.
-            let display = if prefix.is_empty() && !key.contains('*') { name.replace('_', " ") } else { name.clone() };
-            let messages = messages(&display, checks, value, other.clone());
-            if !messages.is_empty() && !found.iter().any(|(seen, _)| *seen == name) {
-                found.push((name, messages));
-            }
-        }
-    }
-}
-
-/// PHP's `normalizeValidatedInteger`: a digit string becomes an integer.
-fn whole(value: &mut Value) {
-    if let Value::String(text) = value {
-        let digits = text.strip_prefix('-').unwrap_or(text);
-        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && let Ok(number) = text.parse::<i64>() {
-            *value = Value::from(number);
-        }
-    }
-}
-
-/// Validates the completion as PHP's transport rules do, then normalizes its
-/// integer fields.
-pub(super) fn checked(mut body: Value, protocol: Option<&str>) -> Result<Value> {
-    // This enum is exact on the wire. Check it before TrimStrings can make
+/// The completion's fields once every rule passes.
+pub(super) fn checked(body: Value, protocol: Option<&str>) -> Result<Value> {
+    // This enum is exact on the wire. Check it before trimming can make
     // an authored value like "promoted " look valid.
     if let Some(commands) = body["commands"].as_array() {
         for command in commands.iter().filter(|command| {
@@ -377,109 +208,25 @@ pub(super) fn checked(mut body: Value, protocol: Option<&str>) -> Result<Value> 
             super::continuations::validate_target_build(command, protocol)?;
         }
     }
-    // Preserve opaque flag IDs while normalizing the existing fields.
-    let flag_proposal = body.as_object_mut().and_then(|fields| fields.remove(super::sdk_behavior_flags::PROPOSAL));
-    let mut body = super::laravel_validation::request_fields(body);
-    if let Some(proposal) = flag_proposal {
-        body[super::sdk_behavior_flags::PROPOSAL] = proposal;
-    }
-    let mut found = Vec::new();
+    let body = super::validation::request_fields(body);
     let advancing_without_commands = body["commands"].as_array().is_some_and(Vec::is_empty)
         && super::sdk_behavior_flags::has_additions(&body);
-    for field in TOP.iter().filter(|rule| !advancing_without_commands || rule.0 != "commands") {
-        errors(std::slice::from_ref(field), Some(&body), "", &mut found);
+    let mut found = errors(&body, RULES);
+    found.retain(|(field, _)| !advancing_without_commands || field != "commands");
+    if let Some(error) = failure(found) {
+        return Err(error);
     }
     if let Some(commands) = body["commands"].as_array() {
-        for (chunk, commands) in commands.chunks(CHUNK).enumerate() {
-            let mut chunk_errors = Vec::new();
-            for (key, checks) in COMMAND {
-                for (offset, command) in commands.iter().enumerate() {
-                    if *key == "member_key" && command["type"] == super::selection_cancellation::COMMAND
-                        && command[*key].as_i64().is_some_and(|key| key >= 0)
-                    {
-                        continue;
-                    }
-                    let index = chunk * CHUNK + offset;
-                    errors(&[(*key, *checks)], Some(command), &format!("commands.{index}"), &mut chunk_errors);
-                }
-            }
-            for (name, messages) in chunk_errors {
-                if !found.iter().any(|(seen, _)| *seen == name) {
-                    found.push((name, messages));
-                }
+        for found in [parallel_preflight(commands), controller_scopes(commands)] {
+            if let Some(error) = failure(found) {
+                return Err(error);
             }
         }
-    }
-    if let Some(error) = super::laravel_validation::failure_messages(found) {
-        return Err(error);
-    }
-    if let Some(attempt) = body.get("workflow_task_attempt").and_then(integer) {
-        body["workflow_task_attempt"] = Value::from(attempt);
-    }
-    if let Some(commands) = body["commands"].as_array_mut() {
-        for command in commands.iter_mut().filter_map(Value::as_object_mut) {
-            for field in INTEGER_FIELDS {
-                if let Some(value) = command.get_mut(*field) {
-                    whole(value);
-                }
-            }
-            if let Some(session) = command.get_mut("worker_session").and_then(Value::as_object_mut) {
-                for field in SESSION_INTEGER_FIELDS {
-                    if let Some(value) = session.get_mut(*field) {
-                        whole(value);
-                    }
-                }
-            }
-            if let Some(policy) = command.get_mut("retry_policy").and_then(Value::as_object_mut) {
-                if let Some(value) = policy.get_mut("max_attempts") {
-                    whole(value);
-                }
-                if let Some(Value::Array(backoff)) = policy.get_mut("backoff_seconds") {
-                    backoff.iter_mut().for_each(whole);
-                }
-            }
-        }
-    }
-    // `WorkflowCommandNormalizer::preflightParallelMetadata`, which PHP
-    // runs here, before the controller's scopes and any ownership guard.
-    if let Some(commands) = body["commands"].as_array_mut() {
-        commands.iter_mut().for_each(parallel_integers);
-        if let Some(error) = super::laravel_validation::failure_messages(parallel_preflight(commands)) {
-            return Err(error);
-        }
-    }
-    if let Some(commands) = body["commands"].as_array()
-        && let Some(error) = super::laravel_validation::failure_messages(controller_scopes(commands))
-    {
-        return Err(error);
     }
     Ok(body)
 }
 
-/// `PARALLEL_METADATA_INTEGER_FIELDS`.
-const PARALLEL_INTEGER_FIELDS: &[&str] = &["parallel_group_base_sequence", "parallel_group_size", "parallel_group_index",
-    "selection_member_index", "selection_member_base_sequence", "selection_member_size"];
-
-/// `normalizeParallelMetadataIntegerFields`: a digit string becomes an
-/// integer, at the top level and in each path entry.
-fn parallel_integers(command: &mut Value) {
-    let normalize = |fields: &mut serde_json::Map<String, Value>| {
-        for field in PARALLEL_INTEGER_FIELDS {
-            if let Some(value) = fields.get_mut(*field) {
-                whole(value);
-            }
-        }
-    };
-    let Some(fields) = command.as_object_mut() else {
-        return;
-    };
-    normalize(fields);
-    if let Some(Value::Array(path)) = fields.get_mut("parallel_group_path") {
-        path.iter_mut().filter_map(Value::as_object_mut).for_each(normalize);
-    }
-}
-
-/// `preflightParallelMetadata`'s errors across the batch: parallel fields on
+/// The parallel metadata's errors across the batch: parallel fields on
 /// a command that is not a parallel leaf, and a leaf's invalid metadata.
 fn parallel_preflight(commands: &[Value]) -> Vec<(String, Vec<String>)> {
     let mut found = Vec::new();
@@ -503,8 +250,8 @@ fn has_value(command: &Value, field: &str) -> bool {
     command.get(field).is_some_and(|value| !value.is_null())
 }
 
-/// `WorkerController::validateWorkflowTaskCommandScopes`, which PHP runs
-/// after the integer normalization and before any guard.
+/// The errors of fields on commands that don't take them, and of bounds that
+/// contradict each other.
 fn controller_scopes(commands: &[Value]) -> Vec<(String, Vec<String>)> {
     let mut found: Vec<(String, Vec<String>)> = Vec::new();
     let mut add = |field: String, message: String| match found.iter_mut().find(|(seen, _)| *seen == field) {
@@ -722,7 +469,7 @@ pub(super) fn normalizer_checks(index: usize, command: &Value) -> Result<()> {
         }
         _ => {}
     }
-    match super::laravel_validation::failure_messages(found) {
+    match failure(found) {
         Some(error) => Err(error),
         None => Ok(()),
     }
@@ -762,11 +509,10 @@ fn parallel_metadata_error(index: usize, kind: &str, command: &Value) -> Option<
         vec!["The innermost parallel group path entry must match the top-level parallel metadata.".to_owned()]))
 }
 
-/// `parallelMetadataEntry`: the entry's normalized fields, or `None` when
-/// PHP refuses it. A group's size is bounded by the command batch size.
+/// The entry's fields, or `None` when one is invalid. A group's size is bounded by the command batch size.
 fn parallel_entry(value: &Value, leaf: &str) -> Option<Vec<(&'static str, Value)>> {
     let text = |field: &str| value.get(field).and_then(Value::as_str);
-    let int = |field: &str| value.get(field).filter(|value| value.is_i64() || value.is_u64()).and_then(Value::as_i64);
+    let int = |field: &str| value.get(field).and_then(Value::as_i64);
     let id = text("parallel_group_id").filter(|id| !id.is_empty())?;
     let kind = text("parallel_group_kind").filter(|kind| *kind == leaf || *kind == "mixed")?;
     let base = int("parallel_group_base_sequence").filter(|base| *base >= 1)?;
@@ -788,13 +534,9 @@ fn parallel_entry(value: &Value, leaf: &str) -> Option<Vec<(&'static str, Value)
     }
     let mut entry = vec![("parallel_group_id", json!(id)), ("parallel_group_kind", json!(kind))];
     if mode == "select" {
-        // `validSelectionKey`: a non-empty string or a non-negative PHP
-        // integer; a larger JSON number decodes to a float in PHP.
         let key = value.get("selection_member_key")
             .filter(|key| key.as_str().is_some_and(|key| !key.is_empty()) || key.as_i64().is_some_and(|key| key >= 0))?;
         let member_index = int("selection_member_index").filter(|index| *index >= 0)?;
-        // PHP's sums past the integer range become floats that fail these
-        // bounds; checked sums refuse them the same way.
         let end = base.checked_add(size)?;
         let member_base = int("selection_member_base_sequence").filter(|member| (base..end).contains(member))?;
         let member_size = int("selection_member_size")
@@ -965,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_follow_php_s_rule_order_names_and_chunks() {
+    fn errors_follow_rule_order_names_and_chunks() {
         let response = refusal(base(json!([{"type":"schedule_activity","attempts":[{}, {"attempt_number":0,"outcome":"x",
             "heartbeats":[{"elapsed_ms":-1,"details":"x"}]}]}])));
         assert_eq!(response["message"], "The commands.0.attempts.0.attempt_number field is required. (and 5 more errors)");
@@ -978,19 +720,19 @@ mod tests {
             json!(["The commands.0.cancellation_cleanup.request_id field is required when commands.0.cancellation_cleanup is present."]));
         let response = refusal(base(json!([{"type":"start_timer","delay_seconds":1,"cancellation_cleanup":
             {"scope_id":"a","request_id":"b","delivery_history_event_id":"c","extra":1}}])));
-        assert_eq!(response["message"], "The commands.0.cancellation_cleanup field must be an array.");
+        assert_eq!(response["message"], "The commands.0.cancellation_cleanup field must be an object with only: scope_id, request_id, delivery_history_event_id.");
         let response = refusal(base(json!([{"type":"start_timer","delay_seconds":1,"cancellation_scope_id":null}])));
-        assert_eq!(response["errors"]["commands.0.cancellation_scope_id"], json!(["The commands.0.cancellation_scope_id field must be a string.",
-            "The commands.0.cancellation_scope_id field must be at least 1 characters."]));
+        assert_eq!(response["errors"]["commands.0.cancellation_scope_id"], 
+            json!(["The commands.0.cancellation_scope_id field must be a string."]));
         let response = refusal(base(json!([{"type":"complete_workflow","principal_subject":"x","principal_roles":null}])));
         assert_eq!(response["message"], "The commands.0.principal_subject field is prohibited.");
-        // A later chunk's errors follow the earlier chunk's, whatever the rule.
+        // The errors follow the order of the rules, then that of the commands.
         let mut commands = vec![json!({"type":"record_side_effect"}); 30];
         commands[3]["member_index"] = json!(-1);
         commands[26] = json!({"type":5});
         commands[29] = json!({"type":"start_timer","delay_seconds":-1});
         let response = refusal(base(Value::Array(commands)));
-        assert_eq!(response["message"], "The commands.3.member_index field must be at least 0. (and 2 more errors)");
+        assert_eq!(response["message"], "The commands.26.type field must be a string. (and 2 more errors)");
         assert_eq!(refusal(base(json!([])))["message"], "The commands field is required.");
         assert_eq!(refusal(base(json!(["x"])))["message"], "The commands.0.type field is required.");
         assert_eq!(refusal(json!({"workflow_task_attempt":"x","commands":[{"type":"a"}]}))["message"],
@@ -1050,16 +792,16 @@ mod tests {
     }
 
     #[test]
-    fn digit_strings_become_integers_once_the_rules_pass() {
-        let body = checked(json!({"lease_owner":"w","workflow_task_attempt":"2","commands":[{"type":"start_timer","delay_seconds":"7"},
-            {"type":"schedule_activity","heartbeat_timeout":"10","retry_policy":{"max_attempts":"3","backoff_seconds":["1",2]},
-                "worker_session":{"ttl_seconds":"30"}},{"type":"start_timer","delay_seconds":5.0}],"unknown":1}), None).unwrap();
-        assert_eq!(body["workflow_task_attempt"], 2);
-        assert_eq!(body["commands"][0]["delay_seconds"], 7);
-        assert_eq!(body["commands"][1]["heartbeat_timeout"], 10);
-        assert_eq!(body["commands"][1]["retry_policy"], json!({"max_attempts":3,"backoff_seconds":[1,2]}));
-        assert_eq!(body["commands"][1]["worker_session"]["ttl_seconds"], 30);
-        // A float stays a float, as PHP leaves it.
-        assert_eq!(body["commands"][2]["delay_seconds"], 5.0);
+    fn a_number_as_text_or_with_a_fraction_is_refused() {
+        for (command, field) in [(json!({"type":"start_timer","delay_seconds":"7"}), "delay_seconds"),
+            (json!({"type":"start_timer","delay_seconds":5.0}), "delay_seconds"),
+            (json!({"type":"schedule_activity","heartbeat_timeout":"10"}), "heartbeat_timeout"),
+            (json!({"type":"schedule_activity","retry_policy":{"max_attempts":"3"}}), "retry_policy.max_attempts"),
+            (json!({"type":"schedule_activity","retry_policy":{"backoff_seconds":["1",2]}}), "retry_policy.backoff_seconds.0"),
+            (json!({"type":"schedule_activity","worker_session":{"ttl_seconds":"30"}}), "worker_session.ttl_seconds")]
+        {
+            assert_eq!(refusal(base(json!([command])))["errors"], json!({format!("commands.0.{field}"):
+                [format!("The commands.0.{field} field must be an integer.")]}));
+        }
     }
 }

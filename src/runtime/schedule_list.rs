@@ -1,7 +1,8 @@
 //! `GET /api/schedules` as published PHP's `ScheduleController::index`:
 //! filters, the schedule visibility query, signed continuation tokens and
 //! list items, with PHP's refusals.
-use super::laravel_rules::{Rule, Rules, errors, normalize};
+use std::borrow::Cow;
+use super::validation::{Rule, Rules, errors, query_fields};
 use super::schedule_storage::{
     LAST_SKIP_REASON_MAX_BYTES, LAST_SKIPPED_AT_MAX_BYTES, iso8601, last_skip,
 };
@@ -341,57 +342,6 @@ fn parse_literal(literal: &str) -> std::result::Result<Value, QueryError> {
     )))
 }
 
-/// PHP's `$request->query()` from a raw query string: the last value of a
-/// repeated key wins, and `key[]` / `key[name]` build arrays.
-pub(crate) fn query_input(raw: Option<&str>) -> Vec<(String, Value)> {
-    let mut input: Vec<(String, Value)> = Vec::new();
-    for (key, value) in form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
-        let (name, nested) = match key.split_once('[') {
-            Some((name, rest)) if rest.ends_with(']') && !name.is_empty() => {
-                (name.to_owned(), Some(rest[..rest.len() - 1].to_owned()))
-            }
-            _ => (key.into_owned(), None),
-        };
-        let slot = match input.iter().position(|(existing, _)| *existing == name) {
-            Some(position) => position,
-            None => {
-                input.push((name, Value::Null));
-                input.len() - 1
-            }
-        };
-        let current = &mut input[slot].1;
-        match nested {
-            None => *current = json!(value),
-            Some(index) => {
-                if !current.is_array() && !current.is_object() {
-                    *current = json!([]);
-                }
-                if index.is_empty() {
-                    match current {
-                        Value::Array(items) => items.push(json!(value)),
-                        Value::Object(fields) => {
-                            let next = fields.len().to_string();
-                            fields.insert(next, json!(value));
-                        }
-                        _ => {}
-                    }
-                } else {
-                    if let Value::Array(items) = current {
-                        *current = Value::Object(
-                            items.drain(..).enumerate().map(|(i, v)| (i.to_string(), v)).collect(),
-                        );
-                    }
-                    current
-                        .as_object_mut()
-                        .expect("an object")
-                        .insert(index, json!(value));
-                }
-            }
-        }
-    }
-    input
-}
-
 /// `scheduleListError`.
 fn list_error(
     status: StatusCode,
@@ -512,63 +462,12 @@ fn cursor_time(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
 }
 
-/// PHP's default `json_encode` of a string: `/` and every non-ASCII
-/// character escaped.
-fn php_string(text: &str) -> String {
-    let mut encoded = String::from("\"");
-    for character in text.chars() {
-        match character {
-            '"' => encoded.push_str("\\\""),
-            '\\' => encoded.push_str("\\\\"),
-            '/' => encoded.push_str("\\/"),
-            '\u{8}' => encoded.push_str("\\b"),
-            '\u{c}' => encoded.push_str("\\f"),
-            '\n' => encoded.push_str("\\n"),
-            '\r' => encoded.push_str("\\r"),
-            '\t' => encoded.push_str("\\t"),
-            character if character.is_ascii() && (character as u32) >= 0x20 => encoded.push(character),
-            character => {
-                let mut units = [0; 2];
-                for unit in character.encode_utf16(&mut units) {
-                    encoded.push_str(&format!("\\u{unit:04x}"));
-                }
-            }
-        }
-    }
-    encoded.push('"');
-    encoded
-}
-
-fn php_scalar(value: &Value) -> String {
-    match value {
-        Value::String(text) => php_string(text),
-        other => other.to_string(),
-    }
-}
-
-/// `scheduleFilterFingerprint`: SHA-256 of PHP's JSON, in PHP's key order.
+/// The SHA-256 of a selection, which a page token carries.
 fn fingerprint(selection: &Selection) -> String {
-    let optional = |value: &Option<String>| value.as_deref().map_or("null".to_owned(), php_string);
-    let predicates = selection
-        .predicates
-        .iter()
-        .map(|predicate| {
-            format!(
-                "{{\"field\":{},\"column\":{},\"type\":{},\"literal\":{}}}",
-                php_string(&predicate.field),
-                predicate.column.map_or("null".to_owned(), |(_, name)| php_string(name)),
-                php_string(&predicate.kind),
-                php_scalar(&predicate.literal)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let json = format!(
-        "{{\"status\":{},\"workflow_type\":{},\"visibility_predicates\":[{predicates}]}}",
-        optional(&selection.status),
-        optional(&selection.workflow_type)
-    );
-    Sha256::digest(json).iter().map(|byte| format!("{byte:02x}")).collect()
+    let predicates: Vec<Value> = selection.predicates.iter().map(|predicate| json!({"field":predicate.field,
+        "column":predicate.column.map(|(_, name)| name),"type":predicate.kind,"literal":predicate.literal})).collect();
+    let selection = json!({"status":selection.status,"workflow_type":selection.workflow_type,"visibility_predicates":predicates});
+    Sha256::digest(selection.to_string()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The filtered set's selection: PHP's `scheduleListQuery`.
@@ -1009,7 +908,7 @@ where
     /// `ScheduleController::formatListItem`.
     fn list_item(row: &DB::Row) -> Result<Value> {
         let status = DB::string(row, "status")?;
-        let action = DB::optional_document_row(row, "action")?;
+        let action = DB::optional_document_row(row, "action")?.map(super::previous_release::schedule_action);
         let skipped = last_skip::<DB>(row)?;
         let time = |field: &str| -> Result<Value> { Ok(json!(DB::optional_instant(row, field)?.map(iso8601))) };
         let mut item = json!({"schedule_id":DB::string(row,"schedule_id")?,
@@ -1040,16 +939,15 @@ where
     }
 
     pub(crate) async fn list_schedules(&self, raw: Option<&str>, secret: &str) -> Result<Value> {
-        let input: Vec<(String, Value)> = query_input(raw)
-            .into_iter()
+        let input: Vec<(Cow<'_, str>, Cow<'_, str>)> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
             .filter(|(key, _)| key != "namespace")
             .collect();
-        if let Some((field, _)) = input.iter().find(|(key, _)| !ALLOWED.contains(&key.as_str())) {
+        if let Some((field, _)) = input.iter().find(|(key, _)| !ALLOWED.contains(&key.as_ref())) {
             let message = format!("Schedule list filter [{field}] is not supported.");
             return Err(list_error(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_schedule_list_filter",
                 field, &message, None, None));
         }
-        let filters = normalize(&Value::Object(input.into_iter().collect::<Map<_, _>>()));
+        let filters = query_fields(input.iter().map(|(name, text)| (name.as_ref(), text.as_ref())), LIST_RULES);
         let failed = errors(&filters, LIST_RULES);
         if let Some((field, messages)) = failed.first() {
             let all: Map<String, Value> = failed
@@ -1105,10 +1003,7 @@ where
                     None, cursor));
             }
         }
-        let page_size = filters["page_size"]
-            .as_i64()
-            .or_else(|| filters["page_size"].as_str().and_then(|text| text.parse().ok()))
-            .unwrap_or(50);
+        let page_size = filters["page_size"].as_i64().unwrap_or(50);
         let rows = self
             .select_schedules(
                 &selection,
@@ -1191,7 +1086,7 @@ mod tests {
         for case in fixture["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             assert!(names.insert(name));
-            let query = super::super::laravel_validation::laravel_trim(case["query"].as_str().unwrap());
+            let query = super::super::validation::trimmed(case["query"].as_str().unwrap());
             let parsed = parse_query(query, &[]);
             if let Some(expected) = case.get("predicates") {
                 let actual: Vec<_> = parsed.unwrap().into_iter().map(|predicate| json!({
@@ -1234,11 +1129,6 @@ mod tests {
         assert_eq!(public_cursor(&decoded)["created_at"], "2026-10-21T05:00:00.123456Z");
     }
 
-    #[test]
-    fn query_strings_read_as_php_reads_them() {
-        assert_eq!(query_input(Some("status=a&status=b&x[]=1&x[]=2&y[k]=v")), vec![
-            ("status".into(), json!("b")), ("x".into(), json!(["1", "2"])), ("y".into(), json!({"k":"v"}))]);
-    }
     async fn add_schedule(store: &Store<sqlx::Sqlite>, schedule: &str) {
         sqlx::query("INSERT INTO workflow_schedules(id,schedule_id,namespace,action,spec,created_at,updated_at) VALUES (?,?,?,'{\"workflow_type\":\"echo\",\"task_queue\":\"test\"}','{}','2026-10-21 05:00:00.000000','2026-10-21 05:00:00.000000')")
             .bind(schedule).bind(schedule).bind("default").execute(&store.pool).await.unwrap();

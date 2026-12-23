@@ -7,7 +7,7 @@ use super::{
     store::{Store, now, reject_fields},
     text,
 };
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{self, Rule, Rules};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -131,11 +131,10 @@ const TIMEOUT_TYPES: &[&str] = &[
     "deadline_exceeded",
 ];
 
-/// Published PHP's `ActivityTaskController::fail` rules, in their order.
-const FAILURE_RULES: &[(&str, &[Rule])] = &[
+const FAILURE_RULES: &Rules = &[
     ("activity_attempt_id", &[Rule::Required, Rule::String]),
     ("lease_owner", &[Rule::Required, Rule::String]),
-    ("failure", &[Rule::Required, Rule::Array]),
+    ("failure", &[Rule::Required, Rule::Object]),
     ("failure.message", &[Rule::Required, Rule::String]),
     ("failure.type", &[Rule::Nullable, Rule::String]),
     ("failure.class", &[Rule::Nullable, Rule::String]),
@@ -147,40 +146,12 @@ const FAILURE_RULES: &[(&str, &[Rule])] = &[
     ("failure.timeout_type", &[Rule::Nullable, Rule::String, Rule::In(TIMEOUT_TYPES)]),
     ("failure.cancelled", &[Rule::Nullable, Rule::Boolean]),
     ("failure.malformed_output", &[Rule::Nullable, Rule::Boolean]),
-    ("failure.details", &[Rule::Nullable]),
-    ("failure.diagnostics", &[Rule::Nullable, Rule::Array]),
-    ("failure.runtime_diagnostics", &[Rule::Nullable, Rule::Array]),
+    ("failure.diagnostics", &[Rule::Nullable, Rule::ListOrObject]),
+    ("failure.runtime_diagnostics", &[Rule::Nullable, Rule::ListOrObject]),
 ];
 
-fn no_custom(_: &str, _: Rule) -> Option<&'static str> {
-    None
-}
-
 fn invalid(field: &str, message: impl Into<String>) -> super::RuntimeError {
-    failure_messages(vec![(field.to_owned(), vec![message.into()])]).expect("one message")
-}
-
-/// Validates the trimmed request with PHP's rules. Laravel shows a nested
-/// attribute such as `failure.non_retryable` as `failure.non retryable`.
-fn validate_failure(body: &Value) -> Result<()> {
-    let mut flat = body.clone();
-    if let (Some(flat), Some(failure)) = (flat.as_object_mut(), body["failure"].as_object()) {
-        for (key, value) in failure {
-            flat.insert(format!("failure.{key}"), value.clone());
-        }
-    }
-    let errors = rule_errors(&flat, FAILURE_RULES, no_custom)
-        .into_iter()
-        .map(|(field, messages)| {
-            let shown = field.replace('_', " ");
-            let messages = messages.into_iter().map(|message| message.replace(&field, &shown)).collect();
-            (field, messages)
-        })
-        .collect();
-    match failure_messages(errors) {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    validation::invalid(field, message)
 }
 
 /// `AvroPayloadEnvelopeResolver::resolveCommandPayloadWithCodec` for
@@ -217,27 +188,9 @@ fn resolve_details(details: &Value) -> Result<(Value, Option<&'static str>)> {
     Ok((json!(blob), Some("avro")))
 }
 
-/// A PHP array round trip: an object keyed 0..n, including an empty one,
-/// comes back as a list.
-pub(super) fn php_array(value: Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.into_iter().map(php_array).collect()),
-        Value::Object(fields) => {
-            if (0..fields.len()).all(|index| fields.contains_key(&index.to_string())) {
-                let mut fields = fields;
-                Value::Array((0..fields.len()).map(|index| php_array(fields.remove(&index.to_string()).expect("contiguous key"))).collect())
-            } else {
-                Value::Object(fields.into_iter().map(|(key, value)| (key, php_array(value))).collect())
-            }
-        }
-        other => other,
-    }
-}
-
-/// `FailureFactory::normalizePayload` of PHP's external worker failure: the
-/// reported class and type, null when absent (Server #2114), message and a
-/// JSON integer code, then the optional fields PHP keeps. The stack trace
-/// and the classification flags are validated but not kept.
+/// The failure as it is stored: the reported class and type, null when absent
+/// (Server #2114), the message and code, then the optional fields. The stack
+/// trace and the classification flags are validated but not kept.
 fn normalized_failure(failure: &Value) -> Result<Value> {
     let mut normalized = json!({
         "class": failure["class"].as_str(),
@@ -251,19 +204,9 @@ fn normalized_failure(failure: &Value) -> Result<Value> {
     if let Some(line) = failure["line"].as_i64() {
         normalized["line"] = json!(line);
     }
-    for frames in ["trace", "properties"] {
-        if let Some(value) = failure.get(frames) {
-            let kept: Vec<Value> = match php_array(value.clone()) {
-                Value::Array(items) => items.into_iter().filter(|item| item.is_array() || item.is_object()).collect(),
-                Value::Object(fields) => fields.into_values().filter(|item| item.is_array() || item.is_object()).collect(),
-                _ => Vec::new(),
-            };
-            normalized[frames] = json!(kept);
-        }
-    }
     if let Some(details) = failure.get("details") {
         let (payload, codec) = resolve_details(details)?;
-        normalized["details"] = php_array(payload);
+        normalized["details"] = payload;
         if let Some(codec) = codec {
             normalized["details_payload_codec"] = json!(codec);
         }
@@ -271,9 +214,9 @@ fn normalized_failure(failure: &Value) -> Result<Value> {
     if let Some(flag) = failure["non_retryable"].as_bool() {
         normalized["non_retryable"] = json!(flag);
     }
-    for field in ["diagnostics", "runtime_diagnostics"] {
+    for field in ["trace", "properties", "diagnostics", "runtime_diagnostics"] {
         if let Some(value) = failure.get(field).filter(|value| value.is_array() || value.is_object()) {
-            normalized[field] = php_array(value.clone());
+            normalized[field] = value.clone();
         }
     }
     Ok(normalized)
@@ -344,8 +287,8 @@ pub(super) async fn prepare_failure(
     body: &Value,
     semaphore: Arc<Semaphore>,
 ) -> Result<(Value, String)> {
-    let body = super::laravel_validation::request_fields(body.clone());
-    validate_failure(&body)?;
+    let body = super::validation::request_fields(body.clone());
+    validation::validate(&body, FAILURE_RULES)?;
     let normalized = normalized_failure(&body["failure"])?;
     let stored = normalized.clone();
     let permit = semaphore

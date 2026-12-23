@@ -121,7 +121,7 @@ async fn a_backup_acquires_renews_and_releases_the_hold_and_reclamation_waits_fo
         let (code, body) = change(&router, action, json!({"owner": OWNER})).await;
         assert_eq!((code, &body["reason"]), (StatusCode::CONFLICT, &json!("backup_hold_not_owned")), "{action} {body}");
     }
-    let (code, body) = change(&router, "acquire", json!({"owner": OTHER, "ttl": "60"})).await;
+    let (code, body) = change(&router, "acquire", json!({"owner": OTHER, "ttl": 60})).await;
     assert_eq!((code, &body["owner"]), (StatusCode::OK, &json!(OTHER)), "{body}");
 }
 

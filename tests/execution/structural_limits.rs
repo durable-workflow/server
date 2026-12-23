@@ -64,7 +64,7 @@ async fn signals_over_a_structural_limit_are_rejected_durably_like_php() {
         ("command_status", json!("rejected")),
         ("reason", json!("structural_limit_exceeded")),
         ("rejection_reason", json!("structural_limit_exceeded")),
-        ("validation_errors", json!([])),
+        ("validation_errors", json!({})),
         ("accepted", json!(false)),
     ] {
         assert_eq!(big[field], expected, "{field}: {big}");
@@ -88,7 +88,7 @@ async fn signals_over_a_structural_limit_are_rejected_durably_like_php() {
     let (status, pending) = request(&app, "POST", path, json!({"input":note("c")})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{pending}");
     assert_eq!((pending["reason"].clone(), pending["outcome"].clone()), (json!("structural_limit_exceeded"), Value::Null), "{pending}");
-    assert_eq!(pending["validation_errors"], json!([]), "{pending}");
+    assert_eq!(pending["validation_errors"], json!({}), "{pending}");
     let command = pending["command_id"].as_str().unwrap();
     // A count refusal keeps the signal's arguments.
     let three = note("c")["blob"].as_str().unwrap().to_owned();

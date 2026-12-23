@@ -46,14 +46,10 @@ impl WorkflowPollRequest {
     }
 }
 
-/// The request ID with surrounding space removed, as Laravel's TrimStrings
-/// and the poller's `nonEmptyString` leave it. A blank ID asks for no
+/// The request ID with surrounding space removed. A blank ID asks for no
 /// idempotency.
 pub(super) fn request_id(body: &serde_json::Value) -> Option<String> {
-    match super::laravel_rules::normalize(body.get("poll_request_id")?) {
-        Value::String(id) if !id.is_empty() => Some(id),
-        _ => None,
-    }
+    body["poll_request_id"].as_str().map(super::validation::trimmed).filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
 /// PHP's pending window: the configured poll timeout plus five seconds.
@@ -777,7 +773,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workflow_poll_identity_uses_the_same_laravel_trimming_as_validation() {
+    fn workflow_poll_identity_is_trimmed_as_the_request_is() {
         for padding in ["\u{feff}", "\u{200b}", "\u{200e}"] {
             let supplied = format!(" \t{padding}original-id{padding} \t");
             assert_ne!(supplied.trim(), "original-id", "the former Rust-only trimming splits this identity");

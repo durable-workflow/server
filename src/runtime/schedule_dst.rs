@@ -12,7 +12,7 @@
 //!
 //! Published PHP Server 2.11.8 (Core 2.15.12) does not apply this rule. This
 //! is a recorded difference from the frozen PHP reference.
-use super::{schedule_cron::php_int, schedule_zones::PhpZone};
+use super::{schedule_cron::number, schedule_zones::PhpZone};
 use jiff::{SignedDuration, Timestamp};
 
 /// Core's `cronHourFieldIsWildcard`: whether the hour field selects every
@@ -48,21 +48,22 @@ pub(crate) fn repeated_window_end(at: Timestamp, zone: &str) -> Option<Timestamp
 
 /// Core's `cronFieldMatches`, which classifies the hour field.
 fn field_matches(field: &str, value: i64, min: i64, max: i64) -> bool {
+    let int = |text: &str| number(text).unwrap_or(0);
     if field == "*" {
         return true;
     }
     for part in field.split(',') {
         if let Some((range, step)) = part.split_once('/') {
-            let step = php_int(step);
+            let step = int(step);
             if step < 1 {
                 continue;
             }
             let (start, end) = if range == "*" {
                 (min, max)
             } else if let Some((start, end)) = range.split_once('-') {
-                (php_int(start), php_int(end))
-            } else if !range.is_empty() && range.bytes().all(|byte| byte.is_ascii_digit()) {
-                (php_int(range), max)
+                (int(start), int(end))
+            } else if number(range).is_some() {
+                (int(range), max)
             } else {
                 continue;
             };
@@ -76,12 +77,12 @@ fn field_matches(field: &str, value: i64, min: i64, max: i64) -> bool {
             continue;
         }
         if let Some((start, end)) = part.split_once('-') {
-            if value >= php_int(start) && value <= php_int(end) {
+            if value >= int(start) && value <= int(end) {
                 return true;
             }
             continue;
         }
-        if php_int(part) == value {
+        if int(part) == value {
             return true;
         }
     }
@@ -99,9 +100,7 @@ mod tests {
     #[test]
     fn every_hour_spellings_are_wildcards() {
         for expression in ["* * * * *", "0 * * * *", "*/15 */1 * * *", "0 0/1 * * *", "0 0-23 * * *",
-            "0 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * *", "@hourly", "@HOURLY",
-            // PHP's (int) cast reads a numeric string with an exponent as a number: 2e1 is 20.
-            "30 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,2e1,21,22,23 * * *"] {
+            "0 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * *", "@hourly", "@HOURLY"] {
             assert!(hour_field_is_wildcard(expression), "{expression}");
         }
         for expression in ["30 1 * * *", "0 0-22 * * *", "0 */2 * * *", "@daily", "@midnight", "0 1,13 * * *"] {

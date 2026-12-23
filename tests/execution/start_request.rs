@@ -74,7 +74,7 @@ async fn start_validation_reports_php_messages() {
     assert_eq!(body["errors"], json!({
         "workflow_id":["The workflow id field format is invalid."],
         "workflow_type":["The workflow type field is required."],
-        "memo":["The memo field must be an array."],
+        "memo":["The memo field must be an object."],
         "priority":["The priority field must be an integer in the range 0..9 (lower runs first)."],
         "request_id":["The request_id field is not supported by the v2 workflow start API."]}));
     assert_eq!(body["control_plane"]["operation"], "start");
@@ -148,7 +148,7 @@ async fn repeated_starts_are_recorded_on_the_existing_run() {
     assert_eq!(rejected["rejection_reason"], "instance_already_started");
     assert_eq!(rejected["business_key"], "bk");
     assert_eq!(rejected["memo"], json!({"owner":"ops"}));
-    assert_eq!(rejected["search_attributes"], json!([]));
+    assert_eq!(rejected["search_attributes"], json!({}));
     assert_eq!(history[2]["payload"]["outcome"], "returned_existing_active");
     let (_, described) = request(&app, "GET", "/api/workflows/again", Value::Null).await;
     let commands: Vec<_> = described["commands"].as_array().unwrap().iter().map(|c| (c["sequence"].clone(), c["status"].clone(), c["outcome"].clone())).collect();

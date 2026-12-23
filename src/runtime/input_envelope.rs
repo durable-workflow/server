@@ -2,7 +2,6 @@
 //! the runtime external payload transport, then `AvroPayloadEnvelopeResolver`.
 //! Its refusals are Laravel validation failures on `input.codec` and
 //! `input.blob`.
-use super::laravel_validation::failure_messages;
 use super::{Result, RuntimeError};
 use serde_json::Value;
 
@@ -24,7 +23,7 @@ pub(super) fn codec_refusal(codec: &Value) -> Option<String> {
 }
 
 fn invalid(field: &str, message: String) -> RuntimeError {
-    failure_messages(vec![(field.to_owned(), vec![message])]).expect("one message")
+    super::validation::invalid(field, message)
 }
 
 /// `RuntimeExternalPayloadTransport` refuses a provider-specific reference

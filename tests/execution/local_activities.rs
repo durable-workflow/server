@@ -140,8 +140,8 @@ async fn a_recorded_local_activity_writes_its_attempts_history_and_failure() {
     assert_eq!(offset(&payload(5)["activity_attempt"]["closed_at"]), -1200);
     assert_eq!(offset(&payload(3)["activity_attempt"]["started_at"]), -2700);
     assert_eq!(offset(&payload(4)["heartbeat_at"]), -2200);
-    assert_eq!(payload(4)["progress"], json!([]), "empty details are PHP's empty array");
-    assert_eq!((&payload(5)["message"], &payload(5)["retry_backoff_seconds"]), (&json!("first"), &json!(1)));
+    assert_eq!(payload(4)["progress"], json!({}));
+    assert_eq!((&payload(5)["message"], &payload(5)["retry_backoff_seconds"]), (&json!(" first "), &json!(1)));
     assert_eq!(payload(7)["result"], json!({"codec": "avro", "blob": DONE}));
     assert_eq!(payload(7)["activity"]["retry_policy"], json!({"max_attempts": 2, "backoff_seconds": [1]}));
     assert!(payload(10)["failure_id"].is_string(), "{}", payload(10));

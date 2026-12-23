@@ -29,21 +29,6 @@ fn first_string(values: &[&Value]) -> Value {
         .map_or(Value::Null, |value| json!(value))
 }
 
-fn numeric_int(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| {
-        let value = value
-            .as_str()?
-            .trim_matches(|c: char| c.is_ascii_whitespace());
-        value.parse::<i64>().ok().or_else(|| {
-            value
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .map(|v| v as i64)
-        })
-    })
-}
-
 fn timestamp(value: &Value) -> Value {
     string(value)
         .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
@@ -399,7 +384,7 @@ fn event_attempt(event: &Value) -> Option<(String, String, Value)> {
         &p["task"]["attempt_count"],
     ]
     .into_iter()
-    .find_map(numeric_int)
+    .find_map(|value| value.as_i64())
     {
         result["attempt_number"] = json!(number);
     }
@@ -520,7 +505,7 @@ fn present_attempt(attempt: &Value, execution: Option<&Value>) -> Value {
     let status = string(&attempt["status"]);
     let can_continue = execution.map_or(status == Some("running"), |row| {
         first_string(&[&attempt["id"]]) == first_string(&[&row["current_attempt_id"]])
-            && numeric_int(&attempt["attempt_number"]) == numeric_int(&row["attempt_count"])
+            && attempt["attempt_number"].as_i64() == row["attempt_count"].as_i64()
             && row["status"] == "running"
             && status == Some("running")
     });
@@ -788,100 +773,9 @@ pub(super) fn project(events: &[Value], executions: &[Value]) -> Value {
     json!(activities)
 }
 
-fn trimmed(value: &Value, max: usize) -> Option<String> {
-    let value = value
-        .as_str()?
-        .trim_matches([' ', '\t', '\r', '\n', '\0', '\u{b}']);
-    (!value.is_empty() && value.chars().count() <= max).then(|| value.to_owned())
-}
-
-fn number(value: &Value) -> Option<Value> {
-    if let Some(value) = value.as_i64() {
-        return (value >= 0).then(|| json!(value));
-    }
-    if let Some(value) = value.as_u64() {
-        return Some(json!(value));
-    }
-    let parsed = if let Some(text) = value.as_str() {
-        let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
-        if !text.contains('.')
-            && let Ok(number) = text.parse::<i64>()
-        {
-            return (number >= 0).then(|| json!(number));
-        }
-        text.parse::<f64>().ok()?
-    } else {
-        value.as_f64()?
-    };
-    if !parsed.is_finite() || parsed < 0.0 {
-        return None;
-    }
-    Some(if parsed.fract() == 0.0 {
-        json!(parsed as i64)
-    } else {
-        json!(parsed)
-    })
-}
-
+/// The heartbeat progress as the worker sent it, or null without any.
 fn progress(value: &Value) -> Value {
-    if !array(value) {
-        return Value::Null;
-    }
-    let mut result = json!({});
-    if let Some(value) = trimmed(&value["message"], 280) {
-        result["message"] = json!(value);
-    }
-    for field in ["current", "total"] {
-        if let Some(number) = number(&value[field]) {
-            result[field] = number;
-        }
-    }
-    if (result.get("current").is_some() || result.get("total").is_some())
-        && let Some(unit) = trimmed(&value["unit"], 64)
-    {
-        result["unit"] = json!(unit);
-    }
-    let mut details = json!({});
-    if let Some(entries) = value["details"].as_object() {
-        for (key, value) in entries {
-            if key.is_empty()
-                || key.len() > 64
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-                || key
-                    .parse::<i64>()
-                    .ok()
-                    .is_some_and(|v| v.to_string() == *key)
-            {
-                continue;
-            }
-            let value = if value.is_string() {
-                trimmed(value, 191).map(|s| json!(s))
-            } else if value.is_null() || value.is_boolean() || value.as_i64().is_some() {
-                Some(value.clone())
-            } else if let Some(v) = value.as_f64().filter(|v| v.is_finite()) {
-                Some(if v.fract() == 0.0 {
-                    json!(v as i64)
-                } else {
-                    json!(v)
-                })
-            } else {
-                None
-            };
-            if let Some(value) = value {
-                details[key] = value;
-            }
-        }
-    }
-    if !details.as_object().unwrap().is_empty() {
-        result["details"] = details;
-    }
-    if result.as_object().unwrap().is_empty() {
-        Value::Null
-    } else {
-        result
-    }
+    if value.as_object().is_some_and(|fields| !fields.is_empty()) { value.clone() } else { Value::Null }
 }
 
 #[cfg(test)]

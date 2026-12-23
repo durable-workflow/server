@@ -75,7 +75,7 @@ async fn registered_start_search_attributes_are_typed_stored_and_recorded() {
     assert_eq!(listed["typed"], &json!({"Amount":12.5,"Count":3,"CustomerTier":"gold","Flag":true,
         "Note":"café note λ","Tags":["a","b"],"When":"2026-10-28T10:00:00.000000Z"}));
     assert_eq!(listed["nulls"], &json!({"Count":5}));
-    assert_eq!(listed["empty"], &json!([]));
+    assert_eq!(listed["empty"], &json!({}));
 
     runtime.close().await;
     database.remove().await;
@@ -94,7 +94,7 @@ async fn invalid_start_search_attributes_are_refused_before_anything_is_written(
         // key-order gap); these keys are in that order already.
         ("numeric-string", json!({"Amount":"1.5","Count":"7"}), json!(["Search attribute [Amount] is registered as float and must be a number.",
             "Search attribute [Count] is registered as int and must be an integer."])),
-        ("list", json!(["gold"]), json!(["Search attribute keys must be non-empty strings."])),
+        ("list", json!(["gold"]), json!(["The search attributes field must be an object."])),
     ] {
         let (status, body) = start_with(&app, id, attributes).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");

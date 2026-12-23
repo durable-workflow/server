@@ -165,11 +165,6 @@ fn repair_blocked(code: Option<&str>) -> Value {
     json!({"code": code, "label": label, "description": description, "tone": tone, "badge_visible": visible})
 }
 
-/// PHP's `$flowsPastHour / 60`: an integer when it divides evenly.
-fn per_minute(flows: i64) -> Value {
-    if flows % 60 == 0 { json!(flows / 60) } else { json!(flows as f64 / 60.0) }
-}
-
 /// Carbon's `toIso8601String()`.
 fn iso8601(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
@@ -393,7 +388,7 @@ where
         let flows_past_hour = self.typed_tally(&FLOWS_PAST_HOUR, &[hour, hour], filter).await?;
         let mut dashboard = json!({
             "flows": self.typed_tally(&FLOWS, &[], filter).await?,
-            "flows_per_minute": per_minute(flows_past_hour),
+            "flows_per_minute": flows_past_hour as f64 / 60.0,
             "flows_past_hour": flows_past_hour,
             "exceptions_past_hour": self.typed_tally(&EXCEPTIONS, &[hour], filter).await?,
             "failed_flows_past_week": self.typed_tally(&FAILED_WEEK, &[now - Duration::days(7)], filter).await?,

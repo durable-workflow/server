@@ -1686,11 +1686,10 @@ fn open_reason(reason: &str) -> bool {
     )
 }
 
-
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 
 /// Published PHP's validation rules for opening a scope, in their order.
-const OPEN_RULES: &laravel_rules::Rules = &[
+const OPEN_RULES: &validation::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("sequence", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
@@ -1699,7 +1698,7 @@ const OPEN_RULES: &laravel_rules::Rules = &[
 ];
 
 /// Published PHP's validation rules for preparing or delivering a scope.
-const DELIVERY_RULES: &laravel_rules::Rules = &[
+const DELIVERY_RULES: &validation::Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("workflow_task_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
     ("scope_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
@@ -1711,26 +1710,6 @@ const DELIVERY_RULES: &laravel_rules::Rules = &[
     ("operation_sequence", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("operation_sequence_span", &[Rule::Sometimes, Rule::Required, Rule::Integer, Rule::Min(1)]),
 ];
-
-/// A validated integer field, as PHP's `(int)` casts it.
-fn integer(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => number.as_i64().or_else(|| number.as_f64().map(|float| float as i64)),
-        Value::String(text) => text.trim().parse().ok(),
-        Value::Bool(flag) => Some(i64::from(*flag)),
-        _ => None,
-    }
-}
-
-/// A validated boolean field, as PHP's `(bool)` casts it.
-fn boolean(value: &Value) -> Option<bool> {
-    match value {
-        Value::Bool(flag) => Some(*flag),
-        Value::Number(number) => Some(number.as_i64() != Some(0)),
-        Value::String(text) => Some(text != "0"),
-        _ => None,
-    }
-}
 
 /// The delivery response's preparation frame (`PortableCancellationScopeDelivery::frame`).
 fn frame(response: &mut Value, run_id: &str, payload: &Value, preparation_id: &str) {
@@ -1874,15 +1853,15 @@ store_methods! {
     /// POST …/cancellation-scopes/open.
     pub(crate) async fn open_cancellation_scope(&self, task_id: &str, body: Value) -> Result<(StatusCode, Value)> {
         let short = |status: StatusCode, reason: &str| Ok((status, enveloped(json!({"opened": false, "reason": reason}))));
-        let body = laravel_rules::normalize(&body);
-        if let Err(RuntimeError::Protocol { status, response }) = laravel_rules::validate(&body, OPEN_RULES) {
+        let body = validation::request_fields(body.clone());
+        if let Err(RuntimeError::Protocol { status, response }) = validation::validate(&body, OPEN_RULES) {
             return Ok((status, enveloped(response)));
         }
         let owner = body["lease_owner"].as_str().unwrap_or_default().to_owned();
-        let attempt = integer(&body["workflow_task_attempt"]).unwrap_or_default();
-        let sequence = integer(&body["sequence"]).unwrap_or_default();
+        let attempt = body["workflow_task_attempt"].as_i64().unwrap_or_default();
+        let sequence = body["sequence"].as_i64().unwrap_or_default();
         let parent = body["parent_scope_id"].as_str().unwrap_or(ROOT).to_owned();
-        let shield = boolean(&body["shield_parent"]).unwrap_or(false);
+        let shield = body["shield_parent"].as_bool().unwrap_or(false);
         let mut tx = self.begin().await?;
         let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt).await? {
             Ok((_, run)) => run,
@@ -1992,20 +1971,20 @@ store_methods! {
 
     async fn scope_delivery(&self, task_id: &str, body: Value, preparing: bool) -> Result<(StatusCode, Value)> {
         let refused = |status: StatusCode, reason: &str| Ok((status, enveloped(delivery_refusal(task_id, reason))));
-        let body = laravel_rules::normalize(&body);
-        if let Err(RuntimeError::Protocol { status, response }) = laravel_rules::validate(&body, DELIVERY_RULES) {
+        let body = validation::request_fields(body.clone());
+        if let Err(RuntimeError::Protocol { status, response }) = validation::validate(&body, DELIVERY_RULES) {
             return Ok((status, enveloped(response)));
         }
         let owner = body["lease_owner"].as_str().unwrap_or_default().to_owned();
-        let attempt = integer(&body["workflow_task_attempt"]).unwrap_or_default();
+        let attempt = body["workflow_task_attempt"].as_i64().unwrap_or_default();
         let scope_id = body["scope_id"].as_str().unwrap_or_default().to_owned();
         let request_id = body["request_id"].as_str().unwrap_or_default().to_owned();
         let boundary = Boundary {
-            sequence: integer(&body["sequence"]).unwrap_or_default(),
+            sequence: body["sequence"].as_i64().unwrap_or_default(),
             kind: body["call_kind"].as_str().unwrap_or_default().to_owned(),
-            span: integer(&body["sequence_span"]).unwrap_or(1),
-            operation_sequence: integer(&body["operation_sequence"]),
-            operation_span: integer(&body["operation_sequence_span"]).unwrap_or(1),
+            span: body["sequence_span"].as_i64().unwrap_or(1),
+            operation_sequence: body["operation_sequence"].as_i64(),
+            operation_span: body["operation_sequence_span"].as_i64().unwrap_or(1),
             renew_hosting: true,
         };
         let mut tx = self.begin().await?;

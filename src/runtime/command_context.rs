@@ -7,7 +7,7 @@
 //! and forwarded headers never supply it. Native never trusts forwarded
 //! attribution headers, PHP's default.
 use super::{
-    RuntimeError, http::AuthenticatedPrincipal, laravel_rules::normalize, refuse,
+    RuntimeError, http::AuthenticatedPrincipal, refuse,
     runtime_credentials::Principal, store::id,
 };
 use axum::{
@@ -86,7 +86,7 @@ impl CommandRequest {
 
     /// `WorkflowCommandContextFactory::make` for `command` on `workflow_id`.
     /// `payload` is the request body as the client sent it; `metadata` is
-    /// the operation's own fields, or `[]` when it has none.
+    /// the operation's own fields.
     pub(crate) fn context(&self, payload: &Value, workflow_id: &str, command: &str, metadata: Value) -> Value {
         self.routed_context(payload, workflow_id, command, metadata, None)
     }
@@ -130,8 +130,6 @@ impl CommandRequest {
 
     /// `WorkflowCommandContextFactory::requestMetadata`.
     fn request_metadata(&self, payload: &Value, route_name: Option<&str>) -> Value {
-        // Laravel fingerprints its normalized input with keys sorted (`ksort`).
-        let payload = php_arrays(&super::json_order::sorted_keys(&normalize(payload)));
         let mut headers = Map::new();
         if let Some(value) = &self.request_id {
             headers.insert("x_request_id".into(), json!(value));
@@ -139,21 +137,12 @@ impl CommandRequest {
         if let Some(value) = &self.correlation_id {
             headers.insert("x_correlation_id".into(), json!(value));
         }
-        let headers = if headers.is_empty() { json!([]) } else { Value::Object(headers) };
-        // PHP hashes the headers in the order it lists them.
-        let fingerprint_headers = if headers.is_array() {
-            FingerprintHeaders::Empty([])
-        } else {
-            FingerprintHeaders::Present {
-                x_request_id: self.request_id.as_deref(),
-                x_correlation_id: self.correlation_id.as_deref(),
-            }
-        };
+        // The fingerprint does not depend on the order of the payload's keys.
         let encoded = serde_json::to_vec(&Fingerprint {
             method: &self.method,
             path: &self.path,
-            payload: &payload,
-            headers: fingerprint_headers,
+            payload: super::json_order::sorted_keys(payload),
+            headers: &headers,
         })
         .expect("JSON request fingerprint");
         let fingerprint = Sha256::digest(encoded)
@@ -184,43 +173,20 @@ impl CommandRequest {
                 request[field] = json!(value);
             }
         }
-        if headers.is_object() {
-            request["headers"] = headers;
+        if !headers.is_empty() {
+            request["headers"] = Value::Object(headers);
         }
         request
     }
 }
 
-/// PHP's fingerprint document, in its key order.
+/// What a request's fingerprint covers.
 #[derive(Serialize)]
 struct Fingerprint<'a> {
     method: &'a str,
     path: &'a str,
-    payload: &'a Value,
-    headers: FingerprintHeaders<'a>,
-}
-
-/// The recorded headers: PHP's empty array, or its keys in PHP's order.
-#[derive(Serialize)]
-#[serde(untagged)]
-enum FingerprintHeaders<'a> {
-    Empty([&'a str; 0]),
-    Present {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        x_request_id: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        x_correlation_id: Option<&'a str>,
-    },
-}
-
-/// PHP encodes an empty array as `[]` whether it began as an object or not.
-fn php_arrays(value: &Value) -> Value {
-    match value {
-        Value::Object(map) if map.is_empty() => json!([]),
-        Value::Object(map) => Value::Object(map.iter().map(|(key, value)| (key.clone(), php_arrays(value))).collect()),
-        Value::Array(values) => Value::Array(values.iter().map(php_arrays).collect()),
-        other => other.clone(),
-    }
+    payload: Value,
+    headers: &'a Map<String, Value>,
 }
 
 /// `WorkflowCommandContextFactory::principalAuthStatus`.
@@ -523,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn fingerprints_hash_php_s_document() {
+    fn fingerprints_cover_the_request() {
         let request = CommandRequest {
             method: "POST".into(),
             path: "/api/workflows".into(),
@@ -534,7 +500,6 @@ mod tests {
             namespace: "default".into(),
             principal: principal("token", "legacy-token", &["admin"], json!({})),
         };
-        // Published PHP 2.5.14 recorded this fingerprint for the same request.
         let payload = json!({"workflow_id":"ctxd-1","workflow_type":"CtxProbe","task_queue":"ctx-q","input":[1],
             "principal":"mallory","principal_id":"mallory","principal_type":"attacker","actor":"mallory","user":"mallory"});
         assert_eq!(request.request_metadata(&payload, None)["fingerprint"],

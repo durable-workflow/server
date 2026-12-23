@@ -1,6 +1,6 @@
 //! `POST /api/schedules/{id}/backfill` as published PHP's
 //! `ScheduleController::backfill` and `ScheduleManager::backfill` run it.
-use super::laravel_rules::{Rule, Rules, normalize, validate};
+use super::validation::{Rule, Rules, instant, request_fields, validate};
 use super::{
     Result, RuntimeError,
     backend::Backend,
@@ -8,7 +8,7 @@ use super::{
     store::Store,
 };
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
@@ -24,93 +24,6 @@ const RULES: &Rules = &[
         &[Rule::Nullable, Rule::String, Rule::In(schedules::OVERLAP_POLICIES)],
     ),
 ];
-
-/// The instant PHP's `new DateTimeImmutable($text)` reads, under the
-/// server's UTC default, for an ISO-8601 date or date-time that Laravel's
-/// `date` rule accepts:
-///
-/// `YYYY-MM-DD`, optionally followed by `T`, `t` or a space and
-/// `HH:MM[:SS[.fraction]]`, optionally followed by an optional space and
-/// `Z`, `z` or `±HH[[:]MM]`. As in PHP, hour 24 and second 60 carry into the
-/// next day or minute, a fraction keeps six digits, and the calendar date
-/// must exist. PHP's other spellings (relative words, other orders, zone
-/// names, timestamps) are refused.
-pub(crate) fn php_date(text: &str) -> Option<DateTime<Utc>> {
-    let bytes = text.as_bytes();
-    let number = |from: usize, width: usize| -> Option<i64> {
-        let digits = bytes.get(from..from + width)?;
-        digits
-            .iter()
-            .all(u8::is_ascii_digit)
-            .then(|| digits.iter().fold(0, |value, digit| value * 10 + i64::from(digit - b'0')))
-    };
-    let year = number(0, 4)?;
-    let (month, day) = (number(5, 2)?, number(8, 2)?);
-    if bytes[4] != b'-' || bytes[7] != b'-' || year == 0 {
-        return None;
-    }
-    let date = NaiveDate::from_ymd_opt(year as i32, month as u32, day as u32)?;
-    let midnight = date.and_hms_opt(0, 0, 0)?.and_utc();
-    if bytes.len() == 10 {
-        return Some(midnight);
-    }
-    if !matches!(bytes[10], b'T' | b't' | b' ') || bytes.get(13) != Some(&b':') {
-        return None;
-    }
-    let (hour, minute) = (number(11, 2)?, number(14, 2)?);
-    if hour > 24 || minute > 59 {
-        return None;
-    }
-    let mut at = 16;
-    let mut second = 0;
-    let mut micros = 0;
-    if bytes.get(at) == Some(&b':') {
-        second = number(at + 1, 2)?;
-        if second > 60 {
-            return None;
-        }
-        at += 3;
-        if bytes.get(at) == Some(&b'.') {
-            let digits = bytes[at + 1..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_digit())
-                .count();
-            if !(1..=9).contains(&digits) {
-                return None;
-            }
-            micros = bytes[at + 1..at + 1 + digits.min(6)]
-                .iter()
-                .fold(0, |value, digit| value * 10 + i64::from(digit - b'0'))
-                * 10_i64.pow(6 - digits.min(6) as u32);
-            at += 1 + digits;
-        }
-    }
-    if bytes.get(at) == Some(&b' ') && at + 1 < bytes.len() {
-        at += 1;
-    }
-    let offset = match bytes.get(at) {
-        None => 0,
-        Some(b'Z' | b'z') if at + 1 == bytes.len() => 0,
-        Some(sign @ (b'+' | b'-')) => {
-            let hours = number(at + 1, 2)?;
-            let rest = &bytes[at + 3..];
-            let minutes = match rest {
-                [] => 0,
-                [b':', ..] if rest.len() == 3 => number(at + 4, 2)?,
-                _ if rest.len() == 2 => number(at + 3, 2)?,
-                _ => return None,
-            };
-            if hours > 23 || minutes > 59 {
-                return None;
-            }
-            let seconds = hours * 3600 + minutes * 60;
-            if *sign == b'-' { -seconds } else { seconds }
-        }
-        _ => return None,
-    };
-    let seconds = hour * 3600 + minute * 60 + second - offset;
-    Some(midnight + Duration::seconds(seconds) + Duration::microseconds(micros))
-}
 
 /// PHP's `format('Y-m-d\TH:i:sP')` of an occurrence at `offset` seconds.
 fn fire_time(at: DateTime<Utc>, offset: i64) -> String {
@@ -152,9 +65,9 @@ pub(crate) struct Range {
 }
 
 pub(crate) fn range(body: &Value) -> Result<Range> {
-    let body = normalize(body);
+    let body = request_fields(body.clone());
     validate(&body, RULES)?;
-    let read = |field: &str| php_date(body[field].as_str().unwrap_or_default()).expect("validated date");
+    let read = |field: &str| instant(body[field].as_str().unwrap_or_default()).expect("validated date");
     let (from, to) = (read("start_time"), read("end_time"));
     if to <= from {
         return Err(RuntimeError::Protocol {
@@ -264,7 +177,7 @@ mod tests {
         let mut checked = 0;
         for line in corpus.lines() {
             let case: Case = serde_json::from_str(line).unwrap();
-            let native = php_date(&case.value);
+            let native = instant(&case.value);
             match (&native, case.valid) {
                 (Some(native), true) => assert_eq!(Some(micros(*native)), case.at, "{}", case.value),
                 (Some(_), false) => panic!("{} is not a date PHP accepts", case.value),
@@ -287,8 +200,8 @@ mod tests {
     #[test]
     fn occurrences_carry_the_zone_offset_php_formats() {
         let spec = json!({"cron_expressions":["0 3 * * *"],"intervals":[{"every":"PT12H"}],"timezone":"Europe/Budapest"});
-        let from = php_date("2026-03-28T00:00:00Z").unwrap();
-        let to = php_date("2026-03-30T00:00:00Z").unwrap();
+        let from = instant("2026-03-28T00:00:00Z").unwrap();
+        let to = instant("2026-03-30T00:00:00Z").unwrap();
         let texts: Vec<String> = occurrences(&spec, from, to).unwrap().into_iter().map(|(_, text)| text).collect();
         assert_eq!(texts, [
             "2026-03-28T00:00:00+00:00",

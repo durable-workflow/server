@@ -26,10 +26,9 @@ async fn worker_sessions_lease_renew_expire_and_close_like_php() {
     worker(&app, "holder", json!(["gpu"]), Some(2)).await;
     worker(&app, "other", json!([]), None).await;
 
-    // Create: the ID trimmed, requirements de-duplicated, a string lease read.
-    let (status, created) = published_schemas::refusing("a string lease, read as an integer like PHP",
-        create(&app, json!({"worker_id":"holder","session_id":" s1 ","requirements":["gpu"," gpu "],
-        "lease_seconds":"60","connection":"c1"}))).await;
+    // Create: the ID trimmed, requirements de-duplicated.
+    let (status, created) = create(&app, json!({"worker_id":"holder","session_id":" s1 ","requirements":["gpu"," gpu "],
+        "lease_seconds":60,"connection":"c1"})).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let session = &created["session"];
     assert_eq!((created["outcome"].clone(), created["status"].clone()), (json!("created"), json!(201)));

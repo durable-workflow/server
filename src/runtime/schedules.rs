@@ -1,6 +1,5 @@
-//! Schedule definitions as published PHP Server accepts and stores them
-//! (`ScheduleController::store`/`update` and `ScheduleManager`).
-use super::laravel_rules::{Rule, Rules, normalize, validate, validated};
+//! Schedule definitions: what a request may hold and what is stored.
+use super::validation::{Rule, Rules, request_fields, validate, validated};
 use super::{Result, RuntimeError, refuse, schedule_cron::Cron, schedule_spec};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -15,57 +14,55 @@ pub(crate) const OVERLAP_POLICIES: &[&str] = &[
     "allow_all",
 ];
 
-/// `ScheduleController::storeRules`, in order.
 const STORE_RULES: &Rules = &[
     ("schedule_id", &[Rule::Nullable, Rule::String, Rule::Max(128)]),
-    ("spec", &[Rule::Required, Rule::Array]),
-    ("spec.cron_expressions", &[Rule::Nullable, Rule::Array]),
+    ("spec", &[Rule::Required, Rule::Object]),
+    ("spec.cron_expressions", &[Rule::Nullable, Rule::List]),
     ("spec.cron_expressions.*", &[Rule::String]),
-    ("spec.intervals", &[Rule::Nullable, Rule::Array]),
+    ("spec.intervals", &[Rule::Nullable, Rule::List]),
     (
         "spec.intervals.*.every",
         &[Rule::RequiredWith("spec.intervals"), Rule::String, Rule::Max(64)],
     ),
     ("spec.intervals.*.offset", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
     ("spec.timezone", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
-    ("action", &[Rule::Required, Rule::Array]),
+    ("action", &[Rule::Required, Rule::Object]),
     ("action.workflow_type", &[Rule::Required, Rule::String]),
     ("action.task_queue", &[Rule::Nullable, Rule::String]),
-    ("action.input", &[Rule::Nullable, Rule::Array]),
+    ("action.input", &[Rule::Nullable, Rule::ListOrObject]),
     ("action.execution_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("action.run_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("overlap_policy", &[Rule::Nullable, Rule::String, Rule::In(OVERLAP_POLICIES)]),
     ("jitter_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(3600)]),
     ("max_runs", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("memo", &[Rule::Nullable, Rule::Array]),
-    ("search_attributes", &[Rule::Nullable, Rule::Array]),
+    ("memo", &[Rule::Nullable, Rule::Object]),
+    ("search_attributes", &[Rule::Nullable, Rule::Object]),
     ("paused", &[Rule::Nullable, Rule::Boolean]),
     ("note", &[Rule::Nullable, Rule::String, Rule::Max(1000)]),
 ];
 
-/// `ScheduleController::updateRules`, in order.
 const UPDATE_RULES: &Rules = &[
-    ("spec", &[Rule::Nullable, Rule::Array]),
-    ("spec.cron_expressions", &[Rule::Nullable, Rule::Array]),
+    ("spec", &[Rule::Nullable, Rule::Object]),
+    ("spec.cron_expressions", &[Rule::Nullable, Rule::List]),
     ("spec.cron_expressions.*", &[Rule::String]),
-    ("spec.intervals", &[Rule::Nullable, Rule::Array]),
+    ("spec.intervals", &[Rule::Nullable, Rule::List]),
     (
         "spec.intervals.*.every",
         &[Rule::RequiredWith("spec.intervals"), Rule::String, Rule::Max(64)],
     ),
     ("spec.intervals.*.offset", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
     ("spec.timezone", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
-    ("action", &[Rule::Nullable, Rule::Array]),
+    ("action", &[Rule::Nullable, Rule::Object]),
     ("action.workflow_type", &[Rule::Nullable, Rule::String]),
     ("action.task_queue", &[Rule::Nullable, Rule::String]),
-    ("action.input", &[Rule::Nullable, Rule::Array]),
+    ("action.input", &[Rule::Nullable, Rule::ListOrObject]),
     ("action.execution_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("action.run_timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
     ("overlap_policy", &[Rule::Nullable, Rule::String, Rule::In(OVERLAP_POLICIES)]),
     ("jitter_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(3600)]),
     ("max_runs", &[Rule::Nullable, Rule::Integer, Rule::Min(1)]),
-    ("memo", &[Rule::Nullable, Rule::Array]),
-    ("search_attributes", &[Rule::Nullable, Rule::Array]),
+    ("memo", &[Rule::Nullable, Rule::Object]),
+    ("search_attributes", &[Rule::Nullable, Rule::Object]),
     ("note", &[Rule::Nullable, Rule::String, Rule::Max(1000)]),
 ];
 
@@ -89,7 +86,7 @@ pub(crate) struct Changes {
 /// Validates an update body as PHP's `update` does, after the schedule is
 /// found.
 pub(crate) fn changes(body: &Value) -> Result<Changes> {
-    let body = normalize(body);
+    let body = request_fields(body.clone());
     validate(&body, UPDATE_RULES)?;
     let validated = validated(&body, UPDATE_RULES);
     memo_size(&validated["memo"])?;
@@ -104,7 +101,7 @@ pub(crate) fn changes(body: &Value) -> Result<Changes> {
         spec: Some(validated["spec"].clone()).filter(|spec| !spec.is_null()),
         action,
         overlap_policy: validated["overlap_policy"].as_str().map(str::to_owned),
-        jitter_seconds: integer(&validated["jitter_seconds"]),
+        jitter_seconds: validated["jitter_seconds"].as_i64(),
         note: validated["note"].as_str().map(str::to_owned),
         memo: fields
             .contains_key("memo")
@@ -112,7 +109,7 @@ pub(crate) fn changes(body: &Value) -> Result<Changes> {
         search_attributes: fields
             .contains_key("search_attributes")
             .then(|| Some(validated["search_attributes"].clone()).filter(|attributes| !empty(attributes))),
-        max_runs: integer(&validated["max_runs"]),
+        max_runs: validated["max_runs"].as_i64(),
     })
 }
 
@@ -131,48 +128,12 @@ pub(crate) struct Definition {
     pub(crate) paused: bool,
 }
 
-/// An integer as Laravel's `integer` rule accepted it.
-fn integer(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_f64().map(|float| float as i64))
-        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-}
-
 fn empty(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Array(items) => items.is_empty(),
         Value::Object(fields) => fields.is_empty(),
         _ => false,
-    }
-}
-
-/// The byte length of PHP's default `json_encode`, which escapes `/` and
-/// every non-ASCII character.
-pub(crate) fn php_json_len(value: &Value) -> usize {
-    match value {
-        Value::String(text) => {
-            2 + text
-                .chars()
-                .map(|character| match character {
-                    '"' | '\\' | '/' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
-                    character if (character as u32) < 0x20 => 6,
-                    character if character.is_ascii() => 1,
-                    character => 6 * character.len_utf16(),
-                })
-                .sum::<usize>()
-        }
-        Value::Array(items) if items.is_empty() => 2,
-        Value::Array(items) => 1 + items.iter().map(|item| php_json_len(item) + 1).sum::<usize>(),
-        Value::Object(fields) if fields.is_empty() => 2,
-        Value::Object(fields) => {
-            1 + fields
-                .iter()
-                .map(|(key, value)| php_json_len(&json!(key)) + 1 + php_json_len(value) + 1)
-                .sum::<usize>()
-        }
-        other => other.to_string().len(),
     }
 }
 
@@ -187,7 +148,7 @@ fn memo_size(memo: &Value) -> Result<()> {
         return Ok(());
     }
     let limit = max_memo_bytes();
-    if php_json_len(memo) as i64 > limit {
+    if super::history_meter::json_len(memo) as i64 > limit {
         return Err(RuntimeError::Protocol {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             response: json!({"message":format!("The memo exceeds the maximum allowed size of {limit} bytes."),
@@ -197,33 +158,23 @@ fn memo_size(memo: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `ScheduleManager::assertValidSpec`, with PHP's messages.
+/// What is wrong with a spec, if anything.
 pub(crate) fn spec_problem(spec: &Value) -> Option<String> {
     let cron = spec.get("cron_expressions").unwrap_or(&Value::Null);
     let intervals = spec.get("intervals").unwrap_or(&Value::Null);
-    let list = |value: &Value| value.is_null() || value.is_array() || value.is_object();
+    let list = |value: &Value| value.is_null() || value.is_array();
     if !list(cron) || !list(intervals) {
-        return Some("Schedule spec cron_expressions/intervals must be arrays.".into());
+        return Some("Schedule spec cron_expressions/intervals must be lists.".into());
     }
     if empty(cron) && empty(intervals) {
         return Some(
             "Schedule spec must include at least one cron_expression or interval.".into(),
         );
     }
-    let expressions: Vec<&Value> = match cron {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(fields) => fields.values().collect(),
-        _ => Vec::new(),
-    };
-    for expression in expressions {
+    for expression in cron.as_array().into_iter().flatten() {
         if !expression.as_str().is_some_and(Cron::is_valid) {
-            let text = match expression {
-                Value::String(text) => text.clone(),
-                Value::Number(number) => number.to_string(),
-                Value::Bool(true) => "1".into(),
-                _ => String::new(),
-            };
-            return Some(format!("Invalid cron expression: [{text}]."));
+            let shown = expression.as_str().map_or_else(|| expression.to_string(), str::to_owned);
+            return Some(format!("Invalid cron expression: [{shown}]."));
         }
     }
     None
@@ -243,7 +194,7 @@ pub(crate) fn invalid_spec(message: String, schedule_id: &str) -> RuntimeError {
 
 /// Validates a creation body as PHP's `store` does, before any lookup.
 pub(crate) fn definition(body: &Value) -> Result<Definition> {
-    let body = normalize(body);
+    let body = request_fields(body.clone());
     validate(&body, STORE_RULES)?;
     let validated = validated(&body, STORE_RULES);
     memo_size(&validated["memo"])?;
@@ -265,12 +216,10 @@ pub(crate) fn definition(body: &Value) -> Result<Definition> {
             .to_owned(),
         memo: Some(validated["memo"].clone()).filter(|memo| !empty(memo)),
         search_attributes: Some(validated["search_attributes"].clone()).filter(|attributes| !empty(attributes)),
-        jitter_seconds: integer(&validated["jitter_seconds"]).unwrap_or(0),
-        max_runs: integer(&validated["max_runs"]),
+        jitter_seconds: validated["jitter_seconds"].as_i64().unwrap_or(0),
+        max_runs: validated["max_runs"].as_i64(),
         note: validated["note"].as_str().map(str::to_owned),
-        paused: validated["paused"].as_bool().unwrap_or(false)
-            || validated["paused"].as_i64() == Some(1)
-            || validated["paused"].as_str() == Some("1"),
+        paused: validated["paused"] == true,
     })
 }
 
@@ -329,10 +278,10 @@ mod tests {
     }
 
     #[test]
-    fn creation_follows_php_validation_and_normalization() {
+    fn creation_is_validated_and_normalized() {
         let created = definition(&json!({"schedule_id":" nightly ","spec":{"cron_expressions":["0 3 * * *"],"timezone":"Europe/Budapest"},
             "action":{"workflow_type":"echo","execution_timeout_seconds":90,"run_timeout_seconds":30},
-            "overlap_policy":"buffer_one","jitter_seconds":"5","max_runs":3,"memo":{},"paused":"1","note":"  "}))
+            "overlap_policy":"buffer_one","jitter_seconds":5,"max_runs":3,"memo":{},"paused":true,"note":"  "}))
         .unwrap();
         assert_eq!(created.schedule_id.as_deref(), Some("nightly"));
         assert_eq!(
@@ -354,35 +303,29 @@ mod tests {
         assert_eq!(tagged.search_attributes, Some(json!({"team":"ops"})));
         assert_eq!(
             refusal(json!({"spec":{"intervals":[{"every":"PT1H"}]},"action":{"workflow_type":"echo"},"search_attributes":"ops"}))["errors"],
-            json!({"search_attributes":["The search attributes field must be an array."]})
+            json!({"search_attributes":["The search attributes field must be an object."]})
         );
         let cleared = changes(&json!({"search_attributes":[]})).unwrap();
         assert_eq!(cleared.search_attributes, Some(None));
         assert_eq!(changes(&json!({})).unwrap().search_attributes, None);
-        let large = json!({"spec":{"intervals":[{"every":"PT1H"}]},"action":{"workflow_type":"echo"},"memo":{"text":"é".repeat(50000)}});
+        let large = json!({"spec":{"intervals":[{"every":"PT1H"}]},"action":{"workflow_type":"echo"},"memo":{"text":"é".repeat(150_000)}});
         assert_eq!(refusal(large)["reason"], "memo_too_large");
     }
 
     #[test]
-    fn spec_problems_use_php_messages() {
+    fn spec_problems_say_what_is_wrong() {
         assert_eq!(
             spec_problem(&json!({})).as_deref(),
             Some("Schedule spec must include at least one cron_expression or interval.")
         );
         assert_eq!(
             spec_problem(&json!({"cron_expressions":"0 3 * * *"})).as_deref(),
-            Some("Schedule spec cron_expressions/intervals must be arrays.")
+            Some("Schedule spec cron_expressions/intervals must be lists.")
         );
         assert_eq!(
             spec_problem(&json!({"cron_expressions":["0 3 * *"]})).as_deref(),
             Some("Invalid cron expression: [0 3 * *].")
         );
         assert_eq!(spec_problem(&json!({"intervals":[{"every":"PT1H"}]})), None);
-    }
-
-    #[test]
-    fn php_json_length_counts_escapes() {
-        assert_eq!(php_json_len(&json!({"a":"\u{e9}/"})), 16); // {"a":"\\u00e9\\/"}
-        assert_eq!(php_json_len(&json!([1, "x", {}, []])), r#"[1,"x",[],[]]"#.len());
     }
 }

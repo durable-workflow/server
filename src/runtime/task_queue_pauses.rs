@@ -22,7 +22,7 @@
 //! A pause is distinct from a worker build drain, which refuses one build's
 //! workers, and from a worker's own concurrency settings. Native has no
 //! server-side concurrency caps; no cap value means "paused".
-use super::laravel_rules::{self, Rule};
+use super::validation::{self, Rule};
 use super::{Result, backend::Backend, store::{Store, now}};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -31,8 +31,8 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 /// The cluster info capability that advertises these routes.
 pub(super) const CAPABILITY: &str = "task_queue_activity_dispatch_pause";
 
-const PAUSE_RULES: &laravel_rules::Rules = &[("reason", &[Rule::Nullable, Rule::String, Rule::Max(1000)])];
-const QUEUE_RULES: &laravel_rules::Rules = &[("task_queue", &[Rule::Required, Rule::String, Rule::Max(255)])];
+const PAUSE_RULES: &validation::Rules = &[("reason", &[Rule::Nullable, Rule::String, Rule::Max(1000)])];
+const QUEUE_RULES: &validation::Rules = &[("task_queue", &[Rule::Required, Rule::String, Rule::Max(255)])];
 
 /// Whether new activity dispatch on a queue is held.
 pub(super) const PAUSED_SQL: &str =
@@ -69,7 +69,7 @@ pub(super) fn view(pause: Option<&Pause>) -> Value {
 /// The route's queue name, stored as given: a registration's `task_queue`
 /// is at most 255 characters.
 fn queue_name(queue: &str) -> Result<()> {
-    laravel_rules::validate(&laravel_rules::normalize(&json!({"task_queue": queue})), QUEUE_RULES)
+    validation::validate(&json!({"task_queue": queue.trim()}), QUEUE_RULES)
 }
 
 fn principal(text: Option<String>) -> Result<Option<Value>> {
@@ -133,8 +133,8 @@ where
     /// paused queue changes nothing and answers the original pause.
     pub(crate) async fn pause_activity_dispatch(&self, queue: &str, body: &Value, paused_by: Option<Value>) -> Result<Value> {
         queue_name(queue)?;
-        let body = laravel_rules::normalize(body);
-        laravel_rules::validate(&body, PAUSE_RULES)?;
+        let body = validation::request_fields(body.clone());
+        validation::validate(&body, PAUSE_RULES)?;
         let namespace = self.namespace.as_ref();
         let mut tx = self.begin().await?;
         let previous = Self::task_queue_pause(&mut *tx, namespace, queue).await?;

@@ -393,7 +393,7 @@ where
         let fires = DB::number(row, "fires_count")?;
         let failures = DB::number(row, "failures_count")?;
         let skipped = last_skip::<DB>(row)?;
-        let action = DB::optional_document_row(row, "action")?;
+        let action = DB::optional_document_row(row, "action")?.map(super::previous_release::schedule_action);
         Ok(json!({
             "schedule_id":DB::string(row,"schedule_id")?,
             "dispatch_summary":super::schedule_dispatch_summary::Summary::wire(DB::optional_string(row,"dispatch_summary").ok().flatten()),

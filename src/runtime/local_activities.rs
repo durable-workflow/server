@@ -13,7 +13,7 @@
 //! the normalizer reordered and is refused as unordered. Native does not
 //! reproduce that defect; the record-local-activity fixture bounds it.
 use super::external_resolution::PreparedCommands;
-use super::laravel_validation::failure_messages;
+use super::validation::failure;
 use super::store::{id, now};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, refuse};
@@ -138,54 +138,7 @@ pub(super) fn manifest() -> Value {
     })
 }
 
-/// PHP's `trim`.
-fn trim(text: &str) -> &str {
-    text.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B'])
-}
-
-/// A JSON object key PHP's decoder turns into an integer array key.
-fn integer_key(key: &str) -> bool {
-    let digits = key.strip_prefix('-').unwrap_or(key);
-    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-        && (digits == "0" || !digits.starts_with('0')) && key != "-0" && key.parse::<i64>().is_ok()
-}
-
-/// PHP's `is_array($value) && array_is_list($value)` for a decoded JSON
-/// value: an array, or an empty object.
-fn list(value: &Value) -> bool {
-    match value {
-        Value::Array(_) => true,
-        Value::Object(fields) => fields.is_empty(),
-        _ => false,
-    }
-}
-
-/// PHP's `is_array($value) && ! array_is_list($value)`.
-fn object(value: &Value) -> Option<&Map<String, Value>> {
-    value.as_object().filter(|fields| !fields.is_empty())
-}
-
-/// PHP's `array_values`: an object's values or an array's elements.
-fn values(value: &Value) -> Vec<&Value> {
-    match value {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(fields) => fields.values().collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// A decoded PHP array encoded again: an empty object becomes `[]`.
-fn php_json(value: &Value) -> Value {
-    match value {
-        Value::Object(fields) if fields.is_empty() => json!([]),
-        Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| (key.clone(), php_json(value))).collect()),
-        Value::Array(items) => Value::Array(items.iter().map(php_json).collect()),
-        other => other.clone(),
-    }
-}
-
-/// The normalizer's error map: a later message for a field replaces the
-/// earlier one in place, as PHP's `$errors[$field] = [...]` does.
+/// The errors by field: a later message for a field replaces the earlier one.
 #[derive(Default)]
 struct Errors(Vec<(String, Vec<String>)>);
 
@@ -206,7 +159,7 @@ fn present(command: &Value, field: &str) -> bool {
 /// `optionalCommandString`.
 fn command_string(command: &Value, field: &str, index: usize, errors: &mut Errors) -> Option<String> {
     let value = command.get(field).filter(|value| !value.is_null())?;
-    match value.as_str().map(trim).filter(|text| !text.is_empty()) {
+    match value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => Some(text.to_owned()),
         None => {
             errors.set(format!("commands.{index}.{field}"),
@@ -219,7 +172,7 @@ fn command_string(command: &Value, field: &str, index: usize, errors: &mut Error
 /// `optionalNestedString`.
 fn nested_string(value: &Value, field: &str, path: &str, errors: &mut Errors) -> Option<String> {
     let value = value.get(field).filter(|value| !value.is_null())?;
-    match value.as_str().map(trim).filter(|text| !text.is_empty()) {
+    match value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => Some(text.to_owned()),
         None => {
             errors.set(format!("{path}.{field}"), format!("Local activity attempt field [{field}] must be a non-empty string."));
@@ -246,9 +199,7 @@ fn retry_policy(command: &Value, index: usize, errors: &mut Errors) -> Option<Ma
     let raw = command.get("retry_policy").filter(|value| !value.is_null())?;
     let path = format!("commands.{index}.retry_policy");
     let Some(raw) = raw.as_object() else {
-        if !raw.is_array() {
-            errors.set(path, "Workflow task command field [retry_policy] must be an object when provided.");
-        }
+        // The rules let only an empty list, which is a PHP client's empty map, through.
         return None;
     };
     let mut policy = Map::new();
@@ -262,9 +213,9 @@ fn retry_policy(command: &Value, index: usize, errors: &mut Errors) -> Option<Ma
         }
     }
     if let Some(value) = raw.get("backoff_seconds") {
-        if value.is_array() || value.is_object() {
+        if let Some(entries) = value.as_array() {
             let mut backoff = Vec::new();
-            for (position, entry) in values(value).into_iter().enumerate() {
+            for (position, entry) in entries.iter().enumerate() {
                 match entry.as_i64().filter(|seconds| *seconds >= 0) {
                     Some(seconds) => backoff.push(json!(seconds)),
                     None => errors.set(format!("{path}.backoff_seconds.{position}"),
@@ -278,10 +229,10 @@ fn retry_policy(command: &Value, index: usize, errors: &mut Errors) -> Option<Ma
         }
     }
     if let Some(value) = raw.get("non_retryable_error_types") {
-        if value.is_array() || value.is_object() {
+        if let Some(entries) = value.as_array() {
             let mut types: Vec<String> = Vec::new();
-            for (position, entry) in values(value).into_iter().enumerate() {
-                match entry.as_str().map(trim).filter(|text| !text.is_empty()) {
+            for (position, entry) in entries.iter().enumerate() {
+                match entry.as_str().map(str::trim).filter(|text| !text.is_empty()) {
                     Some(text) => {
                         if !types.iter().any(|seen| seen == text) {
                             types.push(text.to_owned());
@@ -300,9 +251,8 @@ fn retry_policy(command: &Value, index: usize, errors: &mut Errors) -> Option<Ma
     (!policy.is_empty()).then_some(policy)
 }
 
-/// `rejectUnknownNestedFields`: a decoded integer key is never refused.
 fn unknown_fields(value: &Map<String, Value>, allowed: &[&str], path: &str, subject: &str, errors: &mut Errors) {
-    for field in value.keys().filter(|field| !integer_key(field) && !allowed.contains(&field.as_str())) {
+    for field in value.keys().filter(|field| !allowed.contains(&field.as_str())) {
         errors.set(format!("{path}.{field}"), format!("Field [{field}] is not supported in a {subject} report."));
     }
 }
@@ -314,16 +264,10 @@ fn retry_policy_shape(command: &Value, index: usize, errors: &mut Errors) {
     };
     let path = format!("commands.{index}.retry_policy");
     unknown_fields(raw, &RETRY_POLICY_FIELDS, &path, "local activity retry policy", errors);
-    for field in ["backoff_seconds", "non_retryable_error_types"] {
-        if raw.get(field).and_then(object).is_some() {
-            errors.set(format!("{path}.{field}"), format!("Local activity retry policy {field} must be an ordered list."));
-        }
-    }
-    if let Some(types) = raw.get("non_retryable_error_types").filter(|types| list(types)) {
-        let types = values(types);
+    if let Some(types) = raw.get("non_retryable_error_types").and_then(Value::as_array) {
         let mut unique: Vec<&Value> = Vec::new();
-        for entry in &types {
-            if !unique.contains(entry) {
+        for entry in types {
+            if !unique.contains(&entry) {
                 unique.push(entry);
             }
         }
@@ -339,20 +283,19 @@ fn heartbeats(value: Option<&Value>, attempt_path: &str, errors: &mut Errors) ->
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Vec::new();
     };
-    if !list(value) {
+    let Some(entries) = value.as_array() else {
         errors.set(format!("{attempt_path}.heartbeats"), "Local activity attempt heartbeats must be an ordered list.");
         return Vec::new();
-    }
-    let entries = values(value);
+    };
     if entries.len() > MAX_HEARTBEATS_PER_ATTEMPT {
         errors.set(format!("{attempt_path}.heartbeats"),
             format!("A local activity attempt may contain at most {MAX_HEARTBEATS_PER_ATTEMPT} heartbeats."));
     }
     let mut normalized = Vec::new();
     let mut last = -1;
-    for (position, heartbeat) in entries.into_iter().enumerate() {
+    for (position, heartbeat) in entries.iter().enumerate() {
         let path = format!("{attempt_path}.heartbeats.{position}");
-        let Some(fields) = object(heartbeat) else {
+        let Some(fields) = heartbeat.as_object() else {
             errors.set(path, "Each local activity heartbeat must be an object.");
             continue;
         };
@@ -371,8 +314,9 @@ fn heartbeats(value: Option<&Value>, attempt_path: &str, errors: &mut Errors) ->
         last = elapsed;
         let mut entry = json!({"elapsed_ms": elapsed});
         if let Some(details) = fields.get("details").filter(|details| !details.is_null()) {
-            if object(details).is_some() || list(details) && values(details).is_empty() {
-                entry["details"] = php_json(details);
+            let details = super::validation::object(details.clone());
+            if details.is_object() {
+                entry["details"] = details;
             } else {
                 errors.set(format!("{path}.details"), "Local activity heartbeat details must be an object when provided.");
             }
@@ -386,11 +330,10 @@ fn heartbeats(value: Option<&Value>, attempt_path: &str, errors: &mut Errors) ->
 fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>, policy: Option<&Map<String, Value>>,
     index: usize, errors: &mut Errors) -> Option<Vec<Value>> {
     let raw = command.get("attempts");
-    let Some(raw) = raw.filter(|raw| list(raw) && !values(raw).is_empty()) else {
+    let Some(raw) = raw.and_then(Value::as_array).filter(|raw| !raw.is_empty()) else {
         errors.set(format!("commands.{index}.attempts"), "Local activity attempts must be a non-empty ordered list.");
         return None;
     };
-    let raw = values(raw);
     let count = raw.len() as i64;
     let max_attempts = policy.and_then(|policy| policy.get("max_attempts")).and_then(Value::as_i64).unwrap_or(1);
     retry_policy_shape(command, index, errors);
@@ -414,9 +357,9 @@ fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>
     let mut identities = HashSet::new();
     let mut heartbeat_count = 0;
     let last = raw.len() - 1;
-    for (position, attempt) in raw.into_iter().enumerate() {
+    for (position, attempt) in raw.iter().enumerate() {
         let path = format!("commands.{index}.attempts.{position}");
-        let Some(fields) = object(attempt) else {
+        let Some(fields) = attempt.as_object() else {
             errors.set(path, "Each local activity attempt must be an object.");
             continue;
         };
@@ -462,7 +405,7 @@ fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>
                 }
             },
         };
-        let message = nested_string(attempt, "message", &path, errors);
+        let message = nested_string(attempt, "message", &path, errors).and(attempt["message"].as_str());
         let exception_type = nested_string(attempt, "exception_type", &path, errors);
         if attempt_outcome != "completed" && message.is_none() {
             errors.set(format!("{path}.message"), "Failed, timed out, and cancelled local activity attempts require a message.");
@@ -617,7 +560,7 @@ fn payload(command: &Value, field: &'static str, index: usize, external: &Prepar
 fn payload_codec(command: &Value, resolved: Option<&str>, field: &str, index: usize, errors: &mut Errors) -> Option<String> {
     let explicit = match command.get("payload_codec").filter(|codec| !codec.is_null()) {
         None => None,
-        Some(codec) => match codec.as_str().map(trim).filter(|codec| !codec.is_empty()) {
+        Some(codec) => match codec.as_str().map(str::trim).filter(|codec| !codec.is_empty()) {
             None => {
                 errors.set(format!("commands.{index}.payload_codec"),
                     "Workflow task command field [payload_codec] must be a non-empty string when provided.");
@@ -726,11 +669,11 @@ pub(super) fn normalize(commands: &[Value], external: &PreparedCommands) -> Resu
         }
         // `optionalOperationScopeMetadata`.
         if let Some(scope) = command.get("cancellation_scope_id") {
-            if !scope.as_str().is_some_and(|scope| !trim(scope).is_empty() && scope.len() <= 255) {
+            if !scope.as_str().is_some_and(|scope| !scope.trim().is_empty() && scope.len() <= 255) {
                 errors.set(format!("commands.{index}.cancellation_scope_id"), "Expected a nonempty canonical scope identity.");
             }
         }
-        let Some(activity_type) = command["activity_type"].as_str().map(trim).filter(|text| !text.is_empty()) else {
+        let Some(activity_type) = command["activity_type"].as_str().map(str::trim).filter(|text| !text.is_empty()) else {
             errors.set(format!("commands.{index}.activity_type"), "Local activity records require a non-empty activity_type.");
             continue;
         };
@@ -789,8 +732,8 @@ pub(super) fn normalize(commands: &[Value], external: &PreparedCommands) -> Resu
         if outcome == "completed" && result.is_none() {
             errors.set(format!("commands.{index}.result"), "Completed local activities require a result payload envelope.");
         }
-        let message = command["message"].as_str().map(|message| trim(message).to_owned());
-        if outcome != "completed" && message.as_deref().is_none_or(str::is_empty) {
+        let message = command["message"].as_str().map(str::to_owned);
+        if outcome != "completed" && message.as_deref().is_none_or(|message| message.trim().is_empty()) {
             errors.set(format!("commands.{index}.message"), "Failed, timed out, and cancelled local activities require a message.");
         }
         let exception_type = command_string(command, "exception_type", index, &mut errors);
@@ -813,7 +756,7 @@ pub(super) fn normalize(commands: &[Value], external: &PreparedCommands) -> Resu
             });
         }
     }
-    match failure_messages(errors.0) {
+    match failure(errors.0) {
         Some(error) => Err(error),
         None => Ok(records),
     }
@@ -964,7 +907,6 @@ store_methods! {
         Ok(())
     }
 
-
     /// `guardPortableWorkerAffinityCompletion` for a completion that claims
     /// sticky execution (Server #1017): a lease owner
     /// whose registration lists and supports `sticky_execution`, and a claim
@@ -1030,7 +972,7 @@ store_methods! {
         let retain = !super::sticky_execution::terminal(run_status);
         let until = super::store::now() + chrono::Duration::seconds(claim["ttl_seconds"].as_i64().unwrap_or(0));
         Self::record_run_sticky(tx, run_id, retain.then_some(owner), retain.then_some(until)).await?;
-        metrics["sticky_cache"] = claim.get("metrics").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!([]));
+        metrics["sticky_cache"] = claim.get("metrics").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!({}));
         Self::query("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE namespace=$2 AND worker_id=$3")
             .bind(DB::document(&metrics)).bind(namespace).bind(owner).execute(&mut **tx).await?;
         Ok(())
@@ -1610,10 +1552,9 @@ mod tests {
         assert_eq!(response["errors"], json!({
             "commands.0.attempts.1.heartbeats.1.elapsed_ms": ["Local activity heartbeat elapsed_ms values must be ordered monotonically."],
             "commands.0.attempts.1.heartbeats.2": ["Each local activity heartbeat must be an object."]}));
-        // Empty heartbeat details are PHP's empty array.
         let records = normalize_inline(&[record(json!({"attempts": [{"attempt_number": 1, "outcome": "completed",
             "heartbeats": [{"elapsed_ms": 1, "details": {}}, {"elapsed_ms": 2, "details": {"a": {}}}]}]}))]).unwrap();
-        assert_eq!(records[&0].attempts[0]["heartbeats"], json!([{"elapsed_ms": 1, "details": []}, {"elapsed_ms": 2, "details": {"a": []}}]));
+        assert_eq!(records[&0].attempts[0]["heartbeats"], json!([{"elapsed_ms": 1, "details": {}}, {"elapsed_ms": 2, "details": {"a": {}}}]));
     }
 
     #[test]
@@ -1691,7 +1632,7 @@ pub(super) struct PreparedFields {
 /// is invalid.
 pub(super) fn prepared_fields(descriptor: &Value) -> Option<PreparedFields> {
     let mut errors = Errors::default();
-    let activity_type = descriptor["activity_type"].as_str().map(trim).filter(|text| !text.is_empty())?.to_owned();
+    let activity_type = descriptor["activity_type"].as_str().map(str::trim).filter(|text| !text.is_empty())?.to_owned();
     let policy = retry_policy(descriptor, 0, &mut errors);
     let start = positive(descriptor, "start_to_close_timeout", 0, &mut errors);
     let close = positive(descriptor, "schedule_to_close_timeout", 0, &mut errors);

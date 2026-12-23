@@ -1,6 +1,6 @@
 //! `WorkflowController::start`'s request rules and the values published PHP
 //! takes from a valid request.
-use super::laravel_validation::{Rule, failure_messages, rule_errors};
+use super::validation::{Rule, Rules, errors_with, failure};
 use super::{Result, refuse};
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -41,17 +41,17 @@ fn fairness_key_pattern(text: &str) -> bool {
     text.len() <= 64 && identifier_pattern(text)
 }
 
-use Rule::{Array, In, Integer, Max, Min, Nullable, Pattern, Required};
+use Rule::{In, Integer, ListOrObject, Max, Min, Nullable, Object, Pattern, Required};
 
-const RULES: &[(&str, &[Rule])] = &[
+const RULES: &Rules = &[
     ("workflow_id", &[Nullable, Rule::String, Max(WORKFLOW_ID_MAX_LENGTH as i64), Pattern(workflow_id_pattern)]),
     ("workflow_type", &[Required, Rule::String, Max(255)]),
     ("task_queue", &[Nullable, Rule::String, Max(255)]),
-    ("input", &[Nullable, Array]),
+    ("input", &[Nullable, ListOrObject]),
     ("payload_codec", &[Nullable, Rule::String, Max(64)]),
     ("business_key", &[Nullable, Rule::String, Max(255)]),
-    ("memo", &[Nullable, Array]),
-    ("search_attributes", &[Nullable, Array]),
+    ("memo", &[Nullable, Object]),
+    ("search_attributes", &[Nullable, Object]),
     ("duplicate_policy", &[Nullable, Rule::String, In(&["fail", "use-existing"])]),
     ("execution_timeout_seconds", &[Nullable, Integer, Min(1)]),
     ("run_timeout_seconds", &[Nullable, Integer, Min(1)]),
@@ -61,7 +61,7 @@ const RULES: &[(&str, &[Rule])] = &[
     ("fairness_weight", &[Nullable, Integer, Min(1), Max(1000)]),
 ];
 
-/// The validator's `after` hook: older field names PHP refuses by name.
+/// Fields of other APIs, refused with what to use instead.
 const LEGACY_FIELDS: &[(&str, &str)] = &[
     ("workflow_execution_timeout", "Use execution_timeout_seconds instead of workflow_execution_timeout."),
     ("workflow_run_timeout", "Use run_timeout_seconds instead of workflow_run_timeout."),
@@ -90,11 +90,10 @@ fn custom_message(field: &str, rule: Rule) -> Option<&'static str> {
 fn payload_codec(value: &Value) -> Result<()> {
     match super::input_envelope::codec_refusal(value) {
         None => Ok(()),
-        Some(message) => Err(failure_messages(vec![("payload_codec".into(), vec![message])]).expect("one message")),
+        Some(message) => Err(super::validation::invalid("payload_codec", message)),
     }
 }
 
-/// `WorkflowStartService::intValue`: only a JSON integer is taken.
 fn whole(body: &Value, field: &str) -> Option<i64> {
     body.get(field).and_then(Value::as_i64)
 }
@@ -103,16 +102,14 @@ fn text(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
-/// The rules, the `after` hook and the codec check, in PHP's order, then the
-/// values `WorkflowStartService` passes to the control plane.
 pub(super) fn validate(body: &Value) -> Result<StartRequest> {
-    let mut errors = rule_errors(body, RULES, custom_message);
+    let mut errors = errors_with(body, RULES, custom_message);
     for (field, message) in LEGACY_FIELDS {
         if body.get(*field).is_some() {
             errors.push(((*field).to_owned(), vec![(*message).to_owned()]));
         }
     }
-    if let Some(error) = failure_messages(errors) {
+    if let Some(error) = failure(errors) {
         return Err(error);
     }
     payload_codec(&body["payload_codec"])?;
@@ -121,18 +118,12 @@ pub(super) fn validate(body: &Value) -> Result<StartRequest> {
     for (field, seconds) in [("execution_timeout_seconds", execution_timeout), ("run_timeout_seconds", run_timeout)] {
         if seconds.is_some_and(|seconds| seconds > MAX_TIMEOUT_SECONDS) {
             let message = format!("The {} field must not be greater than {MAX_TIMEOUT_SECONDS}.", field.replace('_', " "));
-            return Err(failure_messages(vec![(field.to_owned(), vec![message])]).expect("one message"));
+            return Err(super::validation::invalid(field, message));
         }
     }
     // `StartOptions::normalizeTimeoutCleanup` (Server #1201): the allowance
     // never extends a hard timeout.
     let timeout_cleanup = whole(body, "timeout_cleanup_seconds");
-    // An opt-in is never dropped: only a JSON integer is taken, so any other
-    // admitted form is refused rather than ignored.
-    if timeout_cleanup.is_none() && body.get("timeout_cleanup_seconds").is_some_and(|value| !value.is_null()) {
-        let message = "The timeout cleanup seconds field must be an integer.".to_owned();
-        return Err(failure_messages(vec![("timeout_cleanup_seconds".to_owned(), vec![message])]).expect("one message"));
-    }
     validate_timeout_cleanup(timeout_cleanup, execution_timeout, run_timeout)?;
     let workflow_type = text(body, "workflow_type").ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"))?;
     Ok(StartRequest {
@@ -160,7 +151,7 @@ pub(super) fn validate_timeout_cleanup(
     if let Some(message) = cleanup.and_then(|allowance|
         super::timeout_cleanup::admission_error(allowance, execution_timeout, run_timeout))
     {
-        return Err(failure_messages(vec![("timeout_cleanup_seconds".to_owned(), vec![message])]).expect("one message"));
+        return Err(super::validation::invalid("timeout_cleanup_seconds", message));
     }
     Ok(())
 }
@@ -210,7 +201,7 @@ pub(super) fn plain_arguments(body: &Value) -> Option<Vec<&Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::laravel_validation::request_fields;
+    use super::super::validation::request_fields;
     use super::*;
     use serde_json::json;
 
@@ -222,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_report_php_messages() {
+    fn rules_name_each_field() {
         assert_eq!(
             errors(json!({"workflow_id":"sp-3","workflow_type":"t","priority":10,"fairness_key":"bad key","fairness_weight":0,
                 "business_key":123,"workflow_execution_timeout":5,"request_id":"x"})),
@@ -237,8 +228,8 @@ mod tests {
             errors(json!({"workflow_id":"bad id!","execution_timeout_seconds":0,"run_timeout_seconds":"abc","duplicate_policy":"x",
                 "memo":"m","input":"i","search_attributes":5,"task_queue":7})),
             json!({"workflow_id":["The workflow id field format is invalid."],"workflow_type":["The workflow type field is required."],
-                "task_queue":["The task queue field must be a string."],"input":["The input field must be an array."],
-                "memo":["The memo field must be an array."],"search_attributes":["The search attributes field must be an array."],
+                "task_queue":["The task queue field must be a string."],"input":["The input field must be a list or an object."],
+                "memo":["The memo field must be an object."],"search_attributes":["The search attributes field must be an object."],
                 "duplicate_policy":["The duplicate_policy field only supports fail or use-existing."],
                 "execution_timeout_seconds":["The execution timeout seconds field must be at least 1."],
                 "run_timeout_seconds":["The run timeout seconds field must be an integer."]})
@@ -275,14 +266,16 @@ mod tests {
     }
 
     #[test]
-    fn valid_requests_take_php_defaults() {
+    fn valid_requests_take_the_defaults() {
         let request = validate(&request_fields(json!({"workflow_type":" t ","task_queue":"  ","business_key":"","fairness_key":" Tenant-A ",
-            "priority":"4","fairness_weight":7,"execution_timeout_seconds":"60","foo":1}))).unwrap();
+            "fairness_weight":7,"execution_timeout_seconds":60,"foo":1}))).unwrap();
         assert_eq!(request, StartRequest {
             workflow_id: None, workflow_type: "t".into(), task_queue: "default".into(), business_key: None, use_existing: false,
-            execution_timeout: None, run_timeout: None, timeout_cleanup: None, priority: 5, fairness_key: Some("tenant-a".into()), fairness_weight: 7,
+            execution_timeout: Some(60), run_timeout: None, timeout_cleanup: None, priority: 5, fairness_key: Some("tenant-a".into()), fairness_weight: 7,
         });
-        assert_eq!(validate(&json!({"workflow_type":"t","priority":2.0})).unwrap().priority, 5);
+        for priority in [json!(2.0), json!("4"), json!(true)] {
+            assert_eq!(errors(json!({"workflow_type":"t","priority":priority})), json!({"priority":["The priority field must be an integer."]}));
+        }
         assert_eq!(validate(&json!({"workflow_type":"t","priority":0})).unwrap().priority, 0);
     }
 

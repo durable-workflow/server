@@ -68,8 +68,8 @@ fn project(value: Payload) -> Value {
         Payload::Bytes(value) => json!({"$type":"bytes", "base64":STANDARD.encode(value)}),
         Payload::Array(values) => Value::Array(values.into_iter().map(project).collect()),
         Payload::Map(values) => {
-            // PHP uses the public map adapter when arrays would erase an empty
-            // map or coerce an exact string key to a signed 64-bit integer.
+            // The bundle format writes a map as its entries where a reader
+            // could take it for a list.
             let wrapped = values.is_empty()
                 || values.keys().any(|key| {
                     key.parse::<i64>()
@@ -116,9 +116,8 @@ fn encode(values: BTreeMap<String, Payload>) -> Result<PreparedMemo> {
 }
 
 pub(super) fn initial(value: Value) -> Result<PreparedMemo> {
-    let entries = match value {
+    let entries = match super::validation::object(value) {
         Value::Null => return Ok(BTreeMap::new()),
-        Value::Array(values) if values.is_empty() => return Ok(BTreeMap::new()),
         Value::Object(values) => values,
         _ => return Err(invalid()),
     };
@@ -280,8 +279,8 @@ pub(super) async fn read_stored(
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "memo_codec_unavailable"))?
 }
 
-/// A history export's memo: the projection (PHP's `[]` when empty) and
-/// `MemoPayload::mapEnvelope`, the whole memo as one Avro map envelope.
+/// A history export's memo: the projection and the whole memo as one Avro
+/// map envelope.
 pub(super) async fn export(
     codec: Arc<Semaphore>,
     rows: Vec<(String, Value, Option<Value>)>,
@@ -298,8 +297,7 @@ pub(super) async fn export(
             let blob = codec.encode_ordered(&Payload::Map(values.clone())).map_err(|_| invalid())?;
             let projection: serde_json::Map<String, Value> =
                 encode(values)?.into_iter().map(|(key, value)| (key, value.projection)).collect();
-            let projection = if projection.is_empty() { json!([]) } else { Value::Object(projection) };
-            Ok((projection, json!({"codec": "avro", "blob": blob})))
+            Ok((Value::Object(projection), json!({"codec": "avro", "blob": blob})))
         };
         read().map_err(|_| refuse(StatusCode::CONFLICT, "unsupported_stored_memo"))
     })

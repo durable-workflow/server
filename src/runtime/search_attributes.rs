@@ -5,7 +5,7 @@
 use super::{
     Result, RuntimeError,
     backend::Backend,
-    laravel_validation::{failure, normalized, present},
+    validation::{Rule, Rules, request_fields, validate},
     store::{Store, now},
 };
 use axum::http::StatusCode;
@@ -72,70 +72,14 @@ fn reserved(name: &str) -> bool {
         || name.starts_with("__")
 }
 
-/// The messages for `required|string|max:128|regex:/^[a-zA-Z][a-zA-Z0-9_]*$/`.
-/// A failed `required` stops the remaining rules, as Laravel's implicit rules do.
-fn name_messages(value: Option<&Value>) -> Vec<&'static str> {
-    if !present(value) {
-        return vec!["The name field is required."];
-    }
-    let mut messages = Vec::new();
-    let text = value.and_then(Value::as_str);
-    if text.is_none() {
-        messages.push("The name field must be a string.");
-    }
-    // Laravel measures strings in characters and arrays in items; the rule
-    // set has no array rule, so the message is the string one either way.
-    let size = match value {
-        Some(Value::String(text)) => text.chars().count(),
-        Some(Value::Array(items)) => items.len(),
-        Some(Value::Object(items)) => items.len(),
-        _ => 0,
-    };
-    if size > 128 {
-        messages.push("The name field must not be greater than 128 characters.");
-    }
-    // A number's string form never starts with a letter, and other values
-    // fail the regex rule outright.
-    let matches = text.is_some_and(|text| {
-        let mut chars = text.chars();
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    });
-    if !matches {
-        messages.push("The name field format is invalid.");
-    }
-    messages
+fn attribute_name(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_alphabetic()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// The messages for `required|string|in:<allowed types>`.
-fn type_messages(value: Option<&Value>) -> Vec<&'static str> {
-    if !present(value) {
-        return vec!["The type field is required."];
-    }
-    let text = value.and_then(Value::as_str);
-    let mut messages = Vec::new();
-    if text.is_none() {
-        messages.push("The type field must be a string.");
-    }
-    if !text.is_some_and(|text| ALLOWED_TYPES.contains(&text)) {
-        messages.push("The selected type is invalid.");
-    }
-    messages
-}
-
-/// Laravel's validation of a registration body: the normalized name and type,
-/// or PHP's 422 body.
-fn validated(body: &Value) -> Result<(Value, Value)> {
-    let name = normalized(body.get("name"));
-    let kind = normalized(body.get("type"));
-    if let Some(error) = failure(vec![
-        ("name", name_messages(name.as_ref())),
-        ("type", type_messages(kind.as_ref())),
-    ]) {
-        return Err(error);
-    }
-    Ok((name.unwrap_or_default(), kind.unwrap_or_default()))
-}
+const RULES: &Rules = &[
+    ("name", &[Rule::Required, Rule::String, Rule::Max(128), Rule::Pattern(attribute_name)]),
+    ("type", &[Rule::Required, Rule::String, Rule::In(&ALLOWED_TYPES)]),
+];
 
 fn conflict(status: StatusCode, response: Value) -> RuntimeError {
     RuntimeError::Protocol { status, response }
@@ -164,12 +108,6 @@ where
         for row in &rows {
             custom.insert(DB::string(row, "name")?, json!(DB::string(row, "type")?));
         }
-        // PHP renders an empty map as a JSON array.
-        let custom = if custom.is_empty() {
-            json!([])
-        } else {
-            Value::Object(custom)
-        };
         Ok(json!({"system_attributes":system_attributes(),"custom_attributes":custom}))
     }
 
@@ -193,9 +131,10 @@ where
     }
 
     pub(super) async fn create_search_attribute(&self, body: Value) -> Result<Value> {
-        let (name, kind) = validated(&body)?;
-        let name = name.as_str().unwrap_or_default();
-        let kind = kind.as_str().unwrap_or_default();
+        let body = request_fields(body);
+        validate(&body, RULES)?;
+        let name = body["name"].as_str().unwrap_or_default();
+        let kind = body["type"].as_str().unwrap_or_default();
         if reserved(name) {
             return Err(conflict(
                 StatusCode::CONFLICT,
@@ -275,66 +214,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn messages(body: Value) -> Option<Value> {
-        match validated(&body) {
-            Ok(_) => None,
-            Err(RuntimeError::Protocol { response, .. }) => Some(response),
-            Err(_) => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn validation_messages_follow_laravel_rules() {
-        assert_eq!(messages(json!({"name":"orderTotal","type":"double"})), None);
-        assert_eq!(
-            messages(json!({"name":"  orderTotal\n","type":" int "})),
-            None
-        );
-        let missing = messages(json!({})).unwrap();
-        assert_eq!(
-            missing["message"],
-            "The name field is required. (and 1 more error)"
-        );
-        assert_eq!(
-            missing["errors"],
-            json!({"name":["The name field is required."],"type":["The type field is required."]})
-        );
-        assert_eq!(missing["validation_errors"], missing["errors"]);
-        assert_eq!(
-            messages(json!({"name":"   ","type":"int"})).unwrap()["errors"],
-            json!({"name":["The name field is required."]})
-        );
-        assert_eq!(
-            messages(json!({"name":[],"type":"int"})).unwrap()["errors"],
-            json!({"name":["The name field is required."]})
-        );
-        let numeric = messages(json!({"name":7,"type":5})).unwrap();
-        assert_eq!(
-            numeric["message"],
-            "The name field must be a string. (and 3 more errors)"
-        );
-        assert_eq!(
-            numeric["errors"],
-            json!({
-            "name":["The name field must be a string.","The name field format is invalid."],
-            "type":["The type field must be a string.","The selected type is invalid."]})
-        );
-        assert_eq!(
-            messages(json!({"name":"1st","type":"uuid"})).unwrap()["errors"],
-            json!({"name":["The name field format is invalid."],"type":["The selected type is invalid."]})
-        );
-        let long = "a".repeat(129);
-        assert_eq!(
-            messages(json!({"name":long,"type":"int"})).unwrap()["message"],
-            "The name field must not be greater than 128 characters."
-        );
-        assert_eq!(messages(json!({"name":"a".repeat(128),"type":"int"})), None);
-        assert_eq!(
-            messages(json!({"name":"has-dash","type":"keyword_list"})).unwrap()["message"],
-            "The name field format is invalid."
-        );
-    }
 
     #[test]
     fn reserved_names_cover_system_attributes_and_aliases() {

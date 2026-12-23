@@ -115,7 +115,7 @@ pub(super) fn limits() -> Result<Value> {
         "max_search_attribute_key_length": attributes.key_length,
         "max_search_attribute_value_bytes": attributes.value_bytes,
         // Names are capped at their 255-character columns (Server #607).
-        "max_operation_name_length": super::laravel_validation::MAX_OPERATION_NAME_BYTES,
+        "max_operation_name_length": super::validation::MAX_OPERATION_NAME_BYTES,
         "max_pending_activities": crate::settings::integer("DW_MAX_PENDING_ACTIVITIES").unwrap_or(2000),
         "max_pending_children": crate::settings::integer("DW_MAX_PENDING_CHILDREN").unwrap_or(2000),
     }))
