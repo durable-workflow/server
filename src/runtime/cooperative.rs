@@ -55,6 +55,11 @@ pub(super) fn validate_request(body: &Value) -> Result<(Option<String>, i64)> {
     Ok((reason, budget))
 }
 
+/// Why a cancellation wasn't requested, for a person as well.
+fn not_requested(status: StatusCode, reason: &str, message: &str) -> RuntimeError {
+    RuntimeError::Protocol { status, response: json!({"reason": reason, "message": message}) }
+}
+
 pub(super) fn timestamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
@@ -1574,14 +1579,14 @@ where
         .bind(self.namespace.as_ref())
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "instance_not_found"))?;
+        .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, "instance_not_found", "No workflow has this ID."))?;
         let current = DB::string(&instance, "current_run_id")?;
         let run_id = selected_run.unwrap_or(&current);
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
             .bind(run_id).bind(workflow_id).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?
-            .ok_or_else(|| refuse(StatusCode::NOT_FOUND,"run_not_found"))?;
+            .ok_or_else(|| not_requested(StatusCode::NOT_FOUND, "run_not_found", "The workflow has no run with this ID."))?;
         if run_id != current {
-            return Err(refuse(StatusCode::CONFLICT, "selected_run_not_current"));
+            return Err(not_requested(StatusCode::CONFLICT, "selected_run_not_current", "The workflow goes on in a later run."));
         }
         // A Waterline v1 projection is read-only; its v1 runtime owns execution.
         if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::waterline_import::IMPORT_SOURCE) {
@@ -1613,7 +1618,7 @@ where
             DB::string(&run, "status")?.as_str(),
             "pending" | "running" | "waiting"
         ) {
-            return Err(refuse(StatusCode::CONFLICT, "run_not_active"));
+            return Err(not_requested(StatusCode::CONFLICT, "run_not_active", "The workflow is already closed."));
         }
         // The Server's `NexusCooperativeCancellationPolicy::requestUnavailable`
         // (Server #1746): an open sync service call must be able to carry the
