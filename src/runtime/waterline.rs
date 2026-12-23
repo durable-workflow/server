@@ -2,7 +2,7 @@
 //! cookie-authenticated API mount under `DW_WATERLINE_PATH`.
 //!
 //! With `DW_WATERLINE_ENABLED` off (the default) nothing here is mounted and
-//! every path under the base path is an ordinary unknown route. With it on:
+//! the default base path only answers that Waterline is off. With it on:
 //!
 //! - `POST {base}/session` exchanges a Server token for an `HttpOnly`,
 //!   `SameSite=Strict` session cookie scoped to the base path. `GET` reads the
@@ -253,11 +253,14 @@ struct Front {
     ui: Option<MountedUi>,
 }
 
-/// The API router behind the Waterline front when it is enabled; else the
-/// API router unchanged.
+/// The API router behind the Waterline front when it is enabled. While it is
+/// off, only its default address answers, and says so (Server #2105).
 pub(super) fn mount(api: Router, runtime: Runtime) -> Router {
     let Some(settings) = runtime.waterline.clone() else {
-        return api;
+        let off = axum::routing::any(waterline_off);
+        return api.route(DEFAULT_PATH, off.clone())
+            .route(&format!("{DEFAULT_PATH}/"), off.clone())
+            .route(&format!("{DEFAULT_PATH}/{{*rest}}"), off);
     };
     // The base path goes into index.html once, here, when the Server starts.
     let ui = runtime.waterline_ui.clone().map(|ui| MountedUi::new(ui, &settings.base_path));
@@ -844,6 +847,20 @@ fn storage_failure(error: super::RuntimeError) -> Response {
         "Waterline sessions are temporarily unavailable. Retry the request.");
     response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
+}
+
+/// The default base path while Waterline is off: says so, and how to turn it
+/// on (Server #2105).
+async fn waterline_off(request: Request) -> Response {
+    const MESSAGE: &str = "Waterline, the operator UI, is off. Set DW_WATERLINE_ENABLED=true and restart the Server to turn it on.";
+    let page = matches!(*request.method(), Method::GET | Method::HEAD)
+        && request.headers().get(header::ACCEPT).and_then(|accept| accept.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"));
+    if page {
+        (StatusCode::NOT_FOUND, format!("{MESSAGE}\n")).into_response()
+    } else {
+        refusal(StatusCode::NOT_FOUND, "waterline_disabled", MESSAGE)
+    }
 }
 
 /// A UI page from a runtime given no UI. The binary never serves this: it

@@ -100,12 +100,17 @@ services:
       - |
         umask 077
         plan=/app/storage/checkpoint.sql
+        report=/app/storage/bootstrap.json
         errors=/app/storage/bootstrap.stderr
         : > "$$plan"
-        if durable-workflow-server schema-bootstrap 2>"$$errors"; then
-          exit 0
-        fi
-        if grep -Fxq native_child_checkpoint_trigger_privilege_required "$$errors"; then
+        # MySQL's ordinary user may not create triggers. The Server reports
+        # them as missing; up to 3.75.0 it refused instead. The next service
+        # adds them as the administrator.
+        if durable-workflow-server schema-bootstrap >"$$report" 2>"$$errors"; then
+          if grep -Fq '"child_summary_triggers":"missing"' "$$report"; then
+            durable-workflow-server schema-checkpoint-ddl >"$$plan"
+          fi
+        elif grep -Fxq native_child_checkpoint_trigger_privilege_required "$$errors"; then
           durable-workflow-server schema-checkpoint-ddl >"$$plan"
         else
           cat "$$errors" >&2
