@@ -1010,7 +1010,7 @@ where
     async fn kept_events(tx: &mut Transaction<'_, DB>, run_id: &str, sql: &'static str, keep: impl Fn(&str, &Value) -> bool)
         -> Result<Vec<(i64, String, Value)>>
     {
-        let last = Self::run_last_history_sequence(tx, run_id).await?;
+        let last = tx.last_history_sequence(run_id).await?;
         let (mut kept, mut after) = (Vec::new(), 0);
         while after < last {
             let rows = Self::query(sql).bind(run_id).bind(after).bind(after + EVENT_PAGE).fetch_all(&mut **tx).await?;

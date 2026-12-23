@@ -1829,7 +1829,7 @@ store_methods! {
             _ => Arc::new(Vec::new()),
         };
         let mut cached = !events.is_empty();
-        let last = Self::run_last_history_sequence(tx, run_id).await?;
+        let last = tx.last_history_sequence(run_id).await?;
         let mut after = events.last().map_or(0, |event| event.sequence);
         loop {
             let rows = Self::query(SCOPE_EVENTS_SQL)
@@ -1888,7 +1888,7 @@ store_methods! {
     /// checked against. Read in pages, like `scope_events`.
     pub(super) async fn stop_events(tx: &mut Transaction<'_, DB>, run_id: &str, execution_id: &str) -> Result<Vec<Event>> {
         Self::write_local_activities(tx).await?;
-        let last = Self::run_last_history_sequence(tx, run_id).await?;
+        let last = tx.last_history_sequence(run_id).await?;
         let (mut kept, mut after) = (Vec::new(), 0);
         while after < last {
             let rows = Self::query(STOP_EVENTS_SQL).bind(run_id).bind(after).bind(after + SCOPE_PAGE).fetch_all(&mut **tx).await?;
