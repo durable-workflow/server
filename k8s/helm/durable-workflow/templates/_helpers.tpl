@@ -260,7 +260,7 @@ behavior it mirrors.
 {{/*
 Authorize the native schema-upgrade hook. schema-upgrade mutates the database
 and needs every native Server stopped and a backup taken first
-(docs/database.md, Upgrade the schema). The hook therefore renders only in a
+(docs/native-crate.md, Native schema upgrades). The hook therefore renders only in a
 real helm upgrade, and only when live cluster state proves the stop: the
 release's server Deployment is visible, carries the native runtime marker,
 has exactly zero replicas, has no HorizontalPodAutoscaler that could scale it
