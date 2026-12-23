@@ -387,6 +387,9 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
                 .map(|payload| payload["sequence"].as_i64().unwrap()).filter(|sequence| *sequence > before).collect::<Vec<_>>();
             assert_eq!(sequences(&recorded, "SideEffectRecorded"), [before + 1], "{workflow}: {recorded}");
             assert_eq!(sequences(&recorded, "ActivityCompleted"), [before + 2, before + 3], "{workflow}: {recorded}");
+            for outcome in payloads(&recorded, "ActivityCompleted").iter().filter(|payload| payload["sequence"].as_i64() > Some(before)) {
+                assert_eq!(outcome["execution_mode"], "local", "{workflow}: a worker recognizes by it that the step has passed");
+            }
             // The worker repeats its completion, for example after a lost answer.
             let late = call(&app, &stale, "complete", sent).await;
             assert_eq!((late.0, late.1["recorded"] == true), (StatusCode::CONFLICT, false), "{workflow}: {}", late.1);
