@@ -122,9 +122,10 @@ pub(super) fn requested(flags: &Value) -> bool {
     flags.as_array().is_some_and(|flags| flags.iter().any(|flag| flag == CAPABILITY))
 }
 
-/// The mark a deterministic decline records on its task.
+/// The mark a deterministic decline records on its task. Version 2 says that
+/// the task has arguments: before it, one without any was marked as well.
 pub(super) fn mark(reason: Reason, limits: Limits) -> Value {
-    json!({"reason": reason.label(), "inline_bytes": limits.inline_bytes, "payload_bytes": limits.payload_bytes})
+    json!({"version": 2, "reason": reason.label(), "inline_bytes": limits.inline_bytes, "payload_bytes": limits.payload_bytes})
 }
 
 /// Whether a strict claim skips this task. A budget mark lapses once either
@@ -137,7 +138,7 @@ pub(super) fn skips(payload: &Value, current: Limits) -> bool {
     let budget = [Reason::ArgumentsOverBudget, Reason::ResponseOverBudget, Reason::HistoryOverBudget]
         .iter().any(|reason| reason.budget() && mark["reason"] == reason.label());
     if !budget {
-        return true;
+        return mark["reason"] != Reason::NotInline.label() || mark["version"] == 2;
     }
     let within = |field: &str, current: usize| {
         mark[field].as_u64().is_none_or(|recorded| u64::try_from(current).is_ok_and(|current| current <= recorded))
