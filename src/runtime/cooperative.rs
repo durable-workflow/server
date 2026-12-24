@@ -208,6 +208,12 @@ where
         }
     }
 
+    /// Whether the claim of this workflow task told its worker about the
+    /// run's cancellation.
+    pub(super) fn carried_cancellation(task: &DB::Row) -> Result<bool> {
+        Ok(DB::document_row(task, "payload")?[CLAIM_KEY]["carried_cancellation"] == true)
+    }
+
     pub(super) fn cancellation_request(run: &DB::Row) -> Result<Option<Value>> {
         let Some(request_id) = DB::optional_string(run, "cancellation_request_command_id")? else {
             return Ok(None);
@@ -1002,6 +1008,7 @@ where
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
         task: Option<&DB::Row>,
+        note: Option<&str>,
     ) -> Result<()> {
         // Deadline-triggered cleanup (Server #1201) always ends timed out,
         // with its outcome beside the timeout; on an opted-in run a user's
@@ -1077,9 +1084,10 @@ where
         let context = Self::current_cancellation_context(tx, &run_id).await?.unwrap_or(Value::Null);
         let given = context["reason"].as_str();
         const TIME_OVER: &str = "The time for the cleanup was over.";
-        let reason = given.or(expired.then_some(TIME_OVER));
-        let message = match (given, expired) {
-            (Some(given), true) => super::cancellation::closed_message("cancelled", Some(&format!("{given} ({TIME_OVER})")))?,
+        let note = if expired { Some(TIME_OVER) } else { note };
+        let reason = given.or(note);
+        let message = match (given, note) {
+            (Some(given), Some(note)) => super::cancellation::closed_message("cancelled", Some(&format!("{given} ({note})")))?,
             _ => super::cancellation::closed_message("cancelled", reason)?,
         };
         if abandoned_tasks.is_empty() {
@@ -1148,7 +1156,7 @@ where
             if DB::optional_instant(&run, "cancellation_deadline_at")?
                 .is_some_and(|deadline| deadline <= now())
             {
-                Self::finish_root_cancellation(&mut tx, &run, None).await?;
+                Self::finish_root_cancellation(&mut tx, &run, None, None).await?;
                 tx.summary_changed(&DB::string(&run, "id")?);
             }
         }

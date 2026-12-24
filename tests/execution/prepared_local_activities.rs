@@ -531,7 +531,8 @@ async fn run_cancellation_fences_the_prepared_attempt_once_and_keeps_the_claim()
 /// that delivery runs as cleanup: it is admitted under the request, its
 /// total timeout is the request's cleanup deadline, and control and outcome
 /// answer it normally until that deadline. A proof that names another
-/// delivery is refused, and a call without one is refused as cancelled.
+/// delivery is refused. A call without one takes the recorded delivery, see
+/// `prepared_local_groups::a_cleanup_can_start_prepared_local_activities`.
 #[tokio::test]
 async fn cleanup_proving_the_delivered_request_runs_under_it() {
     let database = TestDatabase::new().await;
@@ -556,8 +557,6 @@ async fn cleanup_proving_the_delivered_request_runs_under_it() {
         "SELECT id, event_type FROM workflow_history_events WHERE event_type='CooperativeCancellationDelivered'").await;
     let delivery = delivery[0].0.clone();
 
-    let (status, plain) = prepare(&app, &resumed, 2, "plain", descriptor(json!({}))).await;
-    assert_eq!((status, plain["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_requested")), "{plain}");
     let (status, forged) = prepare(&app, &resumed, 2, "forged",
         descriptor(json!({"cancellation_cleanup":{"request_id":request_id,"delivery_history_event_id":"01M9ZZZZZZZZZZZZZZZZZZZZZZ"}}))).await;
     assert_eq!((status, forged["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_cleanup_authority_mismatch")), "{forged}");

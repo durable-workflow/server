@@ -179,7 +179,7 @@ where
             return Err(refuse(StatusCode::CONFLICT, "timeout_cleanup_interruption_not_active"));
         }
         if Self::cancellation_request(run)?.is_some() {
-            return Self::finish_root_cancellation(tx, run, Some(task)).await;
+            return Self::finish_root_cancellation(tx, run, Some(task), None).await;
         }
         let failure = validate(command)?;
         let run_id = DB::string(run, "id")?;

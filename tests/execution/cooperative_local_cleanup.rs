@@ -88,14 +88,6 @@ async fn run_cancellation_cleanup_records_a_local_activity_and_closes_cancelled(
         json!({"request_id": pending["request_id"], "sequence": 1, "call_kind": "timer"})).await;
     assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
 
-    // Nothing else is widened: a wait is still refused in cleanup, alongside
-    // the local activity, and the refusal writes nothing.
-    let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let (status, body) = complete(&app, &resumed,
-        json!([cleanup("cleanup.release"), {"type": "open_signal_wait", "signal_name": "resume"}])).await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("cancellation_cleanup_command_not_available")), "{body}");
-    assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, before);
-
     let (status, body) = complete(&app, &resumed, json!([cleanup("cleanup.release"), done()])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["run_status"], "cancelled", "{body}");
