@@ -82,15 +82,15 @@ class PinsTest(unittest.TestCase):
         self.assertIn("durable-workflow/sdk", sdk)
         self.assertIn("temporal/sdk", temporal)
         experimental = tc.composer_versions(tc.HARNESS / "workers/sdk-php-v2/composer.lock")
-        self.assertEqual("3.50.0", experimental["durable-workflow/sdk"])
-        self.assertEqual("3.50.0", sdk["durable-workflow/sdk"])
+        self.assertEqual("3.70.0", experimental["durable-workflow/sdk"])
+        self.assertEqual("3.70.0", sdk["durable-workflow/sdk"])
         self.assertIsNotNone(tc.uv_lock_version(ROOT / "scripts/perf/uv.lock", "temporalio"))
 
     def test_instance_worker_preflight_accepts_only_the_qualified_selected_lock(self):
         paired = tc.php_worker_directory(paired=True) / tc.COMPOSER_LOCK
         shared = tc.php_worker_directory(paired=False)
         entrypoint = shared / "worker.php"
-        self.assertEqual("3.50.0", tc.verify_instance_worker(paired, entrypoint))
+        self.assertEqual("3.70.0", tc.verify_instance_worker(paired, entrypoint))
         # A lock with any other SDK release is refused.
         older = json.loads(paired.read_text())
         for package in older["packages"]:
@@ -1241,7 +1241,7 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("-> 2 billed h -> $0.250 (limit $0.35)", result.stdout)
         self.assertIn("one possible replacement adds one billed target hour ($0.036)", result.stdout)
         self.assertIn("manual startup: pause guest package timers", result.stdout + result.stderr)
-        check = "Instance-transition worker preflight passed: published PHP SDK 3.50.0"
+        check = "Instance-transition worker preflight passed: published PHP SDK 3.70.0"
         self.assertIn(check, result.stdout)
         for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"},
                          {"DW_RACE_MAX_SPEND_USD": "0.40"}, {"DW_RACE_MAX_SPEND_USD": "0.24"}):

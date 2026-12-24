@@ -81,9 +81,10 @@ VARIANT_SWITCHES = {
 # Native's crate root moved from rust/src to src; either layout is searched.
 VARIANT_SOURCE_ROOTS = ("src", "rust/src")
 # Published PHP worker for negotiated v2 and local activities (first qualified
-# in #1435 at 3.38.0). Native 3.50 requires the registration token that SDK
-# 3.49.0 and later send, so both race workers use 3.50.0.
-INSTANCE_PHP_WORKER_PIN = ("3.50.0", "9672bfb0d8046341b6709510db8e44a9c50deec1")
+# in #1435 at 3.38.0). A Server refuses workers with an SDK that is too old, and
+# SDK 3.70.0 refuses a Server before 3.77. So both race workers use 3.70.0, and
+# a paired run can only compare sources from 3.77 on.
+INSTANCE_PHP_WORKER_PIN = ("3.70.0", "c745ec37d219168f8385717b91b1f48c635f622a")
 # The paired build uses the shared remote, local and long-steps workflow
 # entrypoint (long-steps since Server #1683).
 INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "bd8684a1a177d95f0cadd49752956cbfbaa29191815162d4d2639daac9981e41"
