@@ -1115,7 +1115,7 @@ where
             (Some(given), Some(note)) => Some(format!("{given} ({note})")),
             _ => given.or(note).map(str::to_owned),
         };
-        let message = super::cancellation::closed_message("cancelled", said.as_deref())?;
+        let message = super::cancellation::closed_message("cancelled", said.as_deref());
         if abandoned_tasks.is_empty() {
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE workflow_run_id=$1 AND status IN ('ready','leased')")
                 .bind(&run_id).execute(&mut **tx).await?;

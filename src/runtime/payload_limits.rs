@@ -212,6 +212,26 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
                 "reason": "malformed_json", "json_error": error})).await;
         }
     }
+    let named = if super::nul_characters::in_uri(&parts.uri) {
+        Err(vec!["path".to_owned()])
+    } else if super::nul_characters::possible(&bytes) {
+        super::json_body::from_slice(&bytes).map_or(Ok(None), super::nul_characters::settle)
+    } else {
+        Ok(None)
+    };
+    match named {
+        Ok(Some(cleaned)) => bytes = cleaned,
+        Ok(None) => {}
+        Err(fields) => {
+            let errors = fields.into_iter().map(|field| {
+                let message = format!("The {field} field must not contain a NUL character.");
+                (field, vec![message])
+            }).collect();
+            if let Some(super::RuntimeError::Protocol { status, response }) = super::validation::failure(errors) {
+                return refuse(status, response).await;
+            }
+        }
+    }
     next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 

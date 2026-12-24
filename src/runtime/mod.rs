@@ -151,6 +151,7 @@ mod redrive_plan;
 mod replay_clock;
 mod memos;
 pub mod mysql;
+mod nul_characters;
 mod namespace_cleanup;
 mod namespaces;
 mod nexus_operations;
