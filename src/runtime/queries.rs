@@ -401,7 +401,12 @@ where
                 Self::query(DB::QUERY_CACHE_DELETE).bind(&key).execute(&mut **tx).await?;
                 continue;
             }
-            let mut task: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
+            // One entry that can't be read never stops the queries of other
+            // runs (Server #2210). It ends when it expires.
+            let Ok(mut task) = serde_json::from_str::<Value>(&DB::string(&row, "value")?) else {
+                eprintln!("{}", json!({"event": "query_entry_unreadable", "query_task_id": id, "namespace": namespace}));
+                continue;
+            };
             // A member must be this namespace's task under its own id.
             if task["query_task_id"] != id.as_str() || task["namespace"] != namespace {
                 continue;
