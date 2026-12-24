@@ -105,6 +105,8 @@ mod parallel_cancellation;
 mod unscheduled_group_cancellation;
 #[path = "execution/delivered_condition_waits.rs"]
 mod delivered_condition_waits;
+#[path = "execution/scoped_child_cancellations.rs"]
+mod scoped_child_cancellations;
 #[path = "execution/cleanup_steps.rs"]
 mod cleanup_steps;
 #[path = "execution/steps_before_cancellation.rs"]

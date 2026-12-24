@@ -689,12 +689,7 @@ where
         if let Some(reason) = reason {
             payload["reason"] = json!(reason);
         }
-        Self::append(tx, &boundary.child_run, "CooperativeCancellationRequested", payload, None, Some(&request_id)).await?;
-        if !Self::turn_open(tx, &boundary.child_run).await? {
-            Self::create_task(tx, &boundary.child_run, &DB::string(&run, "queue")?, "workflow", json!({
-                "resume_source_kind": "cancellation_request", "resume_source_id": request_id, "workflow_command_id": request_id})).await?;
-        }
-        tx.summary_changed(&boundary.child_run);
+        Self::announce_cancellation(tx, &boundary.child_run, &DB::string(&run, "queue")?, &request_id, payload).await?;
         Ok(RequestOutcome { outcome: "accepted", rejection: None, command_id: request_id, diagnostics: None })
     }
 }

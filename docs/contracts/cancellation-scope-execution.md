@@ -155,6 +155,10 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `cancellation_cleanup` out, alone or in a group. The Server then takes the
   delivery from history, so that the run's cancellation doesn't stop it. The
   other members of its group can be of any kind (Server #2073).
+- A shield holds the run's cancellation back from everything inside it. A
+  prepared local activity in a shield, alone or in a group, therefore runs in
+  a cancelled run without a proof, before the delivery and after it, until the
+  cleanup time is over or the workflow cancels the scope itself (Server #2195).
 
 ## The `request_scope_cancellation` command
 
@@ -358,6 +362,13 @@ ends at that deadline, with `cancellation_cleanup.outcome: "deadline_expired"`.
 | The debug view of A or B | `cancellation_cascade.runs` lists the whole chain. |
 | Cancel the workflow ID again | `200` with `duplicate: true`, the `run_id` of B, and B's request with the same deadline. |
 | Cancel run A by its run ID again | `409 selected_run_not_current` |
+
+**Every way in.** A run can be cancelled by a client, a schedule's overlap
+policy, its own time limit, its parent, its parent's close policy, a cancelled
+scope of its parent, or a service call. Each of them records
+`CooperativeCancellationRequested` and, in the same transaction, requests every
+open scope that isn't shielded, so a workflow that waits inside a scope gets
+the cancellation there (Server #2195).
 
 **Children.** A parent's cancellation goes to the current run of its child, also
 when that child continued as new or was retried. The parent records the

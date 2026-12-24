@@ -8,6 +8,7 @@ Runs, by workflow ID:
 - py-payment-declined, py-payment-redrive: failed after three activity
   attempts.
 - py-approval-*: waiting for the "approve" signal.
+- py-booking-refund: waiting on a timer; its cleanup fails when it is cancelled.
 - py-long-history: completed with more than one history page.
 - go-order-completed-1 to -5 (started by the Go worker): completed.
 - go-order-timer, go-order-update (started by the Go worker): waiting on a
@@ -45,6 +46,7 @@ async def start_runs(client: Client) -> None:
     starts = [("e2e.greeting", workflow_id, [f"guest {workflow_id[-3:]}"]) for workflow_id in GREETINGS]
     starts += [("e2e.payment", workflow_id, [f"order-{workflow_id}"]) for workflow_id in PAYMENTS]
     starts += [("e2e.approval", workflow_id, [workflow_id]) for workflow_id in APPROVALS]
+    starts.append(("e2e.booking", "py-booking-refund", ["py-booking-refund"]))
     starts.append(("e2e.long-history", "py-long-history", [180]))
     for workflow_type, workflow_id, arguments in starts:
         await client.start_workflow(
@@ -85,7 +87,7 @@ def expected_states() -> dict[str, tuple[str, str | None]]:
         states[workflow_id] = ("running", "condition")
     for index in range(1, 6):
         states[f"go-order-completed-{index}"] = ("completed", None)
-    for workflow_id in ("go-order-timer", "go-order-update"):
+    for workflow_id in ("go-order-timer", "go-order-update", "py-booking-refund"):
         states[workflow_id] = ("running", "timer")
     return states
 

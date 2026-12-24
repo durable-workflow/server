@@ -8,7 +8,7 @@ const PROTOCOL: &str = "1.20";
 pub(super) async fn worker(app: &Router) {
     let registered = request_protocol(app, "POST", "/api/worker/register",
         json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"python","supported_workflow_types":["echo"],
-            "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation","typed_search_attributes","memo_upserts","local_activities"],
+            "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation","nexus_cooperative_cancellation","typed_search_attributes","memo_upserts","local_activities"],
             "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}}), PROTOCOL).await;
     assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
 }

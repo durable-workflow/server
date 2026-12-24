@@ -408,6 +408,14 @@ fn context_request(context: &Value) -> Option<&str> {
     last_lineage(context)["request_id"].as_str()
 }
 
+/// Whether a `CancellationScopeDelivered` gave the workflow the run's own
+/// cancellation, and not one that the workflow asked for itself (Server #2195).
+pub(super) fn delivers_run_request(payload: &Value, run_id: &str, request_id: &str) -> bool {
+    payload["cancellation"]["lineage"].as_array().into_iter().flatten().any(|entry| {
+        entry["scope_id"] == ROOT && entry["workflow_run_id"] == run_id && entry["request_id"] == request_id
+    })
+}
+
 fn context_deadline(context: &Value) -> Option<DateTime<Utc>> {
     instant(&last_lineage(context)["cleanup_deadline_at"])
 }
@@ -1962,7 +1970,7 @@ store_methods! {
         // holds it. A scope that the cleanup opens is new work.
         let undelivered = DB::optional_number(&run, "cancellation_delivery_sequence")?.is_none();
         if requested && undelivered && !shield && (parent == ROOT || accepted(&events, parent)?.is_some()) {
-            Box::pin(self.request_scope(tx, run_id, &scope_id, Some(parent), None)).await?;
+            Box::pin(Self::request_scope(tx, run_id, &scope_id, Some(parent), None, self.workflow_task_lease_seconds)).await?;
         }
         Ok(opened(&event_id, &scope_id, parent, shield, sequence))
     }
@@ -2250,7 +2258,7 @@ store_methods! {
         }
         if preparing {
             // Requests and preparation commit together.
-            self.request_scope_descendants(tx, run_id, scope_id).await?;
+            Self::request_scope_descendants(tx, run_id, scope_id, self.workflow_task_lease_seconds).await?;
             Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
             events = Self::scope_events(tx, run_id).await?;
             scopes = self::scopes(&events, run_id)?;
@@ -2950,11 +2958,13 @@ store_methods! {
 
     /// `CancellationScopeDescendants::request`: records a request for every
     /// unshielded descendant not yet requested, with its parent's context.
-    pub(super) async fn request_scope_descendants(&self, tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str) -> Result<()> {
+    pub(super) async fn request_scope_descendants(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, lease_seconds: i64)
+        -> Result<()>
+    {
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
         for scope in descendants(&scopes, scope_id)? {
-            Box::pin(self.request_scope(tx, run_id, &scope.id, Some(&scope.parent), None)).await?;
+            Box::pin(Self::request_scope(tx, run_id, &scope.id, Some(&scope.parent), None, lease_seconds)).await?;
         }
         Ok(())
     }
@@ -2968,7 +2978,7 @@ store_methods! {
     {
         let request = request_command(command)?;
         let task_id = DB::string(task, "id")?;
-        let accepted = Box::pin(self.request_scope(tx, run_id, &request.scope_id, None, Some(&request))).await?;
+        let accepted = Box::pin(Self::request_scope(tx, run_id, &request.scope_id, None, Some(&request), self.workflow_task_lease_seconds)).await?;
         let payload = json!({"schema": REQUEST_STEP_SCHEMA, "workflow_run_id": run_id, "sequence": sequence, "scope_id": request.scope_id,
             "request_outcome": if accepted.created { "accepted" } else { "existing" }, "request_id": accepted.request_id,
             "request_history_event_id": accepted.event_id, "reason": request.reason,
@@ -3169,8 +3179,8 @@ store_methods! {
     /// `CancellationScopeRequestConflicted` once instead. A new request
     /// bounds live claims to the cleanup lease and leaves a workflow task
     /// when the run has none open.
-    async fn request_scope(&self, tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, parent_scope_id: Option<&str>,
-        direct: Option<&ScopeCancellationRequest>) -> Result<Accepted>
+    async fn request_scope(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, parent_scope_id: Option<&str>,
+        direct: Option<&ScopeCancellationRequest>, lease_seconds: i64) -> Result<Accepted>
     {
         let open = Self::query("SELECT id,status,lease_expires_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
             .bind(run_id).fetch_all(&mut **tx).await?;
@@ -3248,7 +3258,7 @@ store_methods! {
                 .bind(DB::bind_time(ceiling)).bind(run_id).execute(&mut **tx).await?;
         }
         let (run, _) = Self::scope_run(tx, run_id).await?;
-        let expiry = self.cancellation_lease_expiry(&run)?;
+        let expiry = Self::lease_expiry(&run, lease_seconds)?;
         for task in &open {
             if DB::string(task, "status")? == "leased"
                 && DB::optional_instant(task, "lease_expires_at")?.is_some_and(|lease| now() < lease && expiry < lease)
@@ -3388,6 +3398,15 @@ store_methods! {
     pub(super) async fn scope_requested(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str) -> Result<bool> {
         let events = Self::scope_events(tx, run_id).await?;
         Ok(accepted(&events, scope_id)?.is_some())
+    }
+
+    /// Whether a shield holds the run's cancellation back from this scope: the
+    /// scope or one around it is shielded, and the scope has no request.
+    pub(super) async fn scope_shielded(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str) -> Result<bool> {
+        let events = Self::scope_events(tx, run_id).await?;
+        let scopes = scopes(&events, run_id)?;
+        Ok(ancestry(&scopes, scope_id)?.iter().any(|around| find(&scopes, around).is_some_and(|scope| scope.shield))
+            && accepted(&events, scope_id)?.is_none())
     }
 
     /// `CancellationScopeHistory::isRecordedBefore`.

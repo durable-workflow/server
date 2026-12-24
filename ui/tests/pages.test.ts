@@ -91,4 +91,17 @@ describe('run page', () => {
     expect(wrapper.text()).toContain('Reason: The customer changed their mind');
     wrapper.unmount();
   });
+
+  it('says which error ended the cleanup of a cancelled run', async () => {
+    const run = {
+      workflow_id: 'order-1', run_id: 'RUN', workflow_type: 'order', namespace: 'default', task_queue: 'orders',
+      status: 'cancelled', status_bucket: 'failed', is_current_run: true, is_terminal: true,
+      closed_reason: 'cleanup_failed', cleanup_failure: { type: 'CardError', message: 'declined', activity_type: 'refund' },
+      started_at: '2026-12-23T12:00:00Z', closed_at: '2026-12-23T12:10:00Z',
+    };
+    const wrapper = await open('/flows/instances/order-1', { '/workflows/order-1': run });
+    expect(wrapper.text()).toContain('Cleanup failed');
+    expect(wrapper.text()).toMatch(/The cleanup failed in refund:\s*CardError: declined/);
+    wrapper.unmount();
+  });
 });

@@ -116,10 +116,13 @@ const CREATE_RULES: &Rules = &[
     ("allow_reacquire_after_failure", &[Rule::Nullable, Rule::Boolean]),
     ("registration_token", REGISTRATION_TOKEN_RULES),
 ];
+/// The reason an SDK closes a session with when its worker stops.
+const WORKER_SHUTDOWN: &str = "worker_shutdown";
 /// A heartbeat or a close.
 const LEASE_RULES: &Rules = &[
     ("worker_id", &[Rule::Required, Rule::String, Rule::Max(255)]),
     ("lease_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(1), Rule::Max(MAX_LEASE_SECONDS)]),
+    ("reason", &[Rule::Nullable, Rule::String, Rule::Max(255)]),
     ("registration_token", REGISTRATION_TOKEN_RULES),
 ];
 
@@ -795,7 +798,9 @@ store_methods! {
         Ok(answer)
     }
 
-    /// `DELETE /api/worker/sessions/{sessionId}`.
+    /// `DELETE /api/worker/sessions/{sessionId}`. A worker that stops closes its
+    /// sessions too. Their work isn't done, so another worker can take such a
+    /// session over at once, as after a lost holder (Server #2196).
     pub(crate) async fn close_worker_session(&self, session_id: &str, body: Value) -> Result<Answer> {
         let body = checked(&body, LEASE_RULES)?;
         let worker_id = body["worker_id"].as_str().unwrap_or_default();
@@ -809,7 +814,15 @@ store_methods! {
             return Ok(failure("session_not_found", "Worker session was not found.", StatusCode::NOT_FOUND, Map::new()));
         };
         let owner = session.lease_owner.as_deref() == Some(worker_id);
-        let answer = if session.status == "closed" && owner {
+        let released = owner && body["reason"] == WORKER_SHUTDOWN && session.status != "closed" && session.allow_reacquire_after_failure;
+        let answer = if released {
+            if session.status == "active" {
+                session.status = "orphaned".into();
+                session.failure_reason = Some(WORKER_SHUTDOWN.into());
+                self.save(&mut tx, &session).await?;
+            }
+            success("closed", self.snapshot(&mut tx, &session).await?, StatusCode::OK)
+        } else if session.status == "closed" && owner {
             success("already_closed", self.snapshot(&mut tx, &session).await?, StatusCode::OK)
         } else if !owner {
             failure("session_owner_mismatch", "Worker session lease is owned by another worker.", StatusCode::CONFLICT,
@@ -822,6 +835,9 @@ store_methods! {
             success("closed", self.snapshot(&mut tx, &session).await?, StatusCode::OK)
         };
         tx.commit().await?;
+        if released {
+            self.wake.notify_waiters();
+        }
         Ok(answer)
     }
 

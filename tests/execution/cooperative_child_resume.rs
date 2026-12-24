@@ -1,7 +1,7 @@
 use super::{cooperative_children::*, *};
 
 pub(super) async fn parent_task(database: &TestDatabase, run: &Value) -> Value {
-    let query = "SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id";
+    let query = "SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY id";
     macro_rules! task {
         ($pool:expr, $query:expr) => {{
             let pool = $pool;
@@ -33,7 +33,7 @@ pub(super) async fn parent_task(database: &TestDatabase, run: &Value) -> Value {
                 .connect_with(options.as_ref().clone())
                 .await
                 .unwrap(),
-            "SELECT id FROM workflow_tasks WHERE workflow_run_id=? AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id"
+            "SELECT id FROM workflow_tasks WHERE workflow_run_id=? AND task_type='workflow' AND status='ready' ORDER BY id"
         ),
     }
 }
@@ -174,17 +174,18 @@ async fn resolution(leased: bool, outcome: &str, missing: bool, rollback: bool) 
     let result = child_outcome(&app, &child, outcome).await;
     assert_eq!(result.0, StatusCode::OK, "{}", result.1);
     assert_eq!(child_claim(&database, &root).await, original);
+    // The history of a task that a worker already holds can end before the
+    // child's outcome, so the parent gets another task (Server #2195).
+    let resume = parent_task(&database, &parent).await;
+    assert_eq!(resume["task_id"] == root["task_id"], !leased, "{resume}");
     let projected = wait(&database, &parent).await;
     if missing {
         assert!(projected.is_null());
     } else {
         assert_eq!(projected["task_backed"], true, "{projected}");
-        assert_eq!(projected["task_id"], root["task_id"]);
+        assert_eq!(projected["task_id"], resume["task_id"]);
         assert_eq!(projected["task_type"], "workflow");
-        assert_eq!(
-            projected["task_status"],
-            if leased { "leased" } else { "ready" }
-        );
+        assert_eq!(projected["task_status"], "ready");
         assert_eq!(projected["source_status"], outcome);
         assert_eq!(
             projected["status"],
@@ -197,19 +198,7 @@ async fn resolution(leased: bool, outcome: &str, missing: bool, rollback: bool) 
         assert_eq!(projected["history_authority"], "typed_history");
         assert!(projected["history_unsupported_reason"].is_null());
     }
-    assert_eq!(
-        parent_task(&database, &parent).await["task_id"],
-        root["task_id"]
-    );
-    export(
-        &database,
-        &app,
-        &parent,
-        &root,
-        if leased { "leased" } else { "ready" },
-        &projected,
-    )
-    .await;
+    export(&database, &app, &parent, &resume, "ready", &projected).await;
     let parent_events = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;
     let duplicate = child_outcome(&app, &child, outcome).await;
     if outcome == "terminated" {

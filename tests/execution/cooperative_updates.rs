@@ -83,7 +83,11 @@ async fn verify_closed(
     pending: &Value,
     outcome: &str,
 ) -> Value {
-    let receipt = closed_receipt(app, run, update, if outcome == "deadline_expired" { "cleanup_timed_out" } else { "cancelled" }).await;
+    let receipt = closed_receipt(app, run, update, match outcome {
+        "deadline_expired" => "cleanup_timed_out",
+        "failed" => "cleanup_failed",
+        _ => "cancelled",
+    }).await;
     let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
     let events = history.as_array().unwrap();
     let terminal = events
@@ -197,7 +201,8 @@ async fn worker_terminal(failed: bool, rollback: bool) {
     let done = finish_task(&app, &root, commands.clone()).await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
     assert_eq!(done.1["run_status"], "cancelled");
-    let receipt = verify_closed(&app, &run, &update, &request, "completed").await;
+    let outcome = if failed { "failed" } else { "completed" };
+    let receipt = verify_closed(&app, &run, &update, &request, outcome).await;
     reference_after(&database, &app, &run, before).await;
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let event = history
@@ -221,7 +226,7 @@ async fn worker_terminal(failed: bool, rollback: bool) {
     let cold = database.open().await.unwrap();
     let app = router(cold.clone());
     assert_eq!(
-        verify_closed(&app, &run, &update, &request, "completed").await,
+        verify_closed(&app, &run, &update, &request, outcome).await,
         receipt
     );
     assert!(claim(&app, 0).await.is_null());

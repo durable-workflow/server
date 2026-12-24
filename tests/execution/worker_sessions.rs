@@ -490,3 +490,98 @@ async fn only_an_opted_in_worker_claims_a_session_activity_and_holds_the_session
     assert_eq!((status, shown["session"]["status"].clone(), shown["session"]["lease_owner"].clone()),
         (StatusCode::OK, json!("active"), json!("opted")), "{shown}");
 }
+
+async fn close(app: &Router, worker: &str, session: &str, reason: Value) -> (StatusCode, Value) {
+    request(app, "DELETE", &format!("/api/worker/sessions/{session}"), json!({"worker_id":worker,"reason":reason})).await
+}
+
+async fn session_state(app: &Router, session: &str) -> (Value, Value, Value) {
+    let (status, shown) = request(app, "GET", &format!("/api/worker-sessions/{session}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    let session = &shown["session"];
+    (session["status"].clone(), session["failure_reason"].clone(), session["lease_owner"].clone())
+}
+
+/// Completes the session's activity that `worker` holds, and schedules the next one.
+async fn next_step(app: &Router, worker: &str, activity: &Value, session: &Value) {
+    let (status, body) = request(app, "POST", &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()),
+        json!({"lease_owner":worker,"activity_attempt_id":activity["activity_attempt_id"],"result":envelope(Payload::Null)})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = poll(app, worker, "workflow").await;
+    let (status, body) = finish_task(app, &task, json!([bound(session.clone())])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// A worker that stops in the ordinary way closes its sessions with the reason
+// `worker_shutdown`. Another worker takes them over at once, also one that
+// already waits in a poll, and again after the next restart (Server #2196).
+#[tokio::test]
+async fn a_worker_that_stops_leaves_its_sessions_to_the_next_one() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for name in ["first", "second", "third"] {
+        session_worker(&app, name, json!(["worker_sessions"])).await;
+    }
+    start(&app, "restarted").await;
+    let session = json!({"session_id":"files","lease_seconds":3600});
+    let task = poll(&app, "first", "workflow").await;
+    let (status, done) = finish_task(&app, &task, json!([bound(session.clone())])).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let mut activity = poll(&app, "first", "activity").await;
+
+    for (stopping, next) in [("first", "second"), ("second", "third")] {
+        assert_eq!(activity["worker_session"]["lease_owner"], stopping, "{activity}");
+        next_step(&app, stopping, &activity, &session).await;
+        assert!(poll(&app, next, "activity").await.is_null(), "{stopping} still holds the session");
+        let began = std::time::Instant::now();
+        let waiting = tokio::spawn({
+            let app = app.clone();
+            async move { poll_with_timeout(&app, next, "activity", 20).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The answer can get lost, and the worker closes the session again.
+        let (status, closed) = close(&app, stopping, "files", json!("worker_shutdown")).await;
+        assert_eq!((status, &closed["outcome"], &closed["admitted"], &closed["session"]["status"]),
+            (StatusCode::OK, &json!("closed"), &json!(true), &json!("orphaned")), "{closed}");
+        activity = waiting.await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(10), "the waiting poll takes the session at once: {:?}", began.elapsed());
+        assert_eq!(session_state(&app, "files").await, (json!("active"), Value::Null, json!(next)));
+        let (status, late) = close(&app, stopping, "files", json!("worker_shutdown")).await;
+        assert_eq!((status, &late["reason"]), (StatusCode::CONFLICT, &json!("session_owner_mismatch")), "{late}");
+    }
+}
+
+// Only a stopping worker leaves a session open. One that was closed for any
+// other reason stays closed when its worker stops, and so does one that no
+// other worker may take over; an expired one doesn't come back.
+#[tokio::test]
+async fn a_session_that_was_closed_on_purpose_stays_closed_when_its_worker_stops() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    session_worker(&app, "holder", json!(["worker_sessions"])).await;
+    session_worker(&app, "other", json!(["worker_sessions"])).await;
+    let reacquire = |session: &str| create(&app, json!({"worker_id":"other","session_id":session}));
+    for (session, reason) in [("without-a-reason", Value::Null), ("by-an-activity", json!("closed_by_activity"))] {
+        let (status, created) = create(&app, json!({"worker_id":"holder","session_id":session})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (status, closed) = close(&app, "holder", session, reason).await;
+        assert_eq!((status, &closed["session"]["status"]), (StatusCode::OK, &json!("closed")), "{closed}");
+        let (status, again) = close(&app, "holder", session, json!("worker_shutdown")).await;
+        assert_eq!((status, &again["outcome"]), (StatusCode::OK, &json!("already_closed")), "{again}");
+        let (status, refused) = reacquire(session).await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("session_closed")), "{refused}");
+    }
+
+    let (status, created) = create(&app, json!({"worker_id":"holder","session_id":"mine","allow_reacquire_after_failure":false})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, closed) = close(&app, "holder", "mine", json!("worker_shutdown")).await;
+    assert_eq!((status, &closed["session"]["status"]), (StatusCode::OK, &json!("closed")), "{closed}");
+
+    let (status, created) = create(&app, json!({"worker_id":"holder","session_id":"short","ttl_seconds":1})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (status, closed) = close(&app, "holder", "short", json!("worker_shutdown")).await;
+    assert_eq!((status, &closed["session"]["failure_reason"]), (StatusCode::OK, &json!("ttl_expired")), "{closed}");
+    let (status, refused) = reacquire("short").await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("session_reacquire_disallowed")), "{refused}");
+}

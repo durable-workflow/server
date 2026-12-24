@@ -265,6 +265,11 @@
       "additionalProperties": true,
       "properties": {
         "worker_id": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "reason": {
+          "type": ["string", "null"],
+          "maxLength": 255,
+          "description": "Why the session is closed. A worker that stops sends worker_shutdown: the session then becomes orphaned, and another worker can take it over at once if allow_reacquire_after_failure is true. With any other reason, or none, the session is closed for good."
+        },
         "registration_token": { "$ref": "#/$defs/workerRegistrationToken" }
       }
     },
@@ -434,7 +439,7 @@
     },
     "workerSessionFailureReason": {
       "type": ["string", "null"],
-      "enum": [null, "ttl_expired", "lease_expired", "worker_heartbeat_stale", "worker_registration_replaced"]
+      "enum": [null, "ttl_expired", "lease_expired", "worker_heartbeat_stale", "worker_registration_replaced", "worker_shutdown"]
     }
   }
 }
