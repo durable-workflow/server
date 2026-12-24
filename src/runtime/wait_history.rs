@@ -5,6 +5,7 @@
 //! the run's wait-related history on each use: one query through the
 //! `workflow_run_id` index, limited to those event types and columns. The
 //! fold indexes waits by id, so it is linear in that history.
+use super::claims::{CLAIM_HISTORY_CUT, CLAIM_KEY};
 use super::{Result, backend::Backend, store::Store, transaction::Transaction};
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -606,7 +607,7 @@ where
             let last = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1")
                 .bind(run_id).fetch_optional(&mut **tx).await?.map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten();
             if let Some(payload) = last {
-                waits.after_claim(payload[super::cooperative::CLAIM_KEY][super::cooperative::CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX));
+                waits.after_claim(payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX));
             }
         }
         Ok(waits)

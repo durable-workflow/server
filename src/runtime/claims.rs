@@ -1,0 +1,10 @@
+//! What a workflow task's payload keeps about its claim.
+
+/// The claim in the payload.
+pub(super) const CLAIM_KEY: &str = "_server_workflow_claim";
+/// The history that a workflow task was handed out with, as the run's last
+/// history sequence then.
+pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequence";
+/// When the claim began. The workflow goes on with this time after a
+/// condition that this claim found true.
+pub(super) const CLAIM_STARTED_AT: &str = "started_at";
