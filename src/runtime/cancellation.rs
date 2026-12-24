@@ -507,8 +507,10 @@ where
     /// closing transaction, before the terminal event, so nothing is ever
     /// appended after that event. An activity cancellation carries
     /// `cancellation_reason: run_closed`, which replay never treats as an
-    /// outcome the workflow observed. Only the run's open activity and timer
-    /// tasks are cancelled; the closing workflow task is the caller's.
+    /// outcome the workflow observed. The run's other open tasks end with it,
+    /// also a workflow task that a later wake left behind: one task takes
+    /// everything that arrived, so a second one may be ready when the first
+    /// closes the run. The closing workflow task is the caller's.
     /// An activity under the abandon cancellation policy is cancelled here
     /// too. Native keeps one running only past a cooperative cancellation's
     /// close (#971), so no `abandoned_activities` list is written. Children
@@ -519,15 +521,17 @@ where
         closing_task_id: &str,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
+        // Read first: an update that finds no row would lock the gap on MySQL.
+        let open = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased') AND id<>$2 ORDER BY id")
+            .bind(run_id).bind(closing_task_id).fetch_all(&mut **tx).await?;
+        for task in open {
+            Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE id=$1")
+                .bind(DB::string(&task, "id")?).execute(&mut **tx).await?;
+        }
         let activities = Self::query("SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND status IN ('pending','running') ORDER BY sequence, id")
             .bind(run_id).fetch_all(&mut **tx).await?;
         let timers = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND status='pending' ORDER BY sequence, id")
             .bind(run_id).fetch_all(&mut **tx).await?;
-        if activities.is_empty() && timers.is_empty() {
-            return Ok(());
-        }
-        Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE workflow_run_id=$1 AND task_type IN ('activity','timer') AND status IN ('ready','leased') AND id<>$2")
-            .bind(run_id).bind(closing_task_id).execute(&mut **tx).await?;
         Self::cancel_open_activities(tx, run_id, None, activities, at, Some(CLOSED_RUN_CANCELLATION)).await?;
         for timer in timers {
             let timer_id = DB::string(&timer, "id")?;

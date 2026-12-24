@@ -205,11 +205,31 @@ fn replay() {
 #[test]
 fn a_query_after_the_clock_moves_is_answered() {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let scenario = scenarios::SCENARIOS.iter().find(|scenario| scenario.name == "mixed").expect("the mixed scenario");
-    let actions: Vec<model::Action> = "register[s+q+u],start,poll-workflow,turn-step,advance-clock,query:state"
-        .split(',')
-        .map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}")))
-        .collect();
+    answers_the_query("register[s+q+u],start,poll-workflow,turn-step,advance-clock,query:state");
+}
+
+/// An activity ends and a timer fires before the next turn, which takes both
+/// and completes the run. The task of the second wake ends with the run, so
+/// it doesn't hold a query of the closed run.
+#[test]
+fn a_query_of_a_run_that_closed_before_its_last_wake_is_answered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let closed = "register[s+q+u],start,signal:stop=now,poll-workflow,turn-step,poll-activity,complete-activity,advance-clock,poll-workflow,turn-step";
+    answers_the_query(&format!("{closed},query:state"));
+    let scenario = mixed();
+    let actions = closed.split(',').map(|step| scenario.parse(step).unwrap()).collect();
+    let state = explore::block_on(move || explore::reached(scenario, actions));
+    assert!(!state.iter().any(|part| part.starts_with("pending_workflow_tasks")), "{state:#?}");
+}
+
+fn mixed() -> &'static model::Scenario {
+    scenarios::SCENARIOS.iter().find(|scenario| scenario.name == "mixed").expect("the mixed scenario")
+}
+
+fn answers_the_query(steps: &str) {
+    let scenario = mixed();
+    let actions: Vec<model::Action> =
+        steps.split(',').map(|step| scenario.parse(step).unwrap_or_else(|| panic!("unknown step {step:?}"))).collect();
     let (_, result) = explore::block_on(move || explore::replay(scenario, actions, false));
     if let Err((failure, diagnosis)) = result {
         panic!("[{}] {}\n{diagnosis}", failure.invariant, failure.message);
