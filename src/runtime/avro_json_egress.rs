@@ -764,7 +764,7 @@ mod tests {
         // A deterministic decline marks the task it returns.
         let limits = Limits::new(TEST_BUDGET.response_bytes, Some(TEST_BUDGET.binary_bytes));
         store.decline_strict_activity_delivery(&again["task"], &token, Some("strict-poll"),
-            Some(mark(Reason::ArgumentsOverBudget, limits))).await.unwrap();
+            Some((super::super::avro_json_strict::MARK_KEY, mark(Reason::ArgumentsOverBudget, limits)))).await.unwrap();
         let marks = store.strict_marks(None, Some("egress")).await.unwrap();
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].1[super::super::avro_json_strict::MARK_KEY]["reason"], "arguments_over_budget");

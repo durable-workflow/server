@@ -267,7 +267,7 @@ store_methods! {
     /// with the same request ID polls afresh, and mark the task when the
     /// decline is deterministic. The worker was sent nothing.
     pub(crate) async fn decline_strict_activity_delivery(
-        &self, task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<Value>,
+        &self, task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<(&'static str, Value)>,
     ) -> Result<()> {
         let task_id = text(task, "task_id")?;
         let body = json!({"activity_attempt_id": task["activity_attempt_id"], "lease_owner": task["lease_owner"],
@@ -280,8 +280,8 @@ store_methods! {
         }
         let at = store::now();
         Self::delivery_activity(&mut tx, &row, &payload, at, &delivery).await?;
-        if let Some(mark) = mark {
-            payload[super::avro_json_strict::MARK_KEY] = mark;
+        if let Some((key, mark)) = mark {
+            payload[key] = mark;
         }
         Self::return_activity_delivery(&mut tx, &row, payload, &delivery, "released", at).await?;
         if let Some(request_id) = poll_request_id {
