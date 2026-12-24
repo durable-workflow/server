@@ -100,6 +100,10 @@ plan and region, and both hosts' CPU model, memory, OS, kernel and Docker
 version, plus every idle check. `summary.md` is the job summary table. Rep
 files and container logs sit next to them.
 
+The Durable Workflow PHP SDK changed from 3.50.0 to 3.70.0 with the run of
+27 December 2026. A jump between that run and the ones before it isn't the
+Server's alone.
+
 Target CPU during each rep (#1683): from the time the workers start until
 teardown, a small read-only container on the target writes one line a second.
 Each line holds the host's `/proc/stat` CPU counters, the run queue and every

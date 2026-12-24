@@ -82,15 +82,15 @@ class PinsTest(unittest.TestCase):
         self.assertIn("durable-workflow/sdk", sdk)
         self.assertIn("temporal/sdk", temporal)
         experimental = tc.composer_versions(tc.HARNESS / "workers/sdk-php-v2/composer.lock")
-        self.assertEqual("3.50.0", experimental["durable-workflow/sdk"])
-        self.assertEqual("3.50.0", sdk["durable-workflow/sdk"])
+        self.assertEqual("3.70.0", experimental["durable-workflow/sdk"])
+        self.assertEqual("3.70.0", sdk["durable-workflow/sdk"])
         self.assertIsNotNone(tc.uv_lock_version(ROOT / "scripts/perf/uv.lock", "temporalio"))
 
     def test_instance_worker_preflight_accepts_only_the_qualified_selected_lock(self):
         paired = tc.php_worker_directory(paired=True) / tc.COMPOSER_LOCK
         shared = tc.php_worker_directory(paired=False)
         entrypoint = shared / "worker.php"
-        self.assertEqual("3.50.0", tc.verify_instance_worker(paired, entrypoint))
+        self.assertEqual("3.70.0", tc.verify_instance_worker(paired, entrypoint))
         # A lock with any other SDK release is refused.
         older = json.loads(paired.read_text())
         for package in older["packages"]:
@@ -474,6 +474,7 @@ class TargetCpuTest(unittest.TestCase):
         }
         summary = tc.build_summary(config, {"hosts": {}}, slots, [])
         markdown = tc.render_summary(summary)
+        self.assertIn("changed from 3.50.0 to 3.70.0 with the run of 27 December 2026", markdown)
         self.assertIn("### Target CPU during the timed reps", markdown)
         self.assertIn("| five-steps | 1 | native-mysql | 20 | 8.0% | 8.0% | 8.0% | 2.0% | 2.0% | 54.0% |", markdown)
         self.assertIn("native-mysql 30.0%, mysql 15.0%, sampler 0.1%", markdown)
@@ -1241,7 +1242,7 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("-> 2 billed h -> $0.250 (limit $0.35)", result.stdout)
         self.assertIn("one possible replacement adds one billed target hour ($0.036)", result.stdout)
         self.assertIn("manual startup: pause guest package timers", result.stdout + result.stderr)
-        check = "Instance-transition worker preflight passed: published PHP SDK 3.50.0"
+        check = "Instance-transition worker preflight passed: published PHP SDK 3.70.0"
         self.assertIn(check, result.stdout)
         for override in ({"GITHUB_EVENT_NAME": "schedule"}, {"DW_RACE_GROUP_COMMIT_ABBA": "1"},
                          {"DW_RACE_MAX_SPEND_USD": "0.40"}, {"DW_RACE_MAX_SPEND_USD": "0.24"}):

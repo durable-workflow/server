@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "79064f2e908de821b50a858a2ea7d8b7",
+    "content-hash": "33bbbe7aa37f870d8fd003cff338b137",
     "packages": [
         {
             "name": "apache/avro",
@@ -146,16 +146,16 @@
         },
         {
             "name": "durable-workflow/sdk",
-            "version": "3.50.0",
+            "version": "3.70.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/durable-workflow/sdk-php.git",
-                "reference": "9672bfb0d8046341b6709510db8e44a9c50deec1"
+                "reference": "c745ec37d219168f8385717b91b1f48c635f622a"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/durable-workflow/sdk-php/zipball/9672bfb0d8046341b6709510db8e44a9c50deec1",
-                "reference": "9672bfb0d8046341b6709510db8e44a9c50deec1",
+                "url": "https://api.github.com/repos/durable-workflow/sdk-php/zipball/c745ec37d219168f8385717b91b1f48c635f622a",
+                "reference": "c745ec37d219168f8385717b91b1f48c635f622a",
                 "shasum": ""
             },
             "require": {
@@ -163,7 +163,7 @@
                 "composer-runtime-api": "^2.0",
                 "ext-json": "*",
                 "guzzlehttp/guzzle": "^7.8|^8.0",
-                "nesbot/carbon": "^2.72.6|^3.8.4",
+                "nesbot/carbon": "^3.15.2",
                 "pear/http_request2": "^2.8",
                 "php": "^8.1",
                 "psr/container": "^1.1|^2.0",
@@ -188,7 +188,7 @@
             "suggest": {
                 "ext-pcntl": "Required by framework console workers for graceful SIGINT and SIGTERM handling.",
                 "ext-sodium": "Required to use opt-in ProtectedValue v1 payload protection.",
-                "laravel/framework": "Enables the auto-discovered service-mode bridge on Laravel 12.74.0 or 13.44.1 and later releases of each major (the patched security minimums).",
+                "laravel/framework": "Enables the auto-discovered service-mode bridge on Laravel 12.77.0 or 13.46.0 and later releases of each major (the patched security minimums).",
                 "open-telemetry/api": "Optional worker tracing with the application's provider; supports API 1.10.1 and later in the 1.x line.",
                 "symfony/console": "Required with symfony/framework-bundle to run the Symfony 6.4, 7, and 8 worker command.",
                 "symfony/framework-bundle": "Enables the Symfony 6.4, 7, and 8 service-mode bundle."
@@ -205,14 +205,13 @@
                 },
                 "durable-workflow": {
                     "frameworks": {
-                        "laravel": "^12.74.0|^13.44.1",
+                        "laravel": "^12.77.0|^13.46.0",
                         "symfony": "^6.4|^7.0|^8.0"
                     },
-                    "product-train": "3.50.0",
+                    "product-train": "3.70.0",
                     "payload-codecs": [
                         "avro"
                     ],
-                    "message-streams": true,
                     "version-markers": true,
                     "workflow-streams": {
                         "contract": "durable-workflow.v2.workflow-streams.contract@1",
@@ -228,22 +227,15 @@
                         "authoring-command": "record_side_effect.workflow_stream",
                         "external-payload-references": "opaque-reference"
                     },
-                    "durable-selection": true,
                     "control-plane-version": "2",
+                    "minimum-server-version": "3.77.0",
                     "version-marker-command": "record_version_marker",
                     "version-marker-helpers": [
                         "patched",
                         "deprecatePatch"
                     ],
                     "worker-protocol-version": "1.20",
-                    "supported-server-versions": "2.5.0",
-                    "version-marker-history-event": "VersionMarkerRecorded",
-                    "supported-server-release-baselines": {
-                        "2": "2.5.0",
-                        "3": "3.0.0"
-                    },
-                    "message-streams-minimum-worker-protocol-version": "1.15",
-                    "durable-selection-minimum-worker-protocol-version": "1.19"
+                    "version-marker-history-event": "VersionMarkerRecorded"
                 }
             },
             "autoload": {
@@ -260,26 +252,25 @@
                     "name": "Durable Workflow Contributors"
                 }
             ],
-            "description": "PHP client and worker SDK for Durable Workflow Server",
+            "description": "Write long-running processes as ordinary PHP code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server.",
             "homepage": "https://php.durable-workflow.com/",
             "keywords": [
-                "cloud",
-                "durable",
+                "background-jobs",
+                "durable-execution",
                 "laravel",
                 "orchestration",
-                "php",
-                "sdk",
+                "saga",
                 "symfony",
-                "worker",
-                "workflow"
+                "workflow",
+                "workflow-engine"
             ],
             "support": {
                 "docs": "https://php.durable-workflow.com/",
                 "issues": "https://github.com/durable-workflow/sdk-php/issues",
                 "source": "https://github.com/durable-workflow/sdk-php"
             },
-            "time": "2026-12-09T12:32:36+00:00",
-            "published-time": "2026-12-09T12:34:56+00:00"
+            "time": "2026-12-24T17:41:51+00:00",
+            "published-time": "2026-12-24T18:42:08+00:00"
         },
         {
             "name": "guzzlehttp/guzzle",

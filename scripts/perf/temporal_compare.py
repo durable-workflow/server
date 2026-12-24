@@ -81,9 +81,10 @@ VARIANT_SWITCHES = {
 # Native's crate root moved from rust/src to src; either layout is searched.
 VARIANT_SOURCE_ROOTS = ("src", "rust/src")
 # Published PHP worker for negotiated v2 and local activities (first qualified
-# in #1435 at 3.38.0). Native 3.50 requires the registration token that SDK
-# 3.49.0 and later send, so both race workers use 3.50.0.
-INSTANCE_PHP_WORKER_PIN = ("3.50.0", "9672bfb0d8046341b6709510db8e44a9c50deec1")
+# in #1435 at 3.38.0). A Server refuses workers with an SDK that is too old, and
+# SDK 3.70.0 refuses a Server before 3.77. So both race workers use 3.70.0, and
+# a paired run can only compare sources from 3.77 on.
+INSTANCE_PHP_WORKER_PIN = ("3.70.0", "c745ec37d219168f8385717b91b1f48c635f622a")
 # The paired build uses the shared remote, local and long-steps workflow
 # entrypoint (long-steps since Server #1683).
 INSTANCE_PHP_WORKER_ENTRYPOINT_SHA256 = "bd8684a1a177d95f0cadd49752956cbfbaa29191815162d4d2639daac9981e41"
@@ -847,6 +848,8 @@ def render_summary(summary: dict[str, Any]) -> str:
         f"Durable Workflow PHP SDK {provenance.get('sdks', {}).get('durable-workflow/sdk', 'unknown')}; "
         f"Temporal PHP SDK {provenance.get('sdks', {}).get('temporal/sdk', 'unknown')} on RoadRunner {provenance.get('roadrunner_version', 'unknown')}; "
         f"{provenance.get('temporal_version', 'Temporal version unknown')}.",
+        "The Durable Workflow PHP SDK changed from 3.50.0 to 3.70.0 with the run of 27 December 2026. "
+        "A jump between that run and the ones before it isn't the Server's alone.",
         f"Each race: {config['workflows']} workflows of five sequential {config['step_milliseconds']} ms steps, "
         f"{config['workers']} workers per system, {config['reps']} reps after a {config['warmup_workflows']}-workflow warmup. "
         f"Order per race: {', '.join(config['system_order'])}; fresh database volumes for each.",
