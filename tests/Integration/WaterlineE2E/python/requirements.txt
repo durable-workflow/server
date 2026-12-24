@@ -11,9 +11,9 @@ certifi==2026.11.20 \
     #   durable-workflow
     #   httpcore
     #   httpx
-durable-workflow==2.44.0 \
-    --hash=sha256:3768def023d81940fb9a870e06f2087fe7c2fbf553d7f5946351c01fc1a6890d \
-    --hash=sha256:d9a12a5ad6d5db0d62a1d4ad8da8d1cd42f2a244c6f0df52ce81c7200a6df1a4
+durable-workflow==2.64.0 \
+    --hash=sha256:a9cf422d7c983d6c388e8ca90073652b0d22e275937cc93895400cf42d576dd0 \
+    --hash=sha256:daf3e04fae4a008a73f46588dca1fe549646f0e39446e8b46c4f7ad446761904
     # via -r requirements.in
 fastavro==1.14.0 \
     --hash=sha256:002fe4b095acf6a74ffb1c1d50d056720b48bcf50f3e2883ff86dfd2a88501d8 \

@@ -1,2 +1,2 @@
-go.durable-workflow.com/sdk v0.33.1 h1:2GEcKY27KBCyEiRTg3d+H1vU+Th4l2m9mIcDliHp16M=
-go.durable-workflow.com/sdk v0.33.1/go.mod h1:Bt7+2PutRA/Oj/BwNfm8UJm9jr/SwIaatTJGzqqRu6g=
+go.durable-workflow.com/sdk v1.27.0 h1:lobQBg16vWMegpR/8NNnN+4KNO1ILN+u3ejpRNBb1DM=
+go.durable-workflow.com/sdk v1.27.0/go.mod h1:Bt7+2PutRA/Oj/BwNfm8UJm9jr/SwIaatTJGzqqRu6g=

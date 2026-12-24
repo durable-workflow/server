@@ -132,10 +132,9 @@ func main() {
 		logger.Error("register handlers", "error", err)
 		os.Exit(1)
 	}
-	poll := 10
-	runner := worker.New(&registry, worker.RegistrationConfig{
+	runner := worker.New(&registry, worker.Config{
 		Endpoint: endpoint, Token: env("DW_WORKER_TOKEN"), TaskQueue: taskQueue,
-		WorkerID: "waterline-e2e-go-worker", PollTimeoutSeconds: &poll, Logger: logger,
+		WorkerID: "waterline-e2e-go-worker", PollTimeout: 10 * time.Second, Logger: logger,
 	})
 	sdk, err := client.New(client.Config{Endpoint: endpoint, Token: env("DW_OPERATOR_TOKEN")})
 	if err != nil {
