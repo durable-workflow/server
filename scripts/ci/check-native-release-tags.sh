@@ -764,6 +764,12 @@ grep -q '^    needs: \[plan, build-amd64, build-arm64, raw-protocol\]$' .github/
   || fail "publish must wait for the raw protocol gate."
 grep -q '^        run: python3 -I raw-protocol-client/conformance/raw-protocol/run.py --strict --report raw-protocol/report.json$' \
   .github/workflows/native-release.yml || fail "the raw protocol gate must run every scenario ordering."
+# Server #2209: the CI of every pull request runs the same client, so that a
+# change to the protocol moves both pins before the tag.
+raw_client_pins=$(grep -hE '^ +ref: [0-9a-f]{40} +# durable-workflow/\.github raw protocol client$' \
+  .github/workflows/native-release.yml .github/workflows/shared-server-fixtures.yml | awk '{print $2}')
+[[ $(wc -l <<<"$raw_client_pins") -eq 2 && $(sort -u <<<"$raw_client_pins" | wc -l) -eq 1 ]] \
+  || fail "native-release.yml and shared-server-fixtures.yml must pin the same raw protocol client."
 # Server #1012: the publish job generates both platform SBOMs from the
 # smoked digests before it tags anything, and attests both to the index in
 # both registries as SPDX predicates, so the step cannot silently disappear.

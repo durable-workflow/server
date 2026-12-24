@@ -277,25 +277,28 @@ test('the producer shares only three files with pinned actions and bounded reten
   assert.match(producer, /- name: Retire the owned debug build containers\n {8}if: always\(\)\n {8}run: \|\n {10}docker rm -f "\$RESOURCE_SCOPE-clean" "\$RESOURCE_SCOPE-build"/);
 });
 
-test('the upgrade test verifies the same-run artifact before installing the executable', () => {
-  const block = workflowJob('schema-upgrade');
-  assert.ok(block.includes('needs: [changes, native-debug-build]'));
-  assert.match(block, /if: \$\{\{ !cancelled\(\) && needs\.changes\.outputs\.run == 'true' && needs\.changes\.outputs\.full != 'false' \}\}/);
-  const download = block.slice(block.indexOf("      - name: Fetch this run's native debug server"),
-    block.indexOf("      - name: Verify and install this run's native debug server"));
-  assert.match(download, /actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c/);
-  assert.match(download, /name: \$\{\{ needs\.native-debug-build\.outputs\.artifact_name \}\}/);
-  assert.match(download, /digest-mismatch: error/);
-  assert.doesNotMatch(download, /continue-on-error|run-id:|repository:|matrix\.part/);
-  assert.match(block, /NATIVE_BUILD_RUN_ATTEMPT: \$\{\{ needs\.native-debug-build\.outputs\.producer_attempt \}\}/);
-  const verify = block.indexOf('node scripts/ci/native-debug-artifact.mjs verify native-debug-build');
-  const install = block.indexOf('install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server');
-  assert.ok(verify > 0 && install > verify);
+test('the upgrade test and the raw protocol client verify the same-run artifact before installing the executable', () => {
+  for (const id of ['schema-upgrade', 'raw-protocol']) {
+    const block = workflowJob(id);
+    assert.ok(block.includes('needs: [changes, native-debug-build]'));
+    assert.match(block, /if: \$\{\{ !cancelled\(\) && needs\.changes\.outputs\.run == 'true' && needs\.changes\.outputs\.full != 'false' \}\}/);
+    const download = block.slice(block.indexOf("      - name: Fetch this run's native debug server"),
+      block.indexOf("      - name: Verify and install this run's native debug server"));
+    assert.match(download, /actions\/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c/);
+    assert.match(download, /name: \$\{\{ needs\.native-debug-build\.outputs\.artifact_name \}\}/);
+    assert.match(download, /digest-mismatch: error/);
+    assert.doesNotMatch(download, /continue-on-error|run-id:|repository:|matrix\.part/);
+    assert.match(block, /NATIVE_BUILD_RUN_ATTEMPT: \$\{\{ needs\.native-debug-build\.outputs\.producer_attempt \}\}/);
+    const verify = block.indexOf('node scripts/ci/native-debug-artifact.mjs verify native-debug-build');
+    const install = block.indexOf('install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server');
+    assert.ok(verify > 0 && install > verify);
+  }
 });
 
 test('consumer preflight refuses a failed producer or missing identity before download', () => {
   for (const [id, producer, prefix, fetch] of [
     ['schema-upgrade', 'native-debug-build', 'native-debug-build', "      - name: Fetch this run's native debug server"],
+    ['raw-protocol', 'native-debug-build', 'native-debug-build', "      - name: Fetch this run's native debug server"],
     ['mysql-native-execution', 'native-postgres-test-build', 'native-postgres-tests', "      - name: Fetch this run's PostgreSQL test executables"],
     ['postgres-native-execution', 'native-postgres-test-build', 'native-postgres-tests', "      - name: Fetch this run's PostgreSQL test executables"],
   ]) {

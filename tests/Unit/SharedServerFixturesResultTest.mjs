@@ -191,7 +191,7 @@ test('the fixture jobs run only through the classifier and the result waits for 
   for (const id of fixtureJobs.filter(id => !roots.includes(id))) {
     // Database jobs wait for this run's verified executables; a failed
     // producer fails them at their preflight instead of skipping them.
-    const expected = id === 'schema-upgrade' ? '[changes, native-debug-build]' : '[changes, native-postgres-test-build]';
+    const expected = ['schema-upgrade', 'raw-protocol'].includes(id) ? '[changes, native-debug-build]' : '[changes, native-postgres-test-build]';
     assert.ok(blocks[id].split('\n').includes(`    needs: ${expected}`), `${id} needs ${expected}`);
     assert.ok(blocks[id].split('\n').includes(
       "    if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}"), id);
@@ -206,7 +206,7 @@ test('the fixture jobs run only through the classifier and the result waits for 
   assert.equal(workflowText.match(/actions: read/g).length, 1);
   // Every job other than the classifier and the result is a gated fixture job.
   assert.deepEqual(fixtureJobs.sort(), ['native-debug-build', 'native-postgres-test-build', 'native-tests',
-    'mysql-native-execution', 'schema-upgrade', 'postgres-native-execution'].sort());
+    'mysql-native-execution', 'schema-upgrade', 'raw-protocol', 'postgres-native-execution'].sort());
   // Server #1721: no job starts the published PHP Server or reads its baselines.
   assert.doesNotMatch(workflowText, /ServerParity|server-parity|durableworkflow\/server@|artisan/);
   const result = blocks.result;
@@ -232,6 +232,7 @@ const fixture = (result, run) => ({
   'native-postgres-test-build': {result, outputs: {}},
   'mysql-native-execution': {result, outputs: {}},
   'schema-upgrade': {result, outputs: {}},
+  'raw-protocol': {result, outputs: {}},
   'postgres-native-execution': {result, outputs: {}},
   'native-tests': {result, outputs: {}},
 });

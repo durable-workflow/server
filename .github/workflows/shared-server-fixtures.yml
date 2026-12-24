@@ -554,6 +554,69 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # The docs-only protocol client that gates the release (.github issue 823),
+  # against this run's Server. A change to the worker protocol that the client
+  # doesn't know yet then fails here and not after the tag (Server #2209).
+  raw-protocol:
+    name: Raw protocol client
+    needs: [changes, native-debug-build]
+    if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.changes.outputs.full != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RESOURCE_SCOPE: dw-raw-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Require a successful native debug producer
+        env:
+          NATIVE_BUILD_RESULT: ${{ needs.native-debug-build.result }}
+          NATIVE_BUILD_ARTIFACT: ${{ needs.native-debug-build.outputs.artifact_name }}
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-debug-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          test "$NATIVE_BUILD_RESULT" = success
+          [[ "$NATIVE_BUILD_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( NATIVE_BUILD_RUN_ATTEMPT <= GITHUB_RUN_ATTEMPT ))
+          test "$NATIVE_BUILD_ARTIFACT" = "native-debug-build-$GITHUB_RUN_ID-$NATIVE_BUILD_RUN_ATTEMPT"
+      - name: Fetch this run's native debug server
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.native-debug-build.outputs.artifact_name }}
+          path: native-debug-build
+          digest-mismatch: error
+      - name: Verify and install this run's native debug server
+        env:
+          NATIVE_BUILD_RUN_ATTEMPT: ${{ needs.native-debug-build.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p raw-protocol rust-target/debug
+          node scripts/ci/native-debug-artifact.mjs verify native-debug-build > raw-protocol/native-debug-build.json
+          install -m 0755 native-debug-build/server rust-target/debug/durable-workflow-server
+      # The commit that native-release.yml pins. check-native-release-tags.sh
+      # compares the two.
+      - name: Check out the reviewed raw protocol client
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: durable-workflow/.github
+          ref: 4f9c22669df9a827120acfa6ab284e96fff4bacd # durable-workflow/.github raw protocol client
+          path: raw-protocol-client
+          persist-credentials: false
+      - name: Run every raw protocol scenario against this run's Server
+        run: bash scripts/ci/raw-protocol.sh rust-target/debug/durable-workflow-server raw-protocol-client raw-protocol
+      - name: Retire this job's Server
+        if: always()
+        run: docker rm -f "$RESOURCE_SCOPE-server" >/dev/null 2>&1 || true
+      - name: Keep the raw protocol report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: raw-protocol-${{ github.run_attempt }}
+          path: raw-protocol
+          retention-days: 7
+          if-no-files-found: ignore
+
   # The PostgreSQL qualification and execution suites, in two shards per
   # supported major version.
   postgres-native-execution:
@@ -961,6 +1024,7 @@ jobs:
       - native-postgres-test-build
       - mysql-native-execution
       - schema-upgrade
+      - raw-protocol
       - postgres-native-execution
       - native-tests
     if: ${{ always() }}
