@@ -1072,6 +1072,8 @@ where
                 delivery_sequence = sequence;
             }
         }
+        // An error before the workflow got the cancellation isn't its cleanup's.
+        let failure = failure.filter(|_| delivery_id.is_some());
         let at = now();
         let expired = at >= deadline;
         let outcome = if expired {

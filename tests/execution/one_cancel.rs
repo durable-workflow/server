@@ -416,6 +416,17 @@ async fn a_cancelled_run_says_that_its_cleanup_failed() {
         &json!({"type": "CardError", "message": "declined", "activity_execution_id": failed["activity_execution_id"],
             "activity_type": "act", "sequence": failed["sequence"]})).await;
 
+    // The workflow failed before it got the cancellation, so its cleanup never began.
+    let run = start(&app, "not-delivered").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    assert_eq!(cancel(&app, "not-delivered", given.clone()).await.0, StatusCode::ACCEPTED);
+    finish(&app, &task, json!([fails(json!("KeyError"), "no such order")])).await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let last = &history.as_array().unwrap().last().unwrap()["payload"];
+    assert_eq!((&last["closed_reason"], &last["message"], &last["cancellation_cleanup"]["outcome"], &last["cancellation_cleanup"]["failure"]),
+        (&json!("cancelled"), &json!("Workflow cancelled: Sold out"), &json!("not_delivered"), &Value::Null), "{last}");
+    assert_eq!(described(&app, "not-delivered").await.get("cleanup_failure"), None);
+
     // Without a cancellation there is nothing that the marker could mean.
     start(&app, "not-cancelled").await;
     let task = cooperative_poll(&app, "workflow").await;
