@@ -271,7 +271,8 @@ async fn worker_terminal(fail: bool, rollback: bool) {
     let app = router(cold.clone());
     let finished = finish_task(&app, &root, commands.clone()).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
-    let history = closed(&app, &parent, &pending, if fail { "failed" } else { "completed" }, 1).await;
+    let outcome = if fail { "failed" } else { "completed" };
+    let history = closed(&app, &parent, &pending, outcome, 1).await;
     assert_eq!(child_claim(&database, &child).await, original_claim);
     assert_eq!(
         run_history(&app, &child["workflow_id"], &child["run_id"]).await,
@@ -288,7 +289,7 @@ async fn worker_terminal(fail: bool, rollback: bool) {
     cold.close().await;
     let again = database.open().await.unwrap();
     assert_eq!(
-        closed(&router(again.clone()), &parent, &pending, "completed", 1).await,
+        closed(&router(again.clone()), &parent, &pending, outcome, 1).await,
         history
     );
     again.close().await;

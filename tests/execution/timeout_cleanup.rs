@@ -322,7 +322,7 @@ async fn cleanup_failures_are_linked_and_the_interruption_marker_is_a_closed_set
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["reason"], "timeout_cleanup_interruption_not_active", "{body}");
     let mut unknown = marked.clone();
-    unknown["failure"]["interruption"] = json!("cancellation");
+    unknown["failure"]["interruption"] = json!("cancelled");
     let (status, body) = cleanup_finish(&app, &plain, json!([unknown])).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["reason"], "invalid_workflow_failure_interruption", "{body}");

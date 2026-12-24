@@ -201,7 +201,8 @@ async fn worker_terminal(failed: bool, rollback: bool) {
     let done = finish_task(&app, &root, commands.clone()).await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
     assert_eq!(done.1["run_status"], "cancelled");
-    let receipt = verify_closed(&app, &run, &update, &request, if failed { "failed" } else { "completed" }).await;
+    let outcome = if failed { "failed" } else { "completed" };
+    let receipt = verify_closed(&app, &run, &update, &request, outcome).await;
     reference_after(&database, &app, &run, before).await;
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let event = history
@@ -225,7 +226,7 @@ async fn worker_terminal(failed: bool, rollback: bool) {
     let cold = database.open().await.unwrap();
     let app = router(cold.clone());
     assert_eq!(
-        verify_closed(&app, &run, &update, &request, "completed").await,
+        verify_closed(&app, &run, &update, &request, outcome).await,
         receipt
     );
     assert!(claim(&app, 0).await.is_null());
