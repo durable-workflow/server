@@ -33,9 +33,47 @@ the commands up to the last local activity. So the next task has the outcome,
 and the activity doesn't run again. A worker that knows of the request can also
 end the task right behind the activity.
 
+## How a cleanup ends
+
+- **With a result, or with the cancellation itself:** the run closes as
+  `cancelled`, and its cleanup counts as completed. When the cancellation leaves
+  the workflow uncaught, the worker sends `fail_workflow` with
+  `"failure": {"interruption": "cancellation"}`. The Server answers
+  `409 cancellation_interruption_not_active` if nobody cancelled the run.
+- **With any other error:** the run closes as `cancelled` with the reason
+  `cleanup_failed`. Its `WorkflowCancelled` event has the error in
+  `cancellation_cleanup.failure`, and `GET /api/workflows/{id}` in
+  `cleanup_failure`: `type`, `message`, and the activity that it came from.
+
+**If you write your own worker, send the marker.** The Server doesn't guess from
+the name of an error whether it's the cancellation, because every language has
+its own. A `fail_workflow` without the marker is recorded as it was reported: as
+the error that ended the cleanup, with the reason `cleanup_failed`. Don't send
+the marker if a step of the cleanup failed, even if the error has the
+cancellation as its cause. Otherwise nobody sees that a refund is missing.
+
+## What a cleanup can do
+
+Everything a workflow can do otherwise: parallel groups, races, child
+workflows, waits for a signal or a condition, scopes. The time for the cleanup
+is the only limit, and the cancellation that started it reaches nothing that it
+starts.
+
+- **When the time is over**, the Server cancels the activities and timers that
+  are still open and closes the run with `cleanup_timed_out`. Every child
+  workflow follows its `parent_close_policy`. Without one it goes on.
+- **`continue_as_new` ends the cleanup.** The run closes as `cancelled` and no
+  new run starts.
+- **An update that arrives during the cleanup isn't handled.** It closes with
+  the run. To let somebody decide something during the cleanup, wait for a
+  signal.
+
 ## Activities
 
-Cancellation changes nothing about where and how an activity runs.
+Cancellation changes nothing about where and how an activity runs. Only the
+lease is shorter: an activity in the cleanup starts with one of at most 10
+seconds. A worker renews it while the activity runs, or the Server gives the
+activity to another worker.
 
 - **A running activity learns of the cancellation through its heartbeat.** The
   SDK tells it there in the way that's usual in its language, with an error or

@@ -271,7 +271,8 @@ async fn worker_terminal(fail: bool, rollback: bool) {
     let app = router(cold.clone());
     let finished = finish_task(&app, &root, commands.clone()).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
-    let history = closed(&app, &parent, &pending, "completed", 1).await;
+    let outcome = if fail { "failed" } else { "completed" };
+    let history = closed(&app, &parent, &pending, outcome, 1).await;
     assert_eq!(child_claim(&database, &child).await, original_claim);
     assert_eq!(
         run_history(&app, &child["workflow_id"], &child["run_id"]).await,
@@ -288,7 +289,7 @@ async fn worker_terminal(fail: bool, rollback: bool) {
     cold.close().await;
     let again = database.open().await.unwrap();
     assert_eq!(
-        closed(&router(again.clone()), &parent, &pending, "completed", 1).await,
+        closed(&router(again.clone()), &parent, &pending, outcome, 1).await,
         history
     );
     again.close().await;
@@ -375,11 +376,13 @@ async fn resolution_race(before_request: bool) {
     }
     let pending = root_request(&app, 30).await;
     // The request must reuse an ordinary child resume or create one cleanup task.
+    // A child that ends while a worker holds that task leaves one more, because
+    // the worker's history can end before it (Server #2195).
     let root = cooperative_poll(&app, "workflow").await;
     if !before_request {
         finish_child(&app, &child).await;
     }
-    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow' AND status IN ('ready','leased')").await, 1);
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow' AND status IN ('ready','leased')").await, if before_request { 1 } else { 2 });
     let reason = before_request.then_some("cancellation_delivery_not_eligible");
     reference(&database, &app, &parent, &pending, 1, "child", reason).await;
     let delivered = deliver(&app, &root, &pending, 1, "child").await;
@@ -419,7 +422,7 @@ async fn resolution_race(before_request: bool) {
 }
 
 #[tokio::test]
-async fn cooperative_children_post_request_resolution_reuses_parent_cleanup_claim() {
+async fn cooperative_children_post_request_resolution_wakes_the_parent_beside_its_claim() {
     resolution_race(false).await;
 }
 

@@ -138,7 +138,7 @@ fn instant(value: &Value) -> Option<DateTime<Utc>> {
 store_methods! {
     /// `PortableLocalActivityCleanup::snapshot` for the run's own request: a
     /// prefix may follow a root cancellation request only after the request
-    /// was delivered, starting past the delivered boundary, with the
+    /// was delivered, starting after it, with the
     /// delivery's context the request's own.
     async fn root_cleanup_proved(tx: &mut Transaction<'_, DB>, run: &DB::Row, start_sequence: i64) -> Result<bool> {
         let Some(request_id) = DB::optional_string(run, "cancellation_request_command_id")? else {
@@ -168,14 +168,9 @@ store_methods! {
         {
             return Ok(false);
         }
-        let span = match payload.get("sequence_span") {
-            None | Some(Value::Null) => 1,
-            Some(span) => match span.as_i64() {
-                Some(span) if span >= 1 && span <= i64::MAX - sequence => span,
-                _ => return Ok(false),
-            },
-        };
-        if start_sequence < sequence + span {
+        // A group that never started counts as one step or as its whole span,
+        // which `authored_sequence` knows for each SDK.
+        if start_sequence <= sequence {
             return Ok(false);
         }
         let requested = &DB::document_row(&request, "payload")?["cancellation"];
@@ -340,18 +335,18 @@ store_methods! {
             return Ok(response);
         }
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && checkpoint.kind == Kind::Group {
-            // An atomic group can prove cleanup on every member; anything
-            // else still needs the root delivery.
-            if let Some(reason) = Self::group_cleanup_refusal(&mut tx, &run, commands.len(), &checkpoint.members, checkpoint.start_sequence).await? {
+            // Its local activities belong to the cleanup, so the request is
+            // delivered, and then its other members may start too.
+            if let Some(reason) = Self::group_cleanup_refusal(&mut tx, &run, &checkpoint.members, checkpoint.start_sequence).await? {
                 tx.rollback().await?;
                 return refusal(reason);
             }
         } else if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
-            // Until the delivery, the steps before the wait at which the
-            // workflow sees the cancellation are recorded as a completion
-            // records them (Server #2085). Afterwards only cleanup is.
+            // Until the delivery, a prefix records what a completion does
+            // (Server #2085). Afterwards only cleanup is.
             let admitted = if DB::optional_number(&run, "cancellation_delivery_sequence")?.is_none() {
-                super::store::refused_under_request(commands, false, checkpoint.start_sequence - 1).is_none()
+                Self::carried_cancellation(&task)?
+                    || super::store::refused_under_request(commands, false, checkpoint.start_sequence - 1).is_none()
             } else {
                 Self::root_cleanup_proved(&mut tx, &run, checkpoint.start_sequence).await?
             };

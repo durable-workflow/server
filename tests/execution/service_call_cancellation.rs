@@ -12,7 +12,7 @@ use super::*;
 //   for the target to close (`ServiceOperationCancellation`), while a call it
 //   cannot reach refuses the request (`nexus_cooperative_cancellation_not_supported`).
 
-const BILLING: &str = "billing";
+pub(super) const BILLING: &str = "billing";
 const OPERATIONS: &str = "/api/service-endpoints/pay/services/invoices/operations";
 
 fn start_invoice(propagates: bool) -> Value {
@@ -24,7 +24,7 @@ fn start_invoice(propagates: bool) -> Value {
     operation
 }
 
-async fn billing_catalog(app: &Router) {
+pub(super) async fn billing_catalog(app: &Router) {
     namespaces::create(app, BILLING).await;
     for (path, body) in [
         ("/api/service-endpoints", json!({"endpoint_name": "pay"})),
@@ -41,7 +41,7 @@ async fn billing_catalog(app: &Router) {
     }
 }
 
-fn call_command(operation: &str, key: &str) -> Value {
+pub(super) fn call_command(operation: &str, key: &str) -> Value {
     json!({"type": "start_service_operation", "namespace": BILLING, "endpoint_name": "pay",
         "service_name": "invoices", "operation_name": operation, "request_payload": envelope(Payload::String("order-7".into())),
         "idempotency_key": key, "mode_override": "sync", "wait_for": "completed",
@@ -49,19 +49,19 @@ fn call_command(operation: &str, key: &str) -> Value {
 }
 
 /// Registers a worker on `queue` in `namespace` at protocol 1.20.
-async fn register_worker(app: &Router, namespace: &str, worker: &str, queue: &str, kind: &str, capabilities: Value) {
+pub(super) async fn register_worker(app: &Router, namespace: &str, worker: &str, queue: &str, kind: &str, capabilities: Value) {
     let body = json!({"worker_id": worker, "task_queue": queue, "runtime": "php", "supported_workflow_types": [kind],
         "supported_activity_types": [], "capabilities": capabilities});
     let (status, body) = namespaces::scoped(app, namespace, "POST", "/api/worker/register", body).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
-fn nexus_capable() -> Value {
+pub(super) fn nexus_capable() -> Value {
     json!(["cooperative_cancellation", "nexus_cooperative_cancellation"])
 }
 
 /// Polls `worker` on `queue` until it claims a workflow task.
-async fn claim(app: &Router, namespace: &str, worker: &str, queue: &str) -> Value {
+pub(super) async fn claim(app: &Router, namespace: &str, worker: &str, queue: &str) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let (status, body) = namespaces::scoped(app, namespace, "POST", "/api/worker/workflow-tasks/poll",
@@ -82,7 +82,7 @@ async fn poll_once(app: &Router, namespace: &str, worker: &str, queue: &str) -> 
     body["task"].clone()
 }
 
-async fn complete(app: &Router, namespace: &str, task: &Value, commands: Value) -> (StatusCode, Value) {
+pub(super) async fn complete(app: &Router, namespace: &str, task: &Value, commands: Value) -> (StatusCode, Value) {
     let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
     namespaces::scoped(app, namespace, "POST", &path, completion(task, commands)).await
 }

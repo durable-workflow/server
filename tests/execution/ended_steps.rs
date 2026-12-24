@@ -672,8 +672,8 @@ async fn a_request_the_workflow_has_not_seen_moves_to_the_continued_run() {
     let history = run_history(&app, &json!("race"), runs.last().unwrap()).await;
     assert!(has(&history, "ActivityCompleted") && has(&history, "WorkflowCancelled"), "{}", kinds(&history));
 
-    // Once it is delivered, only the cleanup is left: the run can't go on as
-    // another one.
+    // Once it is delivered, only the cleanup is left: a run that continues as
+    // new ends it, and starts no other run.
     start(&app, "seen").await;
     finish(&app, &next(&app, "test", "workflow").await.unwrap(), waiting()).await.unwrap();
     assert_eq!(request_cancellation(&app, "seen").await.0, StatusCode::ACCEPTED);
@@ -682,8 +682,12 @@ async fn a_request_the_workflow_has_not_seen_moves_to_the_continued_run() {
         json!({"request_id": task["cancellation_request"]["request_id"], "sequence": 1, "call_kind": "timer"})).await;
     assert_eq!(delivered["delivered"], true, "{delivered}");
     let (status, body) = call(&app, &task, "complete", json!({"commands": [{"type": "continue_as_new"}]})).await;
-    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("cancellation_cleanup_command_not_available")), "{body}");
-    finish(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await.unwrap();
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("cancelled")), "{body}");
+    let (_, seen) = request(&app, "GET", "/api/workflows/seen", Value::Null).await;
+    assert_eq!((&seen["run_id"], &seen["status"]), (&task["run_id"], &json!("cancelled")), "it starts no new run: {seen}");
+    let closed = run_history(&app, &json!("seen"), &task["run_id"]).await.as_array().unwrap().last().unwrap().clone();
+    assert_eq!((&closed["event_type"], closed["payload"]["message"].as_str().unwrap().contains("A cancelled workflow can't continue as new.")),
+        (&json!("WorkflowCancelled"), true), "{closed}");
 
     // The other order: the request goes to the run that is current now, and
     // a request that names the earlier run is refused.

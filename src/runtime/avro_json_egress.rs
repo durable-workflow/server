@@ -186,8 +186,7 @@ store_methods! {
         } else {
             None
         };
-        let avro = claim.provisional && blob.is_some()
-            && opted_in(&immutable["capabilities"])
+        let avro = claim.provisional && opted_in(&immutable["capabilities"])
             && DB::optional_document_row(&row, "capabilities")?.as_ref().is_some_and(opted_in)
             && DB::optional_string(&row, "arguments")?.as_deref() == blob;
         Ok(Some(Authority { avro, origin }))
@@ -251,11 +250,13 @@ store_methods! {
         if !valid_registration_token(token) { return Err(Decline::Transient); }
         let claim = Claim::from_response(answer).ok_or(Decline::Transient)?;
         if !claim.provisional { return Err(Decline::Transient); }
-        let blob = binary_arguments(answer, usize::MAX).ok_or(Decline::Deterministic(Reason::NotInline))?;
-        if blob.len() > budget.binary_bytes { return Err(Decline::Deterministic(Reason::ArgumentsOverBudget)); }
+        let blob = binary_arguments(answer, usize::MAX);
+        // An activity that was started without input has no arguments.
+        if blob.is_none() && answer["task"].get("arguments").is_some() { return Err(Decline::Deterministic(Reason::NotInline)); }
+        if blob.is_some_and(|blob| blob.len() > budget.binary_bytes) { return Err(Decline::Deterministic(Reason::ArgumentsOverBudget)); }
         let claim = &claim;
         let authority = |trace| async move {
-            tokio::time::timeout(AUTHORITY_TIMEOUT, self.activity_response_authority(claim, token, Some(blob), trace))
+            tokio::time::timeout(AUTHORITY_TIMEOUT, self.activity_response_authority(claim, token, blob, trace))
                 .await.ok()?.ok()?
         };
         if !authority(false).await.is_some_and(|active| active.avro) {
@@ -265,8 +266,7 @@ store_methods! {
         let response = Arc::clone(answer);
         let mut bytes = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let blob = binary_arguments(&response, usize::MAX).ok_or(Decline::Transient)?;
-            render_strict(&response, blob, budget, response_growth, trace)
+            render_strict(&response, binary_arguments(&response, usize::MAX), budget, response_growth, trace)
         }).await.map_err(|_| Decline::Transient)??;
         #[cfg(test)]
         if let Ok((encoded, resume)) = AFTER_ENCODE.try_with(Clone::clone) {
@@ -287,7 +287,7 @@ store_methods! {
 /// capability-digest headers leave is `response_over_budget`; any other
 /// overrun is `arguments_over_budget`.
 fn render_strict(
-    answer: &Value, blob: &str, budget: Budget, response_growth: usize, trace: bool,
+    answer: &Value, blob: Option<&str>, budget: Budget, response_growth: usize, trace: bool,
 ) -> std::result::Result<Vec<u8>, Decline> {
     let over = |fits_without_growth: bool| {
         Decline::Deterministic(if fits_without_growth && response_growth > 0 {
@@ -297,6 +297,9 @@ fn render_strict(
         })
     };
     let ceiling = budget.response_bytes.saturating_add(response_growth);
+    let Some(blob) = blob else {
+        return render_response(answer, &answer["task"], budget.response_bytes, trace).ok_or_else(|| over(false));
+    };
     let codec = ValueCodec::new().map_err(|_| Decline::Transient)?;
     codec.validate_inline_v1_structure(blob).map_err(|_| Decline::Deterministic(Reason::NotValue))?;
     let datum = codec.decode_ordered(blob).map_err(|_| Decline::Deterministic(Reason::NotValue))?;
@@ -764,7 +767,7 @@ mod tests {
         // A deterministic decline marks the task it returns.
         let limits = Limits::new(TEST_BUDGET.response_bytes, Some(TEST_BUDGET.binary_bytes));
         store.decline_strict_activity_delivery(&again["task"], &token, Some("strict-poll"),
-            Some(mark(Reason::ArgumentsOverBudget, limits))).await.unwrap();
+            Some((super::super::avro_json_strict::MARK_KEY, mark(Reason::ArgumentsOverBudget, limits)))).await.unwrap();
         let marks = store.strict_marks(None, Some("egress")).await.unwrap();
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].1[super::super::avro_json_strict::MARK_KEY]["reason"], "arguments_over_budget");

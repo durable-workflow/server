@@ -105,6 +105,10 @@ mod parallel_cancellation;
 mod unscheduled_group_cancellation;
 #[path = "execution/delivered_condition_waits.rs"]
 mod delivered_condition_waits;
+#[path = "execution/scoped_child_cancellations.rs"]
+mod scoped_child_cancellations;
+#[path = "execution/cleanup_steps.rs"]
+mod cleanup_steps;
 #[path = "execution/steps_before_cancellation.rs"]
 mod steps_before_cancellation;
 #[path = "execution/parallel_group_policies.rs"]
@@ -308,6 +312,8 @@ mod avro_json_workflow_task_responses;
 mod avro_json_strict_workflow_workers;
 #[path = "execution/avro_json_strict_activity_workers.rs"]
 mod avro_json_strict_activity_workers;
+#[path = "execution/strict_cleanup_activities.rs"]
+mod strict_cleanup_activities;
 
 #[path = "execution/lock_free_waiting.rs"]
 mod lock_free_waiting;

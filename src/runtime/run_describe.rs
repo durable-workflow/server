@@ -412,9 +412,14 @@ where
         if matches!(DB::string(run, "status")?.as_str(), "cancelled" | "terminated")
             && let Some(closed) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCancelled','WorkflowTerminated') ORDER BY sequence DESC LIMIT 1")
                 .bind(&run_id).fetch_optional(&mut **tx).await?
-            && let Some(reason) = DB::document_row(&closed, "payload")?["reason"].as_str()
         {
-            fields.insert("stop_reason".into(), json!(reason));
+            let closed = DB::document_row(&closed, "payload")?;
+            if let Some(reason) = closed["reason"].as_str() {
+                fields.insert("stop_reason".into(), json!(reason));
+            }
+            if closed["cancellation_cleanup"]["failure"].is_object() {
+                fields.insert("cleanup_failure".into(), closed["cancellation_cleanup"]["failure"].clone());
+            }
         }
         Ok(fields)
     }

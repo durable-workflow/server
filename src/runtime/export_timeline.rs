@@ -590,6 +590,7 @@ fn summary(
         "CooperativeCancellationDelivered" => "Cancellation delivered to workflow code.".to_owned(),
         "WorkflowCancelled" => match payload["cancellation_cleanup"]["outcome"].as_str() {
             Some("completed") => "Workflow cancelled after cleanup completed.".to_owned(),
+            Some("failed") => "Workflow cancelled. Its cleanup failed.".to_owned(),
             Some("deadline_expired") => "Workflow cancelled at the cleanup deadline.".to_owned(),
             Some("not_delivered") => "Workflow cancelled without cancellation delivery to workflow code.".to_owned(),
             Some("unavailable") => "Workflow cancelled. Cleanup delivery evidence is unavailable.".to_owned(),

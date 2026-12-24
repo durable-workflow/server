@@ -76,6 +76,16 @@ fn message(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.trim().is_empty())
 }
 
+/// What a cancelled run's message says of the error that ended its cleanup.
+/// The error in full is in the closing event.
+pub(super) fn cleanup_failure_note(failure: &Value) -> String {
+    let message: String = failure["message"].as_str().unwrap_or_default().chars().take(1000).collect();
+    match failure["type"].as_str() {
+        Some(kind) => format!("The cleanup failed: {kind}: {message}"),
+        None => format!("The cleanup failed: {message}"),
+    }
+}
+
 pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
     // A second terminal command is the bridge's 409, after the ownership
     // checks (`Store::complete_workflow`).
@@ -171,7 +181,8 @@ where
     ) -> Result<()> {
         let task_id = DB::string(task, "id")?;
         // Server #1201: the marker is a closed set, refused before any write.
-        let interrupted = super::timeout_cleanup::interruption_marker(command)?;
+        let marker = super::timeout_cleanup::interruption_marker(command)?;
+        let interrupted = marker == Some(super::timeout_cleanup::INTERRUPTION);
         if Self::active_timeout_cleanup(tx, run).await?.is_some() {
             return Self::fail_timeout_cleanup(tx, run, task, command, interrupted).await;
         }
@@ -179,7 +190,16 @@ where
             return Err(refuse(StatusCode::CONFLICT, "timeout_cleanup_interruption_not_active"));
         }
         if Self::cancellation_request(run)?.is_some() {
-            return Self::finish_root_cancellation(tx, run, Some(task)).await;
+            // Server #2195: the marker says that the cancellation itself ended
+            // the workflow. Any other error is the cleanup's failure.
+            let failure = match marker {
+                Some(_) => None,
+                None => Some(Self::cleanup_failure(tx, run, &validate(command)?).await?),
+            };
+            return Self::finish_root_cancellation(tx, run, Some(task), None, failure).await;
+        }
+        if marker.is_some() {
+            return Err(refuse(StatusCode::CONFLICT, "cancellation_interruption_not_active"));
         }
         let failure = validate(command)?;
         let run_id = DB::string(run, "id")?;
@@ -232,6 +252,21 @@ where
             .await?;
         Self::resolve_child(tx, run, ChildResolution::Failed(&payload), at).await?;
         Ok(())
+    }
+
+    /// The error that ended the cleanup of a cancelled run, for its closing
+    /// event, with the activity it came from.
+    async fn cleanup_failure(tx: &mut Transaction<'_, DB>, run: &DB::Row, failure: &WorkflowFailure) -> Result<Value> {
+        let mut error = json!({"type": failure.exception_type.as_ref().or(failure.class.as_ref()), "message": failure.message});
+        if let Some((sequence, activity)) = &failure.activity_boundary
+            && let Some(row) = Self::query("SELECT activity_type FROM activity_executions WHERE id=$1 AND workflow_run_id=$2 AND sequence=$3")
+                .bind(activity).bind(DB::string(run, "id")?).bind(*sequence).fetch_optional(&mut **tx).await?
+        {
+            error["activity_execution_id"] = json!(activity);
+            error["activity_type"] = json!(DB::string(&row, "activity_type")?);
+            error["sequence"] = json!(sequence);
+        }
+        Ok(error)
     }
 
     /// `fail_workflow` while the engine's timeout request is open (Server

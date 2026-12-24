@@ -56,9 +56,11 @@ needs worker protocol 1.20 and a claim from a worker that registered
   not yet delivered (Server #2056). Unless it is shielded, or a parent does
   not hold the request, it takes the request at once: `CancellationScopeRequested`
   follows its `CancellationScopeOpened`, and the first wait inside the scope is
-  where the workflow sees the cancellation. After the delivery, or once the
-  cleanup time is over, opening is refused with
-  `cancellation_scope_run_not_active`.
+  where the workflow sees the cancellation. The cleanup can open scopes too
+  (Server #2073). The run's request doesn't reach them, shielded or not: they
+  start open, and the workflow can cancel them with
+  `request_scope_cancellation`. Once the cleanup time is over, opening is
+  refused with `cancellation_scope_run_not_active`.
 - `cancellation-scopes/checkpoint` and `local-activities/checkpoint` record a
   task's earlier steps before a scope opens or a local activity starts. While
   the run's cancellation is requested and not yet delivered, they accept the
@@ -149,6 +151,14 @@ needs worker protocol 1.20 and a claim from a worker that registered
   activity) proves that delivery with `cancellation_cleanup` `{scope_id,
   request_id, delivery_history_event_id}` and is not a member
   (Server #1808).
+- In the cleanup of a cancelled run, a prepared local activity may leave
+  `cancellation_cleanup` out, alone or in a group. The Server then takes the
+  delivery from history, so that the run's cancellation doesn't stop it. The
+  other members of its group can be of any kind (Server #2073).
+- A shield holds the run's cancellation back from everything inside it. A
+  prepared local activity in a shield, alone or in a group, therefore runs in
+  a cancelled run without a proof, before the delivery and after it, until the
+  cleanup time is over or the workflow cancels the scope itself (Server #2195).
 
 ## The `request_scope_cancellation` command
 
@@ -332,9 +342,10 @@ in `continue_as_new`, what counts is whether the workflow has seen the request
 - **Not delivered yet:** the run continues, and the new run takes the request
   along. Its first task already carries `cancellation_request`. This is also so
   when the task that continues the run carried the request itself.
-- **Delivered:** only cleanup is left, so `continue_as_new` is refused with
-  `422 cancellation_cleanup_command_not_available`. The cleanup belongs to the
-  run that received the cancellation.
+- **Delivered:** only cleanup is left, so `continue_as_new` ends it. The run
+  closes as `cancelled`, no new run starts, and the message in
+  `WorkflowCancelled` says that a cancelled workflow can't continue as new
+  (Server #2073).
 
 The new run has a request of its own with a new `request_id`. It keeps the
 `root_request_id` and the `cleanup_deadline_at` of the first request, and its
@@ -351,6 +362,13 @@ ends at that deadline, with `cancellation_cleanup.outcome: "deadline_expired"`.
 | The debug view of A or B | `cancellation_cascade.runs` lists the whole chain. |
 | Cancel the workflow ID again | `200` with `duplicate: true`, the `run_id` of B, and B's request with the same deadline. |
 | Cancel run A by its run ID again | `409 selected_run_not_current` |
+
+**Every way in.** A run can be cancelled by a client, a schedule's overlap
+policy, its own time limit, its parent, its parent's close policy, a cancelled
+scope of its parent, or a service call. Each of them records
+`CooperativeCancellationRequested` and, in the same transaction, requests every
+open scope that isn't shielded, so a workflow that waits inside a scope gets
+the cancellation there (Server #2195).
 
 **Children.** A parent's cancellation goes to the current run of its child, also
 when that child continued as new or was retried. The parent records the

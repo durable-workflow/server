@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "27"
+  version: "28"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -495,6 +495,10 @@ paths:
         cleanup_deadline_at is the time at which it closes at the latest.
         A cancelled or terminated run has the reason given for that in
         stop_reason.
+        A cancelled run whose cleanup ended with an error has closed_reason
+        cleanup_failed, and cleanup_failure with the error's type and message.
+        If the error came from an activity, cleanup_failure also has
+        activity_execution_id, activity_type and sequence.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -781,6 +785,10 @@ paths:
         cleanup_deadline_at is the time at which it closes at the latest.
         A cancelled or terminated run has the reason given for that in
         stop_reason.
+        A cancelled run whose cleanup ended with an error has closed_reason
+        cleanup_failed, and cleanup_failure with the error's type and message.
+        If the error came from an activity, cleanup_failure also has
+        activity_execution_id, activity_type and sequence.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"

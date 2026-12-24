@@ -9,6 +9,11 @@ ordinary remote activity for that worker. It includes the usual task and queue
 fields, a fresh `activity_attempt_id`, its proposed `attempt_number`, and the
 provisional `lease_expires_at`.
 
+In a cancelled run, only a [strict Avro JSON worker](avro-json-strict-mode.md)
+gets reservations. For any other worker, the claim starts the activity at once.
+A delivery that was reserved before the cancellation can't be admitted after
+it: the answer is `409 activity_delivery_cancelled`.
+
 While the reservation is live, send one of these worker-plane requests with
 `activity_attempt_id`, `lease_owner`, and `registration_token` in the JSON body.
 Use the same namespace and worker credentials as the poll.

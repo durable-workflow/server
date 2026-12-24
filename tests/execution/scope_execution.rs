@@ -1087,3 +1087,60 @@ async fn a_scope_is_cancelled_after_its_activity_timed_out() {
         assert_eq!((status, &again["activity_cancellations"]), (StatusCode::OK, &delivered["activity_cancellations"]), "{case}: {again}");
     }
 }
+
+/// Server #2195: a workflow that waits inside a scope gets the run's
+/// cancellation there, so what it does then is its cleanup. A scope that the
+/// workflow cancelled itself says nothing about the run's cancellation.
+#[tokio::test]
+async fn a_cancellation_delivered_in_a_scope_starts_the_cleanup() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let error = json!({"type": "fail_workflow", "exception_type": "CardError", "message": "declined"});
+    let mut marked = error.clone();
+    marked["failure"] = json!({"interruption": "cancellation"});
+    for (workflow, own, end, outcome, closed_as) in [
+        ("scope-failed", false, &error, "failed", "cleanup_failed"),
+        ("scope-completed", false, &marked, "completed", "cancelled"),
+        ("scope-own", true, &error, "not_delivered", "cancelled"),
+    ] {
+        let run = start(&app, workflow).await;
+        let path = format!("/api/workflows/{workflow}/runs/{}", run["run_id"].as_str().unwrap());
+        let first = claim(&app, "scope-worker", "test").await;
+        let scope = open_scope(&app, &first, 1, "root").await;
+        let commands = if own { json!([timer(&scope), cancel(&scope)]) } else { json!([timer(&scope)]) };
+        let (status, body) = complete(&app, &first, commands).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if !own {
+            let (status, body) = request(&app, "POST", &format!("{path}/cancel"), json!({"reason": "Sold out"})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        }
+        let task = claim(&app, "scope-worker", "test").await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let at = boundary(&scope, &events_of(&history, "CancellationScopeRequested")[0]["payload"]["request_id"], 2, "timer");
+        for route in ["prepare", "deliver"] {
+            let (status, body) = task_call(&app, &task, &format!("cancellation-scopes/{route}"), at.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+        }
+        if own {
+            let (status, body) = request(&app, "POST", &format!("{path}/cancel"), json!({"reason": "Sold out"})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        }
+        let (status, body) = complete(&app, &task, json!([end])).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let closed = &events_of(&history, "WorkflowCancelled")[0]["payload"];
+        let cleanup = &closed["cancellation_cleanup"];
+        assert_eq!((&closed["closed_reason"], &cleanup["outcome"]), (&json!(closed_as), &json!(outcome)), "{workflow}: {closed}");
+        assert_eq!(cleanup["failure"], if outcome == "failed" { json!({"type": "CardError", "message": "declined"}) } else { Value::Null }, "{closed}");
+        let delivered = ids(&app, &run["workflow_id"], &run["run_id"], "CancellationScopeDelivered").await[0].clone();
+        assert_eq!((&cleanup["delivery_history_event_id"], &cleanup["delivery_sequence"]),
+            (&if own { Value::Null } else { delivered }, &if own { Value::Null } else { json!(2) }), "{workflow}: {closed}");
+        // The debug view accepts that outcome and shows the same delivery.
+        let (status, debug) = request(&app, "GET", &format!("{path}/debug"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{debug}");
+        let node = &debug["cancellation_cascade"]["runs"][0];
+        assert_eq!((&node["cleanup"]["outcome"], &node["delivery"]["history_event_id"]),
+            (&json!(outcome), &cleanup["delivery_history_event_id"]), "{debug}");
+    }
+}
