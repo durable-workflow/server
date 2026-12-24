@@ -474,6 +474,7 @@ class TargetCpuTest(unittest.TestCase):
         }
         summary = tc.build_summary(config, {"hosts": {}}, slots, [])
         markdown = tc.render_summary(summary)
+        self.assertIn("changed from 3.50.0 to 3.70.0 with the run of 27 December 2026", markdown)
         self.assertIn("### Target CPU during the timed reps", markdown)
         self.assertIn("| five-steps | 1 | native-mysql | 20 | 8.0% | 8.0% | 8.0% | 2.0% | 2.0% | 54.0% |", markdown)
         self.assertIn("native-mysql 30.0%, mysql 15.0%, sampler 0.1%", markdown)

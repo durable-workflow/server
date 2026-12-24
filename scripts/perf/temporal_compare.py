@@ -848,6 +848,8 @@ def render_summary(summary: dict[str, Any]) -> str:
         f"Durable Workflow PHP SDK {provenance.get('sdks', {}).get('durable-workflow/sdk', 'unknown')}; "
         f"Temporal PHP SDK {provenance.get('sdks', {}).get('temporal/sdk', 'unknown')} on RoadRunner {provenance.get('roadrunner_version', 'unknown')}; "
         f"{provenance.get('temporal_version', 'Temporal version unknown')}.",
+        "The Durable Workflow PHP SDK changed from 3.50.0 to 3.70.0 with the run of 27 December 2026. "
+        "A jump between that run and the ones before it isn't the Server's alone.",
         f"Each race: {config['workflows']} workflows of five sequential {config['step_milliseconds']} ms steps, "
         f"{config['workers']} workers per system, {config['reps']} reps after a {config['warmup_workflows']}-workflow warmup. "
         f"Order per race: {', '.join(config['system_order'])}; fresh database volumes for each.",
