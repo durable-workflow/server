@@ -1918,7 +1918,8 @@ Rust SDK 6.17.0 or the TypeScript SDK 0.7.0, or later. An older one is refused
 when it registers, with `409 worker_sdk_too_old` and the version it needs. One
 that registered before the Server was updated gets no more workflow tasks: its
 poll answers `409 worker_not_registered`, and a workflow task that it still
-holds goes to another worker. It can finish its activities. Programs that only
+holds goes to another worker. The SDKs then register again, are refused, and
+stop. The Server still accepts the results of its activities. Programs that only
 start workflows or ask about them can use older versions. An SDK used from its
 source, with version `0.0.0`, is admitted.
 
