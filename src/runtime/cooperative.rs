@@ -32,6 +32,9 @@ pub(super) const CLEANUP_TIMED_OUT: &str = "cleanup_timed_out";
 /// `closed_reason` of a cancelled run whose cleanup ended with an error (Server #2195).
 const CLEANUP_FAILED: &str = "cleanup_failed";
 
+/// How long a worker may hold a task of a cancelled run without renewing it.
+const CLEANUP_LEASE_SECONDS: i64 = 10;
+
 /// How long a cancelled workflow has for its cleanup when the request doesn't say.
 pub(super) const DEFAULT_CLEANUP_SECONDS: i64 = 600;
 
@@ -200,13 +203,18 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     pub(super) fn cancellation_lease_expiry(&self, run: &DB::Row) -> Result<DateTime<Utc>> {
+        Self::lease_expiry(run, self.workflow_task_lease_seconds)
+    }
+
+    /// `ordinary` is the lease in seconds of a run that nobody cancelled.
+    pub(super) fn lease_expiry(run: &DB::Row, ordinary: i64) -> Result<DateTime<Utc>> {
         if DB::optional_string(run, "cancellation_request_command_id")?.is_some() {
             let deadline = DB::optional_instant(run, "cancellation_deadline_at")?
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "cancellation_deadline_missing"))?;
-            Ok(deadline.min(now() + chrono::Duration::seconds(10)))
+            Ok(deadline.min(now() + chrono::Duration::seconds(CLEANUP_LEASE_SECONDS)))
         } else {
             // PHP leases a workflow task for its configured DW_WORKFLOW_TASK_TIMEOUT.
-            Ok(now() + chrono::Duration::seconds(self.workflow_task_lease_seconds))
+            Ok(now() + chrono::Duration::seconds(ordinary))
         }
     }
 
@@ -1239,6 +1247,29 @@ where
             .bind(DB::string(run, "id")?).bind(cut).bind(request_id).fetch_optional(&mut **tx).await?.is_some())
     }
 
+    /// Every cancellation of a run comes here, whoever asks for it: the client,
+    /// the run's time limit, its parent, or a service call. It records the
+    /// request, passes it on to the open scopes, and leaves the workflow task
+    /// that delivers it when none is open.
+    pub(super) async fn announce_cancellation(
+        tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str, request_id: &str, payload: Value,
+    ) -> Result<()> {
+        Self::append(tx, run_id, "CooperativeCancellationRequested", payload, None, Some(request_id)).await?;
+        match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, CLEANUP_LEASE_SECONDS).await {
+            // The time is over already, as it can be for a parent's request.
+            // The run's deadline closes it.
+            Err(RuntimeError::Refused { reason: "cancellation_scope_authority_expired", .. }) => {}
+            requested => requested?,
+        }
+        // An update's task doesn't deliver the request (Server #2063).
+        if !Self::turn_open(tx, run_id).await? {
+            Self::create_task(tx, run_id, queue, "workflow", json!({"resume_source_kind":"cancellation_request",
+                "resume_source_id":request_id,"workflow_command_id":request_id})).await?;
+        }
+        tx.summary_changed(run_id);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn request_cancellation(
         &self,
@@ -1428,23 +1459,7 @@ where
         if let Some(reason) = reason {
             payload["reason"] = json!(reason);
         }
-        Self::append(
-            tx,
-            run_id,
-            "CooperativeCancellationRequested",
-            payload,
-            None,
-            Some(&request_id),
-        )
-        .await?;
-        // The unshielded scope subtree is requested in the same transaction;
-        // the first request leaves a scope-request task when none is open.
-        self.request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT).await?;
-        // An update's task doesn't deliver the request (Server #2063).
-        if !Self::turn_open(tx, run_id).await? {
-            Self::create_task(tx,run_id,&DB::string(&run,"queue")?,"workflow",json!({
-                "resume_source_kind":"cancellation_request","resume_source_id":request_id,"workflow_command_id":request_id})).await?;
-        }
+        Self::announce_cancellation(tx, run_id, &DB::string(&run, "queue")?, &request_id, payload).await?;
         let refreshed = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
             .bind(run_id)
             .fetch_one(&mut **tx)

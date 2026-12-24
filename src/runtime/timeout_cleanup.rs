@@ -465,15 +465,9 @@ store_methods! {
         Self::append(tx, &run_id, "WorkflowTimeoutCleanupStarted", json!({"workflow_command_id": request_id,
             "timeout_kind": kind, "work_deadline_at": iso(work), "cleanup_deadline_at": iso(hard),
             "hard_deadline_at": iso(hard), "detected_at": iso(at)}), None, Some(&request_id)).await?;
-        Self::append(tx, &run_id, "CooperativeCancellationRequested", json!({"workflow_command_id": request_id,
+        Self::announce_cancellation(tx, &run_id, &DB::string(run, "queue")?, &request_id, json!({"workflow_command_id": request_id,
             "workflow_instance_id": instance, "workflow_run_id": run_id, "command_type": "request_cancellation",
-            "reason": REASON, "cleanup_deadline_at": timestamp(hard), "cancellation": context}), None, Some(&request_id)).await?;
-        self.request_scope_descendants(tx, &run_id, super::cancellation_scopes::ROOT).await?;
-        if !Self::turn_open(tx, &run_id).await? {
-            Self::create_task(tx, &run_id, &DB::string(run, "queue")?, "workflow", json!({"resume_source_kind": "cancellation_request",
-                "resume_source_id": request_id, "workflow_command_id": request_id})).await?;
-        }
-        tx.summary_changed(&run_id);
+            "reason": REASON, "cleanup_deadline_at": timestamp(hard), "cancellation": context})).await?;
         Ok(true)
     }
 

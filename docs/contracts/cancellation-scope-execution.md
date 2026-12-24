@@ -359,6 +359,13 @@ ends at that deadline, with `cancellation_cleanup.outcome: "deadline_expired"`.
 | Cancel the workflow ID again | `200` with `duplicate: true`, the `run_id` of B, and B's request with the same deadline. |
 | Cancel run A by its run ID again | `409 selected_run_not_current` |
 
+**Every way in.** A run can be cancelled by a client, a schedule's overlap
+policy, its own time limit, its parent, its parent's close policy, a cancelled
+scope of its parent, or a service call. Each of them records
+`CooperativeCancellationRequested` and, in the same transaction, requests every
+open scope that isn't shielded, so a workflow that waits inside a scope gets
+the cancellation there (Server #2195).
+
 **Children.** A parent's cancellation goes to the current run of its child, also
 when that child continued as new or was retried. The parent records the
 request it made once, in `ChildCancellationRequested`. If the child then
