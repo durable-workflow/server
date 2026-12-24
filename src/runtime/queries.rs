@@ -1436,6 +1436,14 @@ where
     /// signal whose `SignalReceived` the query already observed.
     async fn query_hold(conn: &mut DB::Connection, task: &Value) -> Result<Option<&'static str>> {
         let run_id = task["run_id"].as_str().unwrap_or_default();
+        // Nothing changes a closed run any more. A release before 3.78.0 may
+        // have left a task behind that no worker gets.
+        let run = Self::query("SELECT status FROM workflow_runs WHERE id=$1").bind(run_id).fetch_optional(&mut *conn).await?;
+        if let Some(run) = run
+            && super::retention::terminal(&DB::string(&run, "status")?)
+        {
+            return Ok(None);
+        }
         let leased = Self::scalar(LEASED_WORKFLOW_TASKS)
             .bind(run_id)
             .bind(DB::bind_time(lease_now()))

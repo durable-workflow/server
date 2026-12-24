@@ -1771,7 +1771,12 @@ impl World {
                 ));
             }
         }
-        let allowed = task["retry_policy"]["max_attempts"].as_i64().unwrap_or(1);
+        // Without a limit the policy says `max_attempts: null`
+        // (src/runtime/activity_attempts.rs).
+        let allowed = match task["retry_policy"].get("max_attempts") {
+            Some(Value::Null) => i64::MAX,
+            limit => limit.and_then(Value::as_i64).unwrap_or(1),
+        };
         if self.checking && task["attempt_number"].as_i64().is_none_or(|attempt| attempt > allowed) {
             return Err(fail(
                 "attempts-within-policy",
