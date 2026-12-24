@@ -229,7 +229,8 @@ async function confirmedDone(): Promise<void> {
   const response = lastResponse.value;
   const messages: Record<Confirmed, string> = {
     repair: response?.outcome === 'repair_dispatched' ? 'The run\'s next task is offered now.' : 'Repair recorded. No new task was needed.',
-    cancel: response?.outcome === 'cancelled' ? 'Run cancelled.' : 'Cancellation requested.',
+    // The Server says why no cleanup ran.
+    cancel: response?.outcome === 'cancelled' ? ['Run cancelled.', response.message].filter(Boolean).join(' ') : 'Cancellation requested.',
     terminate: 'Terminate recorded.',
     archive: response?.outcome === 'archive_not_needed' ? 'The run was already archived.' : 'Run archived.',
     redrive: 'Redrive started a new run from the failed run\'s completed steps.',
