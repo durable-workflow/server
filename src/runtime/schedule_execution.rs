@@ -472,7 +472,15 @@ where
             recent_action["fire_lag_ms"] = json!((lag.round() as i64).max(0));
         }
         let recent = recent_actions::<DB>(row, recent_action)?;
-        let next = schedules::next_fire(&spec, DB::number(row, "jitter_seconds")?, fired)?;
+        // A start for another time, or for none, leaves one that is already due
+        // to the pass that handles it (Server #2200).
+        let due = DB::optional_instant(row, "next_fire_at")?.filter(|due| {
+            *due <= fired && occurrence.is_none_or(|occurrence| occurrence_key(occurrence) != occurrence_key(*due))
+        });
+        let next = match due {
+            Some(due) => Some(due),
+            None => schedules::next_fire(&spec, DB::number(row, "jitter_seconds")?, fired)?,
+        };
         let remaining = DB::optional_number(row, "remaining_actions")?.map(|remaining| (remaining - 1).max(0));
         Self::query("UPDATE workflow_schedules SET fires_count=$1,last_fired_at=$2,latest_workflow_instance_id=$3,recent_actions=$4,remaining_actions=$5,updated_at=$6 WHERE id=$7")
             .bind(trigger_number).bind(DB::bind_time(fired)).bind(workflow.as_str()).bind(DB::document(&recent))
@@ -991,6 +999,117 @@ mod tests {
 
     async fn sqlite_store(file: &std::path::Path) -> Store<sqlx::Sqlite> {
         Store::<sqlx::Sqlite>::new(super::super::sqlite::open(file.to_str().unwrap()).await.unwrap())
+    }
+
+    /// The schedule's id, how often each time was started, and the times that wait.
+    async fn starts(store: &Store<sqlx::Sqlite>, schedule: &str) -> (String, std::collections::BTreeMap<String, i64>, Vec<String>) {
+        let (key, waiting): (String, Option<String>) = sqlx::query_as("SELECT id,buffered_actions FROM workflow_schedules WHERE schedule_id=?")
+            .bind(schedule).fetch_one(&store.pool).await.unwrap();
+        let events: Vec<String> = sqlx::query_scalar("SELECT payload FROM workflow_schedule_history_events WHERE workflow_schedule_id=? AND event_type='ScheduleTriggered'")
+            .bind(&key).fetch_all(&store.pool).await.unwrap();
+        let mut started = std::collections::BTreeMap::new();
+        for event in events {
+            let event: Value = serde_json::from_str(&event).unwrap();
+            *started.entry(event["occurrence_time"].as_str().unwrap_or("by hand").to_owned()).or_default() += 1;
+        }
+        let waiting: Vec<Value> = waiting.map(|items| serde_json::from_str(&items).unwrap()).unwrap_or_default();
+        (key, started, waiting.iter().map(|item| item["occurrence_time"].as_str().unwrap().to_owned()).collect())
+    }
+
+    /// Ends the run that the schedule started last.
+    async fn end_run(store: &Store<sqlx::Sqlite>, schedule: &str) {
+        let run: String = sqlx::query_scalar("SELECT latest_workflow_instance_id FROM workflow_schedules WHERE schedule_id=?")
+            .bind(schedule).fetch_one(&store.pool).await.unwrap();
+        // It may have ended already.
+        let _ = store.close_workflow(super::super::cancellation::TerminalCommand::Terminate, &run, None, None, None, None).await;
+    }
+
+    // A waiting start that is made up for, or a manual one, doesn't use up a
+    // time that is already due but not handled yet (Server #2200). The due one
+    // starts exactly once, also when the Server restarts in between.
+    async fn a_start_for_another_time_leaves_a_due_one(policy: &str) {
+        for restart in [false, true] {
+            let case = format!("{policy}, restart {restart}");
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("due.sqlite");
+            let mut store = sqlite_store(&file).await;
+            let definition = schedules::definition(&json!({"schedule_id":policy,"spec":{"intervals":[{"every":"P1D"}]},
+                "action":{"workflow_type":"echo","task_queue":"test"},"overlap_policy":policy})).unwrap();
+            store.create_schedule(definition, json!({}), json!({})).await.unwrap();
+            let first = make_due(&store, policy, 90).await;
+            store.fire_due_schedules().await.unwrap();
+
+            // The second start waits for the first run.
+            let second = make_due(&store, policy, 60).await;
+            if policy == "cancel_other" {
+                // Only a run that a worker has taken stays open for its cleanup;
+                // here the start is put where it waits then.
+                sqlx::query("UPDATE workflow_schedules SET buffered_actions=? WHERE schedule_id=?")
+                    .bind(json!([{"buffered_at":iso8601(now()),"occurrence_time":occurrence_text(second)}]).to_string())
+                    .bind(policy).execute(&store.pool).await.unwrap();
+            } else {
+                store.fire_due_schedules().await.unwrap();
+            }
+            let (key, started, waiting) = starts(&store, policy).await;
+            assert_eq!((started.len(), waiting), (1, vec![occurrence_text(second)]), "{case}: the second start waits");
+
+            // The first run ends when the third start is due already.
+            end_run(&store, policy).await;
+            let third = make_due(&store, policy, 30).await;
+            if restart {
+                store.drain_one(&key).await.unwrap();
+                store.close().await;
+                store = sqlite_store(&file).await;
+            }
+            store.fire_due_schedules().await.unwrap();
+            let (_, started, waiting) = starts(&store, policy).await;
+            assert_eq!(started[&occurrence_text(second)], 1, "{case}: the waiting start was made up for");
+            if policy == "cancel_other" {
+                assert_eq!((started[&occurrence_text(third)], waiting.len()), (1, 0), "{case}: the due start replaces it");
+            } else {
+                assert_eq!(waiting, [occurrence_text(third)], "{case}: the due start waits now");
+            }
+            if policy == "buffer_one" {
+                make_due(&store, policy, 20).await;
+                store.fire_due_schedules().await.unwrap();
+                assert_eq!(starts(&store, policy).await.2, [occurrence_text(third)], "{case}: only one start waits");
+            }
+
+            // Every time has started exactly once, however often the pass runs.
+            for _ in 0..3 {
+                end_run(&store, policy).await;
+                store.fire_due_schedules().await.unwrap();
+            }
+            let expected = [first, second, third].map(|time| (occurrence_text(time), 1));
+            let (_, started, waiting) = starts(&store, policy).await;
+            assert_eq!((started, waiting.len()), (expected.into(), 0), "{case}");
+
+            // A start by hand leaves a due one as well.
+            let fourth = make_due(&store, policy, 10).await;
+            store.trigger_detailed(&key, Some("allow_all"), None, None, "scheduled").await.unwrap();
+            for _ in 0..3 {
+                store.fire_due_schedules().await.unwrap();
+                end_run(&store, policy).await;
+            }
+            let (_, started, _) = starts(&store, policy).await;
+            assert_eq!((started["by hand"], started.get(&occurrence_text(fourth))), (1, Some(&1)), "{case}: {started:?}");
+            store.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn buffer_all_keeps_a_due_start_when_a_waiting_one_is_made_up_for() {
+        a_start_for_another_time_leaves_a_due_one("buffer_all").await;
+    }
+
+    #[tokio::test]
+    async fn buffer_one_keeps_a_due_start_when_a_waiting_one_is_made_up_for() {
+        a_start_for_another_time_leaves_a_due_one("buffer_one").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_other_keeps_a_due_start_when_a_waiting_one_is_made_up_for() {
+        a_start_for_another_time_leaves_a_due_one("cancel_other").await;
     }
 
     #[tokio::test]
