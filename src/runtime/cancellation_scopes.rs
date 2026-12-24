@@ -2994,7 +2994,10 @@ store_methods! {
     /// Server #1800: after a completion that requested a scope's
     /// cancellation and left the run open, a workflow task to deliver it,
     /// unless one is already ready or leased (`CancellationScopeRequests`
-    /// leaves one when the run has none open).
+    /// leaves one when the run has none open). A repeated request has nothing
+    /// to deliver, but the workflow goes on after it: a worker that has to
+    /// record the request before its next step, a scope for example, ends
+    /// its task here and needs another one (Server #2100).
     pub(super) async fn scope_request_resume(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, queue: &str)
         -> Result<Option<String>>
     {
@@ -3002,10 +3005,7 @@ store_methods! {
         for row in Self::query(super::follow_up_census::SCOPE_REQUESTS_SQL)
             .bind(run_id).bind(task_id).fetch_all(&mut **tx).await?
         {
-            let payload = DB::document_row(&row, "payload")?;
-            if payload["request_outcome"] == "accepted" {
-                requested = Some(payload);
-            }
+            requested = Some(DB::document_row(&row, "payload")?);
         }
         let Some(requested) = requested else {
             return Ok(None);
