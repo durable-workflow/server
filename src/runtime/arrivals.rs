@@ -22,8 +22,11 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// The most messages that one task applies. The rest waits for the next task,
-/// so that a flood doesn't hold the transition lock for long.
-pub(super) const MESSAGES_PER_TASK: usize = if cfg!(test) { 5 } else { 1000 };
+/// so that a flood doesn't hold the transition lock for long. Measured with a
+/// condition for each message (#2205): a completion with 200 of them stays
+/// under a second on every database, one with 400 doesn't. With 100, the whole
+/// flood takes one and a half times to twice as long.
+pub(super) const MESSAGES_PER_TASK: usize = if cfg!(test) { 5 } else { 200 };
 const SIGNALS: &str = "SELECT s.id,s.workflow_command_id,s.signal_name,s.signal_wait_id,s.command_sequence,s.received_at,c.message_sequence FROM workflow_signal_records s JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.workflow_run_id=$1 AND s.status='received' AND s.closed_at IS NULL ORDER BY CASE WHEN s.command_sequence IS NULL THEN 1 ELSE 0 END,s.command_sequence,s.received_at,s.id";
 const UPDATES: &str = "SELECT u.id,u.workflow_command_id,u.update_name,u.command_sequence,u.accepted_at,u.applied_at,c.message_sequence FROM workflow_updates u JOIN workflow_commands c ON c.id=u.workflow_command_id AND c.workflow_instance_id=u.workflow_instance_id WHERE u.workflow_run_id=$1 AND u.status='accepted' ORDER BY CASE WHEN u.command_sequence IS NULL THEN 1 ELSE 0 END,u.command_sequence,u.accepted_at,u.id";
 

@@ -42,7 +42,7 @@ These stay for a later task:
   it;
 - what arrived after a time limit, while an earlier message can still end that
   wait in time ([Server #2109](https://github.com/durable-workflow/server/issues/2109));
-- what is left after 1000 messages;
+- what is left after 200 messages. The next task gets them, in the same order;
 - an update that arrived after the workflow was given its cancellation. It closes
   with the run.
 
