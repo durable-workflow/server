@@ -210,6 +210,20 @@ fn update_number(event: &Value) -> i64 {
     }
 }
 
+/// The openings of the signal waits that have no signal yet and that a
+/// requested cancellation, not delivered yet, is about to end.
+fn leaving(history: &[Value]) -> Vec<&Value> {
+    let of = |kind: &'static str| history.iter().filter(move |event| event["event_type"] == kind).map(|event| &event["payload"]);
+    of("SignalWaitOpened")
+        .filter(|wait| !of("SignalApplied").any(|signal| signal["signal_wait_id"] == wait["signal_wait_id"]))
+        .filter(|wait| match wait["cancellation_scope_id"].as_str().filter(|scope| *scope != "root") {
+            None => of("CooperativeCancellationRequested").next().is_some() && of("CooperativeCancellationDelivered").next().is_none(),
+            Some(scope) => of("CancellationScopeRequested").any(|request| request["scope_id"] == scope)
+                && !of("CancellationScopeDelivered").any(|delivery| delivery["scope_id"] == scope),
+        })
+        .collect()
+}
+
 /// How the worker may treat a leased activity of one type.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ActivityRules {
@@ -1313,9 +1327,10 @@ impl World {
     }
 
     /// The history that a task is handed out with applies every message that
-    /// arrived before, in the order in which they arrived (Server #2166). Three
-    /// stay for a later task: a signal nothing takes, an update that this worker
-    /// has no handler for, and what came after a time limit that waits.
+    /// arrived before, in the order in which they arrived (Server #2166). Four
+    /// stay for a later task: a signal nothing takes, a signal for a wait that a
+    /// requested cancellation is about to end, an update that this worker has no
+    /// handler for, and what came after a time limit that waits.
     fn check_arrivals(&self, history: &[Value]) -> Check {
         if skipped("arrivals") {
             return Ok(());
@@ -1341,7 +1356,8 @@ impl World {
             if at(&event["recorded_at"]).is_some_and(|time| limits.iter().any(|limit| *limit <= time)) {
                 break;
             }
-            if signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {
+            let held = signal && leaving(history).iter().any(|wait| wait["signal_name"] == event["payload"]["signal_name"]);
+            if held || signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {
                 continue;
             }
             if !signal && !declares("updates", &event["payload"]["update_name"]) {
@@ -1376,6 +1392,14 @@ impl World {
             let received = of("SignalReceived").position(|receipt| receipt["payload"]["signal_id"] == event["payload"]["signal_id"]);
             if last.insert(event["payload"]["signal_name"].to_string(), received).is_some_and(|before| before > received) {
                 return Err(fail("signal-order", format!("a signal was applied after a later one: {}", short(event, 300))));
+            }
+        }
+        // No wait takes a signal between the request and the delivery of the
+        // cancellation that reaches it: the workflow leaves it without the signal.
+        for (index, event) in self.history.iter().enumerate().filter(|(_, event)| event["event_type"] == "SignalApplied") {
+            let wait = &event["payload"]["signal_wait_id"];
+            if !wait.is_null() && leaving(&self.history[..index]).iter().any(|opened| opened["signal_wait_id"] == *wait) {
+                return Err(fail("signal-kept", format!("a signal went to a wait that a cancellation is about to end: {}", short(event, 300))));
             }
         }
         for answer in of("UpdateCompleted").filter(|event| event["payload"]["result"].is_object()) {

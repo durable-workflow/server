@@ -524,7 +524,10 @@ enum Ends {
     Run,
     /// The run's cancellation, with the wait in a scope and the next one in a shield.
     RunInScope,
+    /// The run's cancellation, at a race of two signals.
+    RunAtRace,
     Scope,
+    /// The other member of its race.
     Race,
 }
 
@@ -546,8 +549,15 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
         at["sequence"] = json!(2);
     }
     match ends {
-        Ends::Run | Ends::RunInScope => {
-            lab.completes(&first, json!([wait])).await;
+        Ends::Run | Ends::RunInScope | Ends::RunAtRace => {
+            let commands = if ends == Ends::RunAtRace {
+                at = json!({"sequence": 1, "call_kind": "parallel", "sequence_span": 2});
+                let other = json!({"type": "open_signal_wait", "signal_name": "other"});
+                selections::selection_pair(1, "signal", [(other, "other", "signal"), (wait.clone(), "go", "signal")])
+            } else {
+                json!([wait])
+            };
+            lab.completes(&first, commands).await;
             let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             at["request_id"] = body["cancellation_request"]["request_id"].clone();
@@ -575,7 +585,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
         at["request_id"] = requested["payload"]["request_id"].clone();
     }
     match ends {
-        Ends::Run => {
+        Ends::Run | Ends::RunAtRace => {
             let (status, answer) = lab.call(&task, "deliver-cancellation", at).await;
             assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{answer}");
         }
@@ -632,7 +642,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
 // ends that wait, the signal goes to the next one, before any later signal.
 #[tokio::test]
 async fn a_signal_goes_to_the_next_wait_when_its_own_ends_without_it() {
-    for ends in [Ends::Run, Ends::RunInScope, Ends::Scope, Ends::Race] {
+    for ends in [Ends::Run, Ends::RunInScope, Ends::RunAtRace, Ends::Scope, Ends::Race] {
         for declared in [false, true] {
             if ends == Ends::Race && !declared {
                 // The update that brings the task needs a contract, and then every signal is declared.
@@ -757,4 +767,69 @@ async fn unread_messages_keep_their_order_when_the_run_continues_as_new() {
     let rows: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalReceived").map(|event| event["payload"].to_string()).collect();
     assert_eq!(rows.len(), 4, "{rows:?}");
     lab.close().await;
+}
+
+// A handler still gets its signal from the request of a cancellation on, before
+// the delivery and during the cleanup, and a query sees it. How the workflow
+// waits makes no difference. If it waits for that very signal, the handler gets
+// it behind the delivery.
+#[tokio::test]
+async fn a_cancelled_run_still_gives_its_handlers_their_signals() {
+    let commands = |wait: &str| match wait {
+        "condition" => condition(None),
+        "timer" => json!([{"type": "start_timer", "delay_seconds": 600}]),
+        _ => json!([{"type": "open_signal_wait", "signal_name": "go"}]),
+    };
+    for runtime in ["php", "python", "typescript"] {
+        for wait in ["condition", "timer", "signal"] {
+            let database = TestDatabase::new().await;
+            let opened = database.open().await.unwrap();
+            let app = router(opened.clone());
+            let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "w", "task_queue": "test", "runtime": runtime,
+                "supported_workflow_types": ["echo"], "supported_activity_types": ["act"], "capabilities": ["cooperative_cancellation", "query_tasks"],
+                "workflow_command_contracts": {"echo": {"signals": ["go"], "signal_contracts": [{"name": "go", "parameters": []}],
+                    "queries": ["state"], "query_contracts": [{"name": "state", "parameters": []}]}}}), PROTOCOL).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let run = start(&app, "arrivals").await;
+            let lab = Lab { database, runtime: opened, app, run };
+            let first = lab.claim("w").await;
+            lab.completes(&first, commands(wait)).await;
+            let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let applied = |history: &Value| history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalApplied").count();
+
+            lab.signal("go").await;
+            let task = lab.claim("w").await;
+            assert_eq!(applied(&task["history_events"]), usize::from(wait != "signal"), "{runtime}, {wait}: {task}");
+            let (status, answer) = lab.call(&task, "deliver-cancellation",
+                json!({"request_id": body["cancellation_request"]["request_id"], "sequence": 1, "call_kind": wait})).await;
+            assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{answer}");
+            lab.completes(&task, activity()).await;
+            if wait == "signal" {
+                let task = lab.claim("w").await;
+                assert_eq!(applied(&task["history_events"]), 1, "{runtime}: {task}");
+                assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+            }
+            lab.signal("go").await;
+            let task = lab.claim("w").await;
+            assert_eq!(applied(&task["history_events"]), 2, "{runtime}, {wait}, during the cleanup: {task}");
+            assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+
+            let app = lab.app.clone();
+            let asked = tokio::spawn(async move {
+                request(&app, "POST", "/api/workflows/arrivals/query/state", json!({"input": envelope(Payload::Array(vec![]))})).await
+            });
+            let mut query = Value::Null;
+            for _ in 0..200 {
+                query = lab.poll("w", "query").await;
+                if query.is_object() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(applied(&query["history_events"]), 2, "{runtime}, {wait}: {query}");
+            asked.abort();
+            lab.close().await;
+        }
+    }
 }
