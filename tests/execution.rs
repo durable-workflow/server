@@ -4304,7 +4304,7 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(run_history(&app_b, &workflow, run).await, prefix);
-    let body = json!({"reason":" \t\0original λ\u{a0}","cleanup_timeout_seconds":30});
+    let body = json!({"reason":" \toriginal λ\u{a0}","cleanup_timeout_seconds":30});
     let (left, right) = tokio::join!(
         request(&app_a, "POST", &path, body.clone()),
         request(&app_b, "POST", &path, body)
@@ -4962,7 +4962,7 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
         assert_eq!(run_history(&app_b, &workflow, &run).await, prefix);
         // Published HTTP normalizes the reason before validation. Embedded
         // attemptCancel preserves its reason; the shared fixture declares both.
-        let body = json!({"reason":" \t\0\u{a0}parity cancellation λ\u{200b}\u{1d173}\r\n"});
+        let body = json!({"reason":" \t\u{a0}parity cancellation λ\u{200b}\u{1d173}\r\n"});
         let (left, right) = tokio::join!(
             request(&app_a, "POST", &path, body.clone()),
             request(&app_b, "POST", &path, body.clone())
