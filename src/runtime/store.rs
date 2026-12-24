@@ -3929,6 +3929,17 @@ where
                 .fetch_all(&mut **tx).await?;
             candidates = Self::fairness_batches(full, kind, &types)?;
         }
+        // What the hand-out reads of the worker is read before a task is chosen.
+        // Otherwise an unreadable registration would look like a fault of the task.
+        if !candidates.is_empty() {
+            DB::number(&worker, "id")?;
+            for field in ["capabilities", "capability_manifest"] {
+                DB::optional_document_row(&worker, field)?;
+            }
+            for field in ["updated_at", "last_heartbeat_at"] {
+                DB::optional_instant(&worker, field)?;
+            }
+        }
         let mut candidates = candidates.into_iter();
         let mut tried = std::collections::HashSet::new();
         loop {

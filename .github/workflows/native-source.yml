@@ -124,6 +124,11 @@ jobs:
           python -I scripts/ci/test_module_dependencies.py
           python -I scripts/ci/module_dependencies.py "$BASE_SHA"
 
+      - name: Require that every refusal of a hand-out has somebody to blame
+        run: |
+          python -I scripts/ci/test_claim_refusals.py
+          python -I scripts/ci/claim_refusals.py
+
       - name: Run portable repository contracts without Laravel source
         run: bash scripts/ci/portable-reference-contracts.sh
 

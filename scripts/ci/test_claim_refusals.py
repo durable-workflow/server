@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Tests for claim_refusals.py with a small runtime of its own."""
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import claim_refusals  # noqa: E402
+
+STORE = '''
+store_methods! {
+    async fn claim_next(&self, tx: &mut Transaction) -> Result<()> {
+        check(body).map_err(|_| refuse(StatusCode::CONFLICT, "before_the_choice"))?;
+        tx.handing_out = Some(HandOut { task_id });
+        // refuse(StatusCode::CONFLICT, "only_in_a_comment")
+        let text = "a brace } in a text";
+        Self::turn(tx).await?;
+        super::scopes::open(tx)?;
+        Err(refuse(
+            axum::http::StatusCode::CONFLICT,
+            "directly",
+        ))
+    }
+    async fn turn(tx: &mut Transaction) -> Result<()> { Err(super::refuse(StatusCode::CONFLICT, super::names::GAP)) }
+    async fn elsewhere(&self) -> Result<()> { Err(refuse(StatusCode::CONFLICT, "not_on_the_path")) }
+}
+#[cfg(test)]
+mod tests { fn turn() { refuse(StatusCode::CONFLICT, "only_in_a_test"); } }
+'''
+SCOPES = '''
+fn no(reason: &'static str) -> RuntimeError { refuse(StatusCode::CONFLICT, reason) }
+pub(super) fn open(tx: &mut Transaction) -> Result<()> { if x { return Err(no("given_to_a_helper")); }
+    Err(RuntimeError::Protocol { status, response: json!({"reason": "in_an_answer"}) }) }
+'''
+FAULTS = '''
+const OWN: &[&str] = &["directly", GAP, "given_to_a_helper"];
+const OTHERS: &[&str] = &["in_an_answer"];
+'''
+
+
+class ClaimRefusals(unittest.TestCase):
+    def problems(self, faults):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name, text in {"store": STORE, "scopes": SCOPES, "names": 'pub(super) const GAP: &str = "by_a_constant";', "claim_faults": faults}.items():
+                (root / f"{name}.rs").write_text(text)
+            return claim_refusals.problems(root, ["claim_next"])
+
+    def test_every_reason_after_the_choice_is_found(self):
+        answer, found, _ = self.problems(FAULTS)
+        self.assertEqual(sorted(found), ["by_a_constant", "directly", "given_to_a_helper", "in_an_answer"])
+        self.assertEqual(answer, [])
+
+    def test_a_reason_on_neither_list_or_on_both_fails(self):
+        answer, _, _ = self.problems(FAULTS.replace('"given_to_a_helper"', '"in_an_answer"'))
+        self.assertEqual(answer, ["in_an_answer is on both lists.", "given_to_a_helper is on neither list: claim_next > scopes::open"])
+
+
+if __name__ == "__main__":
+    unittest.main()
