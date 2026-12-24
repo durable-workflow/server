@@ -238,6 +238,8 @@ mod mysql_candidate_tests;
 #[cfg(test)]
 mod postgres_candidate_tests;
 #[cfg(test)]
+mod completion_cost_tests;
+#[cfg(test)]
 mod poll_transaction_tests;
 #[cfg(test)]
 mod transition_queue_tests;

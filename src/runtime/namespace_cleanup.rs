@@ -272,7 +272,7 @@ store_methods! {
             }
         }
         // The namespace's histories are gone; no cached read may survive.
-        tx.scope_history = None;
+        tx.forget_history();
         for sql in NATIVE_CLEANUP {
             Self::query(sql).bind(&name).execute(&mut *tx).await?;
         }

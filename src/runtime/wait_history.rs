@@ -1,17 +1,19 @@
 //! A run's signal and condition waits, derived from its history as Core
 //! 2.15.1 derives them (`SignalWaits::forRun`, `ConditionWaits::forRun`).
 //! Every decision about open waits, pending identities and resumption reads
-//! this one view, so none can disagree with another. Like Core, it reads
-//! the run's wait-related history on each use: one query through the
-//! `workflow_run_id` index, limited to those event types and columns. The
-//! fold indexes waits by id, so it is linear in that history.
+//! this one view, so none can disagree with another. It reads the run's
+//! wait-related history: one query through the `workflow_run_id` index,
+//! limited to those event types and columns. The transaction keeps what it has
+//! read, and each further use reads only the events recorded since. So a
+//! completion that opens and ends n waits stays linear in n.
 use super::claims::{CLAIM_HISTORY_CUT, CLAIM_KEY};
 use super::{Result, backend::Backend, store::Store, transaction::Transaction};
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionResolved','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationRequested','CooperativeCancellationDelivered','CancellationScopeRequested','CancellationScopeDelivered') ORDER BY sequence";
+const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionResolved','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationRequested','CooperativeCancellationDelivered','CancellationScopeRequested','CancellationScopeDelivered') ORDER BY sequence";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignalStatus {
@@ -23,7 +25,7 @@ pub(super) enum SignalStatus {
     Cancelled,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct SignalWait {
     pub(super) id: String,
     pub(super) name: String,
@@ -60,7 +62,7 @@ impl SignalWait {
 
 /// The first `SignalWaitOpened` / `ConditionWaitOpened` that named a wait's
 /// id explicitly.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Opening {
     pub(super) payload: Value,
 }
@@ -77,7 +79,7 @@ enum End {
     Fenced,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ConditionWait {
     pub(super) id: String,
     pub(super) sequence: Option<i64>,
@@ -123,8 +125,13 @@ impl ConditionWait {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Waits {
+    /// The last event read.
+    read_to: i64,
+    /// `openWaitIdsByName`: each name's still-open signal waits in opening
+    /// order.
+    open: HashMap<String, Vec<String>>,
     signals: Vec<SignalWait>,
     signal_index: HashMap<String, usize>,
     pub(super) conditions: Vec<ConditionWait>,
@@ -184,17 +191,15 @@ fn opening(payload: &Value) -> Opening {
 }
 
 impl Waits {
-    /// Folds a run's wait-related history, in recorded order.
-    pub(super) fn fold(events: impl IntoIterator<Item = (i64, String, Value)>) -> Self {
-        let mut waits = Self::default();
-        // `openWaitIdsByName`: each name's still-open signal waits in
-        // opening order.
-        let mut open: HashMap<String, Vec<String>> = HashMap::new();
+    /// Folds a run's further wait-related history, in recorded order.
+    fn read(&mut self, events: impl IntoIterator<Item = (i64, String, Value)>) {
+        let mut open = std::mem::take(&mut self.open);
         for (at, event, payload) in events {
-            waits.signal_event(&mut open, at, &event, &payload);
-            waits.condition_event(at, &event, &payload);
+            self.signal_event(&mut open, at, &event, &payload);
+            self.condition_event(at, &event, &payload);
+            self.read_to = at;
         }
-        waits
+        self.open = open;
     }
 
     /// `SignalWaits::consumeOpenWaitId`: the named wait, else the oldest
@@ -591,28 +596,66 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    /// The run's waits, derived from its history.
-    pub(super) async fn waits(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Waits> {
-        let rows = Self::query(WAIT_EVENTS_SQL).bind(run_id).fetch_all(&mut **tx).await?;
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            events.push((
-                DB::number(&row, "sequence")?,
-                DB::string(&row, "event_type")?,
-                DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null),
-            ));
+    /// The run's waits, derived from its history. The transaction keeps them
+    /// for each run and forgets them when it rolls back to a savepoint, with the
+    /// rows that it then discards, and when a recorded payload is updated.
+    pub(super) async fn waits(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Arc<Waits>> {
+        let mut waits: Arc<Waits> = tx.waits.remove(run_id).and_then(|kept| kept.downcast().ok()).unwrap_or_default();
+        let events = Self::wait_events(tx, run_id, waits.read_to).await?;
+        if !events.is_empty() {
+            Arc::make_mut(&mut waits).read(events);
         }
-        let mut waits = Waits::fold(events);
         if waits.signals.iter().any(|wait| wait.waits() && wait.leaving.is_some()) {
             let last = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1")
                 .bind(run_id).fetch_optional(&mut **tx).await?.map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten();
             if let Some(payload) = last {
-                waits.after_claim(payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX));
+                Arc::make_mut(&mut waits).after_claim(payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX));
             }
         }
+        #[cfg(debug_assertions)]
+        if waits.read_to > 0 {
+            let mut fresh = Waits::default();
+            fresh.read(Self::wait_events_uncounted(tx, run_id).await?);
+            // What the last finished task shows is no part of the history.
+            let history = |waits: &Waits| {
+                let mut waits = waits.clone();
+                waits.signals.iter_mut().for_each(|wait| wait.leaving = None);
+                waits
+            };
+            assert_eq!(history(&waits), history(&fresh), "the kept waits of run {run_id} differ from its history");
+        }
+        tx.waits.insert(run_id.to_owned(), waits.clone());
         Ok(waits)
     }
 
+    async fn wait_events(tx: &mut Transaction<'_, DB>, run_id: &str, after: i64) -> Result<Vec<(i64, String, Value)>> {
+        let rows = Self::query(WAIT_EVENTS_SQL).bind(run_id).bind(after).fetch_all(&mut **tx).await?;
+        #[cfg(test)]
+        ROWS_READ.with(|read| read.set(read.get() + rows.len()));
+        Self::wait_event_rows(&rows)
+    }
+
+    /// Every wait event of the run, for the comparison above. The statement
+    /// counts of tests leave it out.
+    #[cfg(debug_assertions)]
+    async fn wait_events_uncounted(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<(i64, String, Value)>> {
+        let rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(DB::statement(WAIT_EVENTS_SQL))).bind(run_id.to_owned()).bind(0i64).fetch_all(&mut **tx).await?;
+        Self::wait_event_rows(&rows)
+    }
+
+    fn wait_event_rows(rows: &[DB::Row]) -> Result<Vec<(i64, String, Value)>> {
+        rows.iter().map(|row| Ok((
+            DB::number(row, "sequence")?,
+            DB::string(row, "event_type")?,
+            DB::optional_document_row(row, "payload")?.unwrap_or(Value::Null),
+        ))).collect()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The history rows that [`Store::waits`] read on this thread.
+    pub(super) static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -620,7 +663,9 @@ mod tests {
     use super::*;
 
     fn fold(events: &[(&str, Value)]) -> Waits {
-        Waits::fold(events.iter().enumerate().map(|(index, (event, payload))| (index as i64 + 1, (*event).to_owned(), payload.clone())))
+        let mut waits = Waits::default();
+        waits.read(events.iter().enumerate().map(|(index, (event, payload))| (index as i64 + 1, (*event).to_owned(), payload.clone())));
+        waits
     }
 
     fn status(waits: &Waits, id: &str) -> SignalStatus {
