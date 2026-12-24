@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "126"
+  version: "127"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -2336,6 +2336,14 @@ components:
             A worker reports an uncaught timeout-cleanup interruption with
             fail_workflow failure.interruption "timeout_cleanup"; any other
             failure records failed cleanup. The run always closes timed out.
+            For a run that was asked to cancel, a worker sends the marker
+            "cancellation" when the delivered cancellation itself ends the
+            workflow. The run then closes as cancelled with a completed
+            cleanup. The server doesn't infer this from the error's type or
+            message: without the marker, it records the error as reported, and
+            the run closes as cancelled with closed_reason cleanup_failed.
+            Without a cancellation request, the marker is refused with 409
+            cancellation_interruption_not_active.
         activity_workflow_continuation:
           type: object
           description: >

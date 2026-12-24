@@ -29,6 +29,8 @@ pub(super) const CAPABILITY: &str = "timeout_cleanup";
 pub(super) const CAUSE_TIMEOUT: &str = "timeout";
 /// The language-neutral marker on `fail_workflow.failure.interruption`.
 pub(super) const INTERRUPTION: &str = "timeout_cleanup";
+/// The same marker for a cancelled run (Server #2195).
+pub(super) const CANCELLATION: &str = "cancellation";
 /// The largest admitted allowance.
 pub(super) const MAX_ALLOWANCE_SECONDS: i64 = 86_400;
 /// Whether `/api/cluster/info` and worker responses advertise
@@ -185,17 +187,18 @@ pub(super) fn advertisement() -> Option<Value> {
     ADVERTISED.then(|| json!({"supported": true, "version": 1}))
 }
 
-/// The marker on a `fail_workflow` command: absent, or exactly the reserved
+/// The marker on a `fail_workflow` command: absent, or exactly a reserved
 /// interruption. Anything else is refused before any write.
-pub(super) fn interruption_marker(command: &Value) -> Result<bool> {
+pub(super) fn interruption_marker(command: &Value) -> Result<Option<&'static str>> {
     // A `failure` that is not an object carries no marker and stays
     // ignored, as before.
     let Some(failure) = command.get("failure").filter(|failure| failure.is_object()) else {
-        return Ok(false);
+        return Ok(None);
     };
     match failure.get("interruption") {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::String(marker)) if marker == INTERRUPTION => Ok(true),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(marker)) if marker == INTERRUPTION => Ok(Some(INTERRUPTION)),
+        Some(Value::String(marker)) if marker == CANCELLATION => Ok(Some(CANCELLATION)),
         Some(_) => Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_failure_interruption")),
     }
 }
@@ -651,11 +654,13 @@ mod tests {
 
     #[test]
     fn interruption_marker_is_a_closed_set() {
-        assert!(!interruption_marker(&json!({"type": "fail_workflow"})).unwrap());
-        assert!(!interruption_marker(&json!({"failure": {"interruption": null}})).unwrap());
-        assert!(interruption_marker(&json!({"failure": {"interruption": "timeout_cleanup"}})).unwrap());
-        assert!(!interruption_marker(&json!({"failure": "timeout_cleanup"})).unwrap());
-        for bad in [json!({"failure": {"interruption": "cancellation"}}), json!({"failure": {"interruption": 1}}),
+        assert_eq!(interruption_marker(&json!({"type": "fail_workflow"})).unwrap(), None);
+        assert_eq!(interruption_marker(&json!({"failure": {"interruption": null}})).unwrap(), None);
+        for marker in [INTERRUPTION, CANCELLATION] {
+            assert_eq!(interruption_marker(&json!({"failure": {"interruption": marker}})).unwrap(), Some(marker));
+        }
+        assert_eq!(interruption_marker(&json!({"failure": "timeout_cleanup"})).unwrap(), None);
+        for bad in [json!({"failure": {"interruption": "cancelled"}}), json!({"failure": {"interruption": 1}}),
             json!({"failure": {"interruption": ""}})] {
             assert!(interruption_marker(&bad).is_err(), "{bad}");
         }

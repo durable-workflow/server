@@ -29,6 +29,8 @@ pub(super) const COOPERATIVE_DEADLINES_EXPIRED: &str = "SELECT * FROM workflow_r
 
 /// `closed_reason` of a cancelled run whose cleanup wasn't finished in time.
 pub(super) const CLEANUP_TIMED_OUT: &str = "cleanup_timed_out";
+/// `closed_reason` of a cancelled run whose cleanup ended with an error (Server #2195).
+const CLEANUP_FAILED: &str = "cleanup_failed";
 
 /// How long a cancelled workflow has for its cleanup when the request doesn't say.
 pub(super) const DEFAULT_CLEANUP_SECONDS: i64 = 600;
@@ -1009,6 +1011,7 @@ where
         run: &DB::Row,
         task: Option<&DB::Row>,
         note: Option<&str>,
+        failure: Option<Value>,
     ) -> Result<()> {
         // Deadline-triggered cleanup (Server #1201) always ends timed out,
         // with its outcome beside the timeout; on an opted-in run a user's
@@ -1074,22 +1077,25 @@ where
         let outcome = if expired {
             "deadline_expired"
         } else if delivery_id.is_some() {
-            "completed"
+            if failure.is_some() { "failed" } else { "completed" }
         } else if DB::optional_number(run, "cancellation_delivery_sequence")?.is_none() {
             "not_delivered"
         } else {
             "unavailable"
         };
-        let closed_reason = if expired { CLEANUP_TIMED_OUT } else { "cancelled" };
+        let failed = failure.as_ref().filter(|_| outcome == "failed");
+        let closed_reason = if expired { CLEANUP_TIMED_OUT } else if failed.is_some() { CLEANUP_FAILED } else { "cancelled" };
         let context = Self::current_cancellation_context(tx, &run_id).await?.unwrap_or(Value::Null);
         let given = context["reason"].as_str();
         const TIME_OVER: &str = "The time for the cleanup was over.";
-        let note = if expired { Some(TIME_OVER) } else { note };
-        let reason = given.or(note);
-        let message = match (given, note) {
-            (Some(given), Some(note)) => super::cancellation::closed_message("cancelled", Some(&format!("{given} ({note})")))?,
-            _ => super::cancellation::closed_message("cancelled", reason)?,
+        let failed = failed.map(super::workflow_failures::cleanup_failure_note);
+        let reason = if failed.is_some() { given } else if expired { given.or(Some(TIME_OVER)) } else { given.or(note) };
+        let note = if expired { Some(TIME_OVER) } else { failed.as_deref().or(note) };
+        let said = match (given, note) {
+            (Some(given), Some(note)) => Some(format!("{given} ({note})")),
+            _ => given.or(note).map(str::to_owned),
         };
+        let message = super::cancellation::closed_message("cancelled", said.as_deref())?;
         if abandoned_tasks.is_empty() {
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE workflow_run_id=$1 AND status IN ('ready','leased')")
                 .bind(&run_id).execute(&mut **tx).await?;
@@ -1126,6 +1132,9 @@ where
         if let Some(reason) = reason {
             terminal["reason"] = json!(reason);
         }
+        if let Some(failure) = failure {
+            terminal["cancellation_cleanup"]["failure"] = failure;
+        }
         Self::append_by_command_id(tx, &run_id, "WorkflowCancelled", terminal.clone(), task_id, &request_id).await?;
         Self::close_pending_updates(tx, &run_id, task).await?;
         Self::enforce_parent_close_policies(tx, run, "cancelled", 0).await?;
@@ -1156,7 +1165,7 @@ where
             if DB::optional_instant(&run, "cancellation_deadline_at")?
                 .is_some_and(|deadline| deadline <= now())
             {
-                Self::finish_root_cancellation(&mut tx, &run, None, None).await?;
+                Self::finish_root_cancellation(&mut tx, &run, None, None, None).await?;
                 tx.summary_changed(&DB::string(&run, "id")?);
             }
         }

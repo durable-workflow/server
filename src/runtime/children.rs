@@ -691,9 +691,11 @@ where
                 .await?;
         }
         // The event names the child run's closed reason: a run that timed
-        // out failed with `timed_out`. The call keeps its status.
+        // out failed with `timed_out`, and one whose cleanup failed was
+        // cancelled with `cleanup_failed`. The call keeps its status.
         let closed_reason = match resolution {
             ChildResolution::Failed(failure) if failure["timeout_kind"].is_string() => "timed_out",
+            ChildResolution::Cancelled(cancelled) => cancelled["closed_reason"].as_str().unwrap_or(status),
             _ => status,
         };
         let mut payload = json!({"sequence":sequence,"workflow_link_id":link_id,"child_call_id":call_id,"child_workflow_instance_id":DB::string(child,"workflow_instance_id")?,"child_workflow_run_id":child_run,"child_workflow_class":DB::string(child,"workflow_class")?,"child_workflow_type":DB::string(child,"workflow_type")?,"child_run_number":DB::number(child,"run_number")?,"child_status":status,"closed_reason":closed_reason,"closed_at":closed_at});

@@ -666,7 +666,7 @@ where
         let expired = closed_at >= context.deadline;
         match cleanup["outcome"].as_str() {
             Some("deadline_expired") => expired,
-            Some("completed") => {
+            Some("completed" | "failed") => {
                 !expired
                     && delivery.is_some_and(|delivery| {
                         cleanup["delivery_history_event_id"] == delivery.id.as_str()

@@ -33,6 +33,25 @@ the commands up to the last local activity. So the next task has the outcome,
 and the activity doesn't run again. A worker that knows of the request can also
 end the task right behind the activity.
 
+## How a cleanup ends
+
+- **With a result, or with the cancellation itself:** the run closes as
+  `cancelled`, and its cleanup counts as completed. When the cancellation leaves
+  the workflow uncaught, the worker sends `fail_workflow` with
+  `"failure": {"interruption": "cancellation"}`. The Server answers
+  `409 cancellation_interruption_not_active` if nobody cancelled the run.
+- **With any other error:** the run closes as `cancelled` with the reason
+  `cleanup_failed`. Its `WorkflowCancelled` event has the error in
+  `cancellation_cleanup.failure`, and `GET /api/workflows/{id}` in
+  `cleanup_failure`: `type`, `message`, and the activity that it came from.
+
+**If you write your own worker, send the marker.** The Server doesn't guess from
+the name of an error whether it's the cancellation, because every language has
+its own. A `fail_workflow` without the marker is recorded as it was reported: as
+the error that ended the cleanup, with the reason `cleanup_failed`. Don't send
+the marker if a step of the cleanup failed, even if the error has the
+cancellation as its cause. Otherwise nobody sees that a refund is missing.
+
 ## What a cleanup can do
 
 Everything a workflow can do otherwise: parallel groups, races, child

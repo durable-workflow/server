@@ -5470,7 +5470,7 @@ where
             } else if command["type"] == "continue_as_new" {
                 sequence += 1;
                 if !continues {
-                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), Some("A cancelled workflow can't continue as new.")).await?;
+                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), Some("A cancelled workflow can't continue as new."), None).await?;
                 } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
                     Self::mark_run_waiting(&mut tx, &run_id).await?;
                 } else {
@@ -5493,7 +5493,7 @@ where
                 }
             } else {
                 if Self::cancellation_request(&run)?.is_some() {
-                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), None).await?;
+                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), None, None).await?;
                 } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
                     // A signal arrived after the worker read history: give it
                     // a turn before the close (Server 2.10.0).

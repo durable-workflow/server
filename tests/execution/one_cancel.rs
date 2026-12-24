@@ -367,3 +367,87 @@ async fn cancel_other_waits_for_the_cleanup_and_keeps_one_start() {
     runtime.close().await;
     database.remove().await;
 }
+
+// Server #2195: an error in the cleanup is part of how the run ended. Only the
+// cancellation itself, which the worker marks, ends it as a completed cleanup.
+#[tokio::test]
+async fn a_cancelled_run_says_that_its_cleanup_failed() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app, "cleanup-worker", json!(["cooperative_cancellation"])).await;
+    let long = "λ".repeat(1500);
+    let given = json!({"reason": "Sold out"});
+    let fails = |kind: Value, message: &str| json!({"type": "fail_workflow", "exception_type": kind, "message": message});
+    let mut marked = fails(json!("CancelledError"), "The run was cancelled.");
+    marked["failure"] = json!({"interruption": "cancellation"});
+    for (workflow, asked, command, message, failure) in [
+        ("own-error", &given, fails(json!("KeyError"), "no such order"),
+            "Workflow cancelled: Sold out (The cleanup failed: KeyError: no such order)".to_owned(), json!({"type": "KeyError", "message": "no such order"})),
+        ("no-reason", &json!({}), fails(Value::Null, "no such order"),
+            "Workflow cancelled: The cleanup failed: no such order".to_owned(), json!({"type": null, "message": "no such order"})),
+        ("long", &given, fails(json!("KeyError"), &long),
+            format!("Workflow cancelled: Sold out (The cleanup failed: KeyError: {})", "λ".repeat(1000)), json!({"type": "KeyError", "message": long})),
+        ("marked", &given, marked.clone(), "Workflow cancelled: Sold out".to_owned(), Value::Null),
+    ] {
+        let run = waiting(&app, workflow).await;
+        let task = cleaning(&app, workflow, asked).await;
+        finish(&app, &task, json!([command])).await;
+        closes(&app, &run, asked.get("reason"), &message, &failure).await;
+    }
+
+    // A refund that fails for good, named by the activity it came from.
+    let run = waiting(&app, "refund").await;
+    let task = cleaning(&app, "refund", &given).await;
+    finish(&app, &task, json!([{"type": "schedule_activity", "activity_type": "act", "queue": "test", "arguments": envelope(Payload::Array(vec![]))}])).await;
+    let refund = cooperative_poll(&app, "activity").await;
+    let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/fail", refund["task_id"].as_str().unwrap()),
+        json!({"activity_attempt_id": refund["activity_attempt_id"], "lease_owner": refund["lease_owner"],
+            "failure": {"message": "declined", "type": "CardError", "non_retryable": true}}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = cooperative_poll(&app, "workflow").await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let failed = &history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityFailed").unwrap()["payload"];
+    let mut command = fails(json!("CardError"), "declined");
+    command["failed_step_sequence"] = failed["sequence"].clone();
+    command["failed_activity_execution_id"] = failed["activity_execution_id"].clone();
+    finish(&app, &task, json!([command])).await;
+    closes(&app, &run, Some(&json!("Sold out")), "Workflow cancelled: Sold out (The cleanup failed: CardError: declined)",
+        &json!({"type": "CardError", "message": "declined", "activity_execution_id": failed["activity_execution_id"],
+            "activity_type": "act", "sequence": failed["sequence"]})).await;
+
+    // Without a cancellation there is nothing that the marker could mean.
+    start(&app, "not-cancelled").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    let (status, refused) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"], "commands": [marked]}), "1.20").await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_interruption_not_active")), "{refused}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Cancels a run that waits for its first timer, and gives its worker the
+/// cancellation.
+async fn cleaning(app: &Router, workflow: &str, asked: &Value) -> Value {
+    let (status, body) = cancel(app, workflow, asked.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let task = cooperative_poll(app, "workflow").await;
+    let (status, delivered) = deliver(app, &task, &body["cancellation_request"], 1, "timer").await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    task
+}
+
+/// The run is cancelled, and its last event and its description say the same
+/// about its cleanup. `failure` is null for a cleanup that was completed.
+async fn closes(app: &Router, run: &Value, reason: Option<&Value>, message: &str, failure: &Value) {
+    let (outcome, closed_as) = if failure.is_null() { ("completed", "cancelled") } else { ("failed", "cleanup_failed") };
+    let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
+    let last = history.as_array().unwrap().last().unwrap();
+    let payload = &last["payload"];
+    assert_eq!((&last["event_type"], &payload["closed_reason"], payload.get("reason"), &payload["message"]),
+        (&json!("WorkflowCancelled"), &json!(closed_as), reason, &json!(message)), "{last}");
+    assert_eq!((&payload["cancellation_cleanup"]["outcome"], &payload["cancellation_cleanup"]["failure"]), (&json!(outcome), failure), "{last}");
+    let shown = described(app, run["workflow_id"].as_str().unwrap()).await;
+    assert_eq!((&shown["status"], &shown["closed_reason"], shown.get("stop_reason"), &shown["cleanup_failure"]),
+        (&json!("cancelled"), &json!(closed_as), reason, failure), "{shown}");
+}
