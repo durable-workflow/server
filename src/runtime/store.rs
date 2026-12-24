@@ -3330,7 +3330,7 @@ where
     ) -> Result<bool> {
         *tries += 1;
         if let Some(pass) = fault.task.short_lived {
-            self.failed_rows.settle(pass, &fault.task.task_id, Err::<(), _>(fault.cause))?;
+            self.failed_rows.settle(pass, &super::background_rows::Due { id: fault.task.task_id, run_id: Some(fault.task.run_id) }, Err::<(), _>(fault.cause))?;
             return Ok(*tries < super::claim_faults::TRIES);
         }
         fault.task.log("task_hand_out_failed", &fault.cause);
@@ -6445,7 +6445,7 @@ where
     }
     pub(crate) async fn fire_due_timers(&self) -> Result<()> {
         // Expired root authority wins before any ordinary due timer fires.
-        use super::background_rows::{goes_on, one_by_one};
+        use super::background_rows::{Due, goes_on, one_by_one};
         goes_on("cancellation_deadlines", self.expire_cooperative_deadlines().await)?;
         // An opted-in run reaches its work deadline even while idle (#1201).
         goes_on("timeout_cleanups", self.enter_due_timeout_cleanups().await)?;
@@ -6459,13 +6459,13 @@ where
         // supplies its namespace, independently of the store that woke it.
         // Timers known to wait for an input that arrived in time (Server
         // #2109) come on top of the batch, so they never crowd others out.
-        const DUE: &str = "SELECT t.id FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.status IN ('running','waiting') AND t.status='pending' AND t.fire_at<=$1 ORDER BY t.fire_at,t.id LIMIT $2";
+        const DUE: &str = "SELECT t.id,t.workflow_run_id FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.status IN ('running','waiting') AND t.status='pending' AND t.fire_at<=$1 ORDER BY t.fire_at,t.id LIMIT $2";
         const PASS: &str = "timers";
         const BATCH: usize = 50;
         let limit = BATCH + self.waiting_timers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
         let mut due = Vec::new();
         for row in Self::query(DUE).bind(DB::bind_time(now())).bind(self.failed_rows.limit(PASS, limit)).fetch_all(&self.pool).await? {
-            due.push(DB::string(&row, "id")?);
+            due.push(Due { id: DB::string(&row, "id")?, run_id: DB::optional_string(&row, "workflow_run_id")? });
         }
         {
             let at = std::time::Instant::now();
@@ -6473,7 +6473,7 @@ where
             if due.len() < limit {
                 waiting.retain(&due);
             }
-            due.retain(|timer| !waiting.skips(timer, at));
+            due.retain(|timer| !waiting.skips(&timer.id, at));
         }
         let due = self.failed_rows.select(PASS, due, BATCH);
         if due.is_empty() {
@@ -6489,11 +6489,11 @@ where
     }
 
     /// Fires these timers in one transaction, if they are still due.
-    async fn fire_timers(&self, due: &[String]) -> Result<()> {
+    async fn fire_timers(&self, due: &[super::background_rows::Due]) -> Result<()> {
         const TIMER: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.status IN ('running','waiting') AND t.status='pending'";
         let mut tx = self.begin().await?;
         let mut left = Vec::new();
-        for timer_id in due {
+        for super::background_rows::Due { id: timer_id, .. } in due {
             // Read under the same durable transition lock as worker
             // completion. Another node, a completion or another timer of
             // this batch may already have settled a timer from the probe.
@@ -6867,7 +6867,7 @@ where
         let at = now();
         let mut candidates = Vec::new();
         for owner in &stale {
-            let rows = Self::query("SELECT id,lease_owner,attempt_count,lease_expires_at FROM workflow_tasks WHERE namespace=$1 AND queue=$2 AND task_type='workflow' AND status='leased' AND lease_owner=$3 ORDER BY lease_expires_at,id LIMIT $4")
+            let rows = Self::query("SELECT id,workflow_run_id,lease_owner,attempt_count,lease_expires_at FROM workflow_tasks WHERE namespace=$1 AND queue=$2 AND task_type='workflow' AND status='leased' AND lease_owner=$3 ORDER BY lease_expires_at,id LIMIT $4")
                 .bind(self.namespace.as_ref())
                 .bind(queue)
                 .bind(owner.as_str())
@@ -6876,7 +6876,7 @@ where
                 .await?;
             for row in rows {
                 if let Some(expires) = DB::optional_instant(&row, "lease_expires_at")?.filter(|expires| *expires > at) {
-                    candidates.push((expires, DB::string(&row, "id")?, owner.clone(), DB::number(&row, "attempt_count")?));
+                    candidates.push((expires, DB::string(&row, "id")?, DB::optional_string(&row, "workflow_run_id")?, owner.clone(), DB::number(&row, "attempt_count")?));
                 }
             }
         }
@@ -6885,9 +6885,9 @@ where
         candidates.sort();
         candidates.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         let mut recovered = false;
-        for (_, id, owner, attempt) in candidates {
+        for (_, id, run_id, owner, attempt) in candidates {
             let outcome = self.recover_abandoned_workflow_lease(&id, &owner, attempt).await;
-            recovered |= self.failed_rows.settle("abandoned_leases", &id, outcome)?.unwrap_or(false);
+            recovered |= self.failed_rows.settle("abandoned_leases", &super::background_rows::Due { id, run_id }, outcome)?.unwrap_or(false);
         }
         Ok(recovered)
     }

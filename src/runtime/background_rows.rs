@@ -31,9 +31,22 @@ impl Waiting {
         self.0.insert(id.to_owned(), (since, at + pause));
     }
 
-    pub(super) fn retain(&mut self, due: &[String]) {
-        let due: HashSet<&str> = due.iter().map(String::as_str).collect();
+    pub(super) fn retain(&mut self, due: &[Due]) {
+        let due: HashSet<&str> = due.iter().map(|row| row.id.as_str()).collect();
         self.0.retain(|id, _| due.contains(id.as_str()));
+    }
+}
+
+/// A row that is due, and the run it belongs to. A schedule belongs to none.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Due {
+    pub(super) id: String,
+    pub(super) run_id: Option<String>,
+}
+
+impl Due {
+    pub(super) fn run(id: String) -> Self {
+        Self { run_id: Some(id.clone()), id }
     }
 }
 
@@ -57,7 +70,7 @@ impl Failed {
     }
 
     /// The rows of `due` to handle now.
-    pub(super) fn select(&self, pass: &'static str, mut due: Vec<String>, batch: usize) -> Vec<String> {
+    pub(super) fn select(&self, pass: &'static str, mut due: Vec<Due>, batch: usize) -> Vec<Due> {
         let mut passes = self.passes();
         let Some(waiting) = passes.get_mut(pass) else {
             due.truncate(batch);
@@ -67,25 +80,25 @@ impl Failed {
             waiting.retain(&due);
         }
         let at = Instant::now();
-        due.retain(|id| !waiting.skips(id, at));
+        due.retain(|row| !waiting.skips(&row.id, at));
         due.truncate(batch);
         due
     }
 
     /// The outcome for one row. A failure of its own is logged and leaves the
     /// row out for a while; the error is one that ends the pass.
-    pub(super) fn settle<T>(&self, pass: &'static str, id: &str, outcome: Result<T>) -> Result<Option<T>> {
+    pub(super) fn settle<T>(&self, pass: &'static str, row: &Due, outcome: Result<T>) -> Result<Option<T>> {
         match outcome {
             Ok(value) => {
                 if let Some(waiting) = self.passes().get_mut(pass) {
-                    waiting.0.remove(id);
+                    waiting.0.remove(&row.id);
                 }
                 Ok(Some(value))
             }
             Err(error) if transient_reason(&error).is_some() => Err(error),
             Err(error) => {
-                eprintln!("{}", json!({"event": "background_row_failed", "pass": pass, "id": id, "error": error.bounded()}));
-                self.passes().entry(pass).or_default().wait(id, Instant::now());
+                eprintln!("{}", json!({"event": "background_row_failed", "pass": pass, "id": row.id, "run_id": row.run_id, "error": error.bounded()}));
+                self.passes().entry(pass).or_default().wait(&row.id, Instant::now());
                 Ok(None)
             }
         }
@@ -145,27 +158,27 @@ mod tests {
         assert!(!waiting.skips("timer", start + Duration::from_secs(500)));
         waiting.wait("timer", start + Duration::from_secs(86_400));
         assert!(!waiting.skips("timer", start + Duration::from_secs(86_400) + Waiting::LONGEST));
-        waiting.retain(&["other".to_owned()]);
+        waiting.retain(&[Due::run("other".into())]);
         assert_eq!(waiting.len(), 0);
     }
 
     #[test]
     fn a_failed_row_is_left_out_and_makes_room_for_another() {
         let failed = Failed::default();
-        let due = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
-        assert_eq!(failed.select("timers", due(&["a", "b", "c"]), 2), ["a", "b"]);
-        assert!(matches!(failed.settle::<()>("timers", "a", Err(broken())), Ok(None)));
+        let due = |ids: &[&str]| ids.iter().map(|id| Due::run((*id).to_owned())).collect::<Vec<_>>();
+        assert_eq!(failed.select("timers", due(&["a", "b", "c"]), 2), due(&["a", "b"]));
+        assert!(matches!(failed.settle::<()>("timers", &due(&["a"])[0], Err(broken())), Ok(None)));
         assert_eq!((failed.limit("timers", 2), failed.limit("leases", 2)), (3, 2));
-        assert_eq!(failed.select("timers", due(&["a", "b", "c"]), 2), ["b", "c"]);
-        assert_eq!(failed.select("leases", due(&["a"]), 2), ["a"], "each pass has its own");
+        assert_eq!(failed.select("timers", due(&["a", "b", "c"]), 2), due(&["b", "c"]));
+        assert_eq!(failed.select("leases", due(&["a"]), 2), due(&["a"]), "each pass has its own");
         // It isn't due any more.
-        assert_eq!(failed.select("timers", due(&["b"]), 2), ["b"]);
+        assert_eq!(failed.select("timers", due(&["b"]), 2), due(&["b"]));
         assert_eq!(failed.limit("timers", 2), 2);
     }
 
     #[test]
     fn only_the_storage_ends_a_pass() {
-        assert!(Failed::default().settle::<()>("timers", "a", Err(down())).is_err());
+        assert!(Failed::default().settle::<()>("timers", &Due::run("a".into()), Err(down())).is_err());
         assert!(one_by_one(Err(down())).is_err() && one_by_one(Err(broken())).unwrap() && !one_by_one(Ok(())).unwrap());
         assert!(goes_on("timers", Err(down())).is_err() && goes_on("timers", Err(broken())).is_ok());
     }

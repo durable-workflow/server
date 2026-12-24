@@ -220,7 +220,7 @@ pub(super) fn pass_report(outcomes: Vec<(String, Result<Enforcement>)>) -> (Valu
 /// activity is one abandoned at its cooperative close (Server #971).
 /// How many rows one tick handles.
 const SWEEP: usize = 50;
-pub(super) const ACTIVITY_DEADLINES_DUE: &str = "SELECT a.id FROM activity_executions a JOIN workflow_runs r ON r.id=a.workflow_run_id WHERE r.status IN ('pending','running','waiting','cancelled') AND a.status IN ('pending','running') AND (a.schedule_to_close_deadline_at<=$1 OR (a.status='pending' AND a.schedule_deadline_at<=$2) OR (a.status='running' AND (a.close_deadline_at<=$3 OR a.heartbeat_deadline_at<=$4))) ORDER BY a.id LIMIT $5";
+pub(super) const ACTIVITY_DEADLINES_DUE: &str = "SELECT a.id,a.workflow_run_id FROM activity_executions a JOIN workflow_runs r ON r.id=a.workflow_run_id WHERE r.status IN ('pending','running','waiting','cancelled') AND a.status IN ('pending','running') AND (a.schedule_to_close_deadline_at<=$1 OR (a.status='pending' AND a.schedule_deadline_at<=$2) OR (a.status='running' AND (a.close_deadline_at<=$3 OR a.heartbeat_deadline_at<=$4))) ORDER BY a.id LIMIT $5";
 
 pub(super) fn fence<DB: Backend>(activity: &DB::Row) -> Result<()> {
     if let Some(kind) = expired_kind::<DB>(activity, now())? {
@@ -261,9 +261,9 @@ where
             .bind(self.failed_rows.limit(PASS, SWEEP))
             .fetch_all(&self.pool)
             .await?
-            .iter().map(|row| DB::string(row, "id")).collect::<Result<Vec<_>>>()?;
+            .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect::<Result<Vec<_>>>()?;
         for activity in self.failed_rows.select(PASS, candidates, SWEEP) {
-            self.failed_rows.settle(PASS, &activity, self.enforce_activity_deadline(&activity).await)?;
+            self.failed_rows.settle(PASS, &activity, self.enforce_activity_deadline(&activity.id).await)?;
         }
         Ok(())
     }
@@ -356,12 +356,12 @@ where
     /// pass settles each expired activity lease. Native's scheduler settles
     /// them on its own ticks instead.
     pub(super) async fn expire_activity_leases(&self) -> Result<()> {
-        const DUE: &str = "SELECT id FROM workflow_tasks WHERE status='leased' AND task_type='activity' AND lease_expires_at IS NOT NULL AND lease_expires_at<=$1 ORDER BY lease_expires_at,id LIMIT $2";
+        const DUE: &str = "SELECT id,workflow_run_id FROM workflow_tasks WHERE status='leased' AND task_type='activity' AND lease_expires_at IS NOT NULL AND lease_expires_at<=$1 ORDER BY lease_expires_at,id LIMIT $2";
         const PASS: &str = "activity_leases";
         let candidates = Self::query(DUE).bind(DB::bind_time(now())).bind(self.failed_rows.limit(PASS, SWEEP)).fetch_all(&self.pool).await?
-            .iter().map(|row| DB::string(row, "id")).collect::<Result<Vec<_>>>()?;
+            .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect::<Result<Vec<_>>>()?;
         for task in self.failed_rows.select(PASS, candidates, SWEEP) {
-            self.failed_rows.settle(PASS, &task, self.enforce_lease_expiry(&task).await)?;
+            self.failed_rows.settle(PASS, &task, self.enforce_lease_expiry(&task.id).await)?;
         }
         Ok(())
     }

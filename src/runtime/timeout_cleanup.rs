@@ -13,7 +13,7 @@
 //! run always ends `WorkflowTimedOut`, or with the preempting terminal event,
 //! and the terminal payload carries a separate `timeout_cleanup` outcome.
 use super::{
-    Result, RuntimeError, refuse,
+    Result, RuntimeError, background_rows::Due, refuse,
     store::{id, now},
     transaction::Transaction,
 };
@@ -496,7 +496,7 @@ store_methods! {
         let stamp = iso(now());
         let due = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str()).bind(self.failed_rows.limit(PASS, BATCH))
             .fetch_all(&self.pool).await?
-            .iter().map(|run| DB::string(run, "id")).collect::<Result<Vec<_>>>()?;
+            .iter().map(|run| DB::string(run, "id").map(Due::run)).collect::<Result<Vec<_>>>()?;
         let due = self.failed_rows.select(PASS, due, BATCH);
         if due.is_empty() {
             return Ok(());
@@ -511,9 +511,9 @@ store_methods! {
     }
 
     /// Handles these runs, whose work deadline has passed, in one transaction.
-    async fn enter_timeout_cleanups(&self, due: &[String]) -> Result<()> {
+    async fn enter_timeout_cleanups(&self, due: &[Due]) -> Result<()> {
         let mut tx = self.begin().await?;
-        for run_id in due {
+        for Due { id: run_id, .. } in due {
             let Some(run) = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_optional(&mut *tx).await? else { continue };
             if !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting")
                 || DB::optional_string(&run, "cancellation_request_command_id")?.is_some()

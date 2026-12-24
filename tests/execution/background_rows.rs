@@ -48,8 +48,7 @@ async fn a_run_that_a_pass_cannot_handle_does_not_stop_the_others() {
     }
     // The next event of a broken run collides with one that exists.
     database.execute("UPDATE workflow_runs SET last_history_sequence=last_history_sequence-1 WHERE workflow_instance_id LIKE 'bad-%'").await;
-    // On PostgreSQL also a start event that can't be read. Every open run with
-    // a time limit has its start event read for its time to clean up.
+    // On PostgreSQL also one that a statement over many runs can't read.
     if matches!(database, TestDatabase::Postgres { .. }) {
         database.execute("UPDATE workflow_runs SET execution_deadline_at='2037-01-01 00:00:00' WHERE workflow_instance_id='bad-timer'").await;
         database.execute("UPDATE workflow_history_events SET payload='{\"message\":\"a\\u0000b\"}' WHERE event_type='WorkflowStarted' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad-timer')").await;

@@ -1,5 +1,6 @@
 //! Root cancellation keeps one durable request, budget and claim-time proof.
 //! Unsupported propagation remains explicit while the wider corpus is pending.
+use super::background_rows::Due;
 use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
@@ -1171,17 +1172,18 @@ where
     }
 
     pub(super) async fn expire_cooperative_deadlines(&self) -> Result<()> {
+        use super::background_rows::one_by_one;
         const PASS: &str = "cancellation_deadlines";
         let due = Self::query(COOPERATIVE_DEADLINES_EXPIRED)
             .bind(DB::bind_time(now()))
             .bind(self.failed_rows.limit(PASS, DEADLINES_AT_ONCE))
             .fetch_all(&self.pool).await?
-            .iter().map(|run| DB::string(run, "id")).collect::<Result<Vec<_>>>()?;
+            .iter().map(|run| DB::string(run, "id").map(Due::run)).collect::<Result<Vec<_>>>()?;
         let due = self.failed_rows.select(PASS, due, DEADLINES_AT_ONCE);
         if due.is_empty() {
             return Ok(());
         }
-        if super::background_rows::one_by_one(self.finish_expired_cancellations(&due).await)? {
+        if one_by_one(self.finish_expired_cancellations(&due).await)? {
             for run in &due {
                 self.failed_rows.settle(PASS, run, self.finish_expired_cancellations(std::slice::from_ref(run)).await)?;
             }
@@ -1191,9 +1193,9 @@ where
     }
 
     /// Closes these runs in one transaction, if their cleanup time is over.
-    async fn finish_expired_cancellations(&self, due: &[String]) -> Result<()> {
+    async fn finish_expired_cancellations(&self, due: &[Due]) -> Result<()> {
         let mut tx = self.begin().await?;
-        for run_id in due {
+        for Due { id: run_id, .. } in due {
             let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1 AND status IN ('pending','running','waiting') AND cancellation_request_command_id IS NOT NULL")
                 .bind(run_id).fetch_optional(&mut *tx).await?;
             if let Some(run) = run

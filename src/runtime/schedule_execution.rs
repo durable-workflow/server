@@ -692,7 +692,7 @@ where
         let reason = error.safe_reason();
         // If that can't be recorded either, the occurrence is retried and the
         // batch goes on. Only a storage failure ends the tick.
-        self.failed_rows.settle("schedules", key, self.record_failure(key, &reason).await).map(|_| ())
+        self.failed_rows.settle("schedules", &super::background_rows::Due { id: key.to_owned(), run_id: None }, self.record_failure(key, &reason).await).map(|_| ())
     }
 
     /// One buffered action of the tick's first phase.

@@ -202,7 +202,8 @@ impl TimerScheduler {
                             result => result,
                         };
                         let result = goes_on("sessions", result);
-                        let success = result.is_ok();
+                        // A busy database answers. The next tick tries again.
+                        let success = !result.is_err_and(|error| super::storage_faults::transient_reason(&error) == Some("backend_unavailable"));
                         if healthy.swap(success,Ordering::Relaxed) && !success {
                             eprintln!("runtime_scheduler_storage_unavailable");
                         }
