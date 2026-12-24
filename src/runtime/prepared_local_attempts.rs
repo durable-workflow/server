@@ -684,16 +684,18 @@ store_methods! {
         {
             return Ok(refused_preparation(refusal));
         }
+        let mut shielded = None;
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() {
+            shielded = Self::shielded_work(tx, &run, operation_scope).await?;
             let belongs = match &cleanup {
                 Some(snapshot) => Self::cleanup_belongs(tx, &run, snapshot).await?,
-                None => false,
+                None => shielded.is_some(),
             };
             if !belongs {
                 return Ok(refused_preparation(if cleanup.is_some() && !scoped_proof { "local_activity_cleanup_authority_mismatch" } else { "cancellation_requested" }));
             }
         }
-        if cleanup.as_ref().and_then(snapshot_deadline).is_some_and(|deadline| at >= deadline) {
+        if cleanup.as_ref().or(shielded.as_ref()).and_then(snapshot_deadline).is_some_and(|deadline| at >= deadline) {
             return Ok(refused_preparation(if scoped_proof { "local_activity_cleanup_deadline_expired" } else { "cancellation_deadline_expired" }));
         }
         if [DB::optional_instant(&run, "execution_deadline_at")?, DB::optional_instant(&run, "run_deadline_at")?]
@@ -840,10 +842,14 @@ store_methods! {
             let Some(descriptor) = group_descriptor(raw) else {
                 return Ok(Some("cancellation_requested"));
             };
-            let Some(proof) = Self::cleanup_proof(tx, run, &descriptor, sequence).await? else {
-                return Ok(Some("cancellation_requested"));
-            };
             let scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
+            let Some(proof) = Self::cleanup_proof(tx, run, &descriptor, sequence).await? else {
+                match Self::shielded_work(tx, run, scope).await? {
+                    Some(work) if snapshot_deadline(&work).is_some_and(|deadline| now() < deadline) => continue,
+                    Some(_) => return Ok(Some("cancellation_deadline_expired")),
+                    None => return Ok(Some("cancellation_requested")),
+                }
+            };
             let Some(snapshot) = Self::member_cleanup(tx, run, &proof, sequence, scope).await? else {
                 return Ok(Some("cancellation_requested"));
             };
@@ -2444,16 +2450,29 @@ store_methods! {
         })
     }
 
+    /// The cleanup deadline of a cancelled run for a local activity that a
+    /// shield holds the cancellation back from (Server #2195). The recorded
+    /// scopes say so, so no worker has to prove it.
+    async fn shielded_work(tx: &mut Transaction<'_, DB>, run: &DB::Row, scope: &str) -> Result<Option<Value>> {
+        if scope == super::cancellation_scopes::ROOT || !Self::scope_shielded(tx, &DB::string(run, "id")?, scope).await? {
+            return Ok(None);
+        }
+        let deadline = DB::optional_instant(run, "cancellation_deadline_at")?;
+        Ok(deadline.map(|deadline| json!({"cleanup_deadline_at": iso(deadline)})))
+    }
+
     /// `PortableLocalActivityCleanup::isExecution` and `belongsToRunRequest`:
     /// the execution's cleanup snapshot when it was admitted as cleanup of
-    /// the run's current request, after its delivery.
+    /// the run's current request, after its delivery, or what a shield lets
+    /// it have of the cleanup time.
     async fn run_cleanup(tx: &mut Transaction<'_, DB>, run: &DB::Row, execution_row: &DB::Row, started: &Value, started_sequence: i64)
         -> Result<Option<Value>>
     {
         let options = DB::optional_document_row(execution_row, "activity_options")?.unwrap_or(Value::Null);
         let stored = &options["cancellation_cleanup"];
         if !stored.is_object() {
-            return Ok(None);
+            let scope = options["cancellation_scope_id"].as_str().unwrap_or(super::cancellation_scopes::ROOT);
+            return Self::shielded_work(tx, run, scope).await;
         }
         let sequence = DB::number(execution_row, "sequence")?;
         let snapshot = if let Some(scope) = stored["scope_id"].as_str() {

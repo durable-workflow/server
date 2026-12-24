@@ -3400,6 +3400,15 @@ store_methods! {
         Ok(accepted(&events, scope_id)?.is_some())
     }
 
+    /// Whether a shield holds the run's cancellation back from this scope: the
+    /// scope or one around it is shielded, and the scope has no request.
+    pub(super) async fn scope_shielded(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str) -> Result<bool> {
+        let events = Self::scope_events(tx, run_id).await?;
+        let scopes = scopes(&events, run_id)?;
+        Ok(ancestry(&scopes, scope_id)?.iter().any(|around| find(&scopes, around).is_some_and(|scope| scope.shield))
+            && accepted(&events, scope_id)?.is_none())
+    }
+
     /// `CancellationScopeHistory::isRecordedBefore`.
     pub(super) async fn scope_recorded_before(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, sequence: i64) -> Result<bool> {
         if scope_id == ROOT {

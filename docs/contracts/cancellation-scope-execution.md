@@ -155,6 +155,10 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `cancellation_cleanup` out, alone or in a group. The Server then takes the
   delivery from history, so that the run's cancellation doesn't stop it. The
   other members of its group can be of any kind (Server #2073).
+- A shield holds the run's cancellation back from everything inside it. A
+  prepared local activity in a shield, alone or in a group, therefore runs in
+  a cancelled run without a proof, before the delivery and after it, until the
+  cleanup time is over or the workflow cancels the scope itself (Server #2195).
 
 ## The `request_scope_cancellation` command
 

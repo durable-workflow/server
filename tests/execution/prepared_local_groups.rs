@@ -413,3 +413,82 @@ async fn a_cleanup_goes_on_after_a_group_that_never_started() {
         }
     }
 }
+
+/// Server #2195: a shield holds the run's cancellation back, so its local
+/// activities run like its other steps, without a proof of a delivery. The
+/// shield is the cleanup after a cancelled scope, or it was open already when
+/// the cancellation came, and in both cases a worker can be lost.
+#[tokio::test]
+async fn a_shield_runs_its_local_activities_in_a_cancelled_run() {
+    use steps_before_cancellation::{call, cancel, closes_cancelled, completes, opens};
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for worker in ["lost-worker", "next-worker"] {
+        register(&app, worker, json!(["cooperative_cancellation", "cancellation_scopes", PREPARED, GROUPS])).await;
+    }
+    for (opened_before, grouped, lost) in [(false, false, false), (false, true, false), (false, false, true), (false, true, true),
+        (true, false, false), (true, true, false), (true, false, true), (true, true, true)]
+    {
+        let workflow = format!("shield-{opened_before}-{grouped}-{lost}");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let task = claim(&app, "lost-worker").await;
+        let mut shield = opens(&app, &task, 1, "root", opened_before).await;
+        let delay = if opened_before { 1 } else { 3600 };
+        completes(&app, &task, json!([scoped(json!({"type":"start_timer","delay_seconds":delay}), Some(&shield))])).await;
+        cancel(&app, &database, &workflow).await;
+        let mut task = claim(&app, "lost-worker").await;
+        let mut first = 3;
+        if opened_before {
+            let (status, waiting) = call(&app, &task, "fail",
+                json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"the timer is still open"}})).await;
+            assert_eq!(status, StatusCode::OK, "{waiting}");
+            task = claim(&app, "lost-worker").await;
+        } else {
+            let history = run_history(&app, &json!(workflow), &run).await;
+            let request_id = events(&history, "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
+            for route in ["prepare", "deliver"] {
+                let (status, body) = call(&app, &task, &format!("cancellation-scopes/{route}"),
+                    json!({"scope_id":shield,"request_id":request_id,"sequence":2,"call_kind":"timer"})).await;
+                assert_eq!(status, StatusCode::OK, "{workflow}, {route}: {body}");
+            }
+            shield = opens(&app, &task, 3, "root", true).await;
+            first = 4;
+        }
+        let local = |kind: &str, index: i64| {
+            let command = if grouped { member(kind, first, 2, index) } else { plain(kind, None) };
+            let mut command = scoped(command, Some(&shield));
+            command["retry_policy"] = json!({"max_attempts":3,"backoff_seconds":[0]});
+            command
+        };
+        let count = if grouped { 2 } else { 1 };
+        if grouped {
+            let (status, receipt) = checkpoint_group(&app, &task, "group-1", first,
+                json!([local("prepare_local_activity", 0), local("prepare_local_activity", 1)])).await;
+            assert_eq!(status, StatusCode::OK, "{workflow}: {receipt}");
+        }
+        if lost {
+            let (status, prepared) = prepare(&app, &task, first, "first", local("record_local_activity", 0)).await;
+            assert_eq!((status, prepared["prepared"].clone()), (StatusCode::OK, json!(true)), "{workflow}: {prepared}");
+            for (table, id) in [("workflow_tasks", &task["task_id"]), ("activity_attempts", &prepared["activity_attempt_id"])] {
+                database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+                    id.as_str().unwrap()))).await;
+            }
+            let next = claim(&app, "next-worker").await;
+            let (status, recovered) = recover(&app, &next, first, local("record_local_activity", 0)).await;
+            assert_eq!((status, recovered["event_type"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled")), "{workflow}: {recovered}");
+            task = claim(&app, "next-worker").await;
+        }
+        for index in 0..count {
+            let (status, prepared) = prepare(&app, &task, first + index, &format!("second-{index}"), local("record_local_activity", index)).await;
+            assert_eq!((status, prepared["prepared"].clone()), (StatusCode::OK, json!(true)), "{workflow}, {index}: {prepared}");
+            let route = format!("local-activities/{}/control", prepared["activity_attempt_id"].as_str().unwrap());
+            let (_, control) = call(&app, &task, &route, json!({})).await;
+            assert_ne!(control["reason"], "cancellation_requested", "{workflow}, {index}: {control}");
+            let (status, recorded) = outcome(&app, &task, &prepared["activity_attempt_id"], 7).await;
+            assert_eq!((status, recorded["event_type"].clone()), (StatusCode::OK, json!("ActivityCompleted")), "{workflow}, {index}: {recorded}");
+        }
+        closes_cancelled(&app, &task).await;
+        let history = run_history(&app, &json!(workflow), &run).await;
+        assert!(events(&history, "ActivityCancelled").is_empty(), "{workflow}: {history}");
+    }
+}
