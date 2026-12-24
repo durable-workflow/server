@@ -315,6 +315,10 @@ const UNUSED_TABLES: [&str; 2] = ["jobs", "failed_jobs"];
 /// Records of offered workflow tasks. Accepted tasks are leases in `workflow_tasks`.
 const DELETE_OFFERS: &str = "DELETE FROM dw_query_cache WHERE `key` LIKE 'dw-native-offer-%'";
 
+/// 3.76.0 closed a session for good when its worker only restarted, and didn't
+/// record why it was closed (Server #2196).
+const FREE_SESSIONS: &str = "UPDATE workflow_worker_sessions SET status='orphaned',failure_reason='worker_shutdown',closed_at=NULL WHERE status='closed' AND allow_reacquire_after_failure";
+
 /// Error 1091: the index isn't there. A table loses all of its indexes or none.
 const NO_SUCH_INDEX: u16 = 1091;
 
@@ -324,7 +328,7 @@ fn changes() -> Vec<String> {
     tables.chain(superfluous_indexes().into_iter().map(|(table, indexes)| {
         let parts: Vec<String> = indexes.iter().map(|(index, _)| format!("DROP INDEX {index}")).collect();
         format!("ALTER TABLE {table} {}", parts.join(","))
-    })).chain([DELETE_OFFERS.to_owned()]).collect()
+    })).chain([DELETE_OFFERS, FREE_SESSIONS].map(str::to_owned)).collect()
 }
 
 /// Moves the marker from one state of the previous schema to another.

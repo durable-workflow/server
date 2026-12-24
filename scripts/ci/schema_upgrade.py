@@ -254,12 +254,12 @@ class Api:
         return body
 
     def register(self):
-        manifest = {name: {"supported": False, "minimum_protocol_version": "1.18"}
+        manifest = {name: {"supported": name == "worker_sessions", "minimum_protocol_version": "1.18"}
                     for name in ("local_activities", "worker_sessions", "sticky_execution")}
         self.lease = {"lease_owner": "worker"}
         answer = self.ok("POST", "/api/worker/register", {
             "worker_id": "worker", "task_queue": "upgrade", "runtime": "php", "supported_workflow_types": ["sample"],
-            "supported_activity_types": ["step"], "capabilities": [], "capability_manifest": manifest,
+            "supported_activity_types": ["step"], "capabilities": ["worker_sessions"], "capability_manifest": manifest,
             "workflow_command_contracts": {"sample": {"signals": ["go"], "signal_contracts": [{"name": "go", "parameters": []}],
                                                       "updates": [], "update_validators": [], "update_contracts": []}}})
         self.lease["registration_token"] = answer["registration_token"]
@@ -284,7 +284,7 @@ class Api:
 DONE = [{"type": "complete_workflow", "result": NULL}]
 STEPS = {
     "completed": DONE,
-    "activity": [{"type": "schedule_activity", "activity_type": "step", "arguments": EMPTY}],
+    "activity": [{"type": "schedule_activity", "activity_type": "step", "arguments": EMPTY, "worker_session": {"session_id": "held"}}],
     "timer": [{"type": "start_timer", "delay_seconds": 5}],
     "signal": [{"type": "open_signal_wait", "signal_name": "go"}],
     "blocked": None,
@@ -301,6 +301,11 @@ def seed(api):
         else:
             api.block(task)
     api.ok("POST", "/api/workflows", {"workflow_id": "untouched", "workflow_type": "sample", "task_queue": "upgrade", "input": EMPTY})
+    # A worker that stops closes its session, and 3.76.0 never gave it to another
+    # one. The activity that waits for it has to run after the upgrade (#2196).
+    session = {"worker_id": "worker", "session_id": "held", "registration_token": api.lease["registration_token"]}
+    api.ok("POST", "/api/worker/sessions", session)
+    api.ok("DELETE", "/api/worker/sessions/held", {**session, "reason": "worker_shutdown"})
 
 
 def finish(api):

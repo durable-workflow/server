@@ -7,6 +7,10 @@ DROP TABLE IF EXISTS failed_jobs;
 -- Records of offered workflow tasks. Accepted tasks are leases in workflow_tasks.
 DELETE FROM dw_query_cache WHERE "key" LIKE 'dw-native-offer-%';
 
+-- 3.76.0 closed a session for good when its worker only restarted, and didn't
+-- record why it was closed (#2196).
+UPDATE workflow_worker_sessions SET status='orphaned',failure_reason='worker_shutdown',closed_at=NULL WHERE status='closed' AND allow_reacquire_after_failure;
+
 -- Another index of the same table begins with the same columns (#2167).
 DROP INDEX IF EXISTS activity_attempts_activity_execution_id_index;
 DROP INDEX IF EXISTS activity_executions_workflow_run_id_index;
