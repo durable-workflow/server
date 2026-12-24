@@ -408,6 +408,14 @@ fn context_request(context: &Value) -> Option<&str> {
     last_lineage(context)["request_id"].as_str()
 }
 
+/// Whether a `CancellationScopeDelivered` gave the workflow the run's own
+/// cancellation, and not one that the workflow asked for itself (Server #2195).
+pub(super) fn delivers_run_request(payload: &Value, run_id: &str, request_id: &str) -> bool {
+    payload["cancellation"]["lineage"].as_array().into_iter().flatten().any(|entry| {
+        entry["scope_id"] == ROOT && entry["workflow_run_id"] == run_id && entry["request_id"] == request_id
+    })
+}
+
 fn context_deadline(context: &Value) -> Option<DateTime<Utc>> {
     instant(&last_lineage(context)["cleanup_deadline_at"])
 }

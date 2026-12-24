@@ -23,7 +23,7 @@ const REQUEST_TEXT_BYTES: usize = 8192;
 /// `ParentCloseCancellation::CLEANUP_TIMEOUT_SECONDS`.
 const PARENT_CLOSE_BUDGET_SECONDS: i64 = 600;
 
-const NODE_HISTORY: &str = "SELECT id,sequence,event_type,workflow_command_id,payload,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CooperativeCancellationRequested','CooperativeCancellationDelivered','ActivityCancelled','ActivityCancellationAcknowledged','ActivityScheduled','ActivityRetryScheduled','TimerScheduled','ChildCancellationRequested','ChildCancellationResolved','WorkflowCancelled','WorkflowTerminated','WorkflowFailed','WorkflowCompleted','WorkflowTimedOut') ORDER BY sequence DESC LIMIT 129";
+const NODE_HISTORY: &str = "SELECT id,sequence,event_type,workflow_command_id,payload,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CooperativeCancellationRequested','CooperativeCancellationDelivered','CancellationScopeDelivered','ActivityCancelled','ActivityCancellationAcknowledged','ActivityScheduled','ActivityRetryScheduled','TimerScheduled','ChildCancellationRequested','ChildCancellationResolved','WorkflowCancelled','WorkflowTerminated','WorkflowFailed','WorkflowCompleted','WorkflowTimedOut') ORDER BY sequence DESC LIMIT 129";
 const TERMINALS: [&str; 5] = ["WorkflowCancelled", "WorkflowTerminated", "WorkflowFailed", "WorkflowCompleted", "WorkflowTimedOut"];
 
 /// `CancellationContext::timestamp`'s accepted form.
@@ -543,6 +543,13 @@ where
             inspection.incomplete("delivery_history_invalid", &run.id);
             delivery = None;
         }
+        // A workflow that waits inside a scope gets the run's cancellation there.
+        if group_origin.is_none() && deliveries.is_empty() && run.delivery_sequence.is_none()
+            && let Some(request_id) = &request_id
+        {
+            delivery = events.iter().find(|event| event.event_type == "CancellationScopeDelivered"
+                && super::cancellation_scopes::delivers_run_request(&event.payload, &run.id, request_id));
+        }
         let terminals: Vec<&Event> = events.iter().filter(|event| TERMINALS.contains(&event.event_type.as_str())).collect();
         let terminal = terminals.last().copied();
         if terminals.len() > 1 || (run.terminal() && terminal.is_none()) {
@@ -673,7 +680,8 @@ where
                             && cleanup.get("delivery_sequence").unwrap_or(&Value::Null) == &delivery.payload["sequence"]
                     })
             }
-            Some("not_delivered") => !expired && delivery.is_none() && run.delivery_sequence.is_none(),
+            // Runs closed before 3.77.0 say this of a delivery in a scope too.
+            Some("not_delivered") => !expired && run.delivery_sequence.is_none(),
             Some("unavailable") => !expired,
             _ => false,
         }

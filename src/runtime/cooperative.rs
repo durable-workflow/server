@@ -1072,6 +1072,19 @@ where
                 delivery_sequence = sequence;
             }
         }
+        // A workflow that waits inside a scope gets the run's cancellation there.
+        if delivery_id.is_none() && DB::optional_number(run, "cancellation_delivery_sequence")?.is_none() {
+            for scope in Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CancellationScopeDelivered' ORDER BY sequence")
+                .bind(&run_id).fetch_all(&mut **tx).await?
+            {
+                let payload = DB::document_row(&scope, "payload")?;
+                if super::cancellation_scopes::delivers_run_request(&payload, &run_id, &request_id) {
+                    delivery_id = Some(DB::string(&scope, "id")?);
+                    delivery_sequence = payload["sequence"].as_i64();
+                    break;
+                }
+            }
+        }
         // An error before the workflow got the cancellation isn't its cleanup's.
         let failure = failure.filter(|_| delivery_id.is_some());
         let at = now();
