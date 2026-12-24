@@ -76,7 +76,7 @@ helm install durable-workflow ./k8s/helm/durable-workflow \
 
 ```yaml
 image:
-  tag: "3.76.0"
+  tag: "3.77.1"
   # Pin a digest in production:
   # digest: "sha256:abc123..."
 
@@ -141,14 +141,14 @@ Driver, or any GitOps secret bridge that produces a Kubernetes `Secret`.
   is set, and that claim must be `ReadWriteMany`. The PodDisruptionBudget
   renders only when more than one pod can run, because `minAvailable: 1` on a
   single pod would block every node drain.
-* On `SIGTERM` the native Server holds open worker polls until they end. A
-  poll waits `DW_WORKER_POLL_TIMEOUT` (30 seconds by default) unless it asks
-  for up to 60. A terminating pod first sleeps `native.preStopSleepSeconds`
-  (5 by default, 0 disables it) in a `preStop` hook, so Services stop routing
-  to it before the listener closes. `native.terminationGracePeriodSeconds`
-  defaults to 70 so a rollout drains every allowed poll after that sleep. The
-  chart refuses a grace period at or below the sleep plus a
-  `DW_WORKER_POLL_TIMEOUT` set in `config.extraEnv`.
+* A pod that stops first sleeps `native.preStopSleepSeconds` (5 by default, 0
+  disables it), so Services stop routing to it before the listener closes. On
+  `SIGTERM` the Server then ends the polls of waiting workers at once, and they
+  poll the next pod. It finishes the requests that are still running. Together
+  this takes about 6 seconds. `native.terminationGracePeriodSeconds` (30 by
+  default) is the limit for all of it. Only a query or an update that waits for
+  a worker that is gone can reach the limit. The client then sees a closed
+  connection, and can send the update again with the same request ID.
 * Native liveness probes the listener (`native.livenessProbe`, a TCP check on
   the `http` port), not `/api/health`. `/api/health` reports database
   liveness, so probing it would restart every pod during a database outage,
@@ -338,8 +338,9 @@ start. You also need them if the Server's own database account may not change
 tables. Use the in-cluster hook with `helm upgrade`, or the manual path with
 GitOps or any other client that renders without the cluster.
 
-**From a Server older than 3.59.0,** first upgrade to chart 6.23.0 (Server
-3.75.1) with these steps, and then to the current chart with the same steps.
+**From a Server older than 3.76.0,** first upgrade to chart 6.24.0 (Server
+3.76.0) with these steps, and then to the current chart with the same steps. From
+a Server older than 3.59.0, go to chart 6.23.0 (Server 3.75.1) before that.
 [Upgrading the Server](../../../docs/upgrading.md) has the way from the PHP Server.
 
 ### With helm upgrade

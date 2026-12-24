@@ -60,10 +60,9 @@ spec:
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- /* On SIGTERM native stops accepting work and holds open worker
-      polls until they end. A poll may ask for up to 60 seconds, so the grace
-      period must outlast that. */}}
-      terminationGracePeriodSeconds: {{ default 70 (get $native "terminationGracePeriodSeconds") }}
+      {{- /* On SIGTERM the Server ends held worker polls at once and finishes
+      the requests that are still running. */}}
+      terminationGracePeriodSeconds: {{ default 30 (get $native "terminationGracePeriodSeconds") }}
       containers:
         - name: server
           image: {{ include "durable-workflow.image" . | quote }}

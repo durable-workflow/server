@@ -18,9 +18,10 @@
 #                    service once across a cold replay (Server #1746). The CLI
 #                    describes the same calls.
 #   migration        The upgrade from the previous release: it writes a PostgreSQL
-#                    database, stops, and the release under test starts on it.
-#                    In-flight runs written through the SDKs before the upgrade
-#                    resume, are signalled, queried and complete afterwards.
+#                    database through the SDKs and `dw` of its time, stops, and
+#                    the release under test starts on it. The new SDKs and `dw`
+#                    then resume, signal, query and complete the runs that the
+#                    old ones left waiting.
 #                    Workflow polls must claim again within 30 s of the upgraded
 #                    server becoming ready. The CLI reads the runs unchanged.
 #
@@ -33,14 +34,15 @@
 # the `dw` binary from the durable-workflow/cli GitHub release, checked against
 # that release's SHA256SUMS. Required environment: DW_SERVER_VERSION,
 # DW_SERVER_IMAGE, DW_PHP_SDK_VERSION, DW_PYTHON_SDK_VERSION, DW_CLI_VERSION.
-# The migration scope also needs DW_PREVIOUS_SERVER_IMAGE, the previous release by
-# digest.
+# The migration scope also needs the previous release: DW_PREVIOUS_SERVER_IMAGE by
+# digest, DW_PREVIOUS_PHP_SDK_VERSION, DW_PREVIOUS_PYTHON_SDK_VERSION and
+# DW_PREVIOUS_CLI_VERSION.
 #
 # The result is <DIR>/<scope>-result.json. The command exits non-zero when any
 # check fails.
 set -euo pipefail
 
-usage() { sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [[ $# == 4 && "$1" == --scope && "$3" == --result-dir ]] || [[ $# == 2 && "$1" == --cleanup ]] || usage
 mode="$1"
 if [[ "$mode" == --scope ]]; then
@@ -70,7 +72,7 @@ cleanup() {
   fi
   docker rm -f -v "$resource-probe" "$resource-server" "$resource-source" \
     "$resource-postgres" >/dev/null 2>&1 || true
-  docker image rm "$resource-probe:qualification" >/dev/null 2>&1 || true
+  docker image rm "$resource-probe:qualification" "$resource-probe:previous" >/dev/null 2>&1 || true
   docker network rm "$resource" >/dev/null 2>&1 || true
   exit "$status"
 }
@@ -79,7 +81,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for variable in DW_SERVER_VERSION DW_PHP_SDK_VERSION DW_PYTHON_SDK_VERSION DW_CLI_VERSION; do
+versions=(DW_SERVER_VERSION DW_PHP_SDK_VERSION DW_PYTHON_SDK_VERSION DW_CLI_VERSION)
+[[ "$scope" != migration ]] || versions+=(DW_PREVIOUS_PHP_SDK_VERSION DW_PREVIOUS_PYTHON_SDK_VERSION DW_PREVIOUS_CLI_VERSION)
+for variable in "${versions[@]}"; do
   [[ "${!variable:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf '%s must be an exact version.\n' "$variable" >&2; exit 2; }
 done
 [[ "${DW_SERVER_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
@@ -100,11 +104,16 @@ fi
 context="$(mktemp -d)"
 cp "$repo_root/scripts/ci/bootstrap-patched-pip.sh" "$repo_root/scripts/ci/blocked_roots.py" \
   "$repo_root"/scripts/conformance/native-sdk-* "$context/"
-docker build --quiet --tag "$resource-probe:qualification" \
-  --file "$context/native-sdk-published-artifacts.Dockerfile" \
-  --build-arg PHP_SDK_VERSION="$DW_PHP_SDK_VERSION" --build-arg PYTHON_SDK_VERSION="$DW_PYTHON_SDK_VERSION" \
-  --build-arg CLI_VERSION="$DW_CLI_VERSION" \
-  "$context" >/dev/null
+build_probe() { # tag PHP-SDK Python-SDK dw
+  docker build --quiet --tag "$resource-probe:$1" \
+    --file "$context/native-sdk-published-artifacts.Dockerfile" \
+    --build-arg PHP_SDK_VERSION="$2" --build-arg PYTHON_SDK_VERSION="$3" --build-arg CLI_VERSION="$4" \
+    "$context" >/dev/null
+}
+build_probe qualification "$DW_PHP_SDK_VERSION" "$DW_PYTHON_SDK_VERSION" "$DW_CLI_VERSION"
+if [[ "$scope" == migration ]]; then
+  build_probe previous "$DW_PREVIOUS_PHP_SDK_VERSION" "$DW_PREVIOUS_PYTHON_SDK_VERSION" "$DW_PREVIOUS_CLI_VERSION"
+fi
 rm -rf "$context"
 docker network create "$resource" >/dev/null
 
@@ -124,15 +133,15 @@ ready() {
   return 1
 }
 
-# Run one probe scope against a server URL.
-probe() {
+# Run one probe scope against a server URL, with the SDKs of the probe image's tag.
+probe() { # tag URL scope...
   docker run --rm --init --name "$resource-probe" --network "$resource" --cpus=2 --memory=2g \
     --volume "$result_dir:/result" \
-    -e DW_NATIVE_SERVER_URL="$1" -e DW_NATIVE_AUTH_TOKEN=dev-token -e DW_NATIVE_RESULT_DIR=/result \
+    -e DW_NATIVE_SERVER_URL="$2" -e DW_NATIVE_AUTH_TOKEN=dev-token -e DW_NATIVE_RESULT_DIR=/result \
     -e DW_NATIVE_VIEWER_TOKEN="$viewer_token" -e DW_NATIVE_WATERLINE_PATH=/waterline \
-    -e DW_SERVER_VERSION -e DW_SERVER_IMAGE -e DW_PREVIOUS_SERVER_IMAGE -e DW_CLI_VERSION \
+    -e DW_SERVER_VERSION -e DW_SERVER_IMAGE -e DW_PREVIOUS_SERVER_IMAGE \
     -e PYTHONUNBUFFERED=1 \
-    "$resource-probe:qualification" python3 /fixtures/native-sdk-published-artifacts.py "${@:2}"
+    "$resource-probe:$1" python3 /fixtures/native-sdk-published-artifacts.py "${@:3}"
 }
 
 native_env=(-e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token -e DW_SERVER_KEY="base64:$(head -c 32 /dev/urandom | base64)")
@@ -178,7 +187,7 @@ if [[ "$scope" != migration ]]; then
   docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${target_env[@]}" \
     "$DW_SERVER_IMAGE" >/dev/null
   ready "$resource-server"
-  probe "http://server:8080" "$scope"
+  probe qualification "http://server:8080" "$scope"
   exit $?
 fi
 
@@ -192,10 +201,10 @@ bootstrap_schema "$result_dir/source-bootstrap.json" "$DW_PREVIOUS_SERVER_IMAGE"
 docker run -d --init --name "$resource-source" --network "$resource" --network-alias source "${postgres[@]}" "${native_env[@]}" \
   "$DW_PREVIOUS_SERVER_IMAGE" >/dev/null
 ready "$resource-source"
-probe "http://source:8080" migration-seed upgrade "$previous" || status=1
+probe previous "http://source:8080" migration-seed upgrade "$previous" || status=1
 docker stop -t 30 "$resource-source" >/dev/null
 docker run -d --init --name "$resource-server" --network "$resource" --network-alias server "${postgres[@]}" "${target_env[@]}" \
   "$DW_SERVER_IMAGE" >/dev/null
 ready "$resource-server"
-probe "http://server:8080" migration-verify upgrade "$previous" || status=1
+probe qualification "http://server:8080" migration-verify upgrade "$previous" || status=1
 exit "$status"
