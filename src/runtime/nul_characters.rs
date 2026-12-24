@@ -111,7 +111,7 @@ mod tests {
             "failure": {"message": text, "causes": [{"type": "T", "message": text}], "details": {text: [text]}}}]});
         assert_eq!(settled(report("a\0b")), Ok(Some(report("a\\0b"))));
         assert_eq!(settled(json!({"memo": {"k": "a\0b", "a\0b": 1}, "search_attributes": {"Color": ["x", "\0"]}, "reason": "\0"})),
-            Err(vec!["memo.a\\0b".into(), "memo.k".into(), "reason".into(), "search_attributes.Color.1".into()]));
+            Err(vec!["memo.k".into(), "memo.a\\0b".into(), "search_attributes.Color.1".into(), "reason".into()]));
     }
 
     #[test]
