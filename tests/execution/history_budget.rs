@@ -303,7 +303,7 @@ async fn history_budget_profile_child() {
 }
 
 #[tokio::test]
-async fn history_budget_missing_history_rolls_back_original_claim_and_receipt() {
+async fn history_budget_missing_history_rolls_back_the_claim_and_sets_the_task_aside() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -314,7 +314,7 @@ async fn history_budget_missing_history_rolls_back_original_claim_and_receipt() 
         .execute("DELETE FROM workflow_history_events WHERE sequence=1")
         .await;
     database.execute("DELETE FROM workflow_run_summaries").await;
-    let body = json!({"worker_id":"budget-gap-worker","task_queue":"test","timeout_seconds":0,"poll_request_id":"gap-original"});
+    let mut body = json!({"worker_id":"budget-gap-worker","task_queue":"test","timeout_seconds":0,"poll_request_id":"gap-original"});
     let failed = request(
         &app,
         "POST",
@@ -322,12 +322,12 @@ async fn history_budget_missing_history_rolls_back_original_claim_and_receipt() 
         body.clone(),
     )
     .await;
-    assert_eq!(failed.0, StatusCode::CONFLICT, "{}", failed.1);
-    assert_eq!(failed.1["reason"], "history_budget_unavailable");
+    // The poll goes on without this run (Server #2210).
+    assert_eq!((failed.0, &failed.1["task"]), (StatusCode::OK, &Value::Null), "{}", failed.1);
     assert_eq!(
         task_retry::rows(
             &database,
-            "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND attempt_count=0"
+            "SELECT COUNT(*) FROM workflow_tasks WHERE status='ready' AND attempt_count=0 AND last_claim_error LIKE '%history_budget_unavailable%'"
         )
         .await,
         1
@@ -343,6 +343,8 @@ async fn history_budget_missing_history_rolls_back_original_claim_and_receipt() 
     database
         .execute("INSERT INTO workflow_history_events SELECT * FROM budget_saved_event")
         .await;
+    database.execute("UPDATE workflow_tasks SET available_at='2020-01-01 00:00:00' WHERE last_claim_error IS NOT NULL").await;
+    body["poll_request_id"] = json!("gap-again");
     let accepted = request(&app, "POST", "/api/worker/workflow-tasks/poll", body).await;
     assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
     assert_eq!(accepted.1["task"]["run_id"], run["run_id"]);

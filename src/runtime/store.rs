@@ -3791,7 +3791,13 @@ where
         registration: Option<Arc<DB::Row>>,
     ) -> Result<Option<Value>> {
         let claimed = Box::pin(self.claim_next(tx, body, kind, protocol_version, page, poll_request, registration)).await;
-        claimed.map_err(|error| super::claim_faults::blame(tx.handing_out.take(), error))
+        let task = tx.handing_out.take_if(|_| claimed.is_err());
+        claimed.map_err(|error| match tx.claim_only {
+            // The task belongs to the caller's own run, and a failure is the
+            // answer to the caller.
+            Some(_) => error,
+            None => super::claim_faults::blame(task, error),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

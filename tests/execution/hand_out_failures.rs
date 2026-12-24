@@ -23,7 +23,7 @@ enum Broken {
     History,
     /// The database can't read what it stored: PostgreSQL accepts a NUL in
     /// JSON and fails on every later read, SQLite accepts any text. MySQL
-    /// checks JSON when it's written, so a missing row stands for it there.
+    /// checks JSON when it's written, so there it is another wrong shape.
     Stored,
 }
 
@@ -35,7 +35,7 @@ async fn break_run(database: &TestDatabase, broken: Broken) {
         (Broken::History, _) => "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE workflow_instance_id='bad'",
         (Broken::Stored, TestDatabase::Postgres { .. }) => "UPDATE workflow_history_events SET payload='{\"message\":\"a\\u0000b\"}' WHERE sequence=1 AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
         (Broken::Stored, TestDatabase::Sqlite(_)) => "UPDATE workflow_history_events SET payload='{\"message\":' WHERE sequence=1 AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
-        (Broken::Stored, _) => "DELETE FROM workflow_history_events WHERE sequence=1 AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
+        (Broken::Stored, _) => "UPDATE workflow_tasks SET payload='[1]' WHERE status='ready' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
     };
     database.execute(sql).await;
 }
