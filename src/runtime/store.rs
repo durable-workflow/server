@@ -342,7 +342,6 @@ pub(super) struct Store<DB: Backend> {
     /// Server #1683 (D): open runs' cached summary folds, shared by the
     /// store's namespaces because they share its database.
     pub(super) summary_folds: Arc<super::terminal_summary::SummaryFolds>,
-    /// Server #2109: due timers this process found waiting for an input.
     /// Timers this process found waiting (Server #2109). The maintenance loop
     /// skips them for a while, so that they neither take the transition lock
     /// on each tick nor crowd out other due timers. The completion that
