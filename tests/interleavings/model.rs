@@ -210,18 +210,23 @@ fn update_number(event: &Value) -> i64 {
     }
 }
 
-/// The openings of the signal waits that have no signal yet and that a
-/// requested cancellation, not delivered yet, is about to end.
-fn leaving(history: &[Value]) -> Vec<&Value> {
-    let of = |kind: &'static str| history.iter().filter(move |event| event["event_type"] == kind).map(|event| &event["payload"]);
-    of("SignalWaitOpened")
-        .filter(|wait| !of("SignalApplied").any(|signal| signal["signal_wait_id"] == wait["signal_wait_id"]))
-        .filter(|wait| match wait["cancellation_scope_id"].as_str().filter(|scope| *scope != "root") {
-            None => of("CooperativeCancellationRequested").next().is_some() && of("CooperativeCancellationDelivered").next().is_none(),
-            Some(scope) => of("CancellationScopeRequested").any(|request| request["scope_id"] == scope)
-                && !of("CancellationScopeDelivered").any(|delivery| delivery["scope_id"] == scope),
-        })
-        .collect()
+/// The openings of the signal waits that a requested cancellation reaches, if
+/// it isn't delivered yet and came after `seen`, where the history of the last
+/// finished turn ended. A wait that a signal ended before the request is none.
+fn leaving(history: &[Value], seen: i64) -> Vec<&Value> {
+    let at = |event: &Value| event["sequence"].as_i64().unwrap_or(0);
+    let find = |kind: &'static str, field: &'static str, value: &Value| history.iter()
+        .find(|event| event["event_type"] == kind && (value.is_null() || event["payload"][field] == *value));
+    history.iter().filter(|event| event["event_type"] == "SignalWaitOpened").map(|event| &event["payload"]).filter(|wait| {
+        let scope = &wait["cancellation_scope_id"];
+        let [requested, delivered] = if scope.is_null() || scope == "root" {
+            ["CooperativeCancellationRequested", "CooperativeCancellationDelivered"].map(|kind| find(kind, "", &Value::Null))
+        } else {
+            ["CancellationScopeRequested", "CancellationScopeDelivered"].map(|kind| find(kind, "scope_id", scope))
+        };
+        let taken = find("SignalApplied", "signal_wait_id", &wait["signal_wait_id"]);
+        requested.is_some_and(|requested| at(requested) > seen && delivered.is_none() && taken.is_none_or(|taken| at(taken) > at(requested)))
+    }).collect()
 }
 
 /// How the worker may treat a leased activity of one type.
@@ -1345,6 +1350,15 @@ impl World {
             .filter_map(|event| at(&event["payload"]["fire_at"])).collect();
         let declares = |member: &str, name: &Value| self.declaration.is_some_and(|index|
             self.scenario.declarations[index as usize].1[member].as_array().is_some_and(|names| names.contains(name)));
+        // The first worker that knows of a cancellation gets it at a wait
+        // without a signal: a signal applied to that wait would be lost with it.
+        let leaving = leaving(history, self.seen_through);
+        for event in of("SignalApplied") {
+            let sequence = event["sequence"].as_i64().unwrap_or(0);
+            if sequence > self.seen_through && leaving.iter().any(|wait| wait["signal_wait_id"] == event["payload"]["signal_wait_id"]) {
+                return Err(fail("signal-kept", format!("a signal went to a wait that a cancellation is about to end: {}", short(event, 300))));
+            }
+        }
         let mut arrived = Vec::new();
         for event in history.iter().filter(|event| matches!(event["event_type"].as_str(), Some("SignalReceived" | "UpdateAccepted"))) {
             let id = message(event);
@@ -1356,7 +1370,7 @@ impl World {
             if at(&event["recorded_at"]).is_some_and(|time| limits.iter().any(|limit| *limit <= time)) {
                 break;
             }
-            let held = signal && leaving(history).iter().any(|wait| wait["signal_name"] == event["payload"]["signal_name"]);
+            let held = signal && leaving.iter().any(|wait| wait["signal_name"] == event["payload"]["signal_name"]);
             if held || signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {
                 continue;
             }
@@ -1392,14 +1406,6 @@ impl World {
             let received = of("SignalReceived").position(|receipt| receipt["payload"]["signal_id"] == event["payload"]["signal_id"]);
             if last.insert(event["payload"]["signal_name"].to_string(), received).is_some_and(|before| before > received) {
                 return Err(fail("signal-order", format!("a signal was applied after a later one: {}", short(event, 300))));
-            }
-        }
-        // No wait takes a signal between the request and the delivery of the
-        // cancellation that reaches it: the workflow leaves it without the signal.
-        for (index, event) in self.history.iter().enumerate().filter(|(_, event)| event["event_type"] == "SignalApplied") {
-            let wait = &event["payload"]["signal_wait_id"];
-            if !wait.is_null() && leaving(&self.history[..index]).iter().any(|opened| opened["signal_wait_id"] == *wait) {
-                return Err(fail("signal-kept", format!("a signal went to a wait that a cancellation is about to end: {}", short(event, 300))));
             }
         }
         for answer in of("UpdateCompleted").filter(|event| event["payload"]["result"].is_object()) {

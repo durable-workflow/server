@@ -402,7 +402,7 @@ async fn a_signal_stored_without_a_wait_id_is_delivered_and_applied() {
 }
 
 /// Appends one history event as PHP or an import would have written it.
-async fn append_event(database: &TestDatabase, run: &Value, event_type: &str, payload: Value) {
+pub(super) async fn append_event(database: &TestDatabase, run: &Value, event_type: &str, payload: Value) {
     let run = run["run_id"].as_str().unwrap();
     let payload = payload.to_string();
     let id = ulid::Ulid::new().to_string();

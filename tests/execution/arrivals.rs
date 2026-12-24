@@ -524,6 +524,8 @@ enum Ends {
     Run,
     /// The run's cancellation, with the wait in a scope and the next one in a shield.
     RunInScope,
+    /// The same with a shield that records no scope, as in PHP, Python and Rust.
+    RunInScopeAndShield,
     /// The run's cancellation, at a race of two signals.
     RunAtRace,
     Scope,
@@ -542,7 +544,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
     let (lab, first) = Lab::first(if declared { json!(["set"]) } else { json!([]) }).await;
     let mut wait = json!({"type": "open_signal_wait", "signal_name": "go"});
     let mut at = json!({"sequence": 1, "call_kind": "signal"});
-    let scoped = matches!(ends, Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope);
+    let scoped = matches!(ends, Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope | Ends::RunInScopeAndShield);
     if scoped {
         let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -551,7 +553,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
         at["sequence"] = json!(2);
     }
     match ends {
-        Ends::Run | Ends::RunInScope | Ends::RunAtRace => {
+        Ends::Run | Ends::RunInScope | Ends::RunInScopeAndShield | Ends::RunAtRace => {
             let commands = if ends == Ends::RunAtRace {
                 at = json!({"sequence": 1, "call_kind": "parallel", "sequence_span": 2});
                 let other = json!({"type": "open_signal_wait", "signal_name": "other"});
@@ -604,7 +606,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
             let (status, answer) = lab.call(&task, "deliver-cancellation", at).await;
             assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{answer}");
         }
-        Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope => {
+        Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope | Ends::RunInScopeAndShield => {
             for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
                 let (status, answer) = lab.call(&task, route, at.clone()).await;
                 assert_eq!(status, StatusCode::OK, "{route}: {answer}");
@@ -658,7 +660,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
 // ends that wait, the signal goes to the next one, before any later signal.
 #[tokio::test]
 async fn a_signal_goes_to_the_next_wait_when_its_own_ends_without_it() {
-    for ends in [Ends::Run, Ends::RunInScope, Ends::RunAtRace, Ends::Scope, Ends::ScopeAtRace, Ends::Race] {
+    for ends in [Ends::Run, Ends::RunInScope, Ends::RunInScopeAndShield, Ends::RunAtRace, Ends::Scope, Ends::ScopeAtRace, Ends::Race] {
         for declared in [false, true] {
             if ends == Ends::Race && !declared {
                 // The update that brings the task needs a contract, and then every signal is declared.
@@ -848,4 +850,103 @@ async fn a_cancelled_run_still_gives_its_handlers_their_signals() {
             lab.close().await;
         }
     }
+}
+
+// Until 3.78.0: 3.76.0 applied a signal at the end of a task, also behind a
+// cancellation that had been requested meanwhile. Such a run goes on after the
+// upgrade, wherever its worker delivers the cancellation: at that wait or at
+// the next call. The cleanup's next wait gets the next signal.
+#[tokio::test]
+async fn a_signal_that_3_76_0_applied_behind_the_request_leaves_no_run_behind() {
+    for delivered_at in [1, 2] {
+        let wait = json!([{"type": "open_signal_wait", "signal_name": "go"}]);
+        let lab = Lab::with(json!([]), wait.clone()).await;
+        lab.signal("go").await;
+        let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let received = lab.history().await.as_array().unwrap().iter().find(|event| event["event_type"] == "SignalReceived").unwrap()["payload"].clone();
+        concurrent_waits::append_event(&lab.database, &lab.run, "SignalApplied", json!({"signal_id": received["signal_id"], "signal_name": "go",
+            "signal_wait_id": received["signal_wait_id"], "workflow_command_id": received["workflow_command_id"], "sequence": 1})).await;
+        lab.database.execute("UPDATE workflow_signal_records SET status='applied',workflow_sequence=1,applied_at=received_at,closed_at=received_at").await;
+
+        let task = lab.claim("w").await;
+        let (status, answer) = lab.call(&task, "deliver-cancellation", json!({"request_id": body["cancellation_request"]["request_id"],
+            "sequence": delivered_at, "call_kind": if delivered_at == 1 { "signal" } else { "timer" }})).await;
+        assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{delivered_at}: {answer}");
+        lab.completes(&task, wait).await;
+        lab.signal("go").await;
+        let task = lab.claim("w").await;
+        let history = task["history_events"].as_array().unwrap();
+        let last = |kind: &str| history.iter().rfind(|event| event["event_type"] == kind).unwrap()["payload"].clone();
+        assert_eq!(last("SignalApplied")["signal_wait_id"], last("SignalWaitOpened")["signal_wait_id"], "{delivered_at}: {history:?}");
+        assert_eq!(last("SignalApplied")["signal_id"], last("SignalReceived")["signal_id"], "{delivered_at}: {history:?}");
+        assert_eq!(lab.completes(&task, json!([completes_run()])).await["run_status"], "cancelled");
+        lab.close().await;
+    }
+}
+
+// A shield can stand around a wait without a trace in history. The worker that
+// gets the request then says that the workflow waits on, and from there on the
+// wait takes its signals. A worker that had its task before the request proves
+// nothing by finishing it.
+#[tokio::test]
+async fn a_shielded_wait_goes_on_taking_signals_after_the_request() {
+    for (before, unaware) in [(0, false), (1, false), (0, true), (1, true)] {
+        let lab = Lab::with(json!(["set"]), json!([{"type": "open_signal_wait", "signal_name": "go"}])).await;
+        let applied = |history: &Value| history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalApplied").count();
+        let earlier = if unaware {
+            lab.update("set").await;
+            Some(lab.claim("w").await)
+        } else {
+            None
+        };
+        let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        for _ in 0..before {
+            lab.signal("go").await;
+        }
+        if let Some(task) = earlier {
+            lab.completes(&task, json!(applied_updates(&task).iter().map(answered).collect::<Vec<_>>())).await;
+        }
+        let task = lab.claim("w").await;
+        assert_eq!(applied(&task["history_events"]), 0, "{before}, {unaware}: {task}");
+        assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+        for _ in before..1 {
+            lab.signal("go").await;
+        }
+        let task = lab.claim("w").await;
+        let history = task["history_events"].as_array().unwrap();
+        let of = |kind: &str| history.iter().find(|event| event["event_type"] == kind).map(|event| event["payload"]["signal_wait_id"].clone());
+        assert_eq!(of("SignalApplied"), of("SignalWaitOpened"), "{before}, {unaware}: {history:?}");
+        lab.close().await;
+    }
+}
+
+// The run is cancelled while one branch waits in a scope and another in a
+// shield. The scope's branch gets the cancellation. The Server can't tell
+// whether the other one waits for it, too, so its wait gets the signal.
+#[tokio::test]
+async fn a_shielded_wait_beside_a_cancelled_scope_gets_its_signal() {
+    let (lab, first) = Lab::first(json!([])).await;
+    let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scope = body["scope_id"].clone();
+    lab.completes(&first, json!([{"type": "start_timer", "delay_seconds": 600, "cancellation_scope_id": scope},
+        {"type": "open_signal_wait", "signal_name": "go"}])).await;
+    let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let task = lab.claim("w").await;
+    let history = lab.history().await;
+    let requested = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").unwrap();
+    for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
+        let (status, answer) = lab.call(&task, route, json!({"scope_id": scope, "request_id": requested["payload"]["request_id"], "sequence": 2, "call_kind": "timer"})).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {answer}");
+    }
+    assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+    lab.signal("go").await;
+    let task = lab.claim("w").await;
+    let history = task["history_events"].as_array().unwrap();
+    let of = |kind: &str| history.iter().find(|event| event["event_type"] == kind).map(|event| event["payload"]["signal_wait_id"].clone());
+    assert_eq!(of("SignalApplied"), of("SignalWaitOpened"), "{history:?}");
+    lab.close().await;
 }

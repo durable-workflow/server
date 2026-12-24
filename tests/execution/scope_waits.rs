@@ -449,14 +449,15 @@ async fn a_signal_received_before_the_fence_goes_to_the_next_wait() {
     let history = history_of(&app, &run).await;
     let wait_id = events_of(&history, "SignalWaitOpened")[0]["payload"]["signal_wait_id"].clone();
     let received = events_of(&history, "SignalReceived")[0]["payload"].clone();
-    assert_eq!(received["signal_wait_id"], wait_id, "{history}");
+    // The wait takes no signal any more, so the signal doesn't reserve it.
+    assert_ne!(received["signal_wait_id"], wait_id, "{history}");
     let at = boundary(&scope, &request, 2, "signal");
     let (status, prepared) = call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
     assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
     let (status, delivered) = call(&app, &resume, "cancellation-scopes/deliver", at).await;
     assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
-    assert_eq!(delivered["wait_cancellations"], json!([{"kind": "signal", "wait_id": wait_id, "sequence": 2, "cancelled": false,
-        "history_event_id": ids(&app, &run, "SignalReceived").await[0]}]), "{delivered}");
+    assert_eq!(delivered["wait_cancellations"], json!([{"kind": "signal", "wait_id": wait_id, "sequence": 2, "cancelled": true,
+        "history_event_id": ids(&app, &run, "SignalWaitCancelled").await[0]}]), "{delivered}");
 
     // The workflow observes the cancellation and waits for the signal again,
     // outside the cancelled scope. The new wait takes the signal.
@@ -475,16 +476,15 @@ async fn a_signal_received_before_the_fence_goes_to_the_next_wait() {
     let applied = events_of(&history, "SignalApplied");
     assert_eq!(applied.len(), 1, "{history}");
     assert_eq!((applied[0]["payload"]["signal_wait_id"].clone(), applied[0]["payload"]["sequence"].clone()), (next["signal_wait_id"].clone(), next["sequence"].clone()), "{history}");
-    assert!(events_of(&history, "SignalRejected").is_empty() && events_of(&history, "SignalWaitCancelled").is_empty(), "{history}");
+    assert!(events_of(&history, "SignalRejected").is_empty(), "{history}");
     let order = kinds(&history);
     assert_eq!(order.last().map(String::as_str), Some("WorkflowCompleted"), "{order:?}");
 }
 
 /// Server #1882, through a run cancellation: the signal is received for the
 /// scoped wait while a worker holds the cancellation's task. The run's request
-/// reaches the scope, whose delivery keeps the signal. Cleanup goes on past
-/// that task, and the next one applies the signal before the run closes
-/// cancelled.
+/// reaches the scope, and its delivery ends the wait. Cleanup goes on past that
+/// task, and the next one applies the signal before the run closes cancelled.
 #[tokio::test]
 async fn a_run_cancellation_keeps_a_received_scoped_signal_for_the_next_task() {
     let database = TestDatabase::new().await;
@@ -504,7 +504,7 @@ async fn a_run_cancellation_keeps_a_received_scoped_signal_for_the_next_task() {
     let history = history_of(&app, &run).await;
     let wait_id = events_of(&history, "SignalWaitOpened")[0]["payload"]["signal_wait_id"].clone();
     let received = events_of(&history, "SignalReceived")[0]["payload"].clone();
-    assert_eq!(received["signal_wait_id"], wait_id, "{history}");
+    assert_ne!(received["signal_wait_id"], wait_id, "{history}");
     let scope_request = events_of(&history, "CancellationScopeRequested").into_iter()
         .find(|event| event["payload"]["scope_id"] == json!(scope)).unwrap_or_else(|| panic!("{history}"))["payload"]["request_id"].clone();
 
@@ -515,7 +515,7 @@ async fn a_run_cancellation_keeps_a_received_scoped_signal_for_the_next_task() {
     let (status, prepared) = call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
     assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
     let (status, delivered) = call(&app, &resume, "cancellation-scopes/deliver", at).await;
-    assert_eq!((status, &delivered["wait_cancellations"][0]["cancelled"]), (StatusCode::OK, &json!(false)), "{delivered}");
+    assert_eq!((status, &delivered["wait_cancellations"][0]["cancelled"]), (StatusCode::OK, &json!(true)), "{delivered}");
     // The run's own request is delivered at the cleanup's first await.
     let (status, delivered) = super::cooperative_children::deliver(&app, &resume, &pending, 3, "timer").await;
     assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
