@@ -103,6 +103,21 @@ test.describe('operator commands', () => {
     await expect(page.getByRole('group', { name: 'Run commands' }).getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(0);
   });
 
+  test('a cancelled run whose cleanup fails says so and shows the error', async ({ page }) => {
+    await openRun(page, 'py-booking-refund');
+    await confirm(page, 'Cancel', 'Cancel run?', 'Cancel run', 'the guest changed plans');
+    await expect(announcements(page)).toContainText('Cancellation requested.');
+    await refreshUntil(page, /Cancelled/);
+    await expect(page.locator('.page__header')).toContainText('Cleanup failed');
+    await expect(page.getByText('Reason: the guest changed plans')).toBeVisible();
+    // The saga's error names the refund and says why it failed.
+    const failure = page.getByRole('status').filter({ hasText: 'The cleanup failed' });
+    await expect(failure).toContainText('e2e.refund');
+    await expect(failure).toContainText('no refund for py-booking-refund');
+    const refund = page.getByRole('list', { name: 'Steps of this run' }).getByRole('listitem').filter({ hasText: 'e2e.refund' });
+    await expect(refund).toContainText('Failed');
+  });
+
   test('terminate a run with a reason', async ({ page }) => {
     await openRun(page, 'py-approval-terminate');
     await confirm(page, 'Terminate', 'Terminate run?', 'Terminate run', 'terminated by the end-to-end tests');

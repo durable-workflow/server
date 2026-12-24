@@ -7,6 +7,8 @@ published Python SDK:
 - e2e.payment: an activity that always fails, retried three times, so the
   run fails with the activity's error.
 - e2e.approval: waits for the "approve" signal; answers the "status" query.
+- e2e.booking: books a room, then waits a day. When it is cancelled, the refund
+  fails, so its cleanup fails.
 - e2e.long-history: 180 sequential activities, enough history to page.
 """
 
@@ -17,6 +19,7 @@ import logging
 import os
 
 from durable_workflow import ActivityRetryPolicy, Client, Worker, activity, workflow
+from durable_workflow.errors import WorkflowCancelled
 
 TASK_QUEUE = "waterline-e2e-python"
 
@@ -33,6 +36,20 @@ def greet(name: str) -> str:
 @activity.defn(name="e2e.charge-card")
 def charge_card(order_id: str) -> str:
     raise PaymentDeclined(f"card declined for {order_id}")
+
+
+class RefundRefused(Exception):
+    """The card processor refused the refund."""
+
+
+@activity.defn(name="e2e.book-room")
+def book_room(booking_id: str) -> str:
+    return f"room for {booking_id}"
+
+
+@activity.defn(name="e2e.refund")
+def refund(booking_id: str) -> None:
+    raise RefundRefused(f"no refund for {booking_id}")
 
 
 @activity.defn(name="e2e.step")
@@ -77,6 +94,21 @@ class ApprovalWorkflow:
         return {"request": request_id, "approved_by": self.approved_by}
 
 
+@workflow.defn(name="e2e.booking")
+class BookingWorkflow:
+    def run(self, ctx, booking_id):
+        once = ActivityRetryPolicy(max_attempts=1)
+        room = yield ctx.schedule_activity("e2e.book-room", [booking_id], start_to_close_timeout=30)
+        saga = ctx.saga()
+        saga.add_compensation("e2e.refund", [booking_id], retry_policy=once, start_to_close_timeout=30)
+        try:
+            yield ctx.sleep(86400)
+        except WorkflowCancelled as cancelled:
+            yield from saga.compensate(cancelled)
+            raise
+        return room
+
+
 @workflow.defn(name="e2e.long-history")
 class LongHistoryWorkflow:
     def run(self, ctx, steps=180):
@@ -97,8 +129,8 @@ async def main() -> None:
             client,
             task_queue=TASK_QUEUE,
             worker_id="waterline-e2e-python-worker",
-            workflows=[GreetingWorkflow, PaymentWorkflow, ApprovalWorkflow, LongHistoryWorkflow],
-            activities=[greet, charge_card, step],
+            workflows=[GreetingWorkflow, PaymentWorkflow, ApprovalWorkflow, BookingWorkflow, LongHistoryWorkflow],
+            activities=[greet, charge_card, book_room, refund, step],
             poll_timeout=10.0,
             max_concurrent_workflow_tasks=20,
             max_concurrent_activity_tasks=20,
