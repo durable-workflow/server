@@ -19,7 +19,7 @@ x-durable-workflow-worker-protocol-negotiation:
   fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_stream
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 22
+x-durable-workflow-catalog-version: 23
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-cooperative-cancellation-contract:
   minimum_protocol_version: "1.20"
