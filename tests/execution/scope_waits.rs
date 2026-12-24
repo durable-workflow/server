@@ -421,10 +421,10 @@ fn complete_update(update: &Value) -> Value {
 }
 
 /// Server #1882: a signal arrives at a scoped signal wait after the task that
-/// delivers the scope's cancellation was handed out. The delivery keeps the
-/// received signal as the wait's outcome, and the next task applies it.
+/// delivers the scope's cancellation was handed out. The workflow leaves that
+/// wait with the cancellation, so its next wait takes the signal.
 #[tokio::test]
-async fn a_signal_received_before_the_fence_is_applied_by_the_next_task() {
+async fn a_signal_received_before_the_fence_goes_to_the_next_wait() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let run = start(&app, "scope-kept").await;
@@ -459,20 +459,22 @@ async fn a_signal_received_before_the_fence_is_applied_by_the_next_task() {
         "history_event_id": ids(&app, &run, "SignalReceived").await[0]}]), "{delivered}");
 
     // The workflow observes the cancellation and waits for the signal again,
-    // outside the cancelled scope. The completion offers the kept signal.
+    // outside the cancelled scope. The new wait takes the signal.
     let (status, body) = complete(&app, &resume, json!([signal_wait(None, "approve", None)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["created_task_ids"].as_array().map(Vec::len), Some(1), "{body}");
     let applying = claim(&app).await;
+    let next = events_of(&history_of(&app, &run).await, "SignalWaitOpened")[1]["payload"].clone();
+    assert_ne!(next["signal_wait_id"], wait_id, "{next}");
     assert_eq!((applying["task_id"].clone(), applied_signal(&applying).clone(), applied_wait(&applying).clone()),
-        (body["created_task_ids"][0].clone(), received["signal_id"].clone(), wait_id.clone()), "{applying}");
+        (body["created_task_ids"][0].clone(), received["signal_id"].clone(), next["signal_wait_id"].clone()), "{applying}");
     let (status, body) = complete(&app, &applying, json!([{"type": "complete_workflow", "result": envelope(Payload::String("raced".into()))}])).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
 
     let history = history_of(&app, &run).await;
     let applied = events_of(&history, "SignalApplied");
     assert_eq!(applied.len(), 1, "{history}");
-    assert_eq!((applied[0]["payload"]["signal_wait_id"].clone(), applied[0]["payload"]["sequence"].clone()), (wait_id, json!(2)), "{history}");
+    assert_eq!((applied[0]["payload"]["signal_wait_id"].clone(), applied[0]["payload"]["sequence"].clone()), (next["signal_wait_id"].clone(), next["sequence"].clone()), "{history}");
     assert!(events_of(&history, "SignalRejected").is_empty() && events_of(&history, "SignalWaitCancelled").is_empty(), "{history}");
     let order = kinds(&history);
     assert_eq!(order.last().map(String::as_str), Some("WorkflowCompleted"), "{order:?}");

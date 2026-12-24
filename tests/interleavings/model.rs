@@ -962,7 +962,8 @@ impl World {
     async fn register(&mut self, index: u8) -> Check {
         let (_, contract) = &self.scenario.declarations[index as usize];
         let mut body = registration(WORKER_ID, QUEUE, self.scenario.workflow_type, self.scenario.activity_types);
-        body["workflow_command_contracts"] = json!({ self.scenario.workflow_type: contract });
+        // Without a contract, every signal is accepted and only a wait takes it.
+        body["workflow_command_contracts"] = if contract.is_null() { json!({}) } else { json!({ self.scenario.workflow_type: contract }) };
         let (status, answer) = self.server.call("POST", "/api/worker/register", body).await;
         if status != StatusCode::CREATED {
             return Err(fail("worker-registers", format!("register -> {status}: {}", short(&answer, 400))));
@@ -1369,6 +1370,14 @@ impl World {
                 }
             }
         }
+        // Signals of one name are applied in the order in which they arrived.
+        let mut last = std::collections::BTreeMap::new();
+        for event in of("SignalApplied") {
+            let received = of("SignalReceived").position(|receipt| receipt["payload"]["signal_id"] == event["payload"]["signal_id"]);
+            if last.insert(event["payload"]["signal_name"].to_string(), received).is_some_and(|before| before > received) {
+                return Err(fail("signal-order", format!("a signal was applied after a later one: {}", short(event, 300))));
+            }
+        }
         for answer in of("UpdateCompleted").filter(|event| event["payload"]["result"].is_object()) {
             let applied = of("UpdateApplied").find(|event| event["payload"]["update_id"] == answer["payload"]["update_id"]);
             let Some(applied) = applied else {
@@ -1771,7 +1780,12 @@ impl World {
                 ));
             }
         }
-        let allowed = task["retry_policy"]["max_attempts"].as_i64().unwrap_or(1);
+        // Without a limit the policy says `max_attempts: null`
+        // (src/runtime/activity_attempts.rs).
+        let allowed = match task["retry_policy"].get("max_attempts") {
+            Some(Value::Null) => i64::MAX,
+            limit => limit.and_then(Value::as_i64).unwrap_or(1),
+        };
         if self.checking && task["attempt_number"].as_i64().is_none_or(|attempt| attempt > allowed) {
             return Err(fail(
                 "attempts-within-policy",

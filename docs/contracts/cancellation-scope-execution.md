@@ -243,9 +243,10 @@ then `deliver` at the same boundary.
   scoped `TimerCancelled` in the same transaction. A wait that already has
   an outcome (a received or applied signal, a satisfied or timed-out
   condition, a fired timeout, or a cancelled selection) keeps it. The
-  workflow observes the cancellation at its await. A signal that arrives
-  after the fence is not applied to the cancelled wait; it stays buffered
-  for a later wait of the same name.
+  workflow observes the cancellation at its await. A signal that is not yet
+  applied when the scope's cancellation is delivered, or that arrives later,
+  is not applied to the cancelled wait. The next wait of the same name takes
+  it.
 - **Activities** are fenced with `ActivityCancelled`
   (`activity-scope-cancellation/v1`). An activity leased for provisional
   delivery and not yet admitted is cancelled with a null attempt. Its admit

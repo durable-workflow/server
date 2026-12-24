@@ -20,8 +20,16 @@ One `MessageCursorAdvanced` ends them. The worker reads them in its task's
 history, and the task has no other field that names a message.
 
 A run takes a signal if a wait for it is open, if any condition is open, or if
-the workflow declares a handler for it. A signal that arrived while a condition
+the workflow declares a handler for it. A signal that was there while a condition
 was open that a cancellation has ended since is taken as well.
+
+A signal that arrives while a wait for it is open is meant for that wait. If the
+wait ends without it, the next wait of that name takes the signal. This holds for
+every way a wait can end: a cancellation of the run or of a scope, a race that
+something else decides, or a time limit.
+
+Signals of one name are applied in the order in which they arrived. So the
+messages of a stream are applied in the order of their position.
 
 These stay for a later task:
 

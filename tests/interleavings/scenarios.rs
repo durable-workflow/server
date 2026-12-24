@@ -171,6 +171,21 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "signal-after-cancel",
+            summary: "signals and a cancellation meet at a signal wait, and the cleanup waits for the signals that are left",
+            workflow_type: "explore.signals",
+            activity_types: &[],
+            declarations: vec![("n".into(), Value::Null), ("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "one" }, Event::Signal { name: "stop", value: "two" }, Event::Cancel],
+            script: signals_after_cancel,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: false,
+            replay_blocks: 0,
+            opening: "",
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "time-limit",
             summary: "a signal and a wait's time limit come due in either order, with and without a worker",
             workflow_type: "explore.limit",
@@ -739,6 +754,27 @@ fn cancelled_wait(turn: &Turn) -> Step {
     } else {
         vec![]
     })
+}
+
+/// Takes two signals, one after the other. A cancellation ends the wait it is
+/// delivered at, and the cleanup waits for the signals that are left. A signal
+/// that history gives to the ended wait is lost to the workflow, so the run
+/// then stands still.
+fn signals_after_cancel(turn: &Turn) -> Step {
+    let ended = turn.of("CooperativeCancellationDelivered").next().map(|event| event["payload"]["sequence"].clone());
+    let waits: Vec<_> = turn.of("SignalWaitOpened").map(|event| &event["payload"]).filter(|wait| ended.as_ref() != Some(&wait["sequence"])).collect();
+    let applied: Vec<_> = turn.of("SignalApplied").map(|event| &event["payload"]["signal_wait_id"]).collect();
+    let taken = applied.iter().filter(|id| id.is_null() || waits.iter().any(|wait| wait["signal_wait_id"] == ***id)).count();
+    if taken == 2 {
+        return Step::Complete(vec![complete_workflow("both")]);
+    }
+    let open = waits.iter().find(|wait| !applied.contains(&&wait["signal_wait_id"]));
+    let delivered = turn.calls.iter().any(|call| call["delivered"] == true);
+    if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str().filter(|_| ended.is_none() && turn.calls.is_empty()) {
+        let sequence = open.map_or_else(|| json!(turn.next_sequence()), |wait| wait["sequence"].clone());
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": sequence, "call_kind": "signal"}));
+    }
+    Step::Complete(if open.is_some() && !delivered { vec![] } else { vec![json!({"type": "open_signal_wait", "signal_name": "stop"})] })
 }
 
 fn limit_declaration() -> Vec<(String, Value)> {
