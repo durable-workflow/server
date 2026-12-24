@@ -326,7 +326,7 @@ async fn concurrent_identical_requests_recover_one_atomic_decision() {
 }
 
 #[tokio::test]
-async fn completion_independently_refuses_a_gapped_prefix_with_the_same_last_event() {
+async fn a_gapped_prefix_with_the_same_last_event_declines_the_continuation() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -336,13 +336,20 @@ async fn completion_independently_refuses_a_gapped_prefix_with_the_same_last_eve
     database.execute("DELETE FROM workflow_history_events WHERE sequence=1").await;
     let (_, now) = continuation_history(&app, &activity, "gap").await;
     assert_eq!(now["continuation"]["eligible"], false);
-    let before = event_types(&app, "continuation-gap").await;
     let body = continuation_body(&activity, "gap", &history, complete_workflow(), "continuation-gap-poll");
     let (status, declined) = continue_activity(&app, &activity, body).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{}", declined["reason"]);
-    assert_eq!(declined["reason"], "history_budget_unavailable", "an invariant fault cannot become a soft decline");
-    assert_eq!(event_types(&app, "continuation-gap").await, before);
-    assert!(!event_types(&app, "continuation-gap").await.iter().any(|kind| kind == "WorkflowCompleted"));
+    // The activity's result is recorded, although the run's next task can't be
+    // handed out (Server #2210). The commands for that task aren't applied, and
+    // the answer says so.
+    assert_eq!((status, &declined["recorded"]), (StatusCode::OK, &json!(true)), "{declined}");
+    assert_eq!((&declined["continuation"]["outcome"], &declined["continuation"]["reason"]), (&json!("declined"), &json!("history_changed")), "{declined}");
+    assert!(declined.get("workflow_poll").is_none(), "{declined}");
+    let events = event_types(&app, "continuation-gap").await;
+    assert_eq!(events.iter().filter(|kind| *kind == "ActivityCompleted").count(), 1, "{events:?}");
+    assert!(!events.iter().any(|kind| kind == "WorkflowCompleted"), "{events:?}");
+    assert!(poll(&app, "gap", "workflow").await.is_null());
+    let (_, described) = request(&app, "GET", "/api/workflows/continuation-gap", Value::Null).await;
+    assert_eq!(described["task_attention"]["reason"], "task_hand_out_failed", "{described}");
     runtime.close().await;
     database.remove().await;
 }
