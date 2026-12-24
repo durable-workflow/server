@@ -520,36 +520,40 @@ async fn a_completion_brings_one_workflow_task_of_a_run() {
 /// What ends a signal wait without its signal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ends {
+    /// The run's cancellation.
     Run,
+    /// The run's cancellation, with the wait in a scope and the next one in a shield.
+    RunInScope,
     Scope,
     Race,
 }
 
-/// The worker holds the task in which `ends` closes the open wait. `during`
-/// signals arrive in between and `after` ones when the wait is closed. Then the
-/// workflow waits for them one after the other. Returns, for each new wait, the
-/// signal that it got, as its place among the received ones.
-async fn signals_after(ends: Ends, declared: bool, during: usize, after: usize) -> Vec<Option<usize>> {
+/// `ends` closes the open wait. `before` signals arrive when it is requested,
+/// `during` ones while the worker holds the task for it, and `after` ones when
+/// the wait is closed. Then the workflow waits for them one after the other.
+/// Returns, for each new wait, the signal that it got, as its place among the
+/// received ones.
+async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize, after: usize) -> Vec<Option<usize>> {
     let (lab, first) = Lab::first(if declared { json!(["set"]) } else { json!([]) }).await;
     let mut wait = json!({"type": "open_signal_wait", "signal_name": "go"});
     let mut at = json!({"sequence": 1, "call_kind": "signal"});
+    let scoped = matches!(ends, Ends::Scope | Ends::RunInScope);
+    if scoped {
+        let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        wait["cancellation_scope_id"] = body["scope_id"].clone();
+        at["scope_id"] = body["scope_id"].clone();
+        at["sequence"] = json!(2);
+    }
     match ends {
-        Ends::Run => {
+        Ends::Run | Ends::RunInScope => {
             lab.completes(&first, json!([wait])).await;
             let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             at["request_id"] = body["cancellation_request"]["request_id"].clone();
         }
         Ends::Scope => {
-            let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            wait["cancellation_scope_id"] = body["scope_id"].clone();
-            lab.completes(&first, json!([wait, {"type": "request_scope_cancellation", "scope_id": body["scope_id"], "reason": "enough"}])).await;
-            let history = lab.history().await;
-            let requested = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").unwrap();
-            at["scope_id"] = body["scope_id"].clone();
-            at["request_id"] = requested["payload"]["request_id"].clone();
-            at["sequence"] = json!(2);
+            lab.completes(&first, json!([wait, {"type": "request_scope_cancellation", "scope_id": at["scope_id"], "reason": "enough"}])).await;
         }
         Ends::Race => {
             register(&lab.app, "c", json!(["part"]), json!([])).await;
@@ -558,16 +562,24 @@ async fn signals_after(ends: Ends, declared: bool, during: usize, after: usize) 
             lab.update("set").await;
         }
     }
+    for _ in 0..before {
+        lab.signal("go").await;
+    }
     let task = lab.claim("w").await;
     for _ in 0..during {
         lab.signal("go").await;
+    }
+    if scoped {
+        let history = lab.history().await;
+        let requested = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").expect("the scope is cancelled");
+        at["request_id"] = requested["payload"]["request_id"].clone();
     }
     match ends {
         Ends::Run => {
             let (status, answer) = lab.call(&task, "deliver-cancellation", at).await;
             assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{answer}");
         }
-        Ends::Scope => {
+        Ends::Scope | Ends::RunInScope => {
             for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
                 let (status, answer) = lab.call(&task, route, at.clone()).await;
                 assert_eq!(status, StatusCode::OK, "{route}: {answer}");
@@ -578,15 +590,21 @@ async fn signals_after(ends: Ends, declared: bool, during: usize, after: usize) 
             lab.completes(&child, json!([completes_run()])).await;
         }
     }
+    wait.as_object_mut().unwrap().remove("cancellation_scope_id");
+    if ends == Ends::RunInScope {
+        let (status, body) = lab.call(&task, "cancellation-scopes/open", json!({"sequence": 3, "parent_scope_id": "root", "shield_parent": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        wait["cancellation_scope_id"] = body["scope_id"].clone();
+    }
     for _ in 0..after {
         lab.signal("go").await;
     }
-    wait.as_object_mut().unwrap().remove("cancellation_scope_id");
     let mut commands: Vec<_> = applied_updates(&task).iter().map(answered).collect();
     commands.push(wait.clone());
     lab.completes(&task, json!(commands)).await;
+    let all = before + during + after;
     let mut got = Vec::new();
-    while got.len() < during + after {
+    while got.len() < all {
         let task = lab.poll("w", "workflow").await;
         let history = lab.history().await;
         let of = |kind: &str| history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).map(|event| event["payload"].clone()).collect::<Vec<_>>();
@@ -602,7 +620,7 @@ async fn signals_after(ends: Ends, declared: bool, during: usize, after: usize) 
             got.extend(applied.iter().filter(|signal| signal["signal_wait_id"].is_null()).map(place));
             break;
         }
-        if got.len() < during + after {
+        if got.len() < all {
             lab.completes(&task, json!([wait])).await;
         }
     }
@@ -614,15 +632,20 @@ async fn signals_after(ends: Ends, declared: bool, during: usize, after: usize) 
 // ends that wait, the signal goes to the next one, before any later signal.
 #[tokio::test]
 async fn a_signal_goes_to_the_next_wait_when_its_own_ends_without_it() {
-    for ends in [Ends::Run, Ends::Scope, Ends::Race] {
+    for ends in [Ends::Run, Ends::RunInScope, Ends::Scope, Ends::Race] {
         for declared in [false, true] {
             if ends == Ends::Race && !declared {
                 // The update that brings the task needs a contract, and then every signal is declared.
                 continue;
             }
-            for (during, after) in [(1, 0), (0, 1), (1, 1), (2, 1), (1, 2)] {
-                let expected: Vec<_> = (0..during + after).map(Some).collect();
-                assert_eq!(signals_after(ends, declared, during, after).await, expected, "{ends:?}, declared: {declared}, {during} during, {after} after");
+            for (before, during, after) in [(0, 1, 0), (0, 0, 1), (0, 1, 1), (0, 2, 1), (1, 0, 0), (1, 1, 1), (2, 0, 1)] {
+                if ends == Ends::Race && before > 0 {
+                    // Then the signal wins.
+                    continue;
+                }
+                let expected: Vec<_> = (0..before + during + after).map(Some).collect();
+                assert_eq!(signals_after(ends, declared, before, during, after).await, expected,
+                    "{ends:?}, declared: {declared}, {before} before, {during} during, {after} after");
             }
         }
     }
@@ -700,8 +723,11 @@ async fn messages_of_a_stream_are_applied_in_their_order() {
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             at["request_id"] = body["cancellation_request"]["request_id"].clone();
         }
+        if !behind {
+            lab.append(1..2).await;
+        }
         let task = lab.claim(if behind { "plain" } else { "w" }).await;
-        lab.append(if behind { 2..3 } else { 1..3 }).await;
+        lab.append(2..3).await;
         for route in if scoped { ["cancellation-scopes/prepare", "cancellation-scopes/deliver"].as_slice() } else { ["deliver-cancellation"].as_slice() } {
             let (status, answer) = lab.call(&task, route, at.clone()).await;
             assert_eq!(status, StatusCode::OK, "{route}: {answer}");

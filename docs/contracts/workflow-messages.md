@@ -34,6 +34,8 @@ messages of a stream are applied in the order of their position.
 These stay for a later task:
 
 - a signal that nothing in the run takes yet;
+- a signal for a wait that a requested cancellation is about to end: the wait
+  after it takes the signal;
 - an update that the claiming worker has no handler for, and what arrived after
   it;
 - what arrived after a time limit, while an earlier message can still end that
