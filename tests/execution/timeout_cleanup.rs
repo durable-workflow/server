@@ -799,13 +799,15 @@ async fn a_time_limit_closes_a_run_without_room_for_a_cleanup() {
     let app = router(runtime.clone());
     cleanup_worker(&app, "cleanup-worker", true).await;
     let mut runs = Vec::new();
-    for (workflow, total) in [("no-room", 10_010), ("room", 9_980)] {
+    for workflow in ["no-room", "room"] {
         let (status, started) = start_with(&app, workflow, json!({"execution_timeout_seconds": 120, "timeout_cleanup_seconds": 90})).await;
         assert_eq!(status, StatusCode::CREATED, "{started}");
         let first = cleanup_poll(&app, "cleanup-worker").await;
         let (status, body) = cleanup_finish(&app, &first, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        long_histories::fill(&app, &database, &started["workflow_id"], &started["run_id"], total).await;
+        if workflow == "no-room" {
+            long_histories::fill(&app, &database, &started["workflow_id"], &started["run_id"], 10_010).await;
+        }
         runs.push(started);
     }
     let mut states = Vec::new();

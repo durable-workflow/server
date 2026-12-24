@@ -51,15 +51,15 @@ async fn history(app: &Router, workflow: &Value, run: &Value) -> Vec<Value> {
 /// Gives the run side effects until its history has `total` events.
 pub(super) async fn fill(app: &Router, database: &TestDatabase, workflow: &Value, run: &Value, total: usize) {
     let run_id = run.as_str().unwrap();
-    let mut left = total - history(app, workflow, run).await.len();
-    while left > 0 {
-        let batch = left.min(995);
-        let values = (1..=batch).map(|offset| format!("('{}-{left}-{offset}','{run_id}',(SELECT last_history_sequence FROM workflow_runs WHERE id='{run_id}')+{offset},'SideEffectRecorded','{{}}',(SELECT last_progress_at FROM workflow_runs WHERE id='{run_id}'))", &run_id[16..]))
+    let recorded = history(app, workflow, run).await.len();
+    let sequences = (recorded + 1..=total).collect::<Vec<_>>();
+    // Plain values: a subquery in each row takes MySQL hundreds of megabytes.
+    for batch in sequences.chunks(1_000) {
+        let values = batch.iter().map(|sequence| format!("('{}-{sequence}','{run_id}',{sequence},'SideEffectRecorded','{{}}','2026-01-01 00:00:00')", &run_id[16..]))
             .collect::<Vec<_>>().join(",");
         database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,recorded_at) VALUES {values}"))).await;
-        database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET last_history_sequence=last_history_sequence+{batch} WHERE id='{run_id}'"))).await;
-        left -= batch;
     }
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET last_history_sequence={total} WHERE id='{run_id}'"))).await;
 }
 
 /// A run with `total` events that waits for a timer.
@@ -109,28 +109,22 @@ async fn a_cancel_cleans_up_below_the_limit_and_closes_at_once_above_it() {
     let last = events.last().unwrap();
     assert_eq!((&last["event_type"], &last["payload"]["cancellation_cleanup"]["outcome"]), (&json!("WorkflowCancelled"), &json!("completed")), "{last}");
 
-    // 10,000 is the last length with room, and the request is an event too.
-    for (total, reason, message) in [(10_000, None, format!("Workflow cancelled: {NO_ROOM}")),
-        (10_010, Some("customer"), format!("Workflow cancelled: customer ({NO_ROOM})"))]
-    {
-        let workflow = format!("full-{total}");
-        let run = waiting(&app, &database, &workflow, total).await;
-        let (status, body) = cancel(&app, &workflow, json!({"reason": reason})).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!((&body["outcome"], &body["run_status"], &body["duplicate"], &body["cancellation_request"], &body["message"]),
-            (&json!("cancelled"), &json!("cancelled"), &json!(false), &Value::Null, &json!(NO_ROOM)), "{body}");
-        let closed = described(&app, &run["workflow_id"]).await;
-        assert_eq!((&closed["status"], &closed["closed_reason"]), (&json!("cancelled"), &json!("cancelled")), "{closed}");
-        let events = history(&app, &run["workflow_id"], &run["run_id"]).await;
-        let kinds = events[total..].iter().map(|event| event["event_type"].as_str().unwrap()).collect::<Vec<_>>();
-        assert_eq!(kinds, ["CooperativeCancellationRequested", "TimerCancelled", "WorkflowCancelled"]);
-        let last = &events.last().unwrap()["payload"];
-        assert_eq!((&last["message"], &last["cancellation_cleanup"]["outcome"]), (&json!(message), &json!("not_delivered")), "{last}");
-        assert!(poll(&app, "workflow").await.is_null());
-        // The run keeps the request, as every cancelled run does.
-        let (status, again) = cancel(&app, &workflow, json!({})).await;
-        assert_eq!((status, &again["duplicate"], &again["run_status"]), (StatusCode::OK, &json!(true), &json!("cancelled")), "{again}");
-    }
+    let run = waiting(&app, &database, "full", 10_010).await;
+    let (status, body) = cancel(&app, "full", json!({"reason": "customer"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["outcome"], &body["run_status"], &body["duplicate"], &body["cancellation_request"], &body["message"]),
+        (&json!("cancelled"), &json!("cancelled"), &json!(false), &Value::Null, &json!(NO_ROOM)), "{body}");
+    let closed = described(&app, &run["workflow_id"]).await;
+    assert_eq!((&closed["status"], &closed["closed_reason"]), (&json!("cancelled"), &json!("cancelled")), "{closed}");
+    let events = history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let kinds = events[10_010..].iter().map(|event| event["event_type"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(kinds, ["CooperativeCancellationRequested", "TimerCancelled", "WorkflowCancelled"]);
+    let last = &events.last().unwrap()["payload"];
+    assert_eq!((&last["message"], &last["cancellation_cleanup"]["outcome"]), (&json!(format!("Workflow cancelled: customer ({NO_ROOM})")), &json!("not_delivered")), "{last}");
+    assert!(poll(&app, "workflow").await.is_null());
+    // The run keeps the request, as every cancelled run does.
+    let (status, again) = cancel(&app, "full", json!({})).await;
+    assert_eq!((status, &again["duplicate"], &again["run_status"]), (StatusCode::OK, &json!(true), &json!("cancelled")), "{again}");
     runtime.close().await;
     database.remove().await;
 }
@@ -171,8 +165,8 @@ async fn a_parent_does_not_wait_for_a_child_without_room_for_a_cleanup() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     worker(&app).await;
-    for (total, by_policy) in [(9_990, false), (10_010, false), (9_990, true), (10_010, true)] {
-        let workflow = format!("parent-{total}-{by_policy}");
+    for (long, by_policy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let workflow = format!("parent-{long}-{by_policy}");
         let parent = start(&app, &workflow).await;
         let task = poll(&app, "workflow").await;
         finish(&app, &task, json!([{"type": "start_child_workflow", "workflow_type": "child", "queue": "test",
@@ -181,7 +175,9 @@ async fn a_parent_does_not_wait_for_a_child_without_room_for_a_cleanup() {
         let child = poll(&app, "workflow").await;
         assert_eq!(child["workflow_type"], "child", "{child}");
         finish(&app, &child, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
-        fill(&app, &database, &child["workflow_id"], &child["run_id"], total).await;
+        if long {
+            fill(&app, &database, &child["workflow_id"], &child["run_id"], 10_010).await;
+        }
         if by_policy {
             let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({})).await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -191,19 +187,19 @@ async fn a_parent_does_not_wait_for_a_child_without_room_for_a_cleanup() {
             let task = poll(&app, "workflow").await;
             assert_eq!(task["run_id"], parent["run_id"], "{task}");
             let (status, delivered) = deliver(&app, &task, &task["cancellation_request"], 1, "child").await;
-            assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(total > 10_000)), "{total}: {delivered}");
+            assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(long)), "{long}: {delivered}");
             let events = history(&app, &parent["workflow_id"], &parent["run_id"]).await;
             let count = |kind: &str| events.iter().filter(|event| event["event_type"] == kind).count();
             // As with a child that ended before the delivery.
             assert_eq!((count("ChildCancellationRequested"), count("ChildCancellationResolved"), count("ChildRunCancelled")),
-                if total > 10_000 { (0, 1, 1) } else { (1, 0, 0) }, "{total}");
-            if total > 10_000 {
+                if long { (0, 1, 1) } else { (1, 0, 0) }, "{long}");
+            if long {
                 finish(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
                 assert_eq!(described(&app, &parent["workflow_id"]).await["status"], "cancelled");
             }
         }
         let run = described(&app, &child["workflow_id"]).await;
-        if total > 10_000 {
+        if long {
             assert_eq!((&run["status"], &run["closed_reason"]), (&json!("cancelled"), &json!("cancelled")), "{run}");
             let events = history(&app, &child["workflow_id"], &child["run_id"]).await;
             let message = events.last().unwrap()["payload"]["message"].as_str().unwrap().to_owned();

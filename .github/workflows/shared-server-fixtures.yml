@@ -468,6 +468,11 @@ jobs:
           mkdir -p fixture-evidence
           docker logs "$RESOURCE_SCOPE-db" > fixture-evidence/database.log 2>&1 || true
           docker inspect --format '{{json .State}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-state.json 2>&1 || true
+          # A database that ended by itself: how, and its last lines.
+          if [ "$(docker inspect --format '{{.State.Running}}' "$RESOURCE_SCOPE-db" 2>/dev/null)" = false ]; then
+            docker inspect --format 'The database is gone: exit code {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}' "$RESOURCE_SCOPE-db"
+            tail -n 30 fixture-evidence/database.log
+          fi
           docker inspect --format '{{json .HostConfig.Memory}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-memory-limit.json 2>&1 || true
           docker rm -f "$RESOURCE_SCOPE-db" || true
           docker network rm "$RESOURCE_SCOPE" || true
@@ -799,6 +804,11 @@ jobs:
             fixture-evidence/postgres-execution-phases.tsv fixture-evidence/postgres.log \
             > fixture-evidence/postgres-barrier-backends.tsv
           docker inspect --format '{{json .State}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-state.json 2>&1 || true
+          # A database that ended by itself: how, and its last lines.
+          if [ "$(docker inspect --format '{{.State.Running}}' "$RESOURCE_SCOPE-db" 2>/dev/null)" = false ]; then
+            docker inspect --format 'The database is gone: exit code {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}' "$RESOURCE_SCOPE-db"
+            tail -n 30 fixture-evidence/database.log
+          fi
           docker inspect --format '{{json .HostConfig.Memory}}' "$RESOURCE_SCOPE-db" > fixture-evidence/database-memory-limit.json 2>&1 || true
           docker rm -f "$RESOURCE_SCOPE-rust-tests" "$RESOURCE_SCOPE-db" || true
           docker network rm "$RESOURCE_SCOPE-runtime" || true
