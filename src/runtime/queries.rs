@@ -17,6 +17,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 const PREFIX: &str = "dw-native-query:";
+/// The name under which a failed query is left out.
+const QUERIES: &str = "queries";
 const MAX_PENDING: usize = 16;
 pub(super) const MAX_ENTRIES: usize = 64;
 /// One row per namespace listing its open query task ids (Server #964).
@@ -1236,9 +1238,31 @@ where
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         keys: Option<&poll_requests::PollKeys>,
     ) -> Result<QueryClaim> {
+        let mut tries = 0;
+        loop {
+            match self.claim_query_once(body, config, reader, fence, keys).await {
+                Err(super::RuntimeError::TaskFault(fault)) => {
+                    if !self.go_on_without(*fault, &mut tries, tokio::time::Instant::now()).await? {
+                        return Ok(QueryClaim::Empty);
+                    }
+                }
+                claim => return claim,
+            }
+        }
+    }
+
+    async fn claim_query_once(
+        &self,
+        body: &Value,
+        config: &QueryTaskConfig,
+        reader: QueryReader<'_>,
+        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+        keys: Option<&poll_requests::PollKeys>,
+    ) -> Result<QueryClaim> {
         let mut tx = self.begin().await?;
-        let claim = self.claim_query_in(&mut tx, body, config, reader, fence, keys, None).await?;
-        tx.commit().await?;
+        let claim = self.claim_query_in(&mut tx, body, config, reader, fence, keys, None).await
+            .map_err(|error| super::claim_faults::blame(tx.handing_out.take(), error))?;
+        tx.commit_hand_out().await?;
         Ok(claim)
     }
 
@@ -1342,6 +1366,11 @@ where
         let entries = self.query_entries(tx).await?;
         let mut held = None;
         for (key, mut task) in entries {
+            tx.handing_out = Some(super::claim_faults::HandOut {
+                short_lived: Some(QUERIES), task_id: key.clone(), run_id: task["run_id"].as_str().unwrap_or_default().to_owned() });
+            if self.failed_rows.skips(QUERIES, &key) {
+                continue;
+            }
             if !self.query_matches_poll(&task, queue, &types) || !Self::protected_query_worker(&task, &worker)? {
                 continue;
             }
@@ -1425,6 +1454,7 @@ where
             Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
             return Ok(QueryClaim::Task(Self::query_delivery(&task)));
         }
+        tx.handing_out = None;
         // The caller commits cleanup even when no compatible task is found.
         Ok(held.map_or(QueryClaim::Empty, QueryClaim::Blocked))
     }

@@ -3328,6 +3328,11 @@ where
     pub(super) async fn go_on_without(
         &self, fault: super::claim_faults::Fault, tries: &mut usize, until: tokio::time::Instant,
     ) -> Result<bool> {
+        *tries += 1;
+        if let Some(pass) = fault.task.short_lived {
+            self.failed_rows.settle(pass, &fault.task.task_id, Err::<(), _>(fault.cause))?;
+            return Ok(*tries < super::claim_faults::TRIES);
+        }
         fault.task.log("task_hand_out_failed", &fault.cause);
         if self.set_aside(&fault, until).await?
             && let Err(error) = self.close_without_hand_out(&fault.task.run_id, &fault.why).await
@@ -3335,7 +3340,6 @@ where
             // The deadline of its cleanup closes the run.
             fault.task.log("cancelled_run_not_closed", &error);
         }
-        *tries += 1;
         Ok(*tries < super::claim_faults::TRIES)
     }
 
@@ -3971,7 +3975,7 @@ where
             };
             let candidate = DB::string(&task, "id")?;
             tx.handing_out = Some(super::claim_faults::HandOut {
-                task_id: candidate.clone(), run_id: DB::string(&task, "workflow_run_id")? });
+                short_lived: None, task_id: candidate.clone(), run_id: DB::string(&task, "workflow_run_id")? });
             tried.insert(candidate);
             // Unsupported stored timestamp shapes fail before leasing work.
             // Takeover preflight must validate all records, including rows

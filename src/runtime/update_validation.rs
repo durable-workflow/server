@@ -312,6 +312,9 @@ fn validator_declared(workers: &[Registration], workflow_type: &str, name: &str)
     Ok(false)
 }
 
+/// The name under which a failed validation is left out.
+const VALIDATIONS: &str = "update_validations";
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -672,6 +675,23 @@ where
         &self, worker_id: &str, task_queue: &str, protocol: &str,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
     ) -> Result<Option<ValidationClaim>> {
+        let mut tries = 0;
+        loop {
+            match self.claim_update_validation_once(worker_id, task_queue, protocol, fence).await {
+                Err(super::RuntimeError::TaskFault(fault)) => {
+                    if !self.go_on_without(*fault, &mut tries, tokio::time::Instant::now()).await? {
+                        return Ok(None);
+                    }
+                }
+                claimed => return claimed,
+            }
+        }
+    }
+
+    async fn claim_update_validation_once(
+        &self, worker_id: &str, task_queue: &str, protocol: &str,
+        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+    ) -> Result<Option<ValidationClaim>> {
         let mut tx = self.begin().await?;
         if let Some(fence) = fence
             && !self.worker_poll_fence_holds_in(&mut tx, fence, worker_id).await?
@@ -679,8 +699,9 @@ where
             tx.commit().await?;
             return Ok(None);
         }
-        let claimed = self.claim_update_validation_in(&mut tx, worker_id, task_queue, protocol).await?;
-        tx.commit().await?;
+        let claimed = self.claim_update_validation_in(&mut tx, worker_id, task_queue, protocol).await
+            .map_err(|error| super::claim_faults::blame(tx.handing_out.take(), error))?;
+        tx.commit_hand_out().await?;
         Ok(claimed)
     }
 
@@ -871,6 +892,11 @@ where
             return Ok(None);
         };
         for task in tasks {
+            tx.handing_out = Some(super::claim_faults::HandOut {
+                short_lived: Some(VALIDATIONS), task_id: DB::string(&task, "id")?, run_id: DB::string(&task, "workflow_run_id")? });
+            if self.failed_rows.skips(VALIDATIONS, &DB::string(&task, "id")?) {
+                continue;
+            }
             let Some(replay) = self.validation_candidate_replay(tx, &worker, &row, &task, protocol).await? else {
                 continue;
             };
@@ -913,6 +939,7 @@ where
                 .await?;
             return Ok(Some(ValidationClaim { task_id, attempt, expires }));
         }
+        tx.handing_out = None;
         Ok(None)
     }
 
@@ -1671,7 +1698,9 @@ where
                 self.claim_with_registration(tx, body, "workflow", protocol_version, page, request, registration.take()).await?.map(|task| {
                     Leased::Workflow(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities_slot()}))
                 })
-            } else if let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue, protocol_version).await? {
+            } else if let Some(claim) = self.claim_update_validation_in(tx, worker_id, task_queue, protocol_version).await
+                .map_err(|error| super::claim_faults::blame(tx.handing_out.take(), error))?
+            {
                 if let Some(request) = request {
                     let delivered = json!({"task_kind":"update_validation","update_validation_task_id":claim.task_id,
                         "update_validation_attempt":claim.attempt,"lease_expires_at":super::cooperative::timestamp(claim.expires)});

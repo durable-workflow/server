@@ -92,9 +92,12 @@ const OTHERS: &[&str] = &[
     "worker_registration_lost_authority",
 ];
 
-/// The task a poll is working on.
+/// What a poll is working on: a row of `workflow_tasks`, or a query or a
+/// validation. Those two end by themselves after seconds, so a failed one gets
+/// no mark; it is left out in memory, under this name.
 #[derive(Debug, Clone)]
 pub(super) struct HandOut {
+    pub(super) short_lived: Option<&'static str>,
     pub(super) task_id: String,
     pub(super) run_id: String,
 }
