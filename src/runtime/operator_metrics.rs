@@ -1580,7 +1580,7 @@ where
             return Ok(Error(retention::PAYLOAD_CLEANUP_FAILED.into()));
         };
         // The run's history is gone; no cached read of it may survive.
-        tx.scope_history = None;
+        tx.forget_history();
         Self::query("UPDATE workflow_runs SET details_pruned_at=$1 WHERE id=$2 AND details_pruned_at IS NULL")
             .bind(DB::bind_time(now()))
             .bind(run_id)

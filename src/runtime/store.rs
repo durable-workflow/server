@@ -7294,7 +7294,7 @@ where
         // charged before the update (Workflow #930).
         tx.charge_bytes(super::history_meter::json_len(&payload).saturating_sub(recorded))?;
         // The only in-place history change: a cached read would miss it.
-        tx.scope_history = None;
+        tx.forget_history();
         Self::query("UPDATE workflow_history_events SET payload=$1 WHERE id=$2")
             .bind(DB::document(&payload))
             .bind(DB::string(&event, "id")?)

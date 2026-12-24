@@ -64,6 +64,12 @@ starts.
   workflow follows its `parent_close_policy`. Without one it goes on.
 - **`continue_as_new` ends the cleanup.** The run closes as `cancelled` and no
   new run starts.
+- **A history of more than 10,000 events leaves no room for a cleanup.** The run
+  then closes at once: as `cancelled`, with `not_delivered` in
+  `cancellation_cleanup.outcome`, or as timed out if its time limit asked for the
+  cleanup. The message says why. A cleanup that itself crosses this number can't
+  go on, and the run closes with `cleanup_timed_out` when its time is over
+  ([Server #2091](https://github.com/durable-workflow/server/issues/2091)).
 - **An update that arrives during the cleanup isn't handled.** It closes with
   the run. To let somebody decide something during the cleanup, wait for a
   signal.

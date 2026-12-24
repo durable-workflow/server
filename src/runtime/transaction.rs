@@ -124,6 +124,11 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) meter: Option<super::history_meter::Meter>,
     /// The run history the cancellation scope engine has read (`scope_events`).
     pub(super) scope_history: Option<super::cancellation_scopes::HistoryCache>,
+    /// The waits of each run that `Store::waits` has read. Empty again after a
+    /// rollback to a savepoint that history was written in, and with
+    /// `forget_history`. The summary savepoint covers no history, and a group
+    /// member is a transaction of its own.
+    pub(super) waits: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>,
     /// Server #1683 (D): the store's cache of open runs' summary folds.
     pub(super) summary_folds: Option<std::sync::Arc<super::terminal_summary::SummaryFolds>>,
     pub(super) local_writes: super::local_activities::Writes,
@@ -198,6 +203,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             activity_start_to_close_default: None,
             meter: None,
             scope_history: None,
+            waits: BTreeMap::new(),
             summary_folds: None,
             local_writes: Default::default(),
             claim_only: None,
@@ -251,6 +257,13 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         if let Ok(tags) = RunTags::from_row::<DB>(row) {
             self.run_tags.insert(run_id.to_owned(),tags);
         }
+    }
+
+    /// Recorded events changed or are gone, so nothing read from them counts
+    /// any more.
+    pub(super) fn forget_history(&mut self) {
+        self.scope_history = None;
+        self.waits.clear();
     }
 
     /// The allocator's newest sequence for `run_id` in this transaction,
@@ -358,6 +371,7 @@ where
         self.history_budget = saved.history_budget;
         self.meter = saved.meter;
         self.scope_history = saved.scope_history;
+        self.waits.clear();
         self.local_writes = saved.local_writes;
         self.claim_only = saved.claim_only;
         self.history_sequences = saved.history_sequences;
@@ -393,7 +407,7 @@ where
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
         self.history_sequences = saved.history_sequences;
         self.remembered_events = saved.remembered_events;
-        self.scope_history = None;
+        self.forget_history();
         self.local_writes = Default::default();
         self.run_tags.clear();
         self.snapshot.clear();

@@ -591,6 +591,9 @@ where
         if let Some(summary) = timeout_cleanup.as_ref().and_then(super::timeout_cleanup::summary) {
             message = format!("{message} {summary}");
         }
+        if let Some(reason) = timeout_cleanup.as_ref().and_then(|cleanup| cleanup["reason"].as_str()) {
+            message = format!("{message} {reason}");
+        }
         let activities = Self::query("SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND status IN ('pending','running') ORDER BY id")
             .bind(&run_id).fetch_all(&mut **tx).await?;
         let timers = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND status='pending' ORDER BY id")

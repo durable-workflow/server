@@ -32,6 +32,8 @@ const AUDIT_SCHEMA_ALLOWANCES: bool = true;
 
 #[path = "execution/one_cancel.rs"]
 mod one_cancel;
+#[path = "execution/long_histories.rs"]
+mod long_histories;
 #[path = "execution/schedules.rs"]
 mod schedules;
 
