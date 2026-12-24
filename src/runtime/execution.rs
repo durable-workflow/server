@@ -2644,7 +2644,7 @@ impl Runtime {
             }
         }).await
     }
-    delegate!(decline_strict_activity_delivery(task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<Value>) -> Result<()>);
+    delegate!(decline_strict_activity_delivery(task: &Value, token: &str, poll_request_id: Option<&str>, mark: Option<(&'static str, Value)>) -> Result<()>);
     delegate!(strict_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
     delegate!(strict_registration(worker_id: &str) -> Result<bool>);
     delegate!(strict_workflow_registration(worker_id: &str) -> Result<Option<super::avro_json_strict_workflow::Registration>>);

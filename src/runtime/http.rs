@@ -3273,7 +3273,7 @@ async fn strict_activity_delivery(
     };
     runtime.strict_declines().record(decline);
     let mark = match decline {
-        Decline::Deterministic(reason) => Some(mark(reason, limits)),
+        Decline::Deterministic(reason) => Some((super::avro_json_strict::MARK_KEY, mark(reason, limits))),
         Decline::Transient => None,
     };
     if let Some(token) = token {

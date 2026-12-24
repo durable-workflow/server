@@ -251,3 +251,62 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
     runtime.close().await;
     database.remove().await;
 }
+
+// Nothing has to be converted then, so the worker gets the task as it is, also
+// when 3.76.0 has marked it as one that no strict worker can read. A task whose
+// arguments really can't be read stays marked.
+#[tokio::test]
+async fn a_strict_worker_gets_an_activity_without_input() {
+    let database = TestDatabase::new().await;
+    let runtime = on(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    let (status, registered) = worker(&app, "/api/worker/register",
+        strict_registration(json!([DELIVERY, ARGUMENTS_V2, STRICT]), json!([]))).await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+    let token = &registered["registration_token"];
+    for (name, marked) in [("bare", false), ("bare-marked", true)] {
+        let (status, started) = request(&app, "POST", "/api/activities",
+            json!({"activity_id":name,"activity_type":"act","task_queue":"test"})).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        if marked {
+            mark_as_before(&database).await;
+        }
+        let (status, answer) = worker(&app, "/api/worker/activity-tasks/poll", json!({"worker_id":"strict","task_queue":"test",
+            "timeout_seconds":0,"poll_request_id":name,"registration_token":token})).await;
+        let task = &answer["task"];
+        assert_eq!((status, &task["admission_required"], task.get("arguments")), (StatusCode::OK, &json!(true), None), "{name}: {answer}");
+        let fence = json!({"lease_owner":task["lease_owner"],"activity_attempt_id":task["activity_attempt_id"],"registration_token":token,
+            "result":{"codec":"avro-json","value":{"value":null}}});
+        for step in ["admit", "complete"] {
+            let (status, body) = worker(&app, &format!("/api/worker/activity-tasks/{}/{step}", task["task_id"].as_str().unwrap()), fence.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{name}, {step}: {body}");
+        }
+        let (_, shown) = request(&app, "GET", &format!("/api/activities/{name}"), Value::Null).await;
+        assert_eq!(shown["status"], "completed", "{name}: {shown}");
+    }
+
+    let (status, started) = request(&app, "POST", "/api/activities",
+        json!({"activity_id":"external","activity_type":"act","task_queue":"test","input":["x"]})).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let reference = json!({"schema":"durable-workflow.v2.runtime-external-payload-reference.v1","reference_id":format!("ep_{}", "0".repeat(26)),"codec":"avro","size_bytes":9000,"sha256":"a".repeat(64)});
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_executions SET arguments='dw-native-external-payload-v1:{reference}' WHERE status='pending'"))).await;
+    mark_as_before(&database).await;
+    for poll in ["external-1", "external-2"] {
+        timed_strict_poll(&app, token, poll, 0).await;
+        let (_, queue) = request(&app, "GET", "/api/task-queues/test", Value::Null).await;
+        assert_eq!(queue["avro_json_strict"]["reasons"], json!({"arguments_not_inline":1}), "{poll}: {queue}");
+    }
+    assert_eq!(declines(&metrics(&app).await, "arguments_not_inline"), Some(1), "it is looked at once more, not at every poll");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Marks the ready activity task as 3.76.0 did.
+async fn mark_as_before(database: &TestDatabase) {
+    let (id, payload) = text_rows(database, "SELECT id,CAST(payload AS TEXT) FROM workflow_tasks WHERE status='ready'",
+        "SELECT id,payload::text FROM workflow_tasks WHERE status='ready'",
+        "SELECT CAST(id AS CHAR),CAST(payload AS CHAR) FROM workflow_tasks WHERE status='ready'").await.remove(0);
+    let mut payload: Value = serde_json::from_str(&payload).unwrap();
+    payload["_native_avro_json_strict"] = json!({"reason":"arguments_not_inline","inline_bytes":INLINE_LIMIT,"payload_bytes":INLINE_LIMIT});
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET payload='{payload}' WHERE id='{id}'"))).await;
+}

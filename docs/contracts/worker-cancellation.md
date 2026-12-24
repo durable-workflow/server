@@ -70,7 +70,10 @@ starts.
 
 ## Activities
 
-Cancellation changes nothing about where and how an activity runs.
+Cancellation changes nothing about where and how an activity runs. Only the
+lease is shorter: an activity in the cleanup starts with one of at most 10
+seconds. A worker renews it while the activity runs, or the Server gives the
+activity to another worker.
 
 - **A running activity learns of the cancellation through its heartbeat.** The
   SDK tells it there in the way that's usual in its language, with an error or
