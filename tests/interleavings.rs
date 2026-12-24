@@ -222,7 +222,7 @@ fn a_query_of_a_run_that_closed_before_its_last_wake_is_answered() {
     assert!(!state.iter().any(|part| part.starts_with("pending_workflow_tasks")), "{state:#?}");
 }
 
-fn mixed() -> &'static scenarios::Scenario {
+fn mixed() -> &'static model::Scenario {
     scenarios::SCENARIOS.iter().find(|scenario| scenario.name == "mixed").expect("the mixed scenario")
 }
 
