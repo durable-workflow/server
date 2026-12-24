@@ -113,11 +113,13 @@ where
         task: &DB::Row,
         command: &Value,
     ) -> Result<()> {
-        let waits = Self::waits(tx, run_id).await?;
-        let (wait, opening) = waits.open_condition(resolved(command)?)
+        // The run's waits aren't held across the writes below, or each further
+        // reading would copy all of them.
+        let (wait, opening) = Self::waits(tx, run_id).await?.open_condition(resolved(command)?)
+            .map(|(wait, opening)| (wait.clone(), opening.clone()))
             .ok_or_else(|| refuse(StatusCode::CONFLICT, NOT_OPEN))?;
         let claim = &DB::document_row(task, "payload")?[CLAIM_KEY];
-        let mut event = wait.satisfied(opening);
+        let mut event = wait.satisfied(&opening);
         event["history_sequence"] = claim[CLAIM_HISTORY_CUT].clone();
         event["resolved_at"] = claim[CLAIM_STARTED_AT].clone();
         let task_id = &DB::string(task, "id")?;

@@ -603,12 +603,18 @@ where
         let mut waits: Arc<Waits> = tx.waits.remove(run_id).and_then(|kept| kept.downcast().ok()).unwrap_or_default();
         let events = Self::wait_events(tx, run_id, waits.read_to).await?;
         if !events.is_empty() {
+            #[cfg(test)]
+            if Arc::strong_count(&waits) > 1 {
+                COPIED.with(|copied| copied.set(copied.get() + 1));
+            }
             Arc::make_mut(&mut waits).read(events);
         }
         if waits.signals.iter().any(|wait| wait.waits() && wait.leaving.is_some()) {
             let last = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1")
                 .bind(run_id).fetch_optional(&mut **tx).await?.map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten();
             if let Some(payload) = last {
+                // It may change what is kept: a later task of the run only
+                // knows more of the history, so what one task has shown holds.
                 Arc::make_mut(&mut waits).after_claim(payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX));
             }
         }
@@ -656,6 +662,8 @@ where
 thread_local! {
     /// The history rows that [`Store::waits`] read on this thread.
     pub(super) static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often it had to copy all kept waits, because a caller still held them.
+    pub(super) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
