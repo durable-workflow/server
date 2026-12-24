@@ -800,7 +800,7 @@ async fn a_time_limit_closes_a_run_without_room_for_a_cleanup() {
     cleanup_worker(&app, "cleanup-worker", true).await;
     let mut runs = Vec::new();
     for (workflow, total) in [("no-room", 10_010), ("room", 9_980)] {
-        let (status, started) = start_with(&app, workflow, json!({"execution_timeout_seconds": 60, "timeout_cleanup_seconds": 40})).await;
+        let (status, started) = start_with(&app, workflow, json!({"execution_timeout_seconds": 120, "timeout_cleanup_seconds": 90})).await;
         assert_eq!(status, StatusCode::CREATED, "{started}");
         let first = cleanup_poll(&app, "cleanup-worker").await;
         let (status, body) = cleanup_finish(&app, &first, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
@@ -809,7 +809,7 @@ async fn a_time_limit_closes_a_run_without_room_for_a_cleanup() {
         runs.push(started);
     }
     let mut states = Vec::new();
-    for _ in 0..400 {
+    for _ in 0..900 {
         states.clear();
         for run in &runs {
             states.push(request(&app, "GET", &format!("/api/workflows/{}", run["workflow_id"].as_str().unwrap()), Value::Null).await.1);

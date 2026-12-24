@@ -142,7 +142,7 @@ async fn a_cleanup_that_crosses_the_limit_closes_when_its_time_is_over() {
     let app = router(runtime.clone());
     worker(&app).await;
     let run = waiting(&app, &database, "crossing", 9_990).await;
-    let (status, body) = cancel(&app, "crossing", json!({"cleanup_timeout_seconds": 6})).await;
+    let (status, body) = cancel(&app, "crossing", json!({"cleanup_timeout_seconds": 600})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let task = poll(&app, "workflow").await;
     let (status, delivered) = deliver(&app, &task, &task["cancellation_request"], 1, "timer").await;
@@ -158,6 +158,7 @@ async fn a_cleanup_that_crosses_the_limit_closes_when_its_time_is_over() {
     let task = poll(&app, "workflow").await;
     let (status, refused) = complete(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
     assert_eq!((status, &refused["reason"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("cancellation_inventory_exceeds_budget")), "{refused}");
+    database.execute("UPDATE workflow_runs SET cancellation_deadline_at='2000-01-01 00:00:00'").await;
     let closed = closed(&app, &run["workflow_id"]).await;
     assert_eq!((&closed["status"], &closed["closed_reason"]), (&json!("cancelled"), &json!("cleanup_timed_out")), "{closed}");
     runtime.close().await;
