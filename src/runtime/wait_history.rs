@@ -5,12 +5,13 @@
 //! the run's wait-related history on each use: one query through the
 //! `workflow_run_id` index, limited to those event types and columns. The
 //! fold indexes waits by id, so it is linear in that history.
+use super::claims::{CLAIM_HISTORY_CUT, CLAIM_KEY};
 use super::{Result, backend::Backend, store::Store, transaction::Transaction};
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionResolved','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationDelivered') ORDER BY sequence";
+const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionResolved','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationRequested','CooperativeCancellationDelivered','CancellationScopeRequested','CancellationScopeDelivered') ORDER BY sequence";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignalStatus {
@@ -28,6 +29,33 @@ pub(super) struct SignalWait {
     pub(super) name: String,
     pub(super) sequence: Option<i64>,
     pub(super) status: SignalStatus,
+    /// Another member won its race. The workflow can still wait for it, but a
+    /// newer wait of its name goes first.
+    pub(super) lost: bool,
+    scope: String,
+    /// Where its cancellation was requested, until it is delivered. No worker
+    /// has finished a task that knew of the request, so the workflow will leave
+    /// the wait with the cancellation and it takes no signal.
+    leaving: Option<i64>,
+}
+
+impl SignalWait {
+    /// No signal has been applied to it, and nothing has ended it.
+    fn waits(&self) -> bool {
+        matches!(self.status, SignalStatus::Open | SignalStatus::Received)
+    }
+
+    /// Whether it can still take a signal.
+    fn takes(&self) -> bool {
+        self.waits() && self.leaving.is_none()
+    }
+
+    /// It ended without a signal. One that reserved it goes to the next wait.
+    fn end(&mut self, status: SignalStatus) {
+        if self.waits() {
+            self.status = status;
+        }
+    }
 }
 
 /// The first `SignalWaitOpened` / `ConditionWaitOpened` that named a wait's
@@ -59,8 +87,6 @@ pub(super) struct ConditionWait {
     timeout_seconds: Option<i64>,
     key: Option<String>,
     fingerprint: Option<String>,
-    /// The history sequence of its opening.
-    opened_at: i64,
 }
 
 impl ConditionWait {
@@ -107,10 +133,11 @@ pub(super) struct Waits {
     signal_openings: HashMap<(String, String), Opening>,
     /// Condition openings by explicit id.
     condition_openings: HashMap<String, Opening>,
-    /// Ids a `SignalWaitCancelled`, or a scope's `ConditionWaitCancelled`,
-    /// names (`ScopedWaitCancellation::cancelled`), and the signal waits at
-    /// which the run's cancellation was delivered.
-    scope_cancelled: HashSet<String>,
+    /// The scopes whose cancellation is requested and not delivered yet, and
+    /// where; `root` for the run.
+    requested: HashMap<String, i64>,
+    /// The wait that each signal not applied yet reserved.
+    reserved: HashMap<String, String>,
     /// The history sequence of each signal's `SignalReceived`.
     received: HashMap<String, i64>,
 }
@@ -145,6 +172,11 @@ fn covers(selection: &Value, sequence: Option<i64>) -> bool {
 /// `ConditionWaits::waitIdForEvent`.
 fn condition_id(payload: &Value) -> Option<String> {
     string(&payload["condition_wait_id"]).or_else(|| int(&payload["sequence"]).map(|sequence| format!("condition:{sequence}")))
+}
+
+/// The scope in which a wait opened.
+fn scope_of(opening: &Value) -> &str {
+    opening["cancellation_scope_id"].as_str().unwrap_or("root")
 }
 
 fn opening(payload: &Value) -> Opening {
@@ -197,7 +229,9 @@ impl Waits {
                 if explicit.is_some() {
                     self.signal_openings.entry((name.clone(), id.clone())).or_insert_with(|| opening(payload));
                 }
-                let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open };
+                let wait = SignalWait { id: id.clone(), name: name.clone(), sequence, status: SignalStatus::Open, lost: false,
+                    scope: scope_of(payload).to_owned(),
+                    leaving: self.requested.get(scope_of(payload)).copied() };
                 match self.signal_index.get(&id) {
                     Some(index) => self.signals[*index] = wait,
                     None => {
@@ -210,49 +244,75 @@ impl Waits {
             "TimerFired" | "TimerCancelled" if payload["timer_kind"] == "signal_timeout" => {
                 let Some(name) = name else { return };
                 let Some(id) = Self::consume(open, &name, string(&payload["signal_wait_id"])) else { return };
-                if let Some(wait) = self.signal_mut(&id).filter(|wait| wait.status == SignalStatus::Open) {
-                    wait.status = if event == "TimerFired" { SignalStatus::TimedOut } else { SignalStatus::Cancelled };
+                if let Some(wait) = self.signal_mut(&id) {
+                    if event == "TimerFired" {
+                        wait.end(SignalStatus::TimedOut);
+                    } else if wait.status == SignalStatus::Open {
+                        wait.status = SignalStatus::Cancelled;
+                    }
                 }
             }
             "SignalWaitCancelled" => {
                 // Core resolves a wait cancellation only by its id.
                 let Some(id) = string(&payload["signal_wait_id"]) else { return };
-                self.scope_cancelled.insert(id.clone());
-                if let Some(wait) = self.signal_mut(&id).filter(|wait| wait.status == SignalStatus::Open) {
-                    wait.status = SignalStatus::Cancelled;
+                if let Some(wait) = self.signal_mut(&id) {
+                    wait.end(SignalStatus::Cancelled);
                     let name = wait.name.clone();
                     Self::consume(open, &name, Some(id));
                 }
             }
-            "SelectionOperationCancelled" => {
+            "SelectionResolved" => {
                 for wait in &mut self.signals {
-                    if wait.status == SignalStatus::Open && covers(payload, wait.sequence) {
-                        wait.status = SignalStatus::Cancelled;
+                    let opening = self.signal_openings.get(&(wait.name.clone(), wait.id.clone()));
+                    wait.lost |= opening.and_then(|opening| super::selections::selection(&opening.payload))
+                        .is_some_and(|entry| entry["parallel_group_id"] == payload["selection_group_id"]);
+                }
+            }
+            "CooperativeCancellationRequested" | "CancellationScopeRequested" => {
+                let scope = payload["scope_id"].as_str().unwrap_or("root");
+                self.requested.insert(scope.to_owned(), at);
+                self.leave(scope, Some(at));
+            }
+            // What ends a wait without its signal: the cancellation of its
+            // selection, of the run or of its scope.
+            "SelectionOperationCancelled" | "CooperativeCancellationDelivered" | "CancellationScopeDelivered" => {
+                let scope = payload["scope_id"].as_str().unwrap_or("root");
+                for wait in &mut self.signals {
+                    let ended = if event == "SelectionOperationCancelled" {
+                        covers(payload, wait.sequence)
+                    } else {
+                        wait.sequence.is_some_and(|sequence| delivered_at(payload, sequence)) || scope != "root" && wait.scope == scope
+                    };
+                    if ended && wait.waits() {
+                        wait.end(SignalStatus::Cancelled);
                         if let Some(list) = open.get_mut(&wait.name) {
                             list.retain(|open| *open != wait.id);
                         }
                     }
                 }
-            }
-            // The run's cancellation ends the signal waits at its boundary.
-            "CooperativeCancellationDelivered" => {
-                for wait in &mut self.signals {
-                    if matches!(wait.status, SignalStatus::Open | SignalStatus::Received)
-                        && wait.sequence.is_some_and(|sequence| delivered_at(payload, sequence))
-                    {
-                        wait.status = SignalStatus::Cancelled;
-                        self.scope_cancelled.insert(wait.id.clone());
-                        if let Some(list) = open.get_mut(&wait.name) {
-                            list.retain(|open| *open != wait.id);
-                        }
-                    }
+                if event != "SelectionOperationCancelled" {
+                    self.requested.remove(scope);
+                    self.leave(scope, None);
                 }
             }
             "SignalReceived" | "SignalApplied" => {
                 if event == "SignalReceived"
                     && let Some(signal) = string(&payload["signal_id"])
                 {
+                    if let Some(wait) = string(&payload["signal_wait_id"]) {
+                        self.reserved.insert(signal.clone(), wait);
+                    }
                     self.received.entry(signal).or_insert(at);
+                }
+                // The wait that a signal reserved is free again when another one takes it.
+                if event == "SignalApplied"
+                    && let Some(reserved) = string(&payload["signal_id"]).and_then(|signal| self.reserved.remove(&signal))
+                    && string(&payload["signal_wait_id"]).is_some_and(|taker| taker != reserved)
+                    && let Some(wait) = self.signal_mut(&reserved).filter(|wait| wait.status == SignalStatus::Received)
+                {
+                    wait.status = SignalStatus::Open;
+                    let name = wait.name.clone();
+                    open.entry(name).or_default().push(reserved);
                 }
                 let Some(name) = name else { return };
                 let Some(id) = Self::consume(open, &name, string(&payload["signal_wait_id"])) else { return };
@@ -267,6 +327,26 @@ impl Waits {
         }
     }
 
+    fn leave(&mut self, scope: &str, leaving: Option<i64>) {
+        for wait in self.signals.iter_mut().filter(|wait| wait.scope == scope) {
+            wait.leaving = leaving;
+        }
+    }
+
+    /// `claim`: how much of the history the last finished workflow task was
+    /// handed out with. Its worker delivers a cancellation that it knows of, or
+    /// goes on because the workflow waits in a shield, and history doesn't tell
+    /// a shield. So from then on the wait takes its signals again.
+    ///
+    /// Whenever the Server can't tell, the wait has to take the signal. If the
+    /// cancellation then ends that wait, the SDK still has the signal. But a
+    /// shielded wait that never gets its signal stands still.
+    fn after_claim(&mut self, claim: i64) {
+        for wait in &mut self.signals {
+            wait.leaving = wait.leaving.filter(|request| *request > claim);
+        }
+    }
+
     fn condition_event(&mut self, at: i64, event: &str, payload: &Value) {
         let timer = payload["timer_kind"] == "condition_timeout";
         match event {
@@ -275,7 +355,7 @@ impl Waits {
                 if let Some(explicit) = string(&payload["condition_wait_id"]) {
                     self.condition_openings.entry(explicit).or_insert_with(|| opening(payload));
                 }
-                let wait = Self::new_condition(id.clone(), payload, at);
+                let wait = Self::new_condition(id.clone(), payload);
                 match self.condition_index.get(&id) {
                     Some(index) => self.conditions[*index] = wait,
                     None => {
@@ -286,7 +366,7 @@ impl Waits {
             }
             "TimerScheduled" | "TimerFired" if timer => {
                 let Some(id) = condition_id(payload) else { return };
-                let wait = self.condition_or_new(id, payload, at);
+                let wait = self.condition_or_new(id, payload);
                 wait.fill(payload);
                 if event == "TimerFired" {
                     wait.end(End::TimedOut, at);
@@ -295,23 +375,20 @@ impl Waits {
             "ConditionWaitCancelled" => {
                 let Some(id) = condition_id(payload) else { return };
                 let fenced = payload.get("cancellation_scope").is_some();
-                if fenced {
-                    self.scope_cancelled.insert(id.clone());
-                }
                 if let Some(index) = self.condition_index.get(&id) {
                     self.conditions[*index].end(if fenced { End::Fenced } else { End::Cancelled }, at);
                 }
             }
             "ConditionWaitSatisfied" => {
                 let Some(id) = condition_id(payload) else { return };
-                let wait = self.condition_or_new(id, payload, at);
+                let wait = self.condition_or_new(id, payload);
                 wait.fill(payload);
                 wait.end(End::Satisfied, at);
             }
             // Until 3.78.0: a wait that Server 3.76.0 ended this way.
             "ConditionWaitTimedOut" => {
                 let Some(id) = condition_id(payload) else { return };
-                self.condition_or_new(id, payload, at).end(End::TimedOut, at);
+                self.condition_or_new(id, payload).end(End::TimedOut, at);
             }
             "SelectionResolved" => {
                 let group = &payload["selection_group_id"];
@@ -350,7 +427,7 @@ impl Waits {
     }
 
     /// `ConditionWaits::openWait` / `wait`.
-    fn new_condition(id: String, payload: &Value, at: i64) -> ConditionWait {
+    fn new_condition(id: String, payload: &Value) -> ConditionWait {
         ConditionWait {
             id,
             sequence: int(&payload["sequence"]),
@@ -359,37 +436,46 @@ impl Waits {
             timeout_seconds: int(&payload["timeout_seconds"]).or_else(|| int(&payload["delay_seconds"])),
             key: string(&payload["condition_key"]),
             fingerprint: string(&payload["condition_definition_fingerprint"]),
-            opened_at: at,
         }
     }
 
-    fn condition_or_new(&mut self, id: String, payload: &Value, at: i64) -> &mut ConditionWait {
+    fn condition_or_new(&mut self, id: String, payload: &Value) -> &mut ConditionWait {
         let index = match self.condition_index.get(&id) {
             Some(index) => *index,
             None => {
                 self.condition_index.insert(id.clone(), self.conditions.len());
-                self.conditions.push(Self::new_condition(id, payload, at));
+                self.conditions.push(Self::new_condition(id, payload));
                 self.conditions.len() - 1
             }
         };
         &mut self.conditions[index]
     }
 
-    /// The wait that takes a signal of this name: the one reserved for it, or
-    /// for a buffered signal (`signal-command:`) the latest one still open.
-    /// A wait that its cancellation scope cancelled takes none.
+    /// The wait that takes a signal of this name: the one that it reserved
+    /// when it arrived, or the latest one still open. A signal whose wait ended
+    /// without it goes to the next wait like one that reserved none, and so does
+    /// one whose wait lost its race, if there is a next wait.
     pub(super) fn signal_wait(&self, name: &str, reserved: Option<&str>) -> Option<&SignalWait> {
-        let reserved = reserved?;
-        self.signal(reserved)
-            .filter(|wait| wait.name == name && matches!(wait.status, SignalStatus::Open | SignalStatus::Received) && !self.scope_cancelled.contains(reserved))
-            .or_else(|| reserved.starts_with("signal-command:").then(|| self.latest_open_signal(name)).flatten())
+        let own = self.reserved_wait(name, reserved?);
+        own.filter(|wait| !wait.lost).or_else(|| self.latest_open_signal(name)).or(own)
+    }
+
+    /// Whether a wait of this name is about to end with a requested
+    /// cancellation. Its signals stay until then, for the wait after it.
+    pub(super) fn signal_held(&self, name: &str) -> bool {
+        self.signals.iter().any(|wait| wait.name == name && wait.waits() && !wait.takes() && !wait.lost)
+    }
+
+    /// The wait that a signal reserved, while it can still take it.
+    pub(super) fn reserved_wait(&self, name: &str, reserved: &str) -> Option<&SignalWait> {
+        self.signal(reserved).filter(|wait| wait.name == name && wait.takes())
     }
 
     /// `SignalWaits::openWaitIdForName`: the latest wait of the name still
     /// open (not held by a received signal).
     pub(super) fn latest_open_signal(&self, name: &str) -> Option<&SignalWait> {
         self.signals.iter().enumerate()
-            .filter(|(_, wait)| wait.status == SignalStatus::Open && wait.name == name)
+            .filter(|(_, wait)| wait.status == SignalStatus::Open && wait.leaving.is_none() && wait.name == name)
             .max_by_key(|(index, wait)| (wait.sequence.unwrap_or(i64::MIN), *index))
             .map(|(_, wait)| wait)
     }
@@ -434,13 +520,13 @@ impl Waits {
         self.condition(sequence)?.0.end.map(|(_, at)| at)
     }
 
-    /// Server #1895: whether a signal arrived while a condition was open that a
-    /// cancellation has ended since. The workflow still sees that signal, and a
-    /// close waits for it. A later signal is buffered as usual.
+    /// Server #1895: whether a signal was waiting while a condition was open
+    /// that a cancellation has ended since. The open condition would have taken
+    /// it, so the workflow still sees it, and a close waits for it. A later
+    /// signal is buffered as usual.
     pub(super) fn cancelled_after(&self, signal_id: &str) -> bool {
-        self.received.get(signal_id).is_some_and(|received| self.conditions.iter().any(|wait| {
-            wait.opened_at < *received && wait.end.is_some_and(|(end, at)| *received < at && end == End::Fenced)
-        }))
+        self.received.get(signal_id).is_some_and(|received| self.conditions.iter()
+            .any(|wait| wait.end.is_some_and(|(end, at)| *received < at && end == End::Fenced)))
     }
 
     /// The open waits that an input could end in place of a timer: the
@@ -454,7 +540,7 @@ impl Waits {
                 wait.is_open() && (condition == Some(wait.id.as_str()) || selected(self.condition_opening(&wait.id)))
             }),
             signals: self.signals.iter().filter(|wait| {
-                matches!(wait.status, SignalStatus::Open | SignalStatus::Received)
+                wait.takes()
                     && (signal == Some(wait.id.as_str()) || selected(self.signal_opening(&wait.name, &wait.id)))
             }).collect(),
         }
@@ -516,7 +602,15 @@ where
                 DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null),
             ));
         }
-        Ok(Waits::fold(events))
+        let mut waits = Waits::fold(events);
+        if waits.signals.iter().any(|wait| wait.waits() && wait.leaving.is_some()) {
+            let last = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1")
+                .bind(run_id).fetch_optional(&mut **tx).await?.map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten();
+            if let Some(payload) = last {
+                waits.after_claim(payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX));
+            }
+        }
+        Ok(waits)
     }
 
 }
@@ -573,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellations_close_only_waits_still_open() {
+    fn cancellations_close_waits_that_took_no_signal() {
         let waits = fold(&[
             ("SignalWaitOpened", json!({"signal_name":"a","signal_wait_id":"a","sequence":1})),
             ("SignalWaitOpened", json!({"signal_name":"b","signal_wait_id":"b","sequence":2})),
@@ -584,7 +678,7 @@ mod tests {
             ("ConditionWaitOpened", json!({"condition_wait_id":"k","sequence":4})),
             ("ConditionWaitCancelled", json!({"sequence":4})),
         ]);
-        assert_eq!(status(&waits, "a"), SignalStatus::Received, "a received wait is not cancelled");
+        assert_eq!(status(&waits, "a"), SignalStatus::Cancelled, "its signal goes to the next wait");
         assert_eq!(status(&waits, "b"), SignalStatus::Cancelled);
         assert_eq!(status(&waits, "c"), SignalStatus::Open, "opened after the selection; an id-less wait cancellation names none");
         assert!(waits.conditions[0].is_open(), "`condition:4` names no wait opened as `k`");
@@ -728,17 +822,79 @@ mod tests {
             ("SignalReceived", json!({"signal_name":"go","signal_wait_id":"scoped"})),
             ("SignalWaitCancelled", json!({"signal_name":"go","signal_wait_id":"cancelled"})),
         ]);
-        for (id, takes) in [("plain", true), ("root", true), ("scoped", true), ("cancelled", false), ("open", true)] {
-            assert_eq!(waits.signal_wait("go", Some(id)).is_some(), takes, "{id}");
+        for (id, takes) in [("plain", true), ("root", true), ("scoped", true), ("cancelled", false), ("open", true), ("unknown", false)] {
+            assert_eq!(waits.reserved_wait("go", id).is_some(), takes, "{id}");
+            assert_eq!(waits.signal_wait("go", Some(id)).map(|wait| wait.id.as_str()), Some(if takes { id } else { "open" }), "{id}");
         }
         assert!(waits.signal_wait("other", Some("scoped")).is_none(), "a wait takes only its own name");
         assert_eq!(waits.signal_wait("go", Some("signal-command:later")).map(|wait| wait.id.as_str()), Some("open"));
-        assert!(waits.signal_wait("go", Some("unknown")).is_none());
+    }
+
+    // A signal reserves the wait that is open when it arrives. Whatever ends
+    // that wait without it, the next wait of its name takes the signal.
+    #[test]
+    fn a_signal_whose_wait_ended_without_it_goes_to_the_next_wait() {
+        let race = json!([{"parallel_group_id":"select-calls:1:2","parallel_group_mode":"select"}]);
+        for (end, ended) in [
+            (("CooperativeCancellationDelivered", json!({"sequence":1})), true),
+            (("CancellationScopeDelivered", json!({"scope_id":"scope-1","sequence":7})), true),
+            (("CancellationScopeDelivered", json!({"scope_id":"outer","sequence":1})), true),
+            (("CancellationScopeDelivered", json!({"scope_id":"other","sequence":7})), false),
+            (("SelectionResolved", json!({"selection_group_id":"select-calls:1:2"})), true),
+            (("SelectionResolved", json!({"selection_group_id":"select-calls:5:2"})), false),
+            (("SelectionOperationCancelled", json!({"member_base_sequence":1,"member_size":1})), true),
+            (("TimerFired", json!({"timer_kind":"signal_timeout","signal_name":"go","signal_wait_id":"first"})), true),
+            (("TimerFired", json!({"timer_id":"t","sequence":1})), false),
+            (("SignalApplied", json!({"signal_name":"go","signal_wait_id":"first"})), true),
+        ] {
+            let waits = fold(&[
+                ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"first","sequence":1,"cancellation_scope_id":"scope-1","parallel_group_path":race})),
+                ("SignalReceived", json!({"signal_name":"go","signal_wait_id":"first"})), end.clone(),
+                ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"next","sequence":9})),
+            ]);
+            assert_eq!(waits.signal_wait("go", Some("first")).map(|wait| wait.id.as_str()), Some(if ended { "next" } else { "first" }), "{end:?}");
+        }
+        // From the request on, the wait takes nothing: the workflow will leave it with the cancellation.
+        for (request, delivery, scope) in [
+            (("CooperativeCancellationRequested", json!({})), ("CooperativeCancellationDelivered", json!({"sequence":7})), "root"),
+            (("CancellationScopeRequested", json!({"scope_id":"scope-1"})), ("CancellationScopeDelivered", json!({"scope_id":"scope-1","sequence":7})), "scope-1"),
+        ] {
+            let mut events = vec![
+                ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"reached","sequence":1,"cancellation_scope_id":scope})),
+                ("SignalWaitOpened", json!({"signal_name":"other","signal_wait_id":"shielded","sequence":2,"cancellation_scope_id":"shield"})),
+                request,
+                ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"late","sequence":3,"cancellation_scope_id":scope})),
+            ];
+            let waits = fold(&events);
+            assert!(waits.signal_held("go") && !waits.signal_held("other"), "{scope}");
+            assert!(waits.signal_wait("go", Some("reached")).is_none(), "{scope}");
+            assert!(waits.signal_wait("other", Some("signal-command:x")).is_some(), "{scope}");
+            events.push(delivery);
+            assert!(!fold(&events).signal_held("go"), "{scope}");
+        }
+        // Until a worker has finished a task that knew of the request. One that didn't know of it proves nothing.
+        for (claim, held) in [(1, true), (2, false), (3, false)] {
+            let mut waits = fold(&[("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"wait","sequence":1})), ("CooperativeCancellationRequested", json!({}))]);
+            waits.after_claim(claim);
+            assert_eq!(waits.signal_held("go"), held, "{claim}");
+            assert_eq!(waits.signal_wait("go", Some("wait")).is_none(), held, "{claim}");
+        }
+        // Without a next wait, the member that lost its race still takes it. When another wait took it, that member is free.
+        let mut events = vec![
+            ("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"lost","sequence":1,"parallel_group_path":race})),
+            ("SignalReceived", json!({"signal_id":"one","signal_name":"go","signal_wait_id":"lost"})),
+            ("SelectionResolved", json!({"selection_group_id":"select-calls:1:2"})),
+        ];
+        assert_eq!(fold(&events).signal_wait("go", Some("lost")).map(|wait| wait.id.as_str()), Some("lost"));
+        events.push(("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"next","sequence":9})));
+        events.push(("SignalApplied", json!({"signal_id":"one","signal_name":"go","signal_wait_id":"next"})));
+        assert_eq!(fold(&events).latest_open_signal("go").map(|wait| wait.id.as_str()), Some("lost"));
     }
 
     // Server #1895: a signal that arrived while a condition was open keeps its
     // turn when a scope's fence or the run's cancellation ended that wait
-    // first. One from before the opening or after the end doesn't.
+    // first. One that was there before the opening does too, or a later one
+    // would overtake it. One from after the end doesn't.
     #[test]
     fn a_signal_keeps_the_turn_of_a_condition_that_a_cancellation_ended() {
         let fence = json!({"condition_wait_id":"a","sequence":1,"cancellation_scope":{"schema":"durable-workflow.scoped-wait-cancellation/v1"}});
@@ -753,7 +909,7 @@ mod tests {
             let received = |signal: &str| ("SignalReceived", json!({"signal_id":signal,"signal_name":"go"}));
             let waits = fold(&[received("early"), ("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
                 received("during"), end.clone(), received("late")]);
-            assert_eq!(["early", "during", "late", "unknown"].map(|signal| waits.cancelled_after(signal)), [false, cancelled, false, false], "{end:?}");
+            assert_eq!(["early", "during", "late", "unknown"].map(|signal| waits.cancelled_after(signal)), [cancelled, cancelled, false, false], "{end:?}");
         }
         let elsewhere = fold(&[("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
             ("CooperativeCancellationDelivered", json!({"sequence":2,"sequence_span":3}))]);

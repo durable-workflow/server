@@ -286,10 +286,10 @@ async fn cancel_selection(database: &TestDatabase, run: &Value, base: i64, size:
 
 // Core 2.15.1 `closeCancelledSelectionWaits`: a cancelled selection closes
 // the open waits in its member range at that point of history. A wait
-// opened later in that range stays open, and a wait a received signal
-// already holds is not open, so the signal still resumes it.
+// opened later in that range stays open. A signal that is reserved for a
+// closed wait goes to the next one.
 #[tokio::test]
-async fn a_cancelled_selection_closes_only_the_waits_open_at_that_point() {
+async fn a_cancelled_selection_closes_the_waits_open_at_that_point() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -322,8 +322,7 @@ async fn a_cancelled_selection_closes_only_the_waits_open_at_that_point() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(poll(&app, "selection-worker", "workflow").await.is_null());
 
-    // A wait a received signal holds survives the cancellation; an open
-    // one does not.
+    // A received signal that isn't applied yet doesn't keep its wait open.
     let run = start(&app, "selection-held").await;
     let task = poll(&app, "selection-worker", "workflow").await;
     let (status, body) = finish_task(&app, &task, json!([
@@ -333,13 +332,18 @@ async fn a_cancelled_selection_closes_only_the_waits_open_at_that_point() {
     assert_eq!(status, StatusCode::OK, "{body}");
     signal(&app, "selection-held", "a").await;
     cancel_selection(&database, &run, 1, 2).await;
+    let resumed = poll(&app, "selection-worker", "workflow").await;
+    assert!(events(&run_history(&app, &run["workflow_id"], &run["run_id"]).await, "SignalApplied").is_empty());
+    let (status, body) = finish_task(&app, &resumed, json!([{"type":"open_signal_wait","signal_name":"a"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let delivered = poll(&app, "selection-worker", "workflow").await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let next = events(&history, "SignalWaitOpened")[2]["payload"]["signal_wait_id"].clone();
+    assert_eq!(applied_wait(&delivered), next, "{:?}", kinds(&history));
     let (status, body) = finish_task(&app, &delivered, json!([timer()])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     signal(&app, "selection-held", "b").await;
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let applied = events(&history, "SignalApplied");
-    assert_eq!((applied.len(), applied[0]["payload"]["sequence"].clone()), (1, json!(1)), "{:?}", kinds(&history));
     assert!(ids(&history, "SignalReceived")[1].as_str().unwrap().starts_with("signal-command:"), "`b` was closed");
     assert!(poll(&app, "selection-worker", "workflow").await.is_null());
     runtime.close().await;
@@ -398,7 +402,7 @@ async fn a_signal_stored_without_a_wait_id_is_delivered_and_applied() {
 }
 
 /// Appends one history event as PHP or an import would have written it.
-async fn append_event(database: &TestDatabase, run: &Value, event_type: &str, payload: Value) {
+pub(super) async fn append_event(database: &TestDatabase, run: &Value, event_type: &str, payload: Value) {
     let run = run["run_id"].as_str().unwrap();
     let payload = payload.to_string();
     let id = ulid::Ulid::new().to_string();

@@ -33,6 +33,13 @@ impl Lab {
     }
 
     async fn with(updates: Value, commands: Value) -> Lab {
+        let (lab, first) = Lab::first(updates).await;
+        lab.completes(&first, commands).await;
+        lab
+    }
+
+    /// A run with its first task.
+    async fn first(updates: Value) -> (Lab, Value) {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
@@ -40,8 +47,7 @@ impl Lab {
         let run = start(&app, "arrivals").await;
         let lab = Lab { database, runtime, app, run };
         let first = lab.claim("w").await;
-        lab.completes(&first, commands).await;
-        lab
+        (lab, first)
     }
 
     async fn poll(&self, worker: &str, kind: &str) -> Value {
@@ -508,5 +514,439 @@ async fn a_completion_brings_one_workflow_task_of_a_run() {
     for name in ["other", "w"] {
         assert_eq!(lab.poll(name, "workflow").await, Value::Null, "{name}");
     }
+    lab.close().await;
+}
+
+/// What ends a signal wait without its signal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    /// The run's cancellation.
+    Run,
+    /// The run's cancellation, with the wait in a scope and the next one in a shield.
+    RunInScope,
+    /// The same with a shield that records no scope, as in PHP, Python and Rust.
+    RunInScopeAndShield,
+    /// The run's cancellation, at a race of two signals.
+    RunAtRace,
+    Scope,
+    /// The scope's cancellation, at a race of two signals in it.
+    ScopeAtRace,
+    /// The other member of its race.
+    Race,
+}
+
+/// `ends` closes the open wait. `before` signals arrive when it is requested,
+/// `during` ones while the worker holds the task for it, and `after` ones when
+/// the wait is closed. Then the workflow waits for them one after the other.
+/// Returns, for each new wait, the signal that it got, as its place among the
+/// received ones.
+async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize, after: usize) -> Vec<Option<usize>> {
+    let (lab, first) = Lab::first(if declared { json!(["set"]) } else { json!([]) }).await;
+    let mut wait = json!({"type": "open_signal_wait", "signal_name": "go"});
+    let mut at = json!({"sequence": 1, "call_kind": "signal"});
+    let scoped = matches!(ends, Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope | Ends::RunInScopeAndShield);
+    if scoped {
+        let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        wait["cancellation_scope_id"] = body["scope_id"].clone();
+        at["scope_id"] = body["scope_id"].clone();
+        at["sequence"] = json!(2);
+    }
+    match ends {
+        Ends::Run | Ends::RunInScope | Ends::RunInScopeAndShield | Ends::RunAtRace => {
+            let commands = if ends == Ends::RunAtRace {
+                at = json!({"sequence": 1, "call_kind": "parallel", "sequence_span": 2});
+                let other = json!({"type": "open_signal_wait", "signal_name": "other"});
+                selections::selection_pair(1, "signal", [(other, "other", "signal"), (wait.clone(), "go", "signal")])
+            } else {
+                json!([wait])
+            };
+            lab.completes(&first, commands).await;
+            let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            at["request_id"] = body["cancellation_request"]["request_id"].clone();
+        }
+        Ends::ScopeAtRace => {
+            at["call_kind"] = json!("parallel");
+            at["sequence_span"] = json!(2);
+            let mut other = wait.clone();
+            other["signal_name"] = json!("other");
+            let mut commands = selections::selection_pair(2, "signal", [(other, "other", "signal"), (wait.clone(), "go", "signal")]);
+            commands.as_array_mut().unwrap().push(json!({"type": "request_scope_cancellation", "scope_id": at["scope_id"], "reason": "enough"}));
+            // One signal is there before the wait opens and its scope is cancelled.
+            for _ in 0..before.min(1) {
+                lab.signal("go").await;
+            }
+            lab.completes(&first, commands).await;
+        }
+        Ends::Scope => {
+            lab.completes(&first, json!([wait, {"type": "request_scope_cancellation", "scope_id": at["scope_id"], "reason": "enough"}])).await;
+        }
+        Ends::Race => {
+            register(&lab.app, "c", json!(["part"]), json!([])).await;
+            let child = json!({"type": "start_child_workflow", "workflow_type": "part", "payload_codec": "avro", "arguments": envelope(Payload::Array(vec![]))});
+            lab.completes(&first, selections::selection_pair(1, "mixed", [(child, "child", "child"), (wait.clone(), "go", "signal")])).await;
+            lab.update("set").await;
+        }
+    }
+    for _ in usize::from(ends == Ends::ScopeAtRace && before > 0)..before {
+        lab.signal("go").await;
+    }
+    let task = lab.claim("w").await;
+    for _ in 0..during {
+        lab.signal("go").await;
+    }
+    if scoped {
+        let history = lab.history().await;
+        let requested = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").expect("the scope is cancelled");
+        at["request_id"] = requested["payload"]["request_id"].clone();
+    }
+    match ends {
+        Ends::Run | Ends::RunAtRace => {
+            let (status, answer) = lab.call(&task, "deliver-cancellation", at).await;
+            assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{answer}");
+        }
+        Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope | Ends::RunInScopeAndShield => {
+            for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
+                let (status, answer) = lab.call(&task, route, at.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{route}: {answer}");
+            }
+        }
+        Ends::Race => {
+            let child = lab.claim("c").await;
+            lab.completes(&child, json!([completes_run()])).await;
+        }
+    }
+    wait.as_object_mut().unwrap().remove("cancellation_scope_id");
+    if ends == Ends::RunInScope {
+        let (status, body) = lab.call(&task, "cancellation-scopes/open", json!({"sequence": 3, "parent_scope_id": "root", "shield_parent": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        wait["cancellation_scope_id"] = body["scope_id"].clone();
+    }
+    for _ in 0..after {
+        lab.signal("go").await;
+    }
+    let mut commands: Vec<_> = applied_updates(&task).iter().map(answered).collect();
+    commands.push(wait.clone());
+    lab.completes(&task, json!(commands)).await;
+    let all = before + during + after;
+    let mut got = Vec::new();
+    while got.len() < all {
+        let task = lab.poll("w", "workflow").await;
+        let history = lab.history().await;
+        let of = |kind: &str| history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).map(|event| event["payload"].clone()).collect::<Vec<_>>();
+        let (received, applied) = (of("SignalReceived"), of("SignalApplied"));
+        let place = |signal: &Value| received.iter().position(|receipt| receipt["signal_id"] == signal["signal_id"]);
+        let open = of("SignalWaitOpened").pop().unwrap()["signal_wait_id"].clone();
+        got.push(applied.iter().find(|signal| signal["signal_wait_id"] == open).and_then(place));
+        if !task.is_object() {
+            break;
+        }
+        if declared {
+            // The workflow has the others without an open wait. The member that
+            // lost its race can still take one.
+            got.extend(applied.iter().filter(|signal| signal["signal_wait_id"] != open).map(place));
+            break;
+        }
+        if got.len() < all {
+            lab.completes(&task, json!([wait])).await;
+        }
+    }
+    lab.close().await;
+    got
+}
+
+// A signal reserves the wait that is open when it arrives. If something else
+// ends that wait, the signal goes to the next one, before any later signal.
+#[tokio::test]
+async fn a_signal_goes_to_the_next_wait_when_its_own_ends_without_it() {
+    for ends in [Ends::Run, Ends::RunInScope, Ends::RunInScopeAndShield, Ends::RunAtRace, Ends::Scope, Ends::ScopeAtRace, Ends::Race] {
+        for declared in [false, true] {
+            if ends == Ends::Race && !declared {
+                // The update that brings the task needs a contract, and then every signal is declared.
+                continue;
+            }
+            for (before, during, after) in [(0, 1, 0), (0, 0, 1), (0, 1, 1), (0, 2, 1), (1, 0, 0), (1, 1, 1), (2, 0, 1)] {
+                if ends == Ends::Race && before > 0 {
+                    // Then the signal wins.
+                    continue;
+                }
+                let expected: Vec<_> = (0..before + during + after).map(Some).collect();
+                assert_eq!(signals_after(ends, declared, before, during, after).await, expected,
+                    "{ends:?}, declared: {declared}, {before} before, {during} during, {after} after");
+            }
+        }
+    }
+}
+
+const STREAM: &str = "__durable_workflow_message_stream";
+
+impl Lab {
+    /// Appends messages to the run's stream, in this order.
+    async fn append(&self, messages: std::ops::Range<usize>) {
+        for number in messages {
+            let (status, body) = request(&self.app, "POST", "/api/workflows/arrivals/message-streams/inbox/messages",
+                json!({"message_id": number.to_string(), "input": envelope(Payload::Array(vec![]))})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        }
+    }
+
+    /// The workflow reads the stream until every signal is applied. Returns the
+    /// signals' places among the received ones, in the order of application.
+    async fn reads_all(&self) -> Vec<Option<usize>> {
+        let of = |history: &Value, kind: &str| -> Vec<Value> {
+            history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).map(|event| event["payload"].clone()).collect()
+        };
+        loop {
+            let task = self.poll("w", "workflow").await;
+            let (_, run) = request(&self.app, "GET", "/api/workflows/arrivals", Value::Null).await;
+            let history = run_history(&self.app, &run["workflow_id"], &run["run_id"]).await;
+            let (received, applied) = (of(&history, "SignalReceived"), of(&history, "SignalApplied"));
+            if applied.len() == received.len() || !task.is_object() {
+                return applied.iter().map(|signal| received.iter().position(|receipt| receipt["signal_id"] == signal["signal_id"])).collect();
+            }
+            let waits = of(&history, "SignalWaitOpened").iter()
+                .any(|wait| applied.iter().all(|signal| signal["signal_wait_id"] != wait["signal_wait_id"]) && wait["cancellation_scope_id"].is_null() && wait["sequence"] != 1);
+            let mut commands: Vec<_> = applied_updates(&task).iter().map(answered).collect();
+            if !waits {
+                commands.push(json!({"type": "open_signal_wait", "signal_name": STREAM}));
+            }
+            if commands.is_empty() { self.waits(&task).await; } else { self.completes(&task, json!(commands)).await; }
+        }
+    }
+}
+
+// The Server applies the messages of a stream in the order of their position.
+// Message 1 is unread when a cancellation ends the wait that would have taken
+// it, and message 2 follows. `behind`: an update that the worker has no handler
+// for keeps message 1 from a task that would have applied it.
+#[tokio::test]
+async fn messages_of_a_stream_are_applied_in_their_order() {
+    for (scoped, kind, behind) in [(false, "signal", false), (true, "signal", false), (false, "condition", false), (true, "condition", false), (true, "condition", true)] {
+        let (lab, first) = Lab::first(json!(["set"])).await;
+        worker(&lab.app, "plain", json!([])).await;
+        let mut wait = if kind == "signal" { json!({"type": "open_signal_wait", "signal_name": STREAM}) } else { condition(None)[0].clone() };
+        let mut at = json!({"sequence": 1, "call_kind": kind});
+        let mut commands = Vec::new();
+        if scoped {
+            let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            wait["cancellation_scope_id"] = body["scope_id"].clone();
+            at["scope_id"] = body["scope_id"].clone();
+            at["sequence"] = json!(2);
+            commands.push(json!({"type": "request_scope_cancellation", "scope_id": body["scope_id"], "reason": "enough"}));
+        }
+        commands.insert(0, wait);
+        if behind {
+            lab.update("set").await;
+            lab.append(1..2).await;
+        }
+        lab.completes(&first, json!(commands)).await;
+        if scoped {
+            let history = lab.history().await;
+            let requested = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").unwrap();
+            at["request_id"] = requested["payload"]["request_id"].clone();
+        } else {
+            let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            at["request_id"] = body["cancellation_request"]["request_id"].clone();
+        }
+        if !behind {
+            lab.append(1..2).await;
+        }
+        let task = lab.claim(if behind { "plain" } else { "w" }).await;
+        lab.append(2..3).await;
+        for route in if scoped { ["cancellation-scopes/prepare", "cancellation-scopes/deliver"].as_slice() } else { ["deliver-cancellation"].as_slice() } {
+            let (status, answer) = lab.call(&task, route, at.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {answer}");
+        }
+        lab.completes(&task, json!([{"type": "open_signal_wait", "signal_name": STREAM}])).await;
+        assert_eq!(lab.reads_all().await, [Some(0), Some(1)], "scoped: {scoped}, {kind}, behind: {behind}: {}", lab.history().await);
+        lab.close().await;
+    }
+}
+
+// A run that continues as new takes its unread messages along, before one that
+// arrives later.
+#[tokio::test]
+async fn unread_messages_keep_their_order_when_the_run_continues_as_new() {
+    let lab = Lab::with(json!([]), json!([{"type": "open_signal_wait", "signal_name": STREAM}])).await;
+    lab.append(1..3).await;
+    let task = lab.claim("w").await;
+    lab.append(3..4).await;
+    let (status, body) = lab.call(&task, "complete", json!({"commands": [{"type": "continue_as_new", "arguments": envelope(Payload::Array(vec![]))}],
+        "message_stream_cursors": [{"stream_name": "inbox", "through_position": 1}]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    lab.append(4..5).await;
+    // The stream's position, then messages 2, 3 and 4.
+    assert_eq!(lab.reads_all().await, [Some(0), Some(1), Some(2), Some(3)]);
+    let (_, run) = request(&lab.app, "GET", "/api/workflows/arrivals", Value::Null).await;
+    let history = run_history(&lab.app, &run["workflow_id"], &run["run_id"]).await;
+    let rows: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalReceived").map(|event| event["payload"].to_string()).collect();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    lab.close().await;
+}
+
+// A handler still gets its signal from the request of a cancellation on, before
+// the delivery and during the cleanup, and a query sees it. How the workflow
+// waits makes no difference. If it waits for that very signal, the handler gets
+// it behind the delivery.
+#[tokio::test]
+async fn a_cancelled_run_still_gives_its_handlers_their_signals() {
+    let commands = |wait: &str| match wait {
+        "condition" => condition(None),
+        "timer" => json!([{"type": "start_timer", "delay_seconds": 600}]),
+        _ => json!([{"type": "open_signal_wait", "signal_name": "go"}]),
+    };
+    for runtime in ["php", "python", "typescript"] {
+        for wait in ["condition", "timer", "signal"] {
+            let database = TestDatabase::new().await;
+            let opened = database.open().await.unwrap();
+            let app = router(opened.clone());
+            let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "w", "task_queue": "test", "runtime": runtime,
+                "supported_workflow_types": ["echo"], "supported_activity_types": ["act"], "capabilities": ["cooperative_cancellation", "query_tasks"],
+                "workflow_command_contracts": {"echo": {"signals": ["go"], "signal_contracts": [{"name": "go", "parameters": []}],
+                    "queries": ["state"], "query_contracts": [{"name": "state", "parameters": []}]}}}), PROTOCOL).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let run = start(&app, "arrivals").await;
+            let lab = Lab { database, runtime: opened, app, run };
+            let first = lab.claim("w").await;
+            lab.completes(&first, commands(wait)).await;
+            let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let applied = |history: &Value| history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalApplied").count();
+
+            lab.signal("go").await;
+            let task = lab.claim("w").await;
+            assert_eq!(applied(&task["history_events"]), usize::from(wait != "signal"), "{runtime}, {wait}: {task}");
+            let (status, answer) = lab.call(&task, "deliver-cancellation",
+                json!({"request_id": body["cancellation_request"]["request_id"], "sequence": 1, "call_kind": wait})).await;
+            assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{answer}");
+            lab.completes(&task, activity()).await;
+            if wait == "signal" {
+                let task = lab.claim("w").await;
+                assert_eq!(applied(&task["history_events"]), 1, "{runtime}: {task}");
+                assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+            }
+            lab.signal("go").await;
+            let task = lab.claim("w").await;
+            assert_eq!(applied(&task["history_events"]), 2, "{runtime}, {wait}, during the cleanup: {task}");
+            assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+
+            let app = lab.app.clone();
+            let asked = tokio::spawn(async move {
+                request(&app, "POST", "/api/workflows/arrivals/query/state", json!({"input": envelope(Payload::Array(vec![]))})).await
+            });
+            let mut query = Value::Null;
+            for _ in 0..200 {
+                query = lab.poll("w", "query").await;
+                if query.is_object() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(applied(&query["history_events"]), 2, "{runtime}, {wait}: {query}");
+            asked.abort();
+            lab.close().await;
+        }
+    }
+}
+
+// Until 3.78.0: 3.76.0 applied a signal at the end of a task, also behind a
+// cancellation that had been requested meanwhile. Such a run goes on after the
+// upgrade, wherever its worker delivers the cancellation: at that wait or at
+// the next call. The cleanup's next wait gets the next signal.
+#[tokio::test]
+async fn a_signal_that_3_76_0_applied_behind_the_request_leaves_no_run_behind() {
+    for delivered_at in [1, 2] {
+        let wait = json!([{"type": "open_signal_wait", "signal_name": "go"}]);
+        let lab = Lab::with(json!([]), wait.clone()).await;
+        lab.signal("go").await;
+        let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let received = lab.history().await.as_array().unwrap().iter().find(|event| event["event_type"] == "SignalReceived").unwrap()["payload"].clone();
+        concurrent_waits::append_event(&lab.database, &lab.run, "SignalApplied", json!({"signal_id": received["signal_id"], "signal_name": "go",
+            "signal_wait_id": received["signal_wait_id"], "workflow_command_id": received["workflow_command_id"], "sequence": 1})).await;
+        lab.database.execute("UPDATE workflow_signal_records SET status='applied',workflow_sequence=1,applied_at=received_at,closed_at=received_at").await;
+
+        let task = lab.claim("w").await;
+        let (status, answer) = lab.call(&task, "deliver-cancellation", json!({"request_id": body["cancellation_request"]["request_id"],
+            "sequence": delivered_at, "call_kind": if delivered_at == 1 { "signal" } else { "timer" }})).await;
+        assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{delivered_at}: {answer}");
+        lab.completes(&task, wait).await;
+        lab.signal("go").await;
+        let task = lab.claim("w").await;
+        let history = task["history_events"].as_array().unwrap();
+        let last = |kind: &str| history.iter().rfind(|event| event["event_type"] == kind).unwrap()["payload"].clone();
+        assert_eq!(last("SignalApplied")["signal_wait_id"], last("SignalWaitOpened")["signal_wait_id"], "{delivered_at}: {history:?}");
+        assert_eq!(last("SignalApplied")["signal_id"], last("SignalReceived")["signal_id"], "{delivered_at}: {history:?}");
+        assert_eq!(lab.completes(&task, json!([completes_run()])).await["run_status"], "cancelled");
+        lab.close().await;
+    }
+}
+
+// A shield can stand around a wait without a trace in history. The worker that
+// gets the request then says that the workflow waits on, and from there on the
+// wait takes its signals. A worker that had its task before the request proves
+// nothing by finishing it.
+#[tokio::test]
+async fn a_shielded_wait_goes_on_taking_signals_after_the_request() {
+    for (before, unaware) in [(0, false), (1, false), (0, true), (1, true)] {
+        let lab = Lab::with(json!(["set"]), json!([{"type": "open_signal_wait", "signal_name": "go"}])).await;
+        let applied = |history: &Value| history.as_array().unwrap().iter().filter(|event| event["event_type"] == "SignalApplied").count();
+        let earlier = if unaware {
+            lab.update("set").await;
+            Some(lab.claim("w").await)
+        } else {
+            None
+        };
+        let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        for _ in 0..before {
+            lab.signal("go").await;
+        }
+        if let Some(task) = earlier {
+            lab.completes(&task, json!(applied_updates(&task).iter().map(answered).collect::<Vec<_>>())).await;
+        }
+        let task = lab.claim("w").await;
+        assert_eq!(applied(&task["history_events"]), 0, "{before}, {unaware}: {task}");
+        assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+        for _ in before..1 {
+            lab.signal("go").await;
+        }
+        let task = lab.claim("w").await;
+        let history = task["history_events"].as_array().unwrap();
+        let of = |kind: &str| history.iter().find(|event| event["event_type"] == kind).map(|event| event["payload"]["signal_wait_id"].clone());
+        assert_eq!(of("SignalApplied"), of("SignalWaitOpened"), "{before}, {unaware}: {history:?}");
+        lab.close().await;
+    }
+}
+
+// The run is cancelled while one branch waits in a scope and another in a
+// shield. The scope's branch gets the cancellation. The Server can't tell
+// whether the other one waits for it, too, so its wait gets the signal.
+#[tokio::test]
+async fn a_shielded_wait_beside_a_cancelled_scope_gets_its_signal() {
+    let (lab, first) = Lab::first(json!([])).await;
+    let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scope = body["scope_id"].clone();
+    lab.completes(&first, json!([{"type": "start_timer", "delay_seconds": 600, "cancellation_scope_id": scope},
+        {"type": "open_signal_wait", "signal_name": "go"}])).await;
+    let (status, body) = request(&lab.app, "POST", "/api/workflows/arrivals/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let task = lab.claim("w").await;
+    let history = lab.history().await;
+    let requested = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").unwrap();
+    for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
+        let (status, answer) = lab.call(&task, route, json!({"scope_id": scope, "request_id": requested["payload"]["request_id"], "sequence": 2, "call_kind": "timer"})).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {answer}");
+    }
+    assert_eq!(lab.waits(&task).await.0, StatusCode::OK);
+    lab.signal("go").await;
+    let task = lab.claim("w").await;
+    let history = task["history_events"].as_array().unwrap();
+    let of = |kind: &str| history.iter().find(|event| event["event_type"] == kind).map(|event| event["payload"]["signal_wait_id"].clone());
+    assert_eq!(of("SignalApplied"), of("SignalWaitOpened"), "{history:?}");
     lab.close().await;
 }

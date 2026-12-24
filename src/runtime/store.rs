@@ -2586,7 +2586,8 @@ where
     /// `pendingSignalWaitIdForOpenSignalWait`: a new signal wait takes the
     /// identity of the earliest pending signal of its name whose identity no
     /// wait of that name was opened under yet, so the wait resolves with it;
-    /// otherwise it gets a fresh identity. "Opened" reads the same history
+    /// otherwise it gets a fresh identity, also when an earlier signal needs
+    /// a new wait because its own ended. "Opened" reads the same history
     /// view as every other wait decision.
     async fn pending_signal_wait_id(
         tx: &mut Transaction<'_, DB>,
@@ -2600,8 +2601,14 @@ where
         }
         let waits = Self::waits(tx, run_id).await?;
         for row in pending {
-            if let Some(id) = DB::optional_string(&row, "signal_wait_id")?.filter(|id| !id.is_empty() && !waits.taken(name, id)) {
+            let Some(id) = DB::optional_string(&row, "signal_wait_id")?.filter(|id| !id.is_empty()) else { continue };
+            if !waits.taken(name, &id) {
                 return Ok(Some(id));
+            }
+            // Its wait ended without it or lost its race, so this signal
+            // takes the new wait.
+            if waits.reserved_wait(name, &id).is_none_or(|wait| wait.lost) {
+                return Ok(None);
             }
         }
         Ok(None)

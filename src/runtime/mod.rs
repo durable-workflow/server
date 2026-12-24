@@ -69,6 +69,7 @@ mod child_retries;
 mod child_cancellation;
 mod child_supervision;
 mod children;
+mod claims;
 mod cluster_info;
 mod command_context;
 mod command_intent;

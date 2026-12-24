@@ -210,6 +210,25 @@ fn update_number(event: &Value) -> i64 {
     }
 }
 
+/// The openings of the signal waits that a requested cancellation reaches, if
+/// it isn't delivered yet and came after `seen`, where the history of the last
+/// finished turn ended. A wait that a signal ended before the request is none.
+fn leaving(history: &[Value], seen: i64) -> Vec<&Value> {
+    let at = |event: &Value| event["sequence"].as_i64().unwrap_or(0);
+    let find = |kind: &'static str, field: &'static str, value: &Value| history.iter()
+        .find(|event| event["event_type"] == kind && (value.is_null() || event["payload"][field] == *value));
+    history.iter().filter(|event| event["event_type"] == "SignalWaitOpened").map(|event| &event["payload"]).filter(|wait| {
+        let scope = &wait["cancellation_scope_id"];
+        let [requested, delivered] = if scope.is_null() || scope == "root" {
+            ["CooperativeCancellationRequested", "CooperativeCancellationDelivered"].map(|kind| find(kind, "", &Value::Null))
+        } else {
+            ["CancellationScopeRequested", "CancellationScopeDelivered"].map(|kind| find(kind, "scope_id", scope))
+        };
+        let taken = find("SignalApplied", "signal_wait_id", &wait["signal_wait_id"]);
+        requested.is_some_and(|requested| at(requested) > seen && delivered.is_none() && taken.is_none_or(|taken| at(taken) > at(requested)))
+    }).collect()
+}
+
 /// How the worker may treat a leased activity of one type.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ActivityRules {
@@ -962,7 +981,8 @@ impl World {
     async fn register(&mut self, index: u8) -> Check {
         let (_, contract) = &self.scenario.declarations[index as usize];
         let mut body = registration(WORKER_ID, QUEUE, self.scenario.workflow_type, self.scenario.activity_types);
-        body["workflow_command_contracts"] = json!({ self.scenario.workflow_type: contract });
+        // Without a contract, every signal is accepted and only a wait takes it.
+        body["workflow_command_contracts"] = if contract.is_null() { json!({}) } else { json!({ self.scenario.workflow_type: contract }) };
         let (status, answer) = self.server.call("POST", "/api/worker/register", body).await;
         if status != StatusCode::CREATED {
             return Err(fail("worker-registers", format!("register -> {status}: {}", short(&answer, 400))));
@@ -1312,9 +1332,10 @@ impl World {
     }
 
     /// The history that a task is handed out with applies every message that
-    /// arrived before, in the order in which they arrived (Server #2166). Three
-    /// stay for a later task: a signal nothing takes, an update that this worker
-    /// has no handler for, and what came after a time limit that waits.
+    /// arrived before, in the order in which they arrived (Server #2166). Four
+    /// stay for a later task: a signal nothing takes, a signal for a wait that a
+    /// requested cancellation is about to end, an update that this worker has no
+    /// handler for, and what came after a time limit that waits.
     fn check_arrivals(&self, history: &[Value]) -> Check {
         if skipped("arrivals") {
             return Ok(());
@@ -1329,6 +1350,15 @@ impl World {
             .filter_map(|event| at(&event["payload"]["fire_at"])).collect();
         let declares = |member: &str, name: &Value| self.declaration.is_some_and(|index|
             self.scenario.declarations[index as usize].1[member].as_array().is_some_and(|names| names.contains(name)));
+        // The first worker that knows of a cancellation gets it at a wait
+        // without a signal: a signal applied to that wait would be lost with it.
+        let leaving = leaving(history, self.seen_through);
+        for event in of("SignalApplied") {
+            let sequence = event["sequence"].as_i64().unwrap_or(0);
+            if sequence > self.seen_through && leaving.iter().any(|wait| wait["signal_wait_id"] == event["payload"]["signal_wait_id"]) {
+                return Err(fail("signal-kept", format!("a signal went to a wait that a cancellation is about to end: {}", short(event, 300))));
+            }
+        }
         let mut arrived = Vec::new();
         for event in history.iter().filter(|event| matches!(event["event_type"].as_str(), Some("SignalReceived" | "UpdateAccepted"))) {
             let id = message(event);
@@ -1340,7 +1370,8 @@ impl World {
             if at(&event["recorded_at"]).is_some_and(|time| limits.iter().any(|limit| *limit <= time)) {
                 break;
             }
-            if signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {
+            let held = signal && leaving.iter().any(|wait| wait["signal_name"] == event["payload"]["signal_name"]);
+            if held || signal && !declares("signals", &event["payload"]["signal_name"]) || !signal && (self.updates_held || answered.contains(&id)) {
                 continue;
             }
             if !signal && !declares("updates", &event["payload"]["update_name"]) {
@@ -1367,6 +1398,14 @@ impl World {
                 if !seen.insert(event["payload"][id].to_string()) {
                     return Err(fail("message-once", format!("a second {kind}: {}", short(event, 300))));
                 }
+            }
+        }
+        // Signals of one name are applied in the order in which they arrived.
+        let mut last = std::collections::BTreeMap::new();
+        for event in of("SignalApplied") {
+            let received = of("SignalReceived").position(|receipt| receipt["payload"]["signal_id"] == event["payload"]["signal_id"]);
+            if last.insert(event["payload"]["signal_name"].to_string(), received).is_some_and(|before| before > received) {
+                return Err(fail("signal-order", format!("a signal was applied after a later one: {}", short(event, 300))));
             }
         }
         for answer in of("UpdateCompleted").filter(|event| event["payload"]["result"].is_object()) {
@@ -1771,7 +1810,12 @@ impl World {
                 ));
             }
         }
-        let allowed = task["retry_policy"]["max_attempts"].as_i64().unwrap_or(1);
+        // Without a limit the policy says `max_attempts: null`
+        // (src/runtime/activity_attempts.rs).
+        let allowed = match task["retry_policy"].get("max_attempts") {
+            Some(Value::Null) => i64::MAX,
+            limit => limit.and_then(Value::as_i64).unwrap_or(1),
+        };
         if self.checking && task["attempt_number"].as_i64().is_none_or(|attempt| attempt > allowed) {
             return Err(fail(
                 "attempts-within-policy",

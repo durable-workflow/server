@@ -6,8 +6,9 @@
 //! history, so one task sees a signal, an update and a step's result together,
 //! whatever woke the run. The worker answers each update in its completion.
 //!
-//! Three things stay where they are, and the next task applies them:
+//! Four things stay where they are, and a later task applies them:
 //! - a signal that nothing in the run takes yet;
+//! - a signal for a wait that a requested cancellation is about to end;
 //! - what arrived after a time limit, while an earlier message can still end
 //!   that wait in time (Server #2109);
 //! - an update that this worker has no handler for, and what arrived after it.
@@ -51,10 +52,11 @@ struct Takes {
 
 impl Takes {
     fn signal(&self, message: &Message, wait_id: Option<&str>) -> bool {
-        self.waits.signal_wait(&message.name, wait_id).is_some()
-            || self.waits.any_open_condition()
-            || self.waits.cancelled_after(&message.id)
-            || self.declared.contains(&message.name)
+        !self.waits.signal_held(&message.name)
+            && (self.waits.signal_wait(&message.name, wait_id).is_some()
+                || self.waits.any_open_condition()
+                || self.waits.cancelled_after(&message.id)
+                || self.declared.contains(&message.name))
     }
 }
 
