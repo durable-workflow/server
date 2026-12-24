@@ -6,6 +6,12 @@ The run is blocked, and its `task_attention` says why. The Server tries it again
 by itself. What to do and what each field means is in the
 [Server reference](server-reference.md#a-run-that-no-worker-can-replay).
 
+## A task that the Server can't hand out
+
+The Server sets the task aside, goes on with the other runs, and tries it again by
+itself. The run's `task_attention` says why. More is in the
+[Server reference](server-reference.md#a-task-that-the-server-cant-hand-out).
+
 ## A task that keeps losing its worker
 
 If a worker takes a workflow task and dies, the task goes to another worker when

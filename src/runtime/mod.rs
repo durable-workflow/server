@@ -69,6 +69,7 @@ mod child_retries;
 mod child_cancellation;
 mod child_supervision;
 mod children;
+mod claim_faults;
 mod claims;
 mod cluster_info;
 mod command_context;
@@ -378,6 +379,10 @@ pub enum RuntimeError {
     /// turn (Server #1355). Answered like any unavailable storage.
     #[error("transition queue deadline exceeded")]
     TransitionQueueTimeout,
+    /// The Server can't hand out this task, for a reason of the task's own
+    /// (Server #2210). The poll sets it aside and goes on.
+    #[error("{}", .0.cause)]
+    TaskFault(Box<claim_faults::Fault>),
 }
 
 fn diagnostic_database_code(code: &str) -> Option<&str> {
@@ -396,6 +401,7 @@ impl RuntimeError {
     /// recorded as an operation's own failure.
     pub(crate) fn is_storage_unavailable(&self) -> bool {
         matches!(self, Self::Database(_) | Self::TransitionQueueTimeout)
+            || matches!(self, Self::TaskFault(fault) if fault.cause.is_storage_unavailable())
     }
 
     fn storage_diagnostic(&self) -> Option<Value> {
@@ -416,6 +422,7 @@ impl RuntimeError {
             Self::Json(_) => "json",
             Self::Migration(_) => "migration",
             Self::TransitionQueueTimeout => "transition_queue_timeout",
+            Self::TaskFault(fault) => return fault.cause.storage_diagnostic(),
             Self::Refused { .. } | Self::Protocol { .. } | Self::ProtectedSignalValidation(_) => return None,
         };
         let (code, number) = match self {
@@ -456,6 +463,7 @@ impl RuntimeError {
             | Self::Json(_)
             | Self::Migration(_)
             | Self::TransitionQueueTimeout => "storage_unavailable".to_owned(),
+            Self::TaskFault(fault) => fault.cause.safe_reason(),
         }
     }
 

@@ -22,7 +22,7 @@ export interface TaskAttention {
   reason?: string;
   workflow_task_id?: string;
   consecutive?: number | null;
-  // workflow_replay_blocked
+  // workflow_replay_blocked, task_hand_out_failed
   message?: string | null;
   blocked_since?: string | null;
   next_try_at?: string | null;

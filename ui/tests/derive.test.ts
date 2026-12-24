@@ -44,6 +44,14 @@ describe('runDiagnostics', () => {
     );
   });
 
+  it('says why a task cannot be handed out, and when the next try is', () => {
+    const attention = { reason: 'task_hand_out_failed', message: "The Server can't hand out the workflow task.", next_try_at: '2026-12-11T10:09:00Z', next_step: 'Terminate the run.' };
+    const shown = runDiagnostics({ describe: { task_attention: attention } as unknown as WorkflowDescribe, observation: null, debug: null, activities: [] });
+    expect(shown.map((item) => [item.id, item.detail])).toEqual([
+      ['hand-out-failed', `The Server can't hand out the workflow task. Next try: ${formatTimestamp('2026-12-11T10:09:00Z')}. Terminate the run.`],
+    ]);
+  });
+
   it('says until when a cancelled run may clean up', () => {
     const request = { requested_at: '2026-12-11T10:00:00Z', cleanup_deadline_at: '2026-12-11T10:10:00Z', delivered_at: null as string | null };
     const shown = () => runDiagnostics({

@@ -1257,22 +1257,43 @@ where
             // The time is over already, as it can be for a parent's request.
             // The run's deadline closes it.
             Err(RuntimeError::Refused { reason: "cancellation_scope_authority_expired", .. }) => {}
-            Err(RuntimeError::Refused { reason: super::cancellation_scopes::TOO_LONG, .. }) => {
+            Err(RuntimeError::Refused { reason: super::claim_faults::TOO_LONG, .. }) => {
                 let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
-                if !Box::pin(Self::time_out_without_cleanup(tx, &run, NO_ROOM)).await? {
-                    Box::pin(Self::finish_root_cancellation(tx, &run, None, Some(NO_ROOM), None)).await?;
-                }
-                tx.summary_changed(run_id);
-                return Ok(());
+                return Self::finish_without_cleanup(tx, &run, NO_ROOM).await;
             }
             requested => requested?,
         }
+        // A task that couldn't be handed out gets one more try now. If that fails
+        // too, no cleanup can run, and the poll closes the run.
+        Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE workflow_run_id=$2 AND task_type='workflow' AND status='ready' AND last_claim_error IS NOT NULL")
+            .bind(DB::bind_time(now())).bind(run_id).execute(&mut **tx).await?;
         // An update's task doesn't deliver the request (Server #2063).
         if !Self::turn_open(tx, run_id).await? {
             Self::create_task(tx, run_id, queue, "workflow", json!({"resume_source_kind":"cancellation_request",
                 "resume_source_id":request_id,"workflow_command_id":request_id})).await?;
         }
         tx.summary_changed(run_id);
+        Ok(())
+    }
+
+    /// A cancelled run whose cleanup can't be handed out closes at once.
+    pub(super) async fn close_without_hand_out(&self, run_id: &str, why: &str) -> Result<()> {
+        let mut tx = self.begin().await?;
+        let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1 AND status IN ('pending','running','waiting') AND cancellation_request_command_id IS NOT NULL")
+            .bind(run_id).fetch_optional(&mut *tx).await?;
+        let Some(run) = run else { return Ok(()) };
+        Self::finish_without_cleanup(&mut tx, &run, &format!("The cleanup couldn't run: the Server can't hand out the workflow task. {why}")).await?;
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    /// Closes a cancelled run whose cleanup can't run, with the reason.
+    pub(super) async fn finish_without_cleanup(tx: &mut Transaction<'_, DB>, run: &DB::Row, reason: &str) -> Result<()> {
+        if !Box::pin(Self::time_out_without_cleanup(tx, run, reason)).await? {
+            Box::pin(Self::finish_root_cancellation(tx, run, None, Some(reason), None)).await?;
+        }
+        tx.summary_changed(&DB::string(run, "id")?);
         Ok(())
     }
 

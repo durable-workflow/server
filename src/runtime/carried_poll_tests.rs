@@ -274,13 +274,17 @@ store_methods! {
         Self::query("UPDATE workflow_tasks SET payload=$1 WHERE workflow_run_id=$2 AND task_type='activity'")
             .bind(DB::document(&json!({}))).bind(earlier["run_id"].as_str().unwrap()).execute(&store.pool).await.unwrap();
         let task = store.carrier_task("corrupt-candidate-parent").await;
-        let error = store.carrier_complete(&task, Some(activity_poll())).await.unwrap_err();
-        assert!(matches!(error, super::RuntimeError::Refused { reason: "invalid_request", .. }), "{error:?}");
-        let row = Self::query("SELECT status FROM workflow_tasks WHERE id=$1").bind(task["task_id"].as_str().unwrap())
-            .fetch_one(&store.pool).await.unwrap();
-        assert_eq!(DB::string(&row, "status").unwrap(), "leased", "stored corruption must not look like an empty eager poll");
-        assert_eq!(Self::scalar("SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1")
-            .bind(task["run_id"].as_str().unwrap()).fetch_one(&store.pool).await.unwrap(), 0);
+        // The other run's broken task doesn't undo this completion, and it
+        // doesn't look like an empty poll: the worker polls again, and that
+        // poll sets the broken task aside (Server #2210).
+        let completed = store.carrier_complete(&task, Some(activity_poll())).await.unwrap();
+        assert!(completed.get("activity_poll").is_none(), "{completed}");
+        let next = store.poll(json!({"worker_id":"owner","task_queue":"carried","timeout_seconds":0}), "activity", "1.20").await.unwrap();
+        assert_eq!(next["task"]["run_id"], task["run_id"], "{next}");
+        let row = Self::query("SELECT status,last_claim_error FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity'")
+            .bind(earlier["run_id"].as_str().unwrap()).fetch_one(&store.pool).await.unwrap();
+        assert_eq!(DB::string(&row, "status").unwrap(), "ready");
+        assert!(DB::optional_string(&row, "last_claim_error").unwrap().is_some());
     }
 
     pub(super) async fn qualify_carried_workflow_polls(&self) {

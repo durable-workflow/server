@@ -3315,6 +3315,22 @@ where
         Ok(ordered)
     }
 
+    /// Sets a task aside that can't be handed out. Returns whether the poll
+    /// goes on to the next one.
+    pub(super) async fn go_on_without(
+        &self, fault: super::claim_faults::Fault, tries: &mut usize, until: tokio::time::Instant,
+    ) -> Result<bool> {
+        fault.task.log("task_hand_out_failed", &fault.cause);
+        if self.set_aside(&fault, until).await?
+            && let Err(error) = self.close_without_hand_out(&fault.task.run_id, &fault.why).await
+        {
+            // The deadline of its cleanup closes the run.
+            fault.task.log("cancelled_run_not_closed", &error);
+        }
+        *tries += 1;
+        Ok(*tries < super::claim_faults::TRIES)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn claim(
         &self,
@@ -3330,8 +3346,17 @@ where
         // A held poll's claim is a budgeted background transition (Server
         // #1355): it never holds the connection held polls leave free.
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence, grants).await;
+        let mut claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence, grants).await;
         connection.finish().await;
+        let mut tries = 0;
+        while let Err(super::RuntimeError::TaskFault(fault)) = claimed {
+            if !self.go_on_without(*fault, &mut tries, until).await? {
+                return Ok(None);
+            }
+            let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
+            claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence, grants).await;
+            connection.finish().await;
+        }
         claimed
     }
 
@@ -3362,7 +3387,7 @@ where
         tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, grants.trace_registration);
         tx.strict = grants.strict;
         let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, poll_request, registration).await?;
-        tx.commit().await?;
+        tx.commit_hand_out().await?;
         Ok(claimed)
     }
 
@@ -3383,8 +3408,17 @@ where
     ) -> Result<FirstProbe> {
         // A budgeted background transition, as `claim` is (Server #1355).
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, grants).await;
+        let mut probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, grants).await;
         connection.finish().await;
+        let mut tries = 0;
+        while let Err(super::RuntimeError::TaskFault(fault)) | Ok(FirstProbe::Claimed(Err(super::RuntimeError::TaskFault(fault)))) = probed {
+            if !self.go_on_without(*fault, &mut tries, until).await? {
+                return Ok(FirstProbe::Claimed(Ok(None)));
+            }
+            let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
+            probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, grants).await;
+            connection.finish().await;
+        }
         probed
     }
 
@@ -3428,7 +3462,7 @@ where
                 Err(error)
             }
         };
-        tx.commit().await?;
+        tx.commit_hand_out().await?;
         Ok(FirstProbe::Claimed(claimed))
     }
 
@@ -3742,8 +3776,32 @@ where
         Ok(Some(TaskEligibility { activity, activity_queue, cancellation, session, type_name }))
     }
 
+    /// The next task for this worker. A failure that is a task's own comes
+    /// back as [`RuntimeError::TaskFault`]: the caller rolls back, and the task
+    /// is set aside in a transaction of its own (Server #2210).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn claim_with_registration(
+        &self,
+        tx: &mut super::transaction::Transaction<'_, DB>,
+        body: &Value,
+        kind: &str,
+        protocol_version: &str,
+        page: Option<i64>,
+        poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
+        registration: Option<Arc<DB::Row>>,
+    ) -> Result<Option<Value>> {
+        let claimed = Box::pin(self.claim_next(tx, body, kind, protocol_version, page, poll_request, registration)).await;
+        let task = tx.handing_out.take_if(|_| claimed.is_err());
+        claimed.map_err(|error| match tx.claim_only {
+            // The task belongs to the caller's own run, and a failure is the
+            // answer to the caller.
+            Some(_) => error,
+            None => super::claim_faults::blame(task, error),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_next(
         &self,
         tx: &mut super::transaction::Transaction<'_, DB>,
         body: &Value,
@@ -3871,9 +3929,21 @@ where
                 .fetch_all(&mut **tx).await?;
             candidates = Self::fairness_batches(full, kind, &types)?;
         }
+        // What the hand-out reads of the worker is read before a task is chosen.
+        // Otherwise an unreadable registration would look like a fault of the task.
+        if !candidates.is_empty() {
+            DB::number(&worker, "id")?;
+            for field in ["capabilities", "capability_manifest"] {
+                DB::optional_document_row(&worker, field)?;
+            }
+            for field in ["updated_at", "last_heartbeat_at"] {
+                DB::optional_instant(&worker, field)?;
+            }
+        }
         let mut candidates = candidates.into_iter();
         let mut tried = std::collections::HashSet::new();
         loop {
+            tx.handing_out = None;
             let task = match candidates.next() {
                 Some(task) => task,
                 None if first_is_full && !full_read => {
@@ -3891,7 +3961,10 @@ where
                 }
                 None => break,
             };
-            tried.insert(DB::string(&task, "id")?);
+            let candidate = DB::string(&task, "id")?;
+            tx.handing_out = Some(super::claim_faults::HandOut {
+                task_id: candidate.clone(), run_id: DB::string(&task, "workflow_run_id")? });
+            tried.insert(candidate);
             // Unsupported stored timestamp shapes fail before leasing work.
             // Takeover preflight must validate all records, including rows
             // that are not eligible for this poll's queue/type/deadline.
@@ -4124,7 +4197,7 @@ where
             if kind == "workflow" && DB::string(&task, "status")? == "leased" {
                 Self::record_workflow_lease_loss(tx, &task_id, leased_at).await?;
             }
-            Self::query("UPDATE workflow_tasks SET ready_origin_at=CASE WHEN status='leased' AND task_type='workflow' THEN $1 ELSE ready_origin_at END,status='leased',lease_owner=$2,lease_expires_at=$3,attempt_count=$4,leased_at=$5,payload=$6,sticky_worker_id=$7,sticky_until=$8,sticky_replay_mode=$9,sticky_claimed_at=$10 WHERE id=$11")
+            Self::query("UPDATE workflow_tasks SET ready_origin_at=CASE WHEN status='leased' AND task_type='workflow' THEN $1 ELSE ready_origin_at END,status='leased',lease_owner=$2,lease_expires_at=$3,attempt_count=$4,leased_at=$5,payload=$6,sticky_worker_id=$7,sticky_until=$8,sticky_replay_mode=$9,sticky_claimed_at=$10,last_claim_failed_at=NULL,last_claim_error=NULL WHERE id=$11")
                 .bind(DB::optional_time(ready_origin)).bind(worker_id).bind(DB::bind_time(expires)).bind(count).bind(DB::bind_time(leased_at))
                 .bind(DB::document(&task_payload)).bind(sticky_worker.as_deref()).bind(DB::optional_time(sticky_until)).bind(sticky_mode)
                 .bind(DB::optional_time(sticky_mode.map(|_| leased_at))).bind(&task_id).execute(&mut **tx).await?;

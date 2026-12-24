@@ -135,6 +135,8 @@ pub(super) fn refresh_activity_clock(response: &mut Value) {
 // from inside a claim can describe corrupt stored data, so it is not soft.
 fn soft_refusal(error: &RuntimeError) -> bool {
     match error {
+        // The completion stands. The worker's next poll sets the task aside.
+        RuntimeError::TaskFault(_) => true,
         RuntimeError::Refused { status: StatusCode::CONFLICT,
             reason: "worker_not_registered" | "task_queue_mismatch" | "poll_cached_task_expired", .. } => true,
         RuntimeError::Protocol { status: StatusCode::CONFLICT, response } =>

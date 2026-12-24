@@ -134,6 +134,8 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) local_writes: super::local_activities::Writes,
     /// A scoped claim can acquire only its selected task.
     pub(super) claim_only: Option<ClaimTarget>,
+    /// The task a poll is handing out, so that a failure names it.
+    pub(super) handing_out: Option<super::claim_faults::HandOut>,
     /// Server #1181: the scoped claim is a v2 continuation's resumed task,
     /// completed in this transaction, so its claim presents no history.
     pub(super) claim_without_history: bool,
@@ -207,6 +209,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             summary_folds: None,
             local_writes: Default::default(),
             claim_only: None,
+            handing_out: None,
             claim_without_history: false,
             activity_delivery_admission: false,
             trace_grant: None,
@@ -448,6 +451,12 @@ where
         super::sql_counts::record(sql);
         (&mut **self).execute(sql).await?;
         Ok(())
+    }
+
+    /// [`commit`](Self::commit) for a poll: a failure names the task it hands out.
+    pub(super) async fn commit_hand_out(mut self) -> Result<()> {
+        let task = self.handing_out.take();
+        self.commit().await.map_err(|error| super::claim_faults::blame(task, error))
     }
 
     pub(super) async fn commit(mut self) -> Result<()> {

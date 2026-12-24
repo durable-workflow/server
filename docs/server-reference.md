@@ -1312,6 +1312,33 @@ workflows go on, and when one of them ends, the run gets another try at once. A
 cancelled run can go on until its cleanup time is over; after that a repair answers
 `409 cancellation_deadline_expired`.
 
+#### A task that the Server can't hand out
+
+If something that is stored for a run can't be read, or breaks a rule, the Server
+can't give the run's task to a worker. The other runs of the queue go on. The
+Server sets the task aside and tries it again by itself, after a second at first
+and at most five minutes apart. Workflow tasks and activity tasks behave the same.
+
+The run is in the list with `task_attention=true`, and its description says:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | `task_hand_out_failed` |
+| `message` | What is wrong, without the stored data |
+| `task_id`, `task_type` | The task, and whether it is a `workflow` or an `activity` task |
+| `last_failed_at`, `next_try_at` | The last try and the next one |
+| `next_step` | What helps, in one sentence |
+
+The Server's log has a line `task_hand_out_failed` with the task's ID and the kind of
+error for each try. `POST /api/workflows/{id}/repair` tries a workflow task now.
+
+**To get rid of such a run,** terminate or cancel it. A cancellation tries the
+workflow task once more, for the cleanup. If that fails too, the run closes at once,
+and its close says that the cleanup couldn't run.
+
+If the storage itself fails, for example because the connection is lost, no task is
+set aside. The poll answers `503 storage_unavailable`, and the worker asks again.
+
 #### Signal-with-start
 
 `POST /api/workflows/{id}/signal-with-start/{name}` starts the workflow or
