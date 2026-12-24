@@ -491,15 +491,30 @@ store_methods! {
     /// passed before cleanup began closes timed out, expired. Expiry is
     /// runtime authority: an absent worker never keeps the run open.
     pub(super) async fn enter_due_timeout_cleanups(&self) -> Result<()> {
+        const PASS: &str = "timeout_cleanups";
+        const BATCH: usize = 50;
         let stamp = iso(now());
-        if Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str()).fetch_optional(&self.pool).await?.is_none() {
+        let due = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str()).bind(self.failed_rows.limit(PASS, BATCH))
+            .fetch_all(&self.pool).await?
+            .iter().map(|run| DB::string(run, "id")).collect::<Result<Vec<_>>>()?;
+        let due = self.failed_rows.select(PASS, due, BATCH);
+        if due.is_empty() {
             return Ok(());
         }
+        if super::background_rows::one_by_one(self.enter_timeout_cleanups(&due).await)? {
+            for run in &due {
+                self.failed_rows.settle(PASS, run, self.enter_timeout_cleanups(std::slice::from_ref(run)).await)?;
+            }
+        }
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    /// Handles these runs, whose work deadline has passed, in one transaction.
+    async fn enter_timeout_cleanups(&self, due: &[String]) -> Result<()> {
         let mut tx = self.begin().await?;
-        let due = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str()).fetch_all(&mut *tx).await?;
-        for row in due {
-            let run_id = DB::string(&row, "id")?;
-            let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *tx).await?;
+        for run_id in due {
+            let Some(run) = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_optional(&mut *tx).await? else { continue };
             if !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting")
                 || DB::optional_string(&run, "cancellation_request_command_id")?.is_some()
             {
@@ -510,14 +525,12 @@ store_methods! {
                 continue;
             }
             let hard = earliest_hard_deadline(DB::optional_instant(&run, "execution_deadline_at")?, DB::optional_instant(&run, "run_deadline_at")?);
-            if hard.is_some_and(|(_, deadline)| at >= deadline) && Self::timeout_cleanup_allowance(&mut tx, &run_id).await?.is_some() {
+            if hard.is_some_and(|(_, deadline)| at >= deadline) && Self::timeout_cleanup_allowance(&mut tx, run_id).await?.is_some() {
                 let control = Self::timeout_cleanup_control_task(&mut tx, &run, "deadline_expired").await?;
                 Self::time_out_run(&mut tx, &run, &control, &Value::Null).await?;
             }
         }
-        tx.commit().await?;
-        self.wake.notify_waiters();
-        Ok(())
+        tx.commit().await
     }
 
     /// Describe's `timeout_cleanup`, registered as the

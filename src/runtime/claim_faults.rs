@@ -112,7 +112,7 @@ impl HandOut {
     /// that is stored.
     pub(super) fn log(&self, event: &str, error: &RuntimeError) {
         let line = json!({"event": event, "task_id": self.task_id, "run_id": self.run_id,
-            "error": error.storage_diagnostic().unwrap_or_else(|| json!(error.safe_reason()))});
+            "error": error.bounded()});
         eprintln!("{line}");
     }
 }

@@ -53,6 +53,7 @@ mod all_groups;
 mod avro_json_ingress;
 mod group_cancellation;
 mod backend;
+mod background_rows;
 mod bridge_adapters;
 mod bundle_verifier;
 mod cancellation;
@@ -276,6 +277,7 @@ mod start_definition;
 mod start_request;
 mod message_streams;
 mod storage_test;
+mod storage_faults;
 mod store;
 mod system_metrics;
 mod system_health;
@@ -441,7 +443,7 @@ impl RuntimeError {
         Some(
             json!({"event":"runtime_storage_unavailable","error_kind":kind,
             "database_code":code,"driver_error_number":number,
-            "transient_reason":worker_incarnations::transient_reason(self)}),
+            "transient_reason":storage_faults::transient_reason(self)}),
         )
     }
 
@@ -542,7 +544,7 @@ mod error_diagnostic_tests {
         assert!(error.is_storage_unavailable());
         assert!(RuntimeError::Database(sqlx::Error::PoolTimedOut).is_storage_unavailable());
         assert!(!refuse(StatusCode::NOT_FOUND, "schedule_not_found").is_storage_unavailable());
-        assert_eq!(worker_incarnations::transient_reason(&error), Some("backend_unavailable"));
+        assert_eq!(storage_faults::transient_reason(&error), Some("backend_unavailable"));
         assert_eq!(error.storage_diagnostic().unwrap()["error_kind"], "transition_queue_timeout");
         assert_eq!(error.into_response().status(), StatusCode::SERVICE_UNAVAILABLE);
     }

@@ -343,7 +343,13 @@ pub(super) struct Store<DB: Backend> {
     /// store's namespaces because they share its database.
     pub(super) summary_folds: Arc<super::terminal_summary::SummaryFolds>,
     /// Server #2109: due timers this process found waiting for an input.
-    pub(super) waiting_timers: Arc<std::sync::Mutex<super::due_timeouts::Waiting>>,
+    /// Timers this process found waiting (Server #2109). The maintenance loop
+    /// skips them for a while, so that they neither take the transition lock
+    /// on each tick nor crowd out other due timers. The completion that
+    /// decides a wait fires its timer itself.
+    pub(super) waiting_timers: Arc<std::sync::Mutex<super::background_rows::Waiting>>,
+    /// What the maintenance loop leaves out for a while because it failed.
+    pub(super) failed_rows: Arc<super::background_rows::Failed>,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -726,6 +732,7 @@ where
             history_wakes: Arc::default(),
             summary_folds: Arc::default(),
             waiting_timers: Arc::default(),
+            failed_rows: Arc::default(),
             run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
                 DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested(),
             )),
@@ -789,6 +796,7 @@ where
             run_summaries: self.run_summaries.clone(),
             summary_folds: self.summary_folds.clone(),
             waiting_timers: self.waiting_timers.clone(),
+            failed_rows: self.failed_rows.clone(),
             namespace: namespace.into(),
             memo_codec: self.memo_codec.clone(),
             memo_size_limit: self.memo_size_limit,
@@ -6433,12 +6441,13 @@ where
     }
     pub(crate) async fn fire_due_timers(&self) -> Result<()> {
         // Expired root authority wins before any ordinary due timer fires.
-        self.expire_cooperative_deadlines().await?;
+        use super::background_rows::{goes_on, one_by_one};
+        goes_on("cancellation_deadlines", self.expire_cooperative_deadlines().await)?;
         // An opted-in run reaches its work deadline even while idle (#1201).
-        self.enter_due_timeout_cleanups().await?;
-        self.expire_activity_deadlines().await?;
+        goes_on("timeout_cleanups", self.enter_due_timeout_cleanups().await)?;
+        goes_on("activity_deadlines", self.expire_activity_deadlines().await)?;
         // An activity task whose lease expired is settled, not re-claimed.
-        self.expire_activity_leases().await?;
+        goes_on("activity_leases", self.expire_activity_leases().await)?;
         // New timers use the canonical PHP timestamp shape on SQLite and typed
         // UTC values elsewhere. Existing PHP data still cannot be adopted.
         // The read probe avoids acquiring the transition lock when idle.
@@ -6447,11 +6456,11 @@ where
         // Timers known to wait for an input that arrived in time (Server
         // #2109) come on top of the batch, so they never crowd others out.
         const DUE: &str = "SELECT t.id FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.status IN ('running','waiting') AND t.status='pending' AND t.fire_at<=$1 ORDER BY t.fire_at,t.id LIMIT $2";
-        const TIMER: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.status IN ('running','waiting') AND t.status='pending'";
+        const PASS: &str = "timers";
         const BATCH: usize = 50;
         let limit = BATCH + self.waiting_timers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
         let mut due = Vec::new();
-        for row in Self::query(DUE).bind(DB::bind_time(now())).bind(i64::try_from(limit).unwrap_or(i64::MAX)).fetch_all(&self.pool).await? {
+        for row in Self::query(DUE).bind(DB::bind_time(now())).bind(self.failed_rows.limit(PASS, limit)).fetch_all(&self.pool).await? {
             due.push(DB::string(&row, "id")?);
         }
         {
@@ -6461,24 +6470,36 @@ where
                 waiting.retain(&due);
             }
             due.retain(|timer| !waiting.skips(timer, at));
-            due.truncate(BATCH);
         }
+        let due = self.failed_rows.select(PASS, due, BATCH);
         if due.is_empty() {
             return Ok(());
         }
+        if one_by_one(self.fire_timers(&due).await)? {
+            for timer in &due {
+                self.failed_rows.settle(PASS, timer, self.fire_timers(std::slice::from_ref(timer)).await)?;
+            }
+        }
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    /// Fires these timers in one transaction, if they are still due.
+    async fn fire_timers(&self, due: &[String]) -> Result<()> {
+        const TIMER: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.status IN ('running','waiting') AND t.status='pending'";
         let mut tx = self.begin().await?;
         let mut left = Vec::new();
         for timer_id in due {
             // Read under the same durable transition lock as worker
             // completion. Another node, a completion or another timer of
             // this batch may already have settled a timer from the probe.
-            let Some(timer) = Self::query(TIMER).bind(&timer_id).fetch_optional(&mut *tx).await? else { continue };
+            let Some(timer) = Self::query(TIMER).bind(timer_id).fetch_optional(&mut *tx).await? else { continue };
             if DB::instant(&timer, "fire_at")? > now() {
                 continue;
             }
             // Debug builds: a test may hold this timer pending (`timer_holds`).
             #[cfg(debug_assertions)]
-            if super::timer_holds::held(&timer_id) {
+            if super::timer_holds::held(timer_id) {
                 continue;
             }
             match Self::active_run(&mut tx, &DB::string(&timer, "workflow_run_id")?).await {
@@ -6497,11 +6518,10 @@ where
         {
             let at = std::time::Instant::now();
             let mut waiting = self.waiting_timers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for timer in &left {
+            for timer in left {
                 waiting.wait(timer, at);
             }
         }
-        self.wake.notify_waiters();
         Ok(())
     }
 
@@ -6857,39 +6877,46 @@ where
             }
         }
         reads.finish().await;
+        candidates.retain(|(_, id, ..)| !self.failed_rows.skips("abandoned_leases", id));
         candidates.sort();
         candidates.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         let mut recovered = false;
         for (_, id, owner, attempt) in candidates {
-            let mut tx = self.begin().await?;
-            let Some(task) = Self::query("SELECT * FROM workflow_tasks WHERE id=$1 AND namespace=$2")
-                .bind(&id).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?
-            else {
-                tx.rollback().await?;
-                continue;
-            };
-            // The lease attempt is the hand-off boundary: a completion that
-            // committed first, a renewal, or an owner that reported again
-            // leaves the task alone.
-            let unchanged = DB::string(&task, "task_type")? == "workflow"
-                && DB::string(&task, "status")? == "leased"
-                && DB::optional_string(&task, "lease_owner")?.as_deref() == Some(owner.as_str())
-                && DB::number(&task, "attempt_count")? == attempt
-                && DB::optional_instant(&task, "lease_expires_at")?.is_some_and(|expires| expires > now());
-            if !unchanged || Self::lease_owner_fresh(&mut tx, self.namespace.as_ref(), &owner, self.worker_stale_after_seconds).await? {
-                tx.rollback().await?;
-                continue;
-            }
-            Self::query("UPDATE workflow_worker_registrations SET status='superseded' WHERE namespace=$1 AND worker_id=$2")
-                .bind(self.namespace.as_ref())
-                .bind(owner.as_str())
-                .execute(&mut *tx)
-                .await?;
-            self.repair_abandoned_task(&mut tx, &task, self.repair_codec.clone()).await?;
-            tx.commit().await?;
-            recovered = true;
+            let outcome = self.recover_abandoned_workflow_lease(&id, &owner, attempt).await;
+            recovered |= self.failed_rows.settle("abandoned_leases", &id, outcome)?.unwrap_or(false);
         }
         Ok(recovered)
+    }
+
+    /// Returns whether the lease was taken back.
+    async fn recover_abandoned_workflow_lease(&self, id: &str, owner: &str, attempt: i64) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        let Some(task) = Self::query("SELECT * FROM workflow_tasks WHERE id=$1 AND namespace=$2")
+            .bind(id).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?
+        else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        // The lease attempt is the hand-off boundary: a completion that
+        // committed first, a renewal, or an owner that reported again
+        // leaves the task alone.
+        let unchanged = DB::string(&task, "task_type")? == "workflow"
+            && DB::string(&task, "status")? == "leased"
+            && DB::optional_string(&task, "lease_owner")?.as_deref() == Some(owner)
+            && DB::number(&task, "attempt_count")? == attempt
+            && DB::optional_instant(&task, "lease_expires_at")?.is_some_and(|expires| expires > now());
+        if !unchanged || Self::lease_owner_fresh(&mut tx, self.namespace.as_ref(), owner, self.worker_stale_after_seconds).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        Self::query("UPDATE workflow_worker_registrations SET status='superseded' WHERE namespace=$1 AND worker_id=$2")
+            .bind(self.namespace.as_ref())
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+        self.repair_abandoned_task(&mut tx, &task, self.repair_codec.clone()).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// [`Self::fence`], then the lease owner's registration token
