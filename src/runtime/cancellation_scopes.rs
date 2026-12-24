@@ -282,7 +282,6 @@ pub(super) struct HistoryCache {
 }
 
 /// The refusal of a history with more than 10,000 events.
-pub(super) const TOO_LONG: &str = "cancellation_inventory_exceeds_budget";
 
 /// A recorded scope, from its `CancellationScopeOpened` event.
 #[derive(Clone, Debug)]
@@ -1776,7 +1775,7 @@ store_methods! {
             #[cfg(test)]
             history_cache::ROWS_READ.with(|read| read.set(read.get() + rows.len()));
             if events.len() + rows.len() > 10000 {
-                return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, TOO_LONG));
+                return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, super::claim_faults::TOO_LONG));
             }
             let fetched = rows
                 .iter()

@@ -225,6 +225,17 @@ export function runDiagnostics(input: {
         attention.next_try_at ? `Next try: ${formatTimestamp(attention.next_try_at)}.` : 'A worker is trying it now.',
       ].filter(Boolean).join(' '),
     });
+  } else if (attention?.reason === 'task_hand_out_failed') {
+    results.push({
+      id: 'hand-out-failed',
+      severity: 'bad',
+      title: "The Server can't hand out a task of this run",
+      detail: [
+        attention.message,
+        attention.next_try_at ? `Next try: ${formatTimestamp(attention.next_try_at)}.` : null,
+        attention.next_step,
+      ].filter(Boolean).join(' '),
+    });
   } else if (attention) {
     results.push({
       id: 'lease-lost',

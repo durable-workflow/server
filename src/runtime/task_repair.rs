@@ -172,7 +172,8 @@ where
         // A blocked run is tried again by itself. Repair means now.
         if let Some(task) = Self::try_blocked_run_now(&mut tx, &run).await? {
             let identity = (DB::string(&task, "id")?, "workflow".to_owned());
-            let liveness = Some("workflow_replay_blocked");
+            let blocked = DB::optional_instant(&task, "blocked_since")?.is_some();
+            let liveness = Some(if blocked { "workflow_replay_blocked" } else { "workflow_task_claim_failed" });
             let payload = super::worker_incarnations::repair_command_payload(codec, liveness.map(str::to_owned), None, Some(identity)).await?;
             let recorded = Repair { liveness, wait_kind: None, payload: &payload, task: Some(&task), target: None };
             let response = Self::record_repair(&mut tx, workflow_id, &run, &context, recorded).await?;
@@ -698,13 +699,14 @@ where
         Ok(None)
     }
 
-    /// Offers the waiting tasks of a blocked run now. Returns the one that runs
+    /// Offers the waiting tasks of a blocked run now, also one that the Server
+    /// couldn't hand out. Returns the one that runs
     /// the workflow, or an update's if there is no other.
     async fn try_blocked_run_now(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<Option<DB::Row>> {
         let at = now();
         let mut offered: Option<DB::Row> = None;
-        for task in Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' AND blocked_since IS NOT NULL ORDER BY available_at,id")
-            .bind(DB::string(run, "id")?).fetch_all(&mut **tx).await?
+        for task in Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' AND (blocked_since IS NOT NULL OR (last_claim_error IS NOT NULL AND available_at>$2)) ORDER BY available_at,id")
+            .bind(DB::string(run, "id")?).bind(DB::bind_time(at)).fetch_all(&mut **tx).await?
         {
             Self::recover_task_row(tx, run, &task, at).await?;
             let task_id = DB::string(&task, "id")?;

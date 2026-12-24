@@ -1578,8 +1578,17 @@ where
         // Every probe is a transition; a budgeted background one, so it never
         // holds the connection held polls leave free (Server #1355).
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence, first).await;
+        let mut probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence, first).await;
         connection.finish().await;
+        let mut tries = 0;
+        while let Err(super::RuntimeError::TaskFault(fault)) = probed {
+            if !self.go_on_without(*fault, &mut tries, until).await? {
+                return Ok(None);
+            }
+            let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
+            probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence, first).await;
+            connection.finish().await;
+        }
         probed
     }
 
@@ -1618,7 +1627,7 @@ where
                 Err(error)
             }
         };
-        tx.commit().await?;
+        tx.commit_hand_out().await?;
         probed
     }
 

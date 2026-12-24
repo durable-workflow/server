@@ -390,7 +390,7 @@ where
         }
         if let Some(task_attention) = filter.task_attention {
             statement.push(if task_attention { " AND " } else { " AND NOT " });
-            statement.push("(r.status IN ('pending','running','waiting') AND EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=r.id AND t.task_type='workflow' AND t.status IN ('ready','leased') AND (t.blocked_since IS NOT NULL OR t.lost_lease_count >= ");
+            statement.push("(r.status IN ('pending','running','waiting') AND EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=r.id AND (t.task_type='workflow' OR t.last_claim_error IS NOT NULL) AND t.status IN ('ready','leased') AND (t.blocked_since IS NOT NULL OR t.last_claim_error IS NOT NULL OR t.lost_lease_count >= ");
             statement.int(self.workflow_task_lost_lease_attention_threshold).push(")))");
         }
         if let Some(groups) = narrowing {

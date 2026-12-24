@@ -134,7 +134,7 @@ macro_rules! page_decorations {
     ($ready:expr, $attention:expr, $order:literal) => {
         concat!(
             "SELECT * FROM (SELECT 'ready' AS row_kind, run_id, task_queue, task_kind, type_name, queue_unregistered, ",
-            "NULL AS task_id, NULL AS lost_lease_count, NULL AS last_lease_lost_at, NULL AS blocked_since, NULL AS last_error, NULL AS available_at, NULL AS status, NULL AS payload FROM (", $ready, ") ready_rows ",
+            "NULL AS task_id, NULL AS lost_lease_count, NULL AS last_lease_lost_at, NULL AS blocked_since, NULL AS last_error, NULL AS available_at, NULL AS status, NULL AS payload, NULL AS task_type, NULL AS last_claim_failed_at, NULL AS last_claim_error FROM (", $ready, ") ready_rows ",
             "UNION ALL ", $attention, ") decorations ORDER BY row_kind, run_id, ", $order,
         )
     };

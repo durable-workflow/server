@@ -113,9 +113,9 @@ store_methods! {
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE id=$1")
                 .bind(claimed["task"]["task_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
         }
-        // A mismatched history high-watermark is refused after the task UPDATE. Its
-        // error must escape without committing that lease, while the prior
-        // request-kind binding remains committed as before this refactor.
+        // A mismatched history high-watermark fails after the task UPDATE. That
+        // lease must not be committed. The poll sets the task aside and goes on
+        // (Server #2210), and the prior request-kind binding stays.
         for multiplexed in [false,true] {
             let name = format!("counted-partial-claim-{multiplexed}");
             let started = self.count_start(&name).await;
@@ -133,16 +133,13 @@ store_methods! {
                     self.poll(body.clone(), "workflow", "1.20").await.map(|_| ())
                 }
             }).await;
-            let error = result.unwrap_err();
-            assert!(matches!(error, super::RuntimeError::Refused {
-                status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                reason: "history_event_exceeds_page_budget",
-            }), "{error:?}");
+            result.unwrap();
             assert_eq!(statements.count_prefix("UPDATE workflow_tasks SET ready_origin_at="), 1, "the refused claim actually reached the lease write");
-            assert_eq!(self.count_get(), 1);
+            assert_eq!(self.count_get(), 4, "the probe, the mark, the second probe and the empty answer");
             let row = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).fetch_one(&self.pool).await.unwrap();
             assert_eq!(DB::string(&row,"status").unwrap(), "ready");
+            assert!(DB::optional_string(&row,"last_claim_error").unwrap().unwrap().contains("history_event_exceeds_page_budget"));
             assert_eq!(DB::number(&row,"attempt_count").unwrap(), 0);
             assert!(DB::optional_string(&row,"lease_owner").unwrap().is_none());
             assert!(DB::optional_instant(&row,"lease_expires_at").unwrap().is_none());
@@ -161,7 +158,9 @@ store_methods! {
             }
             Self::query("UPDATE workflow_runs SET last_history_sequence=$1 WHERE id=$2")
                 .bind(original).bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
-            let retried = self.count_poll(&name, multiplexed).await;
+            Self::query("UPDATE workflow_tasks SET available_at=NULL WHERE workflow_run_id=$1")
+                .bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
+            let retried = self.count_poll(&format!("{name}-again"), multiplexed).await;
             assert_eq!(retried["task"]["workflow_task_attempt"], 1);
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
@@ -172,9 +171,8 @@ store_methods! {
                 .bind(i64::MAX).bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
             let body = json!({"worker_id":"count-worker","task_queue":"counted","poll_request_id":"counted-refused","timeout_seconds":0});
             self.count_reset();
-            let error = self.poll(body.clone(), "workflow", "1.20").await.unwrap_err();
-            assert!(matches!(error, super::RuntimeError::Refused { reason:"task_attempt_exhausted", .. }));
-            assert_eq!(self.count_get(), 1, "refusal preserves its binding in one transition");
+            assert!(self.poll(body.clone(), "workflow", "1.20").await.unwrap()["task"].is_null());
+            assert_eq!(self.count_get(), 4, "the probe, the mark, the second probe and the empty answer");
             // A refused claim must not erase the already accepted kind set.
             let error = self.poll_task_kinds(&body, &["workflow","update_validation"], "1.20", Default::default(), 0, 30).await.err().expect("the original binding must refuse different kinds");
             match error {
