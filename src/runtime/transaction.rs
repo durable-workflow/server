@@ -124,7 +124,10 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) meter: Option<super::history_meter::Meter>,
     /// The run history the cancellation scope engine has read (`scope_events`).
     pub(super) scope_history: Option<super::cancellation_scopes::HistoryCache>,
-    /// The waits of each run that `Store::waits` has read.
+    /// The waits of each run that `Store::waits` has read. Empty again after a
+    /// rollback to a savepoint that history was written in, and with
+    /// `forget_history`. The summary savepoint covers no history, and a group
+    /// member is a transaction of its own.
     pub(super) waits: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>,
     /// Server #1683 (D): the store's cache of open runs' summary folds.
     pub(super) summary_folds: Option<std::sync::Arc<super::terminal_summary::SummaryFolds>>,
