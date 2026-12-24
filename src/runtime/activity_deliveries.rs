@@ -20,6 +20,10 @@ pub(super) struct Delivery {
     pub(super) attempt_id: String,
     registration_digest: [u8; 32],
     pub(super) admitted: bool,
+    /// Reserved in a cancelled run, for its cleanup or as an activity the
+    /// cancellation leaves open. Only strict Avro JSON workers get these.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) cancelled_run: bool,
 }
 
 pub(super) struct Start<'a> {
@@ -36,7 +40,7 @@ fn registration_digest(token: &str) -> [u8; 32] {
 }
 
 impl Delivery {
-    pub(super) fn for_registration<DB: Backend>(worker: &DB::Row) -> Result<Option<Self>> {
+    pub(super) fn for_registration<DB: Backend>(worker: &DB::Row, cancelled_run: bool) -> Result<Option<Self>> {
         let supported = DB::optional_document_row(worker, "capabilities")?
             .as_ref()
             .and_then(Value::as_array)
@@ -49,6 +53,7 @@ impl Delivery {
                 attempt_id: store::id(),
                 registration_digest: registration_digest(&token),
                 admitted: false,
+                cancelled_run,
             }),
         )
     }
@@ -159,25 +164,30 @@ store_methods! {
         Ok((task, payload, delivery))
     }
 
+    /// The activity, with its run when this is part of that run's cleanup.
     async fn delivery_activity(
-        tx: &mut Transaction<'_, DB>, task: &DB::Row, payload: &Value, at: DateTime<Utc>, admitted: bool,
-    ) -> Result<DB::Row> {
+        tx: &mut Transaction<'_, DB>, task: &DB::Row, payload: &Value, at: DateTime<Utc>, delivery: &Delivery,
+    ) -> Result<(DB::Row, Option<std::sync::Arc<DB::Row>>)> {
         let activity_id = text(payload, "activity_execution_id")?;
         let run_id = DB::string(task, "workflow_run_id")?;
         let activity = Self::query("SELECT * FROM activity_executions WHERE id=$1 AND workflow_run_id=$2")
             .bind(activity_id).bind(&run_id).fetch_optional(&mut **tx).await?.ok_or_else(stale_delivery)?;
-        let run = Self::active_run(tx, &run_id).await?;
-        if Self::cancellation_request(&run)?.is_some() && !admitted {
+        let (run, closed) = if delivery.cancelled_run {
+            Self::activity_run(tx, &run_id, &activity).await?
+        } else {
+            (Self::active_run(tx, &run_id).await?, false)
+        };
+        if Self::cancellation_request(&run)?.is_some() && !delivery.admitted && !delivery.cancelled_run {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_cancelled"));
         }
-        let expected = if admitted { "running" } else { "pending" };
+        let expected = if delivery.admitted { "running" } else { "pending" };
         if DB::string(&activity, "status")? != expected {
             return Err(stale_delivery());
         }
         if activity_deadlines::expired_kind::<DB>(&activity, at)?.is_some() {
             return Err(refuse(StatusCode::CONFLICT, "activity_deadline_expired"));
         }
-        Ok(activity)
+        Ok((activity, (delivery.cancelled_run && !closed).then_some(run)))
     }
 
     pub(crate) async fn admit_activity_delivery(&self, task_id: &str, body: Value) -> Result<Value> {
@@ -185,7 +195,7 @@ store_methods! {
         let mut tx = self.begin().await?;
         let (task, mut payload, mut delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
         let at = store::now();
-        let activity = Self::delivery_activity(&mut tx, &task, &payload, at, delivery.admitted).await?;
+        let (activity, cleanup) = Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await?;
         let (attempt, expires, deadlines) = if delivery.admitted {
             if DB::optional_string(&activity, "current_attempt_id")?.as_deref() != Some(request.attempt_id) {
                 return Err(stale_delivery());
@@ -195,7 +205,10 @@ store_methods! {
         } else {
             let attempt = DB::number(&task, "attempt_count")?.checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
-            let expires = at + chrono::Duration::seconds(self.activity_task_lease_seconds);
+            let expires = match cleanup {
+                Some(run) => self.cancellation_lease_expiry(&run)?,
+                None => at + chrono::Duration::seconds(self.activity_task_lease_seconds),
+            };
             let start = Start {
                 attempt_id: request.attempt_id, attempt, worker_id: request.owner,
                 leased_at: DB::instant(&task, "leased_at")?, expires, started_at: at,
@@ -242,7 +255,7 @@ store_methods! {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
         let at = store::now();
-        Self::delivery_activity(&mut tx, &task, &payload, at, false).await?;
+        Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await?;
         Self::return_activity_delivery(&mut tx, &task, payload, &delivery, "released", at).await?;
         tx.commit().await?;
         self.wake.notify_waiters();
@@ -266,7 +279,7 @@ store_methods! {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
         let at = store::now();
-        Self::delivery_activity(&mut tx, &row, &payload, at, false).await?;
+        Self::delivery_activity(&mut tx, &row, &payload, at, &delivery).await?;
         if let Some(mark) = mark {
             payload[super::avro_json_strict::MARK_KEY] = mark;
         }

@@ -312,6 +312,8 @@ mod avro_json_workflow_task_responses;
 mod avro_json_strict_workflow_workers;
 #[path = "execution/avro_json_strict_activity_workers.rs"]
 mod avro_json_strict_activity_workers;
+#[path = "execution/strict_cleanup_activities.rs"]
+mod strict_cleanup_activities;
 
 #[path = "execution/lock_free_waiting.rs"]
 mod lock_free_waiting;

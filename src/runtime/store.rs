@@ -4078,14 +4078,18 @@ where
             if kind == "activity" && let Some(grant) = &tx.trace_grant {
                 task_payload[super::cooperative::CLAIM_KEY][super::observability_context::ACTIVITY_GRANT] = json!(grant);
             }
+            let cancelled_run = cancellation.is_some()
+                || !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting");
+            // In a cancelled run a claim starts the activity at once. Only a
+            // strict worker confirms there too, because its arguments may
+            // turn out not to fit in Avro JSON.
             let delivery = if tx.activity_delivery_admission
                 && session.is_none()
-                && cancellation.is_none()
-                && matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting")
+                && (!cancelled_run || strict.is_some())
                 && let Some(activity) = activity.as_ref()
                 && DB::string(activity, "status")? == "pending"
             {
-                super::activity_deliveries::Delivery::for_registration::<DB>(&worker)?
+                super::activity_deliveries::Delivery::for_registration::<DB>(&worker, cancelled_run)?
             } else {
                 None
             };
