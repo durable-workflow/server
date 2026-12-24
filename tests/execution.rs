@@ -3083,7 +3083,7 @@ async fn failed_updates_preserve_terminal_identity_and_parent_continuation_after
     );
     for (field, value) in [
         ("message", Value::Null),
-        ("message", json!("\u{0000} \t")),
+        ("message", json!(" \t")),
         ("update_id", json!("foreign")),
         ("message", json!([])),
     ] {

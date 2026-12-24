@@ -71,17 +71,18 @@ writes any durable state for the attempt:
    be a JSON array of one to eight entries. Each entry has exactly the
    members `type` and `message`. Both are JSON strings that are not empty or
    only whitespace, using the whitespace set the top-level `message` uses. They
-   contain no U+0000, and are at most 128 and 2,048 UTF-8 bytes. An empty
+   are at most 128 and 2,048 UTF-8 bytes. A U+0000 in them becomes the two
+   characters `\0` before these checks, as anywhere in a failure report. An empty
    list is refused, not dropped. The list's compact JSON encoding must be at
    most 16,384 bytes. Native measures the decoded strings re-encoded with
    literal non-ASCII text and solidus and only the escapes JSON requires, so
-   equivalent escapes in the report give the same value and size. Strings are
-   kept exactly. Native does not trim, truncate or normalize them.
+   equivalent escapes in the report give the same value and size. Apart from
+   U+0000, strings are kept exactly. Native does not trim, truncate or normalize them.
 
 A refusal is HTTP 422 with `reason` `invalid_activity_failure_causes`, a
 `rule`, and a `path` built from indices and the protocol names `failure`,
 `causes`, `type` and `message`. The rules are `duplicate_key`, `not_a_list`,
-`empty`, `too_many`, `entry_shape`, `not_a_string`, `blank`, `nul_character`,
+`empty`, `too_many`, `entry_shape`, `not_a_string`, `blank`,
 `type_too_long`, `message_too_long` and `encoded_too_large`. The response has a
 fixed message per rule and `recorded: false`. It never repeats cause text or a
 caller-supplied member name.

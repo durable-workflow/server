@@ -220,6 +220,14 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
         Ok(None)
     };
     match named {
+        // Writing the body again would drop a repeated member, which the handler
+        // may have to refuse.
+        Ok(Some(_)) if super::repeated_members::has_duplicate_member(&bytes) => {
+            let error = super::validation::invalid("body", "A request with a NUL character must not repeat a member.");
+            if let super::RuntimeError::Protocol { status, response } = error {
+                return refuse(status, response).await;
+            }
+        }
         Ok(Some(cleaned)) => bytes = cleaned,
         Ok(None) => {}
         Err(fields) => {

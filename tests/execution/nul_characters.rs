@@ -49,7 +49,7 @@ async fn a_field_with_a_nul_is_refused_by_name() {
 #[tokio::test]
 async fn an_error_report_with_a_nul_arrives_without_it() {
     let (database, runtime, app) = setup().await;
-    let failure = json!({"message":NUL,"type":format!("Card{NUL}"),"stack_trace":NUL});
+    let failure = json!({"message":NUL,"type":format!("Card{NUL}"),"stack_trace":NUL,"causes":[{"type":"Cause","message":NUL}]});
     let started = start(&app, "reported").await;
     let turn = unsafe_poll(&app, "workflow").await;
     let failed = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", turn["task_id"].as_str().unwrap()),

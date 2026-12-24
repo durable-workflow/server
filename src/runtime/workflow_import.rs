@@ -986,7 +986,7 @@ pub(super) struct Prepared {
 fn unwrap_envelope(outer: &PhpArray, body: &[u8]) -> std::result::Result<(PhpArray, Vec<u8>), &'static str> {
     use super::history_export::{PORTABLE_FRAMING, PORTABLE_SCHEMA_VERSION};
     // A repeated member would let two readers see different histories.
-    if super::failure_causes::has_duplicate_member(body) {
+    if super::repeated_members::has_duplicate_member(body) {
         return Err("duplicate_member");
     }
     let members: HashSet<String> = outer.0.iter().map(|(key, _)| key.text()).collect();

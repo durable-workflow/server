@@ -184,6 +184,7 @@ mod query_contract;
 mod due_timeouts;
 mod repair_candidates;
 mod repair_pass;
+mod repeated_members;
 mod retention;
 mod retention_payloads;
 mod retention_plan;
