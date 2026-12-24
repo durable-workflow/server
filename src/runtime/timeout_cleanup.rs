@@ -368,6 +368,21 @@ store_methods! {
         Ok(None)
     }
 
+    /// Closes a run whose time limit asked for a cleanup that can't run, as
+    /// timed out with a failed cleanup and the reason. Returns whether the
+    /// open request is the time limit's.
+    pub(super) async fn time_out_without_cleanup(tx: &mut Transaction<'_, DB>, run: &DB::Row, reason: &str) -> Result<bool> {
+        if Self::active_timeout_cleanup(tx, run).await?.is_none() {
+            return Ok(false);
+        }
+        let mut outcome = Self::timeout_cleanup_outcome(tx, run, "failed", None, now()).await?;
+        outcome["reason"] = json!(reason);
+        let control = Self::timeout_cleanup_control_task(tx, run, "history_too_long").await?;
+        let closing = Closing { timeout_cleanup: Some(outcome), cancellation_cleanup: None };
+        Self::time_out_run_with(tx, run, &control, &Value::Null, Some(closing)).await?;
+        Ok(true)
+    }
+
     /// The `preempted` outcome a terminate or hard cancel records while the
     /// engine's timeout request is open.
     pub(super) async fn preempted_timeout_cleanup(tx: &mut Transaction<'_, DB>, run: &DB::Row, at: DateTime<Utc>) -> Result<Option<Value>> {

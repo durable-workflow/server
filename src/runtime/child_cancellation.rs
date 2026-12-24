@@ -143,17 +143,23 @@ where
         }
         // `ChildRunHistory` leaves out a timed-out child. The delivery then
         // waited for a child that had already ended (Server #2084).
-        let terminal = Self::query(super::step_outcomes::RUN_CLOSURE_SQL)
+        let mut terminal = Self::query(super::step_outcomes::RUN_CLOSURE_SQL)
             .bind(&boundary.child_run).fetch_optional(&mut **tx).await?;
         let snapshot = Self::task_snapshot(task)?;
         if requested.is_none() && terminal.is_none() {
             let RequestOutcome { outcome, rejection, .. } =
                 Self::request_child_cancellation_from_parent(tx, boundary, parent_context, None, codec).await?;
-            let mut payload = Self::child_cancellation_payload(tx, sequence, boundary, parent_context).await?;
-            payload["request_outcome"] = json!(outcome);
-            payload["rejection_reason"] = json!(rejection);
-            payload["task"] = snapshot.clone();
-            Self::append_by_command_id(tx, &parent_run, "ChildCancellationRequested", payload, Some(&task_id), request_id).await?;
+            // A child whose history is too long for a cleanup has closed by
+            // now, as one that ended before the delivery.
+            terminal = Self::query(super::step_outcomes::RUN_CLOSURE_SQL)
+                .bind(&boundary.child_run).fetch_optional(&mut **tx).await?;
+            if terminal.is_none() {
+                let mut payload = Self::child_cancellation_payload(tx, sequence, boundary, parent_context).await?;
+                payload["request_outcome"] = json!(outcome);
+                payload["rejection_reason"] = json!(rejection);
+                payload["task"] = snapshot.clone();
+                Self::append_by_command_id(tx, &parent_run, "ChildCancellationRequested", payload, Some(&task_id), request_id).await?;
+            }
         }
         if let Some(terminal) = &terminal
             && !resolved

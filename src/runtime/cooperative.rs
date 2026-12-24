@@ -25,6 +25,9 @@ pub(super) const COOPERATIVE_DEADLINES_EXPIRED: &str = "SELECT * FROM workflow_r
 pub(super) const CLEANUP_TIMED_OUT: &str = "cleanup_timed_out";
 /// `closed_reason` of a cancelled run whose cleanup ended with an error (Server #2195).
 const CLEANUP_FAILED: &str = "cleanup_failed";
+/// Why a run whose history leaves no room for a cleanup closes at once
+/// (Server #2091).
+pub(super) const NO_ROOM: &str = "No cleanup ran: the history has more than 10,000 events.";
 
 /// How long a worker may hold a task of a cancelled run without renewing it.
 const CLEANUP_LEASE_SECONDS: i64 = 10;
@@ -1244,7 +1247,8 @@ where
     /// Every cancellation of a run comes here, whoever asks for it: the client,
     /// the run's time limit, its parent, or a service call. It records the
     /// request, passes it on to the open scopes, and leaves the workflow task
-    /// that delivers it when none is open.
+    /// that delivers it when none is open. A run whose history is too long for
+    /// a cleanup closes at once instead.
     pub(super) async fn announce_cancellation(
         tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str, request_id: &str, payload: Value,
     ) -> Result<()> {
@@ -1253,6 +1257,14 @@ where
             // The time is over already, as it can be for a parent's request.
             // The run's deadline closes it.
             Err(RuntimeError::Refused { reason: "cancellation_scope_authority_expired", .. }) => {}
+            Err(RuntimeError::Refused { reason: super::cancellation_scopes::TOO_LONG, .. }) => {
+                let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+                if !Box::pin(Self::time_out_without_cleanup(tx, &run, NO_ROOM)).await? {
+                    Box::pin(Self::finish_root_cancellation(tx, &run, None, Some(NO_ROOM), None)).await?;
+                }
+                tx.summary_changed(run_id);
+                return Ok(());
+            }
             requested => requested?,
         }
         // An update's task doesn't deliver the request (Server #2063).
@@ -1458,6 +1470,10 @@ where
             .bind(run_id)
             .fetch_one(&mut **tx)
             .await?;
+        if !matches!(DB::string(&refreshed, "status")?.as_str(), "pending" | "running" | "waiting") {
+            return Ok((StatusCode::OK, json!({"workflow_id":workflow_id,"run_id":run_id,"accepted":true,"duplicate":false,
+                "outcome":"cancelled","run_status":DB::string(&refreshed, "status")?,"cancellation_request":null,"message":NO_ROOM})));
+        }
         let mut receipt = response(
             false,
             Self::cancellation_request(&refreshed)?.expect("authored request"),

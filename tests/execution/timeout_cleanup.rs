@@ -789,3 +789,41 @@ async fn descendants_of_the_timeout_request_do_not_inherit_its_cause() {
     assert_eq!(context["parent_request_id"], request_id);
     assert!(events_of(&child_history, "WorkflowTimeoutCleanupStarted").is_empty());
 }
+
+// Server #2091: a history too long for a cleanup. The run closes as timed out
+// and says why, and the other due run gets its cleanup all the same.
+#[tokio::test]
+async fn a_time_limit_closes_a_run_without_room_for_a_cleanup() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    cleanup_worker(&app, "cleanup-worker", true).await;
+    let mut runs = Vec::new();
+    for (workflow, total) in [("no-room", 10_010), ("room", 9_980)] {
+        let (status, started) = start_with(&app, workflow, json!({"execution_timeout_seconds": 60, "timeout_cleanup_seconds": 40})).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let first = cleanup_poll(&app, "cleanup-worker").await;
+        let (status, body) = cleanup_finish(&app, &first, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        long_histories::fill(&app, &database, &started["workflow_id"], &started["run_id"], total).await;
+        runs.push(started);
+    }
+    let mut states = Vec::new();
+    for _ in 0..400 {
+        states.clear();
+        for run in &runs {
+            states.push(request(&app, "GET", &format!("/api/workflows/{}", run["workflow_id"].as_str().unwrap()), Value::Null).await.1);
+        }
+        if states[0]["status"] == "failed" && states[1]["cancellation_request"].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!((&states[0]["status"], &states[0]["closed_reason"]), (&json!("failed"), &json!("timed_out")), "{}", states[0]);
+    assert!(states[1]["cancellation_request"].is_object(), "{}", states[1]);
+    let (status, listed) = request(&app, "GET", &format!("/api/workflows/no-room/runs/{}/observation", runs[0]["run_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!((status, &listed["timeout_cleanup"]["outcome"]), (StatusCode::OK, &json!("failed")), "{listed}");
+    assert!(states[0].to_string().contains("No cleanup ran: the history has more than 10,000 events."), "{}", states[0]);
+    runtime.close().await;
+    database.remove().await;
+}
