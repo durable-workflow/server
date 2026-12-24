@@ -32,7 +32,7 @@ fn commands(kind: &str, count: usize) -> Vec<Value> {
 }
 
 /// The statements and the wait events read by one completion with `count`
-/// steps, in a run with as many signals.
+/// steps, in a run that also got a few signals.
 async fn cost(kind: &str, count: usize) -> (usize, usize) {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Runtime::open(directory.path().join("cost.sqlite").to_str().unwrap(), "test-token".into()).await.unwrap();
