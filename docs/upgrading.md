@@ -18,7 +18,8 @@ message names the next command.
 
 1. If the release changes the tables, stop every Server on the database and
    [make a backup](#backups). It is the only way back. Workers can stay
-   connected: they wait and try again.
+   connected: they wait and try again. Stop them first if the notes ask for new
+   SDKs, as those of 3.77.0 do.
 2. Start the new version.
 
 With the published Compose file:
