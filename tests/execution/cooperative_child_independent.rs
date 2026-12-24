@@ -230,6 +230,7 @@ async fn independent(parent_state: &str, terminal: &str, missing: bool, rollback
         if !root.is_null() {
             assert_eq!(child_claim(&database, &root).await, original_root);
         }
+        // Also beside a task that a worker already holds (Server #2195).
         let resume = parent_task(&database, &parent).await;
         let projected = wait(&database, &parent).await;
         if missing {
@@ -245,11 +246,7 @@ async fn independent(parent_state: &str, terminal: &str, missing: bool, rollback
             &app,
             &parent,
             &resume,
-            if parent_state == "leased" {
-                "leased"
-            } else {
-                "ready"
-            },
+            "ready",
             &projected,
         )
         .await;

@@ -1,6 +1,7 @@
 //! Server #2073: once a run's cancellation is delivered, its cleanup may take
 //! every step. The time for the cleanup is the only limit.
 use super::steps_before_cancellation::{call, cancel, clean, closes_cancelled, completes, condition, delivers, finish_clean, in_group_at, opens, payloads, worker};
+use super::service_call_cancellation as nexus;
 use super::*;
 
 const PROTOCOL: &str = "1.20";
@@ -270,6 +271,121 @@ async fn an_update_during_the_cleanup_is_answered_when_the_run_closes() {
         assert_eq!((&answer["update_status"], &answer["failure_message"]),
             (&json!("failed"), &json!(format!("Workflow run closed as {reason} before accepted update set could be applied."))), "{workflow}: {answer}");
     }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Fails the activity that the cleanup waits for, for good.
+async fn refuse_clean(app: &Router) {
+    let activity = cooperative_poll(app, "activity").await;
+    let (status, body) = request_protocol(app, "POST", &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
+        json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":activity["lease_owner"],
+            "failure":{"message":"declined","type":"CardError","non_retryable":true}}), PROTOCOL).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// Server #2195: a run cancelled inside a scope keeps its own request
+// undelivered while its cleanup runs in a shield, so each completion is
+// followed by one more task. A step that ends while a worker holds that task
+// isn't in the history the worker replays: the run needs a task after it.
+#[tokio::test]
+async fn a_step_of_a_cleanup_that_ends_beside_an_open_task_wakes_the_run() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    nexus::billing_catalog(&app).await;
+    nexus::register_worker(&app, nexus::BILLING, "invoice-worker", "invoices", "invoice", nexus::nexus_capable()).await;
+    let ends = json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]);
+    let fails = json!([{"type":"fail_workflow","exception_type":"CardError","message":"declined"}]);
+    let steps = [
+        ("child", child(None), "ChildRunCompleted"),
+        ("failed-child", child(None), "ChildRunFailed"),
+        ("activity", clean(), "ActivityCompleted"),
+        ("failed-activity", clean(), "ActivityFailed"),
+        ("timer", json!({"type":"start_timer","delay_seconds":1}), "TimerFired"),
+        ("signal", json!({"type":"open_signal_wait","signal_name":"go"}), "SignalReceived"),
+        ("condition", condition(), "SignalReceived"),
+        ("service", nexus::call_command("invoice", "refund"), "ServiceCallCompleted"),
+        ("failed-service", nexus::call_command("invoice", "refund-2"), "ServiceCallFailed"),
+    ];
+    let mut lost = Vec::new();
+    for (name, step, outcome) in steps {
+        let workflow = format!("beside-{name}");
+        println!("{workflow}");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let task = next(&app, false).await;
+        let scope = opens(&app, &task, 1, "root", false).await;
+        completes(&app, &task, json!([{"type":"start_timer","delay_seconds":3600,"cancellation_scope_id":scope}])).await;
+        cancel(&app, &database, &workflow).await;
+        let task = next(&app, false).await;
+        let request_id = payloads(&run_history(&app, &json!(workflow), &run).await, "CancellationScopeRequested")[0]["request_id"].clone();
+        for route in ["prepare", "deliver"] {
+            let (status, body) = call(&app, &task, &format!("cancellation-scopes/{route}"),
+                json!({"scope_id":scope,"request_id":request_id,"sequence":2,"call_kind":"timer"})).await;
+            assert_eq!(status, StatusCode::OK, "{workflow}, {route}: {body}");
+        }
+        completes(&app, &task, json!([step])).await;
+        // The worker holds the task that follows, and the step ends.
+        let mut held = next(&app, false).await;
+        let mut started = Value::Null;
+        if held["run_id"] != run {
+            started = std::mem::replace(&mut held, next(&app, false).await);
+        }
+        assert_eq!(held["run_id"], run, "{workflow}: {held}");
+        let commands = if name.starts_with("failed") { &fails } else { &ends };
+        match name {
+            "child" | "failed-child" => {
+                if started.is_null() {
+                    started = next(&app, false).await;
+                }
+                completes(&app, &started, commands.clone()).await;
+            }
+            "activity" => finish_clean(&app).await,
+            "failed-activity" => refuse_clean(&app).await,
+            "signal" | "condition" => signals(&app, &workflow).await,
+            "service" | "failed-service" => {
+                let task = nexus::claim(&app, nexus::BILLING, "invoice-worker", "invoices").await;
+                let (status, body) = nexus::complete(&app, nexus::BILLING, &task, commands.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+            }
+            _ => {}
+        }
+        for _ in 0..200 {
+            if !payloads(&run_history(&app, &json!(workflow), &run).await, outcome).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let history = run_history(&app, &json!(workflow), &run).await;
+        assert!(!payloads(&history, outcome).is_empty(), "{workflow}: {history}");
+        let (status, body) = call(&app, &held, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+        let task = cooperative_poll(&app, "workflow").await;
+        if task["run_id"] == run {
+            closes_cancelled(&app, &task).await;
+        } else {
+            lost.push(workflow);
+        }
+    }
+    // An ordinary cleanup, whose cancellation is delivered: the second of two
+    // children ends while a worker holds the task that the first one left.
+    let (run, task) = cleaning(&app, &database, "beside-children").await;
+    completes(&app, &task, json!([child(None), child(None)])).await;
+    let (first, second) = (next(&app, false).await, next(&app, false).await);
+    completes(&app, &first, ends.clone()).await;
+    let held = next(&app, false).await;
+    assert_eq!(held["run_id"], run, "{held}");
+    completes(&app, &second, ends).await;
+    let (status, body) = call(&app, &held, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = cooperative_poll(&app, "workflow").await;
+    if task["run_id"] == run {
+        closes_cancelled(&app, &task).await;
+    } else {
+        lost.push("beside-children".to_owned());
+    }
+    assert!(lost.is_empty(), "no task follows: {lost:?}");
     runtime.close().await;
     database.remove().await;
 }
