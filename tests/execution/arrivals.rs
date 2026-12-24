@@ -527,6 +527,8 @@ enum Ends {
     /// The run's cancellation, at a race of two signals.
     RunAtRace,
     Scope,
+    /// The scope's cancellation, at a race of two signals in it.
+    ScopeAtRace,
     /// The other member of its race.
     Race,
 }
@@ -540,7 +542,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
     let (lab, first) = Lab::first(if declared { json!(["set"]) } else { json!([]) }).await;
     let mut wait = json!({"type": "open_signal_wait", "signal_name": "go"});
     let mut at = json!({"sequence": 1, "call_kind": "signal"});
-    let scoped = matches!(ends, Ends::Scope | Ends::RunInScope);
+    let scoped = matches!(ends, Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope);
     if scoped {
         let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -562,6 +564,19 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             at["request_id"] = body["cancellation_request"]["request_id"].clone();
         }
+        Ends::ScopeAtRace => {
+            at["call_kind"] = json!("parallel");
+            at["sequence_span"] = json!(2);
+            let mut other = wait.clone();
+            other["signal_name"] = json!("other");
+            let mut commands = selections::selection_pair(2, "signal", [(other, "other", "signal"), (wait.clone(), "go", "signal")]);
+            commands.as_array_mut().unwrap().push(json!({"type": "request_scope_cancellation", "scope_id": at["scope_id"], "reason": "enough"}));
+            // One signal is there before the wait opens and its scope is cancelled.
+            for _ in 0..before.min(1) {
+                lab.signal("go").await;
+            }
+            lab.completes(&first, commands).await;
+        }
         Ends::Scope => {
             lab.completes(&first, json!([wait, {"type": "request_scope_cancellation", "scope_id": at["scope_id"], "reason": "enough"}])).await;
         }
@@ -572,7 +587,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
             lab.update("set").await;
         }
     }
-    for _ in 0..before {
+    for _ in usize::from(ends == Ends::ScopeAtRace && before > 0)..before {
         lab.signal("go").await;
     }
     let task = lab.claim("w").await;
@@ -589,7 +604,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
             let (status, answer) = lab.call(&task, "deliver-cancellation", at).await;
             assert_eq!((status, &answer["delivered"]), (StatusCode::OK, &json!(true)), "{answer}");
         }
-        Ends::Scope | Ends::RunInScope => {
+        Ends::Scope | Ends::ScopeAtRace | Ends::RunInScope => {
             for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
                 let (status, answer) = lab.call(&task, route, at.clone()).await;
                 assert_eq!(status, StatusCode::OK, "{route}: {answer}");
@@ -626,8 +641,9 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
             break;
         }
         if declared {
-            // The workflow has the others without a wait.
-            got.extend(applied.iter().filter(|signal| signal["signal_wait_id"].is_null()).map(place));
+            // The workflow has the others without an open wait. The member that
+            // lost its race can still take one.
+            got.extend(applied.iter().filter(|signal| signal["signal_wait_id"] != open).map(place));
             break;
         }
         if got.len() < all {
@@ -642,7 +658,7 @@ async fn signals_after(ends: Ends, declared: bool, before: usize, during: usize,
 // ends that wait, the signal goes to the next one, before any later signal.
 #[tokio::test]
 async fn a_signal_goes_to_the_next_wait_when_its_own_ends_without_it() {
-    for ends in [Ends::Run, Ends::RunInScope, Ends::RunAtRace, Ends::Scope, Ends::Race] {
+    for ends in [Ends::Run, Ends::RunInScope, Ends::RunAtRace, Ends::Scope, Ends::ScopeAtRace, Ends::Race] {
         for declared in [false, true] {
             if ends == Ends::Race && !declared {
                 // The update that brings the task needs a contract, and then every signal is declared.
