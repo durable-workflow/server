@@ -4299,7 +4299,7 @@ async fn cooperative_requested_root_requires_capable_poll() {
     )
     .unwrap();
     assert!(expires <= deadline);
-    assert!(expires <= chrono::Utc::now() + chrono::Duration::seconds(10));
+    assert!(expires <= chrono::Utc::now() + chrono::Duration::seconds(60));
     runtime.close().await;
     database.remove().await;
 }

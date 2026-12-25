@@ -249,8 +249,7 @@ def step (s : State) : Op → State × Outcome
     match s.tasks c.task with
     | none => (s, .refused "task_not_found")
     | some t =>
-      if s.stage.isClosed then (s, .refused "run_closed")
-      else match t.status with
+      match t.status with
       | .offered l =>
         match authorize s c t l with
         | some r => (s, .refused r)
@@ -262,8 +261,7 @@ def step (s : State) : Op → State × Outcome
     match s.tasks c.task with
     | none => (s, .refused "task_not_found")
     | some t =>
-      if s.stage.isClosed then (s, .refused "run_closed")
-      else match t.status with
+      match t.status with
       | .offered l =>
         match authorize s c t l with
         | some r => (s, .refused r)
