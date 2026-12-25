@@ -260,10 +260,11 @@ impl Replay<'_> {
 /// scenario allows a single attempt.
 async fn setup(app: &Router, scenario: &Scenario) {
     let (kind, abandon) = (scenario.kind.as_str(), scenario.abandon);
+    let cooperative = abandon || scenario.steps.iter().any(|step| step["op"] == "cancel_run_cooperatively");
     start(app, "formal-lease").await;
     if kind == "activity" {
-        if abandon {
-            // Scheduling an abandon policy needs a cooperative-cancellation worker.
+        if cooperative {
+            // An abandon policy and a delivered cancellation need a cooperative worker.
             let (status, body) = request_protocol(app, "POST", "/api/worker/register",
                 json!({"worker_id":"setup","task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
                     "supported_activity_types":[],"capabilities":["cooperative_cancellation"]}), PROTOCOL).await;
@@ -271,7 +272,7 @@ async fn setup(app: &Router, scenario: &Scenario) {
         } else {
             register(app, "setup", json!(["echo"]), json!([])).await;
         }
-        let task = if abandon {
+        let task = if cooperative {
             // The claim itself must come from the cooperative worker on protocol 1.20.
             let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
                 json!({"worker_id":"setup","task_queue":"test","timeout_seconds":0}), PROTOCOL).await;
@@ -289,7 +290,7 @@ async fn setup(app: &Router, scenario: &Scenario) {
             command["start_to_close_timeout"] = json!(300);
             command["schedule_to_close_timeout"] = json!(600);
         }
-        let (status, body) = if abandon {
+        let (status, body) = if cooperative {
             request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
                 completion(&task, json!([command])), PROTOCOL).await
         } else {

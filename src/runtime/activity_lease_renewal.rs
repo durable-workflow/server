@@ -121,10 +121,8 @@ store_methods! {
         let at = now();
         let mut status = if leased_by_owner {
             let task = rows.task.as_ref().expect("task checked above");
-            let mut expires = at + chrono::Duration::seconds(self.activity_task_lease_seconds);
-            if let Some(current) = DB::optional_instant(task, "lease_expires_at")?.filter(|current| *current > expires) {
-                expires = current;
-            }
+            let run = rows.run.as_ref().expect("an attempt that can continue has a run");
+            let expires = self.renewed_activity_lease(run, rows.abandoned, task)?;
             Self::query("UPDATE activity_attempts SET lease_expires_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(expires))
                 .bind(attempt_id)
@@ -152,6 +150,24 @@ store_methods! {
         status["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
         status["server_capabilities"] = capabilities_slot();
         Ok(status)
+    }
+
+    /// When the lease of an activity ends that a worker took at `leased_at`. The
+    /// run's cancellation changes nothing about the lease of an activity that a
+    /// worker had before the request, so that no step runs twice. What a worker
+    /// takes after it gets the lease of a cleanup.
+    pub(super) fn activity_lease(&self, run: &DB::Row, run_closed: bool, leased_at: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let (at, ordinary) = (now(), self.activity_task_lease_seconds);
+        let after_request = !run_closed && DB::optional_instant(run, "cancellation_requested_at")?.is_some_and(|requested| leased_at >= requested);
+        let cleanup = if after_request { DB::optional_instant(run, "cancellation_deadline_at")? } else { None };
+        Ok(cleanup.map_or(at + chrono::Duration::seconds(ordinary), |deadline| super::cleanup_lease::expiry(at, deadline, ordinary)))
+    }
+
+    /// The lease after a heartbeat or a renewal, never less than the worker has
+    /// already.
+    pub(super) fn renewed_activity_lease(&self, run: &DB::Row, run_closed: bool, task: &DB::Row) -> Result<DateTime<Utc>> {
+        let lease = self.activity_lease(run, run_closed, DB::instant(task, "leased_at")?)?;
+        Ok(DB::optional_instant(task, "lease_expires_at")?.map_or(lease, |current| current.max(lease)))
     }
 
     /// `RuntimePayloadCompletionLease::mayResume` for an activity: its task

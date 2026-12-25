@@ -20,10 +20,6 @@ pub(super) struct Delivery {
     pub(super) attempt_id: String,
     registration_digest: [u8; 32],
     pub(super) admitted: bool,
-    /// Reserved in a cancelled run, for its cleanup or as an activity the
-    /// cancellation leaves open. Only strict Avro JSON workers get these.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) cancelled_run: bool,
 }
 
 pub(super) struct Start<'a> {
@@ -40,7 +36,7 @@ fn registration_digest(token: &str) -> [u8; 32] {
 }
 
 impl Delivery {
-    pub(super) fn for_registration<DB: Backend>(worker: &DB::Row, cancelled_run: bool) -> Result<Option<Self>> {
+    pub(super) fn for_registration<DB: Backend>(worker: &DB::Row) -> Result<Option<Self>> {
         let supported = DB::optional_document_row(worker, "capabilities")?
             .as_ref()
             .and_then(Value::as_array)
@@ -53,7 +49,6 @@ impl Delivery {
                 attempt_id: store::id(),
                 registration_digest: registration_digest(&token),
                 admitted: false,
-                cancelled_run,
             }),
         )
     }
@@ -79,6 +74,13 @@ impl Delivery {
 
 const RECEIPT_PREFIX: &str = "dw-native-activity-release:";
 const RECEIPT_RETENTION_SECONDS: i64 = 600;
+
+/// Whether a worker may start its reserved activity.
+enum Admission<R> {
+    Open { activity: R, run: std::sync::Arc<R>, closed: bool },
+    /// Not any more, and the reservation goes back to the queue.
+    Refused(&'static str),
+}
 
 struct Request<'a> {
     attempt_id: &'a str,
@@ -164,30 +166,25 @@ store_methods! {
         Ok((task, payload, delivery))
     }
 
-    /// The activity, with its run when this is part of that run's cleanup.
     async fn delivery_activity(
         tx: &mut Transaction<'_, DB>, task: &DB::Row, payload: &Value, at: DateTime<Utc>, delivery: &Delivery,
-    ) -> Result<(DB::Row, Option<std::sync::Arc<DB::Row>>)> {
+    ) -> Result<Admission<DB::Row>> {
         let activity_id = text(payload, "activity_execution_id")?;
         let run_id = DB::string(task, "workflow_run_id")?;
         let activity = Self::query("SELECT * FROM activity_executions WHERE id=$1 AND workflow_run_id=$2")
             .bind(activity_id).bind(&run_id).fetch_optional(&mut **tx).await?.ok_or_else(stale_delivery)?;
-        let (run, closed) = if delivery.cancelled_run {
-            Self::activity_run(tx, &run_id, &activity).await?
-        } else {
-            (Self::active_run(tx, &run_id).await?, false)
-        };
-        if Self::cancellation_request(&run)?.is_some() && !delivery.admitted && !delivery.cancelled_run {
-            return Err(refuse(StatusCode::CONFLICT, "activity_delivery_cancelled"));
-        }
+        let (run, closed) = Self::activity_run(tx, &run_id, &activity).await?;
         let expected = if delivery.admitted { "running" } else { "pending" };
         if DB::string(&activity, "status")? != expected {
             return Err(stale_delivery());
         }
         if activity_deadlines::expired_kind::<DB>(&activity, at)?.is_some() {
-            return Err(refuse(StatusCode::CONFLICT, "activity_deadline_expired"));
+            return Ok(Admission::Refused("activity_deadline_expired"));
         }
-        Ok((activity, (delivery.cancelled_run && !closed).then_some(run)))
+        if !delivery.admitted && Self::cancellation_may_end(tx, &run, &activity).await? {
+            return Ok(Admission::Refused("activity_delivery_cancelled"));
+        }
+        Ok(Admission::Open { activity, run, closed })
     }
 
     pub(crate) async fn admit_activity_delivery(&self, task_id: &str, body: Value) -> Result<Value> {
@@ -195,7 +192,18 @@ store_methods! {
         let mut tx = self.begin().await?;
         let (task, mut payload, mut delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
         let at = store::now();
-        let (activity, cleanup) = Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await?;
+        let (activity, run, closed) = match Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await? {
+            Admission::Open { activity, run, closed } => (activity, run, closed),
+            // The worker won't start it, so it keeps nothing.
+            Admission::Refused(reason) => {
+                if !delivery.admitted {
+                    Self::return_activity_delivery(&mut tx, &task, payload, &delivery, "released", at).await?;
+                    tx.commit().await?;
+                    self.wake.notify_waiters();
+                }
+                return Err(refuse(StatusCode::CONFLICT, reason));
+            }
+        };
         let (attempt, expires, deadlines) = if delivery.admitted {
             if DB::optional_string(&activity, "current_attempt_id")?.as_deref() != Some(request.attempt_id) {
                 return Err(stale_delivery());
@@ -205,13 +213,11 @@ store_methods! {
         } else {
             let attempt = DB::number(&task, "attempt_count")?.checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
-            let expires = match cleanup {
-                Some(run) => self.cancellation_lease_expiry(&run)?,
-                None => at + chrono::Duration::seconds(self.activity_task_lease_seconds),
-            };
+            let leased_at = DB::instant(&task, "leased_at")?;
+            let expires = self.activity_lease(&run, closed, leased_at)?;
             let start = Start {
                 attempt_id: request.attempt_id, attempt, worker_id: request.owner,
-                leased_at: DB::instant(&task, "leased_at")?, expires, started_at: at,
+                leased_at, expires, started_at: at,
             };
             let deadlines = Self::start_activity_attempt(&mut tx, &task, &activity, start).await?;
             delivery.admitted = true;
@@ -254,9 +260,8 @@ store_methods! {
         if delivery.admitted {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
-        let at = store::now();
-        Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await?;
-        Self::return_activity_delivery(&mut tx, &task, payload, &delivery, "released", at).await?;
+        // Whatever became of the activity, a worker can give it back.
+        Self::return_activity_delivery(&mut tx, &task, payload, &delivery, "released", store::now()).await?;
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(response)
@@ -278,12 +283,10 @@ store_methods! {
         if delivery.admitted {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
-        let at = store::now();
-        Self::delivery_activity(&mut tx, &row, &payload, at, &delivery).await?;
         if let Some((key, mark)) = mark {
             payload[key] = mark;
         }
-        Self::return_activity_delivery(&mut tx, &row, payload, &delivery, "released", at).await?;
+        Self::return_activity_delivery(&mut tx, &row, payload, &delivery, "released", store::now()).await?;
         if let Some(request_id) = poll_request_id {
             Self::query("DELETE FROM dw_poll_receipts WHERE worker_id=$1 AND kind='activity' AND request_id=$2 AND namespace=$3")
                 .bind(request.owner).bind(request_id).bind(self.namespace.as_ref()).execute(&mut *tx).await?;

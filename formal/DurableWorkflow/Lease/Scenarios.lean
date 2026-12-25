@@ -346,10 +346,21 @@ def scenarios : List Scenario := [
     act .complete "a" ("a", 1) 1,
     repair, poll "b",
     act .complete "a" ("a", 1) 1], false, true⟩,
-  ⟨"activity-abandoned-provisional-refused-after-cooperative-cancel", .activity, [
+  ⟨"activity-abandoned-provisional-starts-after-cooperative-cancel", .activity, [
     register "a", poll "a" true, cancelRunCooperatively,
     act .admit "a" ("a", 1) 1,
-    act .release "a" ("a", 1) 1], true, false⟩,
+    act .release "a" ("a", 1) 1,
+    act .complete "a" ("a", 1) 1], true, false⟩,
+  ⟨"activity-abandoned-provisional-returned-after-cooperative-cancel", .activity, [
+    register "a", register "b", poll "a" true, cancelRunCooperatively,
+    act .release "a" ("a", 1) 1,
+    act .admit "a" ("a", 1) 1,
+    poll "b",
+    act .complete "b" ("b", 1) 2], true, false⟩,
+  ⟨"activity-provisional-refused-after-cooperative-cancel", .activity, [
+    register "a", poll "a" true, cancelRunCooperatively,
+    act .admit "a" ("a", 1) 1,
+    act .release "a" ("a", 1) 1], false, false⟩,
   ⟨"activity-abandoned-refused-after-terminate", .activity, [
     register "a", poll "a", terminateRun,
     act .heartbeat "a" ("a", 1) 1,

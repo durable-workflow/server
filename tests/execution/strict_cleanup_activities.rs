@@ -8,7 +8,7 @@ use durable_workflow_server::runtime::StructuralLimits;
 const PROTOCOL: &str = "1.20";
 const LONG_AGO: &str = "'2020-01-02 03:04:05.000000'";
 
-fn strict(runtime: Runtime) -> Runtime {
+pub(super) fn strict(runtime: Runtime) -> Runtime {
     runtime
         .with_avro_json_activity_poll(true)
         .with_avro_json_activity_worker_input(true)
@@ -17,7 +17,7 @@ fn strict(runtime: Runtime) -> Runtime {
 }
 
 /// Registers a worker for `clean` that confirms what it takes. Its token.
-async fn registers(app: &Router, id: &str, strict: bool) -> Value {
+pub(super) async fn registers(app: &Router, id: &str, strict: bool) -> Value {
     let capabilities = if strict {
         json!(["avro_json_strict_v1", "avro_json_activity_arguments_v2", "activity_delivery_release_v1"])
     } else {
@@ -29,7 +29,7 @@ async fn registers(app: &Router, id: &str, strict: bool) -> Value {
     body["registration_token"].clone()
 }
 
-async fn polls(app: &Router, id: &str, token: &Value, poll: &str) -> Value {
+pub(super) async fn polls(app: &Router, id: &str, token: &Value, poll: &str) -> Value {
     let (status, body) = request_protocol(app, "POST", "/api/worker/activity-tasks/poll", json!({"worker_id":id,"task_queue":"test",
         "timeout_seconds":0,"poll_request_id":poll,"registration_token":token}), PROTOCOL).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -37,7 +37,7 @@ async fn polls(app: &Router, id: &str, token: &Value, poll: &str) -> Value {
 }
 
 /// The next reservation of a strict worker, once there is one.
-async fn reserves(app: &Router, id: &str, token: &Value) -> Value {
+pub(super) async fn reserves(app: &Router, id: &str, token: &Value) -> Value {
     for turn in 0..200 {
         let task = polls(app, id, token, &format!("{id}-{turn}-{}", ulid::Ulid::new())).await;
         if task.is_object() {
@@ -49,7 +49,7 @@ async fn reserves(app: &Router, id: &str, token: &Value) -> Value {
     panic!("{id} never got the activity");
 }
 
-async fn acts(app: &Router, task: &Value, token: &Value, route: &str, extra: Value) -> (StatusCode, Value) {
+pub(super) async fn acts(app: &Router, task: &Value, token: &Value, route: &str, extra: Value) -> (StatusCode, Value) {
     let mut body = extra;
     for field in ["lease_owner", "activity_attempt_id"] {
         body[field] = task[field].clone();
@@ -58,19 +58,19 @@ async fn acts(app: &Router, task: &Value, token: &Value, route: &str, extra: Val
     request_protocol(app, "POST", &format!("/api/worker/activity-tasks/{}/{route}", task["task_id"].as_str().unwrap()), body, PROTOCOL).await
 }
 
-async fn does(app: &Router, task: &Value, token: &Value, route: &str, extra: Value) -> Value {
+pub(super) async fn does(app: &Router, task: &Value, token: &Value, route: &str, extra: Value) -> Value {
     let (status, body) = acts(app, task, token, route, extra).await;
     assert_eq!(status, StatusCode::OK, "{route}: {body}");
     body
 }
 
-async fn refused(app: &Router, task: &Value, token: &Value, route: &str, reason: &str) {
+pub(super) async fn refused(app: &Router, task: &Value, token: &Value, route: &str, reason: &str) {
     let (status, body) = acts(app, task, token, route, json!({})).await;
     assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!(reason)), "{route}: {body}");
 }
 
 /// What a script sends: the result in Avro JSON.
-async fn finishes(app: &Router, task: &Value, token: &Value) {
+pub(super) async fn finishes(app: &Router, task: &Value, token: &Value) {
     let done = does(app, task, token, "complete",
         json!({"result":{"codec":"avro-json","value":{"value":{"durable_workflow.protocol.StringValue":{"string":"done"}}}}})).await;
     assert_eq!(done["recorded"], true, "{done}");
@@ -86,7 +86,7 @@ async fn cleaning(app: &Router, database: &TestDatabase, workflow: &str) -> (Val
     (run, task)
 }
 
-async fn count(app: &Router, workflow: &str, run: &Value, kind: &str) -> usize {
+pub(super) async fn count(app: &Router, workflow: &str, run: &Value, kind: &str) -> usize {
     payloads(&run_history(app, &json!(workflow), run).await, kind).len()
 }
 
@@ -96,12 +96,12 @@ async fn cleaned_up(app: &Router, workflow: &str, run: &Value) {
     assert_eq!(payloads(&history, "WorkflowCancelled")[0]["cancellation_cleanup"]["outcome"], "completed", "{history}");
 }
 
-async fn lose(database: &TestDatabase, task: &Value) {
+pub(super) async fn lose(database: &TestDatabase, task: &Value) {
     database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at={LONG_AGO} WHERE id='{}'",
         task["task_id"].as_str().unwrap()))).await;
 }
 
-fn seconds_left(answer: &Value) -> i64 {
+pub(super) fn seconds_left(answer: &Value) -> i64 {
     (chrono::DateTime::parse_from_rfc3339(answer["lease_expires_at"].as_str().unwrap()).unwrap().to_utc() - chrono::Utc::now()).num_seconds()
 }
 
@@ -130,7 +130,7 @@ async fn a_strict_worker_does_the_cleanup_of_a_cancelled_run() {
             let admitted = does(&app, &task, &token, "admit", json!({})).await;
             assert_eq!((&admitted["outcome"], &admitted["attempt_number"]), (&json!("admitted"), &json!(attempt)), "{workflow}: {admitted}");
             // As for every worker, the lease in a cleanup is short.
-            assert!((5..=10).contains(&seconds_left(&admitted)), "{workflow}: {admitted}");
+            assert!((45..=60).contains(&seconds_left(&admitted)), "{workflow}: {admitted}");
             assert_eq!(does(&app, &task, &token, "admit", json!({})).await["lease_expires_at"], admitted["lease_expires_at"], "{workflow}: a repeat");
             does(&app, &task, &token, "heartbeat", json!({})).await;
             does(&app, &task, &token, "renew-lease", json!({})).await;
@@ -223,7 +223,7 @@ async fn other_workers_keep_their_claim_in_a_cleanup() {
 
     let claimed = polls(&app, "sdk", &sdk, "claim").await;
     assert_eq!((claimed.get("admission_required"), &claimed["attempt_number"], &claimed["arguments"]["codec"]), (None, &json!(1), &json!("avro")), "{claimed}");
-    assert!((5..=10).contains(&seconds_left(&claimed)), "{claimed}");
+    assert!((45..=60).contains(&seconds_left(&claimed)), "{claimed}");
     let (_, payload) = text_rows(&database, "SELECT id,CAST(payload AS TEXT) FROM workflow_tasks WHERE status='leased'",
         "SELECT id,payload::text FROM workflow_tasks WHERE status='leased'",
         "SELECT CAST(id AS CHAR),CAST(payload AS CHAR) FROM workflow_tasks WHERE status='leased'").await.remove(0);

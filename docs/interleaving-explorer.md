@@ -57,6 +57,8 @@ until the run closes or nothing changes.
 | `message-once` | a signal or an update is applied once, and each update gets one answer, its own |
 | `update-closes` | every accepted update completes or fails; once the workflow has seen the run's cancellation, it closes with the run and needs no task |
 | `cleanup-runs` | a cancelled run whose worker takes every task never runs into the end of its cleanup time |
+| `shield-holds`, `refused-delivery-is-free` | a worker may confirm a reserved activity in a shield at any time, and a refused reservation is back in the queue |
+| `cancelled-step-stays-unstarted` | an activity that the run's cancellation ends doesn't start after the request |
 | `admission` | an open, bound run accepts a signal or update that its contract declares |
 | `history-sequence`, `history-append-only` | history has no gaps and is never rewritten |
 | `one-terminal-event` | there is exactly one terminal event, and it comes last (see below for the only events allowed after it) |
