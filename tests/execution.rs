@@ -153,6 +153,8 @@ mod timeout_cleanup;
 mod grouped_condition_waits;
 #[path = "execution/hand_out_failures.rs"]
 mod hand_out_failures;
+#[path = "execution/held_activities.rs"]
+mod held_activities;
 #[path = "execution/storage_admission.rs"]
 mod storage_admission;
 #[path = "execution/worker_contracts.rs"]

@@ -24,6 +24,11 @@ const CLOSE_MS: i64 = 5000;
 pub(crate) static STRETCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const WAITING: &str = "WorkflowTaskWaitingForHistory";
 
+/// A time in an answer of the Server.
+fn at(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok().map(|at| at.with_timezone(&chrono::Utc))
+}
+
 const TERMINAL_STATUSES: [&str; 6] = ["completed", "failed", "cancelled", "terminated", "timed_out", "continued"];
 const TERMINAL_EVENTS: [&str; 6] =
     ["WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated", "WorkflowTimedOut", "WorkflowContinuedAsNew"];
@@ -609,7 +614,8 @@ impl World {
     fn next_wake(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let parse = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&chrono::Utc));
         let scheduled =
-            self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now());
+            self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now())
+                .filter(|at| Some(*at) != self.cleanup_ends());
         [self.next_timer(), scheduled, self.paused()].into_iter().flatten().min()
     }
 
@@ -784,6 +790,7 @@ impl World {
         self.check_time_limit()?;
         self.check_conditions()?;
         self.check_messages()?;
+        self.check_released()?;
         self.check_waiting().await
     }
 
@@ -1895,6 +1902,27 @@ impl World {
             return Err(fail("shield-holds", format!("an activity in a shield may not start: {}", short(&answer, 300))));
         }
         Ok(())
+    }
+
+    /// The end of the cleanup time. A waiting activity that the cancellation
+    /// may end is out of its queue until then, or until the workflow answers.
+    fn cleanup_ends(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let request = self.history.iter().find(|event| event["event_type"] == "CooperativeCancellationRequested")?;
+        at(&request["payload"]["cancellation"]["cleanup_deadline_at"])
+    }
+
+    /// Once the workflow has answered its cancellation, no activity that it
+    /// left open is still out of its queue.
+    fn check_released(&self) -> Check {
+        let Some(until) = self.cleanup_ends().filter(|_| !self.closed()) else { return Ok(()) };
+        let tasks = self.debug["pending_workflow_tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let answered = self.history.iter().any(|event| event["event_type"] == "CooperativeCancellationDelivered")
+            || !tasks.iter().any(|task| task["task_type"] == "workflow");
+        let held = |task: &&Value| task["task_type"] == "activity" && task["status"] == "ready" && at(&task["available_at"]) == Some(until);
+        match tasks.iter().find(held) {
+            Some(task) if answered => Err(fail("answered-is-released", format!("an activity is still held: {}", short(task, 600)))),
+            _ => Ok(()),
+        }
     }
 
     /// An activity from before the request that the cancellation ended never

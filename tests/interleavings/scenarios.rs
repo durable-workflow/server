@@ -214,6 +214,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-held",
+            summary: "a cancellation comes while activities wait for a worker, one of them in a shield that only the worker knows",
+            workflow_type: "explore.held",
+            activity_types: &["kept", "plain", "cleanup"],
+            declarations: vec![("n".into(), Value::Null)],
+            events: vec![Event::Start, Event::Cancel],
+            script: held_steps,
+            activity: |_| ActivityRules::default(),
+            admits: true,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (120, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "time-limit",
             summary: "a signal and a wait's time limit come due in either order, with and without a worker",
             workflow_type: "explore.limit",
@@ -836,6 +852,26 @@ fn reserved_steps(turn: &Turn) -> Step {
     }
     if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str() {
         return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 3, "call_kind": "activity"}));
+    }
+    Step::Complete(if scheduled("plain") { vec![] } else { vec![schedule("plain", json!({}))] })
+}
+
+/// An activity in a shield of the worker's own, so that the Server can't know
+/// that the cancellation leaves it open, and then one without a shield. The
+/// workflow takes the cancellation only after the first.
+fn held_steps(turn: &Turn) -> Step {
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    let scheduled = |name: &str| turn.of("ActivityScheduled").any(|event| event["payload"]["activity_type"] == name);
+    if outcome(turn, "kept").is_none() {
+        return Step::Complete(if scheduled("kept") { vec![] } else { vec![schedule("kept", json!({}))] });
+    }
+    if outcome(turn, "plain").is_some() {
+        return Step::Complete(vec![complete_workflow("all")]);
+    }
+    if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str() {
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 2, "call_kind": "activity"}));
     }
     Step::Complete(if scheduled("plain") { vec![] } else { vec![schedule("plain", json!({}))] })
 }
