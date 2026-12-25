@@ -1287,7 +1287,7 @@ impl World {
         if status != StatusCode::OK {
             return Err(fail("worker-polls", format!("workflow poll -> {status}: {}", short(&answer, 300))));
         }
-        let mut task = answer["task"].clone();
+        let task = answer["task"].clone();
         if !task.is_object() {
             return Ok(false);
         }
@@ -1310,14 +1310,7 @@ impl World {
         };
         if self.checking {
             let (_, again) = self.server.call("POST", &receipt.path, receipt.body.clone()).await;
-            // A cancelled run's lease lasts ten seconds of real time. If the
-            // machine stalled for that long, the repeat leases the task anew.
-            let ended = task["lease_expires_at"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                .is_some_and(|at| at <= self.server.now());
-            if ended && again["task"]["task_id"] == task["task_id"] {
-                eprintln!("a lease ended between two polls: slowest exchange {:.1}s, {}", self.server.slowest.0.as_secs_f64(), self.server.slowest.1);
-                task = again["task"].clone();
-            } else if again["task"]["task_id"] != task["task_id"] || again["task"]["workflow_task_attempt"] != task["workflow_task_attempt"] {
+            if again["task"]["task_id"] != task["task_id"] || again["task"]["workflow_task_attempt"] != task["workflow_task_attempt"] {
                 return Err(fail("idempotent-retry", format!("repeating a workflow poll leased {} after {id}", again["task"]["task_id"])));
             }
         }
@@ -1650,7 +1643,8 @@ impl World {
         self.seen_through = self.seen_through.max(snapshot);
     }
 
-    /// Moves the clock. The time that the steps themselves took is part of it,
+    /// Moves the clock. The time that the steps themselves took, a few
+    /// milliseconds each, is part of it,
     /// so a jump that ends within moments of another deadline passes it in one
     /// execution and not in the next. It then goes on until clearly after it.
     async fn move_clock(&mut self, seconds: i64) {
