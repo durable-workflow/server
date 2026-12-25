@@ -340,7 +340,7 @@ x-durable-workflow-cancellation-scope-execution:
     ready: { try_cancel: on_receipt, abandon: on_receipt, wait_cancellation_completed: on_resolution, already_terminal: on_resolution }
     not_ready: { status: 409, delivered: false, reason: cancellation_scope_child_completion_not_established }
     child_requested_by_a_failed_group_of_this_run: { request_outcome: accepted, request: the_groups_request_is_kept }
-    competing_child_root: { status: 409, reason: cancellation_scope_child_request_refused, recorded: false }
+    child_already_being_cancelled: { request_outcome: accepted, request: the_childs_first_request_is_kept }
   competing_roots: { event: CancellationScopeRequestConflicted, reason: cancellation_root_conflict, recorded: once_per_parent_and_incoming_root }
 x-durable-workflow-cooperative-cancellation-contract:
   status: stable
