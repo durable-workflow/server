@@ -113,11 +113,12 @@ impl QueryTaskConfig {
 }
 
 pub(super) fn now() -> DateTime<Utc> {
-    let now = Utc::now();
+    #[cfg(not(debug_assertions))]
+    let micros = Utc::now().timestamp_micros();
     // Debug builds follow the simulated clock, as `store::now` does.
     #[cfg(debug_assertions)]
-    let now = now + chrono::Duration::milliseconds(super::simulation::clock_offset_ms());
-    DateTime::from_timestamp_micros(now.timestamp_micros()).expect("current UTC time")
+    let micros = super::simulation::clock_us();
+    DateTime::from_timestamp_micros(micros).expect("current UTC time")
 }
 
 pub(super) fn wire(time: DateTime<Utc>) -> String {

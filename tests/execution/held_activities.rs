@@ -215,3 +215,27 @@ async fn a_forgotten_hold_ends_with_the_next_repair_pass() {
     runtime.close().await;
     database.remove().await;
 }
+
+// More activities than one statement holds. One of them must go on.
+#[tokio::test]
+async fn a_request_holds_every_activity_that_it_may_end() {
+    let database = TestDatabase::new().await;
+    let runtime = strict(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let first = registers(&app, "first", false).await;
+    let run = start(&app, "many").await["run_id"].clone();
+    let mut steps = vec![clean(); 120];
+    steps[70]["cancellation_policy"] = json!("abandon");
+    completes(&app, &claim(&app, &run).await, json!(steps)).await;
+    cancel(&app, &database, "many").await;
+    assert_eq!(held(&database).await, 119);
+    let task = takes_at_once(&app, &first, "the one that goes on").await;
+    does(&app, &task, &first, "admit", json!({})).await;
+    takes_nothing(&app, "first", &first, "the others wait").await;
+    waits(&app, &claim(&app, &run).await).await;
+    assert_eq!(held(&database).await, 0);
+    takes_at_once(&app, &first, "the workflow leaves them open").await;
+    runtime.close().await;
+    database.remove().await;
+}

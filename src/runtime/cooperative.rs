@@ -47,6 +47,12 @@ const FORGOTTEN_HOLDS: &str = "SELECT DISTINCT r.id FROM workflow_runs r JOIN wo
     AND (r.cancellation_delivered_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workflow_tasks w WHERE w.workflow_run_id=r.id \
         AND w.task_type='workflow' AND w.status IN ('ready','leased'))) LIMIT 100";
 
+/// Holds up to fifty waiting activities of a run at once. The caller fills
+/// slots that it doesn't need with an ID it has already bound.
+const HOLD_MANY: &str = "UPDATE workflow_tasks SET available_at=$1 WHERE status='ready' AND id IN ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,\
+    $27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51)";
+const HOLD_SLOTS: usize = 50;
+
 /// How often the maintenance loop looks for forgotten holds.
 const FORGOTTEN_HOLDS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -307,13 +313,17 @@ where
     /// answered the cancellation. A held activity is available again at the
     /// very end of the cleanup time, and that's how one is known.
     pub(super) async fn hold_activity_back(tx: &mut Transaction<'_, DB>, task_id: &str, run: &DB::Row) -> Result<()> {
-        // At the deadline itself, the run is about to be closed.
-        let soon = now() + chrono::Duration::seconds(2);
-        let until = DB::optional_instant(run, "cancellation_deadline_at")?.map_or(soon, |deadline| deadline.max(soon));
         Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status='ready'")
-            .bind(DB::bind_time(until)).bind(task_id).execute(&mut **tx).await?;
+            .bind(DB::bind_time(Self::held_until(run)?)).bind(task_id).execute(&mut **tx).await?;
         tx.summary_changed(&DB::string(run, "id")?);
         Ok(())
+    }
+
+    /// The end of the cleanup time. Once that has come, the run is about to be
+    /// closed, and a short wait is enough.
+    fn held_until(run: &DB::Row) -> Result<DateTime<Utc>> {
+        let soon = now() + chrono::Duration::seconds(2);
+        Ok(DB::optional_instant(run, "cancellation_deadline_at")?.map_or(soon, |deadline| deadline.max(soon)))
     }
 
     /// Holds what the new request may end, so that no poll has to look at it.
@@ -335,13 +345,22 @@ where
         {
             options.insert(DB::string(&activity, "id")?, DB::optional_document_row(&activity, "activity_options")?.unwrap_or(Value::Null));
         }
+        let mut held = Vec::new();
         for task in &tasks {
             let payload = DB::optional_document_row(task, "payload")?.unwrap_or(Value::Null);
             if let Some(activity) = payload["activity_execution_id"].as_str()
                 && options.get(activity).is_some_and(|options| reach.may_end(activity, options))
             {
-                Self::hold_activity_back(tx, &DB::string(task, "id")?, &run).await?;
+                held.push(DB::string(task, "id")?);
             }
+        }
+        let until = Self::held_until(&run)?;
+        for some in held.chunks(HOLD_SLOTS) {
+            let mut update = Self::query(HOLD_MANY).bind(DB::bind_time(until));
+            for slot in 0..HOLD_SLOTS {
+                update = update.bind(some.get(slot).unwrap_or(&some[0]).as_str());
+            }
+            update.execute(&mut **tx).await?;
         }
         Ok(())
     }
