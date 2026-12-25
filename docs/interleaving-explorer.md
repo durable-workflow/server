@@ -125,7 +125,7 @@ allow these, and nothing else:
   left to the other start and to the walks.
 - **Replayed prefixes.** Before its last step, each ordering must be in the
   state that its earlier steps reached when they were first explored.
-  Otherwise the run fails with `prefix-replays`, because the search would no
+  Otherwise the run fails with `explorer-repeat`, because the search would no
   longer explore what it reports. The failure names what differs.
 - **Seeded random walks.** Walks use SplitMix64, so the same seed gives the
   same walk. Each walk ends with a drain.
@@ -148,7 +148,7 @@ DW_EXPLORER_REPLAY='scope-cancel:register[s],start,poll-workflow,turn-step,turn-
 
 With `DW_EXPLORER_REPEAT=200`, the same command runs the steps 200 times and
 fails if they reach different states. It prints what differs. Use it for a
-`prefix-replays` finding: either the Server decides something by chance, or
+`explorer-repeat` finding: either the Server decides something by chance, or
 the steps depend on how long they take.
 
 A clock step that would end within five seconds of another deadline goes on
@@ -156,9 +156,9 @@ until two seconds after it, for that reason. The order in which the step ends
 before that deadline is then missing, so the coverage counts such steps. Give
 the scenario deadlines that lie further apart, so that both orders are explored.
 
-Leases run in real time too, and a cancelled run's lease lasts only ten
-seconds. A finding names its slowest exchange, which tells whether the machine
-stalled.
+The simulated clock goes on by at most 20 milliseconds during one exchange, so
+a machine that stalls ends no pause and no lease. A finding names its slowest
+exchange in real time.
 
 ## What a run covered
 

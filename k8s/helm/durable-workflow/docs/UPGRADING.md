@@ -66,6 +66,17 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.26.0 / Server 3.78.0 (native)
+
+Chart 6.26.0 selects [native Server 3.78.0](../../../../docs/releases/3.78.0.md).
+It uses the same database schema and the same SDKs as 3.77.1, so an upgrade from
+chart 6.25.0 needs no schema step and no new workers, and the chart's values are
+unchanged. From an older chart, go to 6.25.0 first.
+
+- **One workflow can't stop a task queue any more.** If the Server can't hand out a
+  workflow's task, it goes on with the others, and the workflow says what is wrong.
+- **Names, memos and search attributes with a NUL character are refused** with `422`.
+
 ### Chart 6.25.0 / Server 3.77.1 (native)
 
 Chart 6.25.0 selects [native Server 3.77.1](../../../../docs/releases/3.77.1.md).

@@ -31,7 +31,7 @@ pub(super) const CAPABILITY: &str = "avro_json_workflow_task_responses_v1";
 /// rely on it.
 pub(super) const CAPABILITY_V2: &str = "avro_json_workflow_task_responses_v2";
 const METRIC: &str = "dw_avro_json_workflow_task_fallbacks_total";
-pub(super) const AUTHORITY_TIMEOUT: Duration = Duration::from_millis(100);
+pub(super) use super::avro_json_egress::AUTHORITY_TIMEOUT;
 /// The base64 text every binary Avro Value frame starts with: the
 /// single-object marker and the Value schema fingerprint.
 const FRAME_TEXT: &str = "wwHioz3/VYAiNw";

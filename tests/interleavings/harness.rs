@@ -95,6 +95,10 @@ async fn sqlite_template() -> Vec<(std::ffi::OsString, std::path::PathBuf)> {
     files.clone()
 }
 
+/// The most that the simulated clock goes on during one exchange. A slow machine
+/// then ends none of the pauses, of which the shortest lasts a second.
+const EXCHANGE_MS: i64 = 20;
+
 /// One exchange, kept for the failure report.
 #[derive(Clone)]
 pub(crate) struct Exchange {
@@ -119,8 +123,7 @@ pub(crate) struct Server {
     /// a live worker heartbeats every 10 seconds, and the Server offers
     /// update tasks only to a worker heard from in the last 60.
     pub(crate) heartbeat: Option<Value>,
-    /// The longest exchange, in real time. Leases run in real time too, so a
-    /// machine that stalls for seconds can end one.
+    /// The longest exchange, in real time.
     pub(crate) slowest: (std::time::Duration, String),
 }
 
@@ -155,6 +158,7 @@ impl Server {
 
     pub(crate) async fn call(&mut self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         let started = std::time::Instant::now();
+        simulation::limit_clock_ms(EXCHANGE_MS);
         let (status, answer) = exchange(self.router(), method.to_owned(), path.to_owned(), body.clone()).await;
         if started.elapsed() > self.slowest.0 {
             self.slowest = (started.elapsed(), format!("{method} {path}"));
@@ -194,6 +198,7 @@ impl Server {
     /// Moves the simulated clock forward, then runs one maintenance pass:
     /// due timers, activity deadlines and lease expiry, and repair.
     pub(crate) async fn advance(&mut self, seconds: i64) {
+        simulation::limit_clock_ms(EXCHANGE_MS);
         simulation::advance_clock_ms(seconds * 1000);
         self.advanced_seconds += seconds;
         self.exchanges.push(Exchange { line: format!("clock +{seconds}s (total +{}s), maintenance tick", self.advanced_seconds) });
@@ -214,7 +219,7 @@ impl Server {
 
     /// The Server's clock, simulated offset included.
     pub(crate) fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc::now() + chrono::Duration::milliseconds(simulation::clock_offset_ms())
+        chrono::DateTime::from_timestamp_micros(simulation::clock_us()).expect("current time")
     }
 }
 
