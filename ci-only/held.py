@@ -87,6 +87,19 @@ def phase(name, clients, queue, pollers, job=None, late=0):
         for at_ in ends: per[min(int((at_ - origin) // 5), len(per) - 1)] += 1
         SERIES.append(f"{name}: {'the cancellations took %.1f s; ' % (marks[1] - marks[0]) if job else ''}runs per second in each 5 s: {' '.join('%.1f' % (n / 5) for n in per[:int(took // 5)])}; the slowest run {max(trips):.1f} s")
 SERIES = []
+def one_run(size):
+    """One run with `size` open activities, cancelled once: alone, and beside the ordinary clients."""
+    name = f'big-{serial()}'; queue = f'queue-{name}'; register(name, queue, ['held-flow'], ['quick']); start(name, 'held-flow', queue); left = size
+    while left:
+        t = poll('workflow', name, queue, 30); assert t, 'no task for the big run'; n = min(left, 900); left -= n
+        flow_done(name, t, [{**activity('step'), 'queue': 'idle'} for _ in range(n)] + ([activity('quick')] if left else []))
+        if left:
+            a = poll('activity', name, queue, 30)
+            s, b = api(f"/worker/activity-tasks/{a['task_id']}/complete", {'activity_attempt_id': a['activity_attempt_id'], 'lease_owner': a['lease_owner'], **TOKEN[name], 'result': NOTHING}, True); assert s == 200, str(b)[:500]
+    def cancel():
+        began = time.perf_counter(); s, b = api(f'/workflows/{name}/cancel', {'cleanup_timeout_seconds': 3600}); assert s == 202, b
+        SERIES.append(f'one run with {size} open activities: the request took {(time.perf_counter() - began) * 1000:.0f} ms, one statement at most {float(sql("SELECT COALESCE(MAX(max_exec_time),0) FROM pg_stat_statements WHERE query LIKE \'UPDATE workflow_tasks SET available_at%\'")):.0f} ms, statements that hold: ' + sql("SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE query LIKE 'UPDATE workflow_tasks SET available_at%'"))
+    return cancel
 def usage():
     """CPU seconds of the database's container so far."""
     return int(next(l.split()[1] for l in sh('docker', 'exec', P + '-pg', 'cat', '/sys/fs/cgroup/cpu.stat').splitlines() if l.startswith('usage_usec'))) / 1e6
@@ -97,7 +110,7 @@ clean(); sh('docker', 'network', 'create', P)
 try:
     sh('docker', 'run', '-d', '--name', P + '-pg', '--network', P, '--memory', '4g', '-e', 'POSTGRES_DB=dw', '-e', 'POSTGRES_USER=dw', '-e', 'POSTGRES_PASSWORD=dw', 'postgres:18', '-c', 'shared_preload_libraries=pg_stat_statements')
     while subprocess.run(['docker', 'exec', P + '-pg', 'pg_isready', '-q', '-h', '127.0.0.1', '-U', 'dw']).returncode: time.sleep(.3)
-    env = sum((['-e', e] for e in ('DW_AUTH_TOKEN=dev-token', 'DB_CONNECTION=pgsql', f'DB_HOST={P}-pg', 'DB_PORT=5432', 'DB_DATABASE=dw', 'DB_USERNAME=dw', 'DB_PASSWORD=dw')), [])
+    env = sum((['-e', e] for e in ('DW_AUTH_TOKEN=dev-token', 'DB_CONNECTION=pgsql', f'DB_HOST={P}-pg', 'DB_PORT=5432', 'DB_DATABASE=dw', 'DB_USERNAME=dw', 'DB_PASSWORD=dw', 'DW_V2_LIMIT_PENDING_ACTIVITIES=6000')), [])
     sh('docker', 'run', '--rm', '--network', P, '--memory', '1g', *env, IMAGE, 'schema-bootstrap')
     sh('docker', 'run', '-d', '--name', P, '--network', P, '--memory', '2g', '-p', f'127.0.0.1:{PORT}:8080', *env, IMAGE)
     for _ in range(100):
@@ -125,6 +138,11 @@ try:
     for _ in range(2):
         phase('cancelled, no worker asks, own queues', 8, None, 0); phase('cancelled, 4 workers ask, own queues', 8, None, 4)
     phase('cancelled, 5 workers ask, same queue', 1, 'held', 4)
+    for size in (1, 2000, 5000):
+        for alone in (True, False):
+            cancel = one_run(size)
+            if alone: sql('SELECT pg_stat_statements_reset()'); cancel()
+            else: phase(f'one run with {size} open activities is cancelled, own queues', 8, None, 0, job=cancel)
     print('\n' + '\n'.join(SERIES))
     print('\n' + sql("SELECT calls||' x '||round(mean_exec_time::numeric,3)||' ms '||left(regexp_replace(query,'\\s+',' ','g'),140) FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 8"))
 finally:
