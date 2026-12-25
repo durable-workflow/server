@@ -66,7 +66,7 @@ async fn a_cleanup_has_time_left_after_a_worker_gave_its_task_up() {
         let workflow = format!("given-up-{cleanup}");
         start(&app, &workflow).await;
         let first = claim(&app).await;
-        assert!((55..=60).contains(&renewed(&app, &first).await), "nobody has cancelled the run");
+        assert!(renewed(&app, &first).await > 60, "nobody has cancelled the run, so the ordinary lease counts");
         let request_id = cancel(&app, &workflow, cleanup).await;
         // The worker had the task before the request, and learns of it now.
         let lease = renewed(&app, &first).await;
