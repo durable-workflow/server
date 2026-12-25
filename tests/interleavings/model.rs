@@ -2231,6 +2231,19 @@ impl World {
         if self.scenario.admits {
             self.check_ended_steps()?;
         }
+        // What the workflow has done counts: its run is cancelled only if it
+        // was given the cancellation, and otherwise says that it came too late
+        // (Server #2233).
+        let has = |kind: &str| self.history.iter().any(|event| event["event_type"] == kind);
+        let given = has("CooperativeCancellationDelivered") || has("CancellationScopeDelivered");
+        if has("CooperativeCancellationRequested") && !given && !skipped("own-end-counts") {
+            // An update that comes after the end is recorded behind it.
+            let end = self.history.iter().find(|event| matches!(event["event_type"].as_str(),
+                Some("WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled"))).unwrap_or(&Value::Null);
+            if end["event_type"] == "WorkflowCancelled" || !end["payload"]["cancellation_too_late"].is_object() {
+                return Err(fail("own-end-counts", format!("a cancellation that the workflow never got decided its end: {}", short(end, 300))));
+            }
+        }
         let expected = self.expected_status();
         if !expected.contains(&self.status.as_str()) {
             return Err(fail("expected-outcome", format!("the run closed {}, expected one of {expected:?}", self.status)));

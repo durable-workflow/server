@@ -309,6 +309,20 @@ where
             "history_refresh_page_token":"MA=="})))
     }
 
+    /// The delivery of a run's request to a workflow that waited inside a
+    /// scope: the event's ID and its place in the workflow.
+    pub(super) async fn delivered_in_scope(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str) -> Result<Option<(String, Option<i64>)>> {
+        for scope in Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CancellationScopeDelivered' ORDER BY sequence")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::document_row(&scope, "payload")?;
+            if super::cancellation_scopes::delivers_run_request(&payload, run_id, request_id) {
+                return Ok(Some((DB::string(&scope, "id")?, payload["sequence"].as_i64())));
+            }
+        }
+        Ok(None)
+    }
+
     /// The completion guard for an explicit child or activity cancellation
     /// policy: a cooperative claim, else PHP's 409 naming what is unavailable.
     #[allow(clippy::too_many_arguments)]
@@ -1154,17 +1168,10 @@ where
             }
         }
         // A workflow that waits inside a scope gets the run's cancellation there.
-        if delivery_id.is_none() && DB::optional_number(run, "cancellation_delivery_sequence")?.is_none() {
-            for scope in Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CancellationScopeDelivered' ORDER BY sequence")
-                .bind(&run_id).fetch_all(&mut **tx).await?
-            {
-                let payload = DB::document_row(&scope, "payload")?;
-                if super::cancellation_scopes::delivers_run_request(&payload, &run_id, &request_id) {
-                    delivery_id = Some(DB::string(&scope, "id")?);
-                    delivery_sequence = payload["sequence"].as_i64();
-                    break;
-                }
-            }
+        if delivery_id.is_none() && DB::optional_number(run, "cancellation_delivery_sequence")?.is_none()
+            && let Some((event_id, sequence)) = Self::delivered_in_scope(tx, &run_id, &request_id).await?
+        {
+            (delivery_id, delivery_sequence) = (Some(event_id), sequence);
         }
         // An error before the workflow got the cancellation isn't its cleanup's.
         let failure = failure.filter(|_| delivery_id.is_some());

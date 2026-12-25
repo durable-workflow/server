@@ -10,3 +10,6 @@ pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequen
 pub(super) const CLAIM_STARTED_AT: &str = "started_at";
 /// Marks the workflow task that a repair created for a waiting run without one.
 pub(super) const IDLE_REPAIR: &str = "idle_repair";
+/// What the closing event keeps of a cancellation that the workflow was never
+/// given: it had ended by itself.
+pub(super) const TOO_LATE: &str = "cancellation_too_late";

@@ -847,6 +847,10 @@ The time for the cleanup is the only limit. `continue_as_new` closes the run as
 `cancelled` and starts no new run. See
 [cancellation in a worker](contracts/worker-cancellation.md).
 
+If the workflow ends before it is given the cancellation, its own end counts:
+the run completes with its result or fails with its error, and
+`cancellation_too_late` says that somebody asked to cancel it.
+
 The cancellation can also be requested while a worker runs a task without
 knowing of it. If the task then ends in a step that the cancellation should
 reach first, such as a parallel group, a child workflow or a wait that stays
@@ -1619,7 +1623,8 @@ protocol 1.20 to inspect already recorded evidence.
 The `durable-workflow.cancellation-cascade/v1` view joins the original root
 request, its immutable cleanup deadline, each visible run's local request and
 lifecycle, child propagation, activity fencing and matching stop receipts,
-cleanup lease recovery, and the recorded terminal cleanup outcome. Selecting a
+cleanup lease recovery, and the recorded terminal cleanup outcome. The outcome
+is `too_late` if the workflow ended before it was given the request. Selecting a
 historical run keeps that run selected. Every related run is checked against
 the namespace before its identity or history is returned. Activity fencing
 alone does not prove that its callback stopped. Recovery records identify the
