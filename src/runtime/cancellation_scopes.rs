@@ -1215,15 +1215,15 @@ fn matches_shape(event: &Event, kind: &str) -> bool {
 
 /// `validateCallBoundary`: the boundary is at most the next sequence, its
 /// typed history matches the call, and it did not resolve before the
-/// request.
-pub(super) fn call_boundary(events: &[Event], next: i64, request_sequence: i64, boundary: &Boundary) -> Option<&'static str> {
+/// request. `known` is the last event the worker's claim has seen.
+pub(super) fn call_boundary(events: &[Event], next: i64, request_sequence: i64, known: i64, boundary: &Boundary) -> Option<&'static str> {
     if boundary.sequence > next {
         return Some("cancellation_delivery_sequence_mismatch");
     }
     match boundary.kind.as_str() {
         "parallel" if boundary.sequence == next => return None,
-        "parallel" => return parallel_eligibility(events, boundary.sequence, boundary.span, request_sequence),
-        "selection_handle" => return selection_boundary(events, next, request_sequence, boundary),
+        "parallel" => return parallel_eligibility(events, boundary.sequence, boundary.span, request_sequence, known),
+        "selection_handle" => return selection_boundary(events, next, request_sequence, known, boundary),
         _ => {}
     }
     let typed: Vec<&Event> = events
@@ -1240,7 +1240,7 @@ pub(super) fn call_boundary(events: &[Event], next: i64, request_sequence: i64, 
 /// is awaited at the next sequence over an operation range already authored
 /// below it. A range of one is eligible unless it resolved before the
 /// request; a wider range is one group, checked as a parallel boundary.
-fn selection_boundary(events: &[Event], next: i64, request_sequence: i64, boundary: &Boundary) -> Option<&'static str> {
+fn selection_boundary(events: &[Event], next: i64, request_sequence: i64, known: i64, boundary: &Boundary) -> Option<&'static str> {
     let start = boundary.operation_sequence?;
     let span = boundary.operation_span;
     if boundary.sequence != next || start >= next || span > next - start {
@@ -1256,7 +1256,7 @@ fn selection_boundary(events: &[Event], next: i64, request_sequence: i64, bounda
         return Some("cancellation_delivery_sequence_mismatch");
     }
     if span > 1 {
-        return parallel_eligibility(events, start, span, request_sequence);
+        return parallel_eligibility(events, start, span, request_sequence, known);
     }
     resolved_before(events, start, request_sequence).then_some("cancellation_delivery_not_eligible")
 }
@@ -1271,11 +1271,10 @@ fn group_path(events: &[Event], sequence: i64) -> Vec<Value> {
 }
 
 /// `CooperativeCancellationDelivery::parallelEligibility` (Server #1808):
-/// every member of the group at `sequence` with `span` members belongs to
-/// it at its index; the group is not eligible when a member failed, was
-/// cancelled or timed out, or its selection resolved, before the request,
-/// or when every member resolved before it.
-fn parallel_eligibility(events: &[Event], sequence: i64, span: i64, request_sequence: i64) -> Option<&'static str> {
+/// every member of the group at `sequence` with `span` members belongs to it at
+/// its index, and the workflow still waited for the group when the cancellation
+/// was requested (Server #2252). [`group_stands`] says when it does.
+fn parallel_eligibility(events: &[Event], sequence: i64, span: i64, request_sequence: i64, known: i64) -> Option<&'static str> {
     let path = group_path(events, sequence);
     let Some(index) = path.iter().position(|group| {
         group["parallel_group_base_sequence"].as_i64() == Some(sequence) && group["parallel_group_size"].as_i64() == Some(span)
@@ -1283,30 +1282,84 @@ fn parallel_eligibility(events: &[Event], sequence: i64, span: i64, request_sequ
         return Some("cancellation_delivery_shape_mismatch");
     };
     let group = &path[index];
-    let mut all_resolved = true;
     for offset in 0..span {
-        let member = sequence + offset;
-        let member_path = group_path(events, member);
-        let Some(at) = member_path.get(index) else {
+        let member_path = group_path(events, sequence + offset);
+        if member_path.get(index).is_none_or(|at| at["parallel_group_id"] != group["parallel_group_id"]
+            || at["parallel_group_index"].as_i64() != Some(offset))
+        {
             return Some("cancellation_delivery_shape_mismatch");
-        };
-        if at["parallel_group_id"] != group["parallel_group_id"] || at["parallel_group_index"].as_i64() != Some(offset) {
-            return Some("cancellation_delivery_shape_mismatch");
-        }
-        all_resolved &= resolved_before(events, member, request_sequence);
-        if events.iter().any(|event| {
-            event.sequence < request_sequence
-                && event.payload["sequence"] == member
-                && matches!(event.kind.as_str(), "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut"
-                    | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated")
-        }) {
-            return Some("cancellation_delivery_not_eligible");
         }
     }
-    let selected = events.iter().any(|event| {
-        event.sequence < request_sequence && event.kind == "SelectionResolved" && event.payload["selection_group_id"] == group["parallel_group_id"]
+    let waits = match group_stands(events, sequence, span, index, request_sequence) {
+        Stands::Open => true,
+        // A race is decided by its first failure, an `any` isn't, and history
+        // doesn't say which of them it is. The worker does: it names the group
+        // although it knows of the failure. If it can't know yet, its next
+        // claim shows it.
+        Stands::OpenAfterFailure(first) => first <= known,
+        Stands::Completed | Stands::Failed(_) => false,
+    };
+    (!waits).then_some("cancellation_delivery_not_eligible")
+}
+
+/// How a step or a group stood when the cancellation was requested. A failure
+/// comes with the history sequence of the first one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stands {
+    Open,
+    /// A selection of which a member has failed and another one is open.
+    OpenAfterFailure(i64),
+    Completed,
+    Failed(i64),
+}
+
+/// | Group | It is open while |
+/// | --- | --- |
+/// | `settle` | a member is open |
+/// | `propagate`, `cancel_remaining`, no policy | a member is open and none has failed |
+/// | selection | a member is open and none has completed |
+///
+/// All frames of a path have the same policy, so the members of nested groups
+/// count like the group's own. A selection's member may be a whole group.
+fn group_stands(events: &[Event], base: i64, size: i64, index: usize, request_sequence: i64) -> Stands {
+    let group = group_path(events, base).into_iter().nth(index).unwrap_or(Value::Null);
+    let selection = group["parallel_group_mode"] == "select";
+    let mut members = Vec::new();
+    let mut at = base;
+    while at < base + size {
+        let member = group_path(events, at).into_iter().nth(index).unwrap_or(Value::Null);
+        let width = member["selection_member_size"].as_i64().filter(|width| selection && *width > 1).unwrap_or(1);
+        members.push(if width > 1 {
+            group_stands(events, at, width, index + 1, request_sequence)
+        } else {
+            step_stands(events, at, request_sequence)
+        });
+        at += width;
+    }
+    let open = members.contains(&Stands::Open);
+    let failed = members.iter().filter_map(|member| match member { Stands::Failed(at) => Some(*at), _ => None }).min();
+    let completed = members.contains(&Stands::Completed);
+    match (open, failed) {
+        _ if selection && completed => Stands::Completed,
+        (true, Some(first)) if selection => Stands::OpenAfterFailure(first),
+        (_, Some(first)) if group[super::step_outcomes::GROUP_POLICY] != "settle" => Stands::Failed(first),
+        (true, _) => Stands::Open,
+        (false, _) => Stands::Completed,
+    }
+}
+
+fn step_stands(events: &[Event], sequence: i64, request_sequence: i64) -> Stands {
+    let failure = events.iter().find(|event| {
+        event.sequence < request_sequence
+            && event.payload["sequence"] == sequence
+            && matches!(event.kind.as_str(), "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut"
+                | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated")
     });
-    (selected || all_resolved).then_some("cancellation_delivery_not_eligible")
+    match failure {
+        Some(failure) => Stands::Failed(failure.sequence),
+        None if resolved_before(events, sequence, request_sequence) => Stands::Completed,
+        None => Stands::Open,
+    }
 }
 
 /// Where the step at `sequence` stands now ([`last_opening`](super::previous_release::last_opening)).
@@ -2268,7 +2321,8 @@ store_methods! {
         if let Some(invalid) = boundary_syntax(boundary) {
             return Err(no(invalid));
         }
-        Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
+        let claim = Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
+        let known = super::claims::known_history(&DB::document_row(&claim, "payload")?);
         let (_, facts) = Self::scope_run(tx, run_id).await?;
         let mut events = Self::scope_events(tx, run_id).await?;
         let mut scopes = scopes(&events, run_id)?;
@@ -2283,7 +2337,7 @@ store_methods! {
             if preparing && recorded(&events, &scopes, scope_id)?.is_none() {
                 let request = accepted(&events, scope_id)?.ok_or_else(|| no("cancellation_scope_request_history_invalid"))?;
                 let next = Self::authored_sequence(tx, run_id).await? + 1;
-                if let Some(invalid) = call_boundary(&events, next, request.sequence, boundary) {
+                if let Some(invalid) = call_boundary(&events, next, request.sequence, known, boundary) {
                     return Err(no(invalid));
                 }
             }
@@ -2301,7 +2355,7 @@ store_methods! {
             return Err(no("cancellation_scope_parent_shielded"));
         }
         let next = Self::authored_sequence(tx, run_id).await? + 1;
-        if let Some(invalid) = call_boundary(&events, next, request.sequence, boundary) {
+        if let Some(invalid) = call_boundary(&events, next, request.sequence, known, boundary) {
             return Err(no(invalid));
         }
         let operation_start = boundary.operation_sequence.unwrap_or(boundary.sequence);
@@ -3951,5 +4005,84 @@ mod parallel_path_encoding {
         let mut legacy = payload.clone();
         legacy["parallel_group_path"][0].as_object_mut().unwrap().remove("parallel_group_policy");
         assert!(!super::parallel_path_json(&legacy).contains("policy"));
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    fn event(sequence: i64, kind: &str, payload: Value) -> Event {
+        Event { id: sequence.to_string(), sequence, kind: kind.into(), payload: Arc::new(payload), command_id: None, recorded_at: None }
+    }
+
+    fn frame(base: i64, size: i64, index: i64, how: &str) -> Value {
+        let mut frame = json!({"parallel_group_id": format!("{how}:{base}:{size}"), "parallel_group_base_sequence": base,
+            "parallel_group_size": size, "parallel_group_index": index});
+        if !matches!(how, "" | "select") {
+            frame["parallel_group_policy"] = json!(how);
+        }
+        frame
+    }
+
+    fn select(size: i64, index: i64, member: (i64, i64)) -> Value {
+        let mut frame = frame(1, size, index, "select");
+        frame["parallel_group_mode"] = json!("select");
+        frame["selection_member_base_sequence"] = json!(member.0);
+        frame["selection_member_size"] = json!(member.1);
+        frame
+    }
+
+    /// Whether a cancellation requested at event 100 reaches the group at step
+    /// 1, whose members ended as `ends` says: open, completed or failed.
+    fn reaches(paths: &[Value], ends: &str, known: i64) -> bool {
+        let mut events: Vec<_> = paths.iter().zip(1..)
+            .map(|(path, step)| event(step, "ActivityScheduled", json!({"sequence": step, "parallel_group_path": path}))).collect();
+        for (end, step) in ends.chars().zip(1..) {
+            let kind = match end { 'c' => "ActivityCompleted", 'f' => "ActivityFailed", 't' => "ActivityTimedOut", _ => continue };
+            events.push(event(10 + step, kind, json!({"sequence": step, "parallel_group_path": paths[step as usize - 1]})));
+        }
+        match parallel_eligibility(&events, 1, paths.len() as i64, 100, known) {
+            None => true,
+            Some(reason) => { assert_eq!(reason, "cancellation_delivery_not_eligible"); false }
+        }
+    }
+
+    #[test]
+    fn a_group_takes_the_cancellation_while_its_workflow_waits() {
+        let flat = |how: &str| (0..3).map(|index| json!([frame(1, 3, index, how)])).collect::<Vec<_>>();
+        for (how, taken, passed) in [
+            ("settle", &["ooo", "foo", "coo", "fco", "tfo"][..], &["ccc", "fff", "cft"][..]),
+            ("propagate", &["ooo", "coo", "cco"], &["foo", "cfo", "too", "ccc"]),
+            ("cancel_remaining", &["ooo", "cco"], &["foo", "fff"]),
+            ("", &["ooo", "cco"], &["foo", "ccc"]),
+        ] {
+            assert!(taken.iter().all(|ends| reaches(&flat(how), ends, 99)), "{how}");
+            assert!(passed.iter().all(|ends| !reaches(&flat(how), ends, 99)), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_selection_takes_it_until_a_member_has_completed_or_all_have_failed() {
+        let pair = [json!([select(2, 0, (1, 1))]), json!([select(2, 1, (2, 1))])];
+        for (ends, reached) in [("oo", true), ("fo", true), ("of", true), ("to", true), ("co", false), ("fc", false), ("ff", false)] {
+            assert_eq!(reaches(&pair, ends, 99), reached, "{ends}");
+        }
+        // The failure is event 11.
+        assert!(!reaches(&pair, "fo", 10) && reaches(&pair, "fo", 11) && reaches(&pair, "oo", 0));
+    }
+
+    #[test]
+    fn nested_groups_count_with_their_policy() {
+        let nested = |how: &str| vec![json!([frame(1, 3, 0, how), frame(1, 2, 0, how)]), json!([frame(1, 3, 1, how), frame(1, 2, 1, how)]),
+            json!([frame(1, 3, 2, how)])];
+        assert!(reaches(&nested("settle"), "ffo", 99) && !reaches(&nested("propagate"), "foo", 99));
+        // A selection between a group of two and a single step.
+        let member = |how: &str| vec![json!([select(3, 0, (1, 2)), frame(1, 2, 0, how)]), json!([select(3, 1, (1, 2)), frame(1, 2, 1, how)]),
+            json!([select(3, 2, (3, 1))])];
+        for (how, ends, reached) in [("", "foo", true), ("", "fof", false), ("", "coo", true), ("", "cco", false), ("settle", "fof", true),
+            ("settle", "fco", false), ("propagate", "oof", true)] {
+            assert_eq!(reaches(&member(how), ends, 99), reached, "{how} {ends}");
+        }
     }
 }

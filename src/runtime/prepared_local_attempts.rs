@@ -64,6 +64,8 @@ pub(super) const POLICIES_CAPABILITY: &str = "prepared_local_activity_cancellati
 
 /// `LocalActivityExecutor::recordInterruptedAttempt`'s failure.
 const INTERRUPTED: &str = "Local activity attempt was interrupted before a terminal event.";
+/// Its type, in a retry and in the final failure.
+const INTERRUPTED_TYPE: &str = "interrupted";
 
 /// The descriptor keys `normalizeDescriptor` admits.
 const DESCRIPTOR_KEYS: &[&str] = &["type", "activity_type", "arguments", "payload_codec", "retry_policy",
@@ -1585,7 +1587,8 @@ store_methods! {
         let exception = crate::codec::ValueCodec::new()
             .and_then(|codec| codec.encode(&crate::codec::Value::String(message.clone())))
             .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "local_activity_codec_unavailable"))?;
-        let failure = json!({"type": null, "class": null, "message": message, "code": 0});
+        let failure_type = kind.is_none().then_some(INTERRUPTED_TYPE);
+        let failure = json!({"type": failure_type, "class": null, "message": message, "code": 0});
         let base = |row: &DB::Row| -> Result<Value> {
             let mut payload = local_event(json!({
                 "activity_execution_id": execution_id,
@@ -1640,7 +1643,7 @@ store_methods! {
                 ("retry_available_at", json!(super::cancellation_scopes::iso(available))), ("retry_backoff_seconds", json!(backoff)),
                 ("retry_after_attempt_id", json!(attempt_id)), ("retry_after_attempt", json!(count)), ("retry_reason", json!(reason)),
                 ("max_attempts", json!(max)), ("retry_policy", policy.clone()), ("timeout_kind", json!(kind)),
-                ("exception_type", Value::Null), ("exception_class", Value::Null), ("message", json!(message)),
+                ("exception_type", json!(failure_type)), ("exception_class", Value::Null), ("message", json!(message)),
                 ("code", json!(0)), ("exception", failure.clone()),
             ] {
                 payload[field] = value;
@@ -1678,7 +1681,7 @@ store_methods! {
                 ("ActivityTimedOut", payload)
             } else {
                 payload["non_retryable"] = json!(false);
-                payload["exception_type"] = Value::Null;
+                payload["exception_type"] = json!(failure_type);
                 payload["code"] = json!(0);
                 payload["exception"] = failure.clone();
                 ("ActivityFailed", payload)

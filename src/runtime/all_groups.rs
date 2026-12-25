@@ -13,8 +13,7 @@ use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The recorded failure policy field of a group frame.
-pub(super) const POLICY: &str = "parallel_group_policy";
+pub(super) use super::step_outcomes::GROUP_POLICY as POLICY;
 
 /// The explicit policies native records and runs. A known policy outside
 /// this list is refused at admission, before any write, until its runtime

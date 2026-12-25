@@ -407,7 +407,7 @@ pub(crate) fn registration(worker: &str, queue: &str, workflow_type: &str, activ
         "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement",
             "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies", "message_streams"],
         "capability_manifest": {
-            "parallel_group_policies": {"supported": true, "version": 1, "policies": ["cancel_remaining"]},
+            "parallel_group_policies": {"supported": true, "version": 1, "policies": ["cancel_remaining", "settle"]},
             "local_activities": {"supported": false},
             "worker_sessions": {"supported": false},
             "sticky_execution": {"supported": false},

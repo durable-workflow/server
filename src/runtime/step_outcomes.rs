@@ -171,6 +171,10 @@ pub(super) fn resolves_call(event_type: &str) -> bool {
     }
 }
 
+/// The recorded failure policy field of a group frame: whether the group ends
+/// with its first failed member.
+pub(super) const GROUP_POLICY: &str = "parallel_group_policy";
+
 /// The event that closed a run, in SQL. `WorkflowContinuedAsNew` isn't one: a
 /// parent's child goes on in the next run.
 pub(super) const RUN_CLOSURE_SQL: &str = "SELECT id,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCompleted','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated') ORDER BY sequence LIMIT 1";

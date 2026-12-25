@@ -1,4 +1,5 @@
 //! What a workflow task's payload keeps about its claim.
+use serde_json::Value;
 
 /// The claim in the payload.
 pub(super) const CLAIM_KEY: &str = "_server_workflow_claim";
@@ -17,3 +18,9 @@ pub(super) const TOO_LATE: &str = "cancellation_too_late";
 /// The state of a run that got a turn while nothing was open, and still has
 /// nothing open after it.
 pub(super) const WAITS_FOR_UNKNOWN: &str = "waiting_for_unknown";
+
+/// The last history event the claim was handed out with. A worker may have read
+/// newer ones since.
+pub(super) fn known_history(payload: &Value) -> i64 {
+    payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(0)
+}
