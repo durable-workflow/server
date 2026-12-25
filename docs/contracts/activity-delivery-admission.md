@@ -21,7 +21,7 @@ A worker may have reserved an activity when the run is cancelled:
 - **What it may still end is refused** with `409 activity_delivery_cancelled`,
   until the workflow has its cancellation. No other worker gets the activity in
   that time either. If the cancellation leaves it open after all, it is offered
-  again within a few seconds.
+  again at once.
 
 A refused admission ends the reservation. The activity is back in its queue at
 once, whatever the reason was, and the worker has nothing to release.
