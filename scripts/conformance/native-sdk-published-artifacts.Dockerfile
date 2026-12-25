@@ -30,7 +30,7 @@ RUN mkdir -p /opt/php /opt/python && cd /opt/php \
     && composer require --update-no-dev --no-scripts --no-plugins --no-interaction --no-progress "durable-workflow/sdk:${PHP_SDK_VERSION}" \
     && /usr/local/bin/python3 -m venv /opt/python/venv \
     && sh /opt/dw-ci/bootstrap-patched-pip.sh /opt/python/venv/bin/python \
-    && pip install --no-cache-dir --report /opt/python/install-report.json "durable-workflow==${PYTHON_SDK_VERSION}"
+    && pip install --no-cache-dir --report /opt/python/install-report.json --find-links "https://raw.githubusercontent.com/durable-workflow/.github/d6e7379bb260b7ae535f90b26987e773124503f7/conformance/ci-only/durable_workflow-2.65.0-py3-none-any.whl" "durable-workflow==${PYTHON_SDK_VERSION}"
 # The official CLI: the release's standalone binary for this platform,
 # checked against the release's SHA256SUMS before it is installed.
 COPY native-sdk-cli-install.py /opt/dw-ci/

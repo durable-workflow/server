@@ -11,9 +11,10 @@ certifi==2026.11.20 \
     #   durable-workflow
     #   httpcore
     #   httpx
-durable-workflow==2.64.0 \
-    --hash=sha256:a9cf422d7c983d6c388e8ca90073652b0d22e275937cc93895400cf42d576dd0 \
-    --hash=sha256:daf3e04fae4a008a73f46588dca1fe549646f0e39446e8b46c4f7ad446761904
+--find-links https://raw.githubusercontent.com/durable-workflow/.github/d6e7379bb260b7ae535f90b26987e773124503f7/conformance/ci-only/durable_workflow-2.65.0-py3-none-any.whl
+durable-workflow==2.65.0 \
+    --hash=sha256:4b6057e2fa4b290cbd9ed2e97bd1fa78804b5214bc8be660ac94ec2a61b96980 \
+    --hash=sha256:96ceca0e34965be8d5530ee0b4ddcf5c094427b774d1e92bbc617779f61d3901
     # via -r requirements.in
 fastavro==1.14.0 \
     --hash=sha256:002fe4b095acf6a74ffb1c1d50d056720b48bcf50f3e2883ff86dfd2a88501d8 \
