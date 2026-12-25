@@ -229,7 +229,7 @@ where
         }
         let ordinary = self.workflow_task_lease_seconds;
         let cancelled = DB::optional_string(run, "cancellation_request_command_id")?.is_some();
-        Self::lease_expiry(run, if cancelled { ordinary.min(super::cleanup_lease::BEFORE_REQUEST_SECONDS) } else { ordinary })
+        Self::lease_expiry(run, if cancelled { ordinary.min(super::cleanup_lease::SHORTEST_SECONDS) } else { ordinary })
     }
 
     /// `ordinary` is the lease in seconds of a run that nobody cancelled.
@@ -237,7 +237,7 @@ where
         if DB::optional_string(run, "cancellation_request_command_id")?.is_some() {
             let deadline = DB::optional_instant(run, "cancellation_deadline_at")?
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "cancellation_deadline_missing"))?;
-            Ok(super::cleanup_lease::workflow_task(now(), deadline, ordinary))
+            Ok(super::cleanup_lease::expiry(now(), deadline, ordinary))
         } else {
             // PHP leases a workflow task for its configured DW_WORKFLOW_TASK_TIMEOUT.
             Ok(now() + chrono::Duration::seconds(ordinary))
@@ -1339,7 +1339,7 @@ where
         tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str, request_id: &str, payload: Value,
     ) -> Result<()> {
         Self::append(tx, run_id, "CooperativeCancellationRequested", payload, None, Some(request_id)).await?;
-        match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, super::cleanup_lease::BEFORE_REQUEST_SECONDS).await {
+        match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, super::cleanup_lease::SHORTEST_SECONDS).await {
             // The time is over already, as it can be for a parent's request.
             // The run's deadline closes it.
             Err(RuntimeError::Refused { reason: "cancellation_scope_authority_expired", .. }) => {}
