@@ -91,9 +91,24 @@ worker renews it while the activity runs, with
 doesn't, the Server gives the activity to another worker when the lease ends. So
 a step of a cleanup that takes longer than a minute needs a worker that renews.
 
-**An activity that hasn't started yet** waits until the workflow has its
-cancellation, because the cancellation may end it. One in a shield, or with the
-`abandon` policy, starts at any time.
+**An activity that hasn't started yet** waits until the workflow has answered the
+cancellation with its next task, because the cancellation may end it. That takes
+about two seconds, or until a worker is free for that task. One in a shielded
+scope, or with the `abandon` policy, starts at any time.
+
+**A shield alone isn't a shielded scope, except in Go.** The shields of the other
+SDKs are known only to the worker: `cancellationShield()` in PHP and TypeScript,
+`cancellation_shield()` in Python and Rust. An activity in one of them that has no
+shielded scope waits like any other. If it has to start at once, open a shielded
+scope for it:
+
+| SDK | A shielded scope |
+|---|---|
+| Go | `workflow.CancellationScopeOptions{Shielded: true}` |
+| PHP | `$context->cancellationScope($body, shieldParent: true)` |
+| Python | `yield from ctx.cancellation_scope(body, shield_parent=True)` |
+| Rust | `ctx.cancellation_scope(true, body).await` |
+| TypeScript | `ctx.cancellationScope(body, { shieldParent: true })` |
 
 - **A running activity learns of the cancellation through its heartbeat.** The
   SDK tells it there in the way that's usual in its language, with an error or

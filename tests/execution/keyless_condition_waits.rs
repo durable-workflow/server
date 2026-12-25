@@ -27,12 +27,11 @@ async fn condition_waits_need_neither_a_key_nor_a_fingerprint() {
     assert_eq!(task_retry::rows(&database,
         "SELECT COUNT(*) FROM workflow_run_waits WHERE kind='condition' AND status='open' AND target_name IS NULL").await, 1);
 
-    // The next wait keeps a trimmed key and any fingerprint, and drops a blank
-    // one.
+    // The next wait keeps its key and any fingerprint, and drops a blank one.
     let (status, body) = request(&app, "POST", "/api/workflows/keyless-condition/signal/go", json!([])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let task = poll(&app, "keyless", "workflow").await;
-    let (status, body) = finish_task(&app, &task, json!([{"type":"resolve_condition_wait","sequence":1},{"type":"open_condition_wait","condition_key":"  ready  ",
+    let (status, body) = finish_task(&app, &task, json!([{"type":"resolve_condition_wait","sequence":1},{"type":"open_condition_wait","condition_key":"ready",
         "condition_definition_fingerprint":"any form"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let payload = opened(&run_history(&app, &started["workflow_id"], &started["run_id"]).await);

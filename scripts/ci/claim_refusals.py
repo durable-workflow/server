@@ -102,6 +102,38 @@ class Runtime:
                     if reason in parameters and name != "refuse":
                         self.helpers[module, name] = parameters.index(reason)
 
+        self.helpers_422 = self.find_helpers_422() if only_422 else {}
+
+    def find_helpers_422(self):
+        """Functions that answer a 422 with a reason they are given: which
+        argument it is, and which one is the status, if the caller gives that."""
+        texts, found = [], {}
+        for name, bodies in self.functions.items():
+            for module, body in bodies:
+                given = [parameter for parameter in arguments(body[body.index("(") + 1:]) if parameter not in ("", "self", "&self", "mut self")]
+                names = [parameter.removeprefix("mut ").split(":")[0].strip() for parameter in given]
+                kinds = [parameter.split(":", 1)[-1].strip() for parameter in given]
+                status = next((place for place, kind in enumerate(kinds) if kind == "StatusCode"), None)
+                for place, kind in enumerate(kinds):
+                    if kind == "&'static str" and name != "refuse":
+                        texts.append((module, name, names[place], place, status, body[body.index("{"):]))
+        for module, name, reason, place, status, body in texts:
+            if status is not None or UNPROCESSABLE in body and re.search(rf'"reason"\s*:\s*{reason}\b|UNPROCESSABLE_ENTITY,\s*{reason}\b', body):
+                found[module, name] = (place, status)
+        # And those that hand the reason on to one of them.
+        while True:
+            more = {(module, name): (place, status) for module, name, reason, place, status, body in texts if (module, name) not in found
+                and any(place_there < len(values) and values[place_there] == reason for (place_there, _), values in self.calls_422(module, body, found))}
+            if not more:
+                return found
+            found.update(more)
+
+    @staticmethod
+    def calls_422(module, body, helpers):
+        for (home, name), places in helpers.items():
+            for call in re.finditer((r"\b" if home == module else rf"\b{home}::") + name + r"\(", body):
+                yield places, arguments(body[call.end():call.end() + 400])
+
     def called(self, module, body):
         for receiver, path, name in set(CALL.findall(body[body.index("{"):])):
             known = self.functions.get(name, [])
@@ -124,7 +156,7 @@ class Runtime:
             for target, text in found:
                 yield name, target, text
 
-    def unprocessable(self, body):
+    def unprocessable(self, module, body):
         """The reasons that `body` answers with a 422, as far as the status stands beside them."""
         for literal, constant in REFUSE_422.findall(body):
             if reason := literal or self.constants.get(constant):
@@ -133,10 +165,17 @@ class Runtime:
             for literal, constant in ANSWER.findall(body[max(0, status.start() - 250):status.end() + 250]):
                 if reason := literal or self.constants.get(constant):
                     yield reason
+        for (place, status), given in self.calls_422(module, body, self.helpers_422):
+            if place >= len(given) or status is not None and not (status < len(given) and UNPROCESSABLE in given[status]):
+                continue
+            if literal := re.fullmatch(r'"([a-z_0-9]+)"', given[place]):
+                yield literal.group(1)
+            elif reason := self.constants.get(given[place].split("::")[-1]):
+                yield reason
 
     def reasons(self, module, body):
         if self.only_422:
-            yield from self.unprocessable(body)
+            yield from self.unprocessable(module, body)
             return
         for literal, constant in REFUSE.findall(body) + (ANSWER.findall(body) if "Protocol {" in body else []):
             if reason := literal or self.constants.get(constant):
