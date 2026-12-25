@@ -40,12 +40,19 @@ pub(super) fn carried(payload: &Value) -> bool {
 }
 
 /// Runs that have answered their cancellation although an activity is still
-/// held. Whatever answers releases them, so there should be none.
-const FORGOTTEN_HOLDS: &str = "SELECT DISTINCT r.id FROM workflow_runs r JOIN workflow_tasks t ON t.workflow_run_id=r.id \
-    WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NOT NULL AND r.cancellation_deadline_at>$1 \
-    AND t.task_type='activity' AND t.status='ready' AND t.available_at=r.cancellation_deadline_at \
-    AND (r.cancellation_delivered_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workflow_tasks w WHERE w.workflow_run_id=r.id \
-        AND w.task_type='workflow' AND w.status IN ('ready','leased'))) LIMIT 100";
+/// held. Whatever answers releases them, so there should be none. `$made_for`
+/// reads what the open task `w` was made for: as in `turn_open`, one for an
+/// update that no worker has yet doesn't count.
+macro_rules! forgotten_holds_sql {
+    ($made_for:expr) => {
+        concat!("SELECT DISTINCT r.id FROM workflow_runs r JOIN workflow_tasks t ON t.workflow_run_id=r.id \
+            WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NOT NULL AND r.cancellation_deadline_at>$1 \
+            AND t.task_type='activity' AND t.status='ready' AND t.available_at=r.cancellation_deadline_at \
+            AND (r.cancellation_delivered_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workflow_tasks w WHERE w.workflow_run_id=r.id \
+                AND w.task_type='workflow' AND (w.status='leased' OR w.status='ready' AND COALESCE(", $made_for, ",'')<>'workflow_update'))) LIMIT 100")
+    };
+}
+pub(super) use forgotten_holds_sql;
 
 /// Holds up to fifty waiting activities of a run at once. The caller fills
 /// slots that it doesn't need with an ID it has already bound.
@@ -396,7 +403,7 @@ where
             }
             *last = std::time::Instant::now();
         }
-        for row in Self::query(FORGOTTEN_HOLDS).bind(DB::bind_time(now())).fetch_all(&self.pool).await? {
+        for row in Self::query(DB::FORGOTTEN_HOLDS_SQL).bind(DB::bind_time(now())).fetch_all(&self.pool).await? {
             let run_id = DB::string(&row, "id")?;
             let mut tx = self.begin().await?;
             let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *tx).await?;

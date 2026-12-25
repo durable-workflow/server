@@ -126,6 +126,7 @@ pub(super) const RUN: &[(&str, Column)] = &[
     ("archive_command_id", Text), ("archive_reason", Text), ("last_progress_at", Time), ("updated_at", Time),
     ("current_run_id", Text), ("instance_business_key", Text), ("instance_visibility_labels", Json), ("continuations", Int),
     ("import_source", Text), ("imported_at", Time), ("import_dedupe_key", Text), ("details_pruned_at", Time),
+    ("cancellation_deadline_at", Time),
 ];
 pub(super) const RUN_SQL: &str = "SELECT r.*,i.current_run_id,i.business_key AS instance_business_key,i.visibility_labels AS instance_visibility_labels,(SELECT COUNT(*) FROM workflow_links l WHERE l.child_workflow_instance_id=r.workflow_instance_id AND l.link_type='continue_as_new') AS continuations FROM workflow_runs r JOIN workflow_instances i ON i.id=r.workflow_instance_id WHERE i.id=$1 AND r.id=$2 AND r.namespace=$3";
 pub(super) const SUMMARY: &[(&str, Column)] = &[
@@ -168,7 +169,7 @@ pub(super) const UPDATES: &[(&str, Column)] = &[
 pub(super) const UPDATES_SQL: &str = "SELECT * FROM workflow_updates WHERE workflow_run_id=$1 ORDER BY command_sequence,created_at,id";
 pub(super) const TASKS: &[(&str, Column)] = &[
     ("id", Text), ("task_type", Text), ("status", Text), ("payload", Json), ("connection", Text), ("queue", Text),
-    ("compatibility", Text), ("attempt_count", Int), ("repair_count", Int), ("available_at", Time), ("leased_at", Time),
+    ("compatibility", Text), ("attempt_count", Int), ("repair_count", Int), ("available_at", Time), ("ready_origin_at", Time), ("leased_at", Time),
     ("lease_owner", Text), ("lease_expires_at", Time), ("last_dispatch_attempt_at", Time), ("last_dispatched_at", Time),
     ("last_dispatch_error", Text), ("last_claim_failed_at", Time), ("last_claim_error", Text), ("repair_available_at", Time),
     ("created_at", Time),

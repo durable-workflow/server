@@ -262,3 +262,94 @@ async fn a_request_holds_every_activity_that_it_may_end() {
     runtime.close().await;
     database.remove().await;
 }
+
+// A task for an update that no worker has yet keeps nothing held, so it doesn't
+// hide a forgotten activity either.
+#[tokio::test]
+async fn a_forgotten_hold_is_found_beside_a_ready_update_task() {
+    let database = TestDatabase::new().await;
+    let runtime = strict(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let first = registers(&app, "first", false).await;
+    let run = start(&app, "beside").await["run_id"].clone();
+    completes(&app, &claim(&app, &run).await, json!([clean()])).await;
+    cancel(&app, &database, "beside").await;
+    waits(&app, &claim(&app, &run).await).await;
+    database.execute("UPDATE workflow_tasks SET available_at=(SELECT cancellation_deadline_at FROM workflow_runs) WHERE task_type='activity'").await;
+    database.execute("UPDATE workflow_tasks SET status='ready',payload='{\"resume_source_kind\":\"workflow_update\"}' WHERE task_type='workflow'").await;
+    assert_eq!(held(&database).await, 1);
+    let (status, body) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(held(&database).await, 0);
+    takes_at_once(&app, &first, "after the pass").await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+// The export has the activity's own place in the queue. Another Server derives
+// the schedule-to-start timeout from it, and an older one holds nothing.
+#[tokio::test]
+async fn an_exported_run_leaves_its_hold_behind() {
+    let (source_db, target_db) = (TestDatabase::new().await, TestDatabase::new().await);
+    let source_runtime = strict(source_db.open().await.unwrap().with_workflow_turn_negotiation());
+    let source = router(source_runtime.clone());
+    turn_reader(&source).await;
+    let run = start(&source, "moves").await["run_id"].clone();
+    let mut step = clean();
+    step["schedule_to_start_timeout"] = json!(600);
+    let task = turn_claim(&source).await;
+    turn_completes(&source, &task, json!([step])).await;
+    let scheduled = chrono::Utc::now();
+    cancel(&source, &source_db, "moves").await;
+    assert_eq!(held(&source_db).await, 1);
+    let (status, bundle) = request(&source, "GET",
+        &format!("/api/workflows/moves/runs/{}/history/export?schema_version=3", run.as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+    let exported = bundle["tasks"].as_array().unwrap().iter().find(|task| task["type"] == "activity").unwrap();
+    let available = chrono::DateTime::parse_from_rfc3339(exported["available_at"].as_str().unwrap()).unwrap();
+    assert!(available <= scheduled, "{exported}");
+    assert_eq!(held(&source_db).await, 1, "the export changes nothing here");
+
+    let target_runtime = strict(target_db.open().await.unwrap().with_workflow_turn_negotiation());
+    let target = router(target_runtime.clone());
+    let (status, imported) = request(&target, "POST", "/api/workflows/import/history", json!({"bundle":bundle})).await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    turn_reader(&target).await;
+    let first = registers(&target, "first", false).await;
+    let task = turn_claim(&target).await;
+    let (status, body) = request_protocol(&target, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}}), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let taken = takes_at_once(&target, &first, "on the other Server").await;
+    let start_by = chrono::DateTime::parse_from_rfc3339(taken["deadlines"]["schedule_to_start"].as_str().unwrap()).unwrap();
+    assert!(start_by <= scheduled + chrono::Duration::seconds(600), "its own timeout: {taken}");
+    source_runtime.close().await;
+    target_runtime.close().await;
+    source_db.remove().await;
+    target_db.remove().await;
+}
+
+/// A worker that reads the turns which a portable history needs.
+async fn turn_reader(app: &Router) {
+    let (yes, no) = (json!({"supported":true,"minimum_protocol_version":"1.24"}), json!({"supported":false,"minimum_protocol_version":"1.18"}));
+    let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({"worker_id":"turns","task_queue":"test",
+        "runtime":"python","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["cooperative_cancellation"],
+        "capability_manifest":{"local_activities":no,"worker_sessions":no,"sticky_execution":no,"workflow_task_turns":yes}}), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+async fn turn_claim(app: &Router) -> Value {
+    let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"turns","task_queue":"test","timeout_seconds":0}), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["task"].is_object(), "{body}");
+    body["task"].clone()
+}
+
+async fn turn_completes(app: &Router, task: &Value, commands: Value) {
+    let (status, body) = request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        completion(task, commands), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

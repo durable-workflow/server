@@ -196,7 +196,9 @@ jobs:
               --innodb-flush-log-at-trx-commit=0 --max-connections=300
             echo "DATABASE_ENV=DW_EXECUTION_MYSQL_URL=mysql://root:explorer-disposable-password@explorer-db:3306/explorer" >> "$GITHUB_ENV"
             for attempt in $(seq 1 90); do
-              if docker exec "$RESOURCE_SCOPE-db" "$DATABASE" --protocol=TCP -h127.0.0.1 -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
+              if [ "$DATABASE" = mariadb ]; then
+                if docker exec "$RESOURCE_SCOPE-db" mariadb --protocol=TCP -h127.0.0.1 -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
+              elif docker exec "$RESOURCE_SCOPE-db" mysql --protocol=TCP -h127.0.0.1 -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
               sleep 2
             done
           fi
