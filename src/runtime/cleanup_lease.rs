@@ -7,11 +7,12 @@ use chrono::{DateTime, Duration, Utc};
 pub(super) const SECONDS: i64 = 60;
 
 /// The shortest lease that every worker can keep. **Don't shorten it:** while a
-/// local activity runs, SDK PHP up to 3.71.0 renews its workflow task 10 seconds
+/// local activity runs, SDK PHP up to 3.70.0 renews its workflow task 10 seconds
 /// after the last answer, whatever the lease is. With less than 15 seconds, a
 /// worker that is alive loses its task, and the local activity runs twice.
 /// Python renews at least every 5 seconds, Go, Rust and TypeScript every second.
-/// For activities, all five go by the lease that they were given.
+/// For activities, all five go by the lease that they were given. Only a shorter
+/// `DW_WORKFLOW_TASK_TIMEOUT` or the end of the cleanup time gives less.
 ///
 /// A workflow task that its worker had before the request gets this lease,
 /// because a worker can give it up without a word, to get the cancellation with
@@ -36,6 +37,6 @@ mod tests {
         let at = Utc::now();
         let lease = |left: i64, ordinary: i64| (expiry(at, at + Duration::seconds(left), ordinary) - at).num_seconds();
         assert_eq!([lease(600, 300), lease(180, 300), lease(60, 300), lease(30, 300), lease(12, 300), lease(8, 300)], [60, 60, 20, 15, 12, 8]);
-        assert_eq!([lease(600, 30), lease(600, SHORTEST_SECONDS), lease(-5, 300)], [30, 15, -5]);
+        assert_eq!([lease(600, 30), lease(600, 10), lease(-5, 300)], [30, 10, -5], "a shorter setting or the cleanup's end counts");
     }
 }
