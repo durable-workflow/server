@@ -298,3 +298,54 @@ async fn a_signal_beside_the_late_cancellation_isnt_lost() {
     runtime.close().await;
     database.remove().await;
 }
+
+// A scope cancels its child while the child's last task is with a worker. It
+// gets what the child has done, before or after the scope's delivery.
+#[tokio::test]
+async fn a_scope_gets_the_result_of_a_child_that_ends_in_the_same_moment() {
+    use super::scope_execution::{boundary, cancel as cancel_scope, child as child_in, open_scope, requested, timer};
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    workers(&app).await;
+    for failed in [false, true] {
+        for first in ["child", "delivery"] {
+            let workflow = format!("scoped-{failed}-{first}");
+            let parent = start(&app, &workflow).await;
+            let task = next(&app, "test", "workflow").await;
+            let scope = open_scope(&app, &task, 1, "root").await;
+            finish(&app, &task, json!([child_in(&scope, "try_cancel"), timer(&scope), cancel_scope(&scope)])).await;
+            let child = next(&app, "kids", "workflow").await;
+            let task = next(&app, "test", "workflow").await;
+            let step = requested(&run_history(&app, &parent["workflow_id"], &parent["run_id"]).await);
+            let at = boundary(&scope, &step["request_id"], 3, "timer");
+            let (status, prepared) = call(&app, &task, "cancellation-scopes/prepare", at.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{workflow}: {prepared}");
+            let ends = async || {
+                let answer = finish(&app, &child, json!([if failed { fail() } else { complete() }])).await;
+                assert_eq!(answer["run_status"], if failed { "failed" } else { "completed" }, "{workflow}: {answer}");
+            };
+            if first == "child" {
+                ends().await;
+            }
+            let (status, delivered) = call(&app, &task, "cancellation-scopes/deliver", at).await;
+            assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {delivered}");
+            if first == "delivery" {
+                ends().await;
+            }
+            let history = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;
+            let ended = events(&history, if failed { "ChildRunFailed" } else { "ChildRunCompleted" });
+            assert_eq!(ended.len(), 1, "{workflow}: {history}");
+            if failed {
+                assert_eq!(ended[0]["payload"]["message"], "declined", "{workflow}: {history}");
+            } else {
+                assert_eq!(ended[0]["payload"]["result"], envelope(Payload::String("shipped".into())), "{workflow}: {history}");
+            }
+            assert_eq!(events(&history, "ChildRunStarted").len(), 1, "{workflow}: it isn't started again: {history}");
+            // The scope's cancellation was no error of the workflow, so it goes on.
+            assert_eq!(finish(&app, &task, json!([complete()])).await["run_status"], "completed", "{workflow}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
