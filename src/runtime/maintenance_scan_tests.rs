@@ -85,14 +85,14 @@ store_methods! {
         let stamp = super::timeout_cleanup::iso(at);
         let explained = |sql: &'static str| AssertSqlSafe(format!("{explain}{}", DB::statement(sql)));
         let mut plans = Vec::new();
-        let rows = sqlx::query::<DB>(explained(super::cooperative::COOPERATIVE_DEADLINES_EXPIRED)).bind(DB::bind_time(at))
+        let rows = sqlx::query::<DB>(explained(super::cooperative::COOPERATIVE_DEADLINES_EXPIRED)).bind(DB::bind_time(at)).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         plans.push(("cooperative deadlines", None, Self::plan_lines(rows)));
-        let rows = sqlx::query::<DB>(explained(DB::TIMEOUT_CLEANUP_DUE)).bind(stamp.as_str()).bind(stamp.as_str())
+        let rows = sqlx::query::<DB>(explained(DB::TIMEOUT_CLEANUP_DUE)).bind(stamp.as_str()).bind(stamp.as_str()).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         plans.push(("timeout cleanup", Some("dw_workflow_runs_status_deadline"), Self::plan_lines(rows)));
         let rows = sqlx::query::<DB>(explained(super::activity_deadlines::ACTIVITY_DEADLINES_DUE))
-            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         plans.push(("activity deadlines", None, Self::plan_lines(rows)));
         let rows = sqlx::query::<DB>(explained(super::operator_metrics::RETENTION_CANDIDATES)).bind(self.namespace.as_ref())
@@ -129,11 +129,11 @@ store_methods! {
         // The scans themselves still find exactly the open work they did.
         let due = Self::query(super::activity_deadlines::ACTIVITY_DEADLINES_DUE)
             .bind(DB::bind_time(now() + Duration::hours(2))).bind(DB::bind_time(now() + Duration::hours(2)))
-            .bind(DB::bind_time(now() + Duration::hours(2))).bind(DB::bind_time(now() + Duration::hours(2)))
+            .bind(DB::bind_time(now() + Duration::hours(2))).bind(DB::bind_time(now() + Duration::hours(2))).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         assert_eq!(due.len(), 2);
         let expired = Self::query(super::cooperative::COOPERATIVE_DEADLINES_EXPIRED)
-            .bind(DB::bind_time(now() + Duration::hours(2))).fetch_all(&self.pool).await.unwrap();
+            .bind(DB::bind_time(now() + Duration::hours(2))).bind(50_i64).fetch_all(&self.pool).await.unwrap();
         assert_eq!(expired.len(), 1, "only the open run with a cooperative request, not the retained cancelled runs");
         let retained = Self::query(super::operator_metrics::RETENTION_CANDIDATES).bind(self.namespace.as_ref())
             .bind(DB::bind_time(now())).bind(5000_i64).bind(0_i64).fetch_all(&self.pool).await.unwrap();
@@ -173,10 +173,10 @@ store_methods! {
         let stamp = super::timeout_cleanup::iso(at);
         let explained = AssertSqlSafe(format!("EXPLAIN FORMAT=JSON {}", DB::statement(DB::TIMEOUT_CLEANUP_DUE)));
         let plans = Self::plan_lines(sqlx::query::<DB>(explained)
-            .bind(stamp.as_str()).bind(stamp.as_str()).fetch_all(&self.pool).await.unwrap());
+            .bind(stamp.as_str()).bind(stamp.as_str()).bind(50_i64).fetch_all(&self.pool).await.unwrap());
         assert!(plans.iter().all(|line| !mysql_full_scan(&serde_json::from_str(line).unwrap())), "{plans:?}");
         assert!(plans.iter().any(|line| line.contains("workflow_history_events_workflow_run_id_sequence_unique")), "{plans:?}");
-        let selected = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str())
+        let selected = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str()).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         let ids: Vec<_> = selected.iter().map(|row| DB::string(row, "id").unwrap()).collect();
         assert_eq!(ids, [due]);

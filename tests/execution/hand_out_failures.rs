@@ -212,3 +212,50 @@ async fn a_cancelled_run_closes_if_its_cleanup_cannot_be_handed_out() {
         }
     }
 }
+
+// A query that can't be handed out ends at its own time limit. The queries of
+// other runs don't wait for it, with or without a poll request ID.
+#[tokio::test]
+async fn a_query_that_cannot_be_handed_out_does_not_stop_the_others() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    query_worker(&app, "queries").await;
+    for workflow in ["bad-0", "bad-1", "bad-2", "bad-3", "good"] {
+        start(&app, workflow).await;
+        let turn = poll(&app, "queries", "workflow").await;
+        assert_eq!(finish_task(&app, &turn, completes_run()).await.0, StatusCode::OK);
+    }
+    let ask = |workflow: String| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            request(&app, "POST", &format!("/api/workflows/{workflow}/query/state"), json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await
+        })
+    };
+    for (case, request_id) in [None, Some("once"), None, Some("twice")].into_iter().enumerate() {
+        let name = format!("bad-{case}");
+        let bad = ask(name.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let events = format!("workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='{name}')");
+        // What is stored for the run, and then the entry of the query itself.
+        let broken = match &database {
+            _ if case > 1 => format!("UPDATE dw_query_cache SET value='{{' WHERE value LIKE '%\"workflow_id\":\"{name}\"%'"),
+            TestDatabase::Sqlite(_) => format!("UPDATE workflow_history_events SET payload='{{' WHERE sequence=1 AND {events}"),
+            TestDatabase::Postgres { .. } => format!("UPDATE workflow_history_events SET payload='{{\"message\":\"a\\u0000b\"}}' WHERE sequence=1 AND {events}"),
+            TestDatabase::MySql { .. } => format!("DELETE FROM workflow_runs WHERE workflow_instance_id='{name}'"),
+        };
+        database.execute(sqlx::AssertSqlSafe(broken)).await;
+        let good = ask("good".into());
+        let mut asked = json!({"worker_id":"queries","task_queue":"test","timeout_seconds":5});
+        if let Some(id) = request_id {
+            asked["poll_request_id"] = json!(id);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (status, claimed) = request(&app, "POST", "/api/worker/query-tasks/poll", asked).await;
+        assert_eq!((status, &claimed["task"]["workflow_id"]), (StatusCode::OK, &json!("good")), "{name}: {claimed}");
+        bad.abort();
+        good.abort();
+    }
+    runtime.close().await;
+    database.remove().await;
+}

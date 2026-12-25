@@ -683,16 +683,16 @@ where
     /// and the batch goes on. One schedule that always fails can then stop
     /// neither the other schedules, the repair pass nor readiness.
     async fn settle_failed_admission(&self, key: &str, error: RuntimeError) -> Result<()> {
-        if super::worker_incarnations::transient_reason(&error).is_some() {
+        if super::storage_faults::transient_reason(&error).is_some() {
             return Err(error);
         }
         // Database/IO/JSON text can carry stored payloads. The schedule's
         // visible actions get the HTTP surface's bounded reason, and the log
         // gets only the bounded driver diagnostic.
         let reason = error.safe_reason();
-        // A failure to record it is a storage failure of its own: the tick
-        // fails and the occurrence is retried.
-        self.record_failure(key, &reason).await
+        // If that can't be recorded either, the occurrence is retried and the
+        // batch goes on. Only a storage failure ends the tick.
+        self.failed_rows.settle("schedules", &super::background_rows::Due { id: key.to_owned(), run_id: None }, self.record_failure(key, &reason).await).map(|_| ())
     }
 
     /// One buffered action of the tick's first phase.
@@ -1223,7 +1223,7 @@ mod tests {
         for error in [sqlx::Error::PoolTimedOut, sqlx::Error::PoolClosed] {
             let error = RuntimeError::from(error);
             assert_eq!(
-                super::super::worker_incarnations::transient_reason(&error),
+                super::super::storage_faults::transient_reason(&error),
                 Some("backend_unavailable")
             );
             assert!(store.settle_failed_admission(&key, error).await.is_err());
@@ -1261,7 +1261,7 @@ mod tests {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut holder).await.unwrap();
         let error = store.fire_due_schedules().await.unwrap_err();
         assert_eq!(
-            super::super::worker_incarnations::transient_reason(&error),
+            super::super::storage_faults::transient_reason(&error),
             Some("backend_lock_pressure")
         );
         sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();

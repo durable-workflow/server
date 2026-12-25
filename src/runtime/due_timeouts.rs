@@ -21,8 +21,6 @@ use super::transaction::Transaction;
 use super::{Result, RuntimeError};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 const RUN_DUE: &str = "SELECT t.*,r.queue,r.namespace AS run_namespace FROM workflow_run_timers t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.workflow_run_id=$1 AND t.status='pending' AND t.fire_at<=$2 AND r.status IN ('running','waiting') ORDER BY t.fire_at,t.id";
 /// Whether a run has a due timer that hasn't fired. The follow-up census
@@ -32,38 +30,6 @@ pub(super) const OVERDUE_TIMERS_SQL: &str = "SELECT id FROM workflow_run_timers 
 const EARLY_UPDATE_SQL: &str = "SELECT id,applied_at FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' AND accepted_at<$2 ORDER BY CASE WHEN applied_at IS NULL THEN 1 ELSE 0 END,id LIMIT 1";
 /// A signal that the run's open workflow task has applied.
 const EARLY_APPLIED_SIGNAL_SQL: &str = "SELECT s.id FROM workflow_tasks t JOIN workflow_history_events e ON e.workflow_task_id=t.id AND e.workflow_run_id=t.workflow_run_id AND e.event_type='SignalApplied' JOIN workflow_signal_records s ON s.workflow_command_id=e.workflow_command_id AND s.workflow_run_id=t.workflow_run_id WHERE t.workflow_run_id=$1 AND t.task_type='workflow' AND t.status IN ('ready','leased') AND s.received_at<$2 LIMIT 1";
-
-/// Timers this process found waiting. The maintenance loop skips them for a
-/// while, so that they neither take the transition lock on each tick nor
-/// crowd out other due timers. The completion that decides a wait fires its
-/// timer itself. Looking again only covers what isn't a completion.
-#[derive(Default)]
-pub(super) struct Waiting(HashMap<String, (Instant, Instant)>);
-
-impl Waiting {
-    const FIRST: Duration = Duration::from_secs(1);
-    const LONGEST: Duration = Duration::from_secs(300);
-
-    pub(super) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub(super) fn skips(&self, timer_id: &str, at: Instant) -> bool {
-        self.0.get(timer_id).is_some_and(|(_, next)| *next > at)
-    }
-
-    /// Looks again after a quarter of the time the timer has waited here.
-    pub(super) fn wait(&mut self, timer_id: &str, at: Instant) {
-        let since = self.0.get(timer_id).map_or(at, |(since, _)| *since);
-        let pause = (at.saturating_duration_since(since) / 4).clamp(Self::FIRST, Self::LONGEST);
-        self.0.insert(timer_id.to_owned(), (since, at + pause));
-    }
-
-    pub(super) fn retain(&mut self, due: &[String]) {
-        let due: std::collections::HashSet<&str> = due.iter().map(String::as_str).collect();
-        self.0.retain(|timer, _| due.contains(timer.as_str()));
-    }
-}
 
 store_methods! {
     pub(super) async fn has_overdue_timer(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>) -> Result<bool> {
@@ -189,27 +155,5 @@ store_methods! {
             }
         }
         Self::open_workflow_task(tx, run_id).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_waiting_timer_is_looked_at_less_and_less_often() {
-        let start = Instant::now();
-        let mut waiting = Waiting::default();
-        waiting.wait("timer", start);
-        assert!(waiting.skips("timer", start));
-        assert!(!waiting.skips("timer", start + Waiting::FIRST));
-        assert!(!waiting.skips("other", start));
-        waiting.wait("timer", start + Duration::from_secs(400));
-        assert!(waiting.skips("timer", start + Duration::from_secs(499)));
-        assert!(!waiting.skips("timer", start + Duration::from_secs(500)));
-        waiting.wait("timer", start + Duration::from_secs(86_400));
-        assert!(!waiting.skips("timer", start + Duration::from_secs(86_400) + Waiting::LONGEST));
-        waiting.retain(&["other".to_owned()]);
-        assert_eq!(waiting.len(), 0);
     }
 }

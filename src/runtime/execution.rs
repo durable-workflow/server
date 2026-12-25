@@ -162,6 +162,7 @@ impl TimerScheduler {
         });
         *self.retention.lock().unwrap() = Some(retention);
         let mut stop = self.stop.subscribe();
+        use super::background_rows::goes_on;
         let healthy = self.healthy.clone();
         let repair = self.repair.clone();
         let task = tokio::spawn(async move {
@@ -184,9 +185,9 @@ impl TimerScheduler {
                         let pass = repair.load(Ordering::Relaxed)
                             .then(|| super::repair_pass::PassRequest { respect_throttle: true, ..Default::default() });
                         let result: Result<()> = async { match &*storage {
-                            Storage::Sqlite(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
-                            Storage::Postgres(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
-                            Storage::MySql(store) => { let store = store.for_maintenance(); store.fire_due_timers().await?; store.fire_due_schedules().await?; if let Some(pass) = &pass { store.repair_pass(pass).await?; } Ok(()) },
+                            Storage::Sqlite(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::Postgres(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::MySql(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
                         }}.await;
                         let result = match result {
                             Ok(()) if last_session_sweep.elapsed() >= Duration::from_secs(super::waterline::SESSION_SWEEP_INTERVAL_SECONDS) => {
@@ -200,7 +201,9 @@ impl TimerScheduler {
                             }
                             result => result,
                         };
-                        let success = result.is_ok();
+                        let result = goes_on("sessions", result);
+                        // A busy database answers. The next tick tries again.
+                        let success = !result.is_err_and(|error| super::storage_faults::transient_reason(&error) == Some("backend_unavailable"));
                         if healthy.swap(success,Ordering::Relaxed) && !success {
                             eprintln!("runtime_scheduler_storage_unavailable");
                         }

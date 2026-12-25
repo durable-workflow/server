@@ -102,7 +102,6 @@ async fn invalid_cause_reports_are_refused_before_any_write() {
         (json!([{"type": secret, "message": secret, "class": secret}]), "entry_shape", "failure.causes.0"),
         (json!([{"type": "t", "message": "m"}, {"type": 7, "message": "m"}]), "not_a_string", "failure.causes.1.type"),
         (json!([{"type": "t", "message": " \n"}]), "blank", "failure.causes.0.message"),
-        (json!([{"type": "t", "message": "a\u{0}b"}]), "nul_character", "failure.causes.0.message"),
         (json!([{"type": "t".repeat(129), "message": "m"}]), "type_too_long", "failure.causes.0.type"),
         (json!([{"type": "t", "message": format!("{secret}{}", "m".repeat(2048))}]), "message_too_long", "failure.causes.0.message"),
         (json!(big), "encoded_too_large", "failure.causes"),
@@ -114,6 +113,11 @@ async fn invalid_cause_reports_are_refused_before_any_write() {
             (Some("invalid_activity_failure_causes"), Some(rule), Some(path), &json!(false)), "{body}");
         assert!(!body.to_string().contains(secret), "{body}");
     }
+    // A NUL character doesn't hide a repeated member (Server #2210).
+    let (status, body) = published_schemas::refusing("a repeated member beside a NUL character", post_raw(&app, &failure_path(&activity),
+        format!(r#"{{"activity_attempt_id":{},"lease_owner":"worker","failure":{{"type":"t","message":"a\u0000b","causes":[{{"type":"a","type":"b","message":"m"}}]}}}}"#,
+            activity["activity_attempt_id"]))).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("validation_failed")), "{body}");
     // Repeated members anywhere in a report are refused, including ones a
     // last-member-wins parser would hide.
     let attempt = &activity["activity_attempt_id"];
