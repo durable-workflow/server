@@ -214,8 +214,8 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
     }
     let named = if super::nul_characters::in_uri(&parts.uri) {
         Err(vec!["path".to_owned()])
-    } else if super::nul_characters::possible(&bytes) {
-        super::json_body::from_slice(&bytes).map_or(Ok(None), super::nul_characters::settle)
+    } else if super::nul_characters::possible(&bytes) || worker && super::report_limits::possible(&bytes) {
+        super::json_body::from_slice(&bytes).map_or(Ok(None), |body| super::nul_characters::settle(body, worker))
     } else {
         Ok(None)
     };
@@ -223,7 +223,7 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
         // Writing the body again would drop a repeated member, which the handler
         // may have to refuse.
         Ok(Some(_)) if super::repeated_members::has_duplicate_member(&bytes) => {
-            let error = super::validation::invalid("body", "A request with a NUL character must not repeat a member.");
+            let error = super::validation::invalid("body", "A request with a NUL character or a text that is too long must not repeat a member.");
             if let super::RuntimeError::Protocol { status, response } = error {
                 return refuse(status, response).await;
             }

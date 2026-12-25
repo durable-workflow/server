@@ -186,6 +186,7 @@ mod due_timeouts;
 mod repair_candidates;
 mod repair_pass;
 mod repeated_members;
+mod report_limits;
 mod retention;
 mod retention_payloads;
 mod retention_plan;

@@ -626,6 +626,8 @@ mod update_deadlocks;
 mod same_run_workflow_claims;
 #[path = "execution/nul_characters.rs"]
 mod nul_characters;
+#[path = "execution/report_limits.rs"]
+mod report_limits;
 #[path = "execution/open_run_summaries.rs"]
 mod open_run_summaries;
 
@@ -1309,6 +1311,46 @@ impl TestDatabase {
                         .unwrap();
                 pool.close().await;
                 message
+            }
+        }
+    }
+
+    /// The longest text in each of these columns of a table: in characters, or
+    /// in bytes if the flag is set.
+    async fn longest(&self, table: &str, columns: &[(String, bool)]) -> Vec<i64> {
+        let quote = if matches!(self, Self::MySql { .. }) { '`' } else { '"' };
+        let parts: Vec<_> = columns.iter().map(|(column, bytes)| {
+            let column = format!("{quote}{column}{quote}");
+            let length = match self {
+                Self::Sqlite(_) if *bytes => format!("LENGTH(CAST({column} AS BLOB))"),
+                Self::Sqlite(_) => format!("LENGTH({column})"),
+                Self::Postgres { .. } if *bytes => format!("OCTET_LENGTH({column}::text)"),
+                Self::Postgres { .. } => format!("CHAR_LENGTH({column}::text)"),
+                Self::MySql { .. } if *bytes => format!("OCTET_LENGTH({column})"),
+                Self::MySql { .. } => format!("CHAR_LENGTH({column})"),
+            };
+            let whole = if matches!(self, Self::MySql { .. }) { "SIGNED" } else { "BIGINT" };
+            format!("CAST(COALESCE(MAX({length}),0) AS {whole})")
+        }).collect();
+        let query = sqlx::AssertSqlSafe(format!("SELECT {} FROM {quote}{table}{quote}", parts.join(",")));
+        match self {
+            Self::Sqlite(dir) => {
+                let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("runtime.sqlite").display())).await.unwrap();
+                let row = sqlx::query(query).fetch_one(&pool).await.unwrap();
+                pool.close().await;
+                (0..columns.len()).map(|index| row.get(index)).collect()
+            }
+            Self::Postgres { options, .. } => {
+                let pool = sqlx::postgres::PgPoolOptions::new().connect_with(options.as_ref().clone()).await.unwrap();
+                let row = sqlx::query(query).fetch_one(&pool).await.unwrap();
+                pool.close().await;
+                (0..columns.len()).map(|index| row.get(index)).collect()
+            }
+            Self::MySql { options, .. } => {
+                let pool = sqlx::mysql::MySqlPoolOptions::new().connect_with(options.as_ref().clone()).await.unwrap();
+                let row = sqlx::query(query).fetch_one(&pool).await.unwrap();
+                pool.close().await;
+                (0..columns.len()).map(|index| row.get(index)).collect()
             }
         }
     }

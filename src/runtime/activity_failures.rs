@@ -457,9 +457,8 @@ where
         // `isNonRetryableFailure` matches the reported class or type.
         let non_retryable = limit.is_some()
             || failure["non_retryable"] == true
-            || policy["non_retryable_error_types"].as_array().is_some_and(|types| {
-                types.contains(&failure["class"]) || types.contains(&failure["type"])
-            });
+            || [&failure["class"], &failure["type"]].into_iter().filter_map(Value::as_str)
+                .any(|kind| super::report_limits::names(&policy["non_retryable_error_types"], kind));
         let terminal = non_retryable || activity_attempts::exhausted(&policy, count);
         let backoff = activity_attempts::wait_after(&policy, count);
         let closed_at = now();

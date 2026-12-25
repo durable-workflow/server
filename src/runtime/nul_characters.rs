@@ -5,7 +5,7 @@
 //! in development on SQLite, too.
 //!
 //! - **A report about an error** always arrives. A NUL in it becomes the two
-//!   characters `\0`.
+//!   characters `\0`, and a text that is too long is cut (`report_limits`).
 //! - **Any other field** is refused with its name.
 //! - **A payload** may contain everything. The Server stores it encoded.
 use serde_json::Value;
@@ -27,10 +27,11 @@ pub(super) fn possible(body: &[u8]) -> bool {
     std::str::from_utf8(body).is_ok_and(|text| text.contains("\\u0000"))
 }
 
-/// Cleans the reports in a request body. Returns the new body if one changed.
+/// Cleans the reports in a request body, and cuts what is too long if `worker`
+/// sent it. Another body may be an export, which stays as it is. Returns the new body if one changed.
 /// The error is the paths of the other fields with a NUL.
-pub(super) fn settle(mut value: Value) -> Result<Option<Vec<u8>>, Vec<String>> {
-    let mut found = Found::default();
+pub(super) fn settle(mut value: Value, worker: bool) -> Result<Option<Vec<u8>>, Vec<String>> {
+    let mut found = Found { worker, ..Found::default() };
     found.visit(&mut value, "", false);
     if !found.refused.is_empty() {
         return Err(found.refused);
@@ -45,6 +46,7 @@ pub(super) fn in_uri(uri: &axum::http::Uri) -> bool {
 
 #[derive(Default)]
 struct Found {
+    worker: bool,
     cleaned: bool,
     refused: Vec<String>,
 }
@@ -52,12 +54,20 @@ struct Found {
 impl Found {
     fn visit(&mut self, value: &mut Value, path: &str, report: bool) {
         match value {
-            Value::String(text) if text.contains('\0') => {
-                if report {
-                    *text = text.replace('\0', "\\0");
-                    self.cleaned = true;
-                } else {
+            Value::String(text) if !report => {
+                if text.contains('\0') {
                     self.refuse(path);
+                }
+            }
+            Value::String(text) => {
+                let grew = text.contains('\0');
+                if grew {
+                    *text = text.replace('\0', "\\0");
+                }
+                let cut = if self.worker { super::report_limits::fit(path, text, grew) } else { None };
+                self.cleaned |= grew || cut.is_some();
+                if let Some(cut) = cut {
+                    *text = cut;
                 }
             }
             Value::Array(items) => {
@@ -102,7 +112,7 @@ mod tests {
 
     fn settled(body: Value) -> Result<Option<Value>, Vec<String>> {
         assert_eq!(possible(body.to_string().as_bytes()), body.to_string().contains("u0000"));
-        settle(body).map(|body| body.map(|body| serde_json::from_slice(&body).unwrap()))
+        settle(body, true).map(|body| body.map(|body| serde_json::from_slice(&body).unwrap()))
     }
 
     #[test]
@@ -112,6 +122,14 @@ mod tests {
         assert_eq!(settled(report("a\0b")), Ok(Some(report("a\\0b"))));
         assert_eq!(settled(json!({"memo": {"k": "a\0b", "a\0b": 1}, "search_attributes": {"Color": ["x", "\0"]}, "reason": "\0"})),
             Err(vec!["memo.k".into(), "memo.a\\0b".into(), "search_attributes.Color.1".into(), "reason".into()]));
+    }
+
+    #[test]
+    fn only_a_worker_s_report_is_cut() {
+        let long = json!({"failure": {"message": "a".repeat(70_000)}, "input": ["a".repeat(70_000)]});
+        assert_eq!(settle(long.clone(), false), Ok(None));
+        let cut = settled(long.clone()).unwrap().unwrap();
+        assert_eq!((cut["failure"]["message"].as_str().unwrap().len(), &cut["input"]), (62 * 1024, &long["input"]));
     }
 
     #[test]

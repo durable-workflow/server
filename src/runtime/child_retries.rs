@@ -96,7 +96,8 @@ pub(super) fn non_retryable(policy: &Value, failure: Option<(bool, Option<String
     if let Some((_, Some(class))) = failure {
         candidates.push(class);
     }
-    candidates.iter().any(|candidate| !candidate.is_empty() && types.contains(candidate))
+    let types = json!(types);
+    candidates.iter().any(|candidate| !candidate.is_empty() && super::report_limits::names(&types, candidate))
 }
 
 /// The policy's delays in seconds.

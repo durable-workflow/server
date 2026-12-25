@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 pub(super) const READER_CAPABILITY: &str = "activity_failure_cause_chain_reader";
 pub(super) const MAX_CAUSES: usize = 8;
 pub(super) const MAX_ENCODED_BYTES: usize = 16_384;
-pub(super) const MAX_TYPE_BYTES: usize = 128;
-pub(super) const MAX_MESSAGE_BYTES: usize = 2_048;
+pub(super) use super::report_limits::{CAUSE_MESSAGE_BYTES as MAX_MESSAGE_BYTES, CAUSE_TYPE_BYTES as MAX_TYPE_BYTES};
 /// The events that retain an admitted chain at `payload.exception.causes`.
 pub(super) const EVENTS: [&str; 2] = ["ActivityRetryScheduled", "ActivityFailed"];
 

@@ -2286,7 +2286,7 @@ store_methods! {
             let count = attempt["attempt_number"].as_i64().unwrap_or(1).max(1);
             let exception_type = report["exception_type"].clone();
             let non_retryable = report["non_retryable"] == true
-                || policy["non_retryable_error_types"].as_array().is_some_and(|types| types.contains(&exception_type));
+                || exception_type.as_str().is_some_and(|kind| super::report_limits::names(&policy["non_retryable_error_types"], kind));
             let message = report["message"].clone();
             let failure = json!({"type": exception_type, "class": null, "message": message, "code": 0});
             close_attempt("failed").execute(&mut **tx).await?;

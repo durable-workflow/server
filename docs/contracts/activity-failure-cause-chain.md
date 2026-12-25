@@ -77,7 +77,9 @@ writes any durable state for the attempt:
    most 16,384 bytes. Native measures the decoded strings re-encoded with
    literal non-ASCII text and solidus and only the escapes JSON requires, so
    equivalent escapes in the report give the same value and size. Apart from
-   U+0000, strings are kept exactly. Native does not trim, truncate or normalize them.
+   U+0000, strings are kept exactly. Native does not trim, truncate or normalize them,
+   with one exception: if `\0` makes a type or message longer than its limit, it is
+   cut to the limit and ends in ` [truncated]`, so that the report arrives.
 
 A refusal is HTTP 422 with `reason` `invalid_activity_failure_causes`, a
 `rule`, and a `path` built from indices and the protocol names `failure`,
