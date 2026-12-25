@@ -2,8 +2,9 @@
 
 ## A run that no worker can replay
 
-The run is blocked, and its `task_attention` says why. The Server tries it again
-by itself. What to do and what each field means is in the
+The run is blocked, and its `task_attention` says why. The same goes for a run
+whose code asks for something that's never valid. The Server tries it again by
+itself. What to do and what each field means is in the
 [Server reference](server-reference.md#a-run-that-no-worker-can-replay).
 
 ## A task that the Server can't hand out

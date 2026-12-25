@@ -3394,23 +3394,26 @@ async fn complete_workflow(
     // recursively normalize its identity as part of the authored completion.
     let activity_poll = body.as_object_mut().and_then(|fields| fields.remove("activity_poll"));
     let workflow_poll = body.as_object_mut().and_then(|fields| fields.remove("workflow_poll"));
-    let mut body = completion_checks(&headers, body)?;
+    let sent = super::refused_commands::claim_and_finished(&body);
+    let mut body = match completion_checks(&headers, body) {
+        Ok(body) => body,
+        Err(error) => {
+            runtime.completion_refused(&task_id, sent, Some(request.principal().clone()), request_protocol(&headers).ok(), &error).await;
+            return Err(error);
+        }
+    };
     if let Some(poll) = activity_poll { body["activity_poll"] = poll; }
     if let Some(poll) = workflow_poll { body["workflow_poll"] = poll; }
     let attempt = body["workflow_task_attempt"].clone();
     let requester = requester_of(&body);
-    let answer = runtime
-        .complete_workflow(&task_id, body, Some(request.principal().clone()), headers.get("x-durable-workflow-protocol-version").and_then(|value| value.to_str().ok()))
-        .await
-        .map_err(|error| {
-            completion_refusal(
-                error,
-                &task_id,
-                "workflow_task_attempt",
-                attempt,
-                "Workflow task not found.",
-            )
-        })?;
+    let protocol = headers.get("x-durable-workflow-protocol-version").and_then(|value| value.to_str().ok());
+    let answer = match runtime.complete_workflow(&task_id, body, Some(request.principal().clone()), protocol).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            runtime.completion_refused(&task_id, sent, Some(request.principal().clone()), protocol, &error).await;
+            return Err(completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."));
+        }
+    };
     Ok(completion_response(&runtime, &headers, &requester, worker_response(answer)).await)
 }
 

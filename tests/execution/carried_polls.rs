@@ -430,7 +430,9 @@ async fn staged_patch_claims_freeze_readiness_and_recheck_it_before_writing() {
     for (operation, body) in [("cancellation-scopes/checkpoint", &checkpoint), ("complete", &finish)] {
         let (status, response) = request_protocol(&app, "POST", &format!("{prefix}/{operation}"), body.clone(), "1.24").await;
         assert_eq!(status, StatusCode::CONFLICT, "{response}");
-        assert_eq!(response["reason"], "staged_workflow_patch_unready");
+        assert_eq!((&response["reason"], &response["change_id"], &response["task_queue"]),
+            (&json!("staged_workflow_patch_unready"), &json!("rate"), &json!("test")), "{response}");
+        assert!(response["message"].as_str().unwrap().contains("lists it in its supported patch IDs"), "{response}");
         assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, history_before);
     }
     let blocked_run = start(&app, "after-activation-with-legacy-poller").await;

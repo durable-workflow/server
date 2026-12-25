@@ -630,9 +630,13 @@ where
         let queue = DB::string(task, "queue")?;
         let states = self.staged_patch_states(tx, &queue).await?;
         let current = states.get(id).and_then(Value::as_str);
-        let unready = || refuse(StatusCode::CONFLICT, "staged_workflow_patch_unready");
+        let unready = |why: &str| super::RuntimeError::Protocol {
+            status: StatusCode::CONFLICT,
+            response: json!({"outcome":"rejected","recorded":false,"reason":"staged_workflow_patch_unready","change_id":id,
+                "task_queue":queue,"message":format!("Patch \"{id}\" is staged on task queue \"{queue}\". {why}")}),
+        };
         if current == Some("unready") {
-            return Err(unready());
+            return Err(unready("Not every worker of the queue lists it in its supported patch IDs. The run goes on once they do."));
         }
         let payload = DB::document_row(task, "payload")?;
         let frozen = if let Some(ordinal) = payload[CLAIM_ORDINAL].as_i64() {
@@ -646,7 +650,7 @@ where
             (None, None) => return Ok(false),
             (Some("inactive" | "active"), Some("inactive")) => -1,
             (Some("active"), Some("active")) => 1,
-            _ => return Err(unready()),
+            _ => return Err(unready("Its state has changed since this task was handed out. The next task has the new state.")),
         };
         if marker["version"] != version || marker["min_supported"] != -1 || marker["max_supported"] != 1 {
             return Err(refuse(StatusCode::CONFLICT, "staged_workflow_patch_marker_mismatch"));

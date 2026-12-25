@@ -166,7 +166,7 @@ async fn several_invalid_start_search_attributes_keep_request_order() {
     assert_eq!(body["errors"]["search_attributes"], json!([
         "Search attribute [Zz] must be a scalar value or null unless it is registered as keyword_list.",
         "Search attribute key [9bad] must start with a letter and contain only letters, numbers, and underscores.",
-        "Search attribute [Aa] must be a scalar value or null unless it is registered as keyword_list.",
+        "Search attribute [Aa] can't hold a map. Use a text, a number, a boolean or a list of texts.",
     ]));
     runtime.close().await;
     database.remove().await;

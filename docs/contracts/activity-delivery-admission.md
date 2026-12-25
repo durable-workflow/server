@@ -15,7 +15,7 @@ gets reservations. For any other worker, the claim starts the activity at once.
 A worker may have reserved an activity when the run is cancelled:
 
 - **What the cancellation leaves open is admitted as before:** an activity in a
-  shield, and one with the `abandon` policy. One with `abandon` is admitted even
+  shielded scope, and one with the `abandon` policy. One with `abandon` is admitted even
   after the cancelled run has closed, see
   [Cancellation in a worker](worker-cancellation.md#activities).
 - **What it may still end is refused** with `409 activity_delivery_cancelled`,

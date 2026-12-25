@@ -26,14 +26,15 @@ pub(super) fn spread(run_id: &str) -> i64 {
 pub(super) fn fault_delay_ms(run_id: &str, faults: i64, blocked: bool) -> i64 {
     let doubled = 1_000 << faults.saturating_sub(1).clamp(0, 9);
     if blocked {
-        let pause = doubled.min(MAX_BLOCKED_PAUSE_MS);
-        pause - pause * spread(run_id) / 1_024
+        let pause = doubled.min(LONGEST_BLOCKED_PAUSE_MS);
+        pause + pause * spread(run_id) / 1_024
     } else {
         (doubled + spread(run_id)).min(60_000)
     }
 }
 
-const MAX_BLOCKED_PAUSE_MS: i64 = 300_000;
+/// Four minutes, and with the spread of up to a quarter at most five.
+const LONGEST_BLOCKED_PAUSE_MS: i64 = 240_000;
 
 // Keep in sync with PHP WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
 const REPLAY_REASONS: &[&str] = &[
@@ -79,6 +80,8 @@ const REPLAY_REASONS: &[&str] = &[
     "parallel_group_missing_from_workflow",
     "parallel_group_partially_scheduled",
     "parallel_group_shape_mismatch",
+    // A recorded value that this worker can't read. Another one can (Server #2223).
+    "payload_type_mismatch",
     "recorded_command_detail_mismatch",
     "recorded_command_mismatch",
     "recorded_commands_unconsumed",
@@ -180,15 +183,16 @@ mod tests {
     }
 
     /// Server #2109: a blocked run is tried again for weeks, so the pauses go
-    /// on growing to five minutes, spread by run, and never end.
+    /// on growing to five minutes, spread by run, and never end. The shared case
+    /// `payload-decode-recovery-v1` promises a first pause of at least a second.
     #[test]
     fn a_blocked_run_pauses_for_up_to_five_minutes() {
         let mut longest = std::collections::BTreeSet::new();
         for run in 0..200 {
             let run_id = format!("run-{run}");
             let delays: Vec<i64> = (1..=12).map(|tries| fault_delay_ms(&run_id, tries, true)).collect();
-            assert!((750..=1_000).contains(&delays[0]) && delays.is_sorted(), "{delays:?}");
-            assert!((225_000..=300_000).contains(&delays[11]) && delays[9] == delays[11], "{delays:?}");
+            assert!((1_000..1_250).contains(&delays[0]) && delays.is_sorted(), "{delays:?}");
+            assert!((240_000..300_000).contains(&delays[11]) && delays[9] == delays[11], "{delays:?}");
             assert_eq!(fault_delay_ms(&run_id, i64::MAX, true), delays[11]);
             longest.insert(delays[11]);
         }
@@ -197,8 +201,9 @@ mod tests {
 
     #[test]
     fn an_explicit_task_failure_reason_takes_precedence_over_diagnostic_text() {
+        assert!(blocks_replay(&json!({"reason":"payload_type_mismatch","message":"The recorded result can't be read."})));
         assert!(!blocks_replay(&json!({
-            "reason":"payload_type_mismatch",
+            "reason":"another_reason",
             "message":"Recorded result does not match the expected type ApplicationServerError",
         })));
         assert!(!blocks_replay(&json!({

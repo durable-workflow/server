@@ -129,7 +129,7 @@ store_methods! {
             assert_eq!(leased["task"]["task_id"], retry);
             let failed = self.fail_workflow_task(&retry, json!({"lease_owner":"ready-age-worker",
                 "workflow_task_attempt":leased["task"]["workflow_task_attempt"],
-                "failure":{"message":"retry source control","type":"RuntimeException"}})).await.unwrap();
+                "failure":{"message":format!("retry source control {index}"),"type":"RuntimeException"}})).await.unwrap();
             assert_eq!(failed["next_task_id"], retry, "the same task is offered again");
             let row = self.ready_age_row(&retry).await;
             let failed_at = DB::instant(&row, "updated_at").unwrap();

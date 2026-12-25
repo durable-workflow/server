@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when a poll can answer a reason that claim_faults.rs doesn't know.
+"""Fail when a poll or a refused completion can answer a reason that no list knows.
 
     claim_refusals.py [--list]
 
@@ -13,6 +13,10 @@ A call is followed if it names a function of the same module, of another module
 (`super::other::f`), a method of the same type or of `Store`, or a method of
 the transaction. A method on any other value isn't followed. A debug build
 stops at a reason on neither list, so the test suites find what is missed here.
+
+The same walk goes through everything that a completion can answer with a 422.
+refused_commands.rs lists which of these reasons no repeat can change, so that
+the run is blocked, and which can (.github#989).
 """
 import collections
 import pathlib
@@ -21,7 +25,10 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2] / "src/runtime"
 STARTS = ["claim_next", "claim_update_validation_in", "claim_query_in", "project_run_summary", "order_waits", "write_local_activities"]
+COMPLETIONS = ["complete_or_checkpoint", "complete_or_checkpoint_in", "checked", "check_completion_fields"]
 CHOSEN = "tx.handing_out = Some"
+UNPROCESSABLE = "UNPROCESSABLE_ENTITY"
+REFUSE_422 = re.compile(r'refuse\(\s*(?:[a-z_]+::)*StatusCode::UNPROCESSABLE_ENTITY,\s*(?:"([a-z_0-9]+)"|(?:\w+::)*([A-Z][A-Z_]+))')
 LITERAL = r'b?r(?P<hashes>#*)".*?"(?P=hashes)|b?"(?:\\.|[^"\\])*"|b?\'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\'\\])\''
 COMMENT = re.compile(rf"(?P<kept>{LITERAL})|//[^\n]*|/\*.*?\*/", re.S)
 TOKEN = re.compile(rf"{LITERAL}|[{{}}();]", re.S)
@@ -70,7 +77,8 @@ def arguments(text):
 
 
 class Runtime:
-    def __init__(self, root):
+    def __init__(self, root, only_422=False):
+        self.only_422 = only_422
         self.functions, self.constants = collections.defaultdict(list), {}
         for path in sorted(root.rglob("*.rs")):
             module = path.relative_to(root).as_posix().removesuffix(".rs")
@@ -94,6 +102,38 @@ class Runtime:
                     if reason in parameters and name != "refuse":
                         self.helpers[module, name] = parameters.index(reason)
 
+        self.helpers_422 = self.find_helpers_422() if only_422 else {}
+
+    def find_helpers_422(self):
+        """Functions that answer a 422 with a reason they are given: which
+        argument it is, and which one is the status, if the caller gives that."""
+        texts, found = [], {}
+        for name, bodies in self.functions.items():
+            for module, body in bodies:
+                given = [parameter for parameter in arguments(body[body.index("(") + 1:]) if parameter not in ("", "self", "&self", "mut self")]
+                names = [parameter.removeprefix("mut ").split(":")[0].strip() for parameter in given]
+                kinds = [parameter.split(":", 1)[-1].strip() for parameter in given]
+                status = next((place for place, kind in enumerate(kinds) if kind == "StatusCode"), None)
+                for place, kind in enumerate(kinds):
+                    if kind == "&'static str" and name != "refuse":
+                        texts.append((module, name, names[place], place, status, body[body.index("{"):]))
+        for module, name, reason, place, status, body in texts:
+            if status is not None or UNPROCESSABLE in body and re.search(rf'"reason"\s*:\s*{reason}\b|UNPROCESSABLE_ENTITY,\s*{reason}\b', body):
+                found[module, name] = (place, status)
+        # And those that hand the reason on to one of them.
+        while True:
+            more = {(module, name): (place, status) for module, name, reason, place, status, body in texts if (module, name) not in found
+                and any(place_there < len(values) and values[place_there] == reason for (place_there, _), values in self.calls_422(module, body, found))}
+            if not more:
+                return found
+            found.update(more)
+
+    @staticmethod
+    def calls_422(module, body, helpers):
+        for (home, name), places in helpers.items():
+            for call in re.finditer((r"\b" if home == module else rf"\b{home}::") + name + r"\(", body):
+                yield places, arguments(body[call.end():call.end() + 400])
+
     def called(self, module, body):
         for receiver, path, name in set(CALL.findall(body[body.index("{"):])):
             known = self.functions.get(name, [])
@@ -116,7 +156,27 @@ class Runtime:
             for target, text in found:
                 yield name, target, text
 
+    def unprocessable(self, module, body):
+        """The reasons that `body` answers with a 422, as far as the status stands beside them."""
+        for literal, constant in REFUSE_422.findall(body):
+            if reason := literal or self.constants.get(constant):
+                yield reason
+        for status in re.finditer(UNPROCESSABLE, body):
+            for literal, constant in ANSWER.findall(body[max(0, status.start() - 250):status.end() + 250]):
+                if reason := literal or self.constants.get(constant):
+                    yield reason
+        for (place, status), given in self.calls_422(module, body, self.helpers_422):
+            if place >= len(given) or status is not None and not (status < len(given) and UNPROCESSABLE in given[status]):
+                continue
+            if literal := re.fullmatch(r'"([a-z_0-9]+)"', given[place]):
+                yield literal.group(1)
+            elif reason := self.constants.get(given[place].split("::")[-1]):
+                yield reason
+
     def reasons(self, module, body):
+        if self.only_422:
+            yield from self.unprocessable(module, body)
+            return
         for literal, constant in REFUSE.findall(body) + (ANSWER.findall(body) if "Protocol {" in body else []):
             if reason := literal or self.constants.get(constant):
                 yield reason
@@ -152,12 +212,13 @@ def listed(source, name):
     return re.findall(r'"([a-z_0-9]+)"', block.group(1)) if block else []
 
 
-def problems(root, starts):
-    runtime = Runtime(root)
+def problems(root, starts, lists=("claim_faults.rs", "OWN", "OTHERS"), only_422=False):
+    runtime = Runtime(root, only_422)
     found, functions = runtime.walk(starts)
-    source = (root / "claim_faults.rs").read_text()
-    own, others = listed(source, "OWN"), listed(source, "OTHERS")
-    constants = [runtime.constants.get(name) for name in re.findall(r"\b[A-Z][A-Z_]+\b", re.search(r"const OWN: .*?\];", source, re.S).group(0))]
+    file, first, second = lists
+    source = (root / file).read_text()
+    own, others = listed(source, first), listed(source, second)
+    constants = [runtime.constants.get(name) for name in re.findall(r"\b[A-Z][A-Z_]+\b", re.search(rf"const {first}: .*?\];", source, re.S).group(0))]
     own += [reason for reason in constants if reason]
     answer = [f"{reason} is on both lists." for reason in sorted(set(own) & set(others))]
     answer += [f"{reason} is on neither list: {path}" for reason, path in sorted(found.items()) if reason not in own and reason not in others]
@@ -175,6 +236,12 @@ def main():
     if answer:
         sys.exit("\n".join([*answer, "Say in claim_faults.rs whose fault it is. In doubt it isn't the task's."]))
     print(f"{len(found)} reasons in {functions} functions, all known to claim_faults.rs.")
+    answer, found, functions = problems(ROOT, COMPLETIONS, ("refused_commands.rs", "VALUES", "OTHERS"), True)
+    if functions < 800 or len(found) < 30:
+        sys.exit(f"Only {functions} functions and {len(found)} reasons of a refused completion found. The walk no longer fits the code.")
+    if answer:
+        sys.exit("\n".join([*answer, "Say in refused_commands.rs whether a repeat can make it valid. In doubt it can."]))
+    print(f"{len(found)} reasons of a refused completion in {functions} functions, all known to refused_commands.rs.")
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ async fn markers_survive_restart_and_advance_later_authored_turns_once() {
     .await;
     let started = start(&app, "version-markers").await;
     let task = poll(&app, "marker-worker", "workflow").await;
-    let mut before = marker(" \tfirst λ\n");
+    let mut before = marker("first λ");
     // PHP refuses an unknown codec on any command, a marker included.
     before["payload_codec"] = json!("avro");
     before["future_metadata"] = json!({"ignored":true});

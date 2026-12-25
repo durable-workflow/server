@@ -317,7 +317,7 @@ fn replay_blocked_check(runs: &Value) -> Value {
         if blocked == 0 {
             "No open v2 run has a workflow task blocked on replay."
         } else {
-            "One or more open v2 runs have a workflow task that cannot replay. Run a worker with code that can replay them, for example by rolling back the last change. The Server keeps trying."
+            "One or more open v2 runs have a workflow task that no worker gets past. Run a worker with code that fits them: correct what their message names, or roll back the last change. The Server keeps trying."
         },
         CORRECTNESS,
         json!({"replay_blocked_runs": blocked,
