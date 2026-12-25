@@ -847,6 +847,10 @@ The time for the cleanup is the only limit. `continue_as_new` closes the run as
 `cancelled` and starts no new run. See
 [cancellation in a worker](contracts/worker-cancellation.md).
 
+If the workflow ends before it is given the cancellation, its own end counts:
+the run completes with its result or fails with its error, and
+`cancellation_too_late` says that somebody asked to cancel it.
+
 The cancellation can also be requested while a worker runs a task without
 knowing of it. If the task then ends in a step that the cancellation should
 reach first, such as a parallel group, a child workflow or a wait that stays
@@ -1337,9 +1341,10 @@ None of them ends the run. Correct the code, and the run goes on from where it
 is. One successful try clears `task_attention`, the count and the pause.
 
 **Names with a space at the beginning or end are refused** for activity types,
-child workflow types, condition keys, change IDs, the names of a service
-operation, and the name and IDs of a signal to another workflow. The Server
-used to remove the space, and then the next replay looked for the other name.
+child workflow types, condition keys, the keys of a race's members, change IDs,
+the names of a service operation, and the name and IDs of a signal to another
+workflow. The Server used to remove the space, and then the next replay looked
+for the other name.
 
 If a damaged external payload was restored, `repair` continues the run at once.
 Otherwise the next try finds it, after at most five minutes.
@@ -1619,7 +1624,8 @@ protocol 1.20 to inspect already recorded evidence.
 The `durable-workflow.cancellation-cascade/v1` view joins the original root
 request, its immutable cleanup deadline, each visible run's local request and
 lifecycle, child propagation, activity fencing and matching stop receipts,
-cleanup lease recovery, and the recorded terminal cleanup outcome. Selecting a
+cleanup lease recovery, and the recorded terminal cleanup outcome. The outcome
+is `too_late` if the workflow ended before it was given the request. Selecting a
 historical run keeps that run selected. Every related run is checked against
 the namespace before its identity or history is returned. Activity fencing
 alone does not prove that its callback stopped. Recovery records identify the
@@ -2049,6 +2055,8 @@ for a child close or activity stop. Go workflow workers require that capability
 in discovery and their registration receipt before accepting cooperative
 cancellation. A Go worker that also serves activities requires
 `activity_cancellation_acknowledgement` on both responses.
+`checkpoint_waits` says that a workflow can open a [scope while a wait is
+open](contracts/cancellation-scope-execution.md#scopes-and-members).
 Memo upserts and explicit typed search-attribute updates additionally require
 the matching registered worker capability. A worker ends each condition wait
 whose condition is true: see [condition waits](contracts/condition-waits.md).
@@ -3793,7 +3801,7 @@ a setting, restart or replace every Server process that uses it.
 | `DW_QUERY_TASK_TIMEOUT` | `min(max(DW_WORKER_POLL_TIMEOUT + 15, 40), 55)` | Seconds the control plane waits for a worker query response. The default covers one worker long-poll cycle plus dispatch grace, while the 55-second ceiling preserves time to return a structured failure before the standard client transport deadline. |
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |
 | `DW_QUERY_TASK_TTL_SECONDS` | `180` | Retention floor for query-task result rows. Effective retention is `max(60, DW_QUERY_TASK_TTL_SECONDS, DW_QUERY_TASK_TIMEOUT + max(1, DW_QUERY_TASK_LEASE_TIMEOUT) + 60)` seconds. Retention does not extend query execution authority. |
-| `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). |
+| `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). Don't go below 15 with PHP workers up to 3.70.0: during a local activity they renew the task every 10 seconds, so with less they lose it, and the activity can run again. |
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, from 1 to 86400 seconds. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |

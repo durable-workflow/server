@@ -157,9 +157,6 @@ store_methods! {
     pub(super) async fn qualify_completion_waiting_status(&self) {
         let input = crate::codec::ValueCodec::new().unwrap()
             .encode(&crate::codec::Value::Array(vec![])).unwrap();
-        self.register(json!({"worker_id":"waiting-status-worker","task_queue":"waiting-status",
-            "runtime":"php","supported_workflow_types":["waiting-status"],"supported_activity_types":["waiting-status"]}),
-            &super::QueryTaskConfig::default()).await.unwrap();
         let cases = [
             ("terminal",vec![json!({"type":"complete_workflow","result":{"codec":"avro","blob":input}})],false,"completed",0_usize),
             ("activity",vec![json!({"type":"schedule_activity","activity_type":"waiting-status",
@@ -170,11 +167,17 @@ store_methods! {
             ("already-waiting",vec![json!({"type":"record_side_effect","result":{"codec":"avro","blob":input}})],true,"waiting",0),
         ];
         for (name,commands,waiting,expected,updates) in cases {
+            // A run that has only recorded something gets its next task at
+            // once (Server #2225), so each case has a queue of its own.
+            let (queue, worker) = (format!("waiting-status-{name}"), format!("waiting-status-worker-{name}"));
+            self.register(json!({"worker_id":worker,"task_queue":queue,
+                "runtime":"php","supported_workflow_types":["waiting-status"],"supported_activity_types":["waiting-status"]}),
+                &super::QueryTaskConfig::default()).await.unwrap();
             let run = self.start(json!({"workflow_id":format!("waiting-status-{name}"),
-                "workflow_type":"waiting-status","task_queue":"waiting-status","input":{"codec":"avro","blob":input}}),
+                "workflow_type":"waiting-status","task_queue":queue,"input":{"codec":"avro","blob":input}}),
                 BTreeMap::new(),None,None).await.unwrap();
             let run_id = run["run_id"].as_str().unwrap();
-            let task = self.poll(json!({"worker_id":"waiting-status-worker","task_queue":"waiting-status","timeout_seconds":0}),
+            let task = self.poll(json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0}),
                 "workflow","1.20").await.unwrap()["task"].clone();
             assert_eq!(task["run_id"],run_id);
             if waiting {
@@ -182,7 +185,7 @@ store_methods! {
                     .bind(run_id).execute(&self.pool).await.unwrap();
             }
             let (answer,count) = super::sql_counts::measure(self.complete_or_checkpoint(
-                task["task_id"].as_str().unwrap(),json!({"lease_owner":"waiting-status-worker",
+                task["task_id"].as_str().unwrap(),json!({"lease_owner":worker,
                     "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands}),
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
                 super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},

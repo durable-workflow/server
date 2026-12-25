@@ -43,6 +43,14 @@ pub(super) fn errors(commands: &[Value]) -> Vec<(String, Vec<String>)> {
                 _ => {}
             }
         }
+        // A member of nested groups has a key in each. The first wrong one is
+        // enough. A local activity has run already.
+        let groups = command["parallel_group_path"].as_array().into_iter().flatten();
+        if kind != "record_local_activity" && let Some(message) = std::iter::once(command).chain(groups).filter_map(|group| group["selection_member_key"].as_str())
+            .find_map(|key| if trimmed(key).is_empty() { Some("The key of a race member must not be empty.".to_owned()) } else { spaced("key of a race member", key) })
+        {
+            add("selection_member_key", message);
+        }
         match kind {
             // Without a key, a condition is still a condition.
             "open_condition_wait" => if let Some(message) = command["condition_key"].as_str()
@@ -183,6 +191,11 @@ mod tests {
                 "An entry in retry_policy.non_retryable_error_types of the activity \"x\" must not be empty."),
             (json!({"type":"record_version_marker","change_id":"fix "}), "change_id",
                 "The change ID must not begin or end with a space. It is \"fix \"."),
+            (json!({"type":"start_timer","selection_member_key":"  "}), "selection_member_key", "The key of a race member must not be empty."),
+            (json!({"type":"start_timer","selection_member_key":" a ","parallel_group_path":[{"selection_member_key":" a "}]}), "selection_member_key",
+                "The key of a race member must not begin or end with a space. It is \" a \"."),
+            (json!({"type":"start_timer","selection_member_key":0,"parallel_group_path":[{"selection_member_key":"b "},{"selection_member_key":0}]}),
+                "selection_member_key", "The key of a race member must not begin or end with a space. It is \"b \"."),
             (json!({"type":"open_condition_wait","condition_key":"ready "}), "condition_key",
                 "The condition key must not begin or end with a space. It is \"ready \"."),
             (json!({"type":"record_side_effect","workflow_stream":{"operation":"append","stream_name":""}}), "workflow_stream.stream_name",
@@ -205,7 +218,7 @@ mod tests {
             json!({"type":"open_condition_wait","condition_key":" "}),
             json!({"type":"record_side_effect","workflow_stream":{"operation":"error","stream_name":"s ","error_reason":"r "}}),
             // It has run already, and refusing it would run it again.
-            json!({"type":"record_local_activity","activity_type":"charge "}),
+            json!({"type":"record_local_activity","activity_type":"charge ","selection_member_key":"a "}),
         ] {
             assert_eq!(of(command), []);
         }

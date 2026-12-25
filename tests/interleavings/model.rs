@@ -24,6 +24,11 @@ const CLOSE_MS: i64 = 5000;
 pub(crate) static STRETCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const WAITING: &str = "WorkflowTaskWaitingForHistory";
 
+/// A time in an answer of the Server.
+fn at(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok().map(|at| at.with_timezone(&chrono::Utc))
+}
+
 const TERMINAL_STATUSES: [&str; 6] = ["completed", "failed", "cancelled", "terminated", "timed_out", "continued"];
 const TERMINAL_EVENTS: [&str; 6] =
     ["WorkflowCompleted", "WorkflowFailed", "WorkflowCancelled", "WorkflowTerminated", "WorkflowTimedOut", "WorkflowContinuedAsNew"];
@@ -117,9 +122,15 @@ pub(crate) enum Event {
     Start,
     Signal { name: &'static str, value: &'static str },
     Update { name: &'static str, value: i64 },
+    /// A message of the stream `inbox`.
+    Message { value: &'static str },
     Query { name: &'static str },
     /// A cancellation with an hour to clean up.
     Cancel,
+    /// A cancellation with this many seconds to clean up. Of several in a
+    /// scenario, one happens. A worker that loses its turn there has renewed it
+    /// first, so it knows of a cancellation, and then says nothing.
+    CancelWithin(i64),
     Terminate,
 }
 
@@ -129,12 +140,18 @@ impl Event {
             Self::Start => "start".into(),
             Self::Signal { name, value } => format!("signal:{name}={value}"),
             Self::Update { name, value } => format!("update:{name}={value}"),
+            Self::Message { value } => format!("message={value}"),
             Self::Query { name } => format!("query:{name}"),
             Self::Cancel => "cancel".into(),
+            Self::CancelWithin(seconds) => format!("cancel:{seconds}s"),
             Self::Terminate => "terminate".into(),
         }
     }
 }
+
+/// The stream of a scenario's messages, and the signal that brings them.
+pub(crate) const INBOX: &str = "inbox";
+pub(crate) const STREAM_SIGNAL: &str = "__durable_workflow_message_stream";
 
 /// The key of a condition that any signal or update ends.
 pub(crate) const ANY_INPUT: &str = "any-input";
@@ -146,6 +163,8 @@ pub(crate) enum Step {
     Call(&'static str, Value),
     /// Complete with these commands; none ends the turn waiting for history.
     Complete(Vec<Value>),
+    /// The same, and the messages of `inbox` up to this position are taken.
+    CompleteTaking(Vec<Value>, i64),
 }
 
 /// A leased workflow task as the script sees it.
@@ -191,7 +210,7 @@ impl Turn {
     }
     /// The answers to the applied updates that have none yet: each update's
     /// number and one more, so that no caller can get another's answer.
-    fn answers(&self) -> Vec<Value> {
+    pub(crate) fn answers(&self) -> Vec<Value> {
         let answered: BTreeSet<&str> = self.of("UpdateCompleted").filter_map(|event| event["payload"]["update_id"].as_str()).collect();
         self.of("UpdateApplied")
             .filter(|event| event["payload"]["update_id"].as_str().is_some_and(|id| !answered.contains(id)))
@@ -386,7 +405,7 @@ pub(crate) fn registration(worker: &str, queue: &str, workflow_type: &str, activ
         "supported_workflow_types": [workflow_type],
         "supported_activity_types": activity_types,
         "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement",
-            "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies"],
+            "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies", "message_streams"],
         "capability_manifest": {
             "parallel_group_policies": {"supported": true, "version": 1, "policies": ["cancel_remaining"]},
             "local_activities": {"supported": false},
@@ -609,7 +628,8 @@ impl World {
     fn next_wake(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let parse = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&chrono::Utc));
         let scheduled =
-            self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now());
+            self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now())
+                .filter(|at| Some(*at) != self.cleanup_ends());
         [self.next_timer(), scheduled, self.paused()].into_iter().flatten().min()
     }
 
@@ -784,6 +804,7 @@ impl World {
         self.check_time_limit()?;
         self.check_conditions()?;
         self.check_messages()?;
+        self.check_released()?;
         self.check_waiting().await
     }
 
@@ -1037,9 +1058,27 @@ impl World {
                     "wait_for": "accepted"}),
                 &["update_id", "command_id", "update_name", "run_id"],
             ),
+            Event::Message { value } => {
+                // Sent again, it keeps its position and isn't delivered again.
+                let path = format!("{control}/message-streams/{INBOX}/messages");
+                let body = json!({"message_id": format!("message-{index}"), "input": [value]});
+                let (status, answer) = self.server.call("POST", &path, body.clone()).await;
+                if status == StatusCode::ACCEPTED {
+                    let keys = vec![("position", answer["position"].clone())];
+                    self.retry_now(&Receipt { path, body, status: StatusCode::OK, or: &[], keys }).await?;
+                } else if !self.closed_now().await {
+                    return Err(fail("message-accepted", format!("message -> {status}: {}", short(&answer, 400))));
+                }
+                self.answers.insert(index, (status, answer));
+                return Ok(());
+            }
             Event::Query { name } => return self.query(index, name).await,
-            Event::Cancel => {
-                let body = json!({"reason": "explorer cancel", "cleanup_timeout_seconds": 3600});
+            Event::Cancel | Event::CancelWithin(_) => {
+                let seconds = if let Event::CancelWithin(seconds) = &event { *seconds } else { 3600 };
+                for (other, sent) in self.scenario.events.iter().zip(&mut self.sent) {
+                    *sent |= matches!(other, Event::CancelWithin(_));
+                }
+                let body = json!({"reason": "explorer cancel", "cleanup_timeout_seconds": seconds});
                 let (status, answer) = self.server.call("POST", &format!("{control}/cancel"), body).await;
                 if status.is_server_error() {
                     return Err(fail("cancellation-requested", format!("cancel -> {status}: {}", short(&answer, 400))));
@@ -1386,9 +1425,10 @@ impl World {
             }
             return Err(fail("arrivals", format!("a task was handed out without applying {}", short(event, 300))));
         }
-        // What one hand-out applied is the end of the history.
-        let last: Vec<&Value> = history.iter().rev().take_while(|event| !matches!(event["event_type"].as_str(),
-            Some("SignalReceived" | "UpdateAccepted"))).filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).collect();
+        // What this hand-out applied is the end of the history, after what a
+        // worker has seen: a message that nothing took then can be taken now.
+        let last: Vec<&Value> = history.iter().rev().take_while(|event| event["sequence"].as_i64().unwrap_or(0) > self.seen_through
+            && !matches!(event["event_type"].as_str(), Some("SignalReceived" | "UpdateAccepted"))).filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).collect();
         let places: Vec<_> = last.iter().rev().map(|event| arrived.iter().position(|id| *id == message(event))).collect();
         if !places.is_sorted() {
             return Err(fail("arrivals", format!("messages were applied in another order than they arrived: {}", short(&json!(last), 900))));
@@ -1405,6 +1445,12 @@ impl World {
                 if !seen.insert(event["payload"][id].to_string()) {
                     return Err(fail("message-once", format!("a second {kind}: {}", short(event, 300))));
                 }
+            }
+        }
+        let mut taken = BTreeSet::new();
+        for cursor in of("MessageCursorAdvanced").filter(|event| event["payload"]["stream_key"] == INBOX) {
+            if !taken.insert(cursor["payload"]["new_position"].to_string()) {
+                return Err(fail("message-once", format!("a message was taken twice: {}", short(cursor, 300))));
             }
         }
         // Signals of one name are applied in the order in which they arrived.
@@ -1560,7 +1606,12 @@ impl World {
                 }
                 Ok(())
             }
-            Step::Complete(steps) => {
+            step @ (Step::Complete(_) | Step::CompleteTaking(..)) => {
+                let (steps, taken) = match step {
+                    Step::CompleteTaking(steps, through) => (steps, Some(through)),
+                    Step::Complete(steps) => (steps, None),
+                    Step::Call(..) => unreachable!(),
+                };
                 // The worker answers the updates that this task applied, and
                 // the workflow goes on in the same turn.
                 let mut commands = turn.answers();
@@ -1572,6 +1623,9 @@ impl World {
                 } else {
                     let mut body = fence;
                     body["commands"] = Value::Array(commands);
+                    if let Some(through) = taken {
+                        body["message_stream_cursors"] = json!([{"stream_name": INBOX, "through_position": through}]);
+                    }
                     ("complete", body)
                 };
                 let path = format!("/api/worker/workflow-tasks/{id}/{route}");
@@ -1691,7 +1745,16 @@ impl World {
     async fn expire_lease(&mut self) -> Check {
         let Some(turn) = self.turn.take() else { return self.nothing_to_do() };
         self.expiries_used += 1;
-        let expires = turn.task["lease_expires_at"]
+        let mut lease = turn.task["lease_expires_at"].clone();
+        if self.scenario.events.iter().any(|event| matches!(event, Event::CancelWithin(_))) {
+            let path = format!("/api/worker/workflow-tasks/{}/heartbeat", turn.task["task_id"].as_str().unwrap_or_default());
+            let (status, renewed) = self.server.call("POST", &path, self.fence(&turn.task)).await;
+            if status != StatusCode::OK {
+                return Err(fail("claim-renews", format!("heartbeat -> {status}: {}", short(&renewed, 400))));
+            }
+            lease = renewed["lease_expires_at"].clone();
+        }
+        let expires = lease
             .as_str()
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.with_timezone(&chrono::Utc));
@@ -1889,6 +1952,27 @@ impl World {
             return Err(fail("shield-holds", format!("an activity in a shield may not start: {}", short(&answer, 300))));
         }
         Ok(())
+    }
+
+    /// The end of the cleanup time. A waiting activity that the cancellation
+    /// may end is out of its queue until then, or until the workflow answers.
+    fn cleanup_ends(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let request = self.history.iter().find(|event| event["event_type"] == "CooperativeCancellationRequested")?;
+        at(&request["payload"]["cancellation"]["cleanup_deadline_at"])
+    }
+
+    /// Once the workflow has answered its cancellation, no activity that it
+    /// left open is still out of its queue.
+    fn check_released(&self) -> Check {
+        let Some(until) = self.cleanup_ends().filter(|_| !self.closed()) else { return Ok(()) };
+        let tasks = self.debug["pending_workflow_tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let answered = self.history.iter().any(|event| event["event_type"] == "CooperativeCancellationDelivered")
+            || !tasks.iter().any(|task| task["task_type"] == "workflow");
+        let held = |task: &&Value| task["task_type"] == "activity" && task["status"] == "ready" && at(&task["available_at"]) == Some(until);
+        match tasks.iter().find(held) {
+            Some(task) if answered => Err(fail("answered-is-released", format!("an activity is still held: {}", short(task, 600)))),
+            _ => Ok(()),
+        }
     }
 
     /// An activity from before the request that the cancellation ended never
@@ -2213,6 +2297,19 @@ impl World {
         if self.scenario.admits {
             self.check_ended_steps()?;
         }
+        // What the workflow has done counts: its run is cancelled only if it
+        // was given the cancellation, and otherwise says that it came too late
+        // (Server #2233).
+        let has = |kind: &str| self.history.iter().any(|event| event["event_type"] == kind);
+        let given = has("CooperativeCancellationDelivered") || has("CancellationScopeDelivered");
+        if has("CooperativeCancellationRequested") && !given && !skipped("own-end-counts") {
+            // An update that comes after the end is recorded behind it.
+            let end = self.history.iter().find(|event| matches!(event["event_type"].as_str(),
+                Some("WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled"))).unwrap_or(&Value::Null);
+            if end["event_type"] == "WorkflowCancelled" || !end["payload"]["cancellation_too_late"].is_object() {
+                return Err(fail("own-end-counts", format!("a cancellation that the workflow never got decided its end: {}", short(end, 300))));
+            }
+        }
         let expected = self.expected_status();
         if !expected.contains(&self.status.as_str()) {
             return Err(fail("expected-outcome", format!("the run closed {}, expected one of {expected:?}", self.status)));
@@ -2236,7 +2333,7 @@ impl World {
             match self.scenario.events[*index as usize] {
                 // A turn leased before the request arrived may still
                 // complete the run.
-                Event::Cancel if accepted => return vec!["cancelled", "completed"],
+                Event::Cancel | Event::CancelWithin(_) if accepted => return vec!["cancelled", "completed"],
                 Event::Terminate if accepted => return vec!["terminated"],
                 _ => {}
             }

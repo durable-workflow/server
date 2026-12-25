@@ -377,6 +377,73 @@ async fn an_abandoned_child_is_left_running() {
     assert!(events_of(&child_history, "CooperativeCancellationRequested").is_empty());
 }
 
+/// .github#1002: a child keeps the request that reached it first, the scope's
+/// or an operator's, and the scope's delivery goes on. So it does if the
+/// child has ended by then.
+#[tokio::test]
+async fn a_scope_is_cancelled_while_its_child_is_already_being_cancelled() {
+    for case in ["scope only", "operator first", "scope first", "operator first, then the child ends"] {
+        let database = TestDatabase::new().await;
+        let app = scoped_app(&database).await;
+        register_scope_workers(&app).await;
+        let run = start(&app, "scope-cancelled-child").await;
+        let first = claim(&app, "scope-worker", "test").await;
+        let scope = open_scope(&app, &first, 1, "root").await;
+        let (status, body) = complete(&app, &first, json!([child(&scope, "try_cancel"), timer(&scope), cancel(&scope)])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let step = requested(&history);
+        let child_run = events_of(&history, "ChildRunStarted")[0]["payload"].clone();
+        // The child waits for a signal, so that it has something to clean up.
+        let child_task = claim(&app, "child-worker", "kids").await;
+        let (status, body) = complete(&app, &child_task, json!([{"type": "open_signal_wait", "signal_name": "go"}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let operator = async || {
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{}/cancel", child_run["child_workflow_instance_id"].as_str().unwrap()),
+                json!({"reason": "operator", "cleanup_timeout_seconds": 600})).await;
+            assert!(matches!(status, StatusCode::ACCEPTED | StatusCode::OK), "{case}: {body}");
+            body
+        };
+        let mut kept = Value::Null;
+        if case.starts_with("operator") {
+            kept = operator().await["cancellation_request"]["request_id"].clone();
+        }
+
+        let resume = claim(&app, "scope-worker", "test").await;
+        let at = boundary(&scope, &step["request_id"], 3, "timer");
+        let (status, prepared) = task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {prepared}");
+        let ended = case.ends_with("ends");
+        if ended {
+            let cleanup = claim(&app, "child-worker", "kids").await;
+            let (status, body) = super::cooperative_children::deliver(&app, &cleanup, &json!({"request_id": kept}), 1, "signal").await;
+            assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{case}: {body}");
+            let (status, body) = complete(&app, &cleanup, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        }
+        let (status, delivered) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{case}: {delivered}");
+
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let receipt = &events_of(&history, "ChildCancellationRequested")[0]["payload"];
+        assert_eq!(receipt["request_outcome"], if ended { "already_terminal" } else { "accepted" }, "{case}: {receipt}");
+        assert_eq!(events_of(&history, "ChildCancellationResolved").len(), usize::from(ended), "{case}: {history}");
+        if case == "scope first" {
+            let answer = operator().await;
+            assert_eq!((&answer["duplicate"], &answer["cancellation_request"]["request_id"]), (&json!(true), &receipt["child_request_id"]), "{answer}");
+        }
+        let child_history = run_history(&app, &child_run["child_workflow_instance_id"], &child_run["child_workflow_run_id"]).await;
+        let requests = events_of(&child_history, "CooperativeCancellationRequested");
+        assert_eq!(requests.len(), 1, "{case}: the child is asked once: {child_history}");
+        if !kept.is_null() {
+            assert_eq!(requests[0]["payload"]["workflow_command_id"], kept, "{case}: the child keeps the operator's request");
+        }
+        if !ended {
+            assert_eq!(receipt["child_request_id"], requests[0]["payload"]["workflow_command_id"], "{case}: {receipt}");
+        }
+    }
+}
+
 /// Server #1808: a scoped activity under `abandon` is left running, as the
 /// engine's `ScopedActivityCancellation::fence` leaves it. Its receipt says
 /// `abandoned` with no history event, delivery does not wait for it, and its
@@ -1095,7 +1162,7 @@ async fn a_cancellation_delivered_in_a_scope_starts_the_cleanup() {
     for (workflow, own, end, outcome, closed_as) in [
         ("scope-failed", false, &error, "failed", "cleanup_failed"),
         ("scope-completed", false, &marked, "completed", "cancelled"),
-        ("scope-own", true, &error, "not_delivered", "cancelled"),
+        ("scope-own", true, &error, "", "failed"),
     ] {
         let run = start(&app, workflow).await;
         let path = format!("/api/workflows/{workflow}/runs/{}", run["run_id"].as_str().unwrap());
@@ -1122,13 +1189,20 @@ async fn a_cancellation_delivered_in_a_scope_starts_the_cleanup() {
         let (status, body) = complete(&app, &task, json!([end])).await;
         assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        if own {
+            // The workflow was never given the run's cancellation, so its own end counts (Server #2233).
+            let failed = &events_of(&history, "WorkflowFailed")[0]["payload"];
+            assert_eq!((&failed["message"], &failed["cancellation_too_late"]["reason"]), (&json!("declined"), &json!("Sold out")), "{failed}");
+            assert_eq!(body["run_status"], closed_as, "{body}");
+            continue;
+        }
         let closed = &events_of(&history, "WorkflowCancelled")[0]["payload"];
         let cleanup = &closed["cancellation_cleanup"];
         assert_eq!((&closed["closed_reason"], &cleanup["outcome"]), (&json!(closed_as), &json!(outcome)), "{workflow}: {closed}");
         assert_eq!(cleanup["failure"], if outcome == "failed" { json!({"type": "CardError", "message": "declined"}) } else { Value::Null }, "{closed}");
         let delivered = ids(&app, &run["workflow_id"], &run["run_id"], "CancellationScopeDelivered").await[0].clone();
         assert_eq!((&cleanup["delivery_history_event_id"], &cleanup["delivery_sequence"]),
-            (&if own { Value::Null } else { delivered }, &if own { Value::Null } else { json!(2) }), "{workflow}: {closed}");
+            (&delivered, &json!(2)), "{workflow}: {closed}");
         // The debug view accepts that outcome and shows the same delivery.
         let (status, debug) = request(&app, "GET", &format!("{path}/debug"), Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{debug}");
@@ -1253,6 +1327,8 @@ async fn a_cancelled_wait_whose_signal_was_there_before_it_is_over() {
         runtime.close().await;
         database.remove().await;
     }
-    assert_eq!(seen[0].1, "repair_needed", "the cancelled wait is over: {seen:#?}");
+    // With the wait over, nothing is open, and the run gets its next task at
+    // once (Server #2225).
+    assert_eq!((&seen[0].1, seen[0].3), (&json!("workflow_task_ready"), true), "the cancelled wait is over: {seen:#?}");
     assert!(seen[1].3 && seen[1].4.contains("SignalWaitOpened SignalApplied"), "the next wait takes the signal: {seen:#?}");
 }

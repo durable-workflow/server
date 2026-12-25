@@ -151,15 +151,13 @@ async fn a_scope_prefix_commits_under_the_claim_and_retries_from_its_receipt() {
 }
 
 #[tokio::test]
-async fn a_prefix_schedules_operations_and_refuses_what_closes_a_turn() {
+async fn a_prefix_schedules_operations_and_refuses_what_closes_a_run() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
     let run = start(&app, "scope-prefix-ops").await;
     let task = claim(&app, "scope-worker").await;
     for (commands, reason) in [
-        (json!([{"type":"open_signal_wait","signal_name":"go"}]), "invalid_cancellation_scope_checkpoint_commands"),
-        (json!([{"type":"open_condition_wait","condition_key":"ready"}]), "invalid_cancellation_scope_checkpoint_commands"),
         (json!([marker("a"), {"type":"complete_workflow","result":envelope(Payload::Null)}]), "invalid_cancellation_scope_checkpoint_commands"),
     ] {
         let (status, refused) = checkpoint(&app, &task, json!({"checkpoint_id":"ops","start_sequence":1,"commands":commands}), "1.20").await;

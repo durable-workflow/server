@@ -136,25 +136,28 @@ where
         run: &DB::Row,
         task: &DB::Row,
         command: &Value,
-    ) -> Result<()> {
+        too_late: Option<&Value>,
+    ) -> Result<bool> {
         let task_id = DB::string(task, "id")?;
         // Server #1201: the marker is a closed set, refused before any write.
         let marker = super::timeout_cleanup::interruption_marker(command)?;
         let interrupted = marker == Some(super::timeout_cleanup::INTERRUPTION);
         if Self::active_timeout_cleanup(tx, run).await?.is_some() {
-            return Self::fail_timeout_cleanup(tx, run, task, command, interrupted).await;
+            Self::fail_timeout_cleanup(tx, run, task, command, interrupted).await?;
+            return Ok(false);
         }
         if interrupted {
             return Err(refuse(StatusCode::CONFLICT, "timeout_cleanup_interruption_not_active"));
         }
-        if Self::cancellation_request(run)?.is_some() {
+        if Self::cancellation_request(run)?.is_some() && (too_late.is_none() || marker.is_some()) {
             // Server #2195: the marker says that the cancellation itself ended
             // the workflow. Any other error is the cleanup's failure.
             let failure = match marker {
                 Some(_) => None,
                 None => Some(Self::cleanup_failure(tx, run, &validate(command)?).await?),
             };
-            return Self::finish_root_cancellation(tx, run, Some(task), None, failure).await;
+            Self::finish_root_cancellation(tx, run, Some(task), None, failure).await?;
+            return Ok(false);
         }
         if marker.is_some() {
             return Err(refuse(StatusCode::CONFLICT, "cancellation_interruption_not_active"));
@@ -164,7 +167,7 @@ where
         let failure_id = id();
         let at = now();
         let attributed = if let Some((sequence, activity)) = &failure.activity_boundary {
-            let event=Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1")
+            let event=Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type<>'CooperativeCancellationRequested' ORDER BY sequence DESC LIMIT 1")
                 .bind(&run_id).fetch_optional(&mut **tx).await?;
             event
                 .map(|event| -> Result<bool> {
@@ -187,6 +190,9 @@ where
         let mut payload = json!({"failure_id":failure_id,"source_kind":"workflow_run","source_id":run_id,
             "failure_category":failure.category,"non_retryable":failure.non_retryable,"exception_type":failure.exception_type,
             "exception_class":failure.class,"message":failure.message,"exception":failure.exception,"task":Self::task_snapshot(task)?});
+        if let Some(too_late) = too_late {
+            payload[super::claims::TOO_LATE] = too_late.clone();
+        }
         if attributed {
             payload["failed_step_sequence"] = json!(failure.activity_boundary.as_ref().unwrap().0);
             payload["failed_step_kind"] = json!("activity");
@@ -209,7 +215,7 @@ where
             .execute(&mut **tx)
             .await?;
         Self::resolve_child(tx, run, ChildResolution::Failed(&payload), at).await?;
-        Ok(())
+        Ok(true)
     }
 
     /// The error that ended the cleanup of a cancelled run, for its closing

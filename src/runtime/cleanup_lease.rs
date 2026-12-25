@@ -6,10 +6,26 @@ use chrono::{DateTime, Duration, Utc};
 /// can still finish the cleanup after this one is lost.
 pub(super) const SECONDS: i64 = 60;
 
-/// When a lease given at `at` ends: never after the cleanup's deadline, nor
-/// after a shorter ordinary lease.
+/// The shortest lease that every worker can keep. **Don't shorten it:** while a
+/// local activity runs, SDK PHP up to 3.70.0 renews its workflow task 10 seconds
+/// after the last answer, whatever the lease is. With less than 15 seconds, a
+/// worker that is alive loses its task, and the local activity runs twice.
+/// Python renews at least every 5 seconds, Go, Rust and TypeScript every second.
+/// For activities, all five go by the lease that they were given. Only a shorter
+/// `DW_WORKFLOW_TASK_TIMEOUT` or the end of the cleanup time gives less.
+///
+/// A workflow task that its worker had before the request gets this lease,
+/// because a worker can give it up without a word, to get the cancellation with
+/// the next one, as SDK Go up to 1.28.0 does.
+pub(super) const SHORTEST_SECONDS: i64 = 15;
+
+/// When a lease given at `at` ends. It takes at most a third of the time that is
+/// left for the cleanup, but at least [`SHORTEST_SECONDS`], so that another worker can
+/// also finish a short cleanup. It never lasts longer than the cleanup, nor than
+/// a shorter ordinary lease.
 pub(super) fn expiry(at: DateTime<Utc>, deadline: DateTime<Utc>, ordinary: i64) -> DateTime<Utc> {
-    deadline.min(at + Duration::seconds(ordinary.min(SECONDS)))
+    let share = ((deadline - at).num_seconds() / 3).clamp(SHORTEST_SECONDS, SECONDS);
+    deadline.min(at + Duration::seconds(ordinary.min(share)))
 }
 
 #[cfg(test)]
@@ -20,6 +36,7 @@ mod tests {
     fn the_shortest_limit_counts() {
         let at = Utc::now();
         let lease = |left: i64, ordinary: i64| (expiry(at, at + Duration::seconds(left), ordinary) - at).num_seconds();
-        assert_eq!([lease(600, 300), lease(600, 30), lease(20, 300), lease(-5, 300)], [60, 30, 20, -5]);
+        assert_eq!([lease(600, 300), lease(180, 300), lease(60, 300), lease(30, 300), lease(12, 300), lease(8, 300)], [60, 60, 20, 15, 12, 8]);
+        assert_eq!([lease(600, 30), lease(600, 10), lease(-5, 300)], [30, 10, -5], "a shorter setting or the cleanup's end counts");
     }
 }

@@ -11,6 +11,7 @@ async fn discovery_and_registration_advertise_cooperative_turn_release() {
     assert_eq!(advertised["cooperative_cancellation"], true);
     assert_eq!(advertised["workflow_cancellation_turn_release"], true);
     assert_eq!(advertised["activity_cancellation_acknowledgement"], true);
+    assert_eq!(advertised["checkpoint_waits"], true);
 
     let (status, registration) = request_protocol(&app, "POST", "/api/worker/register", json!({
         "worker_id":"cooperative-reader", "task_queue":"test", "runtime":"go",

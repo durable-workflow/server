@@ -48,6 +48,14 @@ async fn usage(app: &Router, query: &str) -> Value {
     body
 }
 
+/// The worker says that the workflow waits, and records nothing.
+async fn records_nothing(app: &Router, task: &Value) {
+    let (status, body) = request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 async fn recorded(app: &Router, workflow: &str, version: i32) -> Value {
     let run = start(app, workflow).await;
     let task = poll(app, "version-reader-worker", "workflow").await;
@@ -56,6 +64,11 @@ async fn recorded(app: &Router, workflow: &str, version: i32) -> Value {
         json!([{"type":"record_version_marker", "change_id":"pricing-v2",
             "version":version,"min_supported":-1,"max_supported":2}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Nothing is open, so the run goes on at once (Server #2225). The workflow
+    // records nothing more.
+    let next = poll(app, "version-reader-worker", "workflow").await;
+    assert_eq!(next["run_id"], run["run_id"]);
+    records_nothing(app, &next).await;
     run
 }
 
