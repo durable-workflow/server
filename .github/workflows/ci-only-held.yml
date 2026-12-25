@@ -26,5 +26,9 @@ jobs:
             gunzip -c "$RUNNER_TEMP/$run/image.tar.gz" | docker load
             docker tag general-srv374-378:rc "held:$run"
           done
-      - run: python3 -I ci-only/held.py "held:${{ matrix.image }}" ${{ matrix.case }} short
-      - run: python3 -I ci-only/held.py "held:${{ matrix.image }}" ${{ matrix.case }} short generic
+      - run: docker pull -q durableworkflow/server:3.78.0
+      - run: |
+          for image in durableworkflow/server:3.78.0 "held:${{ matrix.image }}"; do
+            echo "== $image"; python3 -I ci-only/held.py "$image" ${{ matrix.case }} retries
+            echo "== $image, generic plans"; python3 -I ci-only/held.py "$image" ${{ matrix.case }} retries generic
+          done

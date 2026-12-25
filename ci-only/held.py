@@ -130,10 +130,22 @@ try:
     for i in range(8): register(f'flow-{i}', f'setup-{i}', ['held-flow'], [])
     def prepare(i):
         for k in each[i]:
-            start(f'held-{k}', 'held-flow', f'setup-{i}', **({'priority': 1} if URGENT else {})); t = poll('workflow', f'flow-{i}', f'setup-{i}', 30); flow_done(f'flow-{i}', t, [{**activity('step'), 'queue': 'held'}])
+            start(f'held-{k}', 'held-flow', f'setup-{i}', **({'priority': 1} if URGENT else {})); t = poll('workflow', f'flow-{i}', f'setup-{i}', 30); flow_done(f'flow-{i}', t, [{**activity('step'), 'queue': 'held', 'retry_policy': {'max_attempts': 5, 'backoff_seconds': [7200]}}])
     parallel(8, prepare)
     assert int(sql("SELECT COUNT(*) FROM workflow_tasks WHERE task_type='activity' AND status='ready' AND queue='held'")) == HELD
     phase('waiting, not cancelled, own queues', 8, None, 0)
+    if 'retries' in sys.argv:
+        # As after an outage: every activity has failed once and waits two hours for its next attempt.
+        for i in range(8): register(f'fail-{i}', 'held', [], ['step'])
+        def fail(i):
+            for _ in each[i]:
+                a = poll('activity', f'fail-{i}', 'held', 30)
+                s, b = api(f"/worker/activity-tasks/{a['task_id']}/fail", {'activity_attempt_id': a['activity_attempt_id'], 'lease_owner': a['lease_owner'], **TOKEN[f'fail-{i}'], 'failure': {'type': 'Outage', 'message': 'down'}}, True); assert s == 200, str(b)[:500]
+        parallel(8, fail)
+        later = int(sql("SELECT COUNT(*) FROM workflow_tasks WHERE task_type='activity' AND status='ready' AND queue='held' AND available_at>now()+interval '1 hour'")); assert later == HELD, later
+        for _ in range(2):
+            phase('retries wait, no worker asks, own queues', 8, None, 0); phase('retries wait, 4 workers ask, own queues', 8, None, 4); phase('retries wait, 5 workers ask, same queue', 1, 'held', 4)
+        print('\n' + '\n'.join(TOP)); sys.exit()
     def cancel(i):
         for k in each[i]: s, b = api(f'/workflows/held-{k}/cancel', {'cleanup_timeout_seconds': 3600}); assert s == 202, b
     phase('all cancelled in this phase, own queues', 8, None, 0, job=lambda: parallel(8, cancel))
