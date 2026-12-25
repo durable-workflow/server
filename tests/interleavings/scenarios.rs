@@ -189,6 +189,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             events: vec![Event::Start, Event::Cancel],
             script: cancelled_at_the_end,
             activity: |_| ActivityRules::default(),
+            admits: false,
             lease_expiry: true,
             replay_blocks: 0,
             opening: "",
