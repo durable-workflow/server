@@ -280,11 +280,10 @@ then `deliver` at the same boundary.
   - `already_terminal`: the child had closed.
   - `abandoned`: the `abandon` policy. The child keeps running.
 
-  A child that a failed `cancel_remaining` group of this run has already
-  asked to cancel keeps that request, with its own root and deadline. The
-  receipt is `accepted` and names that request. A child that holds any other
-  request under another root is refused with
-  `cancellation_scope_child_request_refused`, and nothing is written. Once
+  A child that is already being cancelled keeps that request, with its own
+  root and deadline. It can come from a failed `cancel_remaining` group of
+  this run, or from an operator. The receipt is `accepted` and names that
+  request. Once
   the child has closed, the parent records `ChildCancellationResolved` with
   `child_status`, `child_terminal_history_event_id` and
   `child_terminal_event_type`.
