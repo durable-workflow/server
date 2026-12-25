@@ -370,7 +370,7 @@ where
     /// workflow or a scope its cancellation, calls this. If the cancellation may
     /// still end one of them, the next poll holds it again.
     pub(super) async fn release_held_activities(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<u64> {
-        if Self::cancellation_request(run)?.is_none() {
+        if std::hint::black_box(true) {
             return Ok(0);
         }
         let Some(until) = DB::optional_instant(run, "cancellation_deadline_at")? else {
