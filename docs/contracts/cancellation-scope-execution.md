@@ -74,6 +74,14 @@ needs worker protocol 1.20 and a claim from a worker that registered
   right after a local activity. An identical retry records it once. Without
   the member, the checkpoint refuses the report with
   `invalid_cancellation_scope_checkpoint_commands`.
+- With `checkpoint_waits: true` in the `server_capabilities`, both checkpoints
+  also take `open_signal_wait` and `open_condition_wait`, with or without a
+  time limit. A workflow can start a wait, go on, and open a scope while the
+  wait is open. What the wait gets while the task still runs is delivered in the
+  next one. The `message_stream_waits` of a wait for a stream go with the
+  completion. Without the member, a checkpoint refuses an open wait with
+  `invalid_cancellation_scope_checkpoint_commands` or
+  `invalid_local_activity_checkpoint_commands`.
 - `schedule_activity`, `start_timer`, `start_child_workflow`,
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the

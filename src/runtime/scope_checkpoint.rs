@@ -3,8 +3,8 @@
 //! `DefaultWorkflowTaskBridge::checkpointCancellationScopePrefix`.
 //!
 //! A cooperative worker that recorded commands earlier in its turn (a side
-//! effect, a version marker, a memo or search-attribute upsert, or an
-//! activity, timer or child) checkpoints them before it opens or delivers a
+//! effect, a version marker, a memo or search-attribute upsert, an activity,
+//! timer or child, or an open wait) checkpoints them before it opens or delivers a
 //! cancellation scope. The commands are applied as a completion applies them,
 //! under the same claim: the task stays leased with its lease unchanged, and
 //! no history event of its own is written. The task payload keeps one
@@ -113,17 +113,16 @@ fn refused(task_id: &str, reason: &str) -> Value {
 }
 
 /// Commands that cannot be part of a retained-claim prefix: a terminal
-/// command and a wait, which closes a turn unless the prefix also ends one
-/// (`condition_waits`). Selection cancellation and a scope
-/// cancellation request (Server #1800) also belong to completion. A local
-/// report is finished work, so a scope can open right after it (Server
-/// #2101); before a prepared local activity it stays with the completion.
-fn excluded(command: &Value, kind: Kind, ends_a_wait: bool) -> bool {
+/// command. Selection cancellation and a scope cancellation request (Server
+/// #1800) also belong to completion. A local report is finished work, so a
+/// scope can open right after it (Server #2101); before a prepared local
+/// activity it stays with the completion. A workflow can start a wait and go
+/// on, so the prefix can open one (sdk-rust#728).
+fn excluded(command: &Value, kind: Kind) -> bool {
     if command["type"] == super::local_activities::COMMAND {
         return kind != Kind::Scope;
     }
-    let waits = matches!(command["type"].as_str(), Some("open_condition_wait" | "open_signal_wait"));
-    waits && !ends_a_wait || matches!(
+    matches!(
         command["type"].as_str(),
         Some("complete_workflow" | "fail_workflow"
             | "continue_as_new" | super::selection_cancellation::COMMAND | super::cancellation_scopes::REQUEST_COMMAND)
@@ -337,8 +336,7 @@ store_methods! {
             tx.rollback().await?;
             return refusal(&format!("invalid_{name}_checkpoint"));
         }
-        let ends_a_wait = commands.iter().any(|command| command["type"] == super::condition_waits::RESOLVE);
-        if commands.iter().any(|command| excluded(command, checkpoint.kind, ends_a_wait)) {
+        if commands.iter().any(|command| excluded(command, checkpoint.kind)) {
             tx.rollback().await?;
             return refusal(&invalid_commands);
         }

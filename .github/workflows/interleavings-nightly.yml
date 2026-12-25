@@ -74,7 +74,7 @@ jobs:
           - database: sqlite
             part: cancellation
             scale: 100
-            scenarios: scope-policy,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit
+            scenarios: scope-policy,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,scope-behind-wait
           # Each execution creates and migrates its own database: about
           # 0.85 s on PostgreSQL and 10 s on MySQL, against 0.19 s on SQLite.
           - database: postgres
@@ -101,7 +101,7 @@ jobs:
             part: repair
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
             scale: 25
-            scenarios: repair-timer,repair-cancel,cancel-before-scope
+            scenarios: repair-timer,repair-cancel,cancel-before-scope,scope-behind-wait
           - database: postgres
             part: cancellation
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
@@ -116,7 +116,7 @@ jobs:
             image: ghcr.io/durable-workflow/ci-mysql@sha256:679e7e924f38a3cbb62a3d7df32924b83f7321a602d3f9f967c01b3df18495d6
             part: all
             scale: 5
-            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,scope-policy,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,time-limit,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,mixed
+            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,scope-policy,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,time-limit,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,scope-behind-wait,mixed
     env:
       RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}-${{ matrix.part }}
       DATABASE: ${{ matrix.database }}
