@@ -78,8 +78,8 @@ def phase(name, clients, queue, pollers, job=None, late=0):
     beside = threading.Thread(target=then); beside.start() if job or late else None
     parallel(clients, client); took = time.time() - began; cpu = usage() - cpu
     n = int(sql("SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%'")); back = int(sql("SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE query LIKE 'UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status=%'"))
-    if 'all cancelled' in name or 'same queue' in name:
-        TOP.append(f'{name}, statements by their time in {took:.0f} s:\n' + sql("SELECT '  '||round(total_exec_time)||' ms = '||calls||' x '||round(mean_exec_time::numeric,3)||' ms, '||(shared_blks_hit+shared_blks_read)/calls||' pages: '||left(regexp_replace(query,'\\s+',' ','g'),170) FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%' ORDER BY total_exec_time DESC LIMIT 9"))
+    if 'same queue' in name or 'workers ask' in name:
+        TOP.append(f'{name}, statements by their time in {took:.0f} s:\n' + sql("SELECT '  '||round(total_exec_time)||' ms run + '||round(total_plan_time)||' ms planned = '||calls||' x, planned '||plans||' x '||round(mean_plan_time::numeric,3)||' ms: '||left(regexp_replace(query,'\\s+',' ','g'),110) FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%' ORDER BY total_exec_time+total_plan_time DESC LIMIT 6"))
     end.set(); background.join()
     if job or late: beside.join()
     at = lambda v, q: statistics.quantiles(v, n=100, method='inclusive')[q - 1] * 1000 if len(v) > 1 else v[0] * 1000
@@ -110,7 +110,7 @@ def clean():
     sh('docker', 'network', 'rm', P, check=False)
 clean(); sh('docker', 'network', 'create', P)
 try:
-    sh('docker', 'run', '-d', '--name', P + '-pg', '--network', P, '--memory', '4g', '-e', 'POSTGRES_DB=dw', '-e', 'POSTGRES_USER=dw', '-e', 'POSTGRES_PASSWORD=dw', 'postgres:18', '-c', 'shared_preload_libraries=pg_stat_statements')
+    sh('docker', 'run', '-d', '--name', P + '-pg', '--network', P, '--memory', '4g', '-e', 'POSTGRES_DB=dw', '-e', 'POSTGRES_USER=dw', '-e', 'POSTGRES_PASSWORD=dw', 'postgres:18', '-c', 'shared_preload_libraries=pg_stat_statements', '-c', 'pg_stat_statements.track_planning=on', *(['-c', 'plan_cache_mode=force_generic_plan'] if 'generic' in sys.argv else []))
     while subprocess.run(['docker', 'exec', P + '-pg', 'pg_isready', '-q', '-h', '127.0.0.1', '-U', 'dw']).returncode: time.sleep(.3)
     env = sum((['-e', e] for e in ('DW_AUTH_TOKEN=dev-token', 'DB_CONNECTION=pgsql', f'DB_HOST={P}-pg', 'DB_PORT=5432', 'DB_DATABASE=dw', 'DB_USERNAME=dw', 'DB_PASSWORD=dw', 'DW_V2_LIMIT_PENDING_ACTIVITIES=6000')), [])
     sh('docker', 'run', '--rm', '--network', P, '--memory', '1g', *env, IMAGE, 'schema-bootstrap')
@@ -138,7 +138,7 @@ try:
         for k in each[i]: s, b = api(f'/workflows/held-{k}/cancel', {'cleanup_timeout_seconds': 3600}); assert s == 202, b
     phase('all cancelled in this phase, own queues', 8, None, 0, job=lambda: parallel(8, cancel))
     phase('4 workers start to ask, own queues', 8, None, 0, late=4)
-    for _ in range(0 if SHORT else 2):
+    for _ in range(1 if SHORT else 2):
         phase('cancelled, no worker asks, own queues', 8, None, 0); phase('cancelled, 4 workers ask, own queues', 8, None, 4)
     phase('cancelled, 5 workers ask, same queue', 1, 'held', 4)
     for size in () if SHORT else (1, 2000, 5000):

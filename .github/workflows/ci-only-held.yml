@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ["3000 40", "3000 40 urgent"]
+        case: ["3000 40"]
         image: ["51768040694"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
@@ -26,9 +26,5 @@ jobs:
             gunzip -c "$RUNNER_TEMP/$run/image.tar.gz" | docker load
             docker tag general-srv374-378:rc "held:$run"
           done
-      # The same machine for both, in turns: runners differ too much from each other.
-      - run: |
-          for run in 51754290303 ${{ matrix.image }} 51754290303 ${{ matrix.image }} 51754290303 ${{ matrix.image }}; do
-            echo "== $run"; python3 -I ci-only/held.py "held:$run" ${{ matrix.case }} short
-          done
-      - run: python3 -I ci-only/held.py "held:${{ matrix.image }}" ${{ matrix.case }}
+      - run: python3 -I ci-only/held.py "held:${{ matrix.image }}" ${{ matrix.case }} short
+      - run: python3 -I ci-only/held.py "held:${{ matrix.image }}" ${{ matrix.case }} short generic
