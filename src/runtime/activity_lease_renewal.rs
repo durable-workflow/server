@@ -155,11 +155,10 @@ store_methods! {
     /// The lease that a heartbeat or a renewal gives an activity: in a cleanup
     /// that of its claim, and never less than the worker has already.
     pub(super) fn renewed_activity_lease(&self, run: &DB::Row, run_closed: bool, task: &DB::Row) -> Result<DateTime<Utc>> {
-        let lease = if run_closed {
-            now() + chrono::Duration::seconds(self.activity_task_lease_seconds)
-        } else {
-            Self::lease_expiry(run, self.activity_task_lease_seconds)?
-        };
+        let (at, ordinary) = (now(), self.activity_task_lease_seconds);
+        // Only a cancelled run has this deadline.
+        let cleanup = if run_closed { None } else { DB::optional_instant(run, "cancellation_deadline_at")? };
+        let lease = cleanup.map_or(at + chrono::Duration::seconds(ordinary), |deadline| super::cleanup_lease::expiry(at, deadline, ordinary));
         Ok(DB::optional_instant(task, "lease_expires_at")?.map_or(lease, |current| current.max(lease)))
     }
 

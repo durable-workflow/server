@@ -74,15 +74,6 @@ impl Delivery {
 
 const RECEIPT_PREFIX: &str = "dw-native-activity-release:";
 const RECEIPT_RETENTION_SECONDS: i64 = 600;
-/// How long an activity that the cancellation may end leaves its queue to
-/// others before a poll looks at it again.
-const HOLD_SECONDS: i64 = 2;
-
-/// What the history says after the run's cancellation request about the scopes
-/// it reached, and which workflow tasks scheduled an activity.
-const SINCE_REQUEST: &str = "SELECT e.event_type,e.payload,t.payload AS task_payload FROM workflow_history_events e LEFT JOIN workflow_tasks t ON t.id=e.workflow_task_id \
-    WHERE e.workflow_run_id=$1 AND e.event_type IN ('ActivityScheduled','CancellationScopeRequested','CancellationScopeDelivered') \
-    AND e.sequence>(SELECT MIN(sequence) FROM workflow_history_events WHERE workflow_run_id=$2 AND event_type='CooperativeCancellationRequested') ORDER BY e.sequence";
 
 /// Whether a worker may start its reserved activity.
 enum Admission<R> {
@@ -174,53 +165,6 @@ store_methods! {
             return Err(refuse(StatusCode::CONFLICT, reason));
         }
         Ok((task, payload, delivery))
-    }
-
-    /// Whether the run's cancellation may still end this activity: the request
-    /// reaches it, and the workflow doesn't have it yet. A request always comes
-    /// with an open workflow task. Once that task is done, the workflow has
-    /// answered, and what it left open may start.
-    pub(super) async fn cancellation_may_end(tx: &mut Transaction<'_, DB>, run: &DB::Row, activity: &DB::Row) -> Result<bool> {
-        if !matches!(DB::string(run, "status")?.as_str(), "pending" | "running" | "waiting")
-            || Self::cancellation_request(run)?.is_none()
-            || DB::optional_instant(run, "cancellation_delivered_at")?.is_some()
-        {
-            return Ok(false);
-        }
-        let options = DB::optional_document_row(activity, "activity_options")?.unwrap_or(Value::Null);
-        let run_id = DB::string(run, "id")?;
-        if options["cancellation_policy"] == "abandon" || !Self::turn_open(tx, &run_id).await? {
-            return Ok(false);
-        }
-        // The request passes no shield, and a scope can have it before the run.
-        let scope = options["cancellation_scope_id"].as_str().filter(|scope| *scope != super::cancellation_scopes::ROOT);
-        let mut reached = scope.is_none();
-        let id = DB::string(activity, "id")?;
-        for event in Self::query(SINCE_REQUEST).bind(&run_id).bind(&run_id).fetch_all(&mut **tx).await? {
-            let payload = DB::document_row(&event, "payload")?;
-            match DB::string(&event, "event_type")?.as_str() {
-                // Its worker knew of the request: it's a step of the cleanup.
-                "ActivityScheduled" if payload["activity_execution_id"] == id.as_str() => {
-                    let task = DB::optional_document_row(&event, "task_payload")?.unwrap_or(Value::Null);
-                    if super::cooperative::carried(&task) {
-                        return Ok(false);
-                    }
-                }
-                "CancellationScopeRequested" if payload["scope_id"].as_str() == scope => reached = true,
-                "CancellationScopeDelivered" if payload["scope_id"].as_str() == scope => return Ok(false),
-                _ => {}
-            }
-        }
-        Ok(reached)
-    }
-
-    /// Takes a waiting activity from the front of its queue for a moment, so
-    /// that many of them don't hide the tasks behind them.
-    pub(super) async fn hold_activity_back(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str) -> Result<()> {
-        Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status='ready'")
-            .bind(DB::bind_time(store::now() + chrono::Duration::seconds(HOLD_SECONDS))).bind(task_id).execute(&mut **tx).await?;
-        tx.summary_changed(run_id);
-        Ok(())
     }
 
     async fn delivery_activity(
