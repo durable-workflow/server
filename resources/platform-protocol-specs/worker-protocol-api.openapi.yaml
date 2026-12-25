@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "130"
+  version: "131"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -219,7 +219,7 @@ x-durable-workflow-cancellation-scope-opening:
     path: /worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint
     admission: same_original_cooperative_claim_without_local_activity_capability
     history: replay_canonical_prefix_before_opening
-    open_waits: { commands: [open_signal_wait, open_condition_wait], server_capability: checkpoint_waits, without_capability: invalid_cancellation_scope_checkpoint_commands }
+    open_waits: { commands: [open_signal_wait, open_condition_wait], server_capability: checkpoint_waits, without_capability: [invalid_cancellation_scope_checkpoint_commands, invalid_local_activity_checkpoint_commands] }
     local_activity_reports: { command: record_local_activity, server_capability: cancellation_scopes.checkpoint_local_activities, outcomes: any, without_capability: invalid_cancellation_scope_checkpoint_commands }
     receipt: immutable_latest_scope_checkpoint_on_this_claim
     external_payload_completion:
