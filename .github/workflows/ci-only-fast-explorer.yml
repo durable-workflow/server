@@ -1,0 +1,28 @@
+name: CI only, fast explorer
+on:
+  push:
+    branches: ["general/ci-only-all-379"]
+permissions:
+  contents: read
+env:
+  NATIVE_RUST_IMAGE: mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo-home/registry
+            cargo-home/git
+            rust-target
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+      - name: Build and explore
+        run: |
+          mkdir -p cargo-home rust-target
+          docker run --rm --init --user="$(id -u):$(id -g)" --memory=12g -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_TEST_INCREMENTAL=false \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source "$NATIVE_RUST_IMAGE" \
+            cargo test --locked --test interleavings
