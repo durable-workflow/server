@@ -19,6 +19,13 @@ def sql(q): return sh('docker', 'exec', P + '-pg', 'psql', '-U', 'dw', '-d', 'dw
 def register(w, queue, workflows, activities):
     s, b = api('/worker/register', {'worker_id': w, 'task_queue': queue, 'runtime': 'python', 'supported_workflow_types': workflows, 'supported_activity_types': activities, 'capabilities': ['cooperative_cancellation'], 'capability_manifest': {k: {'supported': False, 'minimum_protocol_version': '1.0'} for k in ('local_activities', 'worker_sessions', 'sticky_execution')}}, True)
     assert s == 201, b; TOKEN[w] = {'registration_token': b['registration_token']} if b.get('registration_token') else {}
+def alive():
+    """A worker that doesn't say that it's there loses its registration after a minute."""
+    while True:
+        time.sleep(10)
+        for w, token in list(TOKEN.items()):
+            s, b = api('/worker/heartbeat', {'worker_id': w, **token}, True)
+            if s >= 300: print('heartbeat', w, s, str(b)[:300], flush=True)
 def poll(kind, w, queue, timeout):
     s, b = api(f'/worker/{kind}-tasks/poll', {'worker_id': w, 'task_queue': queue, 'timeout_seconds': timeout, **TOKEN[w]}, True); assert s == 200, b; return b.get('task')
 def flow_done(w, t, commands):
@@ -83,6 +90,7 @@ try:
         time.sleep(.3)
     sql('CREATE EXTENSION pg_stat_statements')
     for i in range(8): register(f'own-{i}', f'own-{i}', ['other'], ['quick'])
+    threading.Thread(target=alive, daemon=True).start()
     register('same-0', 'held', ['other'], ['quick', 'step'])
     for i in range(4): register(f'held-{i}', 'held', [], ['step'])
     print(f"\n**{HELD} runs, each with one waiting activity{', of a higher priority than the ordinary work' if URGENT else ''}**\n\n| Phase | runs/s | run p50 ms | p95 | max | activity's wait p50 ms | p95 | max | statements/s | held back/s | database CPUs |\n|---|---|---|---|---|---|---|---|---|---|---|", flush=True)
