@@ -93,7 +93,7 @@ jobs:
             scale: 25
             scenarios: scope-cancel,group-update,timer-signal,time-limit,time-limit-update
           - database: postgres
-            part: scope-policy,cancel-settle
+            part: scope-policy-cancel-settle
             image: ghcr.io/durable-workflow/ci-postgres@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
             scale: 25
             scenarios: scope-policy,cancel-settle,terminate
