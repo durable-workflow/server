@@ -169,10 +169,13 @@ store_methods! {
         let namespace = self.namespace.to_string();
         let open = Self::open_set_key(&namespace);
         // The receipt sweep has whole minutes to retire: locked, and it runs.
-        self.put_raw(EXPIRY_MARK, &json!({"minute": now().div_euclid(60) - 5}).to_string()).await;
+        // The mark ends at the minute before the poll. The clock can go on to
+        // the next minute right after it.
+        let polled_in = now().div_euclid(60);
+        self.put_raw(EXPIRY_MARK, &json!({"minute": polled_in - 5}).to_string()).await;
         self.assert_forced_lock("mark-behind", "receipt sweep due").await;
         let mark = self.raw(EXPIRY_MARK).await.unwrap()["minute"].as_i64().unwrap();
-        assert!(mark + 1 >= now().div_euclid(60), "the locked path advanced the mark: {mark}");
+        assert!(mark + 1 >= polled_in, "the locked path advanced the mark: {mark}");
         self.delete_raw(EXPIRY_MARK).await;
         self.assert_forced_lock("mark-missing", "receipt sweep never started").await;
         assert!(self.raw(EXPIRY_MARK).await.is_some(), "the locked path started the mark");

@@ -669,9 +669,10 @@ fn identifiers_keep_creation_order_within_a_millisecond() {
     assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
 }
 pub(super) fn now() -> DateTime<Utc> {
+    #[cfg(not(debug_assertions))]
     let millis = Utc::now().timestamp_millis();
     #[cfg(debug_assertions)]
-    let millis = millis.saturating_add(super::simulation::clock_offset_ms());
+    let millis = super::simulation::clock_us().div_euclid(1000);
     DateTime::from_timestamp_millis(millis).expect("current timestamp")
 }
 fn after(seconds: i64) -> DateTime<Utc> {
