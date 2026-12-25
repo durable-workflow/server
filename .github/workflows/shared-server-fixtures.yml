@@ -946,6 +946,7 @@ jobs:
           }
           trap rust_test_failures ERR
           mkdir -p cargo-home rust-target fixture-evidence
+          # --no-fail-fast: the explorer also runs when a test before it fails.
           # Keep the 8 GB limit. Rustc was killed compiling the test binary
           # with two Cargo jobs and incremental compilation (PRs #1287 and #1288).
           docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=8g --memory-swap=8g \
@@ -955,7 +956,7 @@ jobs:
             -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \
             -v "$PWD/fixture-evidence:/evidence" -w /source --entrypoint bash \
             "${NATIVE_RUST_IMAGE}" -c \
-            'cargo test --locked --offline --all-targets > /evidence/rust-tests.txt && cargo build --locked --offline && cargo run --locked --offline --example codec-fixtures -- tests/Fixtures/Codec/v1.json > /evidence/rust-codec.json'
+            'cargo test --locked --offline --all-targets --no-fail-fast > /evidence/rust-tests.txt && cargo build --locked --offline && cargo run --locked --offline --example codec-fixtures -- tests/Fixtures/Codec/v1.json > /evidence/rust-codec.json'
       - name: Qualify Native database TLS across PostgreSQL, MySQL and MariaDB
         timeout-minutes: 10
         env:
