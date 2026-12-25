@@ -10,8 +10,8 @@ item 3).
 ## How an execution runs
 
 Each execution opens a fresh Server: a copied, already migrated SQLite file,
-or a new PostgreSQL or MySQL database when `DW_EXECUTION_POSTGRES_URL` or
-`DW_EXECUTION_MYSQL_URL` is set. Every exchange passes through the
+or a new PostgreSQL, MySQL or MariaDB database when
+`DW_EXECUTION_POSTGRES_URL` or `DW_EXECUTION_MYSQL_URL` is set. Every exchange passes through the
 published-spec checker from `tests/execution/published_schemas.rs`. Time moves
 only through the debug simulation clock (`runtime::simulation`) followed by
 `Runtime::simulation_maintenance_tick()`. The explorer's worker heartbeats
@@ -191,11 +191,12 @@ search. A test also checks that the nightly jobs together run every scenario.
   `native-tests` job.
 - **Deep tier.** `DW_EXPLORER_TIER=deep` raises every budget. The
   `Interleaving explorer (deep)` workflow runs it nightly, and on dispatch, on
-  SQLite, PostgreSQL and MySQL, with a seed that changes each run. Each
+  SQLite, PostgreSQL, MySQL and MariaDB, with a seed that changes each run. Each
   execution on a networked backend creates and migrates its own database.
   That takes about 0.85 s on PostgreSQL and about 10 s on MySQL, against
   0.19 s on SQLite. For that reason PostgreSQL explores 25% of the SQLite
-  budget and MySQL 5%. The scenarios are split over parallel jobs so that each
+  budget, and MySQL and MariaDB 5% each. Lines about MariaDB in a job's log say
+  `mysql`, because both use the same driver. The scenarios are split over parallel jobs so that each
   stays well below the time limit of five hours.
 
 | Setting | Effect |
