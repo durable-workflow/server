@@ -480,6 +480,7 @@ store_methods! {
         // loop's throttled pass does not hold up timers for them.
         if !request.respect_throttle {
             self.run_summaries_settled().await;
+            self.release_forgotten_holds(false).await?;
         }
         let mut report = empty_report(request, false);
         let at = now();

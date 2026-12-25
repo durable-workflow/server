@@ -2368,6 +2368,10 @@ store_methods! {
         if boundary.renew_hosting {
             self.renew_hosting(tx, run_id, task_id, Some(until)).await?;
         }
+        if !preparing {
+            let (run, _) = Self::scope_run(tx, run_id).await?;
+            Self::release_held_activities(tx, &run).await?;
+        }
         let sequence = Self::scope_events(tx, run_id).await?.iter().find(|event| event.id == event_id).map_or(0, |event| event.sequence);
         Ok(Event { id: event_id, sequence, kind: kind.to_owned(), payload: Arc::new(payload), command_id: None, recorded_at: Some(now()) })
     }

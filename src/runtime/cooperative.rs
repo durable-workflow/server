@@ -39,9 +39,22 @@ pub(super) fn carried(payload: &Value) -> bool {
     payload[CLAIM_KEY]["carried_cancellation"] == true
 }
 
-/// How long an activity that the cancellation may end leaves its queue to
-/// others before a poll looks at it again.
-const HOLD_SECONDS: i64 = 2;
+/// Runs that have answered their cancellation although an activity is still
+/// held. Whatever answers releases them, so there should be none.
+const FORGOTTEN_HOLDS: &str = "SELECT DISTINCT r.id FROM workflow_runs r JOIN workflow_tasks t ON t.workflow_run_id=r.id \
+    WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NOT NULL AND r.cancellation_deadline_at>$1 \
+    AND t.task_type='activity' AND t.status='ready' AND t.available_at=r.cancellation_deadline_at \
+    AND (r.cancellation_delivered_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workflow_tasks w WHERE w.workflow_run_id=r.id \
+        AND w.task_type='workflow' AND w.status IN ('ready','leased'))) LIMIT 100";
+
+/// Holds up to fifty waiting activities of a run at once. The caller fills
+/// slots that it doesn't need with an ID it has already bound.
+const HOLD_MANY: &str = "UPDATE workflow_tasks SET available_at=$1 WHERE status='ready' AND id IN ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,\
+    $27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51)";
+const HOLD_SLOTS: usize = 50;
+
+/// How often the maintenance loop looks for forgotten holds.
+const FORGOTTEN_HOLDS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What the history says after the run's cancellation request about the scopes
 /// it reached, and which workflow tasks scheduled an activity.
@@ -194,6 +207,29 @@ fn validation_refusal(task_id: &str, run_id: &str, error: RuntimeError) -> Runti
 /// they stand at their activity's sequence, and heartbeats are unbounded.
 const BOUNDARY_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001";
 
+/// What a run's cancellation may still end: the workflow has the request before
+/// it, and hasn't answered it yet.
+pub(super) struct Reach {
+    /// The scopes that have the request and haven't been delivered.
+    scopes: HashSet<String>,
+    delivered: HashSet<String>,
+    /// Activities of the cleanup: the worker that scheduled them knew of the request.
+    cleanup: HashSet<String>,
+}
+
+impl Reach {
+    fn may_end(&self, activity_id: &str, options: &Value) -> bool {
+        if options["cancellation_policy"] == "abandon" || self.cleanup.contains(activity_id) {
+            return false;
+        }
+        // The request passes no shield, and a scope can have it before the run.
+        match options["cancellation_scope_id"].as_str().filter(|scope| *scope != super::cancellation_scopes::ROOT) {
+            None => true,
+            Some(scope) => self.scopes.contains(scope) && !self.delivered.contains(scope),
+        }
+    }
+}
+
 /// What a delivery still waits for at its boundary.
 #[derive(Default)]
 struct Held {
@@ -232,50 +268,145 @@ where
         }
     }
 
-    /// Whether the run's cancellation may still end this activity: the request
-    /// reaches it, and the workflow doesn't have it yet. A request always comes
-    /// with an open workflow task. Once that task is done, the workflow has
-    /// answered, and what it left open may start.
-    pub(super) async fn cancellation_may_end(tx: &mut Transaction<'_, DB>, run: &DB::Row, activity: &DB::Row) -> Result<bool> {
+    /// What the run's cancellation may still end, or `None` once the workflow
+    /// has it. A request always comes with an open workflow task. Once that task
+    /// is done, the workflow has answered, and what it left open may start.
+    async fn cancellation_reach(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<Option<Reach>> {
+        let run_id = DB::string(run, "id")?;
         if !matches!(DB::string(run, "status")?.as_str(), "pending" | "running" | "waiting")
             || Self::cancellation_request(run)?.is_none()
             || DB::optional_instant(run, "cancellation_delivered_at")?.is_some()
+            || !Self::turn_open(tx, &run_id).await?
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let options = DB::optional_document_row(activity, "activity_options")?.unwrap_or(Value::Null);
-        let run_id = DB::string(run, "id")?;
-        if options["cancellation_policy"] == "abandon" || !Self::turn_open(tx, &run_id).await? {
-            return Ok(false);
-        }
-        // The request passes no shield, and a scope can have it before the run.
-        let scope = options["cancellation_scope_id"].as_str().filter(|scope| *scope != super::cancellation_scopes::ROOT);
-        let mut reached = scope.is_none();
-        let id = DB::string(activity, "id")?;
+        let mut reach = Reach { scopes: HashSet::new(), delivered: HashSet::new(), cleanup: HashSet::new() };
         for event in Self::query(SINCE_REQUEST).bind(&run_id).bind(&run_id).fetch_all(&mut **tx).await? {
             let payload = DB::document_row(&event, "payload")?;
+            let scope = payload["scope_id"].as_str().unwrap_or_default().to_owned();
             match DB::string(&event, "event_type")?.as_str() {
-                // Its worker knew of the request: it's a step of the cleanup.
-                "ActivityScheduled" if payload["activity_execution_id"] == id.as_str() => {
+                "ActivityScheduled" => {
                     let task = DB::optional_document_row(&event, "task_payload")?.unwrap_or(Value::Null);
-                    if carried(&task) {
-                        return Ok(false);
+                    if carried(&task) && let Some(activity) = payload["activity_execution_id"].as_str() {
+                        reach.cleanup.insert(activity.to_owned());
                     }
                 }
-                "CancellationScopeRequested" if payload["scope_id"].as_str() == scope => reached = true,
-                "CancellationScopeDelivered" if payload["scope_id"].as_str() == scope => return Ok(false),
+                "CancellationScopeRequested" => { reach.scopes.insert(scope); }
+                "CancellationScopeDelivered" => { reach.delivered.insert(scope); }
                 _ => {}
             }
         }
-        Ok(reached)
+        Ok(Some(reach))
     }
 
-    /// Takes a waiting activity from the front of its queue for a moment, so
-    /// that many of them don't hide the tasks behind them.
-    pub(super) async fn hold_activity_back(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str) -> Result<()> {
+    /// Whether the run's cancellation may still end this activity.
+    pub(super) async fn cancellation_may_end(tx: &mut Transaction<'_, DB>, run: &DB::Row, activity: &DB::Row) -> Result<bool> {
+        let options = DB::optional_document_row(activity, "activity_options")?.unwrap_or(Value::Null);
+        if options["cancellation_policy"] == "abandon" {
+            return Ok(false);
+        }
+        let id = DB::string(activity, "id")?;
+        Ok(Self::cancellation_reach(tx, run).await?.is_some_and(|reach| reach.may_end(&id, &options)))
+    }
+
+    /// Takes a waiting activity out of its queue until the workflow has
+    /// answered the cancellation. A held activity is available again at the
+    /// very end of the cleanup time, and that's how one is known.
+    pub(super) async fn hold_activity_back(tx: &mut Transaction<'_, DB>, task_id: &str, run: &DB::Row) -> Result<()> {
         Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status='ready'")
-            .bind(DB::bind_time(now() + chrono::Duration::seconds(HOLD_SECONDS))).bind(task_id).execute(&mut **tx).await?;
-        tx.summary_changed(run_id);
+            .bind(DB::bind_time(Self::held_until(run)?)).bind(task_id).execute(&mut **tx).await?;
+        tx.summary_changed(&DB::string(run, "id")?);
+        Ok(())
+    }
+
+    /// The end of the cleanup time. Once that has come, the run is about to be
+    /// closed, and a short wait is enough.
+    fn held_until(run: &DB::Row) -> Result<DateTime<Utc>> {
+        let soon = now() + chrono::Duration::seconds(2);
+        Ok(DB::optional_instant(run, "cancellation_deadline_at")?.map_or(soon, |deadline| deadline.max(soon)))
+    }
+
+    /// Holds what the new request may end, so that no poll has to look at it.
+    /// An activity that waits for its next attempt keeps its pause; a poll
+    /// holds it when the pause is over.
+    async fn hold_waiting_activities(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        let tasks = Self::query("SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status='ready' AND available_at<=$2")
+            .bind(run_id).bind(DB::bind_time(now())).fetch_all(&mut **tx).await?;
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        let Some(reach) = Self::cancellation_reach(tx, &run).await? else {
+            return Ok(());
+        };
+        let mut options = HashMap::new();
+        for activity in Self::query("SELECT id,activity_options FROM activity_executions WHERE workflow_run_id=$1 AND status='pending'")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            options.insert(DB::string(&activity, "id")?, DB::optional_document_row(&activity, "activity_options")?.unwrap_or(Value::Null));
+        }
+        let mut held = Vec::new();
+        for task in &tasks {
+            let payload = DB::optional_document_row(task, "payload")?.unwrap_or(Value::Null);
+            if let Some(activity) = payload["activity_execution_id"].as_str()
+                && options.get(activity).is_some_and(|options| reach.may_end(activity, options))
+            {
+                held.push(DB::string(task, "id")?);
+            }
+        }
+        let until = Self::held_until(&run)?;
+        for some in held.chunks(HOLD_SLOTS) {
+            let mut update = Self::query(HOLD_MANY).bind(DB::bind_time(until));
+            for slot in 0..HOLD_SLOTS {
+                update = update.bind(some.get(slot).unwrap_or(&some[0]).as_str());
+            }
+            update.execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    /// Puts the run's held activities back into their queues, in their old
+    /// places. Whatever ends a workflow task without another one, or gives the
+    /// workflow or a scope its cancellation, calls this. If the cancellation may
+    /// still end one of them, the next poll holds it again.
+    pub(super) async fn release_held_activities(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<u64> {
+        if Self::cancellation_request(run)?.is_none() {
+            return Ok(0);
+        }
+        let Some(until) = DB::optional_instant(run, "cancellation_deadline_at")? else {
+            return Ok(0);
+        };
+        let run_id = DB::string(run, "id")?;
+        let released = DB::affected(Self::query("UPDATE workflow_tasks SET available_at=COALESCE(ready_origin_at,created_at) \
+                WHERE workflow_run_id=$1 AND task_type='activity' AND status='ready' AND available_at=$2")
+            .bind(&run_id).bind(DB::bind_time(until)).execute(&mut **tx).await?);
+        if released > 0 {
+            tx.summary_changed(&run_id);
+        }
+        Ok(released)
+    }
+
+    /// The safety net: finds held activities whose run has answered, puts them
+    /// back, and says so in the log. Each is a fault of the Server.
+    pub(super) async fn release_forgotten_holds(&self, throttled: bool) -> Result<()> {
+        {
+            let mut last = self.holds_checked_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if throttled && last.elapsed() < FORGOTTEN_HOLDS_EVERY {
+                return Ok(());
+            }
+            *last = std::time::Instant::now();
+        }
+        for row in Self::query(FORGOTTEN_HOLDS).bind(DB::bind_time(now())).fetch_all(&self.pool).await? {
+            let run_id = DB::string(&row, "id")?;
+            let mut tx = self.begin().await?;
+            let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *tx).await?;
+            let released = Self::release_held_activities(&mut tx, &run).await?;
+            tx.commit().await?;
+            if released > 0 {
+                eprintln!("{}", json!({"event": "held_activities_forgotten", "run_id": run_id, "activities": released}));
+                self.wake.notify_waiters();
+            }
+        }
         Ok(())
     }
 
@@ -589,6 +720,7 @@ where
                     .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
                 "cancellation_waiting_for_activity"
             };
+            Self::release_held_activities(&mut tx, &run).await?;
             // The prerequisite wakes a different task. Close this writer's
             // turn in the same transaction as releasing its claim.
             if let Some(ordinal) = turn {
@@ -637,7 +769,9 @@ where
             request_id,
         )
         .await?;
+        Self::release_held_activities(&mut tx, &run).await?;
         tx.commit().await?;
+        self.wake.notify_waiters();
         Ok(response)
     }
 
@@ -1353,6 +1487,7 @@ where
             Self::create_task(tx, run_id, queue, "workflow", json!({"resume_source_kind":"cancellation_request",
                 "resume_source_id":request_id,"workflow_command_id":request_id})).await?;
         }
+        Self::hold_waiting_activities(tx, run_id).await?;
         tx.summary_changed(run_id);
         Ok(())
     }

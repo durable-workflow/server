@@ -7,7 +7,7 @@ use super::*;
 use std::time::Duration;
 
 /// The next activity task of a worker, reserved or claimed.
-async fn takes(app: &Router, id: &str, token: &Value) -> Value {
+pub(super) async fn takes(app: &Router, id: &str, token: &Value) -> Value {
     for _ in 0..200 {
         let task = polls(app, id, token, &format!("{id}-{}", ulid::Ulid::new())).await;
         if task.is_object() {
@@ -18,7 +18,7 @@ async fn takes(app: &Router, id: &str, token: &Value) -> Value {
     panic!("{id} never got the activity");
 }
 
-async fn takes_nothing(app: &Router, id: &str, token: &Value, when: &str) {
+pub(super) async fn takes_nothing(app: &Router, id: &str, token: &Value, when: &str) {
     for _ in 0..4 {
         let task = polls(app, id, token, &format!("{id}-{}", ulid::Ulid::new())).await;
         assert_eq!(task, Value::Null, "{when}");
@@ -27,7 +27,7 @@ async fn takes_nothing(app: &Router, id: &str, token: &Value, when: &str) {
 }
 
 /// The workflow says that it waits, as it does in a shield.
-async fn waits(app: &Router, task: &Value) {
+pub(super) async fn waits(app: &Router, task: &Value) {
     let (status, body) = call(app, task, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
@@ -233,7 +233,7 @@ async fn an_activity_that_the_cancellation_may_end_waits_for_the_workflow() {
     let first = registers(&app, "first", false).await;
     let second = registers(&app, "second", false).await;
     for route in ["admit", "release", "never reserved"] {
-        for ending in ["ended", "beside", "awaited-in-a-shield"] {
+        for ending in ["ended", "beside", "awaited-in-a-shield", "another-step-in-a-shield"] {
             let name = format!("{route}-{ending}").replace(' ', "-");
             let run = start(&app, &name).await["run_id"].clone();
             let task = claim(&app, &run).await;
@@ -268,8 +268,14 @@ async fn an_activity_that_the_cancellation_may_end_waits_for_the_workflow() {
                 }
                 "beside" => delivers(&app, &task, &request_id, 2).await,
                 // The workflow waits for the activity inside a shield.
-                _ => { waits(&app, &task).await; }
+                "awaited-in-a-shield" => waits(&app, &task).await,
+                _ => {
+                    completes(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+                    takes_nothing(&app, "second", &second, &format!("{name}, before the next answer")).await;
+                    waits(&app, &claim(&app, &run).await).await;
+                }
             }
+            eprintln!("{name}: takes the activity");
             let taken = takes(&app, "second", &second).await;
             assert_eq!(taken["attempt_number"], 1, "{name}: {taken}");
             assert!(reserved.is_null() || taken["task_id"] == reserved["task_id"], "{name}: {taken}");
@@ -278,7 +284,7 @@ async fn an_activity_that_the_cancellation_may_end_waits_for_the_workflow() {
                 closes_cancelled(&app, &task).await;
             } else {
                 let task = claim(&app, &run).await;
-                delivers(&app, &task, &request_id, 2).await;
+                delivers(&app, &task, &request_id, if ending == "awaited-in-a-shield" { 2 } else { 3 }).await;
                 closes_cancelled(&app, &task).await;
             }
             assert_eq!(count(&app, &name, &run, "ActivityStarted").await, 1, "{name}");

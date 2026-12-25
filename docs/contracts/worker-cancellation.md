@@ -107,8 +107,8 @@ a step of a cleanup that takes longer than a minute needs a worker that renews.
 
 **An activity that hasn't started yet** waits until the workflow has answered the
 cancellation with its next task, because the cancellation may end it. That takes
-about two seconds, or until a worker is free for that task. One in a shielded
-scope, or with the `abandon` policy, starts at any time.
+only a moment if a worker is free for that task, and otherwise until one is. One in
+a shielded scope, or with the `abandon` policy, starts at any time.
 
 **A shield alone isn't a shielded scope, except in Go.** The shields of the other
 SDKs are known only to the worker: `cancellationShield()` in PHP and TypeScript,
