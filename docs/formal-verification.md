@@ -143,13 +143,15 @@ Proven (`Safety.lean`):
     cancelled run never settles another attempt, and a cooperatively
     cancelled run never settles a task without abandon authority.
   - `provisional_delivery_requires_open_unstarted`,
-    `provisional_actions_require_open_run`: provisional activity delivery
+    `provisional_actions_need_an_allowing_run`: provisional activity delivery
     requires an open run and an unstarted (`pending`) activity execution —
     polling an abandoned activity after cooperative cancellation delivers an
-    admitted lease directly — and `admit`/`release` are refused once the run leaves `open`.
+    admitted lease directly. `admit` and `release` are refused once the run no
+    longer allows the task; an abandoned activity that was delivered before the
+    cooperative cancel can still start or go back to its queue.
 
 The vectors (`formal/vectors/lease-v1.json`, printed by
-`lake exe vectors lease`) are 37 scenarios, each driving one workflow task
+`lake exe vectors lease`) are 39 scenarios, each driving one workflow task
 or one activity task through named workers. They include:
 - another worker settling;
 - a visible owner name paired with another worker's token;

@@ -86,6 +86,7 @@ mod describe_snapshot_tests;
 mod codec_regression_tests;
 mod control_plane;
 mod cooperative;
+mod cleanup_lease;
 mod timeout_cleanup;
 mod cross_kind_poll;
 mod carried_polls;
