@@ -1,7 +1,7 @@
 name: Interleaving explorer (deep)
 
 # The interleaving explorer's deep tier (docs/interleaving-explorer.md) on
-# SQLite, PostgreSQL and MySQL. Each night uses a new walk seed: this run's id.
+# SQLite, PostgreSQL, MySQL and MariaDB. Each night uses a new walk seed: this run's id.
 # The fast tier runs with every Rust test target in shared-server-fixtures.yml.
 
 on:
@@ -117,6 +117,11 @@ jobs:
             part: all
             scale: 5
             scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,scope-policy,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-held,time-limit,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,update-takes-message,mixed
+          - database: mariadb
+            image: ghcr.io/durable-workflow/ci-mariadb@sha256:7db29378d4fdab73f8123bbc2b48905c90d1a4b00cf848b028f1e81e623257f2
+            part: all
+            scale: 5
+            scenarios: signal-handler,activity-signal,update,group-update,scope-cancel,terminate,timer-signal,repair-timer,repair-cancel,cancel-in-turn,cancel-at-the-end,scope-policy,cancel-before-scope,cancel-child-update,signal-after-cancel,cancel-before-admit,cancel-held,time-limit,time-limit-update,time-limit-cancel,conditions-together,condition-race,older-condition,update-takes-message,mixed
     env:
       RESOURCE_SCOPE: dw-interleavings-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.database }}-${{ matrix.part }}
       DATABASE: ${{ matrix.database }}
@@ -191,7 +196,7 @@ jobs:
               --innodb-flush-log-at-trx-commit=0 --max-connections=300
             echo "DATABASE_ENV=DW_EXECUTION_MYSQL_URL=mysql://root:explorer-disposable-password@explorer-db:3306/explorer" >> "$GITHUB_ENV"
             for attempt in $(seq 1 90); do
-              if docker exec "$RESOURCE_SCOPE-db" mysql --protocol=TCP -h127.0.0.1 -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
+              if docker exec "$RESOURCE_SCOPE-db" "$DATABASE" --protocol=TCP -h127.0.0.1 -uroot -pexplorer-disposable-password -e 'SELECT 1' >/dev/null 2>&1; then exit 0; fi
               sleep 2
             done
           fi
