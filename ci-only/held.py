@@ -1,6 +1,6 @@
 """held.py IMAGE HELD SECONDS [urgent]: what HELD cancelled runs, each with one waiting activity and without a workflow worker, cost the ordinary work beside them."""
 import http.client, json, statistics, subprocess, sys, threading, time
-IMAGE, HELD, SECONDS = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]); URGENT = 'urgent' in sys.argv; P = 'general-srv374-held'; PORT = 18971
+IMAGE, HELD, SECONDS = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]); URGENT = 'urgent' in sys.argv; SHORT = 'short' in sys.argv; P = 'general-srv374-held'; PORT = 18971
 TOKEN, LOCAL = {}, threading.local()
 def sh(*a, check=True):
     r = subprocess.run(a, capture_output=True, text=True)
@@ -78,6 +78,8 @@ def phase(name, clients, queue, pollers, job=None, late=0):
     beside = threading.Thread(target=then); beside.start() if job or late else None
     parallel(clients, client); took = time.time() - began; cpu = usage() - cpu
     n = int(sql("SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%'")); back = int(sql("SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE query LIKE 'UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status=%'"))
+    if 'all cancelled' in name or 'same queue' in name:
+        TOP.append(f'{name}, statements by their time in {took:.0f} s:\n' + sql("SELECT '  '||round(total_exec_time)||' ms = '||calls||' x '||round(mean_exec_time::numeric,3)||' ms, '||(shared_blks_hit+shared_blks_read)/calls||' pages: '||left(regexp_replace(query,'\\s+',' ','g'),170) FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%' ORDER BY total_exec_time DESC LIMIT 9"))
     end.set(); background.join()
     if job or late: beside.join()
     at = lambda v, q: statistics.quantiles(v, n=100, method='inclusive')[q - 1] * 1000 if len(v) > 1 else v[0] * 1000
@@ -86,7 +88,7 @@ def phase(name, clients, queue, pollers, job=None, late=0):
         per = [0] * (int(took // 5) + 1)
         for at_ in ends: per[min(int((at_ - origin) // 5), len(per) - 1)] += 1
         SERIES.append(f"{name}: {'the cancellations took %.1f s; ' % (marks[1] - marks[0]) if job else ''}runs per second in each 5 s: {' '.join('%.1f' % (n / 5) for n in per[:int(took // 5)])}; the slowest run {max(trips):.1f} s")
-SERIES = []
+SERIES = []; TOP = []
 def one_run(size):
     """One run with `size` open activities, cancelled once: alone, and beside the ordinary clients."""
     name = f'big-{serial()}'; queue = f'queue-{name}'; register(name, queue, ['held-flow'], ['quick']); start(name, 'held-flow', queue); left = size
@@ -122,7 +124,8 @@ try:
     register('same-0', 'held', ['other'], ['quick', 'step'])
     for i in range(4): register(f'held-{i}', 'held', [], ['step'])
     print(f"\n**{HELD} runs, each with one waiting activity{', of a higher priority than the ordinary work' if URGENT else ''}**\n\n| Phase | runs/s | run p50 ms | p95 | max | activity's wait p50 ms | p95 | max | statements/s | held back/s | database CPUs |\n|---|---|---|---|---|---|---|---|---|---|---|", flush=True)
-    phase('nothing held, own queues', 8, None, 4); phase('nothing held, same queue', 1, 'held', 4)
+    if not SHORT: phase('nothing held, own queues', 8, None, 4)
+    phase('nothing held, same queue', 1, 'held', 4)
     each = [range(i, HELD, 8) for i in range(8)]
     for i in range(8): register(f'flow-{i}', f'setup-{i}', ['held-flow'], [])
     def prepare(i):
@@ -135,15 +138,15 @@ try:
         for k in each[i]: s, b = api(f'/workflows/held-{k}/cancel', {'cleanup_timeout_seconds': 3600}); assert s == 202, b
     phase('all cancelled in this phase, own queues', 8, None, 0, job=lambda: parallel(8, cancel))
     phase('4 workers start to ask, own queues', 8, None, 0, late=4)
-    for _ in range(2):
+    for _ in range(0 if SHORT else 2):
         phase('cancelled, no worker asks, own queues', 8, None, 0); phase('cancelled, 4 workers ask, own queues', 8, None, 4)
     phase('cancelled, 5 workers ask, same queue', 1, 'held', 4)
-    for size in (1, 2000, 5000):
+    for size in () if SHORT else (1, 2000, 5000):
         for alone in (True, False):
             cancel = one_run(size)
             if alone: sql('SELECT pg_stat_statements_reset()'); cancel()
             else: phase(f'one run with {size} open activities is cancelled, own queues', 8, None, 0, job=cancel)
-    print('\n' + '\n'.join(SERIES))
+    print('\n' + '\n'.join(SERIES + TOP))
     print('\n' + sql("SELECT calls||' x '||round(mean_exec_time::numeric,3)||' ms '||left(regexp_replace(query,'\\s+',' ','g'),140) FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 8"))
 finally:
     if sys.exc_info()[0]: print(sh('docker', 'logs', '--tail', '20', P, check=False))

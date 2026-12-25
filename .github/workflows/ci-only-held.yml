@@ -8,17 +8,27 @@ permissions:
 jobs:
   held:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        case: ["300 40", "3000 40", "3000 40 urgent"]
-        image: ["51762050873"]
+        case: ["3000 40", "3000 40 urgent"]
+        image: ["51768040694"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download ${{ matrix.image }} -R "$GITHUB_REPOSITORY" -n image -D "$RUNNER_TEMP/image" && gunzip -c "$RUNNER_TEMP/image/image.tar.gz" | docker load
-      - run: python3 -I ci-only/held.py general-srv374-378:rc ${{ matrix.case }}
+        run: |
+          for run in 51754290303 ${{ matrix.image }}; do
+            gh run download $run -R "$GITHUB_REPOSITORY" -n image -D "$RUNNER_TEMP/$run"
+            gunzip -c "$RUNNER_TEMP/$run/image.tar.gz" | docker load
+            docker tag general-srv374-378:rc "held:$run"
+          done
+      # The same machine for both, in turns: runners differ too much from each other.
+      - run: |
+          for run in 51754290303 ${{ matrix.image }} 51754290303 ${{ matrix.image }} 51754290303 ${{ matrix.image }}; do
+            echo "== $run"; python3 -I ci-only/held.py "held:$run" ${{ matrix.case }} short
+          done
+      - run: python3 -I ci-only/held.py "held:${{ matrix.image }}" ${{ matrix.case }}
