@@ -168,13 +168,6 @@ async fn an_update_in_time_wins_while_no_worker_runs() {
         }
         past_due_tick().await;
         let turn = unsafe_poll(&app, "workflow").await;
-        if satisfies && !late {
-            // The workflow went on in the update's task.
-            assert!(turn.is_null(), "{turn}");
-            runtime.close().await;
-            database.remove().await;
-            continue;
-        }
         assert!(turn["task_id"].is_string() && applied_update(&turn).is_null() && applied_signal(&turn).is_string() == late, "{turn}");
         let history = events(&app, &started).await;
         assert_eq!((event_count(&history, "UpdateCompleted"), event_count(&history, "ConditionWaitSatisfied"),

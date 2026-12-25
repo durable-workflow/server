@@ -690,8 +690,10 @@ jobs:
           docker network create "$RESOURCE_SCOPE"
           # PostgreSQL 18 images default PGDATA to /var/lib/postgresql/18/docker
           # and refuse a mount at the older path unless PGDATA names it.
+          # The database's files are in memory and count towards its limit. The tests
+          # with histories of 10,000 events need more than 512 MB.
           docker run -d --name "$RESOURCE_SCOPE-db" --network "$RESOURCE_SCOPE" --network-alias=fixture-pg \
-            --user="$(id -u):$(id -g)" --cpus=2 --memory=512m --memory-swap=512m \
+            --user="$(id -u):$(id -g)" --cpus=2 --memory=1g --memory-swap=1g \
             -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD=fixture-disposable-password -e POSTGRES_DB=native_tests \
             -e PGDATA=/var/lib/postgresql/data \
             --tmpfs="/var/lib/postgresql/data:rw,nosuid,nodev,size=448m,uid=$(id -u),gid=$(id -g),mode=0700" \
@@ -946,6 +948,7 @@ jobs:
           }
           trap rust_test_failures ERR
           mkdir -p cargo-home rust-target fixture-evidence
+          # --no-fail-fast: the explorer also runs when a test before it fails.
           # Keep the 8 GB limit. Rustc was killed compiling the test binary
           # with two Cargo jobs and incremental compilation (PRs #1287 and #1288).
           docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=8g --memory-swap=8g \
@@ -955,7 +958,7 @@ jobs:
             -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \
             -v "$PWD/fixture-evidence:/evidence" -w /source --entrypoint bash \
             "${NATIVE_RUST_IMAGE}" -c \
-            'cargo test --locked --offline --all-targets > /evidence/rust-tests.txt && cargo build --locked --offline && cargo run --locked --offline --example codec-fixtures -- tests/Fixtures/Codec/v1.json > /evidence/rust-codec.json'
+            'cargo test --locked --offline --all-targets --no-fail-fast > /evidence/rust-tests.txt && cargo build --locked --offline && cargo run --locked --offline --example codec-fixtures -- tests/Fixtures/Codec/v1.json > /evidence/rust-codec.json'
       - name: Qualify Native database TLS across PostgreSQL, MySQL and MariaDB
         timeout-minutes: 10
         env:

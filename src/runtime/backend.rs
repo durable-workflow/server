@@ -6,6 +6,20 @@ use std::borrow::Cow;
 
 use super::{Result, mysql, postgres, report_columns::json_with_nul, schema, schema_upgrade};
 
+/// Runs that have answered their cancellation although an activity is still
+/// held. Whatever answers releases them, so there should be none. `$made_for`
+/// reads what the open task `w` was made for: as in `turn_open`, one for an
+/// update that no worker has yet doesn't count.
+macro_rules! forgotten_holds_sql {
+    ($made_for:expr) => {
+        concat!("SELECT DISTINCT r.id FROM workflow_runs r JOIN workflow_tasks t ON t.workflow_run_id=r.id \
+            WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NOT NULL AND r.cancellation_deadline_at>$1 \
+            AND t.task_type='activity' AND t.status='ready' AND t.available_at=r.cancellation_deadline_at \
+            AND (r.cancellation_delivered_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workflow_tasks w WHERE w.workflow_run_id=r.id \
+                AND w.task_type='workflow' AND (w.status='leased' OR w.status='ready' AND COALESCE(", $made_for, ",'')<>'workflow_update'))) LIMIT 100")
+    };
+}
+
 /// Redrive's copy of the source run's memos and search attributes, with the
 /// dialect's quoting of the `key` column.
 macro_rules! memo_redrive_copy {
@@ -390,7 +404,10 @@ pub(super) trait Backend: Database {
     // over every retained wait of the run, as Workflow #941's projector stores.
     const WAIT_POSITION_MOVES: &str = "WITH clocks AS (SELECT id,wait_id,position,opened_at,EXTRACT(EPOCH FROM opened_at) AS seconds FROM workflow_run_waits WHERE workflow_run_id=$1), ordinals AS (SELECT id,position,ROW_NUMBER() OVER (ORDER BY CASE WHEN opened_at IS NULL THEN 1 ELSE 0 END,ROUND((CASE WHEN seconds<0 THEN 2*FLOOR(seconds)-seconds ELSE seconds END)*1000),wait_id)-1 AS ordinal FROM clocks) SELECT id,ordinal FROM ordinals WHERE position IS DISTINCT FROM ordinal ORDER BY ordinal LIMIT 100";
     const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::SUMMARY_UPSERT_SQL;
-    const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS TEXT) AS payload_json FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
+    // Sixteen events by their numbers: without the upper bound PostgreSQL,
+    // whose statistics don't yet know a long run, sorts the rest of the
+    // history for every page.
+    const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS TEXT) AS payload_json FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT 16";
     const OBSERVATION_FAILURE_EVENT: &str = concat!("SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND ", json_with_nul!("payload"), "->>'failure_id'=$2 AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1");
     // Opted-in open runs whose recorded work deadline (Server #1201) has
     // passed, without a cooperative request. `WorkflowStarted` holds the
@@ -421,6 +438,7 @@ pub(super) trait Backend: Database {
     replay_turn_input_sql!(concat!(json_with_nul!("e.payload"), "->'parallel_group_id' IS NOT NULL OR ", json_with_nul!("e.payload"), "->'parallel_group_path'->0 IS NOT NULL"));
     /// Server #1683: the eligibility probes as one statement ([`replay_census_sql`]).
     const REPLAY_CENSUS_SQL: &str = replay_census_sql!(postgres);
+    const FORGOTTEN_HOLDS_SQL: &str = forgotten_holds_sql!(concat!(super::report_columns::json_with_nul!("w.payload"), "->>'resume_source_kind'"));
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND payload->>'timer_id'=$2";
     /// The history sequence of a signal's `SignalReceived` event.
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = concat!("SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND ", json_with_nul!("payload"), "->>'signal_id'=$2 ORDER BY sequence LIMIT 1");
@@ -687,6 +705,7 @@ ORDER BY t.available_order,t.id LIMIT 100
     const FAILURE_CAUSE_READER_SQL: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<=$2 AND event_type IN ('ActivityRetryScheduled','ActivityFailed') AND json_type(payload,'$.exception.causes')='array' LIMIT 1";
     replay_turn_input_sql!("json_type(e.payload,'$.parallel_group_id') IS NOT NULL OR json_type(e.payload,'$.parallel_group_path[0]') IS NOT NULL");
     const REPLAY_CENSUS_SQL: &str = replay_census_sql!(sqlite);
+    const FORGOTTEN_HOLDS_SQL: &str = forgotten_holds_sql!("json_extract(w.payload,'$.resume_source_kind')");
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND json_extract(payload,'$.timer_id')=$2";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND json_extract(payload,'$.signal_id')=$2 ORDER BY sequence LIMIT 1";
     const UNSUPPORTED_GROUP_POLICY_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND json_extract(payload,'$.parallel_group_policy') IS NOT NULL AND json_extract(payload,'$.parallel_group_policy') NOT IN ($2,$3,$4) LIMIT 1";
@@ -1043,7 +1062,7 @@ impl Backend for MySql {
     // filesort of one large payload exceeds the default sort buffer and
     // fails the transaction ("Out of sort memory").
     const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::MYSQL_SUMMARY_UPSERT_SQL;
-    const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS CHAR) AS payload_json FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
+    const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS CHAR) AS payload_json FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT 16";
     const OBSERVATION_FAILURE_EVENT: &str = "SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=? AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id')) AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1";
     // MySQL can otherwise start with a history scan and decode every
     // WorkflowStarted payload before eliminating runs without deadlines.
@@ -1113,6 +1132,7 @@ impl Backend for MySql {
     // Ordered `$N` positions, converted by `statement`; its JSON paths
     // (`'$.'`) carry no digits and stay literal.
     const REPLAY_CENSUS_SQL: &str = replay_census_sql!(mysql);
+    const FORGOTTEN_HOLDS_SQL: &str = forgotten_holds_sql!("JSON_UNQUOTE(JSON_EXTRACT(w.payload,'$.resume_source_kind'))");
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=? AND task_type='timer' AND status IN ('ready','leased') AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.timer_id'))=BINARY ?";
     const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=? AND event_type='SignalReceived' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.signal_id'))=? ORDER BY sequence LIMIT 1";
     const UNSUPPORTED_GROUP_POLICY_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=? AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.parallel_group_policy')) IS NOT NULL AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.parallel_group_policy')) NOT IN (?,?,?) LIMIT 1";

@@ -847,6 +847,10 @@ The time for the cleanup is the only limit. `continue_as_new` closes the run as
 `cancelled` and starts no new run. See
 [cancellation in a worker](contracts/worker-cancellation.md).
 
+If the workflow ends before it is given the cancellation, its own end counts:
+the run completes with its result or fails with its error, and
+`cancellation_too_late` says that somebody asked to cancel it.
+
 The cancellation can also be requested while a worker runs a task without
 knowing of it. If the task then ends in a step that the cancellation should
 reach first, such as a parallel group, a child workflow or a wait that stays
@@ -1337,9 +1341,10 @@ None of them ends the run. Correct the code, and the run goes on from where it
 is. One successful try clears `task_attention`, the count and the pause.
 
 **Names with a space at the beginning or end are refused** for activity types,
-child workflow types, condition keys, change IDs, the names of a service
-operation, and the name and IDs of a signal to another workflow. The Server
-used to remove the space, and then the next replay looked for the other name.
+child workflow types, condition keys, the keys of a race's members, change IDs,
+the names of a service operation, and the name and IDs of a signal to another
+workflow. The Server used to remove the space, and then the next replay looked
+for the other name.
 
 If a damaged external payload was restored, `repair` continues the run at once.
 Otherwise the next try finds it, after at most five minutes.
@@ -1619,7 +1624,8 @@ protocol 1.20 to inspect already recorded evidence.
 The `durable-workflow.cancellation-cascade/v1` view joins the original root
 request, its immutable cleanup deadline, each visible run's local request and
 lifecycle, child propagation, activity fencing and matching stop receipts,
-cleanup lease recovery, and the recorded terminal cleanup outcome. Selecting a
+cleanup lease recovery, and the recorded terminal cleanup outcome. The outcome
+is `too_late` if the workflow ended before it was given the request. Selecting a
 historical run keeps that run selected. Every related run is checked against
 the namespace before its identity or history is returned. Activity fencing
 alone does not prove that its callback stopped. Recovery records identify the
@@ -2049,6 +2055,8 @@ for a child close or activity stop. Go workflow workers require that capability
 in discovery and their registration receipt before accepting cooperative
 cancellation. A Go worker that also serves activities requires
 `activity_cancellation_acknowledgement` on both responses.
+`checkpoint_waits` says that a workflow can open a [scope while a wait is
+open](contracts/cancellation-scope-execution.md#scopes-and-members).
 Memo upserts and explicit typed search-attribute updates additionally require
 the matching registered worker capability. A worker ends each condition wait
 whose condition is true: see [condition waits](contracts/condition-waits.md).
@@ -2748,6 +2756,12 @@ pressure. The default warning is 8,000 events, 4 MiB of serialized history,
 or fan-out of 160. Continue-as-new is recommended at 10,000 events, 5 MiB,
 or fan-out of 200. Reaching any one dimension changes the pressure state.
 The Server does not cap history per run. Continue-as-new from workflow code is what bounds a long-lived history.
+
+One operation has a limit: a workflow can open or cancel a cancellation scope
+only while its history has at most 50,000 events. Beyond that the Server
+answers 422 `history_too_long_for_cancellation_scope`. Every other step works. If
+such a run has a scope and is cancelled, it closes at once without a cleanup, and
+its message says so. A run without scopes gets its cleanup.
 
 Plan a continuation when a run reaches `approaching`. Carry the state needed
 by the next run explicitly through the SDK's continue-as-new command, and

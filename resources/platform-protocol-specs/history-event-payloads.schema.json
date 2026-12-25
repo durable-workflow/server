@@ -61,6 +61,70 @@
             "required": ["event_type"],
             "properties": {
               "event_type": {
+                "const": "WorkflowCompleted"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "WorkflowCompleted"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/WorkflowCompleted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
+                "const": "WorkflowFailed"
+              }
+            }
+          },
+          {
+            "not": {
+              "required": ["event_type"]
+            },
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "const": "WorkflowFailed"
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloads/WorkflowFailed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["event_type"],
+            "properties": {
+              "event_type": {
                 "const": "ActivityScheduled"
               }
             }
@@ -1257,7 +1321,32 @@
         "at": { "type": "string", "format": "date-time" }
       }
     },
+    "cancellationTooLate": {
+      "type": "object",
+      "description": "The run's cancellation was requested, but the workflow ended before it was given to it. The run ends as the workflow did.",
+      "required": ["request_id", "requested_at", "reason"],
+      "additionalProperties": true,
+      "properties": {
+        "request_id": { "type": "string" },
+        "requested_at": { "type": "string", "format": "date-time" },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
     "payloads": {
+      "WorkflowCompleted": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "cancellation_too_late": { "$ref": "#/$defs/cancellationTooLate" }
+        }
+      },
+      "WorkflowFailed": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "cancellation_too_late": { "$ref": "#/$defs/cancellationTooLate" }
+        }
+      },
       "ActivityScheduled": {
         "type": "object",
         "additionalProperties": true,

@@ -31,7 +31,7 @@ pub(super) const CLEANUP_TIMED_OUT: &str = "cleanup_timed_out";
 const CLEANUP_FAILED: &str = "cleanup_failed";
 /// Why a run whose history leaves no room for a cleanup closes at once
 /// (Server #2091).
-pub(super) const NO_ROOM: &str = "No cleanup ran: the history has more than 10,000 events.";
+pub(super) const NO_ROOM: &str = "No cleanup ran: the history has more than 50,000 events and open cancellation scopes.";
 
 /// Whether the claim of the workflow task with this payload told its worker
 /// about the run's cancellation.
@@ -39,9 +39,14 @@ pub(super) fn carried(payload: &Value) -> bool {
     payload[CLAIM_KEY]["carried_cancellation"] == true
 }
 
-/// How long an activity that the cancellation may end leaves its queue to
-/// others before a poll looks at it again.
-const HOLD_SECONDS: i64 = 2;
+/// Holds up to fifty waiting activities of a run at once. The caller fills
+/// slots that it doesn't need with an ID it has already bound.
+const HOLD_MANY: &str = "UPDATE workflow_tasks SET available_at=$1 WHERE status='ready' AND id IN ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,\
+    $27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51)";
+const HOLD_SLOTS: usize = 50;
+
+/// How often the maintenance loop looks for forgotten holds.
+const FORGOTTEN_HOLDS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the history says after the run's cancellation request about the scopes
 /// it reached, and which workflow tasks scheduled an activity.
@@ -192,7 +197,37 @@ fn validation_refusal(task_id: &str, run_id: &str, error: RuntimeError) -> Runti
 /// What a delivery's boundary check reads: every step with its outcome, and
 /// what decides a selection. Activity starts and heartbeats are left out:
 /// they stand at their activity's sequence, and heartbeats are unbounded.
-const BOUNDARY_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001";
+pub(super) const BOUNDARY_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence";
+
+/// The event numbers one read of `kept_events` covers.
+const EVENT_PAGE: i64 = 2000;
+
+/// The most child links or child calls one read fetches. Their IDs have gaps,
+/// so these pages have a limit instead of an upper end.
+const LINK_PAGE: usize = 2000;
+
+/// What a run's cancellation may still end: the workflow has the request before
+/// it, and hasn't answered it yet.
+pub(super) struct Reach {
+    /// The scopes that have the request and haven't been delivered.
+    scopes: HashSet<String>,
+    delivered: HashSet<String>,
+    /// Activities of the cleanup: the worker that scheduled them knew of the request.
+    cleanup: HashSet<String>,
+}
+
+impl Reach {
+    fn may_end(&self, activity_id: &str, options: &Value) -> bool {
+        if options["cancellation_policy"] == "abandon" || self.cleanup.contains(activity_id) {
+            return false;
+        }
+        // The request passes no shield, and a scope can have it before the run.
+        match options["cancellation_scope_id"].as_str().filter(|scope| *scope != super::cancellation_scopes::ROOT) {
+            None => true,
+            Some(scope) => self.scopes.contains(scope) && !self.delivered.contains(scope),
+        }
+    }
+}
 
 /// What a delivery still waits for at its boundary.
 #[derive(Default)]
@@ -220,6 +255,18 @@ where
         Self::lease_expiry(run, self.workflow_task_lease_seconds)
     }
 
+    /// The lease of a workflow task that its worker renews. If it had the task
+    /// before the request, the lease is short until it has delivered the
+    /// cancellation: a worker that gives the task up says nothing.
+    pub(super) fn renewed_workflow_lease(&self, run: &DB::Row, task: &DB::Row) -> Result<DateTime<Utc>> {
+        if DB::optional_instant(run, "cancellation_delivered_at")?.is_some() || Self::carried_cancellation(task)? {
+            return self.cancellation_lease_expiry(run);
+        }
+        let ordinary = self.workflow_task_lease_seconds;
+        let cancelled = DB::optional_string(run, "cancellation_request_command_id")?.is_some();
+        Self::lease_expiry(run, if cancelled { ordinary.min(super::cleanup_lease::SHORTEST_SECONDS) } else { ordinary })
+    }
+
     /// `ordinary` is the lease in seconds of a run that nobody cancelled.
     pub(super) fn lease_expiry(run: &DB::Row, ordinary: i64) -> Result<DateTime<Utc>> {
         if DB::optional_string(run, "cancellation_request_command_id")?.is_some() {
@@ -232,50 +279,145 @@ where
         }
     }
 
-    /// Whether the run's cancellation may still end this activity: the request
-    /// reaches it, and the workflow doesn't have it yet. A request always comes
-    /// with an open workflow task. Once that task is done, the workflow has
-    /// answered, and what it left open may start.
-    pub(super) async fn cancellation_may_end(tx: &mut Transaction<'_, DB>, run: &DB::Row, activity: &DB::Row) -> Result<bool> {
+    /// What the run's cancellation may still end, or `None` once the workflow
+    /// has it. A request always comes with an open workflow task. Once that task
+    /// is done, the workflow has answered, and what it left open may start.
+    async fn cancellation_reach(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<Option<Reach>> {
+        let run_id = DB::string(run, "id")?;
         if !matches!(DB::string(run, "status")?.as_str(), "pending" | "running" | "waiting")
             || Self::cancellation_request(run)?.is_none()
             || DB::optional_instant(run, "cancellation_delivered_at")?.is_some()
+            || !Self::turn_open(tx, &run_id).await?
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let options = DB::optional_document_row(activity, "activity_options")?.unwrap_or(Value::Null);
-        let run_id = DB::string(run, "id")?;
-        if options["cancellation_policy"] == "abandon" || !Self::turn_open(tx, &run_id).await? {
-            return Ok(false);
-        }
-        // The request passes no shield, and a scope can have it before the run.
-        let scope = options["cancellation_scope_id"].as_str().filter(|scope| *scope != super::cancellation_scopes::ROOT);
-        let mut reached = scope.is_none();
-        let id = DB::string(activity, "id")?;
+        let mut reach = Reach { scopes: HashSet::new(), delivered: HashSet::new(), cleanup: HashSet::new() };
         for event in Self::query(SINCE_REQUEST).bind(&run_id).bind(&run_id).fetch_all(&mut **tx).await? {
             let payload = DB::document_row(&event, "payload")?;
+            let scope = payload["scope_id"].as_str().unwrap_or_default().to_owned();
             match DB::string(&event, "event_type")?.as_str() {
-                // Its worker knew of the request: it's a step of the cleanup.
-                "ActivityScheduled" if payload["activity_execution_id"] == id.as_str() => {
+                "ActivityScheduled" => {
                     let task = DB::optional_document_row(&event, "task_payload")?.unwrap_or(Value::Null);
-                    if carried(&task) {
-                        return Ok(false);
+                    if carried(&task) && let Some(activity) = payload["activity_execution_id"].as_str() {
+                        reach.cleanup.insert(activity.to_owned());
                     }
                 }
-                "CancellationScopeRequested" if payload["scope_id"].as_str() == scope => reached = true,
-                "CancellationScopeDelivered" if payload["scope_id"].as_str() == scope => return Ok(false),
+                "CancellationScopeRequested" => { reach.scopes.insert(scope); }
+                "CancellationScopeDelivered" => { reach.delivered.insert(scope); }
                 _ => {}
             }
         }
-        Ok(reached)
+        Ok(Some(reach))
     }
 
-    /// Takes a waiting activity from the front of its queue for a moment, so
-    /// that many of them don't hide the tasks behind them.
-    pub(super) async fn hold_activity_back(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str) -> Result<()> {
+    /// Whether the run's cancellation may still end this activity.
+    pub(super) async fn cancellation_may_end(tx: &mut Transaction<'_, DB>, run: &DB::Row, activity: &DB::Row) -> Result<bool> {
+        let options = DB::optional_document_row(activity, "activity_options")?.unwrap_or(Value::Null);
+        if options["cancellation_policy"] == "abandon" {
+            return Ok(false);
+        }
+        let id = DB::string(activity, "id")?;
+        Ok(Self::cancellation_reach(tx, run).await?.is_some_and(|reach| reach.may_end(&id, &options)))
+    }
+
+    /// Takes a waiting activity out of its queue until the workflow has
+    /// answered the cancellation. A held activity is available again at the
+    /// very end of the cleanup time, and that's how one is known.
+    pub(super) async fn hold_activity_back(tx: &mut Transaction<'_, DB>, task_id: &str, run: &DB::Row) -> Result<()> {
         Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status='ready'")
-            .bind(DB::bind_time(now() + chrono::Duration::seconds(HOLD_SECONDS))).bind(task_id).execute(&mut **tx).await?;
-        tx.summary_changed(run_id);
+            .bind(DB::bind_time(Self::held_until(run)?)).bind(task_id).execute(&mut **tx).await?;
+        tx.summary_changed(&DB::string(run, "id")?);
+        Ok(())
+    }
+
+    /// The end of the cleanup time. Once that has come, the run is about to be
+    /// closed, and a short wait is enough.
+    fn held_until(run: &DB::Row) -> Result<DateTime<Utc>> {
+        let soon = now() + chrono::Duration::seconds(2);
+        Ok(DB::optional_instant(run, "cancellation_deadline_at")?.map_or(soon, |deadline| deadline.max(soon)))
+    }
+
+    /// Holds what the new request may end, so that no poll has to look at it.
+    /// An activity that waits for its next attempt keeps its pause; a poll
+    /// holds it when the pause is over.
+    async fn hold_waiting_activities(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        let tasks = Self::query("SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status='ready' AND available_at<=$2")
+            .bind(run_id).bind(DB::bind_time(now())).fetch_all(&mut **tx).await?;
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        let Some(reach) = Self::cancellation_reach(tx, &run).await? else {
+            return Ok(());
+        };
+        let mut options = HashMap::new();
+        for activity in Self::query("SELECT id,activity_options FROM activity_executions WHERE workflow_run_id=$1 AND status='pending'")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            options.insert(DB::string(&activity, "id")?, DB::optional_document_row(&activity, "activity_options")?.unwrap_or(Value::Null));
+        }
+        let mut held = Vec::new();
+        for task in &tasks {
+            let payload = DB::optional_document_row(task, "payload")?.unwrap_or(Value::Null);
+            if let Some(activity) = payload["activity_execution_id"].as_str()
+                && options.get(activity).is_some_and(|options| reach.may_end(activity, options))
+            {
+                held.push(DB::string(task, "id")?);
+            }
+        }
+        let until = Self::held_until(&run)?;
+        for some in held.chunks(HOLD_SLOTS) {
+            let mut update = Self::query(HOLD_MANY).bind(DB::bind_time(until));
+            for slot in 0..HOLD_SLOTS {
+                update = update.bind(some.get(slot).unwrap_or(&some[0]).as_str());
+            }
+            update.execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    /// Puts the run's held activities back into their queues, in their old
+    /// places. Whatever ends a workflow task without another one, or gives the
+    /// workflow or a scope its cancellation, calls this. If the cancellation may
+    /// still end one of them, the next poll holds it again.
+    pub(super) async fn release_held_activities(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<u64> {
+        if Self::cancellation_request(run)?.is_none() {
+            return Ok(0);
+        }
+        let Some(until) = DB::optional_instant(run, "cancellation_deadline_at")? else {
+            return Ok(0);
+        };
+        let run_id = DB::string(run, "id")?;
+        let released = DB::affected(Self::query("UPDATE workflow_tasks SET available_at=COALESCE(ready_origin_at,created_at) \
+                WHERE workflow_run_id=$1 AND task_type='activity' AND status='ready' AND available_at=$2")
+            .bind(&run_id).bind(DB::bind_time(until)).execute(&mut **tx).await?);
+        if released > 0 {
+            tx.summary_changed(&run_id);
+        }
+        Ok(released)
+    }
+
+    /// The safety net: finds held activities whose run has answered, puts them
+    /// back, and says so in the log. Each is a fault of the Server.
+    pub(super) async fn release_forgotten_holds(&self, throttled: bool) -> Result<()> {
+        {
+            let mut last = self.holds_checked_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if throttled && last.elapsed() < FORGOTTEN_HOLDS_EVERY {
+                return Ok(());
+            }
+            *last = std::time::Instant::now();
+        }
+        for row in Self::query(DB::FORGOTTEN_HOLDS_SQL).bind(DB::bind_time(now())).fetch_all(&self.pool).await? {
+            let run_id = DB::string(&row, "id")?;
+            let mut tx = self.begin().await?;
+            let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(&run_id).fetch_one(&mut *tx).await?;
+            let released = Self::release_held_activities(&mut tx, &run).await?;
+            tx.commit().await?;
+            if released > 0 {
+                eprintln!("{}", json!({"event": "held_activities_forgotten", "run_id": run_id, "activities": released}));
+                self.wake.notify_waiters();
+            }
+        }
         Ok(())
     }
 
@@ -295,6 +437,20 @@ where
             "delivery_sequence":DB::optional_number(run,"cancellation_delivery_sequence")?,
             "delivered_at":DB::optional_instant(run,"cancellation_delivered_at")?.map(timestamp),
             "history_refresh_page_token":"MA=="})))
+    }
+
+    /// The delivery of a run's request to a workflow that waited inside a
+    /// scope: the event's ID and its place in the workflow.
+    pub(super) async fn delivered_in_scope(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str) -> Result<Option<(String, Option<i64>)>> {
+        for scope in Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CancellationScopeDelivered' ORDER BY sequence")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let payload = DB::document_row(&scope, "payload")?;
+            if super::cancellation_scopes::delivers_run_request(&payload, run_id, request_id) {
+                return Ok(Some((DB::string(&scope, "id")?, payload["sequence"].as_i64())));
+            }
+        }
+        Ok(None)
     }
 
     /// The completion guard for an explicit child or activity cancellation
@@ -575,6 +731,7 @@ where
                     .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
                 "cancellation_waiting_for_activity"
             };
+            Self::release_held_activities(&mut tx, &run).await?;
             // The prerequisite wakes a different task. Close this writer's
             // turn in the same transaction as releasing its claim.
             if let Some(ordinal) = turn {
@@ -623,7 +780,9 @@ where
             request_id,
         )
         .await?;
+        Self::release_held_activities(&mut tx, &run).await?;
         tx.commit().await?;
+        self.wake.notify_waiters();
         Ok(response)
     }
 
@@ -838,12 +997,42 @@ where
         Ok(())
     }
 
+    /// The run's steps, read in pages, without what the workflow and its
+    /// activities passed on (Server #2091).
     async fn boundary_events(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<super::cancellation_scopes::Event>> {
-        let rows = Self::query(BOUNDARY_EVENTS_SQL).bind(run_id).fetch_all(&mut **tx).await?;
-        if rows.len() > 10000 {
-            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
+        let last = tx.last_history_sequence(run_id).await?;
+        let (mut events, mut after) = (Vec::new(), 0);
+        while after < last {
+            let rows = Self::query(BOUNDARY_EVENTS_SQL).bind(run_id).bind(after).bind(after + EVENT_PAGE).fetch_all(&mut **tx).await?;
+            after += EVENT_PAGE;
+            for row in &rows {
+                let mut event = Self::scope_event(row)?;
+                super::cancellation_scopes::drop_user_data(&mut event);
+                events.push(event);
+            }
         }
-        rows.iter().map(Self::scope_event).collect()
+        Ok(events)
+    }
+
+    /// The events a statement selects that `keep` wants, as history sequence,
+    /// type and payload. A check reads a long history in pages and holds only
+    /// what belongs to the step it looks at (Server #2091).
+    async fn kept_events(tx: &mut Transaction<'_, DB>, run_id: &str, sql: &'static str, keep: impl Fn(&str, &Value) -> bool)
+        -> Result<Vec<(i64, String, Value)>>
+    {
+        let last = tx.last_history_sequence(run_id).await?;
+        let (mut kept, mut after) = (Vec::new(), 0);
+        while after < last {
+            let rows = Self::query(sql).bind(run_id).bind(after).bind(after + EVENT_PAGE).fetch_all(&mut **tx).await?;
+            after += EVENT_PAGE;
+            for row in &rows {
+                let (kind, payload) = (DB::string(row, "event_type")?, DB::document_row(row, "payload")?);
+                if keep(&kind, &payload) {
+                    kept.push((DB::number(row, "sequence")?, kind, payload));
+                }
+            }
+        }
+        Ok(kept)
     }
 
     /// `cancelOpenWaitAtSequence` for the step at `sequence`: an activity or a
@@ -883,18 +1072,19 @@ where
         // One link per run of the call: a retried child
         // (`startChildRetryIfAvailable`) and a child that continues as new each
         // add one, and the call names the current run.
-        let links = Self::query(
-            "SELECT * FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND link_type='child_workflow' ORDER BY id LIMIT 10001",
-        )
-        .bind(run_id)
-        .bind(sequence)
-        .fetch_all(&mut **tx)
-        .await?;
+        let mut links = Vec::new();
+        loop {
+            let after = links.last().map(|link| DB::string(link, "id")).transpose()?.unwrap_or_default();
+            let page = Self::query("SELECT * FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND link_type='child_workflow' AND id>$3 ORDER BY id LIMIT 2000")
+                .bind(run_id).bind(sequence).bind(after).fetch_all(&mut **tx).await?;
+            let last = page.len() < LINK_PAGE;
+            links.extend(page);
+            if last {
+                break;
+            }
+        }
         if links.is_empty() {
             return Err(mismatch());
-        }
-        if links.len() > 10000 {
-            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
         }
         let call = Self::query("SELECT child_workflow_type,child_workflow_class,resolved_child_run_id,metadata FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence=$2")
             .bind(run_id).bind(sequence).fetch_one(&mut **tx).await?;
@@ -915,23 +1105,12 @@ where
         let first = by_id.get(&call_id).copied();
         let (current, first) = (current.ok_or_else(mismatch)?, first.ok_or_else(mismatch)?);
         let (parent_close, cancellation) = Self::child_link_policies(tx, current).await?.ok_or_else(mismatch)?;
-        let events = Self::query("SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') ORDER BY sequence LIMIT 10001")
-            .bind(run_id).fetch_all(&mut **tx).await?;
-        if events.len() > 10000 {
-            return Err(refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cancellation_inventory_exceeds_budget",
-            ));
-        }
+        let events = Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated') ORDER BY sequence",
+            |_, payload| payload["sequence"].as_i64() == Some(sequence)).await?;
         let mut scheduled = false;
         let mut started_links = HashSet::new();
         let mut resolved_before_request = false;
-        for event in events {
-            let payload = DB::document_row(&event, "payload")?;
-            if payload["sequence"] != sequence {
-                continue;
-            }
-            let kind = DB::string(&event, "event_type")?;
+        for (at_history, kind, payload) in events {
             if matches!(kind.as_str(), "ChildWorkflowScheduled" | "ChildRunStarted") {
                 // The call's first event names the first link; each started
                 // event names its own attempt's link and run.
@@ -982,7 +1161,7 @@ where
                         return Err(mismatch());
                     }
                 }
-            } else if DB::number(&event, "sequence")? < request_sequence {
+            } else if at_history < request_sequence {
                 resolved_before_request = true;
             }
         }
@@ -1003,17 +1182,10 @@ where
     }
 
     async fn root_operation_membership(tx: &mut Transaction<'_, DB>, run_id: &str, start: i64, span: i64) -> Result<Option<&'static str>> {
-        for event in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened') ORDER BY sequence")
-            .bind(run_id).fetch_all(&mut **tx).await?
+        for (_, kind, payload) in Self::kept_events(tx, run_id, "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened') ORDER BY sequence",
+            |_, payload| payload["sequence"].as_i64().is_some_and(|step| step >= start && step - start < span)).await?
         {
-            let payload = DB::document_row(&event, "payload")?;
-            let Some(sequence) = payload["sequence"].as_i64() else {
-                continue;
-            };
-            if sequence < start || sequence - start >= span {
-                continue;
-            }
-            let descriptor = match DB::string(&event, "event_type")?.as_str() {
+            let descriptor = match kind.as_str() {
                 "ActivityScheduled" => payload.get("activity"),
                 "TimerScheduled" => payload.get("timer"),
                 "ChildWorkflowScheduled" => payload.get("child_workflow"),
@@ -1142,17 +1314,10 @@ where
             }
         }
         // A workflow that waits inside a scope gets the run's cancellation there.
-        if delivery_id.is_none() && DB::optional_number(run, "cancellation_delivery_sequence")?.is_none() {
-            for scope in Self::query("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CancellationScopeDelivered' ORDER BY sequence")
-                .bind(&run_id).fetch_all(&mut **tx).await?
-            {
-                let payload = DB::document_row(&scope, "payload")?;
-                if super::cancellation_scopes::delivers_run_request(&payload, &run_id, &request_id) {
-                    delivery_id = Some(DB::string(&scope, "id")?);
-                    delivery_sequence = payload["sequence"].as_i64();
-                    break;
-                }
-            }
+        if delivery_id.is_none() && DB::optional_number(run, "cancellation_delivery_sequence")?.is_none()
+            && let Some((event_id, sequence)) = Self::delivered_in_scope(tx, &run_id, &request_id).await?
+        {
+            (delivery_id, delivery_sequence) = (Some(event_id), sequence);
         }
         // An error before the workflow got the cancellation isn't its cleanup's.
         let failure = failure.filter(|_| delivery_id.is_some());
@@ -1321,17 +1486,17 @@ where
     /// Every cancellation of a run comes here, whoever asks for it: the client,
     /// the run's time limit, its parent, or a service call. It records the
     /// request, passes it on to the open scopes, and leaves the workflow task
-    /// that delivers it when none is open. A run whose history is too long for
-    /// a cleanup closes at once instead.
+    /// that delivers it when none is open. A run with scopes whose history is too
+    /// long for a cleanup closes at once instead.
     pub(super) async fn announce_cancellation(
         tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str, request_id: &str, payload: Value,
     ) -> Result<()> {
         Self::append(tx, run_id, "CooperativeCancellationRequested", payload, None, Some(request_id)).await?;
-        match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, super::cleanup_lease::SECONDS).await {
+        match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, super::cleanup_lease::SHORTEST_SECONDS).await {
             // The time is over already, as it can be for a parent's request.
             // The run's deadline closes it.
             Err(RuntimeError::Refused { reason: "cancellation_scope_authority_expired", .. }) => {}
-            Err(RuntimeError::Refused { reason: super::claim_faults::TOO_LONG, .. }) => {
+            Err(error) if super::claim_faults::too_long(&error) => {
                 let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
                 return Self::finish_without_cleanup(tx, &run, NO_ROOM).await;
             }
@@ -1346,6 +1511,7 @@ where
             Self::create_task(tx, run_id, queue, "workflow", json!({"resume_source_kind":"cancellation_request",
                 "resume_source_id":request_id,"workflow_command_id":request_id})).await?;
         }
+        Self::hold_waiting_activities(tx, run_id).await?;
         tx.summary_changed(run_id);
         Ok(())
     }
@@ -1481,29 +1647,50 @@ where
         // Parent-child links only: the link between a run and the run it
         // continued as, or was redriven into, propagates no cancellation
         // (Server #2088).
-        let links = Self::query("SELECT * FROM workflow_links WHERE link_type='child_workflow' AND (parent_workflow_run_id=$1 OR child_workflow_run_id=$2) ORDER BY id LIMIT 10001")
-            .bind(run_id).bind(run_id).fetch_all(&mut **tx).await?;
-        if links.len() > 10000 {
-            return Err(refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cancellation_inventory_exceeds_budget",
-            ));
-        }
         // A child call has a link per run of the child. The latest stands for
         // the call.
-        let mut calls = BTreeMap::new();
-        for link in links {
-            let call = (DB::string(&link, "parent_workflow_run_id")?, DB::optional_number(&link, "sequence")?);
-            calls.insert(call, link);
-        }
-        let mut unsupported_child = false;
-        for link in calls.values() {
-            if DB::string(link, "parent_workflow_run_id")? == DB::string(link, "child_workflow_run_id")?
-                || Self::child_link_policies(tx, link).await?.is_none()
-            {
-                unsupported_child = true;
+        let (mut links, mut after) = (BTreeMap::new(), String::new());
+        loop {
+            let page = Self::query("SELECT * FROM workflow_links WHERE link_type='child_workflow' AND (parent_workflow_run_id=$1 OR child_workflow_run_id=$2) AND id>$3 ORDER BY id LIMIT 2000")
+                .bind(run_id).bind(run_id).bind(&after).fetch_all(&mut **tx).await?;
+            let last = page.len() < LINK_PAGE;
+            for link in page {
+                after = DB::string(&link, "id")?;
+                links.insert((DB::string(&link, "parent_workflow_run_id")?, DB::optional_number(&link, "sequence")?), link);
+            }
+            if last {
                 break;
             }
+        }
+        let mut unsupported_child = false;
+        // The run's own calls, read together: one query each would hold the
+        // transition lock for long in a run with thousands of children.
+        let (mut checked, mut after) = (HashSet::new(), 0);
+        let mut more = links.keys().any(|(parent, _)| parent == run_id);
+        while more && !unsupported_child {
+            let calls = Self::query("SELECT * FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND id>$2 ORDER BY id LIMIT 2000")
+                .bind(run_id).bind(after).fetch_all(&mut **tx).await?;
+            for call in &calls {
+                after = DB::number(call, "id")?;
+                let sequence = DB::number(call, "sequence")?;
+                // A second call at a sequence leaves neither to rely on.
+                unsupported_child |= checked.contains(&sequence);
+                if let Some(link) = links.remove(&(run_id.to_owned(), Some(sequence))) {
+                    checked.insert(sequence);
+                    unsupported_child |= DB::string(&link, "child_workflow_run_id")? == run_id
+                        || Self::child_call_policies(&link, call)?.is_none();
+                }
+            }
+            more = calls.len() == LINK_PAGE;
+        }
+        // What is left is the call that started this run, or a link of the
+        // run without a call.
+        for link in links.values() {
+            if unsupported_child {
+                break;
+            }
+            unsupported_child = DB::string(link, "parent_workflow_run_id")? == DB::string(link, "child_workflow_run_id")?
+                || Self::child_link_policies(tx, link).await?.is_none();
         }
         // Open activities no longer block a request: the workflow delivers it
         // to each activity it awaits (`call_kind: activity`), as PHP's does.
@@ -1584,6 +1771,6 @@ mod tests {
 
     #[test]
     fn mysql_converts_the_boundary_events_statement() {
-        assert_eq!(sqlx::MySql::statement(BOUNDARY_EVENTS_SQL).matches('?').count(), 1);
+        assert_eq!(sqlx::MySql::statement(BOUNDARY_EVENTS_SQL).matches('?').count(), 3);
     }
 }

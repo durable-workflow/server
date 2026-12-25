@@ -583,6 +583,56 @@ async fn cleanup_proving_the_delivered_request_runs_under_it() {
     assert!(!types.contains(&"ActivityCancelled".to_owned()), "{types:?}");
 }
 
+/// A worker that dies during a prepared local activity of a cleanup leaves time
+/// for the next one, also in a short cleanup.
+#[tokio::test]
+async fn another_worker_finishes_the_local_activity_of_a_short_cleanup() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for worker in ["lost-worker", "next-worker"] {
+        register(&app, worker, json!(["cooperative_cancellation", PREPARED])).await;
+    }
+    for (seconds, longest) in [(30, 15), (60, 20)] {
+        let workflow = format!("short-cleanup-{seconds}");
+        let run = start(&app, &workflow).await;
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"), json!({"cleanup_timeout_seconds":seconds})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let request_id = body["cancellation_request"]["request_id"].clone();
+        let task = claim(&app, "lost-worker").await;
+        let (status, delivered) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap()),
+            json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+                "request_id":request_id,"sequence":1,"call_kind":"timer"}), "1.20").await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+        let shape = descriptor(json!({"retry_policy":{"max_attempts":2,"backoff_seconds":[0]}}));
+        let (status, first) = prepare(&app, &task, 2, &format!("first-{seconds}"), shape.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let attempt = first["activity_attempt_id"].clone();
+        let (status, control) = operate(&app, &task, &attempt, "control", json!({"renew_lease":true})).await;
+        assert_eq!((status, &control["renewed"]), (StatusCode::OK, &json!(true)), "{control}");
+        let row = text_rows(&database, "SELECT lease_expires_at, id FROM activity_attempts WHERE status='running'",
+            "SELECT to_char(lease_expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS.US'), id FROM activity_attempts WHERE status='running'",
+            "SELECT CAST(lease_expires_at AS CHAR), id FROM activity_attempts WHERE status='running'").await;
+        let ends = row[0].0.replace('T', " ").trim_end_matches('Z').trim_end_matches("+00:00").to_owned();
+        let left = (chrono::NaiveDateTime::parse_from_str(&ends, "%Y-%m-%d %H:%M:%S%.f").unwrap().and_utc() - chrono::Utc::now()).num_seconds();
+        assert!((longest - 4..=longest).contains(&left), "{seconds}: {left} seconds, {control}");
+
+        lose(&database, &task, &attempt).await;
+        let next = claim(&app, "next-worker").await;
+        let (status, recovered) = recover(&app, &next, 2, shape.clone()).await;
+        assert_eq!((status, &recovered["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{recovered}");
+        let retried = claim(&app, "next-worker").await;
+        let (status, second) = prepare(&app, &retried, 2, &format!("second-{seconds}"), shape).await;
+        assert_eq!((status, &second["attempt_number"]), (StatusCode::OK, &json!(2)), "{second}");
+        let (status, done) = operate(&app, &retried, &second["activity_attempt_id"], "outcome",
+            json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
+        assert_eq!((status, &done["event_type"]), (StatusCode::OK, &json!("ActivityCompleted")), "{done}");
+        let (status, body) = finish_task(&app, &retried, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("cancelled")), "{body}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        assert_eq!(history.as_array().unwrap().last().unwrap()["payload"]["cancellation_cleanup"]["outcome"], "completed", "{history}");
+    }
+}
+
 /// A claim issued with the policy capability admits a local
 /// `wait_cancellation_completed` activity. The run's delivery waits for the
 /// hosting worker's stop receipt, which resumes the run; a worker without

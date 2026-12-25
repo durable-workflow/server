@@ -21,6 +21,7 @@ const SAME: &str = "workflow_task_same_failures";
 /// The reasons that are about a command's own values. A command, a field or an
 /// option that this Server doesn't know isn't among them: a newer Server may.
 const VALUES: &[&str] = &[
+    "history_too_long_for_cancellation_scope",
     "invalid_activity_failure_identity",
     "invalid_activity_retry_policy",
     "invalid_child_retry_policy",

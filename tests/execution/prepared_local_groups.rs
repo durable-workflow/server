@@ -487,7 +487,14 @@ async fn a_shield_runs_its_local_activities_in_a_cancelled_run() {
             let (status, recorded) = outcome(&app, &task, &prepared["activity_attempt_id"], 7).await;
             assert_eq!((status, recorded["event_type"].clone()), (StatusCode::OK, json!("ActivityCompleted")), "{workflow}, {index}: {recorded}");
         }
-        closes_cancelled(&app, &task).await;
+        if opened_before {
+            // It ends in its shield, before it was given the cancellation, so
+            // its own end counts (Server #2233).
+            let ended = completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+            assert_eq!(ended["run_status"], "completed", "{workflow}: {ended}");
+        } else {
+            closes_cancelled(&app, &task).await;
+        }
         let history = run_history(&app, &json!(workflow), &run).await;
         assert!(events(&history, "ActivityCancelled").is_empty(), "{workflow}: {history}");
     }

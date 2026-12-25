@@ -2,11 +2,14 @@ use super::*;
 use cooperative_children::deliver;
 use std::time::Duration;
 
-// Server #2091: a history of more than 10,000 events leaves no room for a
-// cleanup. A cancellation then closes the run at once, whoever asks, and the
-// answer and the run's last event say that no cleanup ran.
+// Server #2091: a run is cancelled with its cleanup however long its history is.
+// Only if it has open cancellation scopes and more than 50,000 events, the
+// cancellation closes it at once, whoever asks, and the answer and the run's
+// last event say that no cleanup ran.
 
-const NO_ROOM: &str = "No cleanup ran: the history has more than 10,000 events.";
+const NO_ROOM: &str = "No cleanup ran: the history has more than 50,000 events and open cancellation scopes.";
+/// More events than a run with an open scope may have.
+pub(super) const TOO_MANY: usize = 50_010;
 
 async fn worker(app: &Router) {
     let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({"worker_id": "cleanup-worker", "task_queue": "test",
@@ -67,9 +70,18 @@ async fn waiting(app: &Router, database: &TestDatabase, workflow: &str, total: u
     let run = start(app, workflow).await;
     let task = poll(app, "workflow").await;
     assert_eq!(task["run_id"], run["run_id"], "{task}");
-    finish(app, &task, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
+    finish(app, &task, json!([timer(app, &task, total == TOO_MANY).await])).await;
     fill(app, database, &run["workflow_id"], &run["run_id"], total).await;
     run
+}
+
+/// The command for a timer of an hour, on request inside a new scope.
+pub(super) async fn timer(app: &Router, task: &Value, scoped: bool) -> Value {
+    let mut timer = json!({"type": "start_timer", "delay_seconds": 3600});
+    if scoped {
+        timer["cancellation_scope_id"] = json!(scope_execution::open_scope(app, task, 1, "root").await);
+    }
+    timer
 }
 
 async fn cancel(app: &Router, workflow: &str, body: Value) -> (StatusCode, Value) {
@@ -92,13 +104,13 @@ async fn closed(app: &Router, workflow: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn a_cancel_cleans_up_below_the_limit_and_closes_at_once_above_it() {
+async fn a_cancel_cleans_up_and_closes_at_once_only_with_too_many_events_and_a_scope() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     worker(&app).await;
 
-    let run = waiting(&app, &database, "room", 9_990).await;
+    let run = waiting(&app, &database, "room", 10_010).await;
     let (status, body) = cancel(&app, "room", json!({"reason": "customer"})).await;
     assert_eq!((status, &body["outcome"]), (StatusCode::ACCEPTED, &json!("cancellation_requested")), "{body}");
     let task = poll(&app, "workflow").await;
@@ -109,7 +121,7 @@ async fn a_cancel_cleans_up_below_the_limit_and_closes_at_once_above_it() {
     let last = events.last().unwrap();
     assert_eq!((&last["event_type"], &last["payload"]["cancellation_cleanup"]["outcome"]), (&json!("WorkflowCancelled"), &json!("completed")), "{last}");
 
-    let run = waiting(&app, &database, "full", 10_010).await;
+    let run = waiting(&app, &database, "full", TOO_MANY).await;
     let (status, body) = cancel(&app, "full", json!({"reason": "customer"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!((&body["outcome"], &body["run_status"], &body["duplicate"], &body["cancellation_request"], &body["message"]),
@@ -117,7 +129,7 @@ async fn a_cancel_cleans_up_below_the_limit_and_closes_at_once_above_it() {
     let closed = described(&app, &run["workflow_id"]).await;
     assert_eq!((&closed["status"], &closed["closed_reason"]), (&json!("cancelled"), &json!("cancelled")), "{closed}");
     let events = history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let kinds = events[10_010..].iter().map(|event| event["event_type"].as_str().unwrap()).collect::<Vec<_>>();
+    let kinds = events[TOO_MANY..].iter().map(|event| event["event_type"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(kinds, ["CooperativeCancellationRequested", "TimerCancelled", "WorkflowCancelled"]);
     let last = &events.last().unwrap()["payload"];
     assert_eq!((&last["message"], &last["cancellation_cleanup"]["outcome"]), (&json!(format!("Workflow cancelled: customer ({NO_ROOM})")), &json!("not_delivered")), "{last}");
@@ -130,7 +142,7 @@ async fn a_cancel_cleans_up_below_the_limit_and_closes_at_once_above_it() {
 }
 
 #[tokio::test]
-async fn a_cleanup_that_crosses_the_limit_closes_when_its_time_is_over() {
+async fn a_cleanup_goes_on_beyond_10000_events() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -148,13 +160,10 @@ async fn a_cleanup_that_crosses_the_limit_closes_when_its_time_is_over() {
     let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()),
         json!({"activity_attempt_id": activity["activity_attempt_id"], "lease_owner": activity["lease_owner"], "result": envelope(Payload::Null)}), "1.20").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // The cleanup can't go on from here.
     let task = poll(&app, "workflow").await;
-    let (status, refused) = complete(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
-    assert_eq!((status, &refused["reason"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("cancellation_inventory_exceeds_budget")), "{refused}");
-    database.execute("UPDATE workflow_runs SET cancellation_deadline_at='2000-01-01 00:00:00'").await;
+    finish(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
     let closed = closed(&app, &run["workflow_id"]).await;
-    assert_eq!((&closed["status"], &closed["closed_reason"]), (&json!("cancelled"), &json!("cleanup_timed_out")), "{closed}");
+    assert_eq!((&closed["status"], &closed["closed_reason"]), (&json!("cancelled"), &json!("cancelled")), "{closed}");
     runtime.close().await;
     database.remove().await;
 }
@@ -174,9 +183,9 @@ async fn a_parent_does_not_wait_for_a_child_without_room_for_a_cleanup() {
             "cancellation_policy": "wait_cancellation_completed"}])).await;
         let child = poll(&app, "workflow").await;
         assert_eq!(child["workflow_type"], "child", "{child}");
-        finish(&app, &child, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
+        finish(&app, &child, json!([timer(&app, &child, long).await])).await;
         if long {
-            fill(&app, &database, &child["workflow_id"], &child["run_id"], 10_010).await;
+            fill(&app, &database, &child["workflow_id"], &child["run_id"], TOO_MANY).await;
         }
         if by_policy {
             let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({})).await;

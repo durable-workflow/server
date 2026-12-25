@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "130"
+  version: "131"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -219,6 +219,7 @@ x-durable-workflow-cancellation-scope-opening:
     path: /worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint
     admission: same_original_cooperative_claim_without_local_activity_capability
     history: replay_canonical_prefix_before_opening
+    open_waits: { commands: [open_signal_wait, open_condition_wait], server_capability: checkpoint_waits, without_capability: [invalid_cancellation_scope_checkpoint_commands, invalid_local_activity_checkpoint_commands] }
     local_activity_reports: { command: record_local_activity, server_capability: cancellation_scopes.checkpoint_local_activities, outcomes: any, without_capability: invalid_cancellation_scope_checkpoint_commands }
     receipt: immutable_latest_scope_checkpoint_on_this_claim
     external_payload_completion:
@@ -340,7 +341,7 @@ x-durable-workflow-cancellation-scope-execution:
     ready: { try_cancel: on_receipt, abandon: on_receipt, wait_cancellation_completed: on_resolution, already_terminal: on_resolution }
     not_ready: { status: 409, delivered: false, reason: cancellation_scope_child_completion_not_established }
     child_requested_by_a_failed_group_of_this_run: { request_outcome: accepted, request: the_groups_request_is_kept }
-    competing_child_root: { status: 409, reason: cancellation_scope_child_request_refused, recorded: false }
+    child_already_being_cancelled: { request_outcome: accepted, request: the_childs_first_request_is_kept }
   competing_roots: { event: CancellationScopeRequestConflicted, reason: cancellation_root_conflict, recorded: once_per_parent_and_incoming_root }
 x-durable-workflow-cooperative-cancellation-contract:
   status: stable
@@ -2502,6 +2503,9 @@ components:
         workflow_cancellation_turn_release:
           type: boolean
           description: A workflow claim released during cooperative cancellation closes its tracked turn before a successor can claim. SDKs that serve cooperative workflow tasks require this capability in discovery and the registration receipt.
+        checkpoint_waits:
+          type: boolean
+          description: A checkpoint before a cancellation scope or a prepared local activity takes open_signal_wait and open_condition_wait. A Server without this refuses the checkpoint.
         activity_cancellation_acknowledgement:
           type: boolean
           description: Original remote callback-stop receipts require an installed runtime primitive and worker protocol 1.20. False for earlier protocols and runtimes without that primitive.

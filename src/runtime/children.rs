@@ -259,16 +259,21 @@ where
         tx: &mut Transaction<'_, DB>,
         link: &DB::Row,
     ) -> Result<Option<(String, String)>> {
+        let calls = Self::query("SELECT * FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence=$2 LIMIT 2")
+            .bind(DB::string(link,"parent_workflow_run_id")?).bind(DB::number(link,"sequence")?)
+            .fetch_all(&mut **tx).await?;
+        match calls.as_slice() {
+            [call] => Self::child_call_policies(link, call),
+            _ => Ok(None),
+        }
+    }
+
+    /// `child_link_policies` for a link and the one call at its sequence.
+    pub(super) fn child_call_policies(link: &DB::Row, call: &DB::Row) -> Result<Option<(String, String)>> {
         if DB::string(link, "link_type")? != "child_workflow" {
             return Ok(None);
         }
         let Some(parent_close) = DB::optional_string(link, "parent_close_policy")? else {
-            return Ok(None);
-        };
-        let calls = Self::query("SELECT * FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence=$2 LIMIT 2")
-            .bind(DB::string(link,"parent_workflow_run_id")?).bind(DB::number(link,"sequence")?)
-            .fetch_all(&mut **tx).await?;
-        let Some(call) = calls.first().filter(|_| calls.len() == 1) else {
             return Ok(None);
         };
         let metadata = DB::document_row(call, "metadata")?;
