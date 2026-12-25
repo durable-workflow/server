@@ -1095,7 +1095,7 @@ async fn a_cancellation_delivered_in_a_scope_starts_the_cleanup() {
     for (workflow, own, end, outcome, closed_as) in [
         ("scope-failed", false, &error, "failed", "cleanup_failed"),
         ("scope-completed", false, &marked, "completed", "cancelled"),
-        ("scope-own", true, &error, "not_delivered", "cancelled"),
+        ("scope-own", true, &error, "", "failed"),
     ] {
         let run = start(&app, workflow).await;
         let path = format!("/api/workflows/{workflow}/runs/{}", run["run_id"].as_str().unwrap());
@@ -1122,13 +1122,20 @@ async fn a_cancellation_delivered_in_a_scope_starts_the_cleanup() {
         let (status, body) = complete(&app, &task, json!([end])).await;
         assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        if own {
+            // The workflow was never given the run's cancellation, so its own end counts (Server #2233).
+            let failed = &events_of(&history, "WorkflowFailed")[0]["payload"];
+            assert_eq!((&failed["message"], &failed["cancellation_too_late"]["reason"]), (&json!("declined"), &json!("Sold out")), "{failed}");
+            assert_eq!(body["run_status"], closed_as, "{body}");
+            continue;
+        }
         let closed = &events_of(&history, "WorkflowCancelled")[0]["payload"];
         let cleanup = &closed["cancellation_cleanup"];
         assert_eq!((&closed["closed_reason"], &cleanup["outcome"]), (&json!(closed_as), &json!(outcome)), "{workflow}: {closed}");
         assert_eq!(cleanup["failure"], if outcome == "failed" { json!({"type": "CardError", "message": "declined"}) } else { Value::Null }, "{closed}");
         let delivered = ids(&app, &run["workflow_id"], &run["run_id"], "CancellationScopeDelivered").await[0].clone();
         assert_eq!((&cleanup["delivery_history_event_id"], &cleanup["delivery_sequence"]),
-            (&if own { Value::Null } else { delivered }, &if own { Value::Null } else { json!(2) }), "{workflow}: {closed}");
+            (&delivered, &json!(2)), "{workflow}: {closed}");
         // The debug view accepts that outcome and shows the same delivery.
         let (status, debug) = request(&app, "GET", &format!("{path}/debug"), Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{debug}");

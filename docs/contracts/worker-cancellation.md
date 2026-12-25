@@ -45,6 +45,20 @@ end the task right behind the activity.
   `cancellation_cleanup.failure`, and `GET /api/workflows/{id}` in
   `cleanup_failure`: `type`, `message`, and the activity that it came from.
 
+**A cancellation that comes too late changes nothing about how the run ends**
+([Server #2233](https://github.com/durable-workflow/server/issues/2233)). What
+counts is whether the workflow has been given the cancellation. If it completes
+or fails before that, the run is `completed` with its result or `failed` with
+its error. This is also so if its last task already carried the request, but the
+workflow had no step left at which it could get it. A parent gets that result
+or error of a child that it cancelled in the same moment.
+
+The history keeps the `CooperativeCancellationRequested` event, and the closing
+event says in `cancellation_too_late` which request came too late: `request_id`,
+`requested_at` and `reason`. `GET /api/workflows/{id}` has the same field with
+`requested_at` and `reason`. A run whose time limit has passed times out, also
+beside a cancellation.
+
 **If you write your own worker, send the marker.** The Server doesn't guess from
 the name of an error whether it's the cancellation, because every language has
 its own. A `fail_workflow` without the marker is recorded as it was reported: as

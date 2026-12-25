@@ -5514,6 +5514,8 @@ where
         // continuation ends its cleanup and starts no run.
         let request_moves = Self::request_movable(&mut tx, &run).await?;
         let continues = request_moves || Self::cancellation_request(&run)?.is_none();
+        let ends = commands.iter().any(|command| matches!(command["type"].as_str(), Some("complete_workflow" | "fail_workflow")));
+        let too_late = if ends { Self::cancellation_too_late(&mut tx, &run).await? } else { None };
         // `validateCancellationScopeMembership` in the bridge's completion: a
         // prepared scope admits no new member, and an undelivered preparation
         // reserves its boundary for every command.
@@ -5609,7 +5611,7 @@ where
                     Self::mark_run_waiting(&mut tx, &run_id).await?;
                 }
             } else {
-                if Self::cancellation_request(&run)?.is_some() {
+                if too_late.is_none() && Self::cancellation_request(&run)?.is_some() {
                     Self::finish_root_cancellation(&mut tx, &run, Some(&task), None, None).await?;
                 } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
                     // A signal arrived after the worker read history: give it
@@ -5629,11 +5631,15 @@ where
                             .await?;
                     }
                     Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at).await?;
+                    let mut completed = json!({"output": wire(&output), "payload_codec": "avro", "task":Self::task_snapshot(&task)?});
+                    if let Some(too_late) = &too_late {
+                        completed[super::claims::TOO_LATE] = too_late.clone();
+                    }
                     Self::append(
                         &mut tx,
                         &run_id,
                         "WorkflowCompleted",
-                        json!({"output": wire(&output), "payload_codec": "avro", "task":Self::task_snapshot(&task)?}),
+                        completed,
                         Some(task_id),
                         None,
                     )
@@ -5654,8 +5660,7 @@ where
             .iter()
             .find(|command| command["type"] == "fail_workflow")
         {
-            Self::apply_workflow_failure(&mut tx, &run, &task, command).await?;
-            Self::cancellation_request(&run)?.is_none()
+            Self::apply_workflow_failure(&mut tx, &run, &task, command, too_late.as_ref()).await?
         } else {
             false
         };
