@@ -624,11 +624,11 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
                     // transient storage refusals. Only bounded driver codes reach the
                     // log, never the token or the error text. Transient storage
                     // failures never count against the failed-auth rate limit.
-                    Err(error) if super::worker_incarnations::transient_reason(&error).is_some() => {
+                    Err(error) if super::storage_faults::transient_reason(&error).is_some() => {
                         if let Some(diagnostic) = error.storage_diagnostic() {
                             eprintln!("{diagnostic}");
                         }
-                        let reason = super::worker_incarnations::transient_reason(&error).expect("checked transient");
+                        let reason = super::storage_faults::transient_reason(&error).expect("checked transient");
                         let mut response = admission_error(request, worker, StatusCode::SERVICE_UNAVAILABLE,
                             json!({"reason":reason,"retryable":true,"retry_after_seconds":CREDENTIAL_RETRY_AFTER_SECONDS,
                                 "message":"Database runtime credential authentication is temporarily unavailable. Retry the request."})).await;
@@ -3084,7 +3084,7 @@ async fn deregister_fenced(
                     response: worker_response(response),
                 });
             }
-            let Some(reason) = super::worker_incarnations::transient_reason(&error) else {
+            let Some(reason) = super::storage_faults::transient_reason(&error) else {
                 return Err(error);
             };
             let mut response = (

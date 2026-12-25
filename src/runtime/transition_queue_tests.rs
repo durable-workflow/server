@@ -76,7 +76,7 @@ store_methods! {
             let error = tokio::time::timeout(deadline + Duration::from_secs(2), waiter)
                 .await.expect("queue wait must be bounded").err().expect("holder is still live");
             assert!(matches!(&error, RuntimeError::TransitionQueueTimeout), "{error:?}");
-            assert_eq!(super::worker_incarnations::transient_reason(&error), Some("backend_unavailable"));
+            assert_eq!(super::storage_faults::transient_reason(&error), Some("backend_unavailable"));
         }
         assert!(started.elapsed() >= deadline);
         assert_eq!(self.test_transitions.load(Ordering::Relaxed), before,

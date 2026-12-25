@@ -403,6 +403,7 @@ where
             }
             Err(error) => {
                 tx.rollback_poll_claim(saved).await?;
+                let error = crate::runtime::claim_faults::blame(tx.handing_out.take(), error);
                 tx.commit().await?;
                 return Err(error);
             }
@@ -554,8 +555,19 @@ where
             if self.peek_empty_poll(body, config, reader.proof, fence, keys, std::future::ready(())).await? {
                 return Ok(poll_result(None, "empty"));
             }
-            if let Some(response) = self.immediate_query_poll(body, config, reader, fence, keys).await? {
-                return Ok(response);
+            let mut tries = 0;
+            loop {
+                match self.immediate_query_poll(body, config, reader, fence, keys).await {
+                    Err(crate::runtime::RuntimeError::TaskFault(fault)) => {
+                        if !self.go_on_without(*fault, &mut tries, tokio::time::Instant::now()).await? {
+                            return Ok(poll_result(None, "empty"));
+                        }
+                    }
+                    answer => match answer? {
+                        Some(response) => return Ok(response),
+                        None => break,
+                    },
+                }
             }
         } else {
             self.mark_current_if_fresh(keys, config).await?;

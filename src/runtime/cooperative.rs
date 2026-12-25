@@ -1,5 +1,6 @@
 //! Root cancellation keeps one durable request, budget and claim-time proof.
 //! Unsupported propagation remains explicit while the wider corpus is pending.
+use super::background_rows::Due;
 use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
@@ -19,7 +20,10 @@ pub(super) use super::claims::{CLAIM_HISTORY_CUT, CLAIM_KEY, CLAIM_STARTED_AT};
 /// Open runs whose cooperative cleanup deadline passed, earliest first. The
 /// planner can seek `dw_workflow_runs_status_deadline` by status and
 /// deadline (server#1256), so runs cancelled long ago are not read.
-pub(super) const COOPERATIVE_DEADLINES_EXPIRED: &str = "SELECT * FROM workflow_runs WHERE status IN ('pending','running','waiting') AND cancellation_request_command_id IS NOT NULL AND cancellation_deadline_at<=$1 ORDER BY cancellation_deadline_at,id LIMIT 50";
+pub(super) const COOPERATIVE_DEADLINES_EXPIRED: &str = "SELECT id FROM workflow_runs WHERE status IN ('pending','running','waiting') AND cancellation_request_command_id IS NOT NULL AND cancellation_deadline_at<=$1 ORDER BY cancellation_deadline_at,id LIMIT $2";
+
+/// How many runs one tick closes.
+const DEADLINES_AT_ONCE: usize = 50;
 
 /// `closed_reason` of a cancelled run whose cleanup wasn't finished in time.
 pub(super) const CLEANUP_TIMED_OUT: &str = "cleanup_timed_out";
@@ -1115,7 +1119,7 @@ where
             (Some(given), Some(note)) => Some(format!("{given} ({note})")),
             _ => given.or(note).map(str::to_owned),
         };
-        let message = super::cancellation::closed_message("cancelled", said.as_deref())?;
+        let message = super::cancellation::closed_message("cancelled", said.as_deref());
         if abandoned_tasks.is_empty() {
             Self::query("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL,last_error=NULL WHERE workflow_run_id=$1 AND status IN ('ready','leased')")
                 .bind(&run_id).execute(&mut **tx).await?;
@@ -1168,30 +1172,40 @@ where
     }
 
     pub(super) async fn expire_cooperative_deadlines(&self) -> Result<()> {
-        if Self::query(COOPERATIVE_DEADLINES_EXPIRED)
+        use super::background_rows::one_by_one;
+        const PASS: &str = "cancellation_deadlines";
+        let due = Self::query(COOPERATIVE_DEADLINES_EXPIRED)
             .bind(DB::bind_time(now()))
-            .fetch_optional(&self.pool)
-            .await?
-            .is_none()
-        {
+            .bind(self.failed_rows.limit(PASS, DEADLINES_AT_ONCE))
+            .fetch_all(&self.pool).await?
+            .iter().map(|run| DB::string(run, "id").map(Due::run)).collect::<Result<Vec<_>>>()?;
+        let due = self.failed_rows.select(PASS, due, DEADLINES_AT_ONCE);
+        if due.is_empty() {
             return Ok(());
         }
-        let mut tx = self.begin().await?;
-        for run in Self::query(COOPERATIVE_DEADLINES_EXPIRED)
-            .bind(DB::bind_time(now()))
-            .fetch_all(&mut *tx)
-            .await?
-        {
-            if DB::optional_instant(&run, "cancellation_deadline_at")?
-                .is_some_and(|deadline| deadline <= now())
-            {
-                Self::finish_root_cancellation(&mut tx, &run, None, None, None).await?;
-                tx.summary_changed(&DB::string(&run, "id")?);
+        if one_by_one(self.finish_expired_cancellations(&due).await)? {
+            for run in &due {
+                self.failed_rows.settle(PASS, run, self.finish_expired_cancellations(std::slice::from_ref(run)).await)?;
             }
         }
-        tx.commit().await?;
         self.wake.notify_waiters();
         Ok(())
+    }
+
+    /// Closes these runs in one transaction, if their cleanup time is over.
+    async fn finish_expired_cancellations(&self, due: &[Due]) -> Result<()> {
+        let mut tx = self.begin().await?;
+        for Due { id: run_id, .. } in due {
+            let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1 AND status IN ('pending','running','waiting') AND cancellation_request_command_id IS NOT NULL")
+                .bind(run_id).fetch_optional(&mut *tx).await?;
+            if let Some(run) = run
+                && DB::optional_instant(&run, "cancellation_deadline_at")?.is_some_and(|deadline| deadline <= now())
+            {
+                Self::finish_root_cancellation(&mut tx, &run, None, None, None).await?;
+                tx.summary_changed(run_id);
+            }
+        }
+        tx.commit().await
     }
 
     /// `CooperativeCancellationPolicy::resumeUndeliveredRequest`: after a

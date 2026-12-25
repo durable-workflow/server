@@ -39,6 +39,8 @@ mod schedules;
 
 #[path = "execution/visibility.rs"]
 mod visibility;
+#[path = "execution/background_rows.rs"]
+mod background_rows;
 #[path = "execution/bounded_lists.rs"]
 mod bounded_lists;
 #[path = "execution/visibility_collation.rs"]
@@ -622,6 +624,8 @@ mod signal_with_start;
 mod update_deadlocks;
 #[path = "execution/same_run_workflow_claims.rs"]
 mod same_run_workflow_claims;
+#[path = "execution/nul_characters.rs"]
+mod nul_characters;
 #[path = "execution/open_run_summaries.rs"]
 mod open_run_summaries;
 
@@ -3081,7 +3085,7 @@ async fn failed_updates_preserve_terminal_identity_and_parent_continuation_after
     );
     for (field, value) in [
         ("message", Value::Null),
-        ("message", json!("\u{0000} \t")),
+        ("message", json!(" \t")),
         ("update_id", json!("foreign")),
         ("message", json!([])),
     ] {
@@ -4302,7 +4306,7 @@ async fn cooperative_root_validation_and_concurrent_requests_preserve_one_origin
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(run_history(&app_b, &workflow, run).await, prefix);
-    let body = json!({"reason":" \t\0original λ\u{a0}","cleanup_timeout_seconds":30});
+    let body = json!({"reason":" \toriginal λ\u{a0}","cleanup_timeout_seconds":30});
     let (left, right) = tokio::join!(
         request(&app_a, "POST", &path, body.clone()),
         request(&app_b, "POST", &path, body)
@@ -4960,7 +4964,7 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
         assert_eq!(run_history(&app_b, &workflow, &run).await, prefix);
         // Published HTTP normalizes the reason before validation. Embedded
         // attemptCancel preserves its reason; the shared fixture declares both.
-        let body = json!({"reason":" \t\0\u{a0}parity cancellation λ\u{200b}\u{1d173}\r\n"});
+        let body = json!({"reason":" \t\u{a0}parity cancellation λ\u{200b}\u{1d173}\r\n"});
         let (left, right) = tokio::join!(
             request(&app_a, "POST", &path, body.clone()),
             request(&app_b, "POST", &path, body.clone())
@@ -5117,101 +5121,6 @@ async fn immediate_cancellation_and_termination_close_original_work_once_and_sur
         );
         runtime_b.close().await;
         runtime_c.close().await;
-        database.remove().await;
-    }
-}
-
-#[tokio::test]
-async fn nul_cancellation_preserves_reason_and_complete_durable_diagnostic() {
-    for (reason, normalized) in [
-        ("parity\0cancellation λ", "parity\0cancellation λ"),
-        ("\0parity cancellation λ", "parity cancellation λ"),
-    ] {
-        let database = TestDatabase::new().await;
-        let runtime = database.open().await.unwrap();
-        let app = router(runtime.clone());
-        register(&app, "nul-worker", json!(["echo"]), json!([])).await;
-        let started = start(&app, "nul-cancellation").await;
-        let workflow = json!("nul-cancellation");
-        let run = started["run_id"].clone();
-        let path = format!(
-            "/api/workflows/nul-cancellation/runs/{}/cancel",
-            run.as_str().unwrap()
-        );
-        let receipt = request(&app, "POST", &path, json!({"reason":reason})).await;
-        assert_eq!(receipt.0, StatusCode::OK, "{}", receipt.1);
-        assert_eq!(receipt.1["outcome"], "cancelled");
-        let history = run_history(&app, &workflow, &run).await;
-        let events = history.as_array().unwrap();
-        assert_eq!(events.len(), 4);
-        assert_eq!(events[2]["event_type"], "CancelRequested");
-        assert_eq!(events[3]["event_type"], "WorkflowCancelled");
-        for event in &events[2..] {
-            assert_eq!(event["payload"]["reason"], normalized);
-            assert_eq!(
-                event["payload"]["workflow_command_id"],
-                events[2]["payload"]["workflow_command_id"]
-            );
-        }
-        let diagnostic = format!("Workflow cancelled: {normalized}");
-        let expected = if normalized.contains('\0') {
-            serde_json::to_string(&diagnostic).unwrap()
-        } else {
-            diagnostic.clone()
-        };
-        let terminal = &events[3]["payload"];
-        assert_eq!(terminal["message"], expected);
-        assert!(!expected.contains('\0'));
-        if normalized.contains('\0') {
-            assert_eq!(
-                serde_json::from_str::<String>(&expected).unwrap(),
-                diagnostic
-            );
-        }
-        let failure = terminal["failure_id"].as_str().unwrap();
-        assert_eq!(
-            database.cancellation_failure_message(failure).await,
-            expected
-        );
-        assert_eq!(
-            database
-                .cancellation_failure_count(run.as_str().unwrap(), failure)
-                .await,
-            1
-        );
-        runtime.close().await;
-        let recovered = database.open().await.unwrap();
-        let fresh = router(recovered.clone());
-        let duplicate = request(&fresh, "POST", &path, json!({"reason":"replacement"})).await;
-        assert_eq!(duplicate.0, StatusCode::CONFLICT);
-        assert_eq!(run_history(&fresh, &workflow, &run).await, history);
-        let described = request(
-            &fresh,
-            "GET",
-            "/api/workflows/nul-cancellation",
-            Value::Null,
-        )
-        .await;
-        assert_eq!(described.1["status"], "cancelled");
-        assert_eq!(
-            ValueCodec::new()
-                .unwrap()
-                .decode(described.1["input_envelope"]["blob"].as_str().unwrap())
-                .unwrap(),
-            Payload::Array(vec![Payload::Long(9007199254740993)])
-        );
-        assert!(poll(&fresh, "nul-worker", "workflow").await.is_null());
-        assert_eq!(
-            database.cancellation_failure_message(failure).await,
-            expected
-        );
-        assert_eq!(
-            database
-                .cancellation_failure_count(run.as_str().unwrap(), failure)
-                .await,
-            1
-        );
-        recovered.close().await;
         database.remove().await;
     }
 }
