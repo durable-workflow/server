@@ -1175,3 +1175,50 @@ async fn a_repeated_scope_request_leaves_the_workflow_its_next_turn() {
     let (status, body) = complete(&app, &third, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
 }
+
+/// A scope's cancellation that has reached all its members holds the run no
+/// longer: a run that then waits for nothing is repaired like any other,
+/// before the cleanup deadline and after it.
+#[tokio::test]
+async fn a_delivered_scope_does_not_keep_an_idle_run_from_its_repair() {
+    const PASS: &str = "/api/system/repair/pass";
+    let mut seen = Vec::new();
+    for late in [false, true] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        runtime.set_maintenance_repair(false);
+        let app = router(runtime.clone());
+        register_scope_workers(&app).await;
+        let run = start(&app, "scope-is-over").await;
+        let first = claim(&app, "scope-worker", "test").await;
+        let scope = open_scope(&app, &first, 1, "root").await;
+        let (status, body) = complete(&app, &first, json!([timer(&scope), cancel(&scope)])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let second = claim(&app, "scope-worker", "test").await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let at = boundary(&scope, &requested(&history)["request_id"], 2, "timer");
+        for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
+            let (status, body) = task_call(&app, &second, route, at.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        // This leaves nothing that could wake the run.
+        let (status, body) = complete(&app, &second, json!([{"type": "record_side_effect", "result": envelope(Payload::Long(1))}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if late {
+            database.execute("UPDATE workflow_runs SET cancellation_scope_recovery_until='2020-01-02 03:04:05.000000' WHERE cancellation_scope_recovery_until IS NOT NULL").await;
+        }
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            let (status, report) = request(&app, "POST", PASS, json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{report}");
+            passes.push(report["repaired_missing_tasks"].as_i64().unwrap());
+        }
+        let path = format!("/api/workflows/scope-is-over/runs/{}/observation", run["run_id"].as_str().unwrap());
+        let (_, state) = request(&app, "GET", &path, Value::Null).await;
+        let turn = claim(&app, "scope-worker", "test").await.is_object();
+        seen.push((late, passes, state["liveness_state"].clone(), state["liveness_reason"].clone(), turn));
+        runtime.close().await;
+        database.remove().await;
+    }
+    assert!(seen.iter().all(|(.., turn)| *turn), "{seen:#?}");
+}
