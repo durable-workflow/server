@@ -1451,6 +1451,19 @@ fn completed<'a>(events: &'a [Event], candidates: &[(String, Reference)], before
     None
 }
 
+/// Whether every requested scope has its cancellation, by its own delivery or
+/// by that of a scope around it.
+fn all_delivered(events: &[Event]) -> bool {
+    let delivered: BTreeSet<&str> = events.iter().filter(|event| event.kind == "CancellationScopeDelivered")
+        .filter_map(|event| event.payload["scope_id"].as_str()).collect();
+    let covered: BTreeSet<&str> = events.iter()
+        .filter(|event| event.kind == "CancellationScopeDeliveryPrepared" && event.payload["scope_id"].as_str().is_some_and(|scope| delivered.contains(scope)))
+        .flat_map(|event| event.payload["descendant_members"].as_array().into_iter().flatten())
+        .filter_map(|member| member["scope_id"].as_str()).collect();
+    events.iter().filter(|event| event.kind == "CancellationScopeRequested")
+        .all(|event| event.payload["scope_id"].as_str().is_some_and(|scope| delivered.contains(scope) || covered.contains(scope)))
+}
+
 fn pending(events: &[Event], scopes: &[Scope], run: &RunFacts, current: &Reference, before: Option<i64>) -> Result<bool> {
     let candidates = earlier(events, scopes, run, current)?;
     Ok(!candidates.is_empty() && completed(events, &candidates, before).is_none())
@@ -2172,10 +2185,21 @@ store_methods! {
                 response["delivered"] = json!(true);
                 response["history_event_id"] = json!(delivery.id);
                 response["reason"] = Value::Null;
+                Self::settle_scope_recovery(tx, run_id).await?;
                 Ok(response)
             }
             Err(error) => Self::scope_partial(response, error),
         }
+    }
+
+    /// A run waits for a cancelled scope only until its cancellation has been
+    /// delivered. With none left to deliver, the run has no such deadline.
+    async fn settle_scope_recovery(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        if all_delivered(&Self::scope_events(tx, run_id).await?) {
+            Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=NULL WHERE id=$1").bind(run_id).execute(&mut **tx).await?;
+            tx.summary_changed(run_id);
+        }
+        Ok(())
     }
 
     fn scope_extend(response: &mut Value, field: &str, receipts: Vec<Value>) {
@@ -2718,6 +2742,13 @@ store_methods! {
                 Event { id: event_id, sequence: 0, kind: kind.to_owned(), payload: Arc::new(payload), command_id: None }
             }
         };
+        if member["kind"] == "signal" {
+            // A signal that arrived before the wait doesn't end it. The wait is
+            // over all the same, and the next one takes the signal.
+            let at = now();
+            Self::query("UPDATE workflow_run_waits SET status='cancelled',source_status='scope_cancelled',summary='Signal wait was cancelled by its cancellation scope.',resolved_at=$1,updated_at=$2 WHERE workflow_run_id=$3 AND wait_id=$4 AND kind='signal' AND status='open'")
+                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(run_id).bind(wait_id).execute(&mut **tx).await?;
+        }
         let mut timer_cancellation = Value::Null;
         if let Some((timer_id, row, task, terminal)) = timer {
             let terminal = match terminal {

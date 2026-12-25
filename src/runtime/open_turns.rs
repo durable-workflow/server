@@ -94,7 +94,7 @@ store_methods! {
         {
             return Ok(None);
         }
-        let task_id = Self::create_task_dispatched(tx, &run_id, &DB::string(run, "queue")?, "workflow", json!({}), false).await?;
+        let task_id = Self::create_task_dispatched(tx, &run_id, &DB::string(run, "queue")?, "workflow", json!({super::claims::IDLE_REPAIR: true}), false).await?;
         Self::query("UPDATE workflow_tasks SET repair_count=1 WHERE id=$1").bind(&task_id).execute(&mut **tx).await?;
         tx.summary_changed(&run_id);
         Ok(Some(task_id))

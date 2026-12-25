@@ -8,3 +8,5 @@ pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequen
 /// When the claim began. The workflow goes on with this time after a
 /// condition that this claim found true.
 pub(super) const CLAIM_STARTED_AT: &str = "started_at";
+/// Marks the workflow task that a repair created for a waiting run without one.
+pub(super) const IDLE_REPAIR: &str = "idle_repair";

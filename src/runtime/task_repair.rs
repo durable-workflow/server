@@ -429,8 +429,12 @@ where
         {
             return Ok(task_id);
         }
-        let payload = Self::missing_workflow_task_payload(tx, &run_id, &wait_kind, resume_kind.as_deref(), resume_id.as_deref(), open_wait_id.as_deref()).await?;
+        let mut payload = Self::missing_workflow_task_payload(tx, &run_id, &wait_kind, resume_kind.as_deref(), resume_id.as_deref(), open_wait_id.as_deref()).await?;
         let update = (payload["resume_source_kind"] == "workflow_update").then(|| payload["workflow_update_id"].as_str().map(str::to_owned)).flatten();
+        // A task that names what it is for takes the place of a lost one.
+        if payload.as_object().is_some_and(serde_json::Map::is_empty) {
+            payload[super::claims::IDLE_REPAIR] = json!(true);
+        }
         let task_id = Self::create_task_dispatched(tx, &run_id, &run_queue, "workflow", payload, false).await?;
         Self::query("UPDATE workflow_tasks SET repair_count=1 WHERE id=$1").bind(&task_id).execute(&mut **tx).await?;
         if wait_kind == "update"
