@@ -77,8 +77,7 @@ const RECEIPT_RETENTION_SECONDS: i64 = 600;
 
 /// Whether a worker may start its reserved activity.
 enum Admission<R> {
-    /// With the run if this is part of its cleanup.
-    Open(R, Option<std::sync::Arc<R>>),
+    Open { activity: R, run: std::sync::Arc<R>, closed: bool },
     /// Not any more, and the reservation goes back to the queue.
     Refused(&'static str),
 }
@@ -185,8 +184,7 @@ store_methods! {
         if !delivery.admitted && Self::cancellation_may_end(tx, &run, &activity).await? {
             return Ok(Admission::Refused("activity_delivery_cancelled"));
         }
-        let cleanup = !closed && Self::cancellation_request(&run)?.is_some();
-        Ok(Admission::Open(activity, cleanup.then_some(run)))
+        Ok(Admission::Open { activity, run, closed })
     }
 
     pub(crate) async fn admit_activity_delivery(&self, task_id: &str, body: Value) -> Result<Value> {
@@ -194,8 +192,8 @@ store_methods! {
         let mut tx = self.begin().await?;
         let (task, mut payload, mut delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
         let at = store::now();
-        let (activity, cleanup) = match Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await? {
-            Admission::Open(activity, cleanup) => (activity, cleanup),
+        let (activity, run, closed) = match Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await? {
+            Admission::Open { activity, run, closed } => (activity, run, closed),
             // The worker won't start it, so it keeps nothing.
             Admission::Refused(reason) => {
                 if !delivery.admitted {
@@ -215,13 +213,11 @@ store_methods! {
         } else {
             let attempt = DB::number(&task, "attempt_count")?.checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
-            let expires = match cleanup {
-                Some(run) => Self::lease_expiry(&run, self.activity_task_lease_seconds)?,
-                None => at + chrono::Duration::seconds(self.activity_task_lease_seconds),
-            };
+            let leased_at = DB::instant(&task, "leased_at")?;
+            let expires = self.activity_lease(&run, closed, leased_at)?;
             let start = Start {
                 attempt_id: request.attempt_id, attempt, worker_id: request.owner,
-                leased_at: DB::instant(&task, "leased_at")?, expires, started_at: at,
+                leased_at, expires, started_at: at,
             };
             let deadlines = Self::start_activity_attempt(&mut tx, &task, &activity, start).await?;
             delivery.admitted = true;

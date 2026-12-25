@@ -4050,10 +4050,8 @@ where
             let attempt = DB::number(&task, "attempt_count")?
                 .checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
-            let expires = if kind == "activity" && cancellation.is_none() {
-                now() + chrono::Duration::seconds(self.activity_task_lease_seconds)
-            } else if kind == "activity" {
-                Self::lease_expiry(&run, self.activity_task_lease_seconds)?
+            let expires = if kind == "activity" {
+                self.activity_lease(&run, cancellation.is_none(), now())?
             } else {
                 self.cancellation_lease_expiry(&run)?
             };

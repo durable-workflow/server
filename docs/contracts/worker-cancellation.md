@@ -76,11 +76,17 @@ starts.
 
 ## Activities
 
-Cancellation changes nothing about where and how an activity runs. Only the
-lease is shorter. In a cancelled run it is at most 60 seconds, and never longer
-than the rest of the cleanup time. A claim, an admission, a heartbeat and a
-renewal all give the same one, and none of them shortens a lease that the
-worker has already. A worker renews it while the activity runs, with
+Cancellation changes nothing about where and how an activity runs, and nothing
+about the lease of an activity that a worker already has. That holds for one that
+is being cancelled, too, so that no step runs twice. The price: if its worker is
+lost, the Server learns it only when the ordinary lease ends (300 seconds unless
+`DW_ACTIVITY_TASK_TIMEOUT` says otherwise), as without a cancellation.
+
+An activity that a worker takes after the request, such as a step of the cleanup,
+has a shorter lease, so that another worker can still finish the cleanup if this
+one is lost: at most 60 seconds, and never longer than the rest of the cleanup
+time. A claim, an admission, a heartbeat and a renewal all give the same one. A
+worker renews it while the activity runs, with
 `POST /api/worker/activity-tasks/{task_id}/renew-lease` or a heartbeat. If it
 doesn't, the Server gives the activity to another worker when the lease ends. So
 a step of a cleanup that takes longer than a minute needs a worker that renews.

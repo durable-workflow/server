@@ -57,6 +57,14 @@ async fn runs_to_its_end(app: &Router, task: &Value, token: &Value, avro_json: b
     assert_eq!(done["recorded"], true, "{name}: {done}");
 }
 
+/// The activity's lease has only this long left.
+async fn expires_in(database: &TestDatabase, task: &Value, seconds: i64) {
+    let end = (chrono::Utc::now() + chrono::Duration::seconds(seconds)).format("%Y-%m-%d %H:%M:%S%.6f");
+    for (table, field) in [("workflow_tasks", "task_id"), ("activity_attempts", "activity_attempt_id")] {
+        database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET lease_expires_at='{end}' WHERE id='{}'", task[field].as_str().unwrap()))).await;
+    }
+}
+
 async fn task_status(database: &TestDatabase, task: &Value) -> String {
     let id = task["task_id"].as_str().unwrap();
     let rows = text_rows(database, "SELECT id,status FROM workflow_tasks WHERE task_type='activity'",
@@ -100,7 +108,7 @@ async fn an_activity_that_the_cancellation_leaves_open_starts_although_it_was_re
             let request_id = cancel(&app, &database, &name).await;
             let admitted = does(&app, &reserved, &token, "admit", json!({})).await;
             assert_eq!(admitted["outcome"], "admitted", "{name}: {admitted}");
-            assert!((15..=60).contains(&seconds_left(&admitted)), "{name}: {admitted}");
+            assert!(seconds_left(&admitted) > 200, "{name}: the lease of any activity: {admitted}");
             assert_eq!(does(&app, &reserved, &token, "admit", json!({})).await["lease_expires_at"], admitted["lease_expires_at"], "{name}: a repeat");
             // The workflow says that it waits in the shield.
             if case != "abandon" {
@@ -250,7 +258,7 @@ async fn a_reservation_refused_for_its_deadline_is_free_too() {
 // renewal. It is long enough for a database that hangs, and short enough that
 // another worker can still finish the step after this one is lost.
 #[tokio::test]
-async fn every_answer_in_a_cleanup_gives_the_same_lease() {
+async fn a_cancellation_shortens_only_the_leases_that_begin_after_it() {
     let database = TestDatabase::new().await;
     let runtime = strict(database.open().await.unwrap());
     let app = router(runtime.clone());
@@ -258,8 +266,14 @@ async fn every_answer_in_a_cleanup_gives_the_same_lease() {
     let first = registers(&app, "first", false).await;
     let second = registers(&app, "second", false).await;
 
-    // Started before the cancellation, in a shield: no answer takes back time
-    // that an earlier one gave.
+    // Started before the cancellation, in a shield or not: the cancellation
+    // changes nothing about its lease, also when it was about to end.
+    let run = start(&app, "ending").await["run_id"].clone();
+    completes(&app, &claim(&app, &run).await, json!([clean()])).await;
+    let ending = takes(&app, "first", &first).await;
+    does(&app, &ending, &first, "admit", json!({})).await;
+    cancel(&app, &database, "ending").await;
+    waits(&app, &claim(&app, &run).await).await;
     let run = start(&app, "running").await["run_id"].clone();
     let task = claim(&app, &run).await;
     let mut step = clean();
@@ -269,9 +283,12 @@ async fn every_answer_in_a_cleanup_gives_the_same_lease() {
     let admitted = does(&app, &running, &first, "admit", json!({})).await;
     assert!(seconds_left(&admitted) > 200, "{admitted}");
     let request_id = cancel(&app, &database, "running").await;
-    for route in ["heartbeat", "renew-lease"] {
-        let answer = does(&app, &running, &first, route, json!({})).await;
-        assert!(seconds_left(&answer) > 200, "{route}: {answer}");
+    for task in [&ending, &running] {
+        for route in ["heartbeat", "renew-lease"] {
+            expires_in(&database, task, 20).await;
+            let answer = does(&app, task, &first, route, json!({})).await;
+            assert!(seconds_left(&answer) > 200, "{route}: {answer}");
+        }
     }
     waits(&app, &claim(&app, &run).await).await;
     does(&app, &running, &first, "complete", json!({"result":envelope(Payload::Null)})).await;
