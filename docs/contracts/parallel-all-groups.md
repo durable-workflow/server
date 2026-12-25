@@ -82,6 +82,20 @@ delivery is refused with `cancellation_delivery_not_eligible` if the group was
 decided before the cancellation was requested. Steps outside the group stay open
 until the run closes.
 
+When a group is decided (Server #2252):
+
+| Group | It still takes the cancellation |
+| --- | --- |
+| `settle` | while a member is open, whatever became of the others |
+| `propagate`, `cancel_remaining` or no policy | while a member is open and none has failed |
+| selection | while a member is open and none has completed |
+
+A failed, timed-out, cancelled or terminated member counts as failed. A member of a
+selection that is itself a group counts by its own row. History doesn't say
+whether a selection whose member has failed is a race, which is decided, or waits
+for the first success. The worker decides that by naming the group. If its claim is
+older than the failure, the delivery is refused, and its next claim shows it.
+
 Cancellation before the group is scheduled (Server #2050). A run can be
 cancelled before it schedules a group. The delivery then names the whole group
 in `sequence_span`, but history has no members. The next command's sequence

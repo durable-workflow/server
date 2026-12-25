@@ -329,6 +329,25 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-settle",
+            summary: "a run is cancelled around a settle group of an activity that may fail and a condition that stays false, and the cleanup runs",
+            workflow_type: "explore.settle",
+            activity_types: &["act", "cleanup"],
+            declarations: vec![("none".into(), json!({}))],
+            events: vec![Event::Start, Event::Cancel],
+            script: cancelled_settle,
+            activity: |kind| match kind {
+                "act" => ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false },
+                _ => ActivityRules::default(),
+            },
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "start,register[none],poll-workflow,turn-step,poll-activity",
+            states: (50, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "cancel-before-scope",
             summary: "a run is cancelled around a turn that checkpoints a side effect, opens a scope and waits in it",
             workflow_type: "explore.prefix",
@@ -784,6 +803,33 @@ fn scope_policy(turn: &Turn) -> Step {
         return Step::Complete(vec![json!({"type": "start_timer", "delay_seconds": 900, "cancellation_scope_id": scope})]);
     }
     Step::Complete(vec![])
+}
+
+/// A `settle` group of an activity and a condition that never comes true. The
+/// workflow waits for both, whatever becomes of the activity, so a cancellation
+/// always reaches it there (Server #2252). One cleanup activity follows it.
+fn cancelled_settle(turn: &Turn) -> Step {
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    if let Some(request) = turn.task["cancellation_request"]["request_id"].as_str().filter(|_| turn.calls.is_empty()) {
+        return Step::Call("deliver-cancellation", json!({"request_id": request, "sequence": 1, "call_kind": "parallel", "sequence_span": 2}));
+    }
+    if turn.has("ActivityScheduled") {
+        return Step::Complete(vec![]);
+    }
+    let members = [
+        schedule("act", json!({"retry_policy": {"max_attempts": 1}, "start_to_close_timeout": 300})),
+        json!({"type": "open_condition_wait", "condition_key": "never",
+            "condition_definition_fingerprint": format!("sha256:{}", "a".repeat(64))}),
+    ];
+    Step::Complete(members.into_iter().enumerate().map(|(index, mut command)| {
+        let frame = json!({"parallel_group_id": "parallel-calls:1:2", "parallel_group_kind": "mixed", "parallel_group_base_sequence": 1,
+            "parallel_group_size": 2, "parallel_group_index": index, "parallel_group_policy": "settle"});
+        command.as_object_mut().unwrap().extend(frame.as_object().unwrap().clone());
+        command["parallel_group_path"] = json!([frame]);
+        command
+    }).collect())
 }
 
 /// An activity and a long timer; completes when both have resolved.

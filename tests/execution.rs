@@ -236,6 +236,8 @@ mod scoped_task_history;
 mod scope_cleanup;
 #[path = "execution/scope_local_members.rs"]
 mod scope_local_members;
+#[path = "execution/group_cancellation.rs"]
+mod group_cancellation;
 #[path = "execution/scope_groups.rs"]
 mod scope_groups;
 #[path = "execution/scope_waits.rs"]

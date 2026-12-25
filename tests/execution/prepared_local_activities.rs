@@ -377,6 +377,7 @@ async fn a_new_claim_recovers_the_attempt_its_lost_claim_left_running() {
     assert_eq!((retry["payload"]["retry_reason"].clone(), recovery["original_lease_owner"].clone(), recovery["original_workflow_task_attempt"].clone(),
         recovery["lease_owner"].clone(), recovery["workflow_task_attempt"].clone(), retry["payload"]["activity_attempt"]["status"].clone()),
         (json!("cold_replay"), json!("lost-worker"), json!(1), json!("next-worker"), json!(2), json!("expired")), "{retry}");
+    assert_eq!(retry["payload"]["exception_type"], "interrupted", "{retry}");
 
     let (status, late) = operate(&app, &task, &attempt, "outcome", json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{late}");
@@ -409,6 +410,7 @@ async fn recovery_of_the_last_attempt_fails_the_activity_under_the_new_claim() {
     let event = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityFailed").unwrap_or_else(|| panic!("{history}"));
     assert_eq!((event["payload"]["message"].clone(), event["payload"]["local_activity"].clone()),
         (json!("Local activity attempt was interrupted before a terminal event."), json!(true)), "{event}");
+    assert_eq!((&event["payload"]["exception_type"], &event["payload"]["exception"]["type"]), (&json!("interrupted"), &json!("interrupted")), "{event}");
     let (status, finished) = finish_task(&app, &next, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
     assert_eq!(status, StatusCode::OK, "{finished}");
 }

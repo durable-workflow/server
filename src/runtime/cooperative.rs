@@ -667,7 +667,8 @@ where
         // validateCallBoundary`), whatever stands at the boundary.
         let events = Self::boundary_events(&mut tx, &run_id).await?;
         let boundary = super::cancellation_scopes::Boundary::new(sequence, call_kind, span, operation_sequence, operation_span);
-        if let Some(reason) = super::cancellation_scopes::call_boundary(&events, next, request_sequence, &boundary) {
+        let known = super::claims::known_history(&DB::document_row(&task, "payload")?);
+        if let Some(reason) = super::cancellation_scopes::call_boundary(&events, next, request_sequence, known, &boundary) {
             return Err(refusal(refuse(StatusCode::CONFLICT, reason)));
         }
         let mut held = Held::default();
