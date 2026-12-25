@@ -158,6 +158,12 @@ fn note() -> Value {
     json!([{"type":"record_side_effect","result":envelope(Payload::Long(1))}])
 }
 
+/// The next task records nothing.
+async fn nothing(app: &Router) {
+    let task = poll(app, "worker", "workflow").await;
+    still_waiting(app, &task).await;
+}
+
 /// The tasks that the repair pass creates for runs without one.
 async fn pass(app: &Router) -> Value {
     request(app, "POST", "/api/system/repair/pass", json!({})).await.1["repaired_missing_tasks"].clone()
@@ -178,11 +184,16 @@ async fn assert_waits_for_unknown(app: &Router, run: &Value) {
 #[tokio::test]
 async fn a_task_that_leaves_nothing_open_is_followed_at_once_while_tasks_record_something() {
     let (database, runtime, app) = setup(None).await;
+    // The workflow has a handler for the signal.
+    let (status, body) = request(&app, "POST", "/api/worker/register", json!({"worker_id":"worker","task_queue":"test","runtime":"php",
+        "supported_workflow_types":["echo"],"supported_activity_types":["act"],
+        "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let run = start(&app, "goes-on").await;
     for _ in 0..3 {
         turn(&app, note()).await;
     }
-    turn(&app, json!([])).await;
+    nothing(&app).await;
     assert!(poll(&app, "worker", "workflow").await.is_null());
     assert_waits_for_unknown(&app, &run).await;
 
@@ -204,13 +215,12 @@ async fn an_open_wait_costs_no_further_task() {
     for wait in ["signal", "condition", "timer", "activity", "child"] {
         let (database, runtime, app) = setup(None).await;
         start(&app, "waits").await;
-        turn(&app, json!([command(wait)])).await;
-        for _ in 0..2 {
-            assert!(request(&app, "POST", "/api/workflows/waits/signal/other", json!({"input": empty()})).await.0.is_success());
-            turn(&app, note()).await;
-        }
+        turn(&app, json!([command("activity"), command(wait)])).await;
+        finish_step(&app, "activity").await;
+        turn(&app, note()).await;
+        assert!(poll(&app, "worker", "workflow").await.is_null(), "{wait}");
         let tasks = task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.task_type='workflow' AND r.workflow_type='echo'").await;
-        assert_eq!(tasks, 3, "{wait}");
+        assert_eq!(tasks, 2, "{wait}");
         runtime.close().await;
         database.remove().await;
     }
@@ -221,10 +231,10 @@ async fn an_open_wait_costs_no_further_task() {
 async fn a_run_that_waits_for_nothing_is_repaired_once() {
     let (database, runtime, app) = setup(None).await;
     let run = start(&app, "nothing").await;
-    turn(&app, json!([])).await;
+    nothing(&app).await;
     assert_eq!(observe(&app, &run).await["liveness_state"], "repair_needed");
     assert_eq!(pass(&app).await, 1);
-    turn(&app, json!([])).await;
+    nothing(&app).await;
     assert_waits_for_unknown(&app, &run).await;
     let (status, repaired) = request(&app, "POST", "/api/workflows/nothing/repair", json!({})).await;
     assert_eq!((status, &repaired["outcome"]), (StatusCode::OK, &json!("repair_dispatched")), "{repaired}");
@@ -239,9 +249,9 @@ async fn a_task_that_was_offered_again_is_not_the_repair_of_an_idle_run() {
     let (database, runtime, app) = setup(None).await;
     let run = start(&app, "offered-again").await;
     database.execute("UPDATE workflow_tasks SET repair_count=1 WHERE status='ready' AND task_type='workflow'").await;
-    turn(&app, json!([])).await;
+    nothing(&app).await;
     assert_eq!(pass(&app).await, 1, "{}", observe(&app, &run).await);
-    turn(&app, json!([])).await;
+    nothing(&app).await;
     assert_waits_for_unknown(&app, &run).await;
     runtime.close().await;
     database.remove().await;

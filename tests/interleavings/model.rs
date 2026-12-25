@@ -1416,9 +1416,10 @@ impl World {
             }
             return Err(fail("arrivals", format!("a task was handed out without applying {}", short(event, 300))));
         }
-        // What one hand-out applied is the end of the history.
-        let last: Vec<&Value> = history.iter().rev().take_while(|event| !matches!(event["event_type"].as_str(),
-            Some("SignalReceived" | "UpdateAccepted"))).filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).collect();
+        // What this hand-out applied is the end of the history, after what a
+        // worker has seen: a message that nothing took then can be taken now.
+        let last: Vec<&Value> = history.iter().rev().take_while(|event| event["sequence"].as_i64().unwrap_or(0) > self.seen_through
+            && !matches!(event["event_type"].as_str(), Some("SignalReceived" | "UpdateAccepted"))).filter(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied"))).collect();
         let places: Vec<_> = last.iter().rev().map(|event| arrived.iter().position(|id| *id == message(event))).collect();
         if !places.is_sorted() {
             return Err(fail("arrivals", format!("messages were applied in another order than they arrived: {}", short(&json!(last), 900))));
