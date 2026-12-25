@@ -49,9 +49,10 @@ async fn a_blocked_run_says_why_since_when_and_when_the_next_try_is() {
         assert!(shown["message"].as_str().unwrap().contains("condition_wait_key_mismatch"), "{shown}");
         assert_eq!(shown["failure_type"], "NonDeterministicReplayError", "{shown}");
         assert!(shown["next_step"].as_str().unwrap().contains("Run a worker"), "{shown}");
-        // A second after the first try, then two, four and eight.
+        // A second after the first try, then two, four and eight, and up to a
+        // quarter more.
         let pause = time(&shown["next_try_at"]) - Utc::now();
-        assert!(pause <= Duration::seconds(1 << (tries - 1)), "try {tries}: {pause}");
+        assert!(pause <= Duration::milliseconds(1_250 << (tries - 1)), "try {tries}: {pause}");
         if tries == 1 {
             since = shown["blocked_since"].clone();
         }
