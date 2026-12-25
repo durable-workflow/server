@@ -241,7 +241,9 @@ pub(super) fn validate(
         // Server #571: registering one attribute does not start refusing the
         // others running workflows already upsert. An unregistered key is
         // inferred, as it is in a namespace with no registered attributes.
-        if !value.is_null() && !is_scalar(value) {
+        if value.is_object() {
+            messages.push(format!("Search attribute [{key}] can't hold a map. Use a text, a number, a boolean or a list of texts."));
+        } else if !value.is_null() && !is_scalar(value) {
             messages.push(format!(
                 "Search attribute [{key}] must be a scalar value or null unless it is registered as keyword_list."
             ));
@@ -896,7 +898,7 @@ mod tests {
                 "Search attribute [D] is registered as datetime and must be an RFC3339 datetime string.",
                 "Search attribute [E] is registered as keyword_list and must contain only strings.",
                 "Search attribute [F] value exceeds the maximum of 255 bytes.",
-                "Search attribute [G] must be a scalar value or null unless it is registered as keyword_list.",
+                "Search attribute [G] can't hold a map. Use a text, a number, a boolean or a list of texts.",
             ]
         );
     }

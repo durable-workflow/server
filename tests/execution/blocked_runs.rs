@@ -12,7 +12,7 @@ async fn setup() -> (TestDatabase, Runtime, Router) {
     (database, runtime, app)
 }
 
-async fn attention(app: &Router, workflow: &str) -> Value {
+pub(super) async fn attention(app: &Router, workflow: &str) -> Value {
     let (status, described) = request(app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{described}");
     described["task_attention"].clone()
@@ -23,7 +23,7 @@ fn time(value: &Value) -> DateTime<Utc> {
 }
 
 /// Ends the pause of every blocked run.
-async fn end_pauses(database: &TestDatabase) {
+pub(super) async fn end_pauses(database: &TestDatabase) {
     database.execute("UPDATE workflow_tasks SET available_at='2020-01-01 00:00:00' WHERE status='ready' AND blocked_since IS NOT NULL").await;
 }
 

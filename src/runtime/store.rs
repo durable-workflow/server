@@ -4710,7 +4710,7 @@ where
         // A waiting acknowledgement ends the task. After any other failure the
         // same task is offered again, after a pause that grows with each try.
         let failure = workflow_task_failure_shape(&body)?;
-        let message = super::report_columns::text(failure["message"].as_str().unwrap_or_default());
+        let mut message = super::report_columns::text(failure["message"].as_str().unwrap_or_default());
         let promoted_refusal = failure.get("reason").and_then(Value::as_str)
             == Some(super::continuations::PROMOTED_BUILD_UNAVAILABLE);
         let kind = failure
@@ -4723,7 +4723,7 @@ where
         if selection_handle.is_some() && !waiting {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_child_selection_await"));
         }
-        let blocked = !promoted_refusal
+        let mut blocked = !promoted_refusal
             && !waiting
             && (failure
                 .get("reason")
@@ -4774,6 +4774,15 @@ where
             // A failed try writes no history, so trying for weeks doesn't bring
             // a run closer to its event limit.
             let failed_at = now();
+            // The Server knows better than the worker's report why it refused
+            // this attempt's completion (.github#989).
+            if let Some(text) = super::refused_commands::of_attempt(&payload, &body["workflow_task_attempt"]) {
+                message = super::report_columns::text(text).into_owned().into();
+                blocked = true;
+            }
+            payload.as_object_mut().map(|fields| fields.remove(super::refused_commands::MARK));
+            blocked |= super::refused_commands::repeats(&mut payload, DB::optional_string(&task, "last_error")?.as_deref(), &message)
+                && !promoted_refusal;
             let faults = super::task_failures::next_fault_count(&payload);
             let fields = payload
                 .as_object_mut()
@@ -4832,6 +4841,7 @@ where
                 let mut carried = DB::document_row(&row, "payload")?;
                 let blocked_since = blocked_since.map(|since| DB::optional_instant(&row, "blocked_since").map(|first| first.map_or(since, |first| first.min(since)))).transpose()?;
                 carried[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults.max(super::task_failures::next_fault_count(&carried)));
+                super::refused_commands::carry(&payload, &mut carried);
                 for field in ["failure_type", "failure_reason", "failure_sequence"] {
                     carried[field] = payload[field].clone();
                 }
@@ -4977,7 +4987,7 @@ where
                 && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?, Self::authored_sequence(tx, &run_id).await?)
             {
                 refused(reason)?;
-                let kept = self.record_finished_local_activities(tx, run, task, attempt, commands, recorded).await?;
+                let kept = self.record_finished_local_activities(tx, run, task, attempt, commands, recorded, true).await?;
                 return Self::release_behind_request(tx, &run_id, kept.as_ref().unwrap_or(task), attempt, reason).await.map(Some);
             }
             if let Some(ended) = Self::condition_ended_since_claim(tx, &run_id, task, commands).await? {
@@ -5364,6 +5374,10 @@ where
         } else {
             None
         };
+        if let Some(checkpoint) = checkpoint.filter(|checkpoint| checkpoint.kind == super::scope_checkpoint::Kind::Finished) {
+            let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits };
+            return Box::pin(self.keep_finished(tx, &task, &body, commands, checkpoint, &recorded)).await.map(|answer| (None, answer));
+        }
         if let Some(checkpoint) = checkpoint {
             // Server #994: Core's refused checkpoint for a run that closed
             // after the guard is the same not-recorded receipt.

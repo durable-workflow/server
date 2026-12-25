@@ -1261,6 +1261,11 @@ paths:
     post:
       operationId: completeWorkflowTask
       tags: [workflow-tasks]
+      description: >-
+        A 422 whose validation_errors name only fields of commands says that no repeat can make these commands valid. The Server then
+        records the commands up to the last finished local activity before the refused command, and marks the run as blocked with the
+        text of the refusal. The claim stays with the worker, which reports the failed task through the fail route as after any other
+        refusal; the next try comes after a growing pause. A worker needs nothing else for it (durable-workflow/.github#989).
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/ServerCapabilitiesDigestHeader"

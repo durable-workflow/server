@@ -56,6 +56,21 @@ class ClaimRefusals(unittest.TestCase):
         answer, _, _ = self.problems(FAULTS.replace('"given_to_a_helper"', '"in_an_answer"'))
         self.assertEqual(answer, ["in_an_answer is on both lists.", "given_to_a_helper is on neither list: claim_next > scopes::open"])
 
+    def test_a_refused_completion_is_walked_for_its_422_alone(self):
+        source = '''
+fn checked(body: Value) -> Result<()> { if a { return Err(refuse(StatusCode::CONFLICT, "a_conflict")); }
+    if b { return Err(protocol(StatusCode::UNPROCESSABLE_ENTITY, json!({"reason": "in_an_answer"}))); }
+    Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "a_value")) }
+'''
+        lists = 'const VALUES: &[&str] = &["a_value"];\nconst OTHERS: &[&str] = &[];'
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "rules.rs").write_text(source)
+            (root / "refused_commands.rs").write_text(lists)
+            answer, found, _ = claim_refusals.problems(root, ["checked"], ("refused_commands.rs", "VALUES", "OTHERS"), True)
+        self.assertEqual(sorted(found), ["a_value", "in_an_answer"])
+        self.assertEqual(answer, ["in_an_answer is on neither list: checked"])
+
 
 if __name__ == "__main__":
     unittest.main()

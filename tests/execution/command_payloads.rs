@@ -91,7 +91,10 @@ async fn schedule_activity_input_is_refused_before_the_batch_can_change_the_clai
         let response = refused.to_string();
         assert!(!response.contains(input) && !response.contains(adjacent), "{refused}");
     }
-    let after = export().await;
+    let mut after = export().await;
+    // The run says why it was refused. The claim stays as it was.
+    let marked = after["tasks"][0]["payload"].as_object_mut().unwrap().remove("refused_completion").unwrap();
+    assert!(!marked.to_string().contains(input), "{marked}");
     for projection in ["tasks", "history_events", "activities"] {
         assert_eq!(after[projection], before[projection], "{projection}");
     }

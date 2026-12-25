@@ -79,6 +79,8 @@ const REPLAY_REASONS: &[&str] = &[
     "parallel_group_missing_from_workflow",
     "parallel_group_partially_scheduled",
     "parallel_group_shape_mismatch",
+    // A recorded value that this worker can't read. Another one can (Server #2223).
+    "payload_type_mismatch",
     "recorded_command_detail_mismatch",
     "recorded_command_mismatch",
     "recorded_commands_unconsumed",
@@ -197,8 +199,9 @@ mod tests {
 
     #[test]
     fn an_explicit_task_failure_reason_takes_precedence_over_diagnostic_text() {
+        assert!(blocks_replay(&json!({"reason":"payload_type_mismatch","message":"The recorded result can't be read."})));
         assert!(!blocks_replay(&json!({
-            "reason":"payload_type_mismatch",
+            "reason":"another_reason",
             "message":"Recorded result does not match the expected type ApplicationServerError",
         })));
         assert!(!blocks_replay(&json!({

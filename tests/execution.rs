@@ -169,6 +169,8 @@ mod activity_failure_fields;
 mod activity_failure_causes;
 #[path = "execution/query_worker_results.rs"]
 mod query_worker_results;
+#[path = "execution/refused_commands.rs"]
+mod refused_commands;
 #[path = "execution/rejected_updates.rs"]
 mod rejected_updates;
 #[path = "execution/heartbeat_resume.rs"]

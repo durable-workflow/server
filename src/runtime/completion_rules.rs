@@ -207,12 +207,15 @@ pub(super) fn checked(body: Value, protocol: Option<&str>) -> Result<Value> {
             super::continuations::validate_target_build(command, protocol)?;
         }
     }
+    let values = body["commands"].as_array().map(|commands| super::command_values::errors(commands)).unwrap_or_default();
     let body = super::validation::request_fields(body);
     let advancing_without_commands = body["commands"].as_array().is_some_and(Vec::is_empty)
         && super::sdk_behavior_flags::has_additions(&body);
     let mut found = errors(&body, RULES);
     found.retain(|(field, _)| !advancing_without_commands || field != "commands");
-    if let Some(error) = failure(found) {
+    // A text about the value says more than the rule's about the same field.
+    found.retain(|(field, _)| !values.iter().any(|(named, _)| named == field));
+    if let Some(error) = failure(values.into_iter().chain(found).collect()) {
         return Err(error);
     }
     if let Some(commands) = body["commands"].as_array() {
@@ -698,7 +701,7 @@ mod tests {
 
     #[test]
     fn errors_follow_rule_order_names_and_chunks() {
-        let response = refusal(base(json!([{"type":"schedule_activity","attempts":[{}, {"attempt_number":0,"outcome":"x",
+        let response = refusal(base(json!([{"type":"schedule_activity","activity_type":"a","attempts":[{}, {"attempt_number":0,"outcome":"x",
             "heartbeats":[{"elapsed_ms":-1,"details":"x"}]}]}])));
         assert_eq!(response["message"], "The commands.0.attempts.0.attempt_number field is required. (and 5 more errors)");
         assert_eq!(response["errors"]["commands.0.attempts.1.outcome"], json!(["The selected commands.0.attempts.1.outcome is invalid."]));
@@ -746,7 +749,11 @@ mod tests {
             ("schedule_activity", "connection", 255), ("start_child_workflow", "workflow_type", 255),
             ("continue_as_new", "workflow_type", 255), ("open_signal_wait", "signal_name", 191),
             ("open_condition_wait", "condition_key", 191), ("open_condition_wait", "condition_definition_fingerprint", 191)] {
-            let command = |length: usize| base(json!([{"type": kind, field: "é".repeat(length)}]));
+            let command = |length: usize| {
+                let mut command = json!({"type": kind, "activity_type": "a", "workflow_type": "w"});
+                command[field] = json!("é".repeat(length));
+                base(json!([command]))
+            };
             assert_eq!(refusal(command(most + 1))["errors"][format!("commands.0.{field}")],
                 json!([format!("The commands.0.{field} field must not be greater than {most} characters.")]), "{kind} {field}");
             // The bound counts characters, as the columns do, not bytes.
@@ -779,13 +786,20 @@ mod tests {
     fn a_number_as_text_or_with_a_fraction_is_refused() {
         for (command, field) in [(json!({"type":"start_timer","delay_seconds":"7"}), "delay_seconds"),
             (json!({"type":"start_timer","delay_seconds":5.0}), "delay_seconds"),
-            (json!({"type":"schedule_activity","heartbeat_timeout":"10"}), "heartbeat_timeout"),
-            (json!({"type":"schedule_activity","retry_policy":{"max_attempts":"3"}}), "retry_policy.max_attempts"),
-            (json!({"type":"schedule_activity","retry_policy":{"backoff_seconds":["1",2]}}), "retry_policy.backoff_seconds.0"),
-            (json!({"type":"schedule_activity","worker_session":{"ttl_seconds":"30"}}), "worker_session.ttl_seconds")]
+            (json!({"type":"schedule_activity","activity_type":"a","worker_session":{"ttl_seconds":"30"}}), "worker_session.ttl_seconds")]
         {
             assert_eq!(refusal(base(json!([command])))["errors"], json!({format!("commands.0.{field}"):
                 [format!("The commands.0.{field} field must be an integer.")]}));
+        }
+        for (options, field) in [(json!({"heartbeat_timeout":"10"}), "heartbeat_timeout"),
+            (json!({"retry_policy":{"max_attempts":"3"}}), "retry_policy.max_attempts"),
+            (json!({"retry_policy":{"backoff_seconds":["1",2]}}), "retry_policy.backoff_seconds.0")]
+        {
+            let mut command = json!({"type":"schedule_activity","activity_type":"a"});
+            command.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            let errors = refusal(base(json!([command])))["errors"].clone();
+            assert_eq!(errors.as_object().unwrap().len(), 1, "one text for each field: {errors}");
+            assert!(errors[format!("commands.0.{field}")][0].as_str().unwrap().ends_with("It is a text."), "{errors}");
         }
     }
 }

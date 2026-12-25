@@ -40,7 +40,7 @@ async fn completions_follow_php_s_transport_rules() {
         (json!("x"), "The commands field must be a list."),
         (json!(["x"]), "The commands.0.type field is required."),
         (json!([{"type":"schedule_activity","activity_type":"a","retry_policy":{"max_attempts":0,"backoff_seconds":[1,"x",-1],
-            "non_retryable_error_types":[5]}}]), "The commands.0.retry_policy.max_attempts field must be at least 1. (and 3 more errors)"),
+            "non_retryable_error_types":[5]}}]), "The retry_policy.max_attempts of the activity \"a\" must be a whole number of at least 1. It is 0. (and 3 more errors)"),
         (json!([{"type":"complete_workflow","principal_subject":"x","principal_roles":null}]),
             "The commands.0.principal_subject field is prohibited."),
         (json!([{"type":"start_timer","delay_seconds":1,"cancellation_cleanup":{"scope_id":"a"}}]),

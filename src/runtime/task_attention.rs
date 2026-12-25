@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 pub(super) const DEFAULT_THRESHOLD: i64 = 3;
 pub(super) const VISIBILITY_FILTER_CAPABILITY: &str = "task_attention_workflow_list";
 
-const BLOCKED_NEXT_STEP: &str = "Run a worker with code that can replay this run, for example by rolling back the last change. \
+const BLOCKED_NEXT_STEP: &str = "Run a worker with code that fits this run: correct what the message names, or roll back the last change. \
     The Server tries again by itself; repairing the run tries at once.";
 
 const HAND_OUT_NEXT_STEP: &str = "The Server tries again by itself, and other runs go on. Its log has a line with the task's ID each time. \

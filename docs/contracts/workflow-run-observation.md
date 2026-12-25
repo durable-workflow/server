@@ -164,7 +164,7 @@ reports it.
 | `waiting_for_service_call` | A service call hasn't answered yet |
 | `waiting_for_cancellation` | The run or one of its scopes was cancelled, and the Server waits until its steps have stopped. `wait_deadline_at` says how long at most |
 | `workflow_task_claim_failed`, and the same for other tasks | The Server can't hand out the task. It tries again by itself; `task_attention` says why and when |
-| `workflow_replay_blocked` | The workflow's code can't replay the run's history. The Server tries again by itself; `task_attention` says when |
+| `workflow_replay_blocked` | No try gets past the workflow task: the code can't replay the run's history, asks for something that's never valid, or fails again and again. The Server tries again by itself; `task_attention` says when |
 | `repair_needed` | Nothing the Server knows of will continue the run |
 
 If several steps are open, the summary names one of them: an update first, then an

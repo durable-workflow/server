@@ -1319,6 +1319,31 @@ workflows go on, and when one of them ends, the run gets another try at once. A
 cancelled run can go on until its cleanup time is over; after that a repair answers
 `409 cancellation_deadline_expired`.
 
+A run is blocked in the same way, with the same fields and pauses, in three more
+cases:
+
+- **The Server refuses a step, and no repeat could make it valid,** such as an
+  activity without a name, a time limit of 0, or a search attribute of the wrong
+  type. `message` names the field, the rule and the value. It quotes numbers and
+  short names; of anything else it says only the type. **Local activities that
+  finished before the refused step don't run again:** the Server records their
+  results before it blocks the run.
+- **A worker can't read a recorded value,** for example a signal whose type has
+  changed (`payload_type_mismatch`).
+- **The same task fails five times in a row with the same text.** The SDK may have
+  refused a mistake itself, or a service that the workflow needs is away.
+
+None of them ends the run. Correct the code, and the run goes on from where it
+is. One successful try clears `task_attention`, the count and the pause.
+
+**Names with a space at the beginning or end are refused** for activity types,
+child workflow types, condition keys, change IDs, the names of a service
+operation, and the name and IDs of a signal to another workflow. The Server
+used to remove the space, and then the next replay looked for the other name.
+
+If a damaged external payload was restored, `repair` continues the run at once.
+Otherwise the next try finds it, after at most five minutes.
+
 #### A task that the Server can't hand out
 
 If something that is stored for a run can't be read, or breaks a rule, the Server

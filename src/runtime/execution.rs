@@ -15,6 +15,10 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// How many shorter parts of a refused completion are tried for its finished
+/// local activities.
+const REFUSED_PARTS: usize = 8;
+
 enum DatabaseOptions<'a> {
     Sqlite(&'a str),
     Postgres(PgConnectOptions),
@@ -2681,6 +2685,49 @@ impl Runtime {
         protocol: Option<&str>,
     ) -> Result<Value> {
         self.complete_or_checkpoint(task_id, body, worker, protocol, None).await
+    }
+
+    /// After a completion's refusal: if no repeat can make it valid, its run is
+    /// marked as blocked, and its finished local activities are recorded
+    /// (.github#989). The worker gets the refusal in any case, so a fault here
+    /// changes only that the task comes again as before.
+    pub(crate) async fn completion_refused(&self, task_id: &str, sent: Value, worker: Option<super::runtime_credentials::Principal>,
+        protocol: Option<&str>, error: &super::RuntimeError)
+    {
+        let Some(refusal) = super::refused_commands::permanent(error) else { return };
+        let checkpoint = super::scope_checkpoint::Checkpoint::finished(&refusal.text);
+        let mut commands = sent["commands"].as_array().cloned().unwrap_or_default();
+        let mut limit = refusal.index.unwrap_or(commands.len());
+        // A refusal that doesn't say its command stands behind the commands
+        // that are accepted without it, so shorter parts are tried.
+        for _ in 0..REFUSED_PARTS {
+            commands.truncate(limit);
+            commands.truncate(super::refused_commands::finished(&commands));
+            if commands.is_empty() {
+                break;
+            }
+            let mut part = sent.clone();
+            part["commands"] = Value::Array(commands.clone());
+            let kept = match super::completion_rules::checked(part, protocol) {
+                Ok(part) => Box::pin(self.complete_or_checkpoint(task_id, part, worker.clone(), protocol, Some(&checkpoint))).await,
+                Err(error) => Err(error),
+            };
+            match kept {
+                Ok(_) => return,
+                Err(error) => match super::refused_commands::permanent(&error) {
+                    Some(shorter) => limit = shorter.index.unwrap_or(usize::MAX).min(commands.len() - 1),
+                    None => break,
+                },
+            }
+        }
+        let marked = match &*self.storage {
+            Storage::Sqlite(store) => store.block_refused_completion(task_id, sent, &refusal.text).await,
+            Storage::Postgres(store) => store.block_refused_completion(task_id, sent, &refusal.text).await,
+            Storage::MySql(store) => store.block_refused_completion(task_id, sent, &refusal.text).await,
+        };
+        if let Err(error) = marked && error.storage_diagnostic().is_some() {
+            eprintln!("{}", json!({"event": "refused_completion_not_marked", "task_id": task_id, "error": error.bounded()}));
+        }
     }
 
     /// POST …/cancellation-scopes/checkpoint, after its route checks: the
