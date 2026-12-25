@@ -66,6 +66,13 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.28.0 / Server 3.80.0 (native)
+
+Chart 6.28.0 selects [native Server 3.80.0](../../../../docs/releases/3.80.0.md). The
+database schema, the SDKs and the chart's values stay as they are, so an upgrade needs no
+schema step. A cancellation now reaches a workflow that waits for a group of which a
+member has already failed. It needs the newest SDK version, too.
+
 ### Chart 6.27.0 / Server 3.79.0 (native)
 
 Chart 6.27.0 selects [native Server 3.79.0](../../../../docs/releases/3.79.0.md).

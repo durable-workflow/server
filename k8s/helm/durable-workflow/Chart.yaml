@@ -5,11 +5,11 @@ type: application
 # The chart's own semver version. Bumped on every chart release; treated as
 # independent of the server image version (appVersion). Breaking-change rules
 # for this version live in docs/UPGRADING.md alongside the chart.
-version: 6.27.0
+version: 6.28.0
 # The immutable native Durable Workflow Server this chart release packages.
 # The onboarding default in values.yaml and appVersion are generated from the
 # checked-in source release record (helm_chart.app_version).
-appVersion: "3.79.0"
+appVersion: "3.80.0"
 kubeVersion: ">=1.27.0-0"
 home: https://durable-workflow.com/docs/deployment/
 sources:
@@ -28,14 +28,12 @@ annotations:
   # exact commit that most recently changed the packaged chart.
   org.opencontainers.image.source: https://github.com/durable-workflow/server
   dev.durable-workflow.source-revision: "unreleased"
-  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.79.0"
+  dev.durable-workflow.image-reference: "docker.io/durableworkflow/server:3.80.0"
   artifacthub.io/license: MIT
   artifacthub.io/category: integration-delivery
   # Free-form changelog for the current chart release shown by Artifact Hub.
   artifacthub.io/changes: |
-    - kind: fixed
-      description: "Selects Server 3.79.0 (native): a workflow that had already ended by itself keeps its result, even if it was cancelled in that moment (#2233)."
-    - kind: fixed
-      description: "A workflow that cancels one of its scopes no longer stands still if no worker was there for 30 seconds (#2054)."
     - kind: changed
-      description: "Same schema and SDKs as 3.78.0; values are unchanged. See docs/UPGRADING.md."
+      description: "Selects Server 3.80.0 (native): a cancellation reaches a workflow that waits for a group of which a member has already failed (#2252)."
+    - kind: changed
+      description: "Same schema and SDKs as 3.79.0; values are unchanged. See docs/UPGRADING.md."
