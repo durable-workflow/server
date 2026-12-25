@@ -212,11 +212,14 @@ store_methods! {
                     source_kind: "child_workflow_run",
                     source_id: DB::optional_string(&child, "resume_source_id")?,
                 });
-            } else if Self::last_turn_was_a_repair(tx, run_id).await? {
-                // Another turn would end the same way, so the repair pass
-                // leaves the run to its operator.
-                summary.reason = "The run waits for nothing the Server knows of, and a repair didn't change that.".into();
-                summary.repair_blocked = Some("repair_had_no_effect");
+            } else if Self::last_turn_was_for_an_idle_run(tx, run_id).await? {
+                // Another turn would end the same way. That's no fault: a
+                // workflow may wait for a promise of its own language, which
+                // a signal or an update then resolves.
+                summary.state = super::claims::WAITS_FOR_UNKNOWN.into();
+                summary.reason = "Nothing is open that the Server knows of. A signal or an update continues the run.".into();
+                summary.problem = false;
+                return Ok(summary);
             }
             summary.problem = true;
             return Ok(summary);
@@ -228,10 +231,10 @@ store_methods! {
         Ok(summary)
     }
 
-    /// Whether the run's latest turn was a task that a repair created. A task
-    /// that only waited too long for a worker, or lost one, counts as repaired
+    /// Whether the run got its latest turn while nothing was open. A task that
+    /// only waited too long for a worker, or lost one, counts as repaired
     /// too, but was no attempt to continue an idle run.
-    async fn last_turn_was_a_repair(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+    async fn last_turn_was_for_an_idle_run(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
         let turn = Self::query(LAST_TURN).bind(run_id).fetch_optional(&mut **tx).await?;
         Ok(match turn {
             Some(turn) => DB::optional_document_row(&turn, "payload")?.is_some_and(|payload| payload[super::claims::IDLE_REPAIR] == true),

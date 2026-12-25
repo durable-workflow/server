@@ -8,7 +8,7 @@
 //! and the run's next message (`next_message_task`: its open workflow tasks,
 //! then an accepted update, then a received signal). Each was its own round
 //! trip under the writer lock, and almost every completion finds none of
-//! them. [`Store::follow_up_census`] answers all five in one statement of
+//! them. [`Store::follow_up_census`] answers them all in one statement of
 //! `EXISTS` and `COUNT` columns, each holding its read's own predicate.
 //!
 //! The census only decides whether a read can find anything. When the
@@ -19,6 +19,9 @@
 //! census found one. Nothing is cached: the census is read in the
 //! completion's own transaction, after its last write and before the
 //! follow-up steps, where the reads ran.
+//!
+//! Whether a wait is open tells the completion if anything will continue the
+//! run (Server #2225).
 //!
 //! Debug builds read every original statement again and panic if the census
 //! disagrees.
@@ -34,13 +37,15 @@ pub(super) const FOLLOW_UP_CENSUS_SQL: &str = "SELECT \
     (SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow' AND status IN ('ready','leased')) AS open_workflow_tasks,\
     CASE WHEN EXISTS (SELECT 1 FROM workflow_updates WHERE workflow_run_id=$5 AND status='accepted') THEN 1 ELSE 0 END AS accepted_updates,\
     CASE WHEN EXISTS (SELECT 1 FROM workflow_signal_records WHERE workflow_run_id=$6 AND status='received' AND closed_at IS NULL) THEN 1 ELSE 0 END AS received_signals,\
-    CASE WHEN EXISTS (SELECT 1 FROM workflow_run_timers WHERE workflow_run_id=$7 AND status='pending' AND fire_at<=$8) THEN 1 ELSE 0 END AS overdue_timers";
+    CASE WHEN EXISTS (SELECT 1 FROM workflow_run_timers WHERE workflow_run_id=$7 AND status='pending' AND fire_at<=$8) THEN 1 ELSE 0 END AS overdue_timers,\
+    CASE WHEN EXISTS (SELECT 1 FROM workflow_run_waits WHERE workflow_run_id=$9 AND status='open') THEN 1 ELSE 0 END AS open_waits";
 
 /// The statements the census replaces, as the follow-up steps read them.
 pub(super) const SCOPE_REQUESTS_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_task_id=$2 AND event_type='ScopeCancellationRequested' ORDER BY sequence";
 pub(super) const STOP_RECEIPTS_SQL: &str = "SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ActivityCancellationAcknowledged' ORDER BY sequence DESC";
 pub(super) const OPEN_WORKFLOW_TASKS_SQL: &str = "SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')";
 pub(super) const NEXT_UPDATE_SQL: &str = "SELECT id,workflow_command_id,command_sequence FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,accepted_at,created_at,id LIMIT 1";
+pub(super) const OPEN_WAITS_SQL: &str = "SELECT wait_id FROM workflow_run_waits WHERE workflow_run_id=$1 AND status='open' LIMIT 1";
 /// `nextEligibleSignal`: a run's received signals in PHP's order: command
 /// sequence (unsequenced last), receipt time, then id.
 pub(super) const RECEIVED_SIGNALS_SQL: &str = "SELECT id,signal_name,signal_wait_id,command_sequence,workflow_command_id,received_at,created_at FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received' AND closed_at IS NULL ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,received_at,id LIMIT 100";
@@ -55,6 +60,8 @@ pub(super) struct FollowUpCensus {
     pub(super) received_signals: bool,
     /// A due timer hasn't fired yet (Server #2109).
     pub(super) overdue_timers: bool,
+    /// A step, an update or a wait is open (Server #2225).
+    pub(super) open_waits: bool,
 }
 
 /// What the message step may take from the census: the open-task count, and
@@ -90,7 +97,7 @@ store_methods! {
         let at = super::store::now();
         let row = Self::query(FOLLOW_UP_CENSUS_SQL)
             .bind(run_id).bind(task_id).bind(run_id).bind(run_id).bind(run_id).bind(run_id)
-            .bind(run_id).bind(DB::bind_time(at))
+            .bind(run_id).bind(DB::bind_time(at)).bind(run_id)
             .fetch_one(&mut **tx).await?;
         let flag = |name: &str| DB::number(&row, name).map(|value| value != 0);
         let census = FollowUpCensus {
@@ -100,6 +107,7 @@ store_methods! {
             accepted_updates: flag("accepted_updates")?,
             received_signals: flag("received_signals")?,
             overdue_timers: flag("overdue_timers")?,
+            open_waits: flag("open_waits")?,
         };
         if cfg!(debug_assertions) {
             let reads = Self::follow_up_reads(tx, run_id, task_id, at).await?;
@@ -126,6 +134,7 @@ store_methods! {
             received_signals: !shadow::<DB>(RECEIVED_SIGNALS_SQL).bind(run_id).fetch_all(&mut **tx).await?.is_empty(),
             overdue_timers: shadow::<DB>(super::due_timeouts::OVERDUE_TIMERS_SQL).bind(run_id).bind(DB::bind_time(at))
                 .fetch_optional(&mut **tx).await?.is_some(),
+            open_waits: shadow::<DB>(OPEN_WAITS_SQL).bind(run_id).fetch_optional(&mut **tx).await?.is_some(),
         })
     }
 }
@@ -158,13 +167,13 @@ mod tests {
     fn census_columns_are_the_reads_predicates() {
         let census = normalized(FOLLOW_UP_CENSUS_SQL);
         for read in [SCOPE_REQUESTS_SQL, STOP_RECEIPTS_SQL, OPEN_WORKFLOW_TASKS_SQL, NEXT_UPDATE_SQL, RECEIVED_SIGNALS_SQL,
-            super::super::due_timeouts::OVERDUE_TIMERS_SQL] {
+            super::super::due_timeouts::OVERDUE_TIMERS_SQL, OPEN_WAITS_SQL] {
             let read = normalized(read);
             let from = &read[read.find(" FROM ").expect("read names a table")..];
-            let predicate = from.split(" ORDER BY ").next().unwrap();
+            let predicate = from.split(" ORDER BY ").next().unwrap().trim_end_matches(" LIMIT 1");
             assert!(census.contains(predicate), "census lacks\n{predicate}\nin\n{census}");
         }
-        assert_eq!(census.matches("EXISTS (").count(), 5);
+        assert_eq!(census.matches("EXISTS (").count(), 6);
     }
 
     /// The authored-sequence statement's history gates hold the predicates
@@ -188,9 +197,9 @@ mod tests {
     #[test]
     fn mysql_census_positions_are_ordered_and_unique() {
         let statement = MySql::statement(FOLLOW_UP_CENSUS_SQL);
-        assert_eq!(statement.matches('?').count(), 8);
+        assert_eq!(statement.matches('?').count(), 9);
         assert!(!statement.contains('$'), "{statement}");
-        let positions: Vec<usize> = (1..=8).map(|n| FOLLOW_UP_CENSUS_SQL.find(&format!("${n}")).unwrap()).collect();
+        let positions: Vec<usize> = (1..=9).map(|n| FOLLOW_UP_CENSUS_SQL.find(&format!("${n}")).unwrap()).collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{positions:?}");
     }
 

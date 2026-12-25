@@ -36,6 +36,20 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
+    /// Gives an open run its next turn if nothing is left that could start one
+    /// (Server #2225), after a task whose commands recorded something: the
+    /// next one may go on from there. The Server stops once a task records
+    /// nothing, so each further turn has added to the history.
+    pub(super) async fn next_turn_of_idle_run(tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str) -> Result<Option<String>> {
+        let Some(run) = Self::optional_run_row(tx, run_id).await? else { return Ok(None) };
+        let census = Self::summary_census(tx, run_id).await?;
+        let summary = Self::open_run_summary(tx, &run, &census).await?;
+        if summary.wait.is_some() || !matches!(summary.state.as_str(), "repair_needed" | super::claims::WAITS_FOR_UNKNOWN) {
+            return Ok(None);
+        }
+        Self::create_task(tx, run_id, queue, "workflow", serde_json::json!({super::claims::IDLE_REPAIR: true})).await.map(Some)
+    }
+
     /// Writes the run's summary from its rows and its history's counts.
     pub(super) async fn project_run_summary(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
         let run = Self::optional_run_row(tx, run_id).await?;

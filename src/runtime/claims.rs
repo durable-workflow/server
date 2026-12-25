@@ -8,8 +8,12 @@ pub(super) const CLAIM_HISTORY_CUT: &str = "workflow_update_claim_history_sequen
 /// When the claim began. The workflow goes on with this time after a
 /// condition that this claim found true.
 pub(super) const CLAIM_STARTED_AT: &str = "started_at";
-/// Marks the workflow task that a repair created for a waiting run without one.
+/// Marks the workflow task that a run got while nothing was open: from a repair,
+/// or after a task that recorded something (Server #2225).
 pub(super) const IDLE_REPAIR: &str = "idle_repair";
 /// What the closing event keeps of a cancellation that the workflow was never
 /// given: it had ended by itself.
 pub(super) const TOO_LATE: &str = "cancellation_too_late";
+/// The state of a run that got a turn while nothing was open, and still has
+/// nothing open after it.
+pub(super) const WAITS_FOR_UNKNOWN: &str = "waiting_for_unknown";

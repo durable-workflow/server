@@ -5684,7 +5684,8 @@ where
             // neither step below writes, and the message step takes the
             // census's answers.
             let leased_at = DB::optional_instant(&task, "leased_at")?;
-            let messages = Self::follow_up_census(&mut tx, &run_id, task_id).await?.messages(leased_at.is_some());
+            let census = Self::follow_up_census(&mut tx, &run_id, task_id).await?;
+            let messages = census.messages(leased_at.is_some());
             if messages.is_none() {
                 if let Some(successor) = Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await? {
                     created.push(successor);
@@ -5704,6 +5705,12 @@ where
             let start_turn = start_turn.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(turn) = start_turn
                 && let Some(next) = Self::child_start_turn(&mut tx, &run_id, task_id, &queue, turn).await?
+            {
+                created.push(next);
+            }
+            let idle = !census.open_waits && census.open_workflow_tasks == 0 && created.is_empty();
+            if idle && !commands.is_empty() && tx.history_sequences.contains_key(&run_id)
+                && let Some(next) = Box::pin(Self::next_turn_of_idle_run(&mut tx, &run_id, &queue)).await?
             {
                 created.push(next);
             }
