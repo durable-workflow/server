@@ -4585,7 +4585,7 @@ where
         }
         Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
         let run = Self::active_run(&mut tx, &DB::string(&task, "workflow_run_id")?).await?;
-        let expires = self.cancellation_lease_expiry(&run)?;
+        let expires = self.renewed_workflow_lease(&run, &task)?;
         tx.summary_changed(&DB::string(&run, "id")?);
         Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
             .bind(DB::bind_time(expires))

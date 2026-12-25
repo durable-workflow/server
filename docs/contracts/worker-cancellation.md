@@ -17,6 +17,12 @@ worker as it is: there is no setting to turn it on.
 - **It never leaves the request to the time limit.** A worker that gets a
   `cancellation_request` with a task delivers it, or answers that the workflow
   waits on inside a shielded scope.
+- **It never gives a task up without a word.** The answer to a heartbeat of the
+  task has the `cancellation_request`, too, if the request came later than the
+  task. Read the history again and deliver the cancellation with the same task.
+  If the worker says nothing, the run waits until the task's lease ends: up to
+  15 seconds for a task from before the request, and for a later one as long as
+  for an [activity of the cleanup](#activities).
 
 Which call gets the cancellation: whatever ended before the request has passed.
 So has a condition that the worker found true, and the race that the condition
@@ -98,12 +104,14 @@ lost, the Server learns it only when the ordinary lease ends (300 seconds unless
 
 An activity that a worker takes after the request, such as a step of the cleanup,
 has a shorter lease, so that another worker can still finish the cleanup if this
-one is lost: at most 60 seconds, and never longer than the rest of the cleanup
-time. A claim, an admission, a heartbeat and a renewal all give the same one. A
-worker renews it while the activity runs, with
-`POST /api/worker/activity-tasks/{task_id}/renew-lease` or a heartbeat. If it
-doesn't, the Server gives the activity to another worker when the lease ends. So
-a step of a cleanup that takes longer than a minute needs a worker that renews.
+one is lost: at most 60 seconds, and if less than three minutes are left for the
+cleanup, a third of that. It's never shorter than 15 seconds unless the cleanup
+time ends before. A claim, an admission, a heartbeat and a renewal all give the
+same one. A worker renews it while the activity runs, with
+`POST /api/worker/activity-tasks/{task_id}/renew-lease` or a heartbeat, best
+after a third of the lease that the last answer gave. If it doesn't, the Server
+gives the activity to another worker when the lease ends. So a step of a cleanup
+that takes longer than its lease needs a worker that renews.
 
 **An activity that hasn't started yet** waits until the workflow has answered the
 cancellation with its next task, because the cancellation may end it. That takes
