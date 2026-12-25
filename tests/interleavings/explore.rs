@@ -214,7 +214,7 @@ async fn branch(scenario: &'static Scenario, prefix: Vec<Action>, parent: Option
 }
 
 /// The invariant that a replayed prefix reaches the state it reached before.
-pub(crate) const REPLAYED: &str = "prefix-replays";
+pub(crate) const REPLAYED: &str = "explorer-repeat";
 
 type Expanded = Option<(Vec<String>, Vec<Action>)>;
 
@@ -254,7 +254,7 @@ async fn branch_steps(
             && let Some(difference) = difference(&parent, &world.state())
         {
             return Err(fail(REPLAYED, format!(
-                "replaying these steps, without the last, reached another state than when they were first explored: {difference}")));
+                "the explorer's own repeat of these steps, without the last, reached another state than the first time: {difference}")));
         }
         world.checking = true;
         world.perform(last).await?;
