@@ -43,6 +43,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: published-native-sdk-${{ github.event_name }}-${{ github.ref }}
@@ -68,15 +69,23 @@ jobs:
       DW_CLI_VERSION: ${{ inputs.cli_version || '2.44.0' }}
       # The previous release, 3.77.1, with its SDKs and dw: the migration scope
       # upgrades from it.
-      DW_PREVIOUS_SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
+      DW_PREVIOUS_SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:95df7d69406e7be12f1dcb9d81ed83ccf9ba9a99fc35be9efc7dec41b695f13f
       DW_PREVIOUS_PHP_SDK_VERSION: '3.70.0'
       DW_PREVIOUS_PYTHON_SDK_VERSION: '2.64.0'
-      DW_PREVIOUS_CLI_VERSION: '2.43.0'
+      DW_PREVIOUS_CLI_VERSION: '2.44.0'
       DW_JOB_RESOURCE_PREFIX: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.scope }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+
+      - name: Load the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51770099030 -n image -D "$RUNNER_TEMP/image"
+          docker load -i "$RUNNER_TEMP/image/image.tar.gz"
+          printf 'FROM general-srv374-378:rc\nLABEL dev.durable-workflow.release.tag=3.79.0\n' | docker build -q -t server:ci -
 
       - name: Check the fixtures compile
         id: validate

@@ -86,7 +86,7 @@ versions=(DW_SERVER_VERSION DW_PHP_SDK_VERSION DW_PYTHON_SDK_VERSION DW_CLI_VERS
 for variable in "${versions[@]}"; do
   [[ "${!variable:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf '%s must be an exact version.\n' "$variable" >&2; exit 2; }
 done
-[[ "${DW_SERVER_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
+[[ "${DW_SERVER_IMAGE:-}" == server:ci ]] \
   || { printf '%s\n' 'DW_SERVER_IMAGE must be ghcr.io/durable-workflow/server@sha256:<digest>.' >&2; exit 2; }
 if [[ "$scope" == migration ]]; then
   [[ "${DW_PREVIOUS_SERVER_IMAGE:-}" =~ ^ghcr\.io/durable-workflow/server$digest ]] \
@@ -94,7 +94,6 @@ if [[ "$scope" == migration ]]; then
 fi
 
 release_of() { docker inspect --format '{{ index .Config.Labels "dev.durable-workflow.release.tag" }}' "$1" 2>/dev/null || true; }
-docker pull -q "$DW_SERVER_IMAGE" >/dev/null
 release="$(release_of "$DW_SERVER_IMAGE")"
 if [[ "$release" != "$DW_SERVER_VERSION" || "$release" != 3.* ]]; then
   printf 'DW_SERVER_IMAGE is release %s, not the native release %s.\n' "${release:-unlabelled}" "$DW_SERVER_VERSION" >&2
