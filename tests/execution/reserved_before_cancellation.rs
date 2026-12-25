@@ -269,8 +269,13 @@ async fn an_activity_that_the_cancellation_may_end_waits_for_the_workflow() {
                 "beside" => delivers(&app, &task, &request_id, 2).await,
                 // The workflow waits for the activity inside a shield.
                 "awaited-in-a-shield" => waits(&app, &task).await,
-                _ => { completes(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await; }
+                _ => {
+                    completes(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+                    takes_nothing(&app, "second", &second, &format!("{name}, before the next answer")).await;
+                    waits(&app, &claim(&app, &run).await).await;
+                }
             }
+            eprintln!("{name}: takes the activity");
             let taken = takes(&app, "second", &second).await;
             assert_eq!(taken["attempt_number"], 1, "{name}: {taken}");
             assert!(reserved.is_null() || taken["task_id"] == reserved["task_id"], "{name}: {taken}");

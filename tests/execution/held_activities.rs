@@ -15,6 +15,7 @@ async fn held(database: &TestDatabase) -> i64 {
 
 /// The next activity, without a wait that a safety net could use.
 async fn takes_at_once(app: &Router, token: &Value, way: &str) -> Value {
+    eprintln!("{way}: takes the activity");
     let began = Instant::now();
     let task = takes(app, "first", token).await;
     assert!(began.elapsed() < Duration::from_secs(2), "{way}: the activity came after {:?}", began.elapsed());
@@ -52,7 +53,12 @@ async fn every_answer_to_a_cancellation_puts_the_held_activity_back() {
         takes_nothing(&app, "first", &first, way).await;
         let mut task = claim(&app, &run).await;
         match way {
-            "takes another step" => { completes(&app, &task, json!([timer()])).await; }
+            "takes another step" => {
+                completes(&app, &task, json!([timer()])).await;
+                // The next task brings the cancellation again, at once.
+                takes_nothing(&app, "first", &first, "the workflow can still take it at the new step").await;
+                waits(&app, &claim(&app, &run).await).await;
+            }
             "gets it at another step" => delivers(&app, &task, &request_id, 2).await,
             "gets it in a scope first" => {
                 let history = run_history(&app, &json!("holds"), &run).await;
@@ -226,12 +232,12 @@ async fn a_request_holds_every_activity_that_it_may_end() {
     let first = registers(&app, "first", false).await;
     let run = start(&app, "many").await["run_id"].clone();
     let mut steps = vec![clean(); 120];
-    steps[70]["cancellation_policy"] = json!("abandon");
+    (steps[70]["cancellation_policy"], steps[70]["schedule_to_close_timeout"]) = (json!("abandon"), json!(600));
     completes(&app, &claim(&app, &run).await, json!(steps)).await;
     cancel(&app, &database, "many").await;
     assert_eq!(held(&database).await, 119);
     let task = takes_at_once(&app, &first, "the one that goes on").await;
-    does(&app, &task, &first, "admit", json!({})).await;
+    does(&app, &task, &first, "heartbeat", json!({})).await;
     takes_nothing(&app, "first", &first, "the others wait").await;
     waits(&app, &claim(&app, &run).await).await;
     assert_eq!(held(&database).await, 0);
