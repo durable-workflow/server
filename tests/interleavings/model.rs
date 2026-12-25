@@ -127,6 +127,10 @@ pub(crate) enum Event {
     Query { name: &'static str },
     /// A cancellation with an hour to clean up.
     Cancel,
+    /// A cancellation with this many seconds to clean up. Of several in a
+    /// scenario, one happens. A worker that loses its turn there has renewed it
+    /// first, so it knows of a cancellation, and then says nothing.
+    CancelWithin(i64),
     Terminate,
 }
 
@@ -139,6 +143,7 @@ impl Event {
             Self::Message { value } => format!("message={value}"),
             Self::Query { name } => format!("query:{name}"),
             Self::Cancel => "cancel".into(),
+            Self::CancelWithin(seconds) => format!("cancel:{seconds}s"),
             Self::Terminate => "terminate".into(),
         }
     }
@@ -1068,8 +1073,12 @@ impl World {
                 return Ok(());
             }
             Event::Query { name } => return self.query(index, name).await,
-            Event::Cancel => {
-                let body = json!({"reason": "explorer cancel", "cleanup_timeout_seconds": 3600});
+            Event::Cancel | Event::CancelWithin(_) => {
+                let seconds = if let Event::CancelWithin(seconds) = &event { *seconds } else { 3600 };
+                for (other, sent) in self.scenario.events.iter().zip(&mut self.sent) {
+                    *sent |= matches!(other, Event::CancelWithin(_));
+                }
+                let body = json!({"reason": "explorer cancel", "cleanup_timeout_seconds": seconds});
                 let (status, answer) = self.server.call("POST", &format!("{control}/cancel"), body).await;
                 if status.is_server_error() {
                     return Err(fail("cancellation-requested", format!("cancel -> {status}: {}", short(&answer, 400))));
@@ -1736,7 +1745,16 @@ impl World {
     async fn expire_lease(&mut self) -> Check {
         let Some(turn) = self.turn.take() else { return self.nothing_to_do() };
         self.expiries_used += 1;
-        let expires = turn.task["lease_expires_at"]
+        let mut lease = turn.task["lease_expires_at"].clone();
+        if self.scenario.events.iter().any(|event| matches!(event, Event::CancelWithin(_))) {
+            let path = format!("/api/worker/workflow-tasks/{}/heartbeat", turn.task["task_id"].as_str().unwrap_or_default());
+            let (status, renewed) = self.server.call("POST", &path, self.fence(&turn.task)).await;
+            if status != StatusCode::OK {
+                return Err(fail("claim-renews", format!("heartbeat -> {status}: {}", short(&renewed, 400))));
+            }
+            lease = renewed["lease_expires_at"].clone();
+        }
+        let expires = lease
             .as_str()
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.with_timezone(&chrono::Utc));
@@ -2315,7 +2333,7 @@ impl World {
             match self.scenario.events[*index as usize] {
                 // A turn leased before the request arrived may still
                 // complete the run.
-                Event::Cancel if accepted => return vec!["cancelled", "completed"],
+                Event::Cancel | Event::CancelWithin(_) if accepted => return vec!["cancelled", "completed"],
                 Event::Terminate if accepted => return vec!["terminated"],
                 _ => {}
             }
