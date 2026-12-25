@@ -373,10 +373,10 @@ in `continue_as_new`, what counts is whether the workflow has seen the request
 - **Not delivered yet:** the run continues, and the new run takes the request
   along. Its first task already carries `cancellation_request`. This is also so
   when the task that continues the run carried the request itself.
-- **Delivered:** only cleanup is left, so `continue_as_new` ends it. The run
-  closes as `cancelled`, no new run starts, and the message in
-  `WorkflowCancelled` says that a cancelled workflow can't continue as new
-  (Server #2073).
+- **Delivered**, to the run or inside one of its scopes: only cleanup is left,
+  so `continue_as_new` ends it. The run closes as `cancelled`, no new run
+  starts, and the message in `WorkflowCancelled` says that a cancelled workflow
+  can't continue as new (Server #2073).
 
 The new run has a request of its own with a new `request_id`. It keeps the
 `root_request_id` and the `cleanup_deadline_at` of the first request, and its

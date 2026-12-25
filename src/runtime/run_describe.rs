@@ -421,6 +421,16 @@ where
                 fields.insert("cleanup_failure".into(), closed["cancellation_cleanup"]["failure"].clone());
             }
         }
+        if matches!(DB::string(run, "status")?.as_str(), "completed" | "failed")
+            && DB::optional_string(run, "cancellation_request_command_id")?.is_some()
+            && let Some(closed) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('WorkflowCompleted','WorkflowFailed') ORDER BY sequence DESC LIMIT 1")
+                .bind(&run_id).fetch_optional(&mut **tx).await?
+        {
+            let closed = DB::document_row(&closed, "payload")?;
+            if let Some(too_late) = closed[super::claims::TOO_LATE].as_object() {
+                fields.insert(super::claims::TOO_LATE.into(), json!({"requested_at": too_late["requested_at"], "reason": too_late["reason"]}));
+            }
+        }
         Ok(fields)
     }
 }

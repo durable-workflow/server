@@ -181,6 +181,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-at-the-end",
+            summary: "a run is cancelled at every moment of its last turn, which completes it without another step",
+            workflow_type: "explore.end",
+            activity_types: &["act"],
+            declarations: vec![("s".into(), json!({"signals": []}))],
+            events: vec![Event::Start, Event::Cancel],
+            script: cancelled_at_the_end,
+            activity: |_| ActivityRules::default(),
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "signal-after-cancel",
             summary: "signals and a cancellation meet at a signal wait, in a shield and behind it, and the cleanup waits for the signals that are left",
             workflow_type: "explore.signals",
@@ -809,6 +825,20 @@ fn cancelled_wait(turn: &Turn) -> Step {
     } else {
         vec![]
     })
+}
+
+/// One activity, then the end. The run's cancellation is delivered at the
+/// activity while that is open. Afterwards no step is left that could take it.
+fn cancelled_at_the_end(turn: &Turn) -> Step {
+    let delivered = turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true);
+    let resolved = outcome(turn, "act").is_some();
+    if delivered || resolved {
+        return Step::Complete(vec![complete_workflow(if delivered { "stopped" } else { "shipped" })]);
+    }
+    if let Some(request) = turn.task["cancellation_request"]["request_id"].as_str().filter(|_| turn.calls.is_empty()) {
+        return Step::Call("deliver-cancellation", json!({"request_id": request, "sequence": 1, "call_kind": "activity"}));
+    }
+    Step::Complete(if turn.has("ActivityScheduled") { vec![] } else { vec![schedule("act", json!({"start_to_close_timeout": 300}))] })
 }
 
 /// Takes three signals, one after the other, the first one in a shield. A
