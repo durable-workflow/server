@@ -302,6 +302,10 @@ impl<DB: Backend> Snapshot<DB> {
         true
     }
 
+    pub(super) fn holds_run(&mut self, run_id: &str) -> bool {
+        self.run(run_id).is_some()
+    }
+
     fn run(&mut self, run_id: &str) -> Option<RunEntry<DB::Row>> {
         if !self.current(RUNS) {
             return None;
@@ -417,7 +421,7 @@ fn same_columns<DB: Backend>(narrow: &DB::Row, full: &DB::Row) -> (Vec<(String, 
     (narrow, held)
 }
 
-fn assert_same<T: std::fmt::Debug + PartialEq>(what: &str, cached: T, real: T) {
+pub(super) fn assert_same<T: std::fmt::Debug + PartialEq>(what: &str, cached: T, real: T) {
     if cached != real {
         panic!("Server #1683 run snapshot served a stale {what}: cached {cached:?}, real read {real:?}");
     }
@@ -425,7 +429,7 @@ fn assert_same<T: std::fmt::Debug + PartialEq>(what: &str, cached: T, real: T) {
 
 store_methods! {
     /// The debug check's real read, which is neither counted nor observed.
-    fn shadow_query(sql: &'static str) -> sqlx::query::Query<'static, DB, DB::Arguments> {
+    pub(super) fn shadow_query(sql: &'static str) -> sqlx::query::Query<'static, DB, DB::Arguments> {
         sqlx::query(sqlx::AssertSqlSafe(DB::statement(sql)))
     }
 
@@ -514,24 +518,6 @@ store_methods! {
             return Ok(entry.row);
         }
         Ok(Arc::new(Self::query(narrow).bind(run_id).fetch_one(&mut **tx).await?))
-    }
-
-    /// A run's last history sequence: the allocator's, once this transaction
-    /// wrote history and still holds the run's row.
-    pub(super) async fn run_last_history_sequence(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<i64> {
-        const LAST: &str = "SELECT last_history_sequence FROM workflow_runs WHERE id=$1";
-        if tx.snapshot.run(run_id).is_some()
-            && let Some(remembered) = tx.history_sequences.get(run_id).copied()
-        {
-            if cfg!(debug_assertions) {
-                let real = Self::shadow_query(LAST).bind(run_id).fetch_optional(&mut **tx).await?;
-                assert_same("last history sequence", Some(remembered),
-                    real.map(|row| DB::number(&row, "last_history_sequence")).transpose()?);
-            }
-            return Ok(remembered);
-        }
-        let row = Self::query(LAST).bind(run_id).fetch_one(&mut **tx).await?;
-        DB::number(&row, "last_history_sequence")
     }
 
     /// [`RUN_WAITING_SQL`], patched into the snapshot.

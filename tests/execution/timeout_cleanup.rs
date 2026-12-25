@@ -803,10 +803,11 @@ async fn a_time_limit_closes_a_run_without_room_for_a_cleanup() {
         let (status, started) = start_with(&app, workflow, json!({"execution_timeout_seconds": 120, "timeout_cleanup_seconds": 90})).await;
         assert_eq!(status, StatusCode::CREATED, "{started}");
         let first = cleanup_poll(&app, "cleanup-worker").await;
-        let (status, body) = cleanup_finish(&app, &first, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
+        let timer = long_histories::timer(&app, &first, workflow == "no-room").await;
+        let (status, body) = cleanup_finish(&app, &first, json!([timer])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         if workflow == "no-room" {
-            long_histories::fill(&app, &database, &started["workflow_id"], &started["run_id"], 10_010).await;
+            long_histories::fill(&app, &database, &started["workflow_id"], &started["run_id"], long_histories::TOO_MANY).await;
         }
         runs.push(started);
     }
@@ -825,7 +826,7 @@ async fn a_time_limit_closes_a_run_without_room_for_a_cleanup() {
     assert!(states[1]["cancellation_request"].is_object(), "{}", states[1]);
     let (status, listed) = request(&app, "GET", &format!("/api/workflows/no-room/runs/{}/observation", runs[0]["run_id"].as_str().unwrap()), Value::Null).await;
     assert_eq!((status, &listed["timeout_cleanup"]["outcome"]), (StatusCode::OK, &json!("failed")), "{listed}");
-    assert!(states[0].to_string().contains("No cleanup ran: the history has more than 10,000 events."), "{}", states[0]);
+    assert!(states[0].to_string().contains("No cleanup ran: the history has more than 50,000 events and open cancellation scopes."), "{}", states[0]);
     runtime.close().await;
     database.remove().await;
 }

@@ -2757,6 +2757,12 @@ or fan-out of 160. Continue-as-new is recommended at 10,000 events, 5 MiB,
 or fan-out of 200. Reaching any one dimension changes the pressure state.
 The Server does not cap history per run. Continue-as-new from workflow code is what bounds a long-lived history.
 
+One operation has a limit: a workflow can open or cancel a cancellation scope
+only while its history has at most 50,000 events. Beyond that the Server
+answers 422 `history_too_long_for_cancellation_scope`. Every other step works. If
+such a run has a scope and is cancelled, it closes at once without a cleanup, and
+its message says so. A run without scopes gets its cleanup.
+
 Plan a continuation when a run reaches `approaching`. Carry the state needed
 by the next run explicitly through the SDK's continue-as-new command, and
 check the resulting run chain. Watch workflow-task latency, repairs and

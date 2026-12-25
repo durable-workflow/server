@@ -454,6 +454,7 @@ where
             let page = Self::query(DB::SUMMARY_HISTORY_SQL)
                 .bind(run_id)
                 .bind(history.count)
+                .bind(history.count + 16)
                 .fetch_all(&mut **tx)
                 .await?;
             if page.is_empty() {

@@ -356,6 +356,24 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
+    /// A run's last history sequence: the allocator's, once this transaction
+    /// wrote history and still holds the run's row.
+    pub(super) async fn last_history_sequence(&mut self, run_id: &str) -> Result<i64> {
+        const LAST: &str = "SELECT last_history_sequence FROM workflow_runs WHERE id=$1";
+        if self.snapshot.holds_run(run_id)
+            && let Some(remembered) = self.history_sequences.get(run_id).copied()
+        {
+            if cfg!(debug_assertions) {
+                let real = Store::<DB>::shadow_query(LAST).bind(run_id).fetch_optional(&mut **self).await?;
+                super::run_snapshot::assert_same("last history sequence", Some(remembered),
+                    real.map(|row| DB::number(&row, "last_history_sequence")).transpose()?);
+            }
+            return Ok(remembered);
+        }
+        let row = Store::<DB>::query(LAST).bind(run_id).fetch_one(&mut **self).await?;
+        DB::number(&row, "last_history_sequence")
+    }
+
     pub(super) async fn continuation_savepoint(&mut self) -> Result<ContinuationSavepoint<DB>> {
         Self::control(self, "SAVEPOINT dw_activity_continuation").await?;
         Ok(ContinuationSavepoint { run_tags: self.run_tags.clone(), summaries: self.summaries.clone(),

@@ -51,7 +51,7 @@ store_methods! {
         // counter is answered from it, and the row is patched or read again.
         Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":null}), None, None).await.unwrap();
         let remembered = *tx.history_sequences.get(run_id).unwrap();
-        let (last, counts) = super::sql_counts::measure(Self::run_last_history_sequence(&mut tx, run_id)).await;
+        let (last, counts) = super::sql_counts::measure(tx.last_history_sequence(run_id)).await;
         assert_eq!((last.unwrap(), counts.total()), (remembered, 0));
         let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
         assert_eq!(DB::number(&row.unwrap(), "last_history_sequence").unwrap(), remembered);
@@ -133,7 +133,7 @@ store_methods! {
 
         // A probe through the run's last sequence that finds nothing answers
         // later probes until an activation is recorded.
-        let last = Self::run_last_history_sequence(&mut tx, run_id).await.unwrap();
+        let last = tx.last_history_sequence(run_id).await.unwrap();
         let probe = "SELECT 1 FROM dw_sdk_behavior_flag_activations";
         // An earlier cutoff proves nothing about later sequences.
         assert!(!Self::transition_activation_through(&mut tx, run_id, last - 1).await.unwrap());

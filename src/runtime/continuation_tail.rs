@@ -70,7 +70,7 @@ store_methods! {
     pub(super) async fn continuation_tail(
         &self, tx: &mut super::transaction::Transaction<'_, DB>, run_id: &str, namespace: &str, after_sequence: i64,
     ) -> Result<Tail> {
-        let last_sequence = Self::run_last_history_sequence(tx, run_id).await?;
+        let last_sequence = tx.last_history_sequence(run_id).await?;
         if self.workflow_turn_mode.reads_sdk_behavior_flags()
             && Self::transition_activation_through(tx, run_id, last_sequence).await?
         {
