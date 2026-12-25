@@ -406,7 +406,7 @@ fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>
             },
         };
         let message = nested_string(attempt, "message", &path, errors).and(attempt["message"].as_str());
-        let exception_type = nested_string(attempt, "exception_type", &path, errors);
+        let exception_type = nested_string(attempt, "exception_type", &path, errors).and(attempt["exception_type"].as_str()).map(str::to_owned);
         if attempt_outcome != "completed" && message.is_none() {
             errors.set(format!("{path}.message"), "Failed, timed out, and cancelled local activity attempts require a message.");
         }
@@ -736,7 +736,7 @@ pub(super) fn normalize(commands: &[Value], external: &PreparedCommands) -> Resu
         if outcome != "completed" && message.as_deref().is_none_or(|message| message.trim().is_empty()) {
             errors.set(format!("commands.{index}.message"), "Failed, timed out, and cancelled local activities require a message.");
         }
-        let exception_type = command_string(command, "exception_type", index, &mut errors);
+        let exception_type = command_string(command, "exception_type", index, &mut errors).and(command["exception_type"].as_str()).map(str::to_owned);
         let failure_details = failure_details(command, &outcome, index, &mut errors)?;
         if let Some(attempts) = attempts {
             records.insert(index, Record {
@@ -1180,7 +1180,7 @@ store_methods! {
                 Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,CASE WHEN $6='true' THEN TRUE ELSE FALSE END,FALSE,'',$7,'',0,'',$8,$9)")
                     .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(if timed_out { "timeout" } else { "activity" })
                     .bind(if timed_out { "timeout" } else { "activity" }).bind(if non_retryable { "true" } else { "false" })
-                    .bind(super::workflow_failures::stored_message(&message).as_ref()).bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
+                    .bind(super::report_columns::text(&message).as_ref()).bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
                 terminal["failure_id"] = json!(failure_id);
                 if timed_out {
                     terminal["failure_category"] = json!("timeout");

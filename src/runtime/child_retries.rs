@@ -96,7 +96,7 @@ pub(super) fn non_retryable(policy: &Value, failure: Option<(bool, Option<String
     if let Some((_, Some(class))) = failure {
         candidates.push(class);
     }
-    candidates.iter().any(|candidate| !candidate.is_empty() && types.contains(candidate))
+    candidates.iter().any(|candidate| types.iter().any(|name| name == candidate.trim()))
 }
 
 /// The policy's delays in seconds.

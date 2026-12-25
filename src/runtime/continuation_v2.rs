@@ -200,7 +200,7 @@ fn valid_saved_answer(answer: &Value, task_id: &str, run_id: &str, attempt: &Val
 store_methods! {
     /// The stored v2 decision for exactly this request, if any.
     fn continuation_v2_receipt(task: &DB::Row, request_hash: &str) -> Result<Option<Value>> {
-        let Some(receipt) = DB::optional_document_row(task, "receipt")? else { return Ok(None); };
+        let Some(receipt) = DB::optional_document_row(task, "receipt")?.map(super::report_columns::received) else { return Ok(None); };
         let Some(wrapper) = receipt.get(RECEIPT) else { return Ok(None); };
         let stored_owner = DB::optional_string(task, "lease_owner")?;
         let valid = exact_fields(wrapper, &["version", "request_hash", "answer"])

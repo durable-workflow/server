@@ -1225,7 +1225,8 @@ where
                     "UPDATE workflow_update_validation_tasks SET status='failed',rejection_reason=$1,rejection_message=$2,failure_type=$3,validation_errors=$4,rejected_at=NULL,failed_at=$5,lease_expires_at=NULL,updated_at=$6 WHERE id=$7"
                 };
                 Self::query(sql)
-                    .bind(reason).bind(message).bind(failure_type)
+                    .bind(super::report_columns::name(reason).as_ref()).bind(super::report_columns::text(&message).as_ref())
+                    .bind(failure_type.map(super::report_columns::name).as_deref())
                     .bind(DB::document(&errors)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id)
                     .execute(&mut *tx)
                     .await?;

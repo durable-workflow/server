@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::{Database, Encode, MySql, Pool, Postgres, Row, Sqlite, Transaction, Type, types::Json};
 use std::borrow::Cow;
 
-use super::{Result, mysql, postgres, schema, schema_upgrade};
+use super::{Result, mysql, postgres, report_columns::json_with_nul, schema, schema_upgrade};
 
 /// Redrive's copy of the source run's memos and search attributes, with the
 /// dialect's quoting of the `key` column.
@@ -199,21 +199,21 @@ where
 // in a run a redrive started, the activity results it reuses, which have no
 // `activity_executions` row there.
 macro_rules! history_payload_references {
-    ($reference:literal, $column:literal) => {
+    ($reference:expr, $column:literal) => {
         concat!("SELECT h.payload FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
             $column, "=$1 AND (h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ", $reference, " IS NOT NULL")
     };
 }
 
 macro_rules! retained_history_payload {
-    ($reference:literal, $column:literal) => {
+    ($reference:expr, $column:literal) => {
         concat!("SELECT COUNT(*) FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
             $column, "<>$1 AND r.details_pruned_at IS NULL AND (h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ", $reference, "=$2")
     };
 }
 
 macro_rules! history_payload_reference_queries {
-    ($reference:literal) => {
+    ($reference:expr) => {
         [
             [history_payload_references!($reference, "r.id"), history_payload_references!($reference, "r.namespace")],
             [retained_history_payload!($reference, "r.id"), retained_history_payload!($reference, "r.namespace")],
@@ -222,7 +222,7 @@ macro_rules! history_payload_reference_queries {
 }
 
 macro_rules! turn_input_through_sql {
-    ($types:literal, $not:literal, $group_metadata:literal, $run:literal, $input_cut:literal, $turn_cut:literal) => {
+    ($types:literal, $not:literal, $group_metadata:expr, $run:literal, $input_cut:literal, $turn_cut:literal) => {
         concat!("SELECT i.history_sequence FROM dw_workflow_turn_inputs i \
             JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence ",
             "JOIN dw_workflow_turns t ON t.workflow_run_id=i.workflow_run_id AND t.turn_sequence=i.turn_sequence ",
@@ -242,9 +242,9 @@ macro_rules! replay_census_sql {
     (postgres) => {
         replay_census_sql!(
             "json_typeof(payload->'_server_workflow_turn_enrollment')='boolean' AND payload->>'_server_workflow_turn_enrollment'='true'",
-            "json_typeof(payload->'exception'->'causes')='array'",
-            "activity_options->>'execution_mode'='local' AND activity_options->>'cancellation_policy' IS NOT NULL",
-            "e.payload->'parallel_group_id' IS NOT NULL OR e.payload->'parallel_group_path'->0 IS NOT NULL",
+            concat!("json_typeof(", json_with_nul!("payload"), "->'exception'->'causes')='array'"),
+            concat!(json_with_nul!("activity_options"), "->>'execution_mode'='local' AND ", json_with_nul!("activity_options"), "->>'cancellation_policy' IS NOT NULL"),
+            concat!(json_with_nul!("e.payload"), "->'parallel_group_id' IS NOT NULL OR ", json_with_nul!("e.payload"), "->'parallel_group_path'->0 IS NOT NULL"),
             "payload::text")
     };
     (sqlite) => {
@@ -263,7 +263,7 @@ macro_rules! replay_census_sql {
             "JSON_EXTRACT(e.payload,'$.parallel_group_id') IS NOT NULL OR JSON_EXTRACT(e.payload,'$.parallel_group_path[0]') IS NOT NULL",
             "CAST(payload AS CHAR)")
     };
-    ($tracking:literal, $cause:literal, $local_policy:literal, $group_metadata:literal, $started_text:literal) => {
+    ($tracking:literal, $cause:expr, $local_policy:expr, $group_metadata:expr, $started_text:literal) => {
         concat!(
             "SELECT CASE WHEN EXISTS (SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 ",
             "UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND ", $tracking,
@@ -305,7 +305,7 @@ macro_rules! replay_census_sql {
 }
 
 macro_rules! replay_turn_input_sql {
-    ($group_metadata:literal) => {
+    ($group_metadata:expr) => {
         // Match portable import's distinction between plain child outcomes and
         // group applications. Timer inputs use the scalar turn contract.
         const PLAIN_CHILD_TURN_INPUT_SQL: &str = concat!(turn_input_through_sql!(
@@ -391,19 +391,19 @@ pub(super) trait Backend: Database {
     const WAIT_POSITION_MOVES: &str = "WITH clocks AS (SELECT id,wait_id,position,opened_at,EXTRACT(EPOCH FROM opened_at) AS seconds FROM workflow_run_waits WHERE workflow_run_id=$1), ordinals AS (SELECT id,position,ROW_NUMBER() OVER (ORDER BY CASE WHEN opened_at IS NULL THEN 1 ELSE 0 END,ROUND((CASE WHEN seconds<0 THEN 2*FLOOR(seconds)-seconds ELSE seconds END)*1000),wait_id)-1 AS ordinal FROM clocks) SELECT id,ordinal FROM ordinals WHERE position IS DISTINCT FROM ordinal ORDER BY ordinal LIMIT 100";
     const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::SUMMARY_UPSERT_SQL;
     const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS TEXT) AS payload_json FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
-    const OBSERVATION_FAILURE_EVENT: &str = "SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND payload->>'failure_id'=$2 AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1";
+    const OBSERVATION_FAILURE_EVENT: &str = concat!("SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND ", json_with_nul!("payload"), "->>'failure_id'=$2 AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1");
     // Opted-in open runs whose recorded work deadline (Server #1201) has
     // passed, without a cooperative request. `WorkflowStarted` holds the
     // deadlines as Carbon ISO-8601 UTC strings, which order as text; the
     // caller recomputes the exact deadline before entering cleanup.
-    const TIMEOUT_CLEANUP_DUE: &str = "SELECT r.id FROM workflow_runs r JOIN workflow_history_events e ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) AND ((CASE WHEN CAST(e.payload AS text) NOT LIKE '%\\u0000%' THEN e.payload->'timeout_cleanup'->'work_deadlines'->>'execution' END)<=$1 OR (CASE WHEN CAST(e.payload AS text) NOT LIKE '%\\u0000%' THEN e.payload->'timeout_cleanup'->'work_deadlines'->>'run' END)<=$2) ORDER BY r.id LIMIT $3";
+    const TIMEOUT_CLEANUP_DUE: &str = concat!("SELECT r.id FROM workflow_runs r JOIN workflow_history_events e ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) AND (", json_with_nul!("e.payload"), "->'timeout_cleanup'->'work_deadlines'->>'execution'<=$1 OR ", json_with_nul!("e.payload"), "->'timeout_cleanup'->'work_deadlines'->>'run'<=$2) ORDER BY r.id LIMIT $3");
     const OBSERVATION_ATTRIBUTES: &str = "SELECT \"key\" AS attribute_key,type,value_string,value_keyword,value_int,value_float,CASE WHEN value_bool IS NULL THEN NULL WHEN value_bool THEN 1 ELSE 0 END AS value_bool,value_datetime,value_keyword_list FROM workflow_search_attributes WHERE workflow_run_id=$1 AND workflow_instance_id=$2 AND \"key\" IN ($3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ORDER BY \"key\" LIMIT 20";
-    const ACTIVITY_HEARTBEAT_CHECKPOINT_SQL: &str = "SELECT payload FROM workflow_history_events \
+    const ACTIVITY_HEARTBEAT_CHECKPOINT_SQL: &str = concat!("SELECT payload FROM workflow_history_events \
         WHERE workflow_run_id=$1 AND event_type='ActivityHeartbeatRecorded' \
-        AND json_typeof(payload->'activity_execution_id')='string' AND payload->>'activity_execution_id'=$2 \
-        AND payload #>> '{progress,details}' IS NOT NULL ORDER BY sequence DESC LIMIT 1";
-    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("h.payload->'result'->'external_payload'->>'reference_id'");
-    const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (payload->>'activity_execution_id'=$2 OR payload->'activity'->>'id'=$3) ORDER BY sequence DESC LIMIT 1";
+        AND json_typeof(", json_with_nul!("payload"), "->'activity_execution_id')='string' AND ", json_with_nul!("payload"), "->>'activity_execution_id'=$2 \
+        AND ", json_with_nul!("payload"), " #>> '{progress,details}' IS NOT NULL ORDER BY sequence DESC LIMIT 1");
+    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!(concat!(json_with_nul!("h.payload"), "->'result'->'external_payload'->>'reference_id'"));
+    const ACTIVITY_RESULT_EVENT_SQL: &str = concat!("SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (", json_with_nul!("payload"), "->>'activity_execution_id'=$2 OR ", json_with_nul!("payload"), "->'activity'->>'id'=$3) ORDER BY sequence DESC LIMIT 1");
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS BIGINT) FROM runtime_external_payloads WHERE namespace=$1";
     const WORKER_REGISTRATION_SQL: &str = super::store::WORKER_REGISTRATION_SQL;
     const TASK_CANDIDATES_SQL: &str = super::store::TASK_CANDIDATES_SQL;
@@ -412,27 +412,27 @@ pub(super) trait Backend: Database {
     const POLL_WAKE_TASKS_SQL: &str = super::cross_kind_poll::TASKS_SQL;
     const POLL_RECEIPT_CLEANUP_SQL: &str = super::store::POLL_RECEIPT_CLEANUP_SQL;
     const TIMER_TASK_SQL: &str;
-    const TIMER_SCHEDULE_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='TimerScheduled' AND payload->>'timer_id'=$2 ORDER BY sequence DESC LIMIT 1";
-    const WORKFLOW_TURN_TIMER_SQL: &str = "SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=$1 AND e.event_type='TimerFired' AND e.payload->>'timer_id'=$2 ORDER BY e.sequence LIMIT 2";
+    const TIMER_SCHEDULE_SQL: &str = concat!("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='TimerScheduled' AND ", json_with_nul!("payload"), "->>'timer_id'=$2 ORDER BY sequence DESC LIMIT 1");
+    const WORKFLOW_TURN_TIMER_SQL: &str = concat!("SELECT e.id,e.sequence,e.payload,i.turn_sequence FROM workflow_history_events e LEFT JOIN dw_workflow_turn_inputs i ON i.workflow_run_id=e.workflow_run_id AND i.history_sequence=e.sequence WHERE e.workflow_run_id=$1 AND e.event_type='TimerFired' AND ", json_with_nul!("e.payload"), "->>'timer_id'=$2 ORDER BY e.sequence LIMIT 2");
     /// Server #1477: a retained activity failure cause chain through a
     /// history sequence. Its readers must have registered the v1 reader.
-    const FAILURE_CAUSE_READER_SQL: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<=$2 AND event_type IN ('ActivityRetryScheduled','ActivityFailed') AND json_typeof(payload->'exception'->'causes')='array' LIMIT 1";
+    const FAILURE_CAUSE_READER_SQL: &str = concat!("SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<=$2 AND event_type IN ('ActivityRetryScheduled','ActivityFailed') AND json_typeof(", json_with_nul!("payload"), "->'exception'->'causes')='array' LIMIT 1");
     const WORKFLOW_TURN_TRACKING_SQL: &str = "SELECT 1 FROM dw_workflow_turns WHERE workflow_run_id=$1 UNION ALL SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND json_typeof(payload->'_server_workflow_turn_enrollment')='boolean' AND payload->>'_server_workflow_turn_enrollment'='true' LIMIT 1";
-    replay_turn_input_sql!("e.payload->'parallel_group_id' IS NOT NULL OR e.payload->'parallel_group_path'->0 IS NOT NULL");
+    replay_turn_input_sql!(concat!(json_with_nul!("e.payload"), "->'parallel_group_id' IS NOT NULL OR ", json_with_nul!("e.payload"), "->'parallel_group_path'->0 IS NOT NULL"));
     /// Server #1683: the eligibility probes as one statement ([`replay_census_sql`]).
     const REPLAY_CENSUS_SQL: &str = replay_census_sql!(postgres);
     const CANCEL_TIMER_TASK_SQL: &str = "UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE workflow_run_id=$1 AND task_type='timer' AND status IN ('ready','leased') AND payload->>'timer_id'=$2";
     /// The history sequence of a signal's `SignalReceived` event.
-    const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND payload->>'signal_id'=$2 ORDER BY sequence LIMIT 1";
+    const SIGNAL_RECEIVED_SEQUENCE_SQL: &str = concat!("SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalReceived' AND ", json_with_nul!("payload"), "->>'signal_id'=$2 ORDER BY sequence LIMIT 1");
     /// .github#232: whether a run's history records an explicit group
     /// policy outside the three bound names (a worker's supported policies,
     /// padded with an impossible empty name). A member's opening carries its
     /// group's immutable policy, so the openings are enough.
-    const UNSUPPORTED_GROUP_POLICY_HISTORY: &str = "SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND payload->>'parallel_group_policy' IS NOT NULL AND payload->>'parallel_group_policy' NOT IN ($2,$3,$4) LIMIT 1";
+    const UNSUPPORTED_GROUP_POLICY_HISTORY: &str = concat!("SELECT 1 FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND ", json_with_nul!("payload"), "->>'parallel_group_policy' IS NOT NULL AND ", json_with_nul!("payload"), "->>'parallel_group_policy' NOT IN ($2,$3,$4) LIMIT 1");
     /// The distinct explicit group policies a run's history records.
-    const RECORDED_GROUP_POLICIES: &str = "SELECT DISTINCT payload->>'parallel_group_policy' AS policy FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND payload->>'parallel_group_policy' IS NOT NULL";
-    const PARALLEL_GROUP_HISTORY_SQL: &str = "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<$2 AND payload->'parallel_group_path'->0->>'parallel_group_id'=$3 ORDER BY sequence";
-    const PARALLEL_GROUP_ORIGIN_SQL: &str = "SELECT id,sequence,event_type,workflow_command_id,payload,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ChildCancellationRequested' AND payload->>'root_request_id'=$2 ORDER BY sequence LIMIT 1";
+    const RECORDED_GROUP_POLICIES: &str = concat!("SELECT DISTINCT ", json_with_nul!("payload"), "->>'parallel_group_policy' AS policy FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND ", json_with_nul!("payload"), "->>'parallel_group_policy' IS NOT NULL");
+    const PARALLEL_GROUP_HISTORY_SQL: &str = concat!("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<$2 AND ", json_with_nul!("payload"), "->'parallel_group_path'->0->>'parallel_group_id'=$3 ORDER BY sequence");
+    const PARALLEL_GROUP_ORIGIN_SQL: &str = concat!("SELECT id,sequence,event_type,workflow_command_id,payload,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='ChildCancellationRequested' AND ", json_with_nul!("payload"), "->>'root_request_id'=$2 ORDER BY sequence LIMIT 1");
     // PostgreSQL compares text case-sensitively.
     const RUN_COMMANDS_SQL: &str =
         super::store::run_commands_sql!(
@@ -440,16 +440,16 @@ pub(super) trait Backend: Database {
         "substr(c.payload,1,30)='dw-native-external-payload-v1:'",
         "substr(c.payload,1,23)='dw-external-payload:v1:'"
     );
-    const SELECTION_RESOLUTION_SQL: &str = "SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionResolved' AND payload->>'selection_group_id'=$2 ORDER BY sequence LIMIT 1";
+    const SELECTION_RESOLUTION_SQL: &str = concat!("SELECT id,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionResolved' AND ", json_with_nul!("payload"), "->>'selection_group_id'=$2 ORDER BY sequence LIMIT 1");
     // Frozen run command/task repair counters use each backend's actual width.
     const REPAIR_COUNTER_MAX: i64 = i32::MAX as i64;
     const ACTIVITY_OPEN_TASK_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status IN ('ready','leased') AND payload->>'activity_execution_id'=$2 ORDER BY id LIMIT 1";
     // Local activities in the namespace, as PHP's operator metrics count them.
-    const LOCAL_ACTIVITY_EXECUTIONS: &str = "SELECT status FROM activity_executions WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND activity_options->>'execution_mode'='local'";
-    const LOCAL_ACTIVITY_ATTEMPTS: &str = "SELECT p.status FROM activity_attempts p JOIN activity_executions a ON a.id=p.activity_execution_id WHERE p.workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND a.activity_options->>'execution_mode'='local'";
+    const LOCAL_ACTIVITY_EXECUTIONS: &str = concat!("SELECT status FROM activity_executions WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND ", json_with_nul!("activity_options"), "->>'execution_mode'='local'");
+    const LOCAL_ACTIVITY_ATTEMPTS: &str = concat!("SELECT p.status FROM activity_attempts p JOIN activity_executions a ON a.id=p.activity_execution_id WHERE p.workflow_run_id IN (SELECT id FROM workflow_runs WHERE namespace=$1) AND ", json_with_nul!("a.activity_options"), "->>'execution_mode'='local'");
     // `PreparedLocalActivityPolicy::canReplayRun`: the run's local activities
     // with an authored cancellation policy.
-    const LOCAL_POLICY_EXECUTIONS: &str = "SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1 AND activity_options->>'execution_mode'='local' AND activity_options->>'cancellation_policy' IS NOT NULL";
+    const LOCAL_POLICY_EXECUTIONS: &str = concat!("SELECT COUNT(*) FROM activity_executions WHERE workflow_run_id=$1 AND ", json_with_nul!("activity_options"), "->>'execution_mode'='local' AND ", json_with_nul!("activity_options"), "->>'cancellation_policy' IS NOT NULL");
     const QUERY_CACHE_GET: &str =
         "SELECT value,expiration FROM dw_query_cache WHERE \"key\"=$1";
     const QUERY_CACHE_GET_PAIR: &str = "SELECT 0 AS cache_part,value,expiration FROM dw_query_cache WHERE \"key\"=$1 UNION ALL SELECT 1 AS cache_part,value,expiration FROM dw_query_cache WHERE \"key\"=$2";
@@ -474,7 +474,7 @@ pub(super) trait Backend: Database {
     /// transactions over one poll request ID run one at a time.
     /// A worker session's running activity attempts held by its owner,
     /// other than one task (`activeActivityCount`).
-    const SESSION_RUNNING_ATTEMPTS: &str = "SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND e.activity_options->'worker_session'->>'session_id'=$4 AND p.workflow_task_id<>$5";
+    const SESSION_RUNNING_ATTEMPTS: &str = concat!("SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND ", json_with_nul!("e.activity_options"), "->'worker_session'->>'session_id'=$4 AND p.workflow_task_id<>$5");
     const QUERY_CACHE_LOCK: &str = "INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ($1,$2,$3) ON CONFLICT (\"key\") DO UPDATE SET expiration=dw_query_cache.expiration";
     /// `WorkflowTaskKindSelector`: create the queue's cursor at
     /// `update_validation` if it is missing, and lock it.
@@ -840,7 +840,7 @@ impl Backend for Postgres {
     type EncodedOptionalTime = Option<NaiveDateTime>;
     type EncodedDocument = PostgresDocument;
     const TIMER_TASK_SQL: &str = "SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='timer' AND status='ready' AND payload->>'timer_id'=$2 AND namespace=$3";
-    const WORKFLOW_TURN_SIGNAL_SQL: &str = "SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=$1 AND s.id=$2 AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=$3 AND i.turn_sequence<=$4 AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND e.payload->>'workflow_signal_id'=s.id)))";
+    const WORKFLOW_TURN_SIGNAL_SQL: &str = concat!("SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=$1 AND s.id=$2 AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=$3 AND i.turn_sequence<=$4 AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND ", json_with_nul!("e.payload"), "->>'workflow_signal_id'=s.id)))");
     const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(octet_length(payload::text)) OVER (ORDER BY sequence) AS page_bytes FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4) AS page WHERE page_bytes<=8388608 ORDER BY sequence";
     fn bind_time(time: DateTime<Utc>) -> NaiveDateTime {
         time.naive_utc()
@@ -1497,4 +1497,30 @@ async fn mysql_ownership_lock(tx: &mut Transaction<'_, MySql>) -> Result<()> {
     sqlx::query("SELECT engine FROM dw_server_schema WHERE engine='rust-development' AND version=? FOR UPDATE")
         .bind(schema_upgrade::VERSION).fetch_one(&mut **tx).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod json_with_nul_tests {
+    /// A PostgreSQL query that reads into an event, or into an activity's
+    /// options with a late heartbeat, has to use `json_with_nul!`. Without it,
+    /// one report with a NUL stops the query. A task's payload has none.
+    #[test]
+    fn every_query_that_can_meet_a_nul_is_guarded() {
+        let mut guarded = 0;
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/runtime")).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|kind| kind != "rs") || path.to_string_lossy().ends_with("_tests.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for line in source.split("mod json_with_nul_tests").next().unwrap().lines() {
+                guarded += line.matches("json_with_nul!(\"").count();
+                let bare = ["payload", "activity_options"].iter().any(|column| ["->", " ->", "#>", " #>", "::jsonb", " AS jsonb"].iter()
+                    .any(|read| line.contains(&format!("{column}{read}"))));
+                let task = line.contains("workflow_tasks") || line.contains("_server_workflow_turn_enrollment") || line.contains("(t.payload->>");
+                assert!(!bare || task, "{}: {line}", path.display());
+            }
+        }
+        assert!(guarded > 25, "{guarded}");
+    }
 }

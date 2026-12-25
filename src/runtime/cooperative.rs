@@ -1144,7 +1144,7 @@ where
         }
         let failure_id = id();
         Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_run',$3,'cancelled','cancelled',FALSE,'',$4,'',0,'',$5,$6)")
-            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(super::workflow_failures::stored_message(&message).as_ref())
+            .bind(&failure_id).bind(&run_id).bind(&run_id).bind(super::report_columns::text(&message).as_ref())
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         Self::query("UPDATE workflow_runs SET status='cancelled',closed_reason=$1,output=NULL,closed_at=$2,last_progress_at=$3 WHERE id=$4")
             .bind(closed_reason).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;

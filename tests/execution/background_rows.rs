@@ -51,7 +51,7 @@ async fn a_run_that_a_pass_cannot_handle_does_not_stop_the_others() {
     // On PostgreSQL also one that a statement over many runs can't read.
     if matches!(database, TestDatabase::Postgres { .. }) {
         database.execute("UPDATE workflow_runs SET execution_deadline_at='2037-01-01 00:00:00' WHERE workflow_instance_id='bad-timer'").await;
-        database.execute("UPDATE workflow_history_events SET payload='{\"message\":\"a\\u0000b\"}' WHERE event_type='WorkflowStarted' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad-timer')").await;
+        database.execute("UPDATE workflow_history_events SET payload='{\"message\":\"a\\ud800b\"}' WHERE event_type='WorkflowStarted' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad-timer')").await;
     }
     for sql in [
         "UPDATE workflow_runs SET cancellation_deadline_at='2020-01-01 00:00:00' WHERE workflow_instance_id LIKE '%-cancelled'",

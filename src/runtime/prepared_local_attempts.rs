@@ -271,7 +271,7 @@ fn report(raw: &Value) -> Option<Value> {
             let message = raw["message"].as_str()?;
             let exception_type = match raw.get("exception_type") {
                 None => None,
-                Some(value) => Some(value.as_str().filter(|text| !text.trim().is_empty() && text.len() <= 255)?),
+                Some(value) => Some(value.as_str().filter(|text| !text.trim().is_empty())?),
             };
             let non_retryable = match raw.get("non_retryable") {
                 None => false,
@@ -1636,7 +1636,7 @@ store_methods! {
             tx.charge_rows(1)?;
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,FALSE,FALSE,'',$6,'',0,'',$7,$8)")
                 .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(propagation).bind(category)
-                .bind(super::workflow_failures::stored_message(&message).as_ref())
+                .bind(super::report_columns::text(&message).as_ref())
                 .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
             let stored_exception = if kind.is_some() { None } else { Some(exception.as_str()) };
             Self::query("UPDATE activity_executions SET status='failed',exception=COALESCE($1,exception),closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
@@ -2340,7 +2340,7 @@ store_methods! {
                 tx.charge_rows(1)?;
                 Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,'activity','activity',CASE WHEN $4='true' THEN TRUE ELSE FALSE END,FALSE,'',$5,'',0,'',$6,$7)")
                     .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(if non_retryable { "true" } else { "false" })
-                    .bind(super::workflow_failures::stored_message(message.as_str().unwrap_or_default()).as_ref())
+                    .bind(super::report_columns::text(message.as_str().unwrap_or_default()).as_ref())
                     .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
                 Self::query("UPDATE activity_executions SET status='failed',exception=$1,closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
                     .bind(exception).bind(DB::bind_time(at)).bind(&execution_id).execute(&mut **tx).await?;

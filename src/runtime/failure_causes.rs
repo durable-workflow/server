@@ -74,7 +74,6 @@ fn message(rule: &str) -> &'static str {
         "entry_shape" => "Each cause must be an object with exactly the members type and message.",
         "not_a_string" => "A cause type and message must be JSON strings.",
         "blank" => "A cause type and message must not be empty or only whitespace.",
-        "nul_character" => "A cause type or message must not contain U+0000.",
         "type_too_long" => "A cause type exceeds the maximum UTF-8 length.",
         "message_too_long" => "A cause message exceeds the maximum UTF-8 length.",
         "encoded_too_large" => "The compact JSON encoding of the cause list exceeds the maximum size.",
@@ -137,9 +136,6 @@ pub(super) fn admit(value: &Value, path: &str) -> Result<Causes, Refusal> {
             let text = fields[field].as_str().ok_or_else(|| Refusal::at("not_a_string", at.as_str()))?;
             if super::validation::trimmed(text).is_empty() {
                 return Err(Refusal::at("blank", at));
-            }
-            if text.contains('\0') {
-                return Err(Refusal::at("nul_character", at));
             }
             if text.len() > limit {
                 return Err(Refusal::at(too_long, at));
@@ -262,7 +258,6 @@ mod tests {
             (json!([{"type": "t", "message": null}]), "not_a_string", "failure.causes.0.message"),
             (json!([{"type": "", "message": "m"}]), "blank", "failure.causes.0.type"),
             (json!([{"type": "t", "message": " \u{feff}\n"}]), "blank", "failure.causes.0.message"),
-            (json!([{"type": "t", "message": "a\u{0}b"}]), "nul_character", "failure.causes.0.message"),
             (json!([{"type": long_type, "message": "m"}]), "type_too_long", "failure.causes.0.type"),
             (json!([{"type": "t", "message": long_message}]), "message_too_long", "failure.causes.0.message"),
         ];

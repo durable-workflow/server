@@ -3893,7 +3893,7 @@ where
                     && DB::optional_string(&receipt, "lease_owner")?.as_deref() == Some(worker_id)
                     && DB::optional_instant(&receipt, "lease_expires_at")?.is_some_and(|expires| expires > at)
                 {
-                    let task = DB::document_row(&receipt, "response")?;
+                    let task = super::report_columns::received(DB::document_row(&receipt, "response")?);
                     if !super::activity_deliveries::poll_receipt_matches::<DB>(&receipt, &task, tx.activity_delivery_admission)? {
                         return Err(refuse(StatusCode::CONFLICT, "poll_cached_task_expired"));
                     }
@@ -4412,7 +4412,7 @@ where
             }
             if let Some(request_id) = request_id {
                 Self::query("INSERT INTO dw_poll_receipts(worker_id,kind,request_id,task_id,attempt,response,expires_at,namespace) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-                    .bind(worker_id).bind(kind).bind(request_id).bind(&task_id).bind(attempt).bind(DB::document(&claim)).bind(DB::bind_time(after(120))).bind(self.namespace.as_ref()).execute(&mut **tx).await?;
+                    .bind(worker_id).bind(kind).bind(request_id).bind(&task_id).bind(attempt).bind(DB::document(&super::report_columns::receipt(&claim))).bind(DB::bind_time(after(120))).bind(self.namespace.as_ref()).execute(&mut **tx).await?;
             }
             if let Some(request) = poll_request {
                 let mut answer = leased_answer(claim);
@@ -4710,7 +4710,7 @@ where
         // A waiting acknowledgement ends the task. After any other failure the
         // same task is offered again, after a pause that grows with each try.
         let failure = workflow_task_failure_shape(&body)?;
-        let message = failure["message"].as_str().unwrap_or_default();
+        let message = super::report_columns::text(failure["message"].as_str().unwrap_or_default());
         let promoted_refusal = failure.get("reason").and_then(Value::as_str)
             == Some(super::continuations::PROMOTED_BUILD_UNAVAILABLE);
         let kind = failure
@@ -4781,7 +4781,9 @@ where
             fields.insert(super::task_failures::CONSECUTIVE_FAULTS.into(), json!(faults));
             for (field, target) in [("type", "failure_type"), ("reason", "failure_reason"), ("sequence", "failure_sequence")] {
                 let value = match failure.get(field) {
-                    Some(Value::String(value)) => Some(value.trim()).filter(|value| !value.is_empty()).map(Value::from),
+                    // The task's payload is no history, so this is a column, too.
+                    Some(Value::String(value)) => Some(value.trim()).filter(|value| !value.is_empty())
+                        .map(|value| super::report_columns::name(value).into()),
                     value => value.filter(|value| value.is_i64()).cloned(),
                 };
                 match value {
@@ -4802,7 +4804,7 @@ where
                 _ => None,
             };
             Self::query("UPDATE workflow_tasks SET status='failed',lease_expires_at=NULL,last_error=$1,payload=$2,blocked_since=$3,updated_at=$4 WHERE id=$5")
-                .bind(message).bind(DB::document(&payload)).bind(DB::optional_time(blocked_since)).bind(DB::bind_time(failed_at))
+                .bind(message.as_ref()).bind(DB::document(&payload)).bind(DB::optional_time(blocked_since)).bind(DB::bind_time(failed_at))
                 .bind(task_id).execute(&mut *tx).await?;
             // Another turn takes the place of this one's retry.
             let other = Self::ready_turn(&mut tx, &run_id).await?;
@@ -4834,7 +4836,7 @@ where
                     carried[field] = payload[field].clone();
                 }
                 Self::query("UPDATE workflow_tasks SET payload=$1,last_error=$2,blocked_since=$3 WHERE id=$4")
-                    .bind(DB::document(&carried)).bind(message).bind(DB::optional_time(blocked_since)).bind(&other).execute(&mut *tx).await?;
+                    .bind(DB::document(&carried)).bind(message.as_ref()).bind(DB::optional_time(blocked_since)).bind(&other).execute(&mut *tx).await?;
             }
             tx.commit().await?;
             self.wake.notify_waiters();
@@ -5248,7 +5250,7 @@ where
         };
         if replay {
             let run_id = DB::string(&task, "workflow_run_id")?;
-            let receipt = DB::optional_document_row(&task, "receipt")?.unwrap_or_default();
+            let receipt = DB::optional_document_row(&task, "receipt")?.map(super::report_columns::received).unwrap_or_default();
             let completion = &receipt[COMPLETION_RECEIPT];
             let created = completion.get("created_task_ids").cloned().unwrap_or_else(|| json!([]));
             let run_status = match completion["run_status"].as_str() {
@@ -6640,7 +6642,7 @@ where
     ) -> Result<()> {
         Self::query("INSERT INTO dw_task_completions(task_id,receipt) VALUES ($1,$2)")
             .bind(task_id)
-            .bind(DB::document(body))
+            .bind(DB::document(&super::report_columns::receipt(body)))
             .execute(&mut **tx)
             .await?;
         Ok(())
@@ -6657,7 +6659,7 @@ where
         }
         // A waiting acknowledgement completes the lease without a command
         // receipt. A later completion must refuse it, not decode SQL NULL.
-        let receipt = DB::optional_document_row(task, "receipt")?
+        let receipt = DB::optional_document_row(task, "receipt")?.map(super::report_columns::received)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_not_leased"))?;
         let matches = match receipt.get(COMPLETION_RECEIPT) {
             Some(stored) => completion_receipt_matches(stored, body),
@@ -7773,8 +7775,8 @@ where
 /// `request` arguments come from a control-plane `input`, which PHP refuses
 /// as validation of `input.blob`; stored arguments keep `invalid`.
 /// The workflow task failure request PHP accepts: a lease owner, an
-/// attempt of at least 1, and a failure with a message and bounded optional
-/// fields. Returns the failure.
+/// attempt of at least 1, and a failure with a message and optional texts.
+/// Returns the failure.
 pub(super) fn workflow_task_failure_shape(body: &Value) -> Result<&serde_json::Map<String, Value>> {
     let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_task_failure");
     text(body, "lease_owner")?;
@@ -7785,12 +7787,8 @@ pub(super) fn workflow_task_failure_shape(body: &Value) -> Result<&serde_json::M
     if failure.get("message").and_then(Value::as_str).is_none_or(|message| message.trim().is_empty()) {
         return Err(invalid());
     }
-    for (field, limit) in [("type", 512), ("reason", 191), ("stack_trace", usize::MAX)] {
-        if failure.get(field).is_some_and(|value| {
-            !value.is_null() && value.as_str().is_none_or(|text| text.chars().count() > limit)
-        }) {
-            return Err(invalid());
-        }
+    if ["type", "reason", "stack_trace"].iter().any(|field| failure.get(*field).is_some_and(|value| !value.is_null() && !value.is_string())) {
+        return Err(invalid());
     }
     if failure.get("sequence").is_some_and(|value| !value.is_null() && value.as_i64().is_none_or(|sequence| sequence < 1)) {
         return Err(invalid());

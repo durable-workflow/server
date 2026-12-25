@@ -4,16 +4,16 @@ use super::*;
 // `durable-workflow/workflow`'s `PreparedLocalActivityTaskBridge` and the
 // retired Laravel Server's `PreparedLocalActivityController` served.
 
-const PREPARED: &str = "prepared_local_activities";
+pub(super) const PREPARED: &str = "prepared_local_activities";
 
-async fn register(app: &Router, worker: &str, capabilities: Value) {
+pub(super) async fn register(app: &Router, worker: &str, capabilities: Value) {
     let registered = request_protocol(app, "POST", "/api/worker/register",
         json!({"worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
             "supported_activity_types":[],"capabilities":capabilities}), "1.20").await;
     assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
 }
 
-async fn claim(app: &Router, worker: &str) -> Value {
+pub(super) async fn claim(app: &Router, worker: &str) -> Value {
     let response = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
         json!({"worker_id":worker,"task_queue":"test","timeout_seconds":2}), "1.20").await;
     assert_eq!(response.0, StatusCode::OK, "{}", response.1);
@@ -101,7 +101,7 @@ async fn a_local_prefix_needs_a_prepared_claim_and_protocol_1_20() {
     assert!(!recorded.contains(&"VersionMarkerRecorded".to_owned()), "{recorded:?}");
 }
 
-fn descriptor(fields: Value) -> Value {
+pub(super) fn descriptor(fields: Value) -> Value {
     let mut descriptor = json!({"type":"record_local_activity","activity_type":"greet","arguments":envelope(Payload::Long(3))});
     for (key, value) in fields.as_object().unwrap() {
         descriptor[key] = value.clone();
@@ -109,13 +109,13 @@ fn descriptor(fields: Value) -> Value {
     descriptor
 }
 
-async fn prepare(app: &Router, task: &Value, sequence: i64, worker_attempt: &str, descriptor: Value) -> (StatusCode, Value) {
+pub(super) async fn prepare(app: &Router, task: &Value, sequence: i64, worker_attempt: &str, descriptor: Value) -> (StatusCode, Value) {
     request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/prepare", task["task_id"].as_str().unwrap()),
         json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":sequence,
             "worker_attempt_id":worker_attempt,"descriptor":descriptor}), "1.20").await
 }
 
-async fn operate(app: &Router, task: &Value, attempt: &Value, route: &str, fields: Value) -> (StatusCode, Value) {
+pub(super) async fn operate(app: &Router, task: &Value, attempt: &Value, route: &str, fields: Value) -> (StatusCode, Value) {
     let mut body = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]});
     for (key, value) in fields.as_object().unwrap() {
         body[key] = value.clone();
