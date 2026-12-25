@@ -21,9 +21,10 @@ enum Broken {
     Shape,
     /// The run says that it has more events than there are.
     History,
-    /// The database can't read what it stored: PostgreSQL accepts a NUL in
-    /// JSON and fails on every later read, SQLite accepts any text. MySQL
-    /// checks JSON when it's written, so there it is another wrong shape.
+    /// The database can't read what it stored: PostgreSQL accepts half a
+    /// surrogate in JSON and fails on every later read, SQLite accepts any
+    /// text. The Server never writes either. MySQL checks JSON when it's
+    /// written, so there it is another wrong shape.
     Stored,
 }
 
@@ -33,7 +34,7 @@ async fn break_run(database: &TestDatabase, broken: Broken) {
     let sql = match (broken, database) {
         (Broken::Shape, _) => "UPDATE workflow_tasks SET payload='\"text\"' WHERE status='ready' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
         (Broken::History, _) => "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE workflow_instance_id='bad'",
-        (Broken::Stored, TestDatabase::Postgres { .. }) => "UPDATE workflow_history_events SET payload='{\"message\":\"a\\u0000b\"}' WHERE sequence=1 AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
+        (Broken::Stored, TestDatabase::Postgres { .. }) => "UPDATE workflow_history_events SET payload='{\"message\":\"a\\ud800b\"}' WHERE sequence=1 AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
         (Broken::Stored, TestDatabase::Sqlite(_)) => "UPDATE workflow_history_events SET payload='{\"message\":' WHERE sequence=1 AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
         (Broken::Stored, _) => "UPDATE workflow_tasks SET payload='[1]' WHERE status='ready' AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')",
     };
@@ -241,7 +242,7 @@ async fn a_query_that_cannot_be_handed_out_does_not_stop_the_others() {
         let broken = match &database {
             _ if case > 1 => format!("UPDATE dw_query_cache SET value='{{' WHERE value LIKE '%\"workflow_id\":\"{name}\"%'"),
             TestDatabase::Sqlite(_) => format!("UPDATE workflow_history_events SET payload='{{' WHERE sequence=1 AND {events}"),
-            TestDatabase::Postgres { .. } => format!("UPDATE workflow_history_events SET payload='{{\"message\":\"a\\u0000b\"}}' WHERE sequence=1 AND {events}"),
+            TestDatabase::Postgres { .. } => format!("UPDATE workflow_history_events SET payload='{{\"message\":\"a\\ud800b\"}}' WHERE sequence=1 AND {events}"),
             TestDatabase::MySql { .. } => format!("DELETE FROM workflow_runs WHERE workflow_instance_id='{name}'"),
         };
         database.execute(sqlx::AssertSqlSafe(broken)).await;
