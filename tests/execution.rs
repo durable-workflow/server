@@ -320,6 +320,8 @@ mod avro_json_strict_workflow_workers;
 mod avro_json_strict_activity_workers;
 #[path = "execution/strict_cleanup_activities.rs"]
 mod strict_cleanup_activities;
+#[path = "execution/reserved_before_cancellation.rs"]
+mod reserved_before_cancellation;
 
 #[path = "execution/lock_free_waiting.rs"]
 mod lock_free_waiting;

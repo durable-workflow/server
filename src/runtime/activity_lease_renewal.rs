@@ -121,10 +121,8 @@ store_methods! {
         let at = now();
         let mut status = if leased_by_owner {
             let task = rows.task.as_ref().expect("task checked above");
-            let mut expires = at + chrono::Duration::seconds(self.activity_task_lease_seconds);
-            if let Some(current) = DB::optional_instant(task, "lease_expires_at")?.filter(|current| *current > expires) {
-                expires = current;
-            }
+            let run = rows.run.as_ref().expect("an attempt that can continue has a run");
+            let expires = self.renewed_activity_lease(run, rows.abandoned, task)?;
             Self::query("UPDATE activity_attempts SET lease_expires_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(expires))
                 .bind(attempt_id)
@@ -152,6 +150,17 @@ store_methods! {
         status["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
         status["server_capabilities"] = capabilities_slot();
         Ok(status)
+    }
+
+    /// The lease that a heartbeat or a renewal gives an activity: in a cleanup
+    /// that of its claim, and never less than the worker has already.
+    pub(super) fn renewed_activity_lease(&self, run: &DB::Row, run_closed: bool, task: &DB::Row) -> Result<DateTime<Utc>> {
+        let lease = if run_closed {
+            now() + chrono::Duration::seconds(self.activity_task_lease_seconds)
+        } else {
+            Self::lease_expiry(run, self.activity_task_lease_seconds)?
+        };
+        Ok(DB::optional_instant(task, "lease_expires_at")?.map_or(lease, |current| current.max(lease)))
     }
 
     /// `RuntimePayloadCompletionLease::mayResume` for an activity: its task

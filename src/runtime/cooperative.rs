@@ -33,8 +33,16 @@ const CLEANUP_FAILED: &str = "cleanup_failed";
 /// (Server #2091).
 pub(super) const NO_ROOM: &str = "No cleanup ran: the history has more than 10,000 events.";
 
-/// How long a worker may hold a task of a cancelled run without renewing it.
-const CLEANUP_LEASE_SECONDS: i64 = 10;
+/// Whether the claim of the workflow task with this payload told its worker
+/// about the run's cancellation.
+pub(super) fn carried(payload: &Value) -> bool {
+    payload[CLAIM_KEY]["carried_cancellation"] == true
+}
+
+/// How long a worker may hold a task of a cancelled run without renewing it:
+/// long enough for a database that hangs, and short enough that another worker
+/// can still finish the cleanup after this one is lost (Server #2199).
+const CLEANUP_LEASE_SECONDS: i64 = 60;
 
 /// How long a cancelled workflow has for its cleanup when the request doesn't say.
 pub(super) const DEFAULT_CLEANUP_SECONDS: i64 = 600;
@@ -212,7 +220,7 @@ where
         if DB::optional_string(run, "cancellation_request_command_id")?.is_some() {
             let deadline = DB::optional_instant(run, "cancellation_deadline_at")?
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "cancellation_deadline_missing"))?;
-            Ok(deadline.min(now() + chrono::Duration::seconds(CLEANUP_LEASE_SECONDS)))
+            Ok(deadline.min(now() + chrono::Duration::seconds(ordinary.min(CLEANUP_LEASE_SECONDS))))
         } else {
             // PHP leases a workflow task for its configured DW_WORKFLOW_TASK_TIMEOUT.
             Ok(now() + chrono::Duration::seconds(ordinary))
@@ -222,7 +230,7 @@ where
     /// Whether the claim of this workflow task told its worker about the
     /// run's cancellation.
     pub(super) fn carried_cancellation(task: &DB::Row) -> Result<bool> {
-        Ok(DB::document_row(task, "payload")?[CLAIM_KEY]["carried_cancellation"] == true)
+        Ok(carried(&DB::document_row(task, "payload")?))
     }
 
     pub(super) fn cancellation_request(run: &DB::Row) -> Result<Option<Value>> {

@@ -322,11 +322,7 @@ where
             }
         }
         let at = now();
-        let expires = if run_closed || Self::cancellation_request(&run)?.is_none() {
-            at + chrono::Duration::seconds(self.activity_task_lease_seconds)
-        } else {
-            self.cancellation_lease_expiry(&run)?
-        };
+        let expires = self.renewed_activity_lease(&run, run_closed, &task)?;
         let policy = DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
         super::activity_deadlines::validate_policy(&policy)?;
         let heartbeat_deadline =

@@ -4026,6 +4026,12 @@ where
             ).await? else { continue; };
             let TaskEligibility { activity, activity_queue, cancellation, session, type_name, .. } = eligibility;
             let task_id = DB::string(&task, "id")?;
+            if cancellation.is_some() && let Some(activity) = activity.as_ref()
+                && Self::cancellation_may_end(tx, &run, activity).await?
+            {
+                Self::hold_activity_back(tx, &task_id, &run_id).await?;
+                continue;
+            }
             // `admitActivity`: the session admits the claim or the claim is
             // rolled back, so a held or full session leaves the task ready.
             let session_view = match &session {
@@ -4046,6 +4052,8 @@ where
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
             let expires = if kind == "activity" && cancellation.is_none() {
                 now() + chrono::Duration::seconds(self.activity_task_lease_seconds)
+            } else if kind == "activity" {
+                Self::lease_expiry(&run, self.activity_task_lease_seconds)?
             } else {
                 self.cancellation_lease_expiry(&run)?
             };
@@ -4180,7 +4188,7 @@ where
                 && let Some(activity) = activity.as_ref()
                 && DB::string(activity, "status")? == "pending"
             {
-                super::activity_deliveries::Delivery::for_registration::<DB>(&worker, cancelled_run)?
+                super::activity_deliveries::Delivery::for_registration::<DB>(&worker)?
             } else {
                 None
             };

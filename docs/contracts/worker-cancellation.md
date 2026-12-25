@@ -77,9 +77,17 @@ starts.
 ## Activities
 
 Cancellation changes nothing about where and how an activity runs. Only the
-lease is shorter: an activity in the cleanup starts with one of at most 10
-seconds. A worker renews it while the activity runs, or the Server gives the
-activity to another worker.
+lease is shorter. In a cancelled run it is at most 60 seconds, and never longer
+than the rest of the cleanup time. A claim, an admission, a heartbeat and a
+renewal all give the same one, and none of them shortens a lease that the
+worker has already. A worker renews it while the activity runs, with
+`POST /api/worker/activity-tasks/{task_id}/renew-lease` or a heartbeat. If it
+doesn't, the Server gives the activity to another worker when the lease ends. So
+a step of a cleanup that takes longer than a minute needs a worker that renews.
+
+**An activity that hasn't started yet** waits until the workflow has its
+cancellation, because the cancellation may end it. One in a shield, or with the
+`abandon` policy, starts at any time.
 
 - **A running activity learns of the cancellation through its heartbeat.** The
   SDK tells it there in the way that's usual in its language, with an error or
