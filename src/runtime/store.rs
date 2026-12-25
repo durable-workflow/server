@@ -391,6 +391,7 @@ pub(super) struct Store<DB: Backend> {
     /// When this server last ran a task repair pass, shared by its namespaces
     /// as PHP shares its loop throttle key.
     pub(super) repair_pass_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    pub(super) holds_checked_at: Arc<std::sync::Mutex<std::time::Instant>>,
     pub(super) repair_loop_throttle_seconds: u64,
     pub(super) poll_sweep_config: super::poll_sweeps::Config,
     pub(super) poll_sweeps: Arc<super::poll_sweeps::Sweeps>,
@@ -758,6 +759,7 @@ where
             workflow_task_recovery_scan_limit: 5,
             repair_codec: Arc::new(Semaphore::new(1)),
             repair_pass_at: Arc::default(),
+            holds_checked_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             repair_loop_throttle_seconds: super::repair_pass::DEFAULT_LOOP_THROTTLE_SECONDS,
             poll_sweep_config: super::poll_sweeps::Config::default(),
             poll_sweeps: Arc::default(),
@@ -818,6 +820,7 @@ where
             workflow_task_recovery_scan_limit: self.workflow_task_recovery_scan_limit,
             repair_codec: self.repair_codec.clone(),
             repair_pass_at: self.repair_pass_at.clone(),
+            holds_checked_at: self.holds_checked_at.clone(),
             repair_loop_throttle_seconds: self.repair_loop_throttle_seconds,
             poll_sweep_config: self.poll_sweep_config,
             poll_sweeps: self.poll_sweeps.clone(),
@@ -4030,7 +4033,7 @@ where
             if cancellation.is_some() && let Some(activity) = activity.as_ref()
                 && Self::cancellation_may_end(tx, &run, activity).await?
             {
-                Self::hold_activity_back(tx, &task_id, &run_id).await?;
+                Self::hold_activity_back(tx, &task_id, &run).await?;
                 continue;
             }
             // `admitActivity`: the session admits the claim or the claim is
@@ -4894,6 +4897,7 @@ where
         // A stop receipt that arrived during this claim wakes the scope
         // delivery the claim held.
         Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?;
+        Self::release_held_activities(&mut tx, &run).await?;
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
@@ -5685,7 +5689,8 @@ where
             // neither step below writes, and the message step takes the
             // census's answers.
             let leased_at = DB::optional_instant(&task, "leased_at")?;
-            let messages = Self::follow_up_census(&mut tx, &run_id, task_id).await?.messages(leased_at.is_some());
+            let census = Self::follow_up_census(&mut tx, &run_id, task_id).await?;
+            let messages = census.messages(leased_at.is_some());
             if messages.is_none() {
                 if let Some(successor) = Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await? {
                     created.push(successor);
@@ -5705,6 +5710,12 @@ where
             let start_turn = start_turn.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(turn) = start_turn
                 && let Some(next) = Self::child_start_turn(&mut tx, &run_id, task_id, &queue, turn).await?
+            {
+                created.push(next);
+            }
+            let idle = !census.open_waits && census.open_workflow_tasks == 0 && created.is_empty();
+            if idle && !commands.is_empty() && tx.history_sequences.contains_key(&run_id)
+                && let Some(next) = Box::pin(Self::next_turn_of_idle_run(&mut tx, &run_id, &queue)).await?
             {
                 created.push(next);
             }
@@ -5730,6 +5741,7 @@ where
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
+        Self::release_held_activities(&mut tx, &run).await?;
         tx.summary_changed(&run_id);
         // With a tail, only an activity this completion created can be
         // carried, so the tail ends in its `ActivityStarted`.
@@ -6477,6 +6489,7 @@ where
         // An opted-in run reaches its work deadline even while idle (#1201).
         goes_on("timeout_cleanups", self.enter_due_timeout_cleanups().await)?;
         goes_on("activity_deadlines", self.expire_activity_deadlines().await)?;
+        goes_on("held_activities", self.release_forgotten_holds(true).await)?;
         // An activity task whose lease expired is settled, not re-claimed.
         goes_on("activity_leases", self.expire_activity_leases().await)?;
         // New timers use the canonical PHP timestamp shape on SQLite and typed

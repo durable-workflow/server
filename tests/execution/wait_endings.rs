@@ -749,8 +749,10 @@ async fn only_an_open_condition_ends_and_only_once() {
     // The time limit of the first is over with it.
     assert_eq!(of(&ended, "TimerCancelled").len(), 1, "{ended}");
 
-    // A workflow goes on in the task that ends its condition, so there is no
-    // other one.
+    // This one stops there although nothing is open any more, so it gets one
+    // more task (Server #2225). It records nothing in it, and no other comes.
+    let next = case.claim().await.unwrap();
+    case.complete(&next, vec![]).await.unwrap();
     case.no_task().await.unwrap();
     runtime.close().await;
     database.remove().await;

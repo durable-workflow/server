@@ -1341,9 +1341,10 @@ None of them ends the run. Correct the code, and the run goes on from where it
 is. One successful try clears `task_attention`, the count and the pause.
 
 **Names with a space at the beginning or end are refused** for activity types,
-child workflow types, condition keys, change IDs, the names of a service
-operation, and the name and IDs of a signal to another workflow. The Server
-used to remove the space, and then the next replay looked for the other name.
+child workflow types, condition keys, the keys of a race's members, change IDs,
+the names of a service operation, and the name and IDs of a signal to another
+workflow. The Server used to remove the space, and then the next replay looked
+for the other name.
 
 If a damaged external payload was restored, `repair` continues the run at once.
 Otherwise the next try finds it, after at most five minutes.

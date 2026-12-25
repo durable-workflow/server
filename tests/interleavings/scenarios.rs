@@ -246,6 +246,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-held",
+            summary: "a cancellation comes while activities wait for a worker, one of them in a shield that only the worker knows",
+            workflow_type: "explore.held",
+            activity_types: &["kept", "plain", "cleanup"],
+            declarations: vec![("n".into(), Value::Null)],
+            events: vec![Event::Start, Event::Cancel],
+            script: held_steps,
+            activity: |_| ActivityRules::default(),
+            admits: true,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (120, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "time-limit",
             summary: "a signal and a wait's time limit come due in either order, with and without a worker",
             workflow_type: "explore.limit",
@@ -362,6 +378,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             replay_blocks: 0,
             opening: "",
             states: (48, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "update-takes-message",
+            summary: "an update takes a message of a stream while a signal arrives and the main program waits for a condition",
+            workflow_type: "explore.update-message",
+            activity_types: &[],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Message { value: "one" }, Event::Update { name: "bump", value: 2 }, Event::Signal { name: "stop", value: "now" }],
+            script: update_takes_message,
+            activity: |_| ActivityRules::default(),
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (60, 1500),
             walks: (3, 200),
         },
         Scenario {
@@ -886,6 +918,26 @@ fn reserved_steps(turn: &Turn) -> Step {
     Step::Complete(if scheduled("plain") { vec![] } else { vec![schedule("plain", json!({}))] })
 }
 
+/// An activity in a shield of the worker's own, so that the Server can't know
+/// that the cancellation leaves it open, and then one without a shield. The
+/// workflow takes the cancellation only after the first.
+fn held_steps(turn: &Turn) -> Step {
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    let scheduled = |name: &str| turn.of("ActivityScheduled").any(|event| event["payload"]["activity_type"] == name);
+    if outcome(turn, "kept").is_none() {
+        return Step::Complete(if scheduled("kept") { vec![] } else { vec![schedule("kept", json!({}))] });
+    }
+    if outcome(turn, "plain").is_some() {
+        return Step::Complete(vec![complete_workflow("all")]);
+    }
+    if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str() {
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 2, "call_kind": "activity"}));
+    }
+    Step::Complete(if scheduled("plain") { vec![] } else { vec![schedule("plain", json!({}))] })
+}
+
 fn limit_declaration() -> Vec<(String, Value)> {
     vec![(
         "l".into(),
@@ -969,6 +1021,29 @@ fn conditions_together(turn: &Turn) -> Step {
         commands.push(timer);
     }
     pass(ended(seen_inputs(turn)), commands)
+}
+
+/// The main program waits for the update and the signal. The update's handler
+/// takes the first message, if it's there.
+fn update_takes_message(turn: &Turn) -> Step {
+    let late = turn.has("TimerFired");
+    let ready = !late && turn.has("UpdateApplied") && !turn.delivered("stop").is_empty();
+    let mut commands = Vec::new();
+    if !turn.has("ConditionWaitOpened") {
+        // An update that is refused never comes.
+        commands.push(json!({"type": "open_condition_wait", "condition_key": "both", "timeout_seconds": 900}));
+    }
+    if ready {
+        commands.push(json!({"type": "resolve_condition_wait", "sequence": 1}));
+    }
+    if ready || late {
+        commands.push(complete_workflow("passed"));
+    }
+    let taken = turn.of("MessageCursorAdvanced").any(|event| event["payload"]["stream_key"] == model::INBOX);
+    if !turn.answers().is_empty() && !taken && !turn.delivered(model::STREAM_SIGNAL).is_empty() {
+        return Step::CompleteTaking(commands, 1);
+    }
+    Step::Complete(commands)
 }
 
 /// The first of: one input, a timer. The timer's win leaves the condition open.

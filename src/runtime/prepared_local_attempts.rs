@@ -1647,6 +1647,7 @@ store_methods! {
             }
             Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
                 .bind(task_id).execute(&mut **tx).await?;
+            Self::release_held_activities(tx, run).await?;
             ("ActivityRetryScheduled", payload)
         } else {
             let failure_id = id();
@@ -2357,6 +2358,7 @@ store_methods! {
                 // The retry releases the hosting claim.
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
                     .bind(&task_id).execute(&mut **tx).await?;
+                Self::release_held_activities(tx, &run).await?;
                 ("ActivityRetryScheduled", payload)
             } else {
                 let failure_id = id();

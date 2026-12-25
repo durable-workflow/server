@@ -226,6 +226,15 @@ where
             workflow_turns,
             ..Default::default()
         };
+        // An activity that this Server holds until the workflow has answered its
+        // cancellation (Server #2199) moves with its own place in the queue.
+        let held = &rows.run["cancellation_deadline_at"];
+        for task in rows.tasks.iter_mut().filter(|task| !held.is_null() && task["available_at"] == *held) {
+            if task["task_type"] == "activity" && task["status"] == "ready" {
+                let own = if task["ready_origin_at"].is_null() { "created_at" } else { "ready_origin_at" };
+                task["available_at"] = task[own].clone();
+            }
+        }
         if let Some(turns) = &mut rows.workflow_turns {
             turns.capture_group_wakes(&rows.tasks)?;
         }

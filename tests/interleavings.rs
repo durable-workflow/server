@@ -313,7 +313,7 @@ fn the_nightly_jobs_cover_every_scenario() {
     let mut every: Vec<(&str, &str)> =
         scenarios::SCENARIOS.iter().flat_map(|scenario| [(scenario.name, "search"), (scenario.name, "walks")]).collect();
     every.sort_unstable();
-    for database in ["sqlite", "postgres", "mysql"] {
+    for database in ["sqlite", "postgres", "mysql", "mariadb"] {
         let mut names = sharded.remove(database).unwrap_or_default();
         names.sort_unstable();
         assert_eq!(names, every, "{database}");
