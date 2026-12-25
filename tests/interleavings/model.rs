@@ -117,6 +117,8 @@ pub(crate) enum Event {
     Start,
     Signal { name: &'static str, value: &'static str },
     Update { name: &'static str, value: i64 },
+    /// A message of the stream `inbox`.
+    Message { value: &'static str },
     Query { name: &'static str },
     /// A cancellation with an hour to clean up.
     Cancel,
@@ -129,12 +131,17 @@ impl Event {
             Self::Start => "start".into(),
             Self::Signal { name, value } => format!("signal:{name}={value}"),
             Self::Update { name, value } => format!("update:{name}={value}"),
+            Self::Message { value } => format!("message={value}"),
             Self::Query { name } => format!("query:{name}"),
             Self::Cancel => "cancel".into(),
             Self::Terminate => "terminate".into(),
         }
     }
 }
+
+/// The stream of a scenario's messages, and the signal that brings them.
+pub(crate) const INBOX: &str = "inbox";
+pub(crate) const STREAM_SIGNAL: &str = "__durable_workflow_message_stream";
 
 /// The key of a condition that any signal or update ends.
 pub(crate) const ANY_INPUT: &str = "any-input";
@@ -146,6 +153,8 @@ pub(crate) enum Step {
     Call(&'static str, Value),
     /// Complete with these commands; none ends the turn waiting for history.
     Complete(Vec<Value>),
+    /// The same, and the messages of `inbox` up to this position are taken.
+    CompleteTaking(Vec<Value>, i64),
 }
 
 /// A leased workflow task as the script sees it.
@@ -191,7 +200,7 @@ impl Turn {
     }
     /// The answers to the applied updates that have none yet: each update's
     /// number and one more, so that no caller can get another's answer.
-    fn answers(&self) -> Vec<Value> {
+    pub(crate) fn answers(&self) -> Vec<Value> {
         let answered: BTreeSet<&str> = self.of("UpdateCompleted").filter_map(|event| event["payload"]["update_id"].as_str()).collect();
         self.of("UpdateApplied")
             .filter(|event| event["payload"]["update_id"].as_str().is_some_and(|id| !answered.contains(id)))
@@ -386,7 +395,7 @@ pub(crate) fn registration(worker: &str, queue: &str, workflow_type: &str, activ
         "supported_workflow_types": [workflow_type],
         "supported_activity_types": activity_types,
         "capabilities": ["cooperative_cancellation", "activity_cancellation_acknowledgement",
-            "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies"],
+            "update_validation_tasks", "workflow_updates", "query_tasks", "parallel_group_policies", "message_streams"],
         "capability_manifest": {
             "parallel_group_policies": {"supported": true, "version": 1, "policies": ["cancel_remaining"]},
             "local_activities": {"supported": false},
@@ -1037,6 +1046,20 @@ impl World {
                     "wait_for": "accepted"}),
                 &["update_id", "command_id", "update_name", "run_id"],
             ),
+            Event::Message { value } => {
+                // Sent again, it keeps its position and isn't delivered again.
+                let path = format!("{control}/message-streams/{INBOX}/messages");
+                let body = json!({"message_id": format!("message-{index}"), "input": [value]});
+                let (status, answer) = self.server.call("POST", &path, body.clone()).await;
+                if status == StatusCode::ACCEPTED {
+                    let keys = vec![("position", answer["position"].clone())];
+                    self.retry_now(&Receipt { path, body, status: StatusCode::OK, or: &[], keys }).await?;
+                } else if !self.closed_now().await {
+                    return Err(fail("message-accepted", format!("message -> {status}: {}", short(&answer, 400))));
+                }
+                self.answers.insert(index, (status, answer));
+                return Ok(());
+            }
             Event::Query { name } => return self.query(index, name).await,
             Event::Cancel => {
                 let body = json!({"reason": "explorer cancel", "cleanup_timeout_seconds": 3600});
@@ -1414,6 +1437,12 @@ impl World {
                 }
             }
         }
+        let mut taken = BTreeSet::new();
+        for cursor in of("MessageCursorAdvanced").filter(|event| event["payload"]["stream_key"] == INBOX) {
+            if !taken.insert(cursor["payload"]["new_position"].to_string()) {
+                return Err(fail("message-once", format!("a message was taken twice: {}", short(cursor, 300))));
+            }
+        }
         // Signals of one name are applied in the order in which they arrived.
         let mut last = std::collections::BTreeMap::new();
         for event in of("SignalApplied") {
@@ -1567,7 +1596,12 @@ impl World {
                 }
                 Ok(())
             }
-            Step::Complete(steps) => {
+            step @ (Step::Complete(_) | Step::CompleteTaking(..)) => {
+                let (steps, taken) = match step {
+                    Step::CompleteTaking(steps, through) => (steps, Some(through)),
+                    Step::Complete(steps) => (steps, None),
+                    Step::Call(..) => unreachable!(),
+                };
                 // The worker answers the updates that this task applied, and
                 // the workflow goes on in the same turn.
                 let mut commands = turn.answers();
@@ -1579,6 +1613,9 @@ impl World {
                 } else {
                     let mut body = fence;
                     body["commands"] = Value::Array(commands);
+                    if let Some(through) = taken {
+                        body["message_stream_cursors"] = json!([{"stream_name": INBOX, "through_position": through}]);
+                    }
                     ("complete", body)
                 };
                 let path = format!("/api/worker/workflow-tasks/{id}/{route}");

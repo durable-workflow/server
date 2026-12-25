@@ -348,6 +348,21 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "update-takes-message",
+            summary: "an update takes a message of a stream while a signal arrives and the main program waits for a condition",
+            workflow_type: "explore.update-message",
+            activity_types: &[],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Message { value: "one" }, Event::Update { name: "bump", value: 2 }, Event::Signal { name: "stop", value: "now" }],
+            script: update_takes_message,
+            activity: |_| ActivityRules::default(),
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "condition-race",
             summary: "a signal, an update and a timer race for one condition",
             workflow_type: "explore.condition-race",
@@ -952,6 +967,29 @@ fn conditions_together(turn: &Turn) -> Step {
         commands.push(timer);
     }
     pass(ended(seen_inputs(turn)), commands)
+}
+
+/// The main program waits for the update and the signal. The update's handler
+/// takes the first message, if it's there.
+fn update_takes_message(turn: &Turn) -> Step {
+    let late = turn.has("TimerFired");
+    let ready = !late && turn.has("UpdateApplied") && !turn.delivered("stop").is_empty();
+    let mut commands = Vec::new();
+    if !turn.has("ConditionWaitOpened") {
+        // An update that is refused never comes.
+        commands.push(json!({"type": "open_condition_wait", "condition_key": "both", "timeout_seconds": 900}));
+    }
+    if ready {
+        commands.push(json!({"type": "resolve_condition_wait", "sequence": 1}));
+    }
+    if ready || late {
+        commands.push(complete_workflow("passed"));
+    }
+    let taken = turn.of("MessageCursorAdvanced").any(|event| event["payload"]["stream_key"] == model::INBOX);
+    if !turn.answers().is_empty() && !taken && !turn.delivered(model::STREAM_SIGNAL).is_empty() {
+        return Step::CompleteTaking(commands, 1);
+    }
+    Step::Complete(commands)
 }
 
 /// The first of: one input, a timer. The timer's win leaves the condition open.
