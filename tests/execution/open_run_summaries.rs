@@ -172,6 +172,22 @@ async fn a_run_that_waits_for_nothing_is_repaired_once() {
     database.remove().await;
 }
 
+/// A task that waited too long for its worker, or whose worker was lost, counts
+/// as repaired. It isn't the repair of a run that waits for nothing.
+#[tokio::test]
+async fn a_task_that_was_offered_again_is_not_the_repair_of_an_idle_run() {
+    let (database, runtime, app) = setup(None).await;
+    let run = start(&app, "offered-again").await;
+    database.execute("UPDATE workflow_tasks SET repair_count=1 WHERE status='ready' AND task_type='workflow'").await;
+    turn(&app, json!([{"type":"record_side_effect","result":envelope(Payload::Long(1))}])).await;
+    let pass = async || request(&app, "POST", "/api/system/repair/pass", json!({})).await.1["repaired_missing_tasks"].clone();
+    assert_eq!(pass().await, 1, "{}", observe(&app, &run).await);
+    turn(&app, json!([{"type":"record_side_effect","result":envelope(Payload::Long(1))}])).await;
+    assert_eq!(pass().await, 0, "{}", observe(&app, &run).await);
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// A task that waits for a worker doesn't need a repair, however long it waits.
 #[tokio::test]
 async fn a_task_that_no_worker_takes_is_no_reason_for_a_repair() {
