@@ -59,6 +59,7 @@ until the run closes or nothing changes.
 | `cleanup-runs` | a cancelled run whose worker takes every task never runs into the end of its cleanup time |
 | `shield-holds`, `refused-delivery-is-free` | a worker may confirm a reserved activity in a shield at any time, and a refused reservation is back in the queue |
 | `cancelled-step-stays-unstarted` | an activity that the run's cancellation ends doesn't start after the request |
+| `awaited-steps-end` | every step that a delivered cancellation names as awaited has ended by then, once, and no signal goes to such a wait afterwards (Server #2215) |
 | `admission` | an open, bound run accepts a signal or update that its contract declares |
 | `history-sequence`, `history-append-only` | history has no gaps and is never rewritten |
 | `one-terminal-event` | there is exactly one terminal event, and it comes last (see below for the only events allowed after it) |

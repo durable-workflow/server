@@ -203,6 +203,8 @@ mod payload_discovery;
 mod signal_rejection;
 #[path = "execution/cooperative_waits.rs"]
 mod cooperative_waits;
+#[path = "execution/awaited_steps.rs"]
+mod awaited_steps;
 #[path = "execution/cooperative_local_cleanup.rs"]
 mod cooperative_local_cleanup;
 #[path = "execution/stale_claim_refusal_order.rs"]

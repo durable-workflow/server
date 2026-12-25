@@ -161,9 +161,10 @@ fn int(value: &Value) -> Option<i64> {
 }
 
 /// Whether the run's cancellation was delivered at a boundary that holds this
-/// step.
+/// step, or while the workflow awaited it beside others (Server #2215).
 fn delivered_at(delivery: &Value, sequence: i64) -> bool {
-    [("sequence", "sequence_span"), ("operation_sequence", "operation_sequence_span")].into_iter().any(|(base, span)| {
+    let awaited = delivery["awaited"].as_array().is_some_and(|steps| steps.iter().any(|step| *step == sequence));
+    awaited || [("sequence", "sequence_span"), ("operation_sequence", "operation_sequence_span")].into_iter().any(|(base, span)| {
         int(&delivery[base]).is_some_and(|base| sequence >= base && sequence - base < int(&delivery[span]).unwrap_or(1).max(1))
     })
 }
@@ -890,6 +891,7 @@ mod tests {
         let race = json!([{"parallel_group_id":"select-calls:1:2","parallel_group_mode":"select"}]);
         for (end, ended) in [
             (("CooperativeCancellationDelivered", json!({"sequence":1})), true),
+            (("CooperativeCancellationDelivered", json!({"sequence":5,"awaited":[1, 5]})), true),
             (("CancellationScopeDelivered", json!({"scope_id":"scope-1","sequence":7})), true),
             (("CancellationScopeDelivered", json!({"scope_id":"outer","sequence":1})), true),
             (("CancellationScopeDelivered", json!({"scope_id":"other","sequence":7})), false),
@@ -955,6 +957,7 @@ mod tests {
             (("ConditionWaitCancelled", fence), true),
             (("CooperativeCancellationDelivered", json!({"sequence":1})), true),
             (("CooperativeCancellationDelivered", json!({"sequence":5,"operation_sequence":1,"operation_sequence_span":2})), true),
+            (("CooperativeCancellationDelivered", json!({"sequence":5,"awaited":[1, 5]})), true),
             (("ConditionWaitCancelled", json!({"condition_wait_id":"a","sequence":1})), false),
             (("ConditionWaitSatisfied", json!({"condition_wait_id":"a","sequence":1})), false),
             (("TimerFired", json!({"condition_wait_id":"a","sequence":1,"timer_kind":"condition_timeout"})), false),
@@ -965,7 +968,7 @@ mod tests {
             assert_eq!(["early", "during", "late", "unknown"].map(|signal| waits.cancelled_after(signal)), [cancelled, cancelled, false, false], "{end:?}");
         }
         let elsewhere = fold(&[("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
-            ("CooperativeCancellationDelivered", json!({"sequence":2,"sequence_span":3}))]);
+            ("CooperativeCancellationDelivered", json!({"sequence":2,"sequence_span":3,"awaited":[2, 3, 4]}))]);
         assert!(elsewhere.open_condition(1).is_some());
     }
 }

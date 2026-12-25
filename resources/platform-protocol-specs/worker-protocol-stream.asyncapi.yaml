@@ -41,7 +41,7 @@ x-durable-workflow-cooperative-cancellation-contract:
     lease_fences: [namespace, task_id, lease_owner, workflow_task_attempt, unexpired_lease]
     capability_proof: immutable_registration_snapshot_at_claim
     history_event: CooperativeCancellationDelivered
-    retry_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span]
+    retry_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, awaited]
     prior_completed_calls: replay_normally
     marker_retry: exactly_one_canonical_event
     workflow_lease: retained_for_bounded_cleanup

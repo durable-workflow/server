@@ -878,7 +878,7 @@ impl World {
             return Ok(());
         }
         let undelivered = self.undelivered_signals();
-        if !undelivered.is_empty() {
+        if !undelivered.is_empty() && !self.stops_first() {
             return Err(fail(
                 "signal-delivered",
                 format!(
@@ -915,6 +915,12 @@ impl World {
         let Some(index) = self.declaration else { return Vec::new() };
         let contract = &self.scenario.declarations[index as usize].1;
         contract["signals"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect()
+    }
+
+    /// Whether the run's cancellation waits for the activity that a worker still
+    /// has. Its end wakes the run, and that task delivers the signals too.
+    fn stops_first(&self) -> bool {
+        self.activity.is_some() && self.debug["execution"]["liveness_state"] == "waiting_for_cancellation"
     }
 
     fn undelivered_signals(&self) -> Vec<String> {
@@ -1430,7 +1436,8 @@ impl World {
     /// The task names what woke it. One leased `again` that never named a
     /// source is the run's first, repaired after a later task took its turn:
     /// what arrived since then has tasks of its own, right behind it. A task
-    /// that applies messages may name no source.
+    /// that applies messages may name no source, nor may one that was created
+    /// for a message which now waits behind the run's cancellation.
     fn check_resume(&self, turn: &Turn, again: bool) -> Check {
         if skipped("resume-context") {
             return Ok(());
@@ -1443,7 +1450,8 @@ impl World {
         // Wake sources: what was recorded since the last finished turn's
         // snapshot.
         let since = |event: &&Value| event["sequence"].as_i64().unwrap_or(0) > self.seen_through;
-        let applies = turn.history.iter().filter(since).any(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied")));
+        let applies = turn.history.iter().filter(since).any(|event| matches!(event["event_type"].as_str(), Some("SignalApplied" | "UpdateApplied")))
+            || task["cancellation_request"].is_object() && !self.undelivered_signals().is_empty();
         let wakes: Vec<(&str, &str, &Value)> = turn
             .history
             .iter()
@@ -1906,6 +1914,31 @@ impl World {
         Ok(())
     }
 
+    /// Every step that a delivery names as awaited has ended by then, once, and
+    /// no signal goes to such a wait afterwards (Server #2215).
+    fn check_awaited_steps(&self) -> Check {
+        let Some(at) = self.history.iter().position(|event| event["event_type"] == "CooperativeCancellationDelivered") else { return Ok(()) };
+        for step in self.history[at]["payload"]["awaited"].as_array().into_iter().flatten() {
+            let of_step = |event: &&Value| event["payload"]["sequence"] == *step;
+            let wait = self.history.iter().filter(of_step).find(|event| event["event_type"] == "SignalWaitOpened");
+            if let Some(wait) = wait {
+                let taken = self.history[at..].iter().any(|event| event["event_type"] == "SignalApplied"
+                    && event["payload"]["signal_wait_id"] == wait["payload"]["signal_wait_id"]);
+                if taken {
+                    return Err(fail("awaited-steps-end", format!("a signal went to step {step} after the cancellation had ended it")));
+                }
+                continue;
+            }
+            let ends = |events: &[Value]| events.iter().filter(of_step).filter(|event| matches!(event["event_type"].as_str(),
+                Some("ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" | "ActivityCancelled" | "TimerFired" | "TimerCancelled"))).count();
+            if ends(&self.history[..at]) != 1 || ends(&self.history[at..]) != 0 {
+                return Err(fail("awaited-steps-end", format!("step {step} ended {} times before the delivery and {} times after it",
+                    ends(&self.history[..at]), ends(&self.history[at..]))));
+            }
+        }
+        Ok(())
+    }
+
     async fn complete_activity(&mut self) -> Check {
         let value = envelope(Payload::String("done".into()));
         self.activity_call("complete", json!({"result": value})).await;
@@ -2205,6 +2238,11 @@ impl World {
                 return Err(fail("update-closes", format!("the run completed with update(s) {open:?} still open")));
             }
         }
+        // However the run closed, history says what became of each signal.
+        let of = |kind: &'static str| self.history.iter().filter(move |event| event["event_type"] == kind).map(|event| &event["payload"]["signal_id"]);
+        if let Some(lost) = of("SignalReceived").find(|id| !of("SignalApplied").chain(of("SignalRejected")).any(|ended| ended == *id)) {
+            return Err(fail("signal-delivered", format!("the run closed {}, and signal {lost} was neither applied nor rejected", self.status)));
+        }
         // The worker takes every task here, so a run closed by the end of its
         // cleanup time means that a wake-up was lost.
         if self.history.iter().any(|event| event["event_type"] == "WorkflowCancelled" && event["payload"]["cancellation_cleanup"]["outcome"] == "deadline_expired") {
@@ -2213,6 +2251,7 @@ impl World {
         if self.scenario.admits {
             self.check_ended_steps()?;
         }
+        self.check_awaited_steps()?;
         let expected = self.expected_status();
         if !expected.contains(&self.status.as_str()) {
             return Err(fail("expected-outcome", format!("the run closed {}, expected one of {expected:?}", self.status)));

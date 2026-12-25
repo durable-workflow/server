@@ -352,7 +352,8 @@ x-durable-workflow-cooperative-cancellation-contract:
   observation_surfaces: [workflow_task_claim, successful_workflow_task_heartbeat]
   delivery_operation: POST /worker/workflow-tasks/{taskId}/deliver-cancellation
   canonical_history_event: CooperativeCancellationDelivered
-  delivery_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span]
+  delivery_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, awaited]
+  awaited_steps_capability: cancellation_awaited_steps
   commands_while_cancellation_is_requested:
     description: >
       A completion of a claim that carried the request may write every command,
@@ -2502,6 +2503,9 @@ components:
         workflow_cancellation_turn_release:
           type: boolean
           description: A workflow claim released during cooperative cancellation closes its tracked turn before a successor can claim. SDKs that serve cooperative workflow tasks require this capability in discovery and the registration receipt.
+        cancellation_awaited_steps:
+          type: boolean
+          description: A delivery of a run's cancellation takes awaited, the sequences of every step that the workflow awaits. A Server without this refuses the field.
         activity_cancellation_acknowledgement:
           type: boolean
           description: Original remote callback-stop receipts require an installed runtime primitive and worker protocol 1.20. False for earlier protocols and runtimes without that primitive.
@@ -3520,6 +3524,18 @@ components:
         sequence_span: { type: [integer, "null"], minimum: 1, default: 1, description: "The size of the parallel group. next_sequence_after_parallel_delivery says which sequence the next command gets." }
         operation_sequence: { type: [integer, "null"], minimum: 1 }
         operation_sequence_span: { type: [integer, "null"], minimum: 1, default: 1 }
+        awaited:
+          type: [array, "null"]
+          minItems: 1
+          maxItems: 10000
+          uniqueItems: true
+          items: { type: integer, minimum: 1 }
+          description: >-
+            The sequences of every step that the workflow awaits, in ascending order, if it awaits more than what the other
+            fields name. Every one of them ends with the delivery, by its own cancellation policy. The step or the group that the
+            other fields name is in the list as far as history has it. A step of a cancellation scope is refused with
+            cancellation_delivery_requires_scope, one that had ended before the request with cancellation_delivery_not_eligible,
+            unless it is in a group with an awaited step that is still open. Requires cancellation_awaited_steps.
     CooperativeCancellationDeliveryResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"

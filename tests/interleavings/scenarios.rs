@@ -365,6 +365,25 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "awaited-steps",
+            summary: "a cancellation ends an activity, a timer and a signal wait that the run awaits together, each a step of its own",
+            workflow_type: "explore.awaited-steps",
+            activity_types: &["long", "cleanup"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::Cancel],
+            script: awaited_steps,
+            activity: |kind| match kind {
+                "long" => ActivityRules { failures: 0, timeout: true, restart: false, cancellable: true },
+                _ => ActivityRules::default(),
+            },
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (48, 2500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "mixed",
             summary: "two signals, an update, a query, an activity with retry and a timer at once",
             workflow_type: "explore.mixed",
@@ -1036,6 +1055,56 @@ fn cancelled_child(turn: &Turn) -> Step {
     } else {
         vec![]
     })
+}
+
+/// `Promise.all` over an activity, a timer and a signal wait, none of them in a
+/// group. A cancellation is delivered at every one that hadn't ended before the
+/// request, once the activity has stopped, and one cleanup activity follows
+/// (Server #2215).
+fn awaited_steps(turn: &Turn) -> Step {
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    let scheduled = turn.has("ActivityScheduled");
+    // What ended before the request isn't awaited any more.
+    let requested = turn.of("CooperativeCancellationRequested").next().and_then(|event| event["sequence"].as_i64()).unwrap_or(i64::MAX);
+    let ended = |event: Option<&Value>| event.is_some_and(|event| event["sequence"].as_i64().is_some_and(|at| at < requested));
+    let mut awaited = Vec::new();
+    if !ended(outcome(turn, "long")) {
+        awaited.push(1);
+    }
+    if !ended(turn.of("TimerFired").next()) {
+        awaited.push(2);
+    }
+    // A signal from before the first task has no wait.
+    if turn.has("SignalWaitOpened") && !ended(turn.of("SignalApplied").next()) {
+        awaited.push(3);
+    }
+    if scheduled && awaited.is_empty() {
+        return Step::Complete(vec![complete_workflow("all")]);
+    }
+    if let Some(request) = turn.task["cancellation_request"]["request_id"].as_str() {
+        if !turn.calls.is_empty() {
+            // Not delivered yet: the end of the activity wakes the run.
+            return Step::Complete(vec![]);
+        }
+        if !scheduled {
+            return Step::Call("deliver-cancellation", json!({"request_id": request, "sequence": 1, "call_kind": "activity"}));
+        }
+        let kind = ["activity", "timer", "signal"][awaited[0] - 1];
+        return Step::Call("deliver-cancellation", json!({"request_id": request, "sequence": awaited[0], "call_kind": kind, "awaited": awaited}));
+    }
+    if scheduled {
+        return Step::Complete(vec![]);
+    }
+    let mut commands = vec![
+        schedule("long", json!({"cancellation_policy": "wait_cancellation_completed", "start_to_close_timeout": 900})),
+        json!({"type": "start_timer", "delay_seconds": 600}),
+    ];
+    if turn.delivered("stop").is_empty() {
+        commands.push(json!({"type": "open_signal_wait", "signal_name": "stop"}));
+    }
+    Step::Complete(commands)
 }
 
 /// Everything at once: an activity with retry and a timer, a `note` handler,

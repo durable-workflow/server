@@ -151,9 +151,13 @@ fn ordering(spec: &str) -> (&'static model::Scenario, Vec<model::Action>) {
 
 /// Orderings that broke an invariant once and that the fast tier's search
 /// doesn't reach.
-const FOUND: [(&str, &str); 1] = [
+const FOUND: [(&str, &str); 3] = [
     ("Server #2165", "cancel-child-update:start,register[u],poll-workflow,turn-step,fail-child,poll-workflow,turn-step,\
         poll-activity,cancel,poll-workflow,turn-step,complete-activity"),
+    // A signal while the cancellation waits for an activity, and a timer behind
+    // a signal's task: both are right, and the model said that they weren't.
+    ("Server #2215", "awaited-steps:register[s],start,poll-workflow,turn-step,poll-activity"),
+    ("Server #2215", "awaited-steps:register[s],start,poll-workflow,signal:stop=now,turn-step,advance-clock"),
 ];
 
 #[test]

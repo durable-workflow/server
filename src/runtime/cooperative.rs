@@ -149,6 +149,19 @@ pub(super) fn encode_command_now(value: Value) -> Result<String> {
 
 use super::memo_limits::COMMAND_BATCH_SIZE as PARALLEL_SPAN_LIMIT;
 
+/// The steps that the workflow awaits at a delivery, if it awaits more than
+/// one step or one group (Server #2215).
+const AWAITED: &str = "awaited";
+
+/// The `awaited` of a request, or `None` if it isn't an ascending list. It can
+/// be longer than a group: `Promise.all` in TypeScript has no limit.
+fn awaited(body: &Value) -> Option<Vec<i64>> {
+    let Some(steps) = body.get(AWAITED).filter(|steps| !steps.is_null()) else { return Some(Vec::new()) };
+    let steps: Vec<i64> = steps.as_array()?.iter().map(Value::as_i64).collect::<Option<_>>()?;
+    let ascending = steps.first().is_some_and(|first| *first >= 1) && steps.windows(2).all(|pair| pair[0] < pair[1]);
+    (ascending && steps.len() <= MAX_BOUNDARY_EVENTS).then_some(steps)
+}
+
 /// The reasons `CooperativeCancellationDelivery::validate` returns.
 /// `DefaultWorkflowTaskBridge::deliverCancellation` answers each with its
 /// full delivery body under 409: the task and run, no delivery.
@@ -188,6 +201,9 @@ fn validation_refusal(task_id: &str, run_id: &str, error: RuntimeError) -> Runti
         other => other,
     }
 }
+
+/// How many steps and outcomes of a run a delivery reads at most.
+const MAX_BOUNDARY_EVENTS: usize = 10000;
 
 /// What a delivery's boundary check reads: every step with its outcome, and
 /// what decides a selection. Activity starts and heartbeats are left out:
@@ -354,6 +370,7 @@ where
                 "sequence_span",
                 "operation_sequence",
                 "operation_sequence_span",
+                "awaited",
             ],
         )?;
         let request_id = super::text(&body, "request_id")?;
@@ -402,6 +419,7 @@ where
         {
             return Err(invalid());
         }
+        let awaited = awaited(&body).ok_or_else(invalid)?;
         let mut tx = self.begin().await?;
         let task = self.task_row(&mut tx, task_id).await?;
         if DB::string(&task, "task_type")? != "workflow" {
@@ -460,7 +478,8 @@ where
             Some(start) => (start, operation_span),
             None => (sequence, span),
         };
-        if let Some(reason) = Self::root_operation_membership(&mut tx, &run_id, range_start, range_span).await? {
+        let named = range_start..range_start + range_span;
+        if let Some(reason) = Self::root_operation_membership(&mut tx, &run_id, |step| named.contains(&step) || awaited.binary_search(&step).is_ok()).await? {
             return Err(RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
                 response: super::cancellation_scopes::enveloped(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,
@@ -483,6 +502,7 @@ where
                 || payload["sequence_span"].as_i64().unwrap_or(1)!=span
                 || payload["operation_sequence"].as_i64()!=operation_sequence
                 || payload["operation_sequence_span"].as_i64().unwrap_or(1)!=operation_span
+                || payload.get(AWAITED).map_or(!awaited.is_empty(), |recorded| *recorded!=json!(awaited))
                 || payload["cancellation"]!=requested["cancellation"] || DB::optional_number(&run,"cancellation_delivery_sequence")?!=Some(sequence) {
                 return Err(refusal(refuse(StatusCode::CONFLICT,"cancellation_delivery_mismatch")));
             }
@@ -521,6 +541,11 @@ where
         if let Some(reason) = super::cancellation_scopes::call_boundary(&events, next, request_sequence, &boundary) {
             return Err(refusal(refuse(StatusCode::CONFLICT, reason)));
         }
+        if !awaited.is_empty()
+            && let Some(reason) = super::cancellation_scopes::awaited_steps(&events, next, request_sequence, &named, &awaited)
+        {
+            return Err(refusal(refuse(StatusCode::CONFLICT, reason)));
+        }
         let mut held = Held::default();
         let mut waiting_for_service: Option<Value> = None;
         let lone_service = range_span == 1 && events.iter().any(|event| event.payload["sequence"] == range_start
@@ -541,7 +566,8 @@ where
         } else {
             // Everything still open at the boundary ends, whatever its kind.
             // A step that isn't scheduled yet has nothing to end.
-            for step in range_start..range_start + range_span {
+            let steps: Vec<i64> = if awaited.is_empty() { named.collect() } else { awaited.clone() };
+            for step in steps {
                 Self::cancel_step(&mut tx, &run, &task, request_id, &requested["cancellation"], step, &events, request_sequence, &codec, &mut held)
                     .await
                     .map_err(refusal)?;
@@ -609,6 +635,9 @@ where
         }
         if operation_span != 1 {
             payload["operation_sequence_span"] = json!(operation_span);
+        }
+        if !awaited.is_empty() {
+            payload[AWAITED] = json!(awaited);
         }
         Self::query("UPDATE workflow_runs SET cancellation_delivery_sequence=$1,cancellation_delivered_at=$2,last_progress_at=$3 WHERE id=$4")
             .bind(sequence).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
@@ -840,7 +869,7 @@ where
 
     async fn boundary_events(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Vec<super::cancellation_scopes::Event>> {
         let rows = Self::query(BOUNDARY_EVENTS_SQL).bind(run_id).fetch_all(&mut **tx).await?;
-        if rows.len() > 10000 {
+        if rows.len() > MAX_BOUNDARY_EVENTS {
             return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
         }
         rows.iter().map(Self::scope_event).collect()
@@ -1002,7 +1031,7 @@ where
         })
     }
 
-    async fn root_operation_membership(tx: &mut Transaction<'_, DB>, run_id: &str, start: i64, span: i64) -> Result<Option<&'static str>> {
+    async fn root_operation_membership(tx: &mut Transaction<'_, DB>, run_id: &str, delivered_at: impl Fn(i64) -> bool + Send) -> Result<Option<&'static str>> {
         for event in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened') ORDER BY sequence")
             .bind(run_id).fetch_all(&mut **tx).await?
         {
@@ -1010,7 +1039,7 @@ where
             let Some(sequence) = payload["sequence"].as_i64() else {
                 continue;
             };
-            if sequence < start || sequence - start >= span {
+            if !delivered_at(sequence) {
                 continue;
             }
             let descriptor = match DB::string(&event, "event_type")?.as_str() {

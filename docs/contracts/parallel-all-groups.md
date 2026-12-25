@@ -80,7 +80,8 @@ limits. A race that ends this way has no winner, and history has no
 workflow's end then wakes the workflow at once, also if the child completed. The
 delivery is refused with `cancellation_delivery_not_eligible` if the group was
 decided before the cancellation was requested. Steps outside the group stay open
-until the run closes.
+until the run closes, unless the delivery
+[names them too](worker-cancellation.md#several-steps-at-once).
 
 Cancellation before the group is scheduled (Server #2050). A run can be
 cancelled before it schedules a group. The delivery then names the whole group

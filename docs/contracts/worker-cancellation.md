@@ -33,6 +33,34 @@ the commands up to the last local activity. So the next task has the outcome,
 and the activity doesn't run again. A worker that knows of the request can also
 end the task right behind the activity.
 
+## Several steps at once
+
+A workflow can await steps that aren't one group. `Promise.all` over plain
+steps in TypeScript does that. The worker then names all of them in `awaited`
+of `deliver-cancellation`, and every one ends with the delivery, each by its own
+`cancellation_policy`. A step that isn't in the list goes on until the run
+closes.
+
+```json
+{ "request_id": "…", "sequence": 1, "call_kind": "activity", "awaited": [1, 2, 5] }
+```
+
+- The list has the sequences of the steps that history has, in ascending order,
+  at most 10,000. The other fields name one step or one group of them, or the
+  next step if the workflow has reached one that it hasn't sent yet.
+- Every step belongs to the run itself. A cancellation scope has its own
+  delivery.
+- A step that ended after the request is no error. One that ended before it
+  isn't awaited any more and is refused, except in a group with an awaited step
+  that is still open.
+- A service call can only be awaited alone.
+- `CooperativeCancellationDelivered` has the same list. A repeated request names
+  the same steps, or gets `cancellation_delivery_mismatch`.
+
+The Server says that it takes the field with `cancellation_awaited_steps`. An
+older one refuses it. Without the field, only the step or the group ends that
+the other fields name.
+
 ## How a cleanup ends
 
 - **With a result, or with the cancellation itself:** the run closes as

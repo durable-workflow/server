@@ -2262,6 +2262,13 @@
           },
           "operation_sequence_span": {
             "type": "integer"
+          },
+          "awaited": {
+            "type": "array",
+            "description": "The sequences of every step that the workflow awaited, if it awaited more than what the other fields name.",
+            "items": {
+              "type": "integer"
+            }
           }
         }
       },

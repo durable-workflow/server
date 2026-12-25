@@ -2049,6 +2049,8 @@ for a child close or activity stop. Go workflow workers require that capability
 in discovery and their registration receipt before accepting cooperative
 cancellation. A Go worker that also serves activities requires
 `activity_cancellation_acknowledgement` on both responses.
+`cancellation_awaited_steps` says that a delivery can name [several steps at
+once](contracts/worker-cancellation.md#several-steps-at-once).
 Memo upserts and explicit typed search-attribute updates additionally require
 the matching registered worker capability. A worker ends each condition wait
 whose condition is true: see [condition waits](contracts/condition-waits.md).

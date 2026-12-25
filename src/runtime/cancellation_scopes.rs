@@ -1309,6 +1309,56 @@ fn parallel_eligibility(events: &[Event], sequence: i64, span: i64, request_sequ
     (selected || all_resolved).then_some("cancellation_delivery_not_eligible")
 }
 
+/// Whether a run's cancellation can be delivered at all `awaited` steps
+/// together (Server #2215). `named` is the step or the group that the delivery
+/// names, which [`call_boundary`] has checked: what of it is recorded is in the
+/// list. Every other step is one that this run has scheduled and that hadn't
+/// ended before the request. As in a group, a member that had ended stays as it
+/// is while another one is open. A service call is only awaited alone.
+pub(super) fn awaited_steps(events: &[Event], next: i64, request_sequence: i64, named: &std::ops::Range<i64>, awaited: &[i64]) -> Option<&'static str> {
+    if awaited.last().is_some_and(|last| *last >= next) {
+        return Some("cancellation_delivery_sequence_mismatch");
+    }
+    if (named.start..named.end.min(next)).any(|step| awaited.binary_search(&step).is_err()) {
+        return Some("cancellation_delivery_shape_mismatch");
+    }
+    let mut scheduled = std::collections::BTreeMap::new();
+    let mut ended = BTreeSet::new();
+    for event in events {
+        let step = event.payload["sequence"].as_i64();
+        if let Some(step) = step.filter(|step| awaited.binary_search(step).is_ok()) {
+            if matches!(event.kind.as_str(), "ServiceOperationScheduled" | "ServiceCallStarted") {
+                return Some("cancellation_delivery_boundary_not_available");
+            }
+            if OPERATION_EVENTS.contains(&event.kind.as_str()) {
+                scheduled.entry(step).or_insert(event);
+            }
+        }
+        if event.sequence < request_sequence && super::step_outcomes::resolves_call(&event.kind) {
+            ended.extend(step);
+            if let Some((base, size)) = event.payload["member_base_sequence"].as_i64().zip(event.payload["member_size"].as_i64())
+                && event.kind == "SelectionOperationCancelled"
+            {
+                ended.extend(awaited.iter().filter(|step| **step >= base && **step - base < size));
+            }
+        }
+    }
+    let had_ended = |step: i64| ended.contains(&stands_at(events, step));
+    let groups = |event: &Event| -> Vec<String> {
+        event.payload["parallel_group_path"].as_array().into_iter().flatten()
+            .filter_map(|group| group["parallel_group_id"].as_str().map(str::to_owned)).collect()
+    };
+    let mut open_groups = BTreeSet::new();
+    let mut ended_members = Vec::new();
+    for step in awaited {
+        let Some(event) = scheduled.get(step) else {
+            return Some("cancellation_delivery_shape_mismatch");
+        };
+        if had_ended(*step) { ended_members.push(groups(event)) } else { open_groups.extend(groups(event)) }
+    }
+    ended_members.iter().any(|groups| groups.iter().all(|group| !open_groups.contains(group))).then_some("cancellation_delivery_not_eligible")
+}
+
 /// Where the step at `sequence` stands now ([`last_opening`](super::previous_release::last_opening)).
 pub(super) fn stands_at(events: &[Event], sequence: i64) -> i64 {
     let openings = events.iter().filter(|event| event.kind == "ConditionWaitOpened").map(|event| &*event.payload);
