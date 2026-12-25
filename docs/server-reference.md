@@ -835,6 +835,13 @@ workflow keeps running. Recorded local activities stay refused. A child
 receives a `cancellation-context/v1`; Native does not send v2. See the
 [cancellation scope execution contract](contracts/cancellation-scope-execution.md).
 
+The cleanup time starts when a worker prepares the delivery, not with the
+request. If all workers are away for longer than `cleanup_timeout_seconds`, for
+example during a deployment, the next one still delivers the cancellation, and
+the workflow goes on. After the cleanup time, the Server no longer waits for a
+`wait_cancellation_completed` activity that hasn't confirmed its stop, and a
+child workflow that the scope cancelled is closed.
+
 Once a run's cancellation is delivered, its cleanup may write every command.
 The time for the cleanup is the only limit. `continue_as_new` closes the run as
 `cancelled` and starts no new run. See

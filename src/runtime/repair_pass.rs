@@ -830,12 +830,12 @@ store_methods! {
             return Ok((false, false));
         }
         if horizon {
-            // Server #1991: every scope authority this run raised has passed.
-            // A delivery still held then cannot complete, and nothing else
-            // wakes it, so it gets one workflow task. The horizon moves to a
-            // held delivery whose authority is still running, or clears, so
-            // the run leaves this scan.
-            let (woke, later) = if timed_out { (false, None) } else { Self::resume_expired_scope_delivery(&mut tx, run_id).await? };
+            // Server #1991: the cleanup time of every scope is over. A
+            // delivery that still waited for an activity to stop goes on now,
+            // so it gets one workflow task. The horizon moves to a held
+            // delivery whose time is still running, or clears, so the run
+            // leaves this scan.
+            let (woke, later) = if timed_out { (false, None) } else { Self::resume_overdue_scope_delivery(&mut tx, run_id).await? };
             Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2")
                 .bind(DB::optional_time(later)).bind(run_id).execute(&mut *tx).await?;
             if !timed_out {

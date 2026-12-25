@@ -23,6 +23,7 @@ Cluster info also sets the flag `capabilities.cancellation_scopes: true`.
   "request_command": "request_scope_cancellation",
   "routes": ["open", "checkpoint", "prepare", "deliver"],
   "checkpoint_local_activities": true,
+  "late_delivery": true,
   "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
   "refused_member_kinds": [],
   "delivery_call_kinds": ["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"],
@@ -105,7 +106,7 @@ needs worker protocol 1.20 and a claim from a worker that registered
   sequence with `call_kind: local_activity`. They prepare on the hosting
   claim, without renewing it, and fence the member under the scope's
   request. The answer is 200 with `reason: cancellation_scope_requested`
-  (`cancellation_scope_deadline_expired` after the authority deadline),
+  (`cancellation_scope_deadline_expired` after `authority_deadline_at`),
   `fenced: true`, the `cancellation_scope` snapshot and the
   `cancellation_history_event_id`. A `wait_cancellation_completed` member
   holds the scope's delivery
@@ -134,19 +135,15 @@ needs worker protocol 1.20 and a claim from a worker that registered
   holds for the cancellation of a whole run (Server #2165).
   An activity that waits for its next attempt has no worker that could report
   a stop, so its cancellation is final at once.
-- A delivery still held when its `authority_deadline_at` passes can no
-  longer be delivered: `prepare` and `deliver` answer 409
-  `cancellation_scope_authority_expired`. If the run is then waiting with no
-  workflow task open, the maintenance pass leaves one workflow task with
-  `resume_source_kind: cancellation_scope_authority_expired`,
-  `resume_source_id` (the `CancellationScopeDeliveryPrepared` event) and
-  `scope_id`, so the worker sees that answer at its boundary. This covers an
-  activity whose worker never answers, for example because it crashed. A
-  stop that arrives after the deadline leaves the same task if the
-  maintenance pass has not yet done so. Each preparation gets at most one
-  such task, however many passes or late stops follow (Server #1991). The
-  pass checks a run once its scope recovery horizon, the latest authority
-  deadline among its scope requests, has passed.
+- A delivery waits for an activity to stop only until the scope's cleanup time
+  is over. If the run is then waiting with no workflow task open, the
+  maintenance pass leaves one workflow task with `resume_source_kind:
+  cancellation_scope_cleanup_ended`, `resume_source_id` (the
+  `CancellationScopeDeliveryPrepared` event) and `scope_id`, and the worker
+  delivers. This covers an activity whose worker never answers, for example
+  because it crashed. A stop that arrives after that time leaves the same task
+  if the maintenance pass has not yet done so. Each preparation gets at most one
+  such task, however many passes or late stops follow (Server #1991, #2054).
 - Shielded cleanup inside a delivered scope (a timer, or a prepared local
   activity) proves that delivery with `cancellation_cleanup` `{scope_id,
   request_id, delivery_history_event_id}` and is not a member
@@ -293,8 +290,9 @@ then `deliver` at the same boundary.
   `child_terminal_event_type`.
 - **Child context.** The child receives a `cancellation-context/v1`. Its
   root is the scope request's root, and its lineage is the scope lineage's
-  first entry per run, followed by the child. Its cleanup deadline is the
-  earlier of the scope's deadline and the preparation's authority. The
+  first entry per run, followed by the child. Its cleanup deadline is the end
+  of the scope's cleanup time. A child that is asked only after that, because
+  the delivery was interrupted, gets the full cleanup time from then on. The
   engine sent a v2 context with the scope origin instead. Native always
   sends v1 and will not send v2: the child's history can be replayed by a
   worker in another language than the parent's, and some SDKs read only v1.
@@ -314,6 +312,37 @@ then `deliver` at the same boundary.
   `child_call_id`, `child_workflow_run_id`, `history_event_id`,
   `resolution_history_event_id`, `request_id`, `policy` and `ready`. A
   repeated delivery answers the same receipts from history.
+
+## The cleanup time
+
+A delivery is never too late (Server #2054). A worker can be away for longer
+than the scope's cleanup time and still deliver the cancellation.
+
+- **It starts with `prepare`** and lasts for the `cleanup_timeout_seconds` of
+  the scope's request, which `CancellationScopeRequested` records. The run's own
+  deadlines and its own cancellation can end it earlier. A scope inside the
+  cancelled one has the same cleanup time.
+- **Only the Server applies it,** in two places: as the cleanup deadline of the
+  child workflows that the scope cancels, and as the limit of the wait for a
+  `wait_cancellation_completed` activity to stop. It limits neither the delivery
+  nor any step in the scope's cleanup.
+- **`cleanup_ends_at` is its end.** It is in the answers of `prepare` and
+  `deliver`, in `CancellationScopeDeliveryPrepared` and in
+  `CancellationScopeDelivered`, but only if the request says
+  `accepts_cleanup_ends_at: true`. An SDK reads it from
+  `CancellationScopeDelivered`: the control route of a prepared local activity
+  can record the preparation without it.
+- **`cleanup_deadline_at` in the scope's request and `authority_deadline_at` in
+  its other events are not its end.** They are the run's own deadline, or one
+  year if it has none. Released SDKs send no delivery after that date. A request
+  from a Server before 3.79.0 has the old, short date; the delivery is accepted
+  after it all the same.
+- **An activity's stop receipt** (`cancellation_acknowledgement` in the status
+  and heartbeat answers) has the real end in `cleanup_deadline_at`, for every
+  SDK. `received_after_deadline` is measured against it, too.
+
+`cancellation_scope_authority_expired` is the answer only when the run's own
+time is over.
 
 ## Nested scopes and competing roots
 

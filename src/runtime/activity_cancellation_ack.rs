@@ -115,9 +115,10 @@ store_methods! {
         // `ActivityCancellationContext::forEvent`: a scoped fence's accepted
         // scope context, or the run request's.
         let Some(context) = events.iter().find(|event| event.id == cancellation_event)
-            .and_then(|event| super::cancellation_scopes::cancellation_facts(&events, &facts, event))
-            .filter(|(request, _, _)| request == request_id)
-            .and_then(|(_, root_request_id, deadline)| Some(CooperativeContext { root_request_id,
+            .and_then(|event| Some((super::cancellation_scopes::cancellation_facts(&events, &facts, event)?,
+                super::cancellation_scopes::stop_deadline(&events, &facts, event)?)))
+            .filter(|((request, _, _), _)| request == request_id)
+            .and_then(|((_, root_request_id, deadline), ends)| Some(CooperativeContext { root_request_id, ends,
                 deadline: chrono::DateTime::parse_from_rfc3339(&deadline).ok()?.with_timezone(&chrono::Utc) }))
         else {
             return Err(refused("cancellation_context_not_recorded"));
@@ -137,7 +138,7 @@ store_methods! {
             "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancellation_event,
             "request_id":request_id,"root_request_id":context.root_request_id,"cleanup_deadline_at":micros(context.deadline),
             "callback_state":"stopped","evidence_source":"activity_worker","acknowledged_at":acknowledged_at,
-            "received_after_deadline":at >= context.deadline});
+            "cleanup_ends_at":micros(context.ends),"received_after_deadline":at >= context.ends});
         payload["task"] = Self::task_snapshot(task)?;
         Self::append_by_command_id(&mut tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(task_id), request_id).await?;
         Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
@@ -155,8 +156,8 @@ store_methods! {
     }
 
     /// A whole-run delivery held for this stop resumes (Server #958), and so
-    /// does a scope's (Server #1946), or once its authority has expired, the
-    /// boundary that will refuse it (Server #1991).
+    /// does a scope's (Server #1946), also once its cleanup time is over
+    /// (Server #1991).
     async fn resume_after_stop(tx: &mut Transaction<'_, DB>, run: &DB::Row, facts: &super::cancellation_scopes::RunFacts, request_id: &str,
         execution_id: &str, event: &str) -> Result<bool>
     {
@@ -164,7 +165,7 @@ store_methods! {
             return Self::resume_activity_cancellation_wait(tx, &DB::string(run, "id")?, request_id, execution_id, event).await;
         }
         Ok(Self::resume_scope_activity_wait(tx, run, facts, request_id, execution_id, event).await?
-            || Self::resume_expired_scope_delivery(tx, &DB::string(run, "id")?).await?.0)
+            || Self::resume_overdue_scope_delivery(tx, &DB::string(run, "id")?).await?.0)
     }
 
     /// Server #1991, #2165: a `complete` or `fail` that the attempt's original
@@ -247,6 +248,9 @@ store_methods! {
         let Some(deadline) = chrono::DateTime::parse_from_rfc3339(&deadline).ok().map(|at| at.with_timezone(&chrono::Utc)) else {
             return Ok(None);
         };
+        let Some(ends) = super::cancellation_scopes::stop_deadline(&events, &facts, cancelled) else {
+            return Ok(None);
+        };
         let snapshot = &cancelled.payload["activity_attempt"];
         if cancelled.command_id.as_deref() != Some(request_id.as_str()) || snapshot["id"] != attempt_id || snapshot["status"] != "cancelled"
             || snapshot["lease_owner"] != owner || snapshot["task_id"] != task_id || snapshot["activity_execution_id"] != execution_id.as_str()
@@ -261,7 +265,7 @@ store_methods! {
             "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancelled.id,
             "request_id":request_id,"root_request_id":root_request_id,"cleanup_deadline_at":micros(deadline),
             "callback_state":"stopped","evidence_source":super::cancellation_scopes::RESULT_EVIDENCE,"acknowledged_at":micros(at),
-            "received_after_deadline":at >= deadline});
+            "cleanup_ends_at":micros(ends),"received_after_deadline":at >= ends});
         payload["task"] = Self::task_snapshot(task)?;
         Self::append_by_command_id(tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(task_id), &request_id).await?;
         Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
@@ -350,9 +354,10 @@ store_methods! {
         {
             return refused("local_activity_workflow_claim_mismatch");
         }
-        let Some((root_request_id, deadline)) = super::cancellation_scopes::cancellation_facts(&events, &facts, cancelled)
+        let Some((root_request_id, deadline, ends)) = super::cancellation_scopes::cancellation_facts(&events, &facts, cancelled)
             .filter(|(request, _, _)| request == request_id)
-            .and_then(|(_, root, deadline)| Some((root, chrono::DateTime::parse_from_rfc3339(&deadline).ok()?.with_timezone(&chrono::Utc))))
+            .and_then(|(_, root, deadline)| Some((root, chrono::DateTime::parse_from_rfc3339(&deadline).ok()?.with_timezone(&chrono::Utc),
+                super::cancellation_scopes::stop_deadline(&events, &facts, cancelled)?)))
         else {
             return refused("cancellation_context_not_recorded");
         };
@@ -368,7 +373,7 @@ store_methods! {
             "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancellation_event,
             "request_id":request_id,"root_request_id":root_request_id,"cleanup_deadline_at":micros(deadline),
             "callback_state":"stopped","evidence_source":"workflow_worker","acknowledged_at":micros(at),
-            "received_after_deadline":at >= deadline,"workflow_task_id":task_id,"task":claim});
+            "cleanup_ends_at":micros(ends),"received_after_deadline":at >= ends,"workflow_task_id":task_id,"task":claim});
         Self::append_by_command_id(tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(&task_id), request_id).await?;
         Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
             .bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
@@ -397,9 +402,12 @@ store_methods! {
         else {
             return Ok(None);
         };
-        let Some((request_id, root_request_id, deadline)) = super::cancellation_scopes::cancellation_facts(&events, &facts, cancelled) else {
+        let Some((request_id, root_request_id, _)) = super::cancellation_scopes::cancellation_facts(&events, &facts, cancelled) else {
             return Ok(None);
         };
+        // The real end, not the far date of a scope's request: a worker repeats
+        // its confirmation until then (Server #2054).
+        let deadline = super::cancellation_scopes::stop_deadline(&events, &facts, cancelled).map(micros);
         let cancellation_event = cancelled.id.clone();
         let mut receipt = json!({"request_id":request_id,"root_request_id":root_request_id,
             "cleanup_deadline_at":deadline,"cancellation_history_event_id":cancellation_event,
@@ -453,7 +461,10 @@ store_methods! {
 
 struct CooperativeContext {
     root_request_id: String,
+    /// As the request has it.
     deadline: chrono::DateTime<chrono::Utc>,
+    /// The end of the cleanup time.
+    ends: chrono::DateTime<chrono::Utc>,
 }
 
 fn with_protocol(mut response: Value) -> Value {

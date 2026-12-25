@@ -361,8 +361,15 @@ fn local_timeout_message<DB: super::backend::Backend>(execution: &DB::Row, kind:
 }
 
 /// The original cleanup deadline a prepared cleanup execution runs under.
-fn cleanup_deadline(options: &Value) -> Option<DateTime<Utc>> {
-    snapshot_deadline(&options["cancellation_cleanup"])
+fn cleanup_deadline(options: &Value, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    step_deadline(&options["cancellation_cleanup"], at)
+}
+
+/// The deadline a cleanup snapshot sets for a step that begins at `at`. A
+/// scope's date limits none of its steps, but an older Server recorded one
+/// that may have passed (Server #2054).
+fn step_deadline(snapshot: &Value, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    snapshot_deadline(snapshot).filter(|deadline| snapshot.get("scope_id").is_none() || at < *deadline)
 }
 
 /// `PortableLocalActivityCleanup::snapshotDeadline`: a snapshot's cleanup
@@ -695,7 +702,9 @@ store_methods! {
                 return Ok(refused_preparation(if cleanup.is_some() && !scoped_proof { "local_activity_cleanup_authority_mismatch" } else { "cancellation_requested" }));
             }
         }
-        if cleanup.as_ref().or(shielded.as_ref()).and_then(snapshot_deadline).is_some_and(|deadline| at >= deadline) {
+        if let Some(snapshot) = cleanup.as_ref().or(shielded.as_ref())
+            && Self::cleanup_ends(&run, snapshot)?.is_some_and(|deadline| at >= deadline)
+        {
             return Ok(refused_preparation(if scoped_proof { "local_activity_cleanup_deadline_expired" } else { "cancellation_deadline_expired" }));
         }
         if [DB::optional_instant(&run, "execution_deadline_at")?, DB::optional_instant(&run, "run_deadline_at")?]
@@ -802,6 +811,16 @@ store_methods! {
         Ok(Ok(json!({"sequence": at, "activity_execution_id": execution_id})))
     }
 
+    /// When the run ends a cleanup with this snapshot. For a scope's cleanup
+    /// that is only the run's own cancellation, not the scope's date (Server
+    /// #2054).
+    fn cleanup_ends(run: &DB::Row, snapshot: &Value) -> Result<Option<DateTime<Utc>>> {
+        if snapshot.get("scope_id").is_none() {
+            return Ok(snapshot_deadline(snapshot));
+        }
+        DB::optional_instant(run, "cancellation_deadline_at")
+    }
+
     /// A member's cleanup proof as `PortableLocalActivityCleanup::snapshot`
     /// reads it: scoped when it names a scope, otherwise the run's request.
     async fn member_cleanup(tx: &mut Transaction<'_, DB>, run: &DB::Row, proof: &Value, sequence: i64, scope: &str) -> Result<Option<Value>> {
@@ -856,7 +875,7 @@ store_methods! {
             if !Self::cleanup_belongs(tx, run, &snapshot).await? {
                 return Ok(Some("cancellation_requested"));
             }
-            if snapshot_deadline(&snapshot).is_some_and(|deadline| now() >= deadline) {
+            if Self::cleanup_ends(run, &snapshot)?.is_some_and(|deadline| now() >= deadline) {
                 return Ok(Some(if proof.get("scope_id").is_some() { "local_activity_cleanup_authority_expired" } else { "cancellation_deadline_expired" }));
             }
         }
@@ -978,7 +997,7 @@ store_methods! {
         }
         // Cleanup runs no later than its request's cleanup deadline.
         if let Some(cleanup) = cleanup {
-            let deadline = snapshot_deadline(cleanup);
+            let deadline = step_deadline(cleanup, at);
             schedule_to_close = match (schedule_to_close, deadline) {
                 (Some(own), Some(deadline)) => Some(own.min(deadline)),
                 (own, deadline) => deadline.or(own),
@@ -1042,7 +1061,7 @@ store_methods! {
         let policy = DB::optional_document_row(execution, "retry_policy")?.unwrap_or(Value::Null);
         // `PortableLocalActivityCleanup::bound`: cleanup never outlives its
         // original deadline, so each deadline and the lease stop there.
-        let cleanup = cleanup_deadline(&DB::optional_document_row(execution, "activity_options")?.unwrap_or(Value::Null));
+        let cleanup = cleanup_deadline(&DB::optional_document_row(execution, "activity_options")?.unwrap_or(Value::Null), at);
         let close = bound_by_cleanup(super::activity_deadlines::deadline(&policy, "start_to_close_timeout", at)?, cleanup);
         let heartbeat = bound_by_cleanup(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?, cleanup);
         let lease = DB::optional_instant(task, "lease_expires_at")?.map(|lease| cleanup.map_or(lease, |cleanup| lease.min(cleanup)));
@@ -1462,7 +1481,9 @@ store_methods! {
         } else {
             None
         };
-        if run_cleanup.as_ref().and_then(snapshot_deadline).is_some_and(|deadline| at >= deadline) {
+        if let Some(snapshot) = &run_cleanup
+            && Self::cleanup_ends(&run, snapshot)?.is_some_and(|deadline| at >= deadline)
+        {
             return refusal("cancellation_deadline_expired");
         }
         // Accepted cancellation fences the attempt at once, without waiting
@@ -2098,7 +2119,9 @@ store_methods! {
             // `renewWorkflowTask`: both leases move together; no application
             // heartbeat or execution deadline does.
             let mut expiry = at + chrono::Duration::seconds(self.workflow_task_lease_seconds);
-            if let Some(deadline) = run_cleanup.as_ref().and_then(snapshot_deadline) {
+            if let Some(snapshot) = &run_cleanup
+                && let Some(deadline) = Self::cleanup_ends(&run, snapshot)?
+            {
                 expiry = expiry.min(deadline);
             }
             Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
@@ -2113,7 +2136,7 @@ store_methods! {
         if let Some(Some(progress)) = heartbeat {
             let policy = rows.execution["retry_policy"].clone();
             let deadline = bound_by_cleanup(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?,
-                cleanup_deadline(&rows.execution["activity_options"]));
+                cleanup_deadline(&rows.execution["activity_options"], at));
             Self::query("UPDATE activity_executions SET last_heartbeat_at=$1,heartbeat_deadline_at=$2 WHERE id=$3")
                 .bind(DB::bind_time(at)).bind(DB::optional_time(deadline)).bind(rows.execution["id"].as_str().unwrap_or_default())
                 .execute(&mut **tx).await?;

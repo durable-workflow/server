@@ -214,6 +214,8 @@ mod scope_checkpoints;
 mod prepared_local_activities;
 #[path = "execution/prepared_local_groups.rs"]
 mod prepared_local_groups;
+#[path = "execution/late_scope_deliveries.rs"]
+mod late_scope_deliveries;
 #[path = "execution/scope_execution.rs"]
 mod scope_execution;
 #[path = "execution/ended_steps.rs"]
