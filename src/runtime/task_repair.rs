@@ -203,7 +203,7 @@ where
             (None, Some(summary)) if liveness.as_deref() == Some("repair_needed") => Self::recover_task(&mut tx, &run, summary).await?,
             // Where the summary sees nothing wrong, the run's own rows decide.
             // A cancelled run whose steps have all stopped gets its turn.
-            (None, _) => match Self::recover_turn(&mut tx, &run, liveness.as_deref().is_none_or(|state| state == "waiting_for_cancellation")).await? {
+            (None, _) => match Self::recover_turn(&mut tx, &run, liveness.as_deref().is_none_or(|state| matches!(state, "waiting_for_cancellation" | super::claims::WAITS_FOR_UNKNOWN))).await? {
                 Some(task_id) => Some(Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?),
                 None => None,
             },

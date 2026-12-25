@@ -2368,6 +2368,10 @@ store_methods! {
         if boundary.renew_hosting {
             self.renew_hosting(tx, run_id, task_id, Some(until)).await?;
         }
+        if !preparing {
+            let (run, _) = Self::scope_run(tx, run_id).await?;
+            Self::release_held_activities(tx, &run).await?;
+        }
         let sequence = Self::scope_events(tx, run_id).await?.iter().find(|event| event.id == event_id).map_or(0, |event| event.sequence);
         Ok(Event { id: event_id, sequence, kind: kind.to_owned(), payload: Arc::new(payload), command_id: None, recorded_at: Some(now()) })
     }
@@ -2382,7 +2386,7 @@ store_methods! {
             Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2")
                 .bind(DB::bind_time(captured)).bind(run_id).execute(&mut **tx).await?;
         }
-        let expires = self.cancellation_lease_expiry(&run)?;
+        let expires = self.renewed_workflow_lease(&run, &self.task_row(tx, task_id).await?)?;
         Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2").bind(DB::bind_time(expires)).bind(task_id).execute(&mut **tx).await?;
         tx.summary_changed(run_id);
         Ok(())

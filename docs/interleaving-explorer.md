@@ -10,8 +10,8 @@ item 3).
 ## How an execution runs
 
 Each execution opens a fresh Server: a copied, already migrated SQLite file,
-or a new PostgreSQL or MySQL database when `DW_EXECUTION_POSTGRES_URL` or
-`DW_EXECUTION_MYSQL_URL` is set. Every exchange passes through the
+or a new PostgreSQL, MySQL or MariaDB database when
+`DW_EXECUTION_POSTGRES_URL` or `DW_EXECUTION_MYSQL_URL` is set. Every exchange passes through the
 published-spec checker from `tests/execution/published_schemas.rs`. Time moves
 only through the debug simulation clock (`runtime::simulation`) followed by
 `Runtime::simulation_maintenance_tick()`. The explorer's worker heartbeats
@@ -58,12 +58,14 @@ until the run closes or nothing changes.
 | `update-closes` | every accepted update completes or fails; once the workflow has seen the run's cancellation, it closes with the run and needs no task |
 | `cleanup-runs` | a cancelled run whose worker takes every task never runs into the end of its cleanup time |
 | `shield-holds`, `refused-delivery-is-free` | a worker may confirm a reserved activity in a shield at any time, and a refused reservation is back in the queue |
+| `answered-is-released` | once the workflow has answered its cancellation, no activity that it left open is still out of its queue |
 | `cancelled-step-stays-unstarted` | an activity that the run's cancellation ends doesn't start after the request |
 | `admission` | an open, bound run accepts a signal or update that its contract declares |
 | `history-sequence`, `history-append-only` | history has no gaps and is never rewritten |
 | `one-terminal-event` | there is exactly one terminal event, and it comes last (see below for the only events allowed after it) |
 | `status-matches-history`, `expected-outcome` | the run's status agrees with its terminal event and with what the script decided |
 | `resume-context` | a leased task carries every resume field, and the source it names is something that woke it. A task that applies messages names none |
+| `own-end-counts` | a run is cancelled only if its workflow was given the cancellation. Otherwise it ends as the workflow did and says that the cancellation came too late (Server #2233) |
 | `query-answers`, `query-clock` | a query returns what the worker answered, and the query task's `server_time` is the Server's simulated clock (Server #1989) |
 | `idempotent-retry` | repeating a request with the same identity returns the same outcome and adds no history. An accepted signal or update returns the same command. A refused signal's repeat is refused the same way with a new command, because only an accepted command reserves its key (Server #934) |
 | `turn-accepted` | the Server accepts a turn the script built from the task's own history |
@@ -190,11 +192,12 @@ search. A test also checks that the nightly jobs together run every scenario.
   `native-tests` job.
 - **Deep tier.** `DW_EXPLORER_TIER=deep` raises every budget. The
   `Interleaving explorer (deep)` workflow runs it nightly, and on dispatch, on
-  SQLite, PostgreSQL and MySQL, with a seed that changes each run. Each
+  SQLite, PostgreSQL, MySQL and MariaDB, with a seed that changes each run. Each
   execution on a networked backend creates and migrates its own database.
   That takes about 0.85 s on PostgreSQL and about 10 s on MySQL, against
   0.19 s on SQLite. For that reason PostgreSQL explores 25% of the SQLite
-  budget and MySQL 5%. The scenarios are split over parallel jobs so that each
+  budget, and MySQL and MariaDB 5% each. Lines about MariaDB in a job's log say
+  `mysql`, because both use the same driver. The scenarios are split over parallel jobs so that each
   stays well below the time limit of five hours.
 
 | Setting | Effect |

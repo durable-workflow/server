@@ -165,16 +165,25 @@ reports it.
 | `waiting_for_cancellation` | The run or one of its scopes was cancelled, and the Server waits until its steps have stopped. `wait_deadline_at` says how long at most |
 | `workflow_task_claim_failed`, and the same for other tasks | The Server can't hand out the task. It tries again by itself; `task_attention` says why and when |
 | `workflow_replay_blocked` | No try gets past the workflow task: the code can't replay the run's history, asks for something that's never valid, or fails again and again. The Server tries again by itself; `task_attention` says when |
-| `repair_needed` | Nothing the Server knows of will continue the run |
+| `repair_needed` | The run lost its task, or nothing is open that would continue it. It gets a new task |
+| `waiting_for_unknown` | Nothing is open that the Server knows of, and another task didn't change that. A signal or an update continues the run |
 
 If several steps are open, the summary names one of them: an update first, then an
 activity, a timer, a child, a condition and a signal. Of several conditions or
 signals it names the latest.
 
 The repair pass gives a run in `repair_needed` a new task, with or without a build
-ID. If the workflow takes that turn and still waits for nothing, the pass doesn't
-repeat it: `repair_blocked_reason` is then `repair_had_no_effect`. The run stays
-visible as `repair_needed`, and an operator can still repair it by hand.
+ID.
+
+**A task that leaves nothing open is followed by another one at once** if its
+commands recorded something, because the workflow may go on from there. An SDK
+may end a task in the middle of its work, for example. As soon as a task records
+nothing, the Server stops, and the run is in `waiting_for_unknown`.
+
+That state is no fault. A TypeScript workflow may wait for a native promise that
+the handler of a signal or an update resolves, and the Server can't see such a
+promise. System health doesn't count these runs, and `repair` still gives one a
+new task.
 
 A summary shows the wait rows as they are stored. Reading an observation neither
 rebuilds nor checks them.

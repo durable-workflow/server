@@ -288,11 +288,10 @@ then `deliver` at the same boundary.
   - `already_terminal`: the child had closed.
   - `abandoned`: the `abandon` policy. The child keeps running.
 
-  A child that a failed `cancel_remaining` group of this run has already
-  asked to cancel keeps that request, with its own root and deadline. The
-  receipt is `accepted` and names that request. A child that holds any other
-  request under another root is refused with
-  `cancellation_scope_child_request_refused`, and nothing is written. Once
+  A child that is already being cancelled keeps that request, with its own
+  root and deadline. It can come from a failed `cancel_remaining` group of
+  this run, or from an operator. The receipt is `accepted` and names that
+  request. Once
   the child has closed, the parent records `ChildCancellationResolved` with
   `child_status`, `child_terminal_history_event_id` and
   `child_terminal_event_type`.
@@ -381,10 +380,10 @@ in `continue_as_new`, what counts is whether the workflow has seen the request
 - **Not delivered yet:** the run continues, and the new run takes the request
   along. Its first task already carries `cancellation_request`. This is also so
   when the task that continues the run carried the request itself.
-- **Delivered:** only cleanup is left, so `continue_as_new` ends it. The run
-  closes as `cancelled`, no new run starts, and the message in
-  `WorkflowCancelled` says that a cancelled workflow can't continue as new
-  (Server #2073).
+- **Delivered**, to the run or inside one of its scopes: only cleanup is left,
+  so `continue_as_new` ends it. The run closes as `cancelled`, no new run
+  starts, and the message in `WorkflowCancelled` says that a cancelled workflow
+  can't continue as new (Server #2073).
 
 The new run has a request of its own with a new `request_id`. It keeps the
 `root_request_id` and the `cleanup_deadline_at` of the first request, and its

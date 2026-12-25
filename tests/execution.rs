@@ -32,6 +32,8 @@ const AUDIT_SCHEMA_ALLOWANCES: bool = true;
 
 #[path = "execution/one_cancel.rs"]
 mod one_cancel;
+#[path = "execution/late_cancellations.rs"]
+mod late_cancellations;
 #[path = "execution/long_histories.rs"]
 mod long_histories;
 #[path = "execution/schedules.rs"]
@@ -153,6 +155,8 @@ mod timeout_cleanup;
 mod grouped_condition_waits;
 #[path = "execution/hand_out_failures.rs"]
 mod hand_out_failures;
+#[path = "execution/held_activities.rs"]
+mod held_activities;
 #[path = "execution/storage_admission.rs"]
 mod storage_admission;
 #[path = "execution/worker_contracts.rs"]
@@ -210,6 +214,8 @@ mod stale_claim_refusal_order;
 #[cfg(debug_assertions)]
 #[path = "execution/cancellation_turn_repair.rs"]
 mod cancellation_turn_repair;
+#[path = "execution/given_up_claims.rs"]
+mod given_up_claims;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
 #[path = "execution/checkpoint_waits.rs"]
