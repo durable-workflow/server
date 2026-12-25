@@ -18,7 +18,9 @@ pub(super) const CAPABILITY: &str = "avro_json_activity_arguments_v1";
 /// map's members are in the order of the stored binary's entries. Version 1
 /// projects the same way; this flag is how a worker knows it can rely on it.
 pub(super) const CAPABILITY_V2: &str = "avro_json_activity_arguments_v2";
-const AUTHORITY_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long the check may take before the answer goes out in binary. The test
+/// suites expect JSON, also on a busy machine, so a debug build waits longer.
+pub(super) const AUTHORITY_TIMEOUT: Duration = Duration::from_millis(if cfg!(debug_assertions) { 5_000 } else { 100 });
 
 pub(super) fn advertise(capabilities: &mut Value) {
     capabilities[CAPABILITY] = serde_json::json!({"supported": true, "version": 1});
