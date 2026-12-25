@@ -41,10 +41,11 @@ async fn break_run(database: &TestDatabase, broken: Broken) {
     database.execute(sql).await;
 }
 
-/// SQLite writes the run's summary with the close, and that reads the text that
-/// isn't JSON. The Server never writes such a text there.
+/// The close reads the history, too, and nobody can read a text that isn't
+/// JSON. The Server never writes one. What it does write, a NUL, is no fault
+/// (`local_activity_errors`).
 fn closes(database: &TestDatabase, broken: Broken) -> bool {
-    !matches!((broken, database), (Broken::Stored, TestDatabase::Sqlite(_)))
+    !matches!(broken, Broken::Stored) || matches!(database, TestDatabase::MySql { .. })
 }
 
 async fn mend(database: &TestDatabase) {
