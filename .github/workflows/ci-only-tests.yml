@@ -1,0 +1,82 @@
+name: CI only, targeted tests
+on:
+  push:
+    branches: ["general/ci-only-t-*"]
+permissions:
+  contents: read
+env:
+  NATIVE_RUST_IMAGE: mirror.gcr.io/library/rust@sha256:ba81bc3eaa4422af576c0262515d96b0111a628a6ccc2c86557cf55c9a4bbee0
+jobs:
+  execution:
+    name: execution ${{ matrix.database }} ${{ matrix.old && 'without the change' || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { database: sqlite, old: true }
+          - { database: sqlite }
+          - { database: postgres }
+          - { database: mysql }
+          - { database: mariadb }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - &cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo-home/registry
+            cargo-home/git
+            rust-target
+          key: native-cargo-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_RUST_IMAGE }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', '.cargo/**') }}
+      - if: matrix.old
+        run: git checkout "$(cat .ci-only/base)" -- src resources
+      - name: Build
+        run: |
+          mkdir -p cargo-home rust-target
+          docker run --rm --user="$(id -u):$(id -g)" --memory=12g -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_TEST_INCREMENTAL=false \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source "$NATIVE_RUST_IMAGE" \
+            cargo test --locked --test execution --lib --no-run
+      - name: Database
+        if: matrix.database != 'sqlite'
+        env: { DATABASE: "${{ matrix.database }}" }
+        run: |
+          docker network create net
+          case $DATABASE in
+            postgres) docker run -d --name db --network net -e POSTGRES_PASSWORD=x -e POSTGRES_DB=t --tmpfs /var/lib/postgresql postgres:18 -c fsync=off -c max_connections=200
+              echo "DB=DW_EXECUTION_POSTGRES_URL=postgres://postgres:x@db:5432/t" >> "$GITHUB_ENV"; check="pg_isready -h 127.0.0.1 -d t" ;;
+            mysql) docker run -d --name db --network net -e MYSQL_ROOT_PASSWORD=x -e MYSQL_DATABASE=t --tmpfs /var/lib/mysql mysql:8.4 --skip-log-bin --max-connections=300
+              echo "DB=DW_EXECUTION_MYSQL_URL=mysql://root:x@db:3306/t" >> "$GITHUB_ENV"; check="mysql --protocol=TCP -h127.0.0.1 -uroot -px -e 'SELECT 1'" ;;
+            mariadb) docker run -d --name db --network net -e MARIADB_ROOT_PASSWORD=x -e MARIADB_DATABASE=t --tmpfs /var/lib/mysql mariadb:10.11 --max-connections=300
+              echo "DB=DW_EXECUTION_MYSQL_URL=mysql://root:x@db:3306/t" >> "$GITHUB_ENV"; check="mariadb --protocol=TCP -h127.0.0.1 -uroot -px -e 'SELECT 1'" ;;
+          esac
+          for i in $(seq 1 90); do docker exec db sh -c "$check" >/dev/null 2>&1 && exit 0; sleep 2; done; docker logs db | tail; exit 1
+      - name: Test
+        env: { DATABASE: "${{ matrix.database }}" }
+        run: |
+          net=none; e=(); if [ "$DATABASE" != sqlite ]; then net=net; e=(-e "$DB"); fi
+          docker run --rm --init --user="$(id -u):$(id -g)" --network $net --memory=8g "${e[@]}" -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_TEST_INCREMENTAL=false \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source "$NATIVE_RUST_IMAGE" \
+            cargo test --locked --offline --test execution --lib -- $(cat .ci-only/filter)
+  explorer:
+    name: explorer ${{ matrix.scenario }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite]
+        scenario: ["cancel-held","cancel-at-the-end","update-takes-message","time-limit-update"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - *cache
+      - name: Build and explore
+        run: |
+          mkdir -p cargo-home rust-target
+          docker run --rm --init --user="$(id -u):$(id -g)" --memory=12g -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_TEST_INCREMENTAL=false \
+            -e DW_EXPLORER_STATES=600 -e DW_EXPLORER_SCENARIO="${{ matrix.scenario }}" \
+            -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" -w /source "$NATIVE_RUST_IMAGE" \
+            cargo test --locked --test interleavings -- --nocapture --test-threads=1
