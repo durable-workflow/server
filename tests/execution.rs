@@ -218,6 +218,8 @@ mod cancellation_turn_repair;
 mod given_up_claims;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
+#[path = "execution/checkpoint_waits.rs"]
+mod checkpoint_waits;
 #[path = "execution/prepared_local_activities.rs"]
 mod prepared_local_activities;
 #[path = "execution/prepared_local_groups.rs"]

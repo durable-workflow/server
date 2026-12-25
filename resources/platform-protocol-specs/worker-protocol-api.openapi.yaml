@@ -219,6 +219,7 @@ x-durable-workflow-cancellation-scope-opening:
     path: /worker/workflow-tasks/{taskId}/cancellation-scopes/checkpoint
     admission: same_original_cooperative_claim_without_local_activity_capability
     history: replay_canonical_prefix_before_opening
+    open_waits: { commands: [open_signal_wait, open_condition_wait], server_capability: checkpoint_waits, without_capability: [invalid_cancellation_scope_checkpoint_commands, invalid_local_activity_checkpoint_commands] }
     local_activity_reports: { command: record_local_activity, server_capability: cancellation_scopes.checkpoint_local_activities, outcomes: any, without_capability: invalid_cancellation_scope_checkpoint_commands }
     receipt: immutable_latest_scope_checkpoint_on_this_claim
     external_payload_completion:
@@ -2502,6 +2503,9 @@ components:
         workflow_cancellation_turn_release:
           type: boolean
           description: A workflow claim released during cooperative cancellation closes its tracked turn before a successor can claim. SDKs that serve cooperative workflow tasks require this capability in discovery and the registration receipt.
+        checkpoint_waits:
+          type: boolean
+          description: A checkpoint before a cancellation scope or a prepared local activity takes open_signal_wait and open_condition_wait. A Server without this refuses the checkpoint.
         activity_cancellation_acknowledgement:
           type: boolean
           description: Original remote callback-stop receipts require an installed runtime primitive and worker protocol 1.20. False for earlier protocols and runtimes without that primitive.
