@@ -56,22 +56,37 @@ def parallel(n, work):
 SERIAL = iter(range(10**9)); LOCK = threading.Lock()
 def serial():
     with LOCK: return next(SERIAL)
-def phase(name, clients, queue, pollers):
-    """`clients` clients, each on a queue of its own unless `queue` is given, while `pollers` workers wait on the held activities' queue."""
-    end = threading.Event(); waits, trips = [], []
+def phase(name, clients, queue, pollers, job=None, late=0):
+    """`clients` clients, each on a queue of its own unless `queue` is given, while `pollers` workers wait on the held activities' queue.
+    `job` runs from the fifth second on. With `late`, that many more workers start to ask when it has ended, or in the fifth second."""
+    end = threading.Event(); waits, trips, ends, marks = [], [], [], []
+    def then():
+        time.sleep(5)
+        if job:
+            marks.append(time.perf_counter())
+            try: job()
+            finally: marks.append(time.perf_counter())
+        if late: marks.append(time.perf_counter()); parallel(late, held)
     def held(i):
         while not end.is_set(): assert poll('activity', f'held-{i}', 'held', 2) is None, 'a held activity was handed out'
     def client(i):
         until = time.perf_counter() + SECONDS
-        while time.perf_counter() < until:
-            a, b = trip(f'same-{i}' if queue else f'own-{i}', queue or f'own-{i}', f'run-{serial()}'); waits.append(a); trips.append(b)
+        while time.perf_counter() < until or job and len(marks) < 2 or job and time.perf_counter() < marks[1] + 5:
+            a, b = trip(f'same-{i}' if queue else f'own-{i}', queue or f'own-{i}', f'run-{serial()}'); waits.append(a); trips.append(b); ends.append(time.perf_counter())
     background = threading.Thread(target=lambda: parallel(pollers, held)); background.start(); time.sleep(3)
-    sql('SELECT pg_stat_statements_reset()'); began = time.time(); cpu = usage()
+    sql('SELECT pg_stat_statements_reset()'); began = time.time(); origin = time.perf_counter(); cpu = usage()
+    beside = threading.Thread(target=then); beside.start() if job or late else None
     parallel(clients, client); took = time.time() - began; cpu = usage() - cpu
     n = int(sql("SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE query NOT ILIKE '%pg_stat_statements%'")); back = int(sql("SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE query LIKE 'UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status=%'"))
     end.set(); background.join()
+    if job or late: beside.join()
     at = lambda v, q: statistics.quantiles(v, n=100, method='inclusive')[q - 1] * 1000 if len(v) > 1 else v[0] * 1000
     print(f"| {name} | {len(trips) / took:.1f} | {at(trips, 50):.0f} | {at(trips, 95):.0f} | {max(trips) * 1000:.0f} | {at(waits, 50):.0f} | {at(waits, 95):.0f} | {max(waits) * 1000:.0f} | {n / took:.0f} | {back / took:.0f} | {cpu / took:.2f} |", flush=True)
+    if job or late:
+        per = [0] * (int(took // 5) + 1)
+        for at_ in ends: per[min(int((at_ - origin) // 5), len(per) - 1)] += 1
+        SERIES.append(f"{name}: {'the cancellations took %.1f s; ' % (marks[1] - marks[0]) if job else ''}runs per second in each 5 s: {' '.join('%.1f' % (n / 5) for n in per[:int(took // 5)])}; the slowest run {max(trips):.1f} s")
+SERIES = []
 def usage():
     """CPU seconds of the database's container so far."""
     return int(next(l.split()[1] for l in sh('docker', 'exec', P + '-pg', 'cat', '/sys/fs/cgroup/cpu.stat').splitlines() if l.startswith('usage_usec'))) / 1e6
@@ -105,10 +120,12 @@ try:
     phase('waiting, not cancelled, own queues', 8, None, 0)
     def cancel(i):
         for k in each[i]: s, b = api(f'/workflows/held-{k}/cancel', {'cleanup_timeout_seconds': 3600}); assert s == 202, b
-    parallel(8, cancel)
+    phase('all cancelled in this phase, own queues', 8, None, 0, job=lambda: parallel(8, cancel))
+    phase('4 workers start to ask, own queues', 8, None, 0, late=4)
     for _ in range(2):
         phase('cancelled, no worker asks, own queues', 8, None, 0); phase('cancelled, 4 workers ask, own queues', 8, None, 4)
     phase('cancelled, 5 workers ask, same queue', 1, 'held', 4)
+    print('\n' + '\n'.join(SERIES))
     print('\n' + sql("SELECT calls||' x '||round(mean_exec_time::numeric,3)||' ms '||left(regexp_replace(query,'\\s+',' ','g'),140) FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 8"))
 finally:
     if sys.exc_info()[0]: print(sh('docker', 'logs', '--tail', '20', P, check=False))

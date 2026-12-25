@@ -13,11 +13,12 @@ jobs:
       fail-fast: false
       matrix:
         case: ["300 40", "3000 40", "3000 40 urgent"]
+        image: ["51754290303"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download 51754290303 -R "$GITHUB_REPOSITORY" -n image -D "$RUNNER_TEMP/image" && gunzip -c "$RUNNER_TEMP/image/image.tar.gz" | docker load
+        run: gh run download ${{ matrix.image }} -R "$GITHUB_REPOSITORY" -n image -D "$RUNNER_TEMP/image" && gunzip -c "$RUNNER_TEMP/image/image.tar.gz" | docker load
       - run: python3 -I ci-only/held.py general-srv374-378:rc ${{ matrix.case }}
