@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "129"
+  version: "130"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -21,7 +21,7 @@ x-durable-workflow-worker-protocol-negotiation:
   fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 23
+x-durable-workflow-catalog-version: 24
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
   server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
@@ -306,14 +306,28 @@ x-durable-workflow-cancellation-scope-execution:
       evidence_source: activity_result
       requires: [scope_or_run_cancellation_of_this_attempt, original_lease_owner, original_lease_credential]
       receipts: one_per_fence_later_acknowledgement_returns_it_as_duplicate
-    wake: { resume_source_kind: activity_cancellation_acknowledged, when: run_waiting_without_ready_or_leased_workflow_task_within_authority }
-    authority_expired_wake:
-      resume_source_kind: cancellation_scope_authority_expired
+    wake: { resume_source_kind: activity_cancellation_acknowledged, when: run_waiting_without_ready_or_leased_workflow_task }
+    waits_until: end_of_the_scopes_cleanup_time
+    cleanup_ended_wake:
+      resume_source_kind: cancellation_scope_cleanup_ended
       resume_source_id: preparation_history_event_id
-      when: held_delivery_past_authority_deadline_and_run_waiting_without_ready_or_leased_workflow_task
-      by: [maintenance_pass, stop_evidence_after_deadline]
+      when: held_delivery_past_its_cleanup_time_and_run_waiting_without_ready_or_leased_workflow_task
+      by: [maintenance_pass, stop_evidence_after_cleanup_time]
       tasks: at_most_one_per_preparation
-      boundary_answer: { status: 409, reason: cancellation_scope_authority_expired }
+      boundary_answer: { status: 200, delivered: true }
+  cleanup_time:
+    issue: https://github.com/durable-workflow/server/issues/2054
+    server_capability: cancellation_scopes.late_delivery
+    starts: when_the_delivery_is_prepared
+    length: cleanup_timeout_seconds_of_CancellationScopeRequested
+    ends_at_the_latest: with_the_runs_own_deadlines_and_cancellation
+    applied_by: server
+    applies_to: [cleanup_deadline_of_child_workflows_the_scope_cancels, wait_for_an_activity_to_stop]
+    does_not_limit: [delivery, steps_in_the_scopes_cleanup]
+    field: { name: cleanup_ends_at, in: [prepare_response, deliver_response, CancellationScopeDeliveryPrepared, CancellationScopeDelivered], only_if_requested_with: accepts_cleanup_ends_at }
+    read_it_from: CancellationScopeDelivered
+    request_dates: { fields: [cleanup_deadline_at, authority_deadline_at], value: the_runs_own_deadline_or_one_year, meaning: last_moment_of_a_delivery }
+    activity_stop_receipt: { field: cancellation_acknowledgement.cleanup_deadline_at, value: end_of_the_cleanup_time }
   child_members:
     fields: [sequence, child_call_id, child_workflow_instance_id, child_workflow_run_id, cancellation_policy, descriptor_hash]
     run: latest_child_run_started_before_preparation
@@ -3543,6 +3557,7 @@ components:
             request_id: { type: string, minLength: 1, maxLength: 255 }
             sequence_span: { type: integer, minimum: 1, default: 1 }
             operation_sequence_span: { type: integer, minimum: 1, default: 1 }
+            accepts_cleanup_ends_at: { type: boolean, default: false, description: "The SDK takes the end of the scope's cleanup time from cleanup_ends_at. Without this, neither the answer nor the history event has the field, because an SDK that doesn't know it works out the remaining time from cleanup_deadline_at, and the two must not meet in one replay." }
     CancellationScopeDeliveryResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
@@ -3648,6 +3663,7 @@ components:
               operation_sequence: { type: [integer, "null"], minimum: 1 }
               operation_sequence_span: { type: integer, minimum: 1 }
               authority_deadline_at: { type: string, format: date-time }
+              cleanup_ends_at: { type: string, format: date-time, description: "When the scope's cleanup time ends. It started with the preparation. Only if the request has accepts_cleanup_ends_at, or the preparation's had it." }
               activity_members:
                 type: array
                 items:

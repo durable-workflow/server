@@ -6,7 +6,7 @@
   "type": "object",
   "x-durable-workflow-catalog-entry": "history_event_payloads",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 23,
+  "x-durable-workflow-catalog-version": 24,
   "x-durable-workflow-evolution-rule": "parallel_primitive_only",
   "x-durable-workflow-object-families": [
     {
@@ -2363,6 +2363,10 @@
           "cancellation"
         ],
         "properties": {
+          "cleanup_timeout_seconds": {
+            "type": "integer",
+            "description": "The scope's cleanup time. It starts when a worker prepares the delivery. The dates in cancellation are not its end: they are the run's own deadline, or one year."
+          },
           "schema": {
             "type": "string"
           },
@@ -2406,6 +2410,10 @@
           "descendant_members"
         ],
         "properties": {
+          "cleanup_ends_at": {
+            "type": "string",
+            "description": "When the scope's cleanup time ends. Only there if the worker asked for it with accepts_cleanup_ends_at."
+          },
           "schema": {
             "type": "string"
           },
@@ -2478,6 +2486,10 @@
           "preparation_history_event_id"
         ],
         "properties": {
+          "cleanup_ends_at": {
+            "type": "string",
+            "description": "When the scope's cleanup time ends. Only there if the worker asked for it with accepts_cleanup_ends_at."
+          },
           "schema": {
             "type": "string"
           },
@@ -2575,6 +2587,10 @@
           "evidence_source"
         ],
         "properties": {
+          "cleanup_ends_at": {
+            "type": "string",
+            "description": "When the cleanup time ends. received_after_deadline compares with it. For an activity in a cancelled scope, cleanup_deadline_at is the date of the request."
+          },
           "sequence": {
             "type": "integer"
           },

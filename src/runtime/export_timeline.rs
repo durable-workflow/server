@@ -27,7 +27,7 @@ const SCOPE_REQUEST_EVENTS: &[&str] = &[
 const SCOPE_REQUEST_FIELDS: &[&str] = &[
     "schema", "scope_id", "parent_scope_id", "request_id", "cancellation", "reason", "accepted_cancellation",
     "incoming_cancellation", "sequence", "call_kind", "sequence_span", "operation_sequence", "operation_sequence_span",
-    "authority_deadline_at", "activity_members", "timer_members", "wait_members", "child_members",
+    "cleanup_timeout_seconds", "cleanup_ends_at", "activity_members", "timer_members", "wait_members", "child_members",
     "preparation_history_event_id",
 ];
 const PARENT_CLOSE_EVENTS: &[&str] =
@@ -40,6 +40,19 @@ fn string(value: &Value) -> Option<&str> {
 
 fn string_value(value: &Value) -> Value {
     string(value).map_or(Value::Null, |text| json!(text))
+}
+
+/// Removes the date of a scope's request, which is far away and not the end of
+/// the cleanup (Server #2054). The history itself keeps it.
+fn without_far_dates(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.remove("cleanup_deadline_at");
+            fields.values_mut().for_each(without_far_dates);
+        }
+        Value::Array(entries) => entries.iter_mut().for_each(without_far_dates),
+        _ => {}
+    }
 }
 
 fn int_value(value: &Value) -> Value {
@@ -254,7 +267,9 @@ fn map_event(event: &Value, context: &Context<'_>) -> Value {
         let mut scope = Map::new();
         for name in SCOPE_REQUEST_FIELDS {
             if let Some(value) = payload.get(*name) {
-                scope.insert((*name).to_owned(), value.clone());
+                let mut value = value.clone();
+                without_far_dates(&mut value);
+                scope.insert((*name).to_owned(), value);
             }
         }
         put("cancellation_scope", Value::Object(scope));
@@ -335,7 +350,8 @@ fn map_event(event: &Value, context: &Context<'_>) -> Value {
             "cancellation_history_event_id": string_value(&payload["cancellation_history_event_id"]),
             "request_id": string_value(&payload["request_id"]),
             "root_request_id": string_value(&payload["root_request_id"]),
-            "cleanup_deadline_at": string_value(&payload["cleanup_deadline_at"]),
+            // A scope's request has a far date (Server #2054).
+            "cleanup_deadline_at": string_value(payload.get("cleanup_ends_at").unwrap_or(&payload["cleanup_deadline_at"])),
             "callback_state": string_value(&payload["callback_state"]),
             "evidence_source": string_value(&payload["evidence_source"]),
             "acknowledged_at": string_value(&payload["acknowledged_at"]),
@@ -1107,11 +1123,13 @@ fn child_metadata(kind: &str, payload: &Value) -> Value {
         "parallel_group_path": parallel_path(payload),
     });
     if matches!(kind, "ChildCancellationRequested" | "ChildCancellationResolved") {
+        // A scope's request has a far date, its child the real one (Server #2054).
+        let ends = if payload.get("cancellation_scope").is_some() { "child_cleanup_deadline_at" } else { "cleanup_deadline_at" };
         child["cancellation"] = json!({
             "policy": string_value(&payload["policy"]),
             "parent_request_id": string_value(&payload["parent_request_id"]),
             "root_request_id": string_value(&payload["root_request_id"]),
-            "cleanup_deadline_at": string_value(&payload["cleanup_deadline_at"]),
+            "cleanup_deadline_at": string_value(&payload[ends]),
             "child_request_id": string_value(&payload["child_request_id"]),
             "child_root_request_id": string_value(&payload["child_root_request_id"]),
             "child_cleanup_deadline_at": string_value(&payload["child_cleanup_deadline_at"]),

@@ -65,6 +65,7 @@ mod capabilities_bench;
 mod cancellation_scopes;
 mod json_order;
 mod scope_checkpoint;
+mod scope_cleanup_time;
 mod sdk_behavior_flags;
 mod child_retries;
 mod child_cancellation;

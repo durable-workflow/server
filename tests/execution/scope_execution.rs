@@ -5,13 +5,13 @@ use super::*;
 // activities, timers and child workflows. Advertised as
 // `server_capabilities.cancellation_scopes` version 1.
 
-const PROTOCOL: &str = "1.20";
+pub(super) const PROTOCOL: &str = "1.20";
 
 async fn scoped_app(database: &TestDatabase) -> Router {
     router(database.open().await.unwrap())
 }
 
-async fn register_scope_workers(app: &Router) {
+pub(super) async fn register_scope_workers(app: &Router) {
     for (worker, queue, workflows) in [("scope-worker", "test", json!(["echo"])), ("child-worker", "kids", json!(["child"]))] {
         let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({"worker_id": worker, "task_queue": queue,
             "runtime": "php", "supported_workflow_types": workflows, "supported_activity_types": ["act"],
@@ -20,7 +20,7 @@ async fn register_scope_workers(app: &Router) {
     }
 }
 
-async fn claim(app: &Router, worker: &str, queue: &str) -> Value {
+pub(super) async fn claim(app: &Router, worker: &str, queue: &str) -> Value {
     let (status, body) = request_protocol(app, "POST", "/api/worker/workflow-tasks/poll",
         json!({"worker_id": worker, "task_queue": queue, "timeout_seconds": 0}), PROTOCOL).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -47,40 +47,40 @@ fn owned(task: &Value, extra: Value) -> Value {
     body
 }
 
-async fn task_call(app: &Router, task: &Value, route: &str, extra: Value) -> (StatusCode, Value) {
+pub(super) async fn task_call(app: &Router, task: &Value, route: &str, extra: Value) -> (StatusCode, Value) {
     request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap()),
         owned(task, extra), PROTOCOL).await
 }
 
-async fn open_scope(app: &Router, task: &Value, sequence: i64, parent: &str) -> String {
+pub(super) async fn open_scope(app: &Router, task: &Value, sequence: i64, parent: &str) -> String {
     let (status, body) = task_call(app, task, "cancellation-scopes/open", json!({"sequence": sequence, "parent_scope_id": parent})).await;
     assert_eq!((status, &body["opened"]), (StatusCode::OK, &json!(true)), "{body}");
     body["scope_id"].as_str().unwrap().to_owned()
 }
 
-async fn complete(app: &Router, task: &Value, commands: Value) -> (StatusCode, Value) {
+pub(super) async fn complete(app: &Router, task: &Value, commands: Value) -> (StatusCode, Value) {
     task_call(app, task, "complete", json!({"commands": commands})).await
 }
 
-fn activity(scope: &str) -> Value {
+pub(super) fn activity(scope: &str) -> Value {
     json!({"type": "schedule_activity", "activity_type": "act", "queue": "test", "cancellation_scope_id": scope,
         "arguments": envelope(Payload::Array(vec![]))})
 }
 
-fn timer(scope: &str) -> Value {
+pub(super) fn timer(scope: &str) -> Value {
     json!({"type": "start_timer", "delay_seconds": 3600, "cancellation_scope_id": scope})
 }
 
-fn child(scope: &str, policy: &str) -> Value {
+pub(super) fn child(scope: &str, policy: &str) -> Value {
     json!({"type": "start_child_workflow", "workflow_type": "child", "queue": "kids", "cancellation_policy": policy,
         "arguments": envelope(Payload::Array(vec![Payload::Long(1)])), "cancellation_scope_id": scope})
 }
 
-fn cancel(scope: &str) -> Value {
+pub(super) fn cancel(scope: &str) -> Value {
     json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "customer withdrew", "cleanup_timeout_seconds": 300})
 }
 
-fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
+pub(super) fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
 }
 
@@ -92,12 +92,12 @@ async fn ids(app: &Router, workflow: &Value, run: &Value, kind: &str) -> Vec<Val
     bundle["history_events"].as_array().unwrap().iter().filter(|event| event["type"] == kind).map(|event| event["id"].clone()).collect()
 }
 
-fn boundary(scope: &str, request: &Value, sequence: i64, kind: &str) -> Value {
+pub(super) fn boundary(scope: &str, request: &Value, sequence: i64, kind: &str) -> Value {
     json!({"scope_id": scope, "request_id": request, "sequence": sequence, "call_kind": kind})
 }
 
 /// The scope's request from its step event.
-fn requested(history: &Value) -> Value {
+pub(super) fn requested(history: &Value) -> Value {
     let step = events_of(history, "ScopeCancellationRequested");
     assert_eq!(step.len(), 1, "{history}");
     step[0]["payload"].clone()
@@ -115,7 +115,7 @@ async fn scope_execution_is_advertised() {
     let capabilities = &body["server_capabilities"];
     assert_eq!(capabilities["cancellation_scopes"], json!({"supported": true, "version": 1, "minimum_protocol_version": "1.20",
         "worker_capability": "cooperative_cancellation", "request_command": "request_scope_cancellation",
-        "routes": ["open", "checkpoint", "prepare", "deliver"], "checkpoint_local_activities": true, "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
+        "routes": ["open", "checkpoint", "prepare", "deliver"], "checkpoint_local_activities": true, "late_delivery": true, "member_kinds": ["activity", "timer", "child_workflow", "local_activity", "signal_wait", "condition_wait"],
         "refused_member_kinds": [],
         "delivery_call_kinds": ["activity", "local_activity", "timer", "condition", "signal", "child", "parallel", "selection_handle"],
         "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed", "abandon"],
@@ -601,7 +601,7 @@ async fn acknowledge_waiting(app: &Router, database: &TestDatabase, run: &Value,
     assert_eq!(described["status"], "waiting", "{described}");
 }
 
-async fn activity_poll(app: &Router) -> Value {
+pub(super) async fn activity_poll(app: &Router) -> Value {
     let (status, body) = request_protocol(app, "POST", "/api/worker/activity-tasks/poll",
         json!({"worker_id": "scope-worker", "task_queue": "test", "timeout_seconds": 0}), PROTOCOL).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -730,15 +730,15 @@ async fn held_scope_delivery(stop: Stop) {
 
 /// A scoped `wait_cancellation_completed` activity, started, and its scope's
 /// delivery prepared and held for the stop on the delivering claim.
-struct Held {
-    run: Value,
-    leased: Value,
-    request_id: Value,
-    delivering: Value,
-    at: Value,
+pub(super) struct Held {
+    pub(super) run: Value,
+    pub(super) leased: Value,
+    pub(super) request_id: Value,
+    pub(super) delivering: Value,
+    pub(super) at: Value,
 }
 
-async fn hold(app: &Router, workflow: &str, cleanup_timeout_seconds: i64) -> Held {
+pub(super) async fn hold(app: &Router, workflow: &str, cleanup_timeout_seconds: i64) -> Held {
     let run = start(app, workflow).await;
     let first = claim(app, "scope-worker", "test").await;
     let scope = open_scope(app, &first, 1, "root").await;
@@ -942,31 +942,28 @@ async fn stale_result_stop(outcome: Outcome, within_claim: bool) {
     assert_eq!(resumes(&database, &held.run, "activity_cancellation_acknowledged").await, 1);
 }
 
-/// Server #1991: a held delivery whose activity never answers, as when its
-/// worker has crashed, cannot be delivered once its authority deadline
-/// passes, and nothing else would wake the run. The maintenance pass leaves
+/// Server #1991, #2054: a held delivery whose activity never answers, as when
+/// its worker has crashed, waits only until the scope's cleanup time is over,
+/// and nothing else would wake the run then. The maintenance pass leaves
 /// exactly one workflow task (`resume_source_kind:
-/// cancellation_scope_authority_expired`), however many passes run, and a
-/// result that arrives later records its stop without another task.
+/// cancellation_scope_cleanup_ended`), however many passes run, and the worker
+/// delivers. A result that arrives later records its stop without another task.
 #[tokio::test]
-async fn a_held_scope_delivery_wakes_once_when_its_authority_expires() {
+async fn a_held_scope_delivery_wakes_once_when_its_cleanup_time_is_over() {
     const PASS: &str = "/api/system/repair/pass";
     let database = TestDatabase::new().await;
     let app = scoped_app(&database).await;
     register_scope_workers(&app).await;
-    let held = hold(&app, "scope-authority-expires", 2).await;
+    let prepared_at = chrono::Utc::now();
+    let held = hold(&app, "scope-cleanup-ends", 2).await;
     wait_for_history(&app, &held.delivering).await;
-    let history = run_history(&app, &held.run["workflow_id"], &held.run["run_id"]).await;
-    let preparation = events_of(&history, "CancellationScopeDeliveryPrepared")[0].clone();
-    let deadline = chrono::DateTime::parse_from_rfc3339(preparation["payload"]["authority_deadline_at"].as_str().unwrap()).unwrap();
     let preparation_id = ids(&app, &held.run["workflow_id"], &held.run["run_id"], "CancellationScopeDeliveryPrepared").await[0].clone();
     let (status, early) = request(&app, "POST", PASS, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{early}");
-    if chrono::Utc::now() < deadline {
-        assert!(claim(&app, "scope-worker", "test").await.is_null(), "nothing wakes the run before its authority expires");
+    if chrono::Utc::now() < prepared_at + chrono::Duration::seconds(2) {
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "nothing wakes the run before its cleanup time is over");
     }
-    let wait = (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std().unwrap_or_default();
-    tokio::time::sleep(wait + std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
 
     // Concurrent passes leave one task between them.
     let ((first_status, first), (second_status, second)) = tokio::join!(request(&app, "POST", PASS, json!({})), request(&app, "POST", PASS, json!({})));
@@ -974,30 +971,25 @@ async fn a_held_scope_delivery_wakes_once_when_its_authority_expires() {
     assert_eq!(first["deadline_expired_tasks_created"].as_i64().unwrap() + second["deadline_expired_tasks_created"].as_i64().unwrap()
         + early["deadline_expired_tasks_created"].as_i64().unwrap(), 1, "{early} {first} {second}");
     let woken = claim(&app, "scope-worker", "test").await;
-    assert!(woken.is_object(), "the expired authority wakes the run");
+    assert!(woken.is_object(), "the end of the cleanup time wakes the run");
     assert_eq!((&woken["resume_source_kind"], &woken["resume_source_id"]),
-        (&json!("cancellation_scope_authority_expired"), &preparation_id), "{woken}");
+        (&json!("cancellation_scope_cleanup_ended"), &preparation_id), "{woken}");
     assert!(claim(&app, "scope-worker", "test").await.is_null(), "one workflow task");
-    let (status, refused) = task_call(&app, &woken, "cancellation-scopes/deliver", held.at.clone()).await;
-    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_authority_expired")), "{refused}");
-    wait_for_history(&app, &woken).await;
+    let (status, delivered) = task_call(&app, &woken, "cancellation-scopes/deliver", held.at.clone()).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let (status, body) = complete(&app, &woken, json!([timer("root")])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
-    // Later passes and a late result add no task for the deadline.
+    // Later passes and a late result add no task.
     let (status, again) = request(&app, "POST", PASS, json!({})).await;
-    assert_eq!((status, &again["deadline_expired_tasks_created"]), (StatusCode::OK, &json!(0)), "{again}");
-    // Nothing the Server knows of wakes this run now, so the pass gives it one
-    // more turn, and no other when that changes nothing (Server #2129).
-    assert_eq!(again["repaired_missing_tasks"], 1, "{again}");
-    wait_for_history(&app, &claim(&app, "scope-worker", "test").await).await;
-    let (_, again) = request(&app, "POST", PASS, json!({})).await;
-    assert_eq!(again["repaired_missing_tasks"], 0, "{again}");
+    assert_eq!((status, &again["deadline_expired_tasks_created"], &again["repaired_missing_tasks"]), (StatusCode::OK, &json!(0), &json!(0)), "{again}");
     let (status, late) = report(&app, &held.leased, Outcome::Complete).await;
     assert_eq!((status, &late["reason"]), (StatusCode::CONFLICT, &json!("stale_attempt")), "{late}");
     let history = run_history(&app, &held.run["workflow_id"], &held.run["run_id"]).await;
     let receipts = events_of(&history, "ActivityCancellationAcknowledged");
     assert_eq!((receipts.len(), &receipts[0]["payload"]["received_after_deadline"]), (1, &json!(true)), "{history}");
     assert!(claim(&app, "scope-worker", "test").await.is_null(), "the late stop adds no task");
-    assert_eq!(resumes(&database, &held.run, "cancellation_scope_authority_expired").await, 1);
+    assert_eq!(resumes(&database, &held.run, "cancellation_scope_cleanup_ended").await, 1);
 }
 
 /// Server #2063: an update's task doesn't deliver the scope's cancellation,

@@ -332,11 +332,11 @@ fn every_step_label_parses_back() {
     }
 }
 
-/// Server #1991 on the simulated clock: a scope delivery held for an
-/// activity whose worker never answers wakes once its authority deadline
-/// passes, with one workflow task however many maintenance ticks follow.
+/// Server #1991, #2054 on the simulated clock: a scope delivery held for an
+/// activity whose worker never answers wakes once the cleanup time is over,
+/// with one workflow task however many maintenance ticks follow, and succeeds.
 #[test]
-fn a_held_scope_delivery_wakes_once_when_the_simulated_clock_passes_its_authority() {
+fn a_held_scope_delivery_wakes_once_when_the_simulated_clock_passes_its_cleanup_time() {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     explore::block_on(|| async {
         let mut server = harness::Server::open(true).await;
@@ -396,29 +396,22 @@ fn a_held_scope_delivery_wakes_once_when_the_simulated_clock_passes_its_authorit
         assert_eq!((status, &ended["next_task_id"]), (StatusCode::OK, &Value::Null), "{ended}");
 
         server.advance(20).await;
-        assert!(server.call("POST", &path, body.clone()).await.1["task"].is_null(), "nothing wakes the run within its authority");
+        assert!(server.call("POST", &path, body.clone()).await.1["task"].is_null(), "nothing wakes the run within its cleanup time");
         server.advance(20).await;
         server.tick().await;
         let woken = server.call("POST", &path, body.clone()).await.1["task"].clone();
         assert_eq!((&woken["resume_source_kind"], &woken["resume_source_id"]),
-            (&json!("cancellation_scope_authority_expired"), &prepared["preparation_history_event_id"]), "{woken}");
-        let (status, refused) = server.call("POST", &route(&woken, "cancellation-scopes/deliver"), fence(&woken, at)).await;
-        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_authority_expired")), "{refused}");
-        let (status, _) = server.call("POST", &route(&woken, "fail"), fence(&woken, waiting)).await;
-        assert_eq!(status, StatusCode::OK);
-        // The run now waits for nothing. The repair pass offers one more turn,
-        // and then leaves it to its operator (Server #2129).
-        server.advance(600).await;
-        server.tick().await;
-        let repaired = server.call("POST", &path, body.clone()).await.1["task"].clone();
-        assert!(repaired.is_object() && repaired["resume_source_kind"].is_null(), "{repaired}");
-        let waiting = json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the stop"}});
-        let (status, _) = server.call("POST", &route(&repaired, "fail"), fence(&repaired, waiting)).await;
-        assert_eq!(status, StatusCode::OK);
+            (&json!("cancellation_scope_cleanup_ended"), &prepared["preparation_history_event_id"]), "{woken}");
+        // Its time is over, so the delivery no longer waits for the stop.
+        let (status, delivered) = server.call("POST", &route(&woken, "cancellation-scopes/deliver"), fence(&woken, at)).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+        let (status, ended) = server.call("POST", &route(&woken, "complete"), fence(&woken, json!({"commands": [
+            {"type": "complete_workflow", "result": harness::envelope(Payload::Long(1))}]}))).await;
+        assert_eq!((status, &ended["run_status"]), (StatusCode::OK, &json!("completed")), "{ended}");
         for _ in 0..3 {
             server.advance(600).await;
             server.tick().await;
-            assert!(server.call("POST", &path, body.clone()).await.1["task"].is_null(), "one repair without an effect");
+            assert!(server.call("POST", &path, body.clone()).await.1["task"].is_null(), "nothing is left to do");
         }
         assert_eq!(server.server_error, None);
         server.close().await;
