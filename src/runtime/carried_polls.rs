@@ -207,7 +207,7 @@ store_methods! {
             || DB::optional_string(&receipt, "lease_owner")?.as_deref() != Some(owner)
             || DB::optional_instant(&receipt, "lease_expires_at")?.is_none_or(|expires| expires <= super::store::now())
         { return Ok(None); }
-        let response = DB::document_row(&receipt, "response")?;
+        let response = super::report_columns::received(DB::document_row(&receipt, "response")?);
         if !super::activity_deliveries::poll_receipt_matches::<DB>(&receipt, &response, allow_provisional)? {
             return Ok(None);
         }

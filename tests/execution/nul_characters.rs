@@ -1,5 +1,5 @@
-//! Server #2210: no NUL character gets into a stored text, on any database. A
-//! report about an error arrives without it; any other field is refused by name.
+//! Server #2210: a field with a NUL character is refused by name, on every
+//! database. Only an error report and a payload may have one.
 use super::task_retry::{completes_run, repair_worker, unsafe_poll};
 use super::*;
 
@@ -47,7 +47,7 @@ async fn a_field_with_a_nul_is_refused_by_name() {
 
 // The report of each kind of error arrives, and the run goes on with it.
 #[tokio::test]
-async fn an_error_report_with_a_nul_arrives_without_it() {
+async fn an_error_report_with_a_nul_arrives_as_it_was_sent() {
     let (database, runtime, app) = setup().await;
     let failure = json!({"message":NUL,"type":format!("Card{NUL}"),"stack_trace":NUL,"causes":[{"type":"Cause","message":NUL}]});
     let started = start(&app, "reported").await;
@@ -70,7 +70,7 @@ async fn an_error_report_with_a_nul_arrives_without_it() {
     assert_eq!((ended.0, &ended.1["run_status"]), (StatusCode::OK, &json!("failed")), "{}", ended.1);
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let text = history.to_string();
-    assert!(!text.contains("\\u0000") && text.contains("Carda\\\\0b"), "{text}");
+    assert!(text.contains("Carda\\u0000b") && !text.contains("a\\\\0b"), "{text}");
     runtime.close().await;
     database.remove().await;
 }

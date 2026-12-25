@@ -112,6 +112,10 @@ const CALLER_DATA: [&str; 27] = ["input", "signal_input", "arguments", "result",
     "properties", "trace", "exception", "handler_binding", "retry_policy", "cancellation_policy", "idempotency_policy",
     "deadline_policy", "boundary_policy", "claims", "sdk_behavior_flags"];
 
+/// The type and class of an error. A workflow may have seen them, so they stay
+/// as sent, too, but a blank one is null.
+const ERROR_NAMES: [&str; 2] = ["exception_type", "exception_class"];
+
 /// The request's own fields, each text without surrounding space and an empty
 /// one as null. The caller's own data stays as sent.
 pub(crate) fn request_fields(value: Value) -> Value {
@@ -122,10 +126,30 @@ pub(crate) fn request_fields(value: Value) -> Value {
         },
         Value::Array(items) => Value::Array(items.into_iter().map(request_fields).collect()),
         Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, value)| {
-            let value = if CALLER_DATA.contains(&key.as_str()) { value } else { request_fields(value) };
+            let value = match value {
+                value if CALLER_DATA.contains(&key.as_str()) => value,
+                value if ERROR_NAMES.contains(&key.as_str()) => error_name(value),
+                Value::Object(failure) if key == "failure" => Value::Object(failure.into_iter().map(|(key, value)| {
+                    let value = match key.as_str() {
+                        "type" | "class" => error_name(value),
+                        name if CALLER_DATA.contains(&name) => value,
+                        _ => request_fields(value),
+                    };
+                    (key, value)
+                }).collect()),
+                value => request_fields(value),
+            };
             (key, value)
         }).collect()),
         other => other,
+    }
+}
+
+fn error_name(value: Value) -> Value {
+    match value.as_str() {
+        Some(name) if name.trim().is_empty() => Value::Null,
+        Some(_) => value,
+        None => request_fields(value),
     }
 }
 

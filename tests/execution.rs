@@ -626,8 +626,10 @@ mod update_deadlocks;
 mod same_run_workflow_claims;
 #[path = "execution/nul_characters.rs"]
 mod nul_characters;
-#[path = "execution/report_limits.rs"]
-mod report_limits;
+#[path = "execution/local_activity_errors.rs"]
+mod local_activity_errors;
+#[path = "execution/report_columns.rs"]
+mod report_columns;
 #[path = "execution/open_run_summaries.rs"]
 mod open_run_summaries;
 
@@ -1338,19 +1340,19 @@ impl TestDatabase {
                 let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("runtime.sqlite").display())).await.unwrap();
                 let row = sqlx::query(query).fetch_one(&pool).await.unwrap();
                 pool.close().await;
-                (0..columns.len()).map(|index| row.get(index)).collect()
+                (0..columns.len()).map(|index| sqlx::Row::get(&row, index)).collect()
             }
             Self::Postgres { options, .. } => {
                 let pool = sqlx::postgres::PgPoolOptions::new().connect_with(options.as_ref().clone()).await.unwrap();
                 let row = sqlx::query(query).fetch_one(&pool).await.unwrap();
                 pool.close().await;
-                (0..columns.len()).map(|index| row.get(index)).collect()
+                (0..columns.len()).map(|index| sqlx::Row::get(&row, index)).collect()
             }
             Self::MySql { options, .. } => {
                 let pool = sqlx::mysql::MySqlPoolOptions::new().connect_with(options.as_ref().clone()).await.unwrap();
                 let row = sqlx::query(query).fetch_one(&pool).await.unwrap();
                 pool.close().await;
-                (0..columns.len()).map(|index| row.get(index)).collect()
+                (0..columns.len()).map(|index| sqlx::Row::get(&row, index)).collect()
             }
         }
     }

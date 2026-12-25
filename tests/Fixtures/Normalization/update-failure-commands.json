@@ -25,7 +25,7 @@
   ],
   "rejected": [
     {"type": "fail_update", "update_id": "", "message": "failure"},
-    {"type": "fail_update", "update_id": "original", "message": "\u0000 \t\n"},
+    {"type": "fail_update", "update_id": "original", "message": " \t\n"},
     {"type": "fail_update", "update_id": "original", "message": []},
     {"type": "fail_update", "message": "failure"}
   ]

@@ -326,10 +326,10 @@ pub(super) fn update_failure(command: &Value) -> Result<UpdateFailure<'_>> {
     // into success.
     let update_id = named(&command["update_id"])
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
-    let message = command["message"].as_str().filter(|text| !super::validation::trimmed(text).is_empty())
+    let said = |field: &str| command[field].as_str().filter(|text| !text.trim().is_empty());
+    let message = said("message")
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_update_failure"))?;
-    let exception_class = named(&command["exception_class"]);
-    let exception_type = named(&command["exception_type"]);
+    let (exception_class, exception_type) = (said("exception_class"), said("exception_type"));
     // Unknown external class names are not PHP inheritance declarations. Keep
     // the original name while applying the published portable message rules.
     let category = super::failure_commands::category(exception_class.unwrap_or_default(), message);
@@ -1424,7 +1424,7 @@ where
             let failure_id = id();
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'workflow_command',$3,'update',$4,$5,$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,'',$8,$9)")
                 .bind(&failure_id).bind(&run_id).bind(&command_id).bind(failure.category)
-                .bind(failure.exception_class.unwrap_or_default()).bind(super::workflow_failures::stored_message(failure.message).as_ref()).bind(if failure.non_retryable {"true"} else {"false"})
+                .bind(super::report_columns::name(failure.exception_class.unwrap_or_default()).as_ref()).bind(super::report_columns::text(failure.message).as_ref()).bind(if failure.non_retryable {"true"} else {"false"})
                 .bind(DB::bind_time(closed_at)).bind(DB::bind_time(closed_at)).execute(&mut **tx).await?;
             completed["failure_id"] = json!(failure_id);
             completed["failure_category"] = json!(failure.category);
@@ -1459,7 +1459,7 @@ where
         Self::append(tx, &run_id, "UpdateCompleted", completed, Some(&task_id), Some(&command_id)).await?;
         let command_outcome = format!("update_{outcome}");
         Self::query("UPDATE workflow_updates SET status=$1,outcome=$2,result=$3,failure_id=$4,failure_message=$5,closed_at=$6 WHERE id=$7")
-            .bind(outcome).bind(&command_outcome).bind(result.as_deref()).bind(failure_id.as_deref()).bind(message)
+            .bind(outcome).bind(&command_outcome).bind(result.as_deref()).bind(failure_id.as_deref()).bind(message.map(super::report_columns::text).as_deref())
             .bind(DB::bind_time(closed_at)).bind(update_id).execute(&mut **tx).await?;
         Self::query("UPDATE workflow_commands SET outcome=$1 WHERE id=$2 AND workflow_instance_id=$3")
             .bind(&command_outcome).bind(&command_id).bind(&workflow_id).execute(&mut **tx).await?;

@@ -81,7 +81,7 @@ const RULES: &Rules = &[
     ("commands.*.attempts.*.outcome", &[REQ, STR, one_of(OUTCOMES)]),
     ("commands.*.attempts.*.duration_ms", &[NUL, INT, min(0)]),
     ("commands.*.attempts.*.message", &[NUL, STR]),
-    ("commands.*.attempts.*.exception_type", &[NUL, STR, max(255)]),
+    ("commands.*.attempts.*.exception_type", &[NUL, STR]),
     ("commands.*.attempts.*.non_retryable", &[NUL, BOOL]),
     ("commands.*.attempts.*.timeout_kind", &[NUL, STR, one_of(TIMEOUT_KINDS)]),
     ("commands.*.attempts.*.retry_reason", &[NUL, STR, one_of(&["failure", "timeout", "cold_replay"])]),
@@ -110,11 +110,10 @@ const RULES: &Rules = &[
     ("commands.*.timeout_kind", &[NUL, STR, one_of(TIMEOUT_KINDS)]),
     ("commands.*.payload_codec", &[NUL, STR]),
     ("commands.*.update_id", &[NUL, STR]),
-    // A failure's class is stored as workflow_failures.exception_class,
-    // varchar(255); a local activity record stores its exception_type
-    // there (Server #607).
-    ("commands.*.exception_class", &[NUL, STR, max(255)]),
-    ("commands.*.exception_type", &[NUL, STR, max(255)]),
+    // The history keeps a class and a type of any length. Their columns get a
+    // shorter text (`report_columns`).
+    ("commands.*.exception_class", &[NUL, STR]),
+    ("commands.*.exception_type", &[NUL, STR]),
     ("commands.*.exception", &[NUL, OBJ]),
     ("commands.*.failed_step_sequence", &[NUL, INT, min(1)]),
     ("commands.*.failed_activity_execution_id", &[NUL, STR, max(255)]),
@@ -444,15 +443,6 @@ pub(super) fn normalizer_checks(index: usize, command: &Value) -> Result<()> {
                 }
             }
         }
-        // A workflow failure's structured class is stored as
-        // workflow_failures.exception_class, varchar(255) (Server #607).
-        "fail_workflow"
-            if command.get("exception").and_then(|exception| exception.get("class")).and_then(Value::as_str)
-                .is_some_and(|class| class.chars().count() > 255) =>
-        {
-            found.push((format!("commands.{index}.exception.class"),
-                vec![format!("The commands.{index}.exception.class field must not be greater than 255 characters.")]));
-        }
         "record_version_marker" => {
             let mut messages = Vec::new();
             if !command.get("change_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty()) {
@@ -775,18 +765,12 @@ mod tests {
         }
         let activity = json!({"type": "schedule_activity", "activity_type": "a", "queue": "q".repeat(255)});
         assert!(normalizer_checks(0, &activity).is_ok());
-        // A failure's class is stored in a varchar(255) column.
+        // The history keeps a failure's class and type of any length.
         for (kind, field) in [("fail_workflow", "exception_class"), ("fail_update", "exception_class"),
             ("fail_update", "exception_type"), ("record_local_activity", "exception_type")] {
-            let command = |length: usize| base(json!([{"type": kind, field: "é".repeat(length)}]));
-            assert_eq!(refusal(command(256))["errors"][format!("commands.0.{field}")],
-                json!([format!("The commands.0.{field} field must not be greater than 255 characters.")]), "{kind} {field}");
-            assert!(checked(command(255), None).is_ok(), "{kind} {field} at 255");
+            assert!(checked(base(json!([{"type": kind, field: "é".repeat(300)}])), None).is_ok(), "{kind} {field}");
         }
-        let failure = |length: usize| json!({"type": "fail_workflow", "message": "m", "exception": {"class": "é".repeat(length)}});
-        let error = format!("{:?}", normalizer_checks(1, &failure(256)).unwrap_err());
-        assert!(error.contains("The commands.1.exception.class field must not be greater than 255 characters."), "{error}");
-        assert!(normalizer_checks(1, &failure(255)).is_ok());
+        assert!(normalizer_checks(1, &json!({"type": "fail_workflow", "message": "m", "exception": {"class": "é".repeat(300)}})).is_ok());
         // A non-string class keeps its existing fallback.
         assert!(normalizer_checks(1, &json!({"type": "fail_workflow", "message": "m", "exception": {"class": 5}})).is_ok());
     }

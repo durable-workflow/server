@@ -2236,7 +2236,7 @@ store_methods! {
             Self::query("INSERT INTO activity_executions(id,workflow_run_id,sequence,activity_class,activity_type,status,payload_codec,arguments,result,exception,connection,queue,attempt_count,current_attempt_id,retry_policy,parallel_group_path,started_at,closed_at,last_heartbeat_at,created_at,updated_at,schedule_deadline_at,schedule_to_close_deadline_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)")
                 .bind(activity_id).bind(run_id).bind(int(activity.get("sequence")).unwrap_or(0)).bind(class).bind(kind).bind(status)
                 .bind(text(activity.get("payload_codec")).unwrap_or(payload_codec.as_str())).bind(arguments.as_deref()).bind(result.as_deref())
-                .bind(text(activity.get("exception"))).bind(text(activity.get("connection"))).bind(text(activity.get("queue")))
+                .bind(text(activity.get("exception")).map(super::report_columns::written).as_deref()).bind(text(activity.get("connection"))).bind(text(activity.get("queue")))
                 .bind(int(activity.get("attempt_count")).unwrap_or(0)).bind(text(activity.get("current_attempt_id")))
                 .bind(DB::document(&document_or_empty(activity.get("retry_policy"))))
                 .bind(DB::document(&document_or_empty(activity.get("parallel_group_path"))))
@@ -2297,9 +2297,9 @@ store_methods! {
                 .bind(text(failure.get("source_kind")).unwrap_or("workflow")).bind(text(failure.get("source_id")).unwrap_or(run_id))
                 .bind(text(failure.get("propagation_kind")).unwrap_or("local")).bind(category)
                 .bind(i64::from(truthy(failure.get("non_retryable")))).bind(i64::from(truthy(failure.get("handled"))))
-                .bind(text(failure.get("exception_class")).or_else(|| text(failure.get("exception_type"))).unwrap_or("ImportedWorkflowFailure"))
-                .bind(super::workflow_failures::stored_message(text(failure.get("message")).unwrap_or("")).as_ref()).bind(text(failure.get("file")).unwrap_or(""))
-                .bind(DB::optional_integer(int(failure.get("line")))).bind(text(failure.get("trace_preview")))
+                .bind(super::report_columns::name(text(failure.get("exception_class")).or_else(|| text(failure.get("exception_type"))).unwrap_or("ImportedWorkflowFailure")).as_ref())
+                .bind(super::report_columns::text(text(failure.get("message")).unwrap_or("")).as_ref()).bind(text(failure.get("file")).unwrap_or(""))
+                .bind(DB::optional_integer(int(failure.get("line")))).bind(text(failure.get("trace_preview")).map(super::report_columns::written).as_deref())
                 .bind(DB::bind_time(created.wall)).bind(DB::bind_time(created.wall))
                 .execute(&mut **tx).await.map_err(db)?;
             rows[row("workflow_failures")] += 1;

@@ -277,3 +277,39 @@ async fn an_embedded_run_imports_its_external_signals_once_each_has_an_outcome()
         assert_eq!(found, kinds, "{history}");
     }
 }
+
+/// Server #2210: an import keeps an error's text as the source recorded it, so
+/// its checksum holds and the run replays as it did there.
+#[tokio::test]
+async fn an_import_keeps_the_error_of_a_local_activity() {
+    let (database, runtime, app) = fresh().await;
+    let descriptor = json!({"supported":true,"minimum_protocol_version":PROTOCOL});
+    let register = |app: Router| { let descriptor = descriptor.clone(); async move {
+        let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"local","task_queue":"test","runtime":"go",
+            "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["local_activities"],
+            "workflow_command_contracts":{"echo":{"signals":["finish"],"queries":[],"updates":[]}},
+            "capability_manifest":{"local_activities":{"supported":true,"minimum_protocol_version":"1.18"},
+                "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"},
+                "workflow_task_turns":descriptor,"command_outcome_turn_inputs":descriptor}}), "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    } };
+    register(app.clone()).await;
+    for (index, text) in local_activity_errors::texts().into_iter().enumerate() {
+        let id = format!("moved-{index}");
+        let run = start_on(&app, &id).await;
+        let task = claim_run(&app, "local", &run).await;
+        finish(&app, &task, json!([local_activity_errors::local(&id, &text), {"type":"open_signal_wait","signal_name":"finish"}])).await;
+        let (target_database, target_runtime, target) = moved(&exported(&app, &run).await).await;
+        register(target.clone()).await;
+        let history = run_history(&target, &run["workflow_id"], &run["run_id"]).await;
+        assert_eq!(local_activity_errors::kept(&history), vec![(text.clone(), text); 2], "{index}");
+        let (status, body) = request(&target, "POST", &format!("/api/workflows/{id}/signal/finish"), json!({"input":envelope(Payload::Array(vec![]))})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{index}: {body}");
+        let task = claim_run(&target, "local", &run).await;
+        finish(&target, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        target_runtime.close().await;
+        target_database.remove().await;
+    }
+    runtime.close().await;
+    database.remove().await;
+}

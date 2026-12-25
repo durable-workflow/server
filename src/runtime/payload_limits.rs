@@ -212,33 +212,19 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
                 "reason": "malformed_json", "json_error": error})).await;
         }
     }
-    let named = if super::nul_characters::in_uri(&parts.uri) {
-        Err(vec!["path".to_owned()])
-    } else if super::nul_characters::possible(&bytes) || worker && super::report_limits::possible(&bytes) {
-        super::json_body::from_slice(&bytes).map_or(Ok(None), |body| super::nul_characters::settle(body, worker))
+    let refused = if super::nul_characters::in_uri(&parts.uri) {
+        vec!["path".to_owned()]
+    } else if super::nul_characters::possible(&bytes) {
+        super::json_body::from_slice(&bytes).map_or(Vec::new(), |body: Value| super::nul_characters::refused(&body, &path))
     } else {
-        Ok(None)
+        Vec::new()
     };
-    match named {
-        // Writing the body again would drop a repeated member, which the handler
-        // may have to refuse.
-        Ok(Some(_)) if super::repeated_members::has_duplicate_member(&bytes) => {
-            let error = super::validation::invalid("body", "A request with a NUL character or a text that is too long must not repeat a member.");
-            if let super::RuntimeError::Protocol { status, response } = error {
-                return refuse(status, response).await;
-            }
-        }
-        Ok(Some(cleaned)) => bytes = cleaned,
-        Ok(None) => {}
-        Err(fields) => {
-            let errors = fields.into_iter().map(|field| {
-                let message = format!("The {field} field must not contain a NUL character.");
-                (field, vec![message])
-            }).collect();
-            if let Some(super::RuntimeError::Protocol { status, response }) = super::validation::failure(errors) {
-                return refuse(status, response).await;
-            }
-        }
+    let errors = refused.into_iter().map(|field| {
+        let message = format!("The {field} field must not contain a NUL character.");
+        (field, vec![message])
+    }).collect();
+    if let Some(super::RuntimeError::Protocol { status, response }) = super::validation::failure(errors) {
+        return refuse(status, response).await;
     }
     next.run(Request::from_parts(parts, Body::from(bytes))).await
 }

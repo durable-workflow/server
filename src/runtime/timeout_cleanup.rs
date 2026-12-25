@@ -162,7 +162,7 @@ pub(super) fn observation(event_type: &str, payload: &Value) -> Option<Value> {
 /// `StartAccepted`, on every native and embedded start, child, retry,
 /// continuation and redrive, so it is read by unique `(run, sequence)` seeks.
 macro_rules! cleanup_candidates {
-    ($opted_in:literal, $members:literal) => {
+    ($opted_in:expr, $members:literal) => {
         concat!(
             "SELECT r.id FROM workflow_runs r JOIN workflow_history_events e",
             " ON e.workflow_run_id=r.id AND e.sequence IN (1,2) AND e.event_type='WorkflowStarted'",
@@ -249,7 +249,7 @@ store_methods! {
         }
         let sql = match DB::NAME {
             "PostgreSQL" => cleanup_candidates!(
-                "jsonb_typeof(CAST(e.payload AS jsonb)->'timeout_cleanup')='object'",
+                concat!("json_typeof(", super::report_columns::json_with_nul!("e.payload"), "->'timeout_cleanup')='object'"),
                 "SELECT jsonb_array_elements_text(CAST($1 AS jsonb))"
             ),
             "MySQL" => cleanup_candidates!(

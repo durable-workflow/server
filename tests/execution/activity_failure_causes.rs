@@ -117,7 +117,7 @@ async fn invalid_cause_reports_are_refused_before_any_write() {
     let (status, body) = published_schemas::refusing("a repeated member beside a NUL character", post_raw(&app, &failure_path(&activity),
         format!(r#"{{"activity_attempt_id":{},"lease_owner":"worker","failure":{{"type":"t","message":"a\u0000b","causes":[{{"type":"a","type":"b","message":"m"}}]}}}}"#,
             activity["activity_attempt_id"]))).await;
-    assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("validation_failed")), "{body}");
+    assert_eq!((status, &body["rule"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("duplicate_key")), "{body}");
     // Repeated members anywhere in a report are refused, including ones a
     // last-member-wins parser would hide.
     let attempt = &activity["activity_attempt_id"];

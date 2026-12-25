@@ -147,7 +147,7 @@ pub(super) fn request_hash(body: &Value, protocol: Option<&str>) -> String {
 
 store_methods! {
     fn continuation_receipt(task: &DB::Row, request_hash: &str) -> Result<Option<Value>> {
-        let Some(receipt) = DB::optional_document_row(task, "receipt")? else { return Ok(None); };
+        let Some(receipt) = DB::optional_document_row(task, "receipt")?.map(super::report_columns::received) else { return Ok(None); };
         let Some(wrapper) = receipt.get(RECEIPT) else { return Ok(None); };
         let stored_owner = DB::optional_string(task, "lease_owner")?;
         let valid = exact_fields(wrapper, &["version", "request_hash", "answer"])
@@ -295,7 +295,7 @@ store_methods! {
         let mut receipt = receipt_body;
         receipt[RECEIPT] = wrapper;
         Self::query("UPDATE dw_task_completions SET receipt=$1 WHERE task_id=$2")
-            .bind(DB::document(&receipt)).bind(task_id).execute(&mut *tx).await?;
+            .bind(DB::document(&super::report_columns::receipt(&receipt))).bind(task_id).execute(&mut *tx).await?;
         tx.commit().await?;
         super::carried_polls::refresh_workflow_clock(&mut answer);
         self.wake.notify_waiters();

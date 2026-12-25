@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "128"
+  version: "129"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -3961,7 +3961,7 @@ components:
                   properties:
                     outcome: { const: failed }
                     message: { type: string }
-                    exception_type: { type: string, minLength: 1, maxLength: 255 }
+                    exception_type: { type: string, minLength: 1, description: Kept in the history as sent. }
                     non_retryable: { type: boolean, default: false }
                     next_retry_delay_seconds:
                       type: integer
@@ -4887,7 +4887,7 @@ components:
               payload_codec: { type: string, minLength: 1 }
               outcome: { type: string, enum: [completed, failed, timed_out, cancelled] }
               message: { type: string }
-              exception_type: { type: [string, "null"], maxLength: 255 }
+              exception_type: { type: [string, "null"], description: Kept in the history as sent. }
               failure_details:
                 type: object
                 additionalProperties: false
@@ -4983,7 +4983,7 @@ components:
         outcome: { type: string, enum: [completed, failed, timed_out, cancelled] }
         duration_ms: { type: integer, minimum: 0 }
         message: { type: string }
-        exception_type: { type: string, maxLength: 255 }
+        exception_type: { type: string, description: Kept in the history as sent. }
         non_retryable: { type: boolean }
         timeout_kind: { type: string, enum: [start_to_close, schedule_to_close, heartbeat] }
         retry_reason: { type: string, enum: [failure, timeout, cold_replay] }
