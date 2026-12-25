@@ -39,21 +39,6 @@ pub(super) fn carried(payload: &Value) -> bool {
     payload[CLAIM_KEY]["carried_cancellation"] == true
 }
 
-/// Runs that have answered their cancellation although an activity is still
-/// held. Whatever answers releases them, so there should be none. `$made_for`
-/// reads what the open task `w` was made for: as in `turn_open`, one for an
-/// update that no worker has yet doesn't count.
-macro_rules! forgotten_holds_sql {
-    ($made_for:expr) => {
-        concat!("SELECT DISTINCT r.id FROM workflow_runs r JOIN workflow_tasks t ON t.workflow_run_id=r.id \
-            WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NOT NULL AND r.cancellation_deadline_at>$1 \
-            AND t.task_type='activity' AND t.status='ready' AND t.available_at=r.cancellation_deadline_at \
-            AND (r.cancellation_delivered_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workflow_tasks w WHERE w.workflow_run_id=r.id \
-                AND w.task_type='workflow' AND (w.status='leased' OR w.status='ready' AND COALESCE(", $made_for, ",'')<>'workflow_update'))) LIMIT 100")
-    };
-}
-pub(super) use forgotten_holds_sql;
-
 /// Holds up to fifty waiting activities of a run at once. The caller fills
 /// slots that it doesn't need with an ID it has already bound.
 const HOLD_MANY: &str = "UPDATE workflow_tasks SET available_at=$1 WHERE status='ready' AND id IN ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,\
@@ -61,7 +46,7 @@ const HOLD_MANY: &str = "UPDATE workflow_tasks SET available_at=$1 WHERE status=
 const HOLD_SLOTS: usize = 50;
 
 /// How often the maintenance loop looks for forgotten holds.
-const FORGOTTEN_HOLDS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const FORGOTTEN_HOLDS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the history says after the run's cancellation request about the scopes
 /// it reached, and which workflow tasks scheduled an activity.

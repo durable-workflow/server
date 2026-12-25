@@ -214,8 +214,8 @@ async fn a_cancellation_and_its_answer_change_no_pause_before_a_retry() {
     database.remove().await;
 }
 
-// If the Server ever forgets one, an operator's repair pass or the next
-// minute's look puts it back.
+// If the Server ever forgets one, the look every ten seconds or an operator's
+// repair pass puts it back.
 #[tokio::test]
 async fn a_forgotten_hold_ends_with_the_next_repair_pass() {
     let database = TestDatabase::new().await;
