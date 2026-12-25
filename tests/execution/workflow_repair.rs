@@ -311,7 +311,7 @@ async fn repair_creates_a_missing_signal_update_child_or_timeout_task_like_php()
             "missing-child" => without(original, &["workflow_history_event_id", "workflow_sequence", "workflow_event_type"]),
             "missing-signal-timeout-fired" => without(original, &["timer_kind", "workflow_event_type"]),
             // The wait is over: the worker reads that in the history.
-            "missing-condition-timeout-fired" => json!({}),
+            "missing-condition-timeout-fired" => json!({"idle_repair": true}),
             _ => original.clone(),
         };
         assert_eq!(created[0], (kind.to_owned(), expected), "{id}: lost {original}");

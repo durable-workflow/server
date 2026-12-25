@@ -15,8 +15,9 @@ use chrono::{DateTime, Utc};
 /// scan of each table.
 const CENSUS: &str = "SELECT waits.*,tasks.*,(SELECT COUNT(*) FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received') AS received_signals,(SELECT COUNT(*) FROM workflow_failures WHERE workflow_run_id=$2) AS failures FROM \
     (SELECT COUNT(CASE WHEN status='open' OR source_status='timed_out' THEN 1 END) AS waits,COUNT(CASE WHEN kind='update' AND status='open' THEN 1 END) AS updates FROM workflow_run_waits WHERE workflow_run_id=$3) waits CROSS JOIN \
-    (SELECT COUNT(CASE WHEN repair_count>0 THEN 1 END) AS repairs,COUNT(CASE WHEN status IN ('ready','leased') AND blocked_since IS NOT NULL THEN 1 END) AS blocked_tasks,MAX(CASE WHEN status='completed' THEN leased_at END) AS last_turn,MAX(CASE WHEN status='completed' AND repair_count>0 THEN leased_at END) AS last_repair FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow') tasks";
+    (SELECT COUNT(CASE WHEN repair_count>0 THEN 1 END) AS repairs,COUNT(CASE WHEN status IN ('ready','leased') AND blocked_since IS NOT NULL THEN 1 END) AS blocked_tasks,MAX(CASE WHEN status='completed' THEN leased_at END) AS last_turn FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow') tasks";
 const TASK: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased') ORDER BY CASE WHEN status='leased' AND lease_expires_at<=$2 THEN 0 ELSE 1 END,CASE WHEN status='leased' THEN 0 ELSE 1 END,CASE WHEN available_at IS NULL THEN 1 ELSE 0 END,available_at,CASE WHEN created_at IS NULL THEN 1 ELSE 0 END,created_at,id LIMIT 1";
+const LAST_TURN: &str = "SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1";
 const BLOCKED_TASK: &str = "SELECT last_error FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND blocked_since IS NOT NULL ORDER BY id DESC LIMIT 1";
 /// The wait that describes the run: of several conditions or signals the
 /// latest, of other kinds the first. A signal wait whose timeout fired is
@@ -55,8 +56,6 @@ pub(super) struct Census {
     pub(super) failures: i64,
     /// When the latest completed workflow task was leased.
     last_turn: Option<DateTime<Utc>>,
-    /// The same for tasks that a repair created or offered again.
-    last_repair: Option<DateTime<Utc>>,
 }
 
 pub(super) struct SummaryWait {
@@ -104,7 +103,6 @@ store_methods! {
             received_signals: count("received_signals")?,
             failures: count("failures")?,
             last_turn: DB::optional_instant(&row, "last_turn")?,
-            last_repair: DB::optional_instant(&row, "last_repair")?,
         })
     }
 
@@ -214,7 +212,7 @@ store_methods! {
                     source_kind: "child_workflow_run",
                     source_id: DB::optional_string(&child, "resume_source_id")?,
                 });
-            } else if census.last_repair == census.last_turn {
+            } else if Self::last_turn_was_a_repair(tx, run_id).await? {
                 // Another turn would end the same way, so the repair pass
                 // leaves the run to its operator.
                 summary.reason = "The run waits for nothing the Server knows of, and a repair didn't change that.".into();
@@ -228,6 +226,17 @@ store_methods! {
             None => summary.problem |= task.is_none(),
         }
         Ok(summary)
+    }
+
+    /// Whether the run's latest turn was a task that a repair created. A task
+    /// that only waited too long for a worker, or lost one, counts as repaired
+    /// too, but was no attempt to continue an idle run.
+    async fn last_turn_was_a_repair(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+        let turn = Self::query(LAST_TURN).bind(run_id).fetch_optional(&mut **tx).await?;
+        Ok(match turn {
+            Some(turn) => DB::optional_document_row(&turn, "payload")?.is_some_and(|payload| payload[super::claims::IDLE_REPAIR] == true),
+            None => false,
+        })
     }
 
     async fn replay_blocked_reason(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<String>> {

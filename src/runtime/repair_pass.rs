@@ -842,9 +842,10 @@ store_methods! {
                 if woke {
                     let task = Self::query("SELECT id FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='ready' ORDER BY id LIMIT 1")
                         .bind(run_id).fetch_one(&mut *tx).await?;
-                    Self::project_run_summary(&mut tx, run_id).await?;
                     Self::mark_dispatched(&mut tx, &DB::string(&task, "id")?).await?;
                 }
+                // The run no longer waits for the scope, also without a task.
+                Self::project_run_summary(&mut tx, run_id).await?;
                 tx.commit().await?;
                 return Ok((woke, false));
             }
