@@ -1260,6 +1260,8 @@ async fn a_cancelled_wait_whose_signal_was_there_before_it_is_over() {
         runtime.close().await;
         database.remove().await;
     }
-    assert_eq!(seen[0].1, "repair_needed", "the cancelled wait is over: {seen:#?}");
+    // With the wait over, nothing is open, and the run gets its next task at
+    // once (Server #2225).
+    assert_eq!((&seen[0].1, seen[0].3), (&json!("workflow_task_ready"), true), "the cancelled wait is over: {seen:#?}");
     assert!(seen[1].3 && seen[1].4.contains("SignalWaitOpened SignalApplied"), "the next wait takes the signal: {seen:#?}");
 }
