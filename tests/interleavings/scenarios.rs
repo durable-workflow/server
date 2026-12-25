@@ -413,6 +413,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "scope-behind-wait",
+            summary: "a checkpoint opens a wait with a time limit, and a scope with an activity opens behind it",
+            workflow_type: "explore.scope-behind-wait",
+            activity_types: &["act"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
+            script: scope_behind_wait,
+            activity: |_| ActivityRules { failures: 0, timeout: true, restart: false, cancellable: false },
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (48, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "mixed",
             summary: "two signals, an update, a query, an activity with retry and a timer at once",
             workflow_type: "explore.mixed",
@@ -1141,6 +1157,32 @@ fn cancelled_child(turn: &Turn) -> Step {
     } else {
         vec![]
     })
+}
+
+/// Starts a wait and goes on: a scope opens while it's open, with an activity
+/// in it (sdk-rust#728). The checkpoint before the scope opens the wait. The
+/// run completes once the activity and the wait have ended.
+fn scope_behind_wait(turn: &Turn) -> Step {
+    let signalled = !turn.delivered("stop").is_empty();
+    let waits = turn.has("SignalWaitOpened") || turn.has("ConditionWaitOpened");
+    if !waits && !turn.calls.iter().any(|call| call["checkpointed"] == true) {
+        // A signal from before the first task has no wait, so this waits for its time limit.
+        let wait = if signalled {
+            json!({"type": "open_condition_wait", "condition_key": "never", "timeout_seconds": 600})
+        } else {
+            json!({"type": "open_signal_wait", "signal_name": "stop", "timeout_seconds": 600})
+        };
+        return Step::Call("cancellation-scopes/checkpoint", json!({"checkpoint_id": "prefix", "start_sequence": 1, "commands": [wait]}));
+    }
+    let opened = turn.of("CancellationScopeOpened").next().map(|event| event["payload"]["scope_id"].clone());
+    let Some(scope) = opened.or_else(|| turn.calls.iter().find(|call| call["opened"] == true).map(|call| call["scope_id"].clone())) else {
+        return Step::Call("cancellation-scopes/open", json!({"sequence": 2, "parent_scope_id": "root", "shield_parent": false}));
+    };
+    if !turn.has("ActivityScheduled") {
+        return Step::Complete(vec![schedule("act", json!({"start_to_close_timeout": 300, "cancellation_scope_id": scope}))]);
+    }
+    let ended = turn.has("TimerFired") || signalled && turn.has("SignalWaitOpened");
+    Step::Complete(if ended && outcome(turn, "act").is_some() { vec![complete_workflow("both")] } else { vec![] })
 }
 
 /// Everything at once: an activity with retry and a timer, a `note` handler,
