@@ -66,6 +66,19 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.27.0 / Server 3.79.0 (native)
+
+Chart 6.27.0 selects [native Server 3.79.0](../../../../docs/releases/3.79.0.md).
+It uses the same database schema as 3.78.0 and works with the same SDKs, so an upgrade
+from chart 6.26.0 needs no schema step, and the chart's values are unchanged. From an
+older chart, go to 6.26.0 first.
+
+- **A finished workflow keeps its result** if somebody cancels it in that moment.
+- **A workflow that cancels one of its scopes no longer stands still** if no worker was
+  there for 30 seconds. Workflows that already stand still go on by themselves with Go
+  1.27.0 and TypeScript 0.7.0. With PHP, Python and Rust, their workers need the SDK
+  release after this Server, too.
+
 ### Chart 6.26.0 / Server 3.78.0 (native)
 
 Chart 6.26.0 selects [native Server 3.78.0](../../../../docs/releases/3.78.0.md).
