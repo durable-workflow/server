@@ -144,7 +144,9 @@ async fn a_run_that_ends_before_its_answer_leaves_nothing_held() {
             // The new run has the request, and ends with it.
             let (_, next) = request(&app, "GET", &format!("/api/workflows/{end}"), Value::Null).await;
             if next["status"] != "cancelled" {
-                closes_cancelled(&app, &claim(&app, &next["run_id"]).await).await;
+                let task = claim(&app, &next["run_id"]).await;
+                delivers(&app, &task, &task["cancellation_request"]["request_id"], 1).await;
+                closes_cancelled(&app, &task).await;
             }
         }
     }
@@ -166,7 +168,7 @@ async fn a_held_activity_times_out_on_time() {
         let task = claim(&app, &run).await;
         let began = Instant::now();
         completes(&app, &task, json!([step])).await;
-        cancel(&app, &database, &workflow).await;
+        let request_id = cancel(&app, &database, &workflow).await;
         assert_eq!(held(&database).await, 1, "{timeout}");
         while count(&app, &workflow, &run, "ActivityTimedOut").await == 0 {
             assert!(began.elapsed() < Duration::from_secs(12), "{timeout}: it never timed out");
@@ -174,7 +176,9 @@ async fn a_held_activity_times_out_on_time() {
         }
         assert!(began.elapsed() >= Duration::from_millis(1900), "{timeout}: after {:?}", began.elapsed());
         assert_eq!(held(&database).await, 0, "{timeout}");
-        closes_cancelled(&app, &claim(&app, &run).await).await;
+        let task = claim(&app, &run).await;
+        delivers(&app, &task, &request_id, 2).await;
+        closes_cancelled(&app, &task).await;
     }
     runtime.close().await;
     database.remove().await;
