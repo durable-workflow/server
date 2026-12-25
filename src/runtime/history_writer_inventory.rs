@@ -102,6 +102,14 @@ const NAMES: &[Name] = &[
             (Server #1683).",
     },
     Name {
+        file: "runtime/backend.rs",
+        literal: "->>'parallel_group_policy' AS policy FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN \
+            ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND",
+        count: 1,
+        use_: "A `concat!` fragment of `RECORDED_GROUP_POLICIES`, a SELECT that reads each event through `json_with_nul!` \
+            (Server #2210).",
+    },
+    Name {
         file: "runtime/namespace_cleanup.rs",
         literal: "workflow_history_events",
         count: 1,
