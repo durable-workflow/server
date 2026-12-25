@@ -143,8 +143,14 @@ try:
                 s, b = api(f"/worker/activity-tasks/{a['task_id']}/fail", {'activity_attempt_id': a['activity_attempt_id'], 'lease_owner': a['lease_owner'], **TOKEN[f'fail-{i}'], 'failure': {'type': 'Outage', 'message': 'down'}}, True); assert s == 200, str(b)[:500]
         parallel(8, fail)
         later = int(sql("SELECT COUNT(*) FROM workflow_tasks WHERE task_type='activity' AND status='ready' AND queue='held' AND available_at>now()+interval '1 hour'")); assert later == HELD, later
-        for _ in range(2):
-            phase('retries wait, no worker asks, own queues', 8, None, 0); phase('retries wait, 4 workers ask, own queues', 8, None, 4); phase('retries wait, 5 workers ask, same queue', 1, 'held', 4)
+        phase('retries wait, 5 workers ask, same queue', 1, 'held', 4)
+        # And a backlog elsewhere: new runs whose workers are gone.
+        def more(i):
+            for k in each[i]: start(f'more-{k}', 'held-flow', f'setup-{i}')
+        parallel(8, more)
+        for turn in ('first', 'second'): phase(f'retries wait, and new runs in other queues, 5 workers ask, same queue, {turn}', 1, 'held', 4)
+        sql('ANALYZE'); phase('the same after ANALYZE, 5 workers ask, same queue', 1, 'held', 4)
+        print(sql("SELECT 'the poll: '||left(regexp_replace(query,'\\s+',' ','g'),3500) FROM pg_stat_statements WHERE query LIKE 'SELECT * FROM ((SELECT t.*,r.workflow_type%' LIMIT 1"))
         print('\n' + '\n'.join(TOP)); sys.exit()
     def cancel(i):
         for k in each[i]: s, b = api(f'/workflows/held-{k}/cancel', {'cleanup_timeout_seconds': 3600}); assert s == 202, b
