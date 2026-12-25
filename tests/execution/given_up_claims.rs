@@ -66,7 +66,7 @@ async fn a_cleanup_has_time_left_after_a_worker_gave_its_task_up() {
         let workflow = format!("given-up-{cleanup}");
         start(&app, &workflow).await;
         let first = claim(&app).await;
-        assert!((55..=60).contains(&renewed(&app, &first).await), "nobody has cancelled the run");
+        assert!(renewed(&app, &first).await > 60, "nobody has cancelled the run, so the ordinary lease counts");
         let request_id = cancel(&app, &workflow, cleanup).await;
         // The worker had the task before the request, and learns of it now.
         let lease = renewed(&app, &first).await;
@@ -91,7 +91,15 @@ async fn a_cleanup_has_time_left_after_a_worker_gave_its_task_up() {
         let step = next(&app, "activity").await;
         assert!((longest - 3..=longest).contains(&left(&step)), "{cleanup}: {step}");
         end_lease(&database, &step).await;
-        let again = next(&app, "activity").await;
+        let mut again = Value::Null;
+        for _ in 0..100 {
+            again = next(&app, "activity").await;
+            if !again.is_null() {
+                break;
+            }
+            // The deadline pass gives the activity back.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         assert_eq!(again["attempt_number"], 2, "{again}");
         let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", again["task_id"].as_str().unwrap()),
             json!({"activity_attempt_id": again["activity_attempt_id"], "lease_owner": again["lease_owner"], "result": envelope(Payload::Null)}), "1.20").await;

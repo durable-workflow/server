@@ -595,6 +595,9 @@ async fn another_worker_finishes_the_local_activity_of_a_short_cleanup() {
     for (seconds, longest) in [(30, 15), (60, 20)] {
         let workflow = format!("short-cleanup-{seconds}");
         let run = start(&app, &workflow).await;
+        let waits = claim(&app, "lost-worker").await;
+        let (status, body) = finish_task(&app, &waits, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"), json!({"cleanup_timeout_seconds":seconds})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let request_id = body["cancellation_request"]["request_id"].clone();
