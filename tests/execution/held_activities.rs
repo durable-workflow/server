@@ -22,6 +22,19 @@ async fn takes_at_once(app: &Router, token: &Value, way: &str) -> Value {
     task
 }
 
+/// The workflow's task once more, after the pause of a failed one.
+async fn claims_again(app: &Router, run: &Value) -> Value {
+    for _ in 0..200 {
+        let task = cooperative_poll(app, "workflow").await;
+        if task.is_object() {
+            assert_eq!(&task["run_id"], run, "{task}");
+            return task;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the workflow never got its task again");
+}
+
 fn timer() -> Value {
     json!({"type":"start_timer","delay_seconds":3600})
 }
@@ -83,7 +96,7 @@ async fn every_answer_to_a_cancellation_puts_the_held_activity_back() {
                 }
                 if way != "waits in its own shield" {
                     takes_nothing(&app, "first", &first, way).await;
-                    task = claim(&app, &run).await;
+                    task = claims_again(&app, &run).await;
                 }
                 waits(&app, &task).await;
             }
