@@ -90,6 +90,8 @@ pub(crate) enum Action {
     /// The worker loses its leased turn; the clock passes the lease.
     ExpireLease,
     PollActivity,
+    /// The worker confirms an activity that a poll reserved for it.
+    AdmitActivity,
     Heartbeat,
     CompleteActivity,
     FailActivity,
@@ -253,6 +255,9 @@ pub(crate) struct Scenario {
     pub(crate) events: Vec<Event>,
     pub(crate) script: fn(&Turn) -> Step,
     pub(crate) activity: fn(&str) -> ActivityRules,
+    /// The worker reserves an activity and then confirms it, as an SDK does.
+    /// Without it, the poll starts the activity.
+    pub(crate) admits: bool,
     /// The explorer may let the leased workflow task's lease expire once.
     pub(crate) lease_expiry: bool,
     /// How many turns the explorer may report as replay blocked. The Server
@@ -276,6 +281,7 @@ impl Scenario {
             Action::TurnStep => "turn-step".into(),
             Action::ExpireLease => "expire-lease".into(),
             Action::PollActivity => "poll-activity".into(),
+            Action::AdmitActivity => "admit-activity".into(),
             Action::Heartbeat => "heartbeat".into(),
             Action::CompleteActivity => "complete-activity".into(),
             Action::FailActivity => "fail-activity".into(),
@@ -301,6 +307,7 @@ impl Scenario {
             Action::TurnStep,
             Action::ExpireLease,
             Action::PollActivity,
+            Action::AdmitActivity,
             Action::Heartbeat,
             Action::CompleteActivity,
             Action::FailActivity,
@@ -345,6 +352,8 @@ pub(crate) fn fail(invariant: &'static str, message: impl Into<String>) -> Failu
 
 struct HeldActivity {
     task: Value,
+    /// Reserved, but not confirmed yet.
+    reserved: bool,
     cancel_requested: bool,
     request_id: Option<String>,
     /// The registration token this attempt is reported with.
@@ -532,6 +541,7 @@ impl World {
             match &self.activity {
                 None if self.activity_ready() => actions.push(Action::PollActivity),
                 None => {}
+                Some(held) if held.reserved => actions.push(Action::AdmitActivity),
                 Some(held) => {
                     let rules = (self.scenario.activity)(held.task["activity_type"].as_str().unwrap_or_default());
                     actions.push(Action::CompleteActivity);
@@ -655,7 +665,7 @@ impl World {
         }
         state.push(format!("turn {:?}", self.turn.as_ref().map(|turn| (turn.calls.len(), turn.task["resume_source_kind"].to_string()))));
         state.push(format!("activity {:?}", self.activity.as_ref().map(|held| {
-            (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token)
+            (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token, held.reserved)
         })));
         state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned,
             self.blocks_used, self.paused().is_some(), self.updates_held)));
@@ -956,6 +966,7 @@ impl World {
             Action::TurnStep => self.turn_step().await,
             Action::ExpireLease => self.expire_lease().await,
             Action::PollActivity => self.poll_activity().await.map(|leased| self.idle = !leased),
+            Action::AdmitActivity => self.admit_activity().await,
             Action::Heartbeat => self.heartbeat().await,
             Action::CompleteActivity => self.complete_activity().await,
             Action::FailActivity => self.fail_activity().await,
@@ -983,6 +994,9 @@ impl World {
         let mut body = registration(WORKER_ID, QUEUE, self.scenario.workflow_type, self.scenario.activity_types);
         // Without a contract, every signal is accepted and only a wait takes it.
         body["workflow_command_contracts"] = if contract.is_null() { json!({}) } else { json!({ self.scenario.workflow_type: contract }) };
+        if self.scenario.admits {
+            body["capabilities"].as_array_mut().unwrap().push(json!("activity_delivery_release_v1"));
+        }
         let (status, answer) = self.server.call("POST", "/api/worker/register", body).await;
         if status != StatusCode::CREATED {
             return Err(fail("worker-registers", format!("register -> {status}: {}", short(&answer, 400))));
@@ -1822,7 +1836,8 @@ impl World {
                 format!("attempt {} of {} was delivered, but its retry policy allows {allowed}", task["attempt_number"], task["activity_type"]),
             ));
         }
-        self.activity = Some(HeldActivity { task, cancel_requested: false, request_id: None, token: self.token.clone() });
+        let reserved = task["admission_required"] == true;
+        self.activity = Some(HeldActivity { task, reserved, cancel_requested: false, request_id: None, token: self.token.clone() });
         Ok(true)
     }
 
@@ -1853,6 +1868,48 @@ impl World {
             }
         }
         (status, answer, path)
+    }
+
+    /// Confirms the reserved activity. A shield keeps the cancellation from it,
+    /// and a refusal leaves nothing reserved.
+    async fn admit_activity(&mut self) -> Check {
+        let (status, answer, _) = self.activity_call("admit", json!({})).await;
+        if status == StatusCode::OK {
+            if let Some(held) = self.activity.as_mut() {
+                held.reserved = false;
+            }
+            return Ok(());
+        }
+        let Some(held) = self.activity.take() else { return Ok(()) };
+        self.observe_quietly().await?;
+        let task = &held.task["task_id"];
+        if self.debug["pending_workflow_tasks"].as_array().into_iter().flatten().any(|open| open["id"] == *task && open["status"] == "leased") {
+            return Err(fail("refused-delivery-is-free", format!("the reservation outlives its refusal: {}", short(&answer, 300))));
+        }
+        let scheduled = self.history.iter().find(|event| event["event_type"] == "ActivityScheduled"
+            && event["payload"]["activity_execution_id"] == held.task["activity_execution_id"]);
+        let scope = scheduled.and_then(|event| event["payload"]["activity"]["cancellation_scope_id"].as_str());
+        let reached = |scope: &str| self.history.iter()
+            .any(|event| event["event_type"] == "CancellationScopeRequested" && event["payload"]["scope_id"] == scope);
+        if !self.closed() && scope.is_some_and(|scope| !reached(scope)) {
+            return Err(fail("shield-holds", format!("an activity in a shield may not start: {}", short(&answer, 300))));
+        }
+        Ok(())
+    }
+
+    /// An activity from before the request that the cancellation ended never
+    /// started after the request.
+    fn check_ended_steps(&self) -> Check {
+        let find = |kind: &str, id: &Value| self.history.iter().position(|event| event["event_type"] == kind
+            && (id.is_null() || event["payload"]["activity_execution_id"] == *id));
+        let Some(requested) = find("CooperativeCancellationRequested", &Value::Null) else { return Ok(()) };
+        for event in self.history.iter().filter(|event| event["event_type"] == "ActivityCancelled") {
+            let id = &event["payload"]["activity_execution_id"];
+            if find("ActivityScheduled", id).is_some_and(|at| at < requested) && find("ActivityStarted", id).is_some_and(|at| at > requested) {
+                return Err(fail("cancelled-step-stays-unstarted", format!("activity {id} started after the request and was then cancelled")));
+            }
+        }
+        Ok(())
     }
 
     async fn complete_activity(&mut self) -> Check {
@@ -2063,7 +2120,9 @@ impl World {
             self.trace.pop();
             if let Some(held) = self.activity.as_ref() {
                 let rules = (self.scenario.activity)(held.task["activity_type"].as_str().unwrap_or_default());
-                let action = if held.cancel_requested {
+                let action = if held.reserved {
+                    Action::AdmitActivity
+                } else if held.cancel_requested {
                     Action::AcknowledgeCancellation
                 } else if rules.cancellable {
                     Action::Heartbeat
@@ -2156,6 +2215,9 @@ impl World {
         // cleanup time means that a wake-up was lost.
         if self.history.iter().any(|event| event["event_type"] == "WorkflowCancelled" && event["payload"]["cancellation_cleanup"]["outcome"] == "deadline_expired") {
             return Err(fail("cleanup-runs", "the cleanup time ended although the worker took every task"));
+        }
+        if self.scenario.admits {
+            self.check_ended_steps()?;
         }
         let expected = self.expected_status();
         if !expected.contains(&self.status.as_str()) {
