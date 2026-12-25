@@ -2122,7 +2122,7 @@ store_methods! {
             if let Some(snapshot) = &run_cleanup
                 && let Some(deadline) = Self::cleanup_ends(&run, snapshot)?
             {
-                expiry = expiry.min(deadline);
+                expiry = super::cleanup_lease::expiry(at, deadline, self.workflow_task_lease_seconds);
             }
             Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(expiry)).bind(&task_id).execute(&mut **tx).await?;
