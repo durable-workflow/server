@@ -1222,3 +1222,45 @@ async fn a_delivered_scope_does_not_keep_an_idle_run_from_its_repair() {
     }
     assert!(seen.iter().all(|(.., turn)| *turn), "{seen:#?}");
 }
+
+/// A signal that arrived before the scope's wait for it: the cancellation ends
+/// the wait, no open wait is left behind, and the next wait takes the signal.
+#[tokio::test]
+async fn a_cancelled_wait_whose_signal_was_there_before_it_is_over() {
+    let mut seen = Vec::new();
+    for again in [false, true] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        runtime.set_maintenance_repair(false);
+        let app = router(runtime.clone());
+        register_scope_workers(&app).await;
+        let run = start(&app, "early").await;
+        let first = claim(&app, "scope-worker", "test").await;
+        let (status, body) = request(&app, "POST", "/api/workflows/early/signal/go", json!([])).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let scope = open_scope(&app, &first, 1, "root").await;
+        let wait = json!({"type": "open_signal_wait", "signal_name": "go", "cancellation_scope_id": scope});
+        let (status, body) = complete(&app, &first, json!([cancel(&scope), wait])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let second = claim(&app, "scope-worker", "test").await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let at = boundary(&scope, &requested(&history)["request_id"], 3, "signal");
+        for route in ["cancellation-scopes/prepare", "cancellation-scopes/deliver"] {
+            let (status, body) = task_call(&app, &second, route, at.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let next = if again { json!({"type": "open_signal_wait", "signal_name": "go"}) } else { json!({"type": "record_side_effect", "result": envelope(Payload::Long(1))}) };
+        let (status, body) = complete(&app, &second, json!([next])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let path = format!("/api/workflows/early/runs/{}/observation", run["run_id"].as_str().unwrap());
+        let (_, state) = request(&app, "GET", &path, Value::Null).await;
+        let turn = claim(&app, "scope-worker", "test").await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let kinds = history.as_array().unwrap().iter().map(|event| event["event_type"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ");
+        seen.push((again, state["liveness_state"].clone(), state["liveness_reason"].clone(), turn.is_object(), kinds));
+        runtime.close().await;
+        database.remove().await;
+    }
+    assert_eq!(seen[0].1, "repair_needed", "the cancelled wait is over: {seen:#?}");
+    assert!(seen[1].3 && seen[1].4.contains("SignalWaitOpened SignalApplied"), "the next wait takes the signal: {seen:#?}");
+}
