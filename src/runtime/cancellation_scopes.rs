@@ -2382,7 +2382,7 @@ store_methods! {
             Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2")
                 .bind(DB::bind_time(captured)).bind(run_id).execute(&mut **tx).await?;
         }
-        let expires = self.cancellation_lease_expiry(&run)?;
+        let expires = self.renewed_workflow_lease(&run, &self.task_row(tx, task_id).await?)?;
         Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2").bind(DB::bind_time(expires)).bind(task_id).execute(&mut **tx).await?;
         tx.summary_changed(run_id);
         Ok(())

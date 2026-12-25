@@ -17,6 +17,13 @@ worker as it is: there is no setting to turn it on.
 - **It never leaves the request to the time limit.** A worker that gets a
   `cancellation_request` with a task delivers it, or answers that the workflow
   waits on inside a shielded scope.
+- **It never gives a task up without a word.** The answer to a heartbeat of the
+  task has the `cancellation_request`, too, if the request came later than the
+  task. Read the history again and deliver the cancellation with the same task.
+  Otherwise the run waits until the task's lease ends: up to 10 seconds if the
+  worker had the task before the request, and up to 60 if not. The Server keeps
+  the lease short enough that another worker can still clean up. If only 60
+  seconds are left, for example, it lasts 20.
 
 Which call gets the cancellation: whatever ended before the request has passed.
 So has a condition that the worker found true, and the race that the condition

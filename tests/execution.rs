@@ -210,6 +210,8 @@ mod stale_claim_refusal_order;
 #[cfg(debug_assertions)]
 #[path = "execution/cancellation_turn_repair.rs"]
 mod cancellation_turn_repair;
+#[path = "execution/given_up_claims.rs"]
+mod given_up_claims;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
 #[path = "execution/prepared_local_activities.rs"]
