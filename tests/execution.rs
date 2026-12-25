@@ -324,6 +324,8 @@ mod avro_json_strict_workflow_workers;
 mod avro_json_strict_activity_workers;
 #[path = "execution/strict_cleanup_activities.rs"]
 mod strict_cleanup_activities;
+#[path = "execution/reserved_before_cancellation.rs"]
+mod reserved_before_cancellation;
 
 #[path = "execution/lock_free_waiting.rs"]
 mod lock_free_waiting;
@@ -4301,7 +4303,7 @@ async fn cooperative_requested_root_requires_capable_poll() {
     )
     .unwrap();
     assert!(expires <= deadline);
-    assert!(expires <= chrono::Utc::now() + chrono::Duration::seconds(10));
+    assert!(expires <= chrono::Utc::now() + chrono::Duration::seconds(60));
     runtime.close().await;
     database.remove().await;
 }

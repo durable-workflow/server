@@ -33,8 +33,21 @@ const CLEANUP_FAILED: &str = "cleanup_failed";
 /// (Server #2091).
 pub(super) const NO_ROOM: &str = "No cleanup ran: the history has more than 10,000 events.";
 
-/// How long a worker may hold a task of a cancelled run without renewing it.
-const CLEANUP_LEASE_SECONDS: i64 = 10;
+/// Whether the claim of the workflow task with this payload told its worker
+/// about the run's cancellation.
+pub(super) fn carried(payload: &Value) -> bool {
+    payload[CLAIM_KEY]["carried_cancellation"] == true
+}
+
+/// How long an activity that the cancellation may end leaves its queue to
+/// others before a poll looks at it again.
+const HOLD_SECONDS: i64 = 2;
+
+/// What the history says after the run's cancellation request about the scopes
+/// it reached, and which workflow tasks scheduled an activity.
+const SINCE_REQUEST: &str = "SELECT e.event_type,e.payload,t.payload AS task_payload FROM workflow_history_events e LEFT JOIN workflow_tasks t ON t.id=e.workflow_task_id \
+    WHERE e.workflow_run_id=$1 AND e.event_type IN ('ActivityScheduled','CancellationScopeRequested','CancellationScopeDelivered') \
+    AND e.sequence>(SELECT MIN(sequence) FROM workflow_history_events WHERE workflow_run_id=$2 AND event_type='CooperativeCancellationRequested') ORDER BY e.sequence";
 
 /// How long a cancelled workflow has for its cleanup when the request doesn't say.
 pub(super) const DEFAULT_CLEANUP_SECONDS: i64 = 600;
@@ -212,17 +225,64 @@ where
         if DB::optional_string(run, "cancellation_request_command_id")?.is_some() {
             let deadline = DB::optional_instant(run, "cancellation_deadline_at")?
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "cancellation_deadline_missing"))?;
-            Ok(deadline.min(now() + chrono::Duration::seconds(CLEANUP_LEASE_SECONDS)))
+            Ok(super::cleanup_lease::expiry(now(), deadline, ordinary))
         } else {
             // PHP leases a workflow task for its configured DW_WORKFLOW_TASK_TIMEOUT.
             Ok(now() + chrono::Duration::seconds(ordinary))
         }
     }
 
+    /// Whether the run's cancellation may still end this activity: the request
+    /// reaches it, and the workflow doesn't have it yet. A request always comes
+    /// with an open workflow task. Once that task is done, the workflow has
+    /// answered, and what it left open may start.
+    pub(super) async fn cancellation_may_end(tx: &mut Transaction<'_, DB>, run: &DB::Row, activity: &DB::Row) -> Result<bool> {
+        if !matches!(DB::string(run, "status")?.as_str(), "pending" | "running" | "waiting")
+            || Self::cancellation_request(run)?.is_none()
+            || DB::optional_instant(run, "cancellation_delivered_at")?.is_some()
+        {
+            return Ok(false);
+        }
+        let options = DB::optional_document_row(activity, "activity_options")?.unwrap_or(Value::Null);
+        let run_id = DB::string(run, "id")?;
+        if options["cancellation_policy"] == "abandon" || !Self::turn_open(tx, &run_id).await? {
+            return Ok(false);
+        }
+        // The request passes no shield, and a scope can have it before the run.
+        let scope = options["cancellation_scope_id"].as_str().filter(|scope| *scope != super::cancellation_scopes::ROOT);
+        let mut reached = scope.is_none();
+        let id = DB::string(activity, "id")?;
+        for event in Self::query(SINCE_REQUEST).bind(&run_id).bind(&run_id).fetch_all(&mut **tx).await? {
+            let payload = DB::document_row(&event, "payload")?;
+            match DB::string(&event, "event_type")?.as_str() {
+                // Its worker knew of the request: it's a step of the cleanup.
+                "ActivityScheduled" if payload["activity_execution_id"] == id.as_str() => {
+                    let task = DB::optional_document_row(&event, "task_payload")?.unwrap_or(Value::Null);
+                    if carried(&task) {
+                        return Ok(false);
+                    }
+                }
+                "CancellationScopeRequested" if payload["scope_id"].as_str() == scope => reached = true,
+                "CancellationScopeDelivered" if payload["scope_id"].as_str() == scope => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(reached)
+    }
+
+    /// Takes a waiting activity from the front of its queue for a moment, so
+    /// that many of them don't hide the tasks behind them.
+    pub(super) async fn hold_activity_back(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str) -> Result<()> {
+        Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE id=$2 AND status='ready'")
+            .bind(DB::bind_time(now() + chrono::Duration::seconds(HOLD_SECONDS))).bind(task_id).execute(&mut **tx).await?;
+        tx.summary_changed(run_id);
+        Ok(())
+    }
+
     /// Whether the claim of this workflow task told its worker about the
     /// run's cancellation.
     pub(super) fn carried_cancellation(task: &DB::Row) -> Result<bool> {
-        Ok(DB::document_row(task, "payload")?[CLAIM_KEY]["carried_cancellation"] == true)
+        Ok(carried(&DB::document_row(task, "payload")?))
     }
 
     pub(super) fn cancellation_request(run: &DB::Row) -> Result<Option<Value>> {
@@ -1267,7 +1327,7 @@ where
         tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str, request_id: &str, payload: Value,
     ) -> Result<()> {
         Self::append(tx, run_id, "CooperativeCancellationRequested", payload, None, Some(request_id)).await?;
-        match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, CLEANUP_LEASE_SECONDS).await {
+        match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, super::cleanup_lease::SECONDS).await {
             // The time is over already, as it can be for a parent's request.
             // The run's deadline closes it.
             Err(RuntimeError::Refused { reason: "cancellation_scope_authority_expired", .. }) => {}

@@ -33,7 +33,7 @@ The tasks belong to one workflow run. `closeRun` cancels it or closes it
 attempts, and every later lease request on them is refused, as the Server's
 `active_run` refusal (`run_closed`) does. One exception, Server #971: when a
 run is cancelled, an activity whose cancellation policy is abandon keeps its
-lease, may still heartbeat and settle, and stays pollable if unclaimed
+lease, may still start, heartbeat and settle, and stays pollable if unclaimed
 (`abandoned_activity_allowed`). The exception needs a cooperative
 cancellation: the Server grants it only when the run's cancellation request
 was recorded and delivered, so a cancel that closes the run before that spares nothing.
@@ -268,8 +268,7 @@ def step (s : State) : Op → State × Outcome
     match s.tasks c.task with
     | none => (s, .refused .taskNotFound)
     | some t =>
-      if s.run != .open then (s, .refused .runClosed)
-      else match t.status with
+      match t.status with
       | .provisional l =>
         match authorize s c t l with
         | some r => (s, .refused r)
@@ -280,8 +279,7 @@ def step (s : State) : Op → State × Outcome
     match s.tasks c.task with
     | none => (s, .refused .taskNotFound)
     | some t =>
-      if s.run != .open then (s, .refused .runClosed)
-      else match t.status with
+      match t.status with
       | .provisional l =>
         match authorize s c t l with
         | some r => (s, .refused r)

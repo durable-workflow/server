@@ -2501,6 +2501,14 @@ to validate authority under its mutation locks; a preflight response is not a
 reservation. The automatic-worker and published long-activity acceptance for
 this optional candidate remain tracked in Workflow #878.
 
+**A run's cancellation changes nothing about the lease of an activity that a
+worker already has,** in a shield or not, so that no step runs twice. The price:
+if that worker is lost, the Server learns it only when the ordinary lease ends,
+as without a cancellation. That is 300 seconds unless `DW_ACTIVITY_TASK_TIMEOUT`
+says otherwise. An activity that a worker takes after the request, such as a step
+of the cleanup, has a lease of at most 60 seconds. See
+[Cancellation in a worker](contracts/worker-cancellation.md#activities).
+
 When a run-level cancel or terminate command stops a leased activity task,
 heartbeat, complete, and fail responses include `run_closed_reason` and
 `run_closed_at` alongside `cancel_requested: true`.

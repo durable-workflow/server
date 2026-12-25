@@ -97,7 +97,6 @@ theorem claim_passes {s : State} {op : Op} {c : Claim} (hc : op.claim? = some c)
     cases ht : s.tasks c'.task with
     | none => simp [step, ht, Outcome.isRefused] at hok
     | some t =>
-      try (by_cases hopen : (s.run != .open) = true; · simp [step, ht, hopen, Outcome.isRefused] at hok)
       cases hst : t.status with
       | ready => simp_all [step, Outcome.isRefused]
       | closed => simp_all [step, Outcome.isRefused]
@@ -271,13 +270,11 @@ theorem step_workers (s : State) (op : Op) (h : ∀ v b, op ≠ .register v b) :
     cases ht : s.tasks c.task with
     | none => simp [step, ht]
     | some t =>
-      simp only [step, ht]; split
-      · simp
-      · cases hst : t.status with
-        | ready => simp
-        | closed => simp
-        | provisional l => cases ha : authorize s c t l <;> simp [ha]
-        | leased l => simp
+      cases hst : t.status with
+      | ready => simp [step, ht, hst]
+      | closed => simp [step, ht, hst]
+      | provisional l => cases ha : authorize s c t l <;> simp [step, ht, hst, ha]
+      | leased l => simp [step, ht, hst]
   | heartbeat c | complete c | fail c =>
     cases ht : s.tasks c.task with
     | none => simp [step, ht]
@@ -365,15 +362,7 @@ theorem step_settled (s : State) (op : Op) :
     rename_i t
     cases hl : t.status.lease? <;> simp only
     split <;> rfl
-  | admit c | release c =>
-    simp only [Op.settles?, List.append_nil]
-    cases ht : s.tasks c.task <;> simp only [step, ht]
-    rename_i t
-    split
-    · rfl
-    · cases t.status <;> simp only
-      rename_i l; cases authorize s c t l <;> rfl
-  | heartbeat c =>
+  | admit c | release c | heartbeat c =>
     simp only [Op.settles?, List.append_nil]
     cases ht : s.tasks c.task <;> simp only [step, ht]
     rename_i t
@@ -508,24 +497,22 @@ theorem inv_step {s : State} (hs : Inv s) (op : Op) : Inv (step s op).1 := by
     cases ht : s.tasks c.task with
     | none => simp [step, ht, Outcome.isRefused] at hr
     | some t =>
-    by_cases hopen : (s.run != .open) = true
-    · simp [step, ht, hopen, Outcome.isRefused] at hr
     cases hst : t.status with
-    | ready => simp [step, ht, hopen, hst, Outcome.isRefused] at hr
-    | closed => simp [step, ht, hopen, hst, Outcome.isRefused] at hr
-    | leased l => simp [step, ht, hopen, hst, Outcome.isRefused] at hr
+    | ready => simp [step, ht, hst, Outcome.isRefused] at hr
+    | closed => simp [step, ht, hst, Outcome.isRefused] at hr
+    | leased l => simp [step, ht, hst, Outcome.isRefused] at hr
     | provisional l =>
       cases ha : authorize s c t l with
-      | some r => simp [step, ht, hopen, hst, ha, Outcome.isRefused] at hr
+      | some r => simp [step, ht, hst, ha, Outcome.isRefused] at hr
       | none =>
         have hl : t.status.lease? = some l := by simp [hst, Status.lease?]
         first
-        | (simp only [step, ht, hopen, Bool.false_eq_true, ↓reduceIte, hst, ha]
+        | (simp only [step, ht, hst, ha]
            exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by
              simp only [Status.lease?, Option.some.injEq] at h
              subst h
              exact ⟨hlease c.task t l ht hl, by simp [hl]⟩))
-        | (simp only [step, ht, hopen, Bool.false_eq_true, ↓reduceIte, hst, ha]
+        | (simp only [step, ht, hst, ha]
            exact inv_update_same ⟨hlease, hsettled, hnd⟩ ht rfl (fun l' h => by simp [Status.lease?] at h))
   | heartbeat c | complete c | fail c retry =>
     cases ht : s.tasks c.task with
@@ -644,18 +631,16 @@ theorem spent_step {s : State} {k : TaskId} {t : Task} (ht : s.tasks k = some t)
     cases hk' : s.tasks c.task <;> simp only [step, hk']
     · exact same
     · rename_i t0
-      split
-      · exact same
-      · cases hst : t0.status with
-        | ready | closed | leased _ => exact same
-        | provisional l =>
-          simp only
-          cases authorize s c t0 l with
-          | some r => exact same
-          | none =>
-            simp only [update_eq]; split
-            · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact absurd hst (hprov l)
-            · exact same
+      cases hst : t0.status with
+      | ready | closed | leased _ => exact same
+      | provisional l =>
+        simp only
+        cases authorize s c t0 l with
+        | some r => exact same
+        | none =>
+          simp only [update_eq]; split
+          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact absurd hst (hprov l)
+          · exact same
   | heartbeat c | complete c | fail c retry =>
     cases hk' : s.tasks c.task <;> simp only [step, hk']
     · exact same
@@ -736,13 +721,14 @@ theorem provisional_delivery_requires_open_unstarted {s : State} {w : WorkerId} 
       simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hp
       exact ⟨hp.1.2, t, rfl, hp.1.1.2, hp.2⟩
 
-/-- **Provisional `admit` and `release` require an open run.** Even for an
-abandoned activity, `activity_deliveries.rs` calls `active_run` and refuses
-provisional actions once the run leaves `open`. -/
-theorem provisional_actions_require_open_run {s : State} {c : Claim} (hclosed : s.run ≠ .open) :
+/-- **Provisional `admit` and `release` need a run that allows the task.** After
+a cooperative cancel that is only an abandoned activity, which a worker may
+still start or give back (Server #2227). -/
+theorem provisional_actions_need_an_allowing_run {s : State} {c : Claim} {t : Task}
+    (ht : s.tasks c.task = some t) (hrun : t.runAllows s.run = false) :
     (step s (.admit c)).2.isRefused = true ∧ (step s (.release c)).2.isRefused = true := by
-  have hne : (s.run != .open) = true := by simp [hclosed]
-  constructor <;> (cases ht : s.tasks c.task <;> simp [step, ht, hne, Outcome.isRefused])
+  have hauth : ∀ l, authorize s c t l = some .runClosed := fun l => by simp [authorize, hrun]
+  constructor <;> (cases hst : t.status <;> simp [step, ht, hst, hauth, Outcome.isRefused])
 
 /-! ## Cancelled and closed runs -/
 
@@ -795,15 +781,7 @@ theorem run_stays_closed {s : State} (hclosed : s.run ≠ .open) (op : Op) :
     simp only [step]
     have hne : (s.run != .open) = true := by simp [hclosed]
     simp [hne]
-  | admit c | release c =>
-    cases ht : s.tasks c.task <;> simp only [step, ht]
-    rename_i t
-    split
-    · rfl
-    · cases hst : t.status <;> simp only
-      rename_i l
-      cases authorize s c t l <;> rfl
-  | heartbeat c | complete c | fail c =>
+  | admit c | release c | heartbeat c | complete c | fail c =>
     cases ht : s.tasks c.task <;> simp only [step, ht]
     rename_i t
     cases hst : t.status <;> simp only
@@ -855,18 +833,16 @@ theorem step_task_identity {s : State} {k : TaskId} {t : Task} (ht : s.tasks k =
     cases hk' : s.tasks c.task <;> simp only [step, hk']
     · exact ⟨t, ht, rfl, rfl⟩
     · rename_i t0
-      split
-      · exact ⟨t, ht, rfl, rfl⟩
-      · cases hst : t0.status with
-        | ready | closed | leased _ => exact ⟨t, ht, rfl, rfl⟩
-        | provisional l =>
-          simp only
-          cases authorize s c t0 l with
-          | some r => exact ⟨t, ht, rfl, rfl⟩
-          | none =>
-            simp only [update_eq]; split
-            · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
-            · exact ⟨t, ht, rfl, rfl⟩
+      cases hst : t0.status with
+      | ready | closed | leased _ => exact ⟨t, ht, rfl, rfl⟩
+      | provisional l =>
+        simp only
+        cases authorize s c t0 l with
+        | some r => exact ⟨t, ht, rfl, rfl⟩
+        | none =>
+          simp only [update_eq]; split
+          · rename_i heq; subst heq; rw [ht] at hk'; cases hk'; exact ⟨_, rfl, rfl, rfl⟩
+          · exact ⟨t, ht, rfl, rfl⟩
   | heartbeat c | complete c | fail c =>
     cases hk' : s.tasks c.task <;> simp only [step, hk']
     · exact ⟨t, ht, rfl, rfl⟩

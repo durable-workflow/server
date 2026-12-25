@@ -11,8 +11,20 @@ provisional `lease_expires_at`.
 
 In a cancelled run, only a [strict Avro JSON worker](avro-json-strict-mode.md)
 gets reservations. For any other worker, the claim starts the activity at once.
-A delivery that was reserved before the cancellation can't be admitted after
-it: the answer is `409 activity_delivery_cancelled`.
+
+A worker may have reserved an activity when the run is cancelled:
+
+- **What the cancellation leaves open is admitted as before:** an activity in a
+  shielded scope, and one with the `abandon` policy. One with `abandon` is admitted even
+  after the cancelled run has closed, see
+  [Cancellation in a worker](worker-cancellation.md#activities).
+- **What it may still end is refused** with `409 activity_delivery_cancelled`,
+  until the workflow has its cancellation. No other worker gets the activity in
+  that time either. If the cancellation leaves it open after all, it is offered
+  again within a few seconds.
+
+A refused admission ends the reservation. The activity is back in its queue at
+once, whatever the reason was, and the worker has nothing to release.
 
 While the reservation is live, send one of these worker-plane requests with
 `activity_attempt_id`, `lease_owner`, and `registration_token` in the JSON body.
@@ -28,10 +40,12 @@ Admission records the existing `ActivityStarted` event and starts the attempt's
 start-to-close and heartbeat clocks. Then use the ordinary activity operations
 with the admitted attempt ID. Before admission, heartbeat, lease renewal and
 outcome reporting cannot act on the reservation. Retrying an ambiguous admit
-uses the original fence. If it already admitted a still-live attempt, the reply
+uses the original fence. If the first one was refused, the answer is
+`409 stale_activity_delivery`. If it already admitted a still-live attempt, the reply
 reports its existing grant without starting a second attempt or moving deadlines.
 
-A draining worker can release a delivery it has yet to admit. Release returns
+A worker can release a delivery it has yet to admit, also after its run was
+cancelled. Release returns
 the logical activity to its existing queue and preserves its idempotency key,
 schedule deadlines and next application attempt number. Its next delivery has
 a new attempt ID. Release writes a transport receipt outside workflow history.

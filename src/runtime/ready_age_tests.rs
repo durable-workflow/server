@@ -47,13 +47,14 @@ store_methods! {
             .bind(task).execute(&self.pool).await.unwrap();
     }
 
-    /// A claim that takes long hands out a whole lease (Server #2160).
+    /// A claim that takes long hands out a whole lease (Server #2160), in a
+    /// cancelled run too: a shorter ordinary lease also limits a cleanup's.
     async fn qualify_lease_after_a_slow_claim(&mut self) {
         self.register(json!({"worker_id":"slow-claim-worker","task_queue":"ready-age","runtime":"php",
             "supported_workflow_types":["ready-age-workflow"],"supported_activity_types":[],"capabilities":["cooperative_cancellation"]}),
             &super::QueryTaskConfig::default()).await.unwrap();
         let configured = std::mem::replace(&mut self.workflow_task_lease_seconds, 1);
-        for (cancelled, lease) in [(false, 1), (true, 10)] {
+        for cancelled in [false, true] {
             let task = self.ready_age_task("workflow").await;
             if cancelled {
                 // A worker had the task before, so the run gets the request.
@@ -79,7 +80,7 @@ store_methods! {
             assert_eq!(answer["task"]["task_id"], task, "{answer}");
             assert_eq!(answer["task"].get("cancellation_request").is_some(), cancelled);
             let expires = DB::optional_instant(&self.ready_age_row(&task).await, "lease_expires_at").unwrap().unwrap();
-            assert!(expires >= released + TimeDelta::seconds(lease) - TimeDelta::milliseconds(1), "{expires} {released}");
+            assert!(expires >= released + TimeDelta::seconds(1) - TimeDelta::milliseconds(1), "{expires} {released}");
             assert_eq!(answer["task"]["lease_expires_at"], json!(super::cooperative::timestamp(expires)));
             self.ready_age_retire(&task).await;
         }

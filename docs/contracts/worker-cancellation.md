@@ -76,10 +76,39 @@ starts.
 
 ## Activities
 
-Cancellation changes nothing about where and how an activity runs. Only the
-lease is shorter: an activity in the cleanup starts with one of at most 10
-seconds. A worker renews it while the activity runs, or the Server gives the
-activity to another worker.
+Cancellation changes nothing about where and how an activity runs, and nothing
+about the lease of an activity that a worker already has. That holds for one that
+is being cancelled, too, so that no step runs twice. The price: if its worker is
+lost, the Server learns it only when the ordinary lease ends (300 seconds unless
+`DW_ACTIVITY_TASK_TIMEOUT` says otherwise), as without a cancellation.
+
+An activity that a worker takes after the request, such as a step of the cleanup,
+has a shorter lease, so that another worker can still finish the cleanup if this
+one is lost: at most 60 seconds, and never longer than the rest of the cleanup
+time. A claim, an admission, a heartbeat and a renewal all give the same one. A
+worker renews it while the activity runs, with
+`POST /api/worker/activity-tasks/{task_id}/renew-lease` or a heartbeat. If it
+doesn't, the Server gives the activity to another worker when the lease ends. So
+a step of a cleanup that takes longer than a minute needs a worker that renews.
+
+**An activity that hasn't started yet** waits until the workflow has answered the
+cancellation with its next task, because the cancellation may end it. That takes
+about two seconds, or until a worker is free for that task. One in a shielded
+scope, or with the `abandon` policy, starts at any time.
+
+**A shield alone isn't a shielded scope, except in Go.** The shields of the other
+SDKs are known only to the worker: `cancellationShield()` in PHP and TypeScript,
+`cancellation_shield()` in Python and Rust. An activity in one of them that has no
+shielded scope waits like any other. If it has to start at once, open a shielded
+scope for it:
+
+| SDK | A shielded scope |
+|---|---|
+| Go | `workflow.CancellationScopeOptions{Shielded: true}` |
+| PHP | `$context->cancellationScope($body, shieldParent: true)` |
+| Python | `yield from ctx.cancellation_scope(body, shield_parent=True)` |
+| Rust | `ctx.cancellation_scope(true, body).await` |
+| TypeScript | `ctx.cancellationScope(body, { shieldParent: true })` |
 
 - **A running activity learns of the cancellation through its heartbeat.** The
   SDK tells it there in the way that's usual in its language, with an error or
@@ -90,9 +119,22 @@ activity to another worker.
   activity has ended, or when its worker confirms that the code has stopped.
   Every worker confirms it as soon as the code has ended. The wait lasts at most
   until the end of the cleanup time.
-- **`abandon`:** the activity runs on and hears nothing. It needs a
-  schedule-to-close timeout, and a local activity can't use it. If the run is
-  terminated, its activities are cancelled as well.
+- **`abandon`:** the activity is independent of the cancellation and hears
+  nothing. It needs a schedule-to-close timeout, and a local activity can't use
+  it.
+
+An activity with `abandon` has a life of its own up to its schedule-to-close
+timeout. Whether it runs doesn't depend on a worker being free at the moment of
+the cancellation:
+
+| When the run closes, the activity | Closed by its cancellation | Terminated, failed, completed or closed in another way |
+| --- | --- | --- |
+| has started | It finishes, retries included. Its outcome is recorded in the closed run | It's cancelled |
+| waits in its queue | A worker gets it, and it starts | It's cancelled |
+| is reserved, but its worker hasn't confirmed it | That worker may start it, or give it back for another one | It's cancelled |
+
+Nothing continues the closed run. An activity without `abandon` never starts in
+a run that its cancellation has closed.
 
 Stopping an activity by force is a separate setting of the worker, because it
 changes how every activity runs. In PHP and Python, each activity then has its
