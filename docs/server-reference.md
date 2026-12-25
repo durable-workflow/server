@@ -1623,7 +1623,8 @@ protocol 1.20 to inspect already recorded evidence.
 The `durable-workflow.cancellation-cascade/v1` view joins the original root
 request, its immutable cleanup deadline, each visible run's local request and
 lifecycle, child propagation, activity fencing and matching stop receipts,
-cleanup lease recovery, and the recorded terminal cleanup outcome. Selecting a
+cleanup lease recovery, and the recorded terminal cleanup outcome. The outcome
+is `too_late` if the workflow ended before it was given the request. Selecting a
 historical run keeps that run selected. Every related run is checked against
 the namespace before its identity or history is returned. Activity fencing
 alone does not prove that its callback stopped. Recovery records identify the

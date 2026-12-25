@@ -565,6 +565,12 @@ where
             inspection.incomplete("cleanup_outcome_unavailable", &run.id);
             cleanup = None;
         }
+        // The workflow ended before it was given the request (Server #2233).
+        if let (Some(terminal), Some(found)) = (terminal, &context)
+            && group_origin.is_none() && terminal.payload[super::claims::TOO_LATE]["request_id"] == found.request_id.as_str()
+        {
+            cleanup = Some(json!({"request_id": found.request_id, "outcome": "too_late", "finished_at": run.closed_at.map(timestamp)}));
+        }
         if let Some(terminal) = terminal {
             let expected = match terminal.event_type.as_str() {
                 "WorkflowCancelled" => "cancelled",

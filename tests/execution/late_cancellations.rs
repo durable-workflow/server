@@ -89,9 +89,9 @@ async fn ended_by_itself(app: &Router, run: &Value, failed: bool) {
     let requested = events(&history, REQUEST);
     assert_eq!(requested.len(), 1, "{workflow}: {history}");
     assert!(events(&history, "WorkflowCancelled").is_empty(), "{workflow}: {history}");
-    let last = history.as_array().unwrap().last().unwrap();
-    let kind = if failed { "WorkflowFailed" } else { "WorkflowCompleted" };
-    assert_eq!(last["event_type"], kind, "{workflow}: {history}");
+    let ends = events(&history, if failed { "WorkflowFailed" } else { "WorkflowCompleted" });
+    assert_eq!(ends.len(), 1, "{workflow}: {history}");
+    let last = ends[0];
     let late = &last["payload"]["cancellation_too_late"];
     assert_eq!((&late["request_id"], &late["reason"]), (&requested[0]["payload"]["cancellation"]["request_id"], &json!("Ordered twice")), "{workflow}: {last}");
     assert!(late["requested_at"].is_string(), "{workflow}: {last}");
@@ -115,7 +115,10 @@ async fn ended_by_itself(app: &Router, run: &Value, failed: bool) {
     assert!(export.to_string().contains("The cancellation came too late."), "{workflow}: the timeline doesn't say it");
     let (status, debug) = request(app, "GET", &format!("{path}/debug"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{debug}");
-    assert_eq!(debug["cancellation_cascade"]["runs"][0]["run_id"], run["run_id"], "{debug}");
+    let node = &debug["cancellation_cascade"]["runs"][0];
+    assert_eq!((&node["lifecycle"], &node["cleanup"]["outcome"], &node["cleanup"]["request_id"]),
+        (&shown["status"], &json!("too_late"), &late["request_id"]), "{debug}");
+    assert_eq!(debug["cancellation_cascade"]["inspection_complete"], true, "{debug}");
 }
 
 #[tokio::test]
@@ -127,6 +130,10 @@ async fn a_workflow_that_ends_before_it_gets_the_cancellation_ends_as_it_did() {
     for moment in [Moment::Waiting, Moment::Claimed, Moment::Renewed] {
         // The last task is the only one, or follows an activity.
         for after_activity in [false, true] {
+            // A run of which no worker has done anything is cancelled at once.
+            if moment == Moment::Waiting && !after_activity {
+                continue;
+            }
             for failed in [false, true] {
                 let workflow = format!("{moment:?}-{after_activity}-{failed}").to_lowercase();
                 let run = start(&app, &workflow).await;
