@@ -130,6 +130,62 @@ async fn an_activity_that_the_cancellation_leaves_open_starts_although_it_was_re
     database.remove().await;
 }
 
+// An activity with `abandon` has a life of its own after its run's
+// cancellation, up to its own deadline. It starts in the closed run, whether it
+// waited in its queue or a worker had reserved it. Any other end of the run
+// takes it back.
+#[tokio::test]
+async fn an_abandoned_activity_starts_in_a_closed_run_only_after_its_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = strict(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let first = registers(&app, "first", false).await;
+    let second = registers(&app, "second", false).await;
+    for (case, starts) in [("waiting", true), ("reserved", true), ("given-back", true), ("reserved-terminated", false), ("waiting-terminated", false)] {
+        let run = start(&app, case).await["run_id"].clone();
+        completes(&app, &claim(&app, &run).await, json!([abandoned()])).await;
+        let reserved = if case.starts_with("waiting") { Value::Null } else { takes(&app, "first", &first).await };
+        if starts {
+            let request_id = cancel(&app, &database, case).await;
+            let task = claim(&app, &run).await;
+            delivers(&app, &task, &request_id, 2).await;
+            closes_cancelled(&app, &task).await;
+        } else {
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{case}/terminate"), json!({"reason":"stop"})).await;
+            assert!(status.is_success(), "{case}: {body}");
+        }
+        let (_, described) = request(&app, "GET", &format!("/api/workflows/{case}"), Value::Null).await;
+        assert_eq!(described["status"], if starts { "cancelled" } else { "terminated" }, "{case}: {described}");
+        let (task, token) = match case {
+            "reserved" => {
+                assert_eq!(does(&app, &reserved, &first, "admit", json!({})).await["outcome"], "admitted", "{case}");
+                (reserved, &first)
+            }
+            "given-back" => {
+                assert_eq!(does(&app, &reserved, &first, "release", json!({})).await["outcome"], "released", "{case}");
+                (takes(&app, "second", &second).await, &second)
+            }
+            "waiting" => (takes(&app, "second", &second).await, &second),
+            _ => {
+                if reserved.is_object() {
+                    let (status, body) = acts(&app, &reserved, &first, "admit", json!({})).await;
+                    assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                }
+                takes_nothing(&app, "second", &second, case).await;
+                assert_eq!(count(&app, case, &run, "ActivityStarted").await, 0, "{case}");
+                continue;
+            }
+        };
+        runs_to_its_end(&app, &task, token, false, case).await;
+        for event in ["ActivityStarted", "ActivityCompleted"] {
+            assert_eq!(count(&app, case, &run, event).await, 1, "{case}: {event}");
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 // The parent's cancellation reaches its child, whose step stands in a shield.
 #[tokio::test]
 async fn a_shield_in_a_child_that_its_parent_cancels_holds_for_a_reserved_activity() {

@@ -104,9 +104,22 @@ cancellation, because the cancellation may end it. One in a shield, or with the
   activity has ended, or when its worker confirms that the code has stopped.
   Every worker confirms it as soon as the code has ended. The wait lasts at most
   until the end of the cleanup time.
-- **`abandon`:** the activity runs on and hears nothing. It needs a
-  schedule-to-close timeout, and a local activity can't use it. If the run is
-  terminated, its activities are cancelled as well.
+- **`abandon`:** the activity is independent of the cancellation and hears
+  nothing. It needs a schedule-to-close timeout, and a local activity can't use
+  it.
+
+An activity with `abandon` has a life of its own up to its schedule-to-close
+timeout. Whether it runs doesn't depend on a worker being free at the moment of
+the cancellation:
+
+| When the run closes, the activity | Closed by its cancellation | Terminated, failed, completed or closed in another way |
+| --- | --- | --- |
+| has started | It finishes, retries included. Its outcome is recorded in the closed run | It's cancelled |
+| waits in its queue | A worker gets it, and it starts | It's cancelled |
+| is reserved, but its worker hasn't confirmed it | That worker may start it, or give it back for another one | It's cancelled |
+
+Nothing continues the closed run. An activity without `abandon` never starts in
+a run that its cancellation has closed.
 
 Stopping an activity by force is a separate setting of the worker, because it
 changes how every activity runs. In PHP and Python, each activity then has its
