@@ -90,11 +90,6 @@ async fn command_names_longer_than_their_columns_are_refused_before_any_write() 
         (json!({"type":"start_child_workflow","workflow_type":long(192)}), "workflow_type", 191),
         (json!({"type":"start_child_workflow","workflow_type":"child","queue":long(192)}), "queue", 191),
         (json!({"type":"open_signal_wait","signal_name":long(192)}), "signal_name", 191),
-        // A failure's class is stored as workflow_failures.exception_class.
-        (json!({"type":"fail_workflow","message":"m","exception_class":long(256)}), "exception_class", 255),
-        (json!({"type":"fail_workflow","message":"m","exception":{"class":long(256),"message":"m"}}), "exception.class", 255),
-        (json!({"type":"fail_update","update_id":"u","message":"m","exception_class":long(256)}), "exception_class", 255),
-        (json!({"type":"record_local_activity","activity_type":"a","outcome":"failed","exception_type":long(256)}), "exception_type", 255),
     ] {
         let (_, errors) = published_schemas::refusing("command name longer than its column",
             refused(&app, &task, completion(&task, json!([command])))).await;
@@ -109,10 +104,10 @@ async fn command_names_longer_than_their_columns_are_refused_before_any_write() 
             "arguments":envelope(Payload::Array(vec![]))}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // A multibyte class at the bound fits the column on every backend.
+    // An error's class isn't a name: it may be longer than its column.
     start(&app, "failure-class").await;
     let task = poll(&app, "worker", "workflow").await;
-    let class = "é".repeat(255);
+    let class = "é".repeat(256);
     let (status, body) = finish_task(&app, &task,
         json!([{"type":"fail_workflow","message":"bounded","exception":{"class":class,"message":"bounded"}}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
