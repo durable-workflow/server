@@ -263,24 +263,19 @@ where
 
     /// Server #1800: a scope delivery asks an open child to cancel under
     /// the scope's request, as the workflow that started it. A child that
-    /// already holds a request under another root is refused before
-    /// anything is written; one under the same root, or from a failed group
-    /// of the same parent, keeps its request.
+    /// already holds a request, whoever sent it, keeps it: it is being
+    /// cancelled, and the delivery goes on.
     pub(super) async fn request_scoped_child_cancellation(
         tx: &mut Transaction<'_, DB>,
         boundary: &ChildBoundary,
         parent: &Value,
         caller: &Value,
     ) -> Result<()> {
+        // For example an operator's, or one from a failed `cancel_remaining`
+        // group of this parent (Server #2077).
         let existing = Self::current_cancellation_context(tx, &boundary.child_run).await?;
-        // Server #2077: a failed `cancel_remaining` group of this parent has
-        // already asked the child to cancel. The child keeps that request.
-        let own_run = &caller["workflow"]["parent_run_id"];
-        if existing.as_ref().is_some_and(|existing| existing["source"] == "parallel_group" && existing["root_workflow_run_id"] == *own_run) {
-            return Ok(());
-        }
         if existing.is_some_and(|existing| existing["root_request_id"] != parent["root_request_id"]) {
-            return Err(refuse(StatusCode::CONFLICT, "cancellation_scope_child_request_refused"));
+            return Ok(());
         }
         let result = Self::request_child_cancellation_from_parent(tx, boundary, parent, Some(caller), Arc::new(Semaphore::new(1))).await?;
         if result.outcome != "accepted" {
@@ -596,9 +591,23 @@ where
     /// seen, and that a continued run can take over (Server #2088). A run's
     /// timeout cleanup stays with the run that timed out.
     pub(super) async fn request_movable(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<bool> {
-        Ok(Self::cancellation_request(run)?.is_some()
-            && DB::optional_number(run, "cancellation_delivery_sequence")?.is_none()
+        let Some(request_id) = DB::optional_string(run, "cancellation_request_command_id")? else { return Ok(false) };
+        Ok(DB::optional_number(run, "cancellation_delivery_sequence")?.is_none()
+            && Self::delivered_in_scope(tx, &DB::string(run, "id")?, &request_id).await?.is_none()
             && Self::active_timeout_cleanup(tx, run).await?.is_none())
+    }
+
+    /// The run's cancellation, if it comes too late for a workflow that ends
+    /// now (Server #2233): the workflow was never given it, so its own end
+    /// counts, and the closing event keeps this. A run whose time is over
+    /// times out all the same.
+    pub(super) async fn cancellation_too_late(tx: &mut Transaction<'_, DB>, run: &DB::Row) -> Result<Option<Value>> {
+        if !Self::request_movable(tx, run).await? || Self::cooperative_timeout_closing(tx, run, super::store::now()).await?.is_some() {
+            return Ok(None);
+        }
+        let context = Self::current_cancellation_context(tx, &DB::string(run, "id")?).await?.unwrap_or(Value::Null);
+        let request = Self::cancellation_request(run)?.unwrap_or(Value::Null);
+        Ok(Some(json!({"request_id": request["request_id"], "requested_at": request["requested_at"], "reason": context["reason"]})))
     }
 
     /// Gives a run's request to the run it continued as. The continued run's

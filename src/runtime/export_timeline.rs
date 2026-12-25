@@ -373,6 +373,9 @@ fn map_event(event: &Value, context: &Context<'_>) -> Value {
     if kind == "WorkflowCancelled" && payload["cancellation_cleanup"].is_object() {
         put("cancellation_cleanup", payload["cancellation_cleanup"].clone());
     }
+    if payload[super::claims::TOO_LATE].is_object() {
+        put(super::claims::TOO_LATE, payload[super::claims::TOO_LATE].clone());
+    }
     put("failure", failure);
     Value::Object(entry)
 }
@@ -508,6 +511,10 @@ fn summary(
         first(&[&child["type"], &child["class"], &child["run_id"]]).as_str().unwrap_or("child workflow"),
     );
     let text = |name: &str| string(&payload[name]).unwrap_or("unknown").to_owned();
+    // The workflow had ended before its cancellation reached it (#2233).
+    let too_late = |ended: String| {
+        if payload[super::claims::TOO_LATE].is_object() { format!("{ended} The cancellation came too late.") } else { ended }
+    };
     let timeout = payload["timeout_seconds"].as_i64();
     let condition_label = string(&payload["condition_key"]).map(|key| format!(" {key}")).unwrap_or_default();
     let member = || {
@@ -695,7 +702,7 @@ fn summary(
             string(&payload["error"]).unwrap_or("unknown error")
         ),
         "MessageCursorAdvanced" => format!("Message cursor advanced to {}.", payload["new_position"].as_i64().unwrap_or(0)),
-        "WorkflowCompleted" => "Workflow completed.".to_owned(),
+        "WorkflowCompleted" => too_late("Workflow completed.".to_owned()),
         "WorkflowTimedOut" => {
             let timed_out = match payload["timeout_kind"].as_str() {
                 Some("execution_timeout") => "Workflow execution deadline expired.".to_owned(),
@@ -712,7 +719,7 @@ fn summary(
             "Work deadline passed; timeout cleanup runs until {}.",
             string(&payload["cleanup_deadline_at"]).unwrap_or("the hard deadline")
         ),
-        "WorkflowFailed" => message.map_or_else(|| "Workflow failed.".to_owned(), |message| format!("Workflow failed: {message}.")),
+        "WorkflowFailed" => too_late(message.map_or_else(|| "Workflow failed.".to_owned(), |message| format!("Workflow failed: {message}."))),
         "ScheduleCreated" => format!("Schedule {} created.", text("schedule_id")),
         "SchedulePaused" => format!("Schedule {} paused.", text("schedule_id")),
         "ScheduleResumed" => format!("Schedule {} resumed.", text("schedule_id")),

@@ -426,8 +426,10 @@ async fn workflow_failure_applies_authored_commands_before_terminal_and_closes_p
     database.remove().await;
 }
 
+/// Server #2233: a workflow that fails before it was given the cancellation
+/// has failed, and its history says that the cancellation came too late.
 #[tokio::test]
-async fn workflow_failure_yields_to_original_cooperative_cancellation() {
+async fn a_workflow_failure_before_the_cancellation_arrives_stands() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -462,31 +464,20 @@ async fn workflow_failure_yields_to_original_cooperative_cancellation() {
     )
     .await;
     assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
-    assert_eq!(accepted.1["run_status"], "cancelled");
+    assert_eq!(accepted.1["run_status"], "failed");
     let events = history(&app, &run).await;
-    assert!(
-        !events
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["event_type"] == "WorkflowFailed")
-    );
-    let terminal = &events.as_array().unwrap().last().unwrap()["payload"];
-    assert_eq!(
-        terminal["cancellation_cleanup"]["request_id"],
-        requested.1["cancellation_request"]["request_id"]
-    );
-    assert_eq!(
-        terminal["cancellation_cleanup"]["cleanup_deadline_at"],
-        requested.1["cancellation_request"]["cleanup_deadline_at"]
-    );
+    let last = events.as_array().unwrap().last().unwrap();
+    assert_eq!(last["event_type"], "WorkflowFailed", "{events}");
+    let late = &last["payload"]["cancellation_too_late"];
+    assert_eq!(late["request_id"], requested.1["cancellation_request"]["request_id"], "{last}");
+    assert_eq!(late["reason"], "original root", "{last}");
     assert_eq!(
         task_retry::rows(
             &database,
             "SELECT COUNT(*) FROM workflow_failures WHERE propagation_kind='terminal'"
         )
         .await,
-        0
+        1
     );
     runtime.close().await;
     database.remove().await;
