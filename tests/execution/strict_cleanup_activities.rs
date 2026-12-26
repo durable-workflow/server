@@ -1,6 +1,6 @@
 //! A strict Avro JSON worker gets the activities of a cancelled run's cleanup
 //! as it gets any other: reserved, in Avro JSON, and started when it confirms.
-//! Workers that read binary Avro keep their claim, which starts at once.
+//! Workers that read binary Avro, as those of the five SDKs, confirm it too.
 use super::steps_before_cancellation::{call, cancel, clean, closes_cancelled, completes, delivers, finish_clean, opens, payloads, worker};
 use super::*;
 use durable_workflow_server::runtime::StructuralLimits;
@@ -38,10 +38,14 @@ pub(super) async fn polls(app: &Router, id: &str, token: &Value, poll: &str) -> 
 
 /// The next reservation of a strict worker, once there is one.
 pub(super) async fn reserves(app: &Router, id: &str, token: &Value) -> Value {
+    reserves_in(app, id, token, "avro-json").await
+}
+
+async fn reserves_in(app: &Router, id: &str, token: &Value, codec: &str) -> Value {
     for turn in 0..200 {
         let task = polls(app, id, token, &format!("{id}-{turn}-{}", ulid::Ulid::new())).await;
         if task.is_object() {
-            assert_eq!((&task["admission_required"], &task["arguments"]["codec"]), (&json!(true), &json!("avro-json")), "{task}");
+            assert_eq!((&task["admission_required"], &task["arguments"]["codec"]), (&json!(true), &json!(codec)), "{task}");
             return task;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -198,9 +202,9 @@ async fn a_cleanup_reserved_and_never_confirmed_goes_to_the_next_worker_uncounte
     database.remove().await;
 }
 
-// The five SDKs read binary Avro. In a cleanup their claim starts the activity.
+// The five SDKs read binary Avro. One that stops gives the activity back, and its only attempt is left.
 #[tokio::test]
-async fn other_workers_keep_their_claim_in_a_cleanup() {
+async fn other_workers_confirm_in_a_cleanup_too() {
     let database = TestDatabase::new().await;
     let runtime = strict(database.open().await.unwrap());
     let app = router(runtime.clone());
@@ -209,6 +213,7 @@ async fn other_workers_keep_their_claim_in_a_cleanup() {
     let sdk = registers(&app, "sdk", false).await;
     let (run, task) = cleaning(&app, &database, "mixed").await;
     let mut large = clean();
+    large["retry_policy"] = json!({"max_attempts":1});
     large["arguments"] = envelope(Payload::Array(vec![Payload::Bytes(vec![0xff; 2500])]));
     completes(&app, &task, json!([large])).await;
 
@@ -221,13 +226,17 @@ async fn other_workers_keep_their_claim_in_a_cleanup() {
     assert_eq!(queue["avro_json_strict"]["reasons"], json!({"arguments_over_budget":1}), "{queue}");
     assert_eq!(count(&app, "mixed", &run, "ActivityStarted").await, 0);
 
-    let claimed = polls(&app, "sdk", &sdk, "claim").await;
-    assert_eq!((claimed.get("admission_required"), &claimed["attempt_number"], &claimed["arguments"]["codec"]), (None, &json!(1), &json!("avro")), "{claimed}");
-    assert!((45..=60).contains(&seconds_left(&claimed)), "{claimed}");
+    let stopping = reserves_in(&app, "sdk", &sdk, "avro").await;
+    assert_eq!(does(&app, &stopping, &sdk, "release", json!({})).await["outcome"], "released");
+    let claimed = reserves_in(&app, "sdk", &sdk, "avro").await;
+    assert_eq!(claimed["attempt_number"], 1, "a reservation is not an attempt: {claimed}");
+    assert_eq!(count(&app, "mixed", &run, "ActivityStarted").await, 0);
+    let admitted = does(&app, &claimed, &sdk, "admit", json!({})).await;
+    assert!((45..=60).contains(&seconds_left(&admitted)), "{admitted}");
     let (_, payload) = text_rows(&database, "SELECT id,CAST(payload AS TEXT) FROM workflow_tasks WHERE status='leased'",
         "SELECT id,payload::text FROM workflow_tasks WHERE status='leased'",
         "SELECT CAST(id AS CHAR),CAST(payload AS CHAR) FROM workflow_tasks WHERE status='leased'").await.remove(0);
-    assert!(!payload.contains("_native_activity_delivery"), "{payload}");
+    assert!(payload.contains("_native_activity_delivery"), "{payload}");
     assert_eq!(count(&app, "mixed", &run, "ActivityStarted").await, 1);
     does(&app, &claimed, &sdk, "complete", json!({"result":envelope(Payload::Null)})).await;
     completes(&app, &cooperative_poll(&app, "workflow").await, json!([clean()])).await;

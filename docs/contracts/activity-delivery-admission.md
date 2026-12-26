@@ -9,8 +9,8 @@ ordinary remote activity for that worker. It includes the usual task and queue
 fields, a fresh `activity_attempt_id`, its proposed `attempt_number`, and the
 provisional `lease_expires_at`.
 
-In a cancelled run, only a [strict Avro JSON worker](avro-json-strict-mode.md)
-gets reservations. For any other worker, the claim starts the activity at once.
+The cleanup of a cancelled run gets reservations like any other work. A worker
+that is stopping gives such an activity back, and it keeps all its attempts.
 
 A worker may have reserved an activity when the run is cancelled:
 
