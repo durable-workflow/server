@@ -496,6 +496,15 @@ store_methods! {
                 Err(error) => return Err(error),
             }
         }
+        if let Some(error) = tx.meter.as_ref().and_then(|meter| meter.tripped()) {
+            tx.rollback().await?;
+            return match error {
+                RuntimeError::Protocol { .. } => refusal("history_transaction_limit_exceeded"),
+                error => Err(error),
+            };
+        }
+        // Before the receipt: the history that it points to ends with them.
+        Self::write_local_activities(&mut tx).await?;
         // Command application can change the task payload (a consumed
         // signal): keep that, and add the receipt.
         let current = Self::query("SELECT payload FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?;
@@ -535,13 +544,6 @@ store_methods! {
             .bind(&task_id)
             .execute(&mut *tx)
             .await?;
-        if let Some(error) = tx.meter.as_ref().and_then(|meter| meter.tripped()) {
-            tx.rollback().await?;
-            return match error {
-                RuntimeError::Protocol { .. } => refusal("history_transaction_limit_exceeded"),
-                error => Err(error),
-            };
-        }
         // Core projects the run at completion, not at a checkpoint: the run's
         // status and summary stay as the claim found them.
         tx.commit().await?;
