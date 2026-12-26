@@ -165,6 +165,21 @@ needs worker protocol 1.20 and a claim from a worker that registered
   a cancelled run without a proof, before the delivery and after it, until the
   cleanup time is over or the workflow cancels the scope itself (Server #2195).
 
+### Which steps a shield keeps
+
+**The Server knows a shield only as a scope.** A step keeps running when a scope around
+it is cancelled if it belongs to a scope with `shield_parent: true` inside that scope.
+There is no other mark, neither on a command nor in history. All other open steps of the
+cancelled scope stop with the delivery, also one that the workflow started while a
+function like `cancellation_shield()` ran.
+
+Such a function only says when the cancellation arrives:
+
+- While the workflow waits in it, the worker doesn't deliver, even if other steps of the
+  scope are open. The delivery comes with the first wait after it.
+- A step that history records in the scope stays a member of it in every replay, wherever
+  the workflow awaits it.
+
 ## The `request_scope_cancellation` command
 
 ```json
