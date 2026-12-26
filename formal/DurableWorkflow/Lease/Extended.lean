@@ -240,7 +240,7 @@ def step (s : State) : Op → State × Outcome
       else match t.status with
       | .ready =>
         let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl, worker.token⟩
-        let useOffer := provisional && t.kind == .activity && !s.stage.isClosed
+        let useOffer := provisional && t.kind == .activity
         let st := if useOffer then TaskStatus.offered l else .leased l
         ({ s with tasks := update s.tasks k { t with attempt := t.attempt + 1, status := st } },
          .delivered (t.attempt + 1) useOffer)

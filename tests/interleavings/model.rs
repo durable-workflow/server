@@ -97,6 +97,10 @@ pub(crate) enum Action {
     PollActivity,
     /// The worker confirms an activity that a poll reserved for it.
     AdmitActivity,
+    /// The worker stops, and gives back what it hasn't confirmed.
+    ReleaseActivity,
+    /// The worker is lost before it confirms; the clock passes the reservation.
+    LoseReservation,
     Heartbeat,
     CompleteActivity,
     FailActivity,
@@ -264,6 +268,8 @@ pub(crate) struct ActivityRules {
     pub(crate) cancellable: bool,
     /// At the end of a path, the worker never confirms the stop.
     pub(crate) silent: bool,
+    /// How often its worker may go away before it confirms a reservation.
+    pub(crate) unconfirmed: u8,
 }
 
 pub(crate) struct Scenario {
@@ -303,6 +309,8 @@ impl Scenario {
             Action::ExpireLease => "expire-lease".into(),
             Action::PollActivity => "poll-activity".into(),
             Action::AdmitActivity => "admit-activity".into(),
+            Action::ReleaseActivity => "release-activity".into(),
+            Action::LoseReservation => "lose-reservation".into(),
             Action::Heartbeat => "heartbeat".into(),
             Action::CompleteActivity => "complete-activity".into(),
             Action::FailActivity => "fail-activity".into(),
@@ -329,6 +337,8 @@ impl Scenario {
             Action::ExpireLease,
             Action::PollActivity,
             Action::AdmitActivity,
+            Action::ReleaseActivity,
+            Action::LoseReservation,
             Action::Heartbeat,
             Action::CompleteActivity,
             Action::FailActivity,
@@ -435,6 +445,8 @@ pub(crate) struct World {
     timeouts_used: u8,
     expiries_used: u8,
     restarts_used: u8,
+    unconfirmed_used: u8,
+    reservations_lost: u8,
     blocks_used: u8,
     /// A turn of the workflow has seen the run's cancellation. From then on
     /// the Server holds the run's updates and closes them with the run
@@ -486,6 +498,8 @@ impl World {
             timeouts_used: 0,
             expiries_used: 0,
             restarts_used: 0,
+            unconfirmed_used: 0,
+            reservations_lost: 0,
             blocks_used: 0,
             updates_held: false,
             history: Vec::new(),
@@ -562,7 +576,13 @@ impl World {
             match &self.activity {
                 None if self.activity_ready() => actions.push(Action::PollActivity),
                 None => {}
-                Some(held) if held.reserved => actions.push(Action::AdmitActivity),
+                Some(held) if held.reserved => {
+                    actions.push(Action::AdmitActivity);
+                    let rules = (self.scenario.activity)(held.task["activity_type"].as_str().unwrap_or_default());
+                    if self.unconfirmed_used < rules.unconfirmed && !self.closed() {
+                        actions.extend([Action::ReleaseActivity, Action::LoseReservation]);
+                    }
+                }
                 Some(held) => {
                     let rules = (self.scenario.activity)(held.task["activity_type"].as_str().unwrap_or_default());
                     actions.push(Action::CompleteActivity);
@@ -698,7 +718,7 @@ impl World {
         state.push(format!("activity {:?}", self.activity.as_ref().map(|held| {
             (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token, held.reserved)
         })));
-        state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, self.restarts_used, self.turned,
+        state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, (self.restarts_used, self.unconfirmed_used, self.reservations_lost), self.turned,
             self.blocks_used, self.paused().is_some(), self.updates_held)));
         state.push(format!("run {}", self.status));
         for event in &self.history {
@@ -1001,6 +1021,8 @@ impl World {
             Action::ExpireLease => self.expire_lease().await,
             Action::PollActivity => self.poll_activity().await.map(|leased| self.idle = !leased),
             Action::AdmitActivity => self.admit_activity().await,
+            Action::ReleaseActivity => self.leave_reservation(true).await,
+            Action::LoseReservation => self.leave_reservation(false).await,
             Action::Heartbeat => self.heartbeat().await,
             Action::CompleteActivity => self.complete_activity().await,
             Action::FailActivity => self.fail_activity().await,
@@ -1910,6 +1932,9 @@ impl World {
             ));
         }
         let reserved = task["admission_required"] == true;
+        if self.scenario.admits && !reserved {
+            return Err(fail("starts-when-confirmed", format!("the poll started {} at once: {}", task["activity_type"], short(&task, 300))));
+        }
         self.activity = Some(HeldActivity { task, reserved, cancel_requested: false, request_id: None, token: self.token.clone() });
         Ok(true)
     }
@@ -1941,6 +1966,29 @@ impl World {
             }
         }
         (status, answer, path)
+    }
+
+    /// The worker goes away without confirming its reservation. The activity is
+    /// free again, and the worker can't start it any more.
+    async fn leave_reservation(&mut self, says_so: bool) -> Check {
+        let Some(held) = self.activity.as_ref().filter(|held| held.reserved) else { return self.nothing_to_do() };
+        self.unconfirmed_used += 1;
+        if says_so {
+            let (status, answer, _) = self.activity_call("release", json!({})).await;
+            if status != StatusCode::OK {
+                return Err(fail("unconfirmed-is-free", format!("release -> {status}: {}", short(&answer, 300))));
+            }
+        } else {
+            self.reservations_lost += 1;
+            let left = at(&held.task["lease_expires_at"]).map_or(120, |at| (at - self.server.now()).num_seconds() + 1);
+            self.move_clock(left.max(1)).await;
+        }
+        let (status, answer, _) = self.activity_call("admit", json!({})).await;
+        if status != StatusCode::CONFLICT {
+            return Err(fail("unconfirmed-is-free", format!("a worker started what it no longer had: {status} {}", short(&answer, 300))));
+        }
+        self.activity = None;
+        Ok(())
     }
 
     /// Confirms the reserved activity. A shield keeps the cancellation from it,

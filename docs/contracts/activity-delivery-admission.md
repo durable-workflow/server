@@ -9,8 +9,17 @@ ordinary remote activity for that worker. It includes the usual task and queue
 fields, a fresh `activity_attempt_id`, its proposed `attempt_number`, and the
 provisional `lease_expires_at`.
 
-In a cancelled run, only a [strict Avro JSON worker](avro-json-strict-mode.md)
-gets reservations. For any other worker, the claim starts the activity at once.
+The same goes for a cancelled run and its cleanup. There, a reservation lasts 10
+seconds, or a third of the cleanup time that is left if that is shorter. If its
+worker is gone, another one still has time to do the work: a cleanup of 30 seconds
+allows for two lost workers in a row. The lease in the answer to `admit` is that of
+an [activity of the cleanup](worker-cancellation.md#activities).
+
+**Count a reservation from the moment when the poll's answer arrives:**
+`lease_expires_at` minus `server_time` is the time that is left. Don't subtract how
+long the poll was open, and don't compare `lease_expires_at` with the worker's own
+clock. If in doubt, confirm: a confirmation that comes too late is refused with a
+`409`, and nothing has started.
 
 A worker may have reserved an activity when the run is cancelled:
 

@@ -164,9 +164,15 @@ async fn an_abandoned_activity_starts_in_a_closed_run_only_after_its_cancellatio
             }
             "given-back" => {
                 assert_eq!(does(&app, &reserved, &first, "release", json!({})).await["outcome"], "released", "{case}");
-                (takes(&app, "second", &second).await, &second)
+                let task = takes(&app, "second", &second).await;
+                does(&app, &task, &second, "admit", json!({})).await;
+                (task, &second)
             }
-            "waiting" => (takes(&app, "second", &second).await, &second),
+            "waiting" => {
+                let task = takes(&app, "second", &second).await;
+                does(&app, &task, &second, "admit", json!({})).await;
+                (task, &second)
+            }
             _ => {
                 if reserved.is_object() {
                     let (status, body) = acts(&app, &reserved, &first, "admit", json!({})).await;
@@ -279,6 +285,7 @@ async fn an_activity_that_the_cancellation_may_end_waits_for_the_workflow() {
             let taken = takes(&app, "second", &second).await;
             assert_eq!(taken["attempt_number"], 1, "{name}: {taken}");
             assert!(reserved.is_null() || taken["task_id"] == reserved["task_id"], "{name}: {taken}");
+            does(&app, &taken, &second, "admit", json!({})).await;
             does(&app, &taken, &second, "complete", json!({"result":envelope(Payload::Null)})).await;
             if ending == "beside" {
                 closes_cancelled(&app, &task).await;
@@ -362,7 +369,8 @@ async fn a_cancellation_shortens_only_the_leases_that_begin_after_it() {
     step["retry_policy"] = json!({"max_attempts":2,"backoff_seconds":[0]});
     completes(&app, &task, json!([step])).await;
     let taken = takes(&app, "first", &first).await;
-    assert!((45..=60).contains(&seconds_left(&taken)), "{taken}");
+    let admitted = does(&app, &taken, &first, "admit", json!({})).await;
+    assert!((45..=60).contains(&seconds_left(&admitted)), "{admitted}");
     for route in ["heartbeat", "renew-lease", "heartbeat"] {
         let answer = does(&app, &taken, &first, route, json!({})).await;
         assert!((45..=60).contains(&seconds_left(&answer)), "{route}: {answer}");
@@ -370,6 +378,7 @@ async fn a_cancellation_shortens_only_the_leases_that_begin_after_it() {
     lose(&database, &taken).await;
     let again = takes(&app, "second", &second).await;
     assert_eq!(again["attempt_number"], 2, "{again}");
+    does(&app, &again, &second, "admit", json!({})).await;
     does(&app, &again, &second, "complete", json!({"result":envelope(Payload::Null)})).await;
     closes_cancelled(&app, &claim(&app, &run).await).await;
     let history = run_history(&app, &json!("running"), &run).await;

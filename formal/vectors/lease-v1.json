@@ -286,10 +286,12 @@
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"}
     ]},
-    {"id": "activity-abandoned-poll-after-cooperative-cancel-skips-provisional", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
+    {"id": "activity-abandoned-poll-after-cooperative-cancel-is-provisional", "kind": "activity", "abandon": true, "single_attempt": false, "steps": [
       {"op": "register", "worker": "a", "expect": "registered"},
       {"op": "cancel_run_cooperatively", "expect": "accepted"},
-      {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": false},
+      {"op": "poll", "worker": "a", "admission": true, "expect": "delivered", "attempt": 1, "provisional": true},
+      {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_leased"},
+      {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "heartbeat", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "complete", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"}
     ]},
@@ -364,7 +366,8 @@
       {"op": "cancel_run_cooperatively", "expect": "accepted"},
       {"op": "release", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "accepted"},
       {"op": "admit", "owner": "a", "registration": ["a", 1], "attempt": 1, "expect": "refused", "model_reason": "not_provisional"},
-      {"op": "poll", "worker": "b", "admission": false, "expect": "delivered", "attempt": 2, "provisional": false},
+      {"op": "poll", "worker": "b", "admission": true, "expect": "delivered", "attempt": 2, "provisional": true},
+      {"op": "admit", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"},
       {"op": "complete", "owner": "b", "registration": ["b", 1], "attempt": 2, "expect": "accepted"}
     ]},
     {"id": "activity-provisional-refused-after-cooperative-cancel", "kind": "activity", "abandon": false, "single_attempt": false, "steps": [
