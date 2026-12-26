@@ -33,7 +33,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
             events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
             script: activity_signal,
-            activity: |_| ActivityRules { failures: 1, timeout: true, restart: true, cancellable: false, silent: false },
+            activity: |_| ActivityRules { failures: 1, timeout: true, restart: true, cancellable: false, silent: false, unconfirmed: 0 },
             admits: false,
             lease_expiry: true,
             replay_blocks: 0,
@@ -53,7 +53,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             )],
             events: vec![Event::Start, Event::Update { name: "bump", value: 2 }],
             script: update,
-            activity: |_| ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false, silent: false },
+            activity: |_| ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false, silent: false, unconfirmed: 0 },
             admits: false,
             lease_expiry: true,
             replay_blocks: 0,
@@ -90,7 +90,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
             script: scope_cancel,
             activity: |kind| match kind {
-                "long" => ActivityRules { failures: 0, timeout: true, restart: false, cancellable: true, silent: false },
+                "long" => ActivityRules { failures: 0, timeout: true, restart: false, cancellable: true, silent: false, unconfirmed: 0 },
                 _ => ActivityRules::default(),
             },
             admits: false,
@@ -108,7 +108,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
             events: vec![Event::Start, Event::Terminate],
             script: closing,
-            activity: |_| ActivityRules { failures: 0, timeout: true, restart: true, cancellable: false, silent: false },
+            activity: |_| ActivityRules { failures: 0, timeout: true, restart: true, cancellable: false, silent: false, unconfirmed: 0 },
             admits: false,
             lease_expiry: true,
             replay_blocks: 0,
@@ -205,7 +205,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             events: vec![Event::Start, Event::CancelWithin(30), Event::CancelWithin(600)],
             script: waits_for_stop,
             activity: |kind| match kind {
-                "long" => ActivityRules { failures: 0, timeout: true, restart: true, cancellable: true, silent: true },
+                "long" => ActivityRules { failures: 0, timeout: true, restart: true, cancellable: true, silent: true, unconfirmed: 0 },
                 _ => ActivityRules::default(),
             },
             admits: false,
@@ -225,7 +225,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             events: vec![Event::Start, Event::Cancel],
             script: cancelled_in_scope,
             activity: |kind| match kind {
-                "long" => ActivityRules { failures: 0, timeout: false, restart: false, cancellable: true, silent: false },
+                "long" => ActivityRules { failures: 0, timeout: false, restart: false, cancellable: true, silent: false, unconfirmed: 0 },
                 _ => ActivityRules::default(),
             },
             admits: false,
@@ -373,7 +373,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             events: vec![Event::Start, Event::Cancel],
             script: scope_policy,
             activity: |kind| match kind {
-                "act" => ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false, silent: false },
+                "act" => ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false, silent: false, unconfirmed: 0 },
                 _ => ActivityRules::default(),
             },
             admits: false,
@@ -392,7 +392,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             events: vec![Event::Start, Event::Cancel],
             script: cancelled_settle,
             activity: |kind| match kind {
-                "act" => ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false, silent: false },
+                "act" => ActivityRules { failures: 1, timeout: false, restart: false, cancellable: false, silent: false, unconfirmed: 0 },
                 _ => ActivityRules::default(),
             },
             admits: false,
@@ -430,7 +430,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             )],
             events: vec![Event::Start, Event::Cancel, Event::Update { name: "bump", value: 2 }],
             script: cancelled_child,
-            activity: |kind| ActivityRules { failures: 0, timeout: false, restart: false, cancellable: kind == "long", silent: false },
+            activity: |kind| ActivityRules { failures: 0, timeout: false, restart: false, cancellable: kind == "long", silent: false, unconfirmed: 0 },
             admits: false,
             lease_expiry: true,
             replay_blocks: 0,
@@ -510,7 +510,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
             events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }],
             script: scope_behind_wait,
-            activity: |_| ActivityRules { failures: 0, timeout: true, restart: false, cancellable: false, silent: false },
+            activity: |_| ActivityRules { failures: 0, timeout: true, restart: false, cancellable: false, silent: false, unconfirmed: 0 },
             admits: false,
             lease_expiry: true,
             replay_blocks: 0,
@@ -537,7 +537,7 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
                 Event::Signal { name: "stop", value: "now" },
             ],
             script: mixed,
-            activity: |_| ActivityRules { failures: 1, timeout: true, restart: false, cancellable: false, silent: false },
+            activity: |_| ActivityRules { failures: 1, timeout: true, restart: false, cancellable: false, silent: false, unconfirmed: 0 },
             admits: false,
             lease_expiry: true,
             replay_blocks: 0,
@@ -1098,18 +1098,16 @@ fn reserved_steps(turn: &Turn) -> Step {
     Step::Complete(if scheduled("plain") { vec![] } else { vec![schedule("plain", json!({}))] })
 }
 
-/// A long timer, at which a cancellation is delivered, and one cleanup activity.
+/// A wait for a signal that never comes, at which a cancellation is delivered,
+/// and one cleanup activity.
 fn unconfirmed_steps(turn: &Turn) -> Step {
     if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
         return cleanup_then_complete(turn);
     }
-    if turn.has("TimerFired") {
-        return Step::Complete(vec![complete_workflow("all")]);
-    }
     if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str() {
-        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 1, "call_kind": "timer"}));
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 1, "call_kind": "signal"}));
     }
-    Step::Complete(if turn.has("TimerScheduled") { vec![] } else { vec![json!({"type": "start_timer", "delay_seconds": 3600})] })
+    Step::Complete(if turn.has("SignalWaitOpened") { vec![] } else { vec![json!({"type": "open_signal_wait", "signal_name": "never"})] })
 }
 
 /// An activity in a shield of the worker's own, so that the Server can't know

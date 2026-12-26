@@ -142,11 +142,10 @@ Proven (`Safety.lean`):
     never reopens across any sequence of requests; a closed or directly
     cancelled run never settles another attempt, and a cooperatively
     cancelled run never settles a task without abandon authority.
-  - `provisional_delivery_requires_open_unstarted`,
+  - `provisional_delivery_requires_unstarted`,
     `provisional_actions_need_an_allowing_run`: provisional activity delivery
-    requires an open run and an unstarted (`pending`) activity execution —
-    polling an abandoned activity after cooperative cancellation delivers an
-    admitted lease directly. `admit` and `release` are refused once the run no
+    requires an unstarted (`pending`) activity execution, also when an abandoned
+    activity is polled after cooperative cancellation. `admit` and `release` are refused once the run no
     longer allows the task; an abandoned activity that was delivered before the
     cooperative cancel can still start or go back to its queue.
 

@@ -446,6 +446,7 @@ pub(crate) struct World {
     expiries_used: u8,
     restarts_used: u8,
     unconfirmed_used: u8,
+    reservations_lost: u8,
     blocks_used: u8,
     /// A turn of the workflow has seen the run's cancellation. From then on
     /// the Server holds the run's updates and closes them with the run
@@ -498,6 +499,7 @@ impl World {
             expiries_used: 0,
             restarts_used: 0,
             unconfirmed_used: 0,
+            reservations_lost: 0,
             blocks_used: 0,
             updates_held: false,
             history: Vec::new(),
@@ -716,7 +718,7 @@ impl World {
         state.push(format!("activity {:?}", self.activity.as_ref().map(|held| {
             (held.task["activity_type"].to_string(), held.task["attempt_number"].to_string(), held.cancel_requested, held.token == self.token, held.reserved)
         })));
-        state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, (self.restarts_used, self.unconfirmed_used), self.turned,
+        state.push(format!("used {:?}", (self.failures_used, self.timeouts_used, self.expiries_used, (self.restarts_used, self.unconfirmed_used, self.reservations_lost), self.turned,
             self.blocks_used, self.paused().is_some(), self.updates_held)));
         state.push(format!("run {}", self.status));
         for event in &self.history {
@@ -1977,6 +1979,7 @@ impl World {
                 return Err(fail("unconfirmed-is-free", format!("release -> {status}: {}", short(&answer, 300))));
             }
         } else {
+            self.reservations_lost += 1;
             let left = at(&held.task["lease_expires_at"]).map_or(120, |at| (at - self.server.now()).num_seconds() + 1);
             self.move_clock(left.max(1)).await;
         }

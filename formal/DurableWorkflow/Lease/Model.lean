@@ -259,7 +259,7 @@ def step (s : State) : Op → State × Outcome
       else if worker.strictAvroJson && !t.avroJsonPayload then (s, .refused .payloadNotAvroJson)
       else
         let l : Lease := ⟨w, t.attempt + 1, s.clock + s.ttl, worker.token⟩
-        let provisional := admission && t.kind == .activity && s.run == .open && !t.started
+        let provisional := admission && t.kind == .activity && !t.started
         let status := if provisional then Status.provisional l else .leased l
         let started := if provisional then t.started else true
         ({ s with tasks := (update s.tasks k { t with attempt := t.attempt + 1, status := status, started := started }) },
