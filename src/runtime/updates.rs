@@ -5,7 +5,7 @@ use super::{
     Result, RuntimeError,
     backend::Backend,
     envelope, refuse,
-    store::{PreparedControlArguments, Store, id, now, validate_arguments},
+    store::{PreparedControlArguments, Store, id, now},
     text, wire,
 };
 use axum::http::StatusCode;
@@ -197,73 +197,6 @@ fn rejection_status(outcome: &str) -> StatusCode {
     }
 }
 
-/// `WorkflowStub::normalizePositionalCommandArguments` errors for an update
-/// whose contract native can check: required, null and type messages, then
-/// any extra arguments.
-fn update_argument_errors(contract: &Value, name: &str, values: &[crate::codec::Value]) -> Value {
-    use crate::codec::Value as Payload;
-    let parameters = contract["declared_update_contracts"]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name))
-        .and_then(|contract| contract["parameters"].as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut errors = serde_json::Map::new();
-    let mut push = |label: &str, message: String| {
-        if let Some(messages) = errors
-            .entry(label.to_owned())
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-        {
-            messages.push(json!(message));
-        }
-    };
-    let check = |parameter: &Value, value: &Payload| -> Option<String> {
-        let label = parameter["name"].as_str().unwrap_or("argument");
-        if matches!(value, Payload::Null) {
-            let allows_null = parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "");
-            return (!allows_null).then(|| format!("The {label} argument cannot be null."));
-        }
-        let kind = parameter["type"].as_str().map(str::trim).unwrap_or_default();
-        let valid = match kind {
-            "" | "mixed" => true,
-            "array" => matches!(value, Payload::Array(_) | Payload::Map(_)),
-            "int" => matches!(value, Payload::Long(_)),
-            "float" => matches!(value, Payload::Double(_) | Payload::Long(_)),
-            "bool" => matches!(value, Payload::Boolean(_)),
-            "string" => matches!(value, Payload::String(_)),
-            _ => true,
-        };
-        (!valid).then(|| format!("The {label} argument must be of type {kind}."))
-    };
-    let mut consumed = 0;
-    for parameter in &parameters {
-        let label = parameter["name"].as_str().unwrap_or("argument");
-        if parameter["variadic"] == true {
-            while let Some(value) = values.get(consumed) {
-                if let Some(message) = check(parameter, value) {
-                    push(label, message);
-                }
-                consumed += 1;
-            }
-            continue;
-        }
-        if let Some(value) = values.get(consumed) {
-            if let Some(message) = check(parameter, value) {
-                push(label, message);
-            }
-            consumed += 1;
-        } else if parameter["required"] == true {
-            push(label, format!("The {label} argument is required."));
-        }
-    }
-    if consumed < values.len() {
-        push("arguments", format!("Too many arguments were provided for update [{name}]."));
-    }
-    Value::Object(errors)
-}
 // An update reads only its own workflow's command (Server #765).
 const UPDATE_ROW: &str = "SELECT u.*,c.workflow_type,c.message_sequence,c.context AS command_context FROM workflow_updates u JOIN workflow_commands c ON c.id=u.workflow_command_id AND c.workflow_instance_id=u.workflow_instance_id WHERE u.id=$1";
 // A read names the update's workflow, in the caller's namespace.
@@ -730,6 +663,8 @@ where
             let declared = contract["declared_updates"]
                 .as_array()
                 .is_some_and(|names| names.iter().any(|value| value == name));
+            let violations = prepared.plain_values().and_then(|values| super::argument_contract::violations(
+                "update", super::argument_contract::handler(&contract, "declared_update_contracts", name), name, values));
             if let Some(approval) = approval
                 && (!active || !declared || !Self::approved_validation(tx, &approval.task_id, &run_id, &approval.input_hash).await?)
             {
@@ -770,19 +705,11 @@ where
                     }
                 };
                 if protected || has_validator {
-                    if let Some(values) = prepared.plain_values() {
-                        match validate_arguments(&contract, "declared_update_contracts", name, values,
-                            "unsupported_update_contract", "invalid_update_arguments")
-                        {
-                            Ok(()) => {}
-                            Err(super::RuntimeError::Refused { reason: "invalid_update_arguments", .. }) => {
-                                let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
-                                    "invalid_update_arguments", &format!("Workflow update [{name}] argument validation failed."),
-                                    false, Some(update_argument_errors(&contract, name, values)));
-                                return Ok(UpdateAdmitted::Answer(StatusCode::UNPROCESSABLE_ENTITY, validation_response(failure, wait_for, context, name)));
-                            }
-                            Err(error) => return Err(error),
-                        }
+                    if let Some(errors) = violations {
+                        let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
+                            "invalid_update_arguments", &format!("Workflow update [{name}] argument validation failed."),
+                            false, Some(errors));
+                        return Ok(UpdateAdmitted::Answer(StatusCode::UNPROCESSABLE_ENTITY, validation_response(failure, wait_for, context, name)));
                     }
                     if request_id.is_none() {
                         let failure = super::update_validation::admission_failure(workflow_id, &run_id, name,
@@ -806,28 +733,8 @@ where
                 Some(("run_not_active", Some("rejected_not_active"), json!({})))
             } else if !declared {
                 Some(("unknown_update", Some("rejected_unknown_update"), json!({})))
-            } else if let Some(values) = prepared.plain_values() {
-                match validate_arguments(
-                    &contract,
-                    "declared_update_contracts",
-                    name,
-                    values,
-                    "unsupported_update_contract",
-                    "invalid_update_arguments",
-                ) {
-                    Ok(()) => None,
-                    Err(super::RuntimeError::Refused {
-                        reason: "invalid_update_arguments",
-                        ..
-                    }) => Some((
-                        "invalid_update_arguments",
-                        Some("rejected_invalid_arguments"),
-                        update_argument_errors(&contract, name, values),
-                    )),
-                    Err(error) => return Err(error),
-                }
             } else {
-                None
+                violations.map(|errors| ("invalid_update_arguments", Some("rejected_invalid_arguments"), errors))
             };
             // `guardPendingUpdates`, then `guardPayloadSize` on the
             // serialized arguments: an admissible update over a structural

@@ -2103,9 +2103,7 @@ where
         // declared signal without a parameter contract takes its arguments
         // as given.
         let durable = super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
-        let parameters = contract["declared_signal_contracts"]
-            .as_array()
-            .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name));
+        let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
         if verified.is_some_and(|target| target.run_id != current_run || parameters != Some(&target.contract)) {
             return Err(super::signal_payloads::stale_validation());
         }
@@ -2122,24 +2120,16 @@ where
                 "unknown_signal",
                 Some("rejected_unknown_signal"),
             ))
-        } else if parameters.is_none() {
-            None
         } else if let PreparedSignal::Plain(prepared) = prepared {
-            match validate_signal_arguments(&contract, name, &prepared.values) {
-                Ok(()) => None,
-                Err(super::RuntimeError::Refused {
-                    reason: "invalid_signal_arguments",
-                    ..
-                }) => {
-                    validation_errors = signal_argument_errors(&contract, name, &prepared.values);
-                    Some((
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid_signal_arguments",
-                        Some("rejected_invalid_arguments"),
-                    ))
-                }
-                Err(error) => return Err(error),
-            }
+            // A run that started before its worker had registered checks them
+            // by the contract that it bound since (`update_contracts`).
+            let bound = Self::later_contract(&mut **tx, current_run, &contract).await?;
+            let parameters = parameters.or_else(|| bound.as_ref()
+                .and_then(|bound| super::argument_contract::handler(bound, "declared_signal_contracts", name)));
+            super::argument_contract::violations("signal", parameters, name, &prepared.values).map(|errors| {
+                validation_errors = errors;
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments", Some("rejected_invalid_arguments"))
+            })
         } else {
             None
         };
@@ -2623,6 +2613,11 @@ where
             }
         }
         Ok(None)
+    }
+
+    /// The contract that a run bound because its start captured none.
+    pub(super) async fn later_contract(connection: &mut DB::Connection, run_id: &str, started: &Value) -> Result<Option<Value>> {
+        if super::update_contracts::captured(started) { Ok(None) } else { Self::bound_contract(connection, run_id).await }
     }
 
     /// `UnprojectedSignalDelivery::allows`: the server cannot load an
@@ -7962,126 +7957,6 @@ pub(super) async fn prepare_rejected_command(
     })
     .await
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, unavailable))?
-}
-
-fn signal_argument_errors(contract: &Value, name: &str, values: &[crate::codec::Value]) -> Value {
-    let parameters = contract["declared_signal_contracts"]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name))
-        .and_then(|contract| contract["parameters"].as_array())
-        .expect("validated signal contract");
-    let mut errors = serde_json::Map::new();
-    for (index, parameter) in parameters.iter().enumerate() {
-        let label = parameter["name"].as_str().unwrap_or("arguments");
-        let Some(value) = values.get(index) else {
-            if parameter["required"] == true {
-                errors.insert(
-                    label.into(),
-                    json!([format!("The {label} argument is required.")]),
-                );
-            }
-            continue;
-        };
-        use crate::codec::Value as Payload;
-        let valid = if matches!(value, Payload::Null) {
-            parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "")
-        } else {
-            match parameter["type"].as_str() {
-                None | Some("mixed") => true,
-                Some("array") => matches!(value, Payload::Array(_) | Payload::Map(_)),
-                Some("int") => matches!(value, Payload::Long(_)),
-                Some("float") => matches!(value, Payload::Long(_) | Payload::Double(_)),
-                Some("bool") => matches!(value, Payload::Boolean(_)),
-                Some("string") => matches!(value, Payload::String(_)),
-                _ => false,
-            }
-        };
-        if !valid {
-            let kind = parameter["type"].as_str().unwrap_or("mixed");
-            errors.insert(
-                label.into(),
-                json!([format!("The {label} argument must be of type {kind}.")]),
-            );
-        }
-    }
-    if errors.is_empty() {
-        errors.insert("arguments".into(), json!(["Unexpected signal arguments."]));
-    }
-    Value::Object(errors)
-}
-
-fn validate_signal_arguments(
-    contract: &Value,
-    name: &str,
-    values: &[crate::codec::Value],
-) -> Result<()> {
-    validate_arguments(
-        contract,
-        "declared_signal_contracts",
-        name,
-        values,
-        "unsupported_signal_contract",
-        "invalid_signal_arguments",
-    )
-}
-
-pub(super) fn validate_arguments(
-    contract: &Value,
-    field: &str,
-    name: &str,
-    values: &[crate::codec::Value],
-    unsupported: &'static str,
-    invalid: &'static str,
-) -> Result<()> {
-    let parameters = contract[field]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name))
-        .and_then(|contract| contract["parameters"].as_array())
-        .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported))?;
-    let variadic = parameters
-        .last()
-        .is_some_and(|parameter| parameter["variadic"] == true);
-    let fixed_count = parameters.len() - usize::from(variadic);
-    if parameters.iter().enumerate().any(|(index, parameter)| {
-        parameter["default_available"] == true
-            || (parameter["variadic"] == true && index + 1 != parameters.len())
-            || (variadic && index < fixed_count && parameter["required"] != true)
-    }) {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported));
-    }
-    if values.len() < fixed_count || (!variadic && parameters.len() != values.len()) {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-    }
-    for (index, value) in values.iter().enumerate() {
-        let parameter = &parameters[index.min(fixed_count)];
-        if matches!(value, crate::codec::Value::Null) {
-            if parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "")
-            {
-                continue;
-            }
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-        }
-        use crate::codec::Value as Payload;
-        let valid = match parameter["type"].as_str() {
-            None | Some("mixed") => true,
-            Some("array") => matches!(value, Payload::Array(_) | Payload::Map(_)),
-            Some("int") => matches!(value, Payload::Long(_)),
-            Some("float") => matches!(value, Payload::Double(_) | Payload::Long(_)),
-            Some("bool") => matches!(value, Payload::Boolean(_)),
-            Some("string") => matches!(value, Payload::String(_)),
-            _ => {
-                return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported));
-            }
-        };
-        if !valid {
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]

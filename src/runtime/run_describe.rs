@@ -392,11 +392,7 @@ where
         }
         fields.insert("search_attributes".into(), Self::typed_search_attributes(&mut **tx, &run_id).await?);
         let updatable = current && !terminal && {
-            let bound = if super::update_contracts::captured(&started) {
-                None
-            } else {
-                Self::bound_contract(&mut **tx, &run_id).await?
-            };
+            let bound = Self::later_contract(&mut **tx, &run_id, &started).await?;
             update_admissible(
                 DB::string(run, "status")?.as_str(),
                 DB::optional_string(run, "cancellation_request_command_id")?.is_some(),
