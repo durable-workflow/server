@@ -13,7 +13,7 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
         "message".into(),
         Payload::String("variadic λ".into()),
     )]));
-    for (parameters, accepted, rejected, reason) in [
+    for (parameters, accepted, rejected) in [
         (
             json!([tail(0, Value::Null, true)]),
             vec![
@@ -21,7 +21,6 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
                 vec![Payload::Null, Payload::Long(9007199254740993), map.clone()],
             ],
             vec![],
-            "invalid_signal_arguments",
         ),
         (
             json!([prefix.clone(), tail(1, json!("int"), false)]),
@@ -44,7 +43,6 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
                     Payload::String("wrong tail".into()),
                 ],
             ],
-            "invalid_signal_arguments",
         ),
         (
             json!([tail(0, json!("float"), false)]),
@@ -57,19 +55,16 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
                 vec![Payload::Boolean(false)],
                 vec![Payload::String("1.25".into())],
             ],
-            "invalid_signal_arguments",
         ),
         (
             json!([tail(0, Value::Null, false)]),
             vec![vec![map]],
             vec![vec![Payload::Null], vec![label.clone(), Payload::Null]],
-            "invalid_signal_arguments",
         ),
         (
             json!([tail(0, Value::Null, true), prefix]),
             vec![],
             vec![vec![], vec![Payload::Long(1)]],
-            "unsupported_signal_contract",
         ),
     ] {
         let database = TestDatabase::new().await;
@@ -106,7 +101,7 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
                 "{}",
                 response.1
             );
-            assert_eq!(response.1["reason"], reason);
+            assert_eq!(response.1["reason"], "invalid_signal_arguments");
             assert_eq!(
                 run_history(&app, &started["workflow_id"], &started["run_id"]).await,
                 before

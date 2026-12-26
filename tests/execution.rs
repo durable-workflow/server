@@ -492,6 +492,8 @@ mod selections;
 #[path = "execution/selection_pairs.rs"]
 mod selection_pairs;
 
+#[path = "execution/optional_parameters.rs"]
+mod optional_parameters;
 #[path = "execution/variadic_signals.rs"]
 mod variadic_signals;
 

@@ -1498,6 +1498,25 @@ update route, `GET /api/workflows/{id}/updates/{updateId}` and
 is always returned unchanged and remains the authoritative value. Before
 3.52.0, these query answers and every update response had `result: null`.
 
+**How the arguments of a signal, an update and a query are checked.** A worker declares the
+parameters of its handlers when it registers. The same rule holds for all three:
+
+- A parameter with a default value, or one that isn't `required`, may be left out. A query's
+  worker gets the default filled in. A signal and an update keep the arguments as they were
+  sent, and the handler uses its own default.
+- A value is refused if it certainly doesn't fit: a missing required argument, one too many,
+  `null` where `allows_null` is false, or a value of another type. Nullable types (`?int`)
+  and unions (`int|string`) count as declared.
+- The Server knows `int`, `float`, `string`, `bool`, `array`, `iterable`, `scalar`, `object`,
+  `true`, `false`, `null` and `mixed`. Any other type, such as a class, takes any value, and
+  the worker decides.
+
+A refusal is `422` with `invalid_signal_arguments`, `invalid_update_arguments` or
+`invalid_query_arguments`, and `validation_errors` names each argument. A run that started
+before its worker had registered has nothing to check against until its first workflow task
+is completed. Until then it takes every signal, and an update gets the retryable
+`contract_pending`.
+
 Every query failure has the query response shape (`workflow_id`, `run_id`,
 `target_scope`, `query_name`, `result: null`, `reason`, `message`, and the
 `control_plane` envelope). The reasons:
