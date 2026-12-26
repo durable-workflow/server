@@ -138,6 +138,8 @@ export interface WorkflowDescribe {
   stop_reason?: string | null;
   /** The error that ended a cancelled run's cleanup. */
   cleanup_failure?: { type: string | null; message: string; activity_type?: string } | null;
+  /** How many steps a cancelled run recorded after its workflow got the cancellation. */
+  cleanup_steps?: number;
   /** Only an open run that was asked to stop has it. */
   cancellation_request?: { requested_at: string | null; cleanup_deadline_at: string | null; delivered_at: string | null } | null;
   continued_from_run_id?: string | null;

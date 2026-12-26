@@ -279,7 +279,7 @@ async fn an_idle_run_enters_cleanup_once_at_its_work_deadline_and_completes_time
     assert_eq!(timed_out["message"], format!("Workflow execution deadline expired at {}. Timeout cleanup completed.", iso(hard)));
     let cleanup = &timed_out["timeout_cleanup"];
     let keys: Vec<&str> = cleanup.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["outcome", "timeout_kind", "started_at", "cleanup_deadline_at", "finished_at"]);
+    assert_eq!(keys, ["outcome", "timeout_kind", "started_at", "cleanup_deadline_at", "finished_at", "steps"]);
     assert_eq!(cleanup["outcome"], "completed");
     assert_eq!(cleanup["timeout_kind"], "execution");
     assert_eq!(cleanup["started_at"], entered["detected_at"]);
@@ -354,7 +354,7 @@ async fn cleanup_failures_are_linked_and_the_interruption_marker_is_a_closed_set
             assert_ne!(Some(failure_id), timed_out["failure_id"].as_str());
             assert!(timed_out["message"].as_str().unwrap().ends_with("Timeout cleanup failed."), "{timed_out}");
             let keys: Vec<&str> = cleanup.as_object().unwrap().keys().map(String::as_str).collect();
-            assert_eq!(keys, ["outcome", "timeout_kind", "started_at", "cleanup_deadline_at", "finished_at", "failure_id"]);
+            assert_eq!(keys, ["outcome", "timeout_kind", "started_at", "cleanup_deadline_at", "finished_at", "failure_id", "steps"]);
             let linked = task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_failures WHERE propagation_kind='timeout_cleanup' AND message='compensation broke'").await;
             assert_eq!(linked, 1);
         }
@@ -645,7 +645,7 @@ async fn the_earliest_hard_deadline_names_the_kind_and_describe_follows_the_stat
     assert!(timed_out["message"].as_str().unwrap().starts_with(&format!("Workflow run deadline expired at {iso}.")), "{timed_out}");
     let (_, described) = request(&app, "GET", &format!("/api/workflows/tc-run-kind/runs/{}", run.as_str().unwrap()), Value::Null).await;
     assert_eq!(described["timeout_cleanup"]["state"], "finished", "{described}");
-    assert_eq!(described["timeout_cleanup"]["outcome"], "completed");
+    assert_eq!((&described["timeout_cleanup"]["outcome"], &described["timeout_cleanup"]["steps"]), (&json!("completed"), &json!(0)));
     let (_, observed) = request(&app, "GET", &observation, Value::Null).await;
     assert_eq!(observed["timeout_cleanup"], timed_out["timeout_cleanup"], "{observed}");
     assert_eq!(observed["timeout_cleanup"]["outcome"], "completed");

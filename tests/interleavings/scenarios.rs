@@ -217,6 +217,25 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-scope-exit",
+            summary: "a run is cancelled while it waits in a scope, whose exit delivers the run's cancellation, and a cleanup follows",
+            workflow_type: "explore.exit",
+            activity_types: &["long", "cleanup"],
+            declarations: vec![("none".into(), json!({}))],
+            events: vec![Event::Start, Event::Cancel],
+            script: cancelled_in_scope,
+            activity: |kind| match kind {
+                "long" => ActivityRules { failures: 0, timeout: false, restart: false, cancellable: true, silent: false },
+                _ => ActivityRules::default(),
+            },
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "register[none],start,poll-workflow,turn-step,turn-step,poll-activity,cancel,poll-workflow,turn-step",
+            states: (100, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "cancel-at-the-end",
             summary: "a run is cancelled at every moment of its last turn, which completes it without another step",
             workflow_type: "explore.end",
@@ -823,6 +842,50 @@ fn scope_policy(turn: &Turn) -> Step {
         return Step::Complete(vec![json!({"type": "start_timer", "delay_seconds": 900, "cancellation_scope_id": scope})]);
     }
     Step::Complete(vec![])
+}
+
+/// An activity in a scope that has to stop first. The scope gets the run's
+/// cancellation, its exit the run's own one, and one cleanup activity follows
+/// (durable-workflow/.github#904).
+fn cancelled_in_scope(turn: &Turn) -> Step {
+    let at = |kind: &str, sequence: i64| turn.task["cancellation_request"]["request_id"].as_str()
+        .map(|request| Step::Call("deliver-cancellation", json!({"request_id": request, "sequence": sequence, "call_kind": kind})));
+    let told = turn.has("CooperativeCancellationDelivered")
+        || turn.calls.iter().any(|call| call["delivered"] == true && matches!(call["call_kind"].as_str(), Some("activity" | "cancellation_scope")) && call["scope_id"].is_null());
+    if told {
+        return cleanup_then_complete(turn);
+    }
+    let opened = turn.of("CancellationScopeOpened").next().and_then(|event| event["payload"]["scope_id"].as_str().map(str::to_owned));
+    let scope = opened.or_else(|| turn.calls.iter().find_map(|call| call["opened"].as_bool().and(call["scope_id"].as_str()).map(str::to_owned)));
+    let Some(scope) = scope else {
+        // A run cancelled before it opened the scope is told at its first step.
+        return at("activity", 1)
+            .unwrap_or_else(|| Step::Call("cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root", "shield_parent": false})));
+    };
+    if turn.has("CancellationScopeDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return at("cancellation_scope", 3).unwrap_or(Step::Complete(vec![]));
+    }
+    // An activity that ended before the request stays done, and so is the workflow.
+    let prepared = turn.has("CancellationScopeDeliveryPrepared");
+    if !prepared && outcome(turn, "long").is_some_and(|event| event["event_type"] != "ActivityCancelled") {
+        return Step::Complete(vec![complete_workflow("done")]);
+    }
+    if let Some(request) = turn.of("CancellationScopeRequested").next().and_then(|event| event["payload"]["request_id"].as_str()) {
+        let inside = json!({"scope_id": scope, "request_id": request, "sequence": 2, "call_kind": "activity"});
+        return if turn.calls.iter().any(|call| call["prepared"] == true && call["delivered"] == false && call["reason"].is_string()) {
+            // Held: the end of the activity wakes the run.
+            Step::Complete(vec![])
+        } else if turn.calls.iter().any(|call| call["prepared"] == true) {
+            Step::Call("cancellation-scopes/deliver", inside)
+        } else {
+            Step::Call("cancellation-scopes/prepare", inside)
+        };
+    }
+    Step::Complete(if turn.has("ActivityScheduled") {
+        vec![]
+    } else {
+        vec![schedule("long", json!({"cancellation_scope_id": scope, "cancellation_policy": "wait_cancellation_completed", "start_to_close_timeout": 300}))]
+    })
 }
 
 /// A `settle` group of an activity and a condition that never comes true. The

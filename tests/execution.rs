@@ -228,6 +228,8 @@ mod prepared_local_groups;
 mod late_scope_deliveries;
 #[path = "execution/scope_execution.rs"]
 mod scope_execution;
+#[path = "execution/scope_exit.rs"]
+mod scope_exit;
 #[path = "execution/ended_steps.rs"]
 mod ended_steps;
 #[path = "execution/scoped_task_history.rs"]

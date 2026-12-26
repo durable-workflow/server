@@ -646,7 +646,7 @@ where
         let same_root = matches!((&context, origin), (Some(found), Some(origin)) if origin.same_origin(found));
         let cleanup = cleanup.map(|cleanup| {
             let mut kept = Map::new();
-            for field in ["request_id", "outcome", "cleanup_deadline_at", "finished_at", "delivery_history_event_id", "delivery_sequence"] {
+            for field in ["request_id", "outcome", "cleanup_deadline_at", "finished_at", "delivery_history_event_id", "delivery_sequence", "steps"] {
                 if let Some(value) = cleanup.get(field) {
                     kept.insert(field.into(), value.clone());
                 }

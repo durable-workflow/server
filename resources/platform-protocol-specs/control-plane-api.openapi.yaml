@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "28"
+  version: "29"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -499,6 +499,8 @@ paths:
         cleanup_failed, and cleanup_failure with the error's type and message.
         If the error came from an activity, cleanup_failure also has
         activity_execution_id, activity_type and sequence.
+        A cancelled run whose workflow was given the cancellation has
+        cleanup_steps: how many steps it recorded after that.
         A run that completed or failed before its workflow was given a requested
         cancellation has cancellation_too_late, with requested_at and reason
         (null if none was given).
@@ -792,6 +794,8 @@ paths:
         cleanup_failed, and cleanup_failure with the error's type and message.
         If the error came from an activity, cleanup_failure also has
         activity_execution_id, activity_type and sequence.
+        A cancelled run whose workflow was given the cancellation has
+        cleanup_steps: how many steps it recorded after that.
         A run that completed or failed before its workflow was given a requested
         cancellation has cancellation_too_late, with requested_at and reason
         (null if none was given).

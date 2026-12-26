@@ -50,6 +50,13 @@ end the task right behind the activity.
   `cleanup_failed`. Its `WorkflowCancelled` event has the error in
   `cancellation_cleanup.failure`, and `GET /api/workflows/{id}` in
   `cleanup_failure`: `type`, `message`, and the activity that it came from.
+- **How much the cleanup did:** `cancellation_cleanup.steps` in the closing event
+  is the number of steps that the run recorded after its workflow first got the
+  cancellation, in a scope or outside. `GET /api/workflows/{id}` has it in
+  `cleanup_steps`, and `timeout_cleanup.steps` says the same for a run that ended
+  at its time limit. Zero isn't an error: many workflows have nothing to clean
+  up. The outcome `not_delivered` means that the workflow never got the
+  cancellation, not even in a scope. Then there is no number.
 
 **A cancellation that comes too late changes nothing about how the run ends**
 ([Server #2233](https://github.com/durable-workflow/server/issues/2233)). What
@@ -108,6 +115,42 @@ The rule is the same for runs and scopes, and for local activities.
   `ChildCancellationResolved`. A worker has to accept that in a replay.
 - **What the worker says after the end of the wait changes nothing.** A
   confirmation gets `duplicate: true`, a result `409 stale_attempt`.
+
+## Where a scope ends
+
+A run can be cancelled while its workflow waits in a cancellation scope. The
+scope gets the cancellation first. **The run's own cancellation is delivered
+where the scope's error leaves the outermost scope.** The code there gets one
+error for both, and its next step is a normal step of the cleanup:
+
+```
+try {
+  scope { wait }
+} catch (cancelled) {
+  await cleanup1      // starts
+  await cleanup2      // starts
+  rethrow
+}
+```
+
+The worker calls `deliver-cancellation` with `call_kind: "cancellation_scope"`.
+
+- **The sequence is the run's next one.** The workflow makes no call there, so
+  the first step of the cleanup has the one after it. Steps that the worker
+  hasn't sent yet go first. There is no `sequence_span` and no operation range.
+- **A scope of the run must have received the run's request:** history has its
+  `CancellationScopeDelivered`. A scope that the workflow cancelled itself, or
+  one that still waits for a step to stop, isn't enough.
+- **It happens once per run.** The same request again gets the same answer.
+
+| Refused with 409 | When |
+| --- | --- |
+| `cancellation_delivery_not_eligible` | No scope has received the run's request |
+| `cancellation_delivery_sequence_mismatch` | It isn't the next sequence |
+| `cancellation_delivery_mismatch` | The run's cancellation was delivered somewhere else |
+
+If the workflow handles the scope's error inside the scope, nothing leaves it.
+The run's cancellation then arrives at the next step outside.
 
 ## What a cleanup can do
 

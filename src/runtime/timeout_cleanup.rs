@@ -125,7 +125,7 @@ pub(super) fn observation_event(status: &str) -> Option<&'static str> {
 /// event `observation_event` chose, in the portable shape embedded Workflow
 /// 2.40.0 returns: `outcome: running` with the cause, kind, start and
 /// deadlines while cleanup is open, then the outcome recorded on the
-/// terminal event. Only string fields are kept; nothing is reported when
+/// terminal event, and the number of its steps. Of the rest, only strings are kept; nothing is reported when
 /// cleanup was never recorded.
 pub(super) fn observation(event_type: &str, payload: &Value) -> Option<Value> {
     if !payload.is_object() {
@@ -149,6 +149,9 @@ pub(super) fn observation(event_type: &str, payload: &Value) -> Option<Value> {
         if let Some(value) = recorded.get(key).filter(|value| value.is_string()) {
             observed.insert(key.into(), value.clone());
         }
+    }
+    if let Some(steps) = recorded.get("steps").filter(|steps| steps.is_number()) {
+        observed.insert("steps".into(), steps.clone());
     }
     Some(Value::Object(observed))
 }
@@ -327,6 +330,11 @@ store_methods! {
         value.insert("finished_at".into(), json!(iso(at)));
         if let Some(failure_id) = failure_id {
             value.insert("failure_id".into(), json!(failure_id));
+        }
+        if let Some(request) = DB::optional_string(run, "cancellation_request_command_id")?
+            && let Some(steps) = Self::steps_after_delivery(tx, &DB::string(run, "id")?, &request).await?
+        {
+            value.insert("steps".into(), json!(steps));
         }
         Ok(Value::Object(value))
     }
@@ -579,7 +587,8 @@ store_methods! {
             "cleanup_deadline_at": entered.get("cleanup_deadline_at").cloned().unwrap_or_else(|| json!(iso(hard))),
             "started_at": entered.get("detected_at").cloned().unwrap_or(Value::Null),
             "outcome": if state == "cancellation_cleanup_running" { json!("running") } else { outcome.get("outcome").cloned().unwrap_or(Value::Null) },
-            "failure_id": outcome.get("failure_id").cloned().unwrap_or(Value::Null)})))
+            "failure_id": outcome.get("failure_id").cloned().unwrap_or(Value::Null),
+            "steps": outcome.get("steps").cloned().unwrap_or(Value::Null)})))
     }
 
     /// A user's cooperative request during timeout cleanup: an accepted

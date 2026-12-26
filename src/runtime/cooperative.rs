@@ -170,6 +170,11 @@ const VALIDATION_REASONS: [&str; 9] = [
     "cancellation_delivery_requires_scope",
 ];
 
+/// The run's cancellation arrives where the error of a cancelled scope leaves
+/// the outermost scope (durable-workflow/.github#904). The workflow makes no
+/// call there, so this is always the next sequence.
+const SCOPE_EXIT: &str = "cancellation_scope";
+
 /// A refused delivery whose reason is not one of the fixed validation
 /// reasons: a held service-call wait or a refused preparation (Server #1746).
 fn delivery_refusal(task_id: &str, run_id: &str, reason: String) -> RuntimeError {
@@ -195,6 +200,10 @@ fn validation_refusal(task_id: &str, run_id: &str, error: RuntimeError) -> Runti
     }
 }
 
+/// Where a workflow got a cancellation, in a scope or outside.
+const DELIVERIES_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeDelivered','CooperativeCancellationDelivered') ORDER BY sequence";
+/// The first event of every step that the workflow took after an event.
+const STEPS_AFTER_SQL: &str = "SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ChildWorkflowScheduled','ServiceOperationScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','ExternalSignalRequested','ScopeCancellationRequested')";
 /// What a delivery's boundary check reads: every step with its outcome, and
 /// what decides a selection. Activity starts and heartbeats are left out:
 /// they stand at their activity's sequence, and heartbeats are unbounded.
@@ -448,6 +457,25 @@ where
         Ok(None)
     }
 
+    /// How many steps a run recorded after its workflow first got this
+    /// request, in a scope or outside. `None` if it never got it.
+    pub(super) async fn steps_after_delivery(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str) -> Result<Option<usize>> {
+        for delivery in Self::query(DELIVERIES_SQL).bind(run_id).fetch_all(&mut **tx).await? {
+            let payload = DB::document_row(&delivery, "payload")?;
+            let delivers = if DB::string(&delivery, "event_type")? == "CancellationScopeDelivered" {
+                super::cancellation_scopes::delivers_run_request(&payload, run_id, request_id)
+            } else {
+                payload["workflow_command_id"] == request_id
+            };
+            if delivers {
+                let steps = Self::query(STEPS_AFTER_SQL).bind(run_id).bind(DB::number(&delivery, "sequence")?).fetch_all(&mut **tx).await?
+                    .iter().map(|step| Ok(DB::document_row(step, "payload")?["sequence"].as_i64())).collect::<Result<HashSet<_>>>()?;
+                return Ok(Some(steps.len()));
+            }
+        }
+        Ok(None)
+    }
+
     /// The completion guard for an explicit child or activity cancellation
     /// policy: a cooperative claim, else PHP's 409 naming what is unavailable.
     #[allow(clippy::too_many_arguments)]
@@ -527,7 +555,7 @@ where
                 .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span) && sequence.checked_add(*span).is_some())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery"))?,
         };
-        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity" | "service_operation") {
+        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity" | "service_operation" | SCOPE_EXIT) {
             return Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "cancellation_delivery_boundary_not_available",
@@ -611,7 +639,7 @@ where
             Some(start) => (start, operation_span),
             None => (sequence, span),
         };
-        if let Some(reason) = Self::root_operation_membership(&mut tx, &run_id, range_start, range_span).await? {
+        if call_kind != SCOPE_EXIT && let Some(reason) = Self::root_operation_membership(&mut tx, &run_id, range_start, range_span).await? {
             return Err(RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
                 response: super::cancellation_scopes::enveloped(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,
@@ -659,11 +687,14 @@ where
             .await?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
-        if sequence > next {
+        if sequence > next || call_kind == SCOPE_EXIT && sequence != next {
             return Err(refusal(refuse(
                 StatusCode::CONFLICT,
                 "cancellation_delivery_sequence_mismatch",
             )));
+        }
+        if call_kind == SCOPE_EXIT && Self::delivered_in_scope(&mut tx, &run_id, request_id).await?.is_none() {
+            return Err(refusal(refuse(StatusCode::CONFLICT, "cancellation_delivery_not_eligible")));
         }
         // The same check as for a scope (`CooperativeCancellationDelivery::
         // validateCallBoundary`), whatever stands at the boundary.
@@ -1374,6 +1405,9 @@ where
         }
         if let Some(failure) = failure {
             terminal["cancellation_cleanup"]["failure"] = failure;
+        }
+        if let Some(steps) = Self::steps_after_delivery(tx, &run_id, &request_id).await? {
+            terminal["cancellation_cleanup"]["steps"] = json!(steps);
         }
         Self::append_by_command_id(tx, &run_id, "WorkflowCancelled", terminal.clone(), task_id, &request_id).await?;
         Self::close_pending_updates(tx, &run_id, task).await?;
