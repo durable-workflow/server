@@ -1768,7 +1768,10 @@ impl World {
         // read which timers are due now rather than trusting an old reading.
         self.observe_quietly().await?;
         let Some(at) = self.next_wake() else { return self.nothing_to_do() };
-        let seconds = ((at - self.server.now()).num_milliseconds() / 1000 + 2).max(1);
+        // At least 2: a timer that is due already gives less, and a blocked
+        // task is offered again after 1 second. With a step of 1 second, the
+        // speed of the machine decided whether that had passed.
+        let seconds = ((at - self.server.now()).num_milliseconds() / 1000 + 2).max(2);
         self.move_clock(seconds).await;
         Ok(())
     }
