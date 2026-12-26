@@ -92,8 +92,8 @@ bounds, authority reads and reply shape are the activity-poll contract's. A
 standalone activity that was started without input has no `arguments`.
 
 An activity in the cleanup of a cancelled run is delivered in the same way.
-The reservation and the lease after `/admit` then last at most 60 seconds, so
-the worker renews the lease while the activity runs.
+The reservation then lasts at most 10 seconds, and the lease after `/admit` at
+most 60, so the worker renews the lease while the activity runs.
 
 ### Transient failure: not leased, stays available
 

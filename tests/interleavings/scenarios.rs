@@ -285,6 +285,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-unconfirmed",
+            summary: "in a cleanup of 30 seconds, workers go away before they confirm the only attempt of its activity",
+            workflow_type: "explore.unconfirmed",
+            activity_types: &["cleanup"],
+            declarations: vec![("n".into(), Value::Null)],
+            events: vec![Event::Start, Event::CancelWithin(30)],
+            script: unconfirmed_steps,
+            activity: |_| ActivityRules { unconfirmed: 2, ..ActivityRules::default() },
+            admits: true,
+            lease_expiry: false,
+            replay_blocks: 0,
+            opening: "",
+            states: (60, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "cancel-held",
             summary: "a cancellation comes while activities wait for a worker, one of them in a shield that only the worker knows",
             workflow_type: "explore.held",
@@ -1080,6 +1096,20 @@ fn reserved_steps(turn: &Turn) -> Step {
         return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 3, "call_kind": "activity"}));
     }
     Step::Complete(if scheduled("plain") { vec![] } else { vec![schedule("plain", json!({}))] })
+}
+
+/// A long timer, at which a cancellation is delivered, and one cleanup activity.
+fn unconfirmed_steps(turn: &Turn) -> Step {
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    if turn.has("TimerFired") {
+        return Step::Complete(vec![complete_workflow("all")]);
+    }
+    if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str() {
+        return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 1, "call_kind": "timer"}));
+    }
+    Step::Complete(if turn.has("TimerScheduled") { vec![] } else { vec![json!({"type": "start_timer", "delay_seconds": 3600})] })
 }
 
 /// An activity in a shield of the worker's own, so that the Server can't know
