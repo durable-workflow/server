@@ -2335,7 +2335,8 @@
             "type": "integer"
           },
           "call_kind": {
-            "type": "string"
+            "type": "string",
+            "description": "The step where the workflow got the cancellation. cancellation_scope: no step, but the place where the error of a cancelled scope left the outermost scope."
           },
           "cancellation": {
             "type": "object"

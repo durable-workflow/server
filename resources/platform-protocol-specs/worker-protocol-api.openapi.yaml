@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "132"
+  version: "133"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -354,6 +354,22 @@ x-durable-workflow-cooperative-cancellation-contract:
   delivery_operation: POST /worker/workflow-tasks/{taskId}/deliver-cancellation
   canonical_history_event: CooperativeCancellationDelivered
   delivery_identity: [request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span]
+  delivery_where_a_scope_ends:
+    description: >
+      A run is cancelled while its workflow waits in a cancellation scope. The
+      scope gets the cancellation first. The run's own cancellation is
+      delivered where the error of that scope leaves the outermost scope, with
+      call_kind cancellation_scope. The workflow makes no call there, so the
+      delivery takes the next sequence and the first cleanup step the one after
+      it. Commands that the worker hasn't sent yet are sent before.
+    call_kind: cancellation_scope
+    sequence: the_next_sequence_of_the_run
+    requires: a CancellationScopeDelivered of this run with the run's request
+    fields_not_allowed: [sequence_span, operation_sequence, operation_sequence_span]
+    refusals:
+      - { status: 409, reason: cancellation_delivery_not_eligible, when: no scope has received the run's request }
+      - { status: 409, reason: cancellation_delivery_sequence_mismatch, when: it is not the next sequence }
+      - { status: 409, reason: cancellation_delivery_mismatch, when: the run's cancellation was delivered somewhere else }
   commands_while_cancellation_is_requested:
     description: >
       A completion of a claim that carried the request may write every command,
@@ -3520,7 +3536,7 @@ components:
         workflow_task_attempt: { type: integer, minimum: 1 }
         request_id: { type: string, minLength: 1 }
         sequence: { type: integer, minimum: 1 }
-        call_kind: { type: string, enum: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle, service_operation] }
+        call_kind: { type: string, enum: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle, service_operation, cancellation_scope] }
         sequence_span: { type: [integer, "null"], minimum: 1, default: 1, description: "The size of the parallel group. next_sequence_after_parallel_delivery says which sequence the next command gets." }
         operation_sequence: { type: [integer, "null"], minimum: 1 }
         operation_sequence_span: { type: [integer, "null"], minimum: 1, default: 1 }
@@ -3536,7 +3552,7 @@ components:
                 workflow_run_id: { type: string, minLength: 1 }
                 request_id: { type: string, minLength: 1 }
                 sequence: { type: integer, minimum: 1 }
-                call_kind: { type: string, enum: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle, service_operation] }
+                call_kind: { type: string, enum: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle, service_operation, cancellation_scope] }
                 sequence_span: { type: integer, minimum: 1 }
                 operation_sequence: { type: [integer, "null"], minimum: 1 }
                 operation_sequence_span: { type: integer, minimum: 1 }

@@ -429,6 +429,9 @@ where
             if closed["cancellation_cleanup"]["failure"].is_object() {
                 fields.insert("cleanup_failure".into(), closed["cancellation_cleanup"]["failure"].clone());
             }
+            if closed["cancellation_cleanup"]["steps"].is_number() {
+                fields.insert("cleanup_steps".into(), closed["cancellation_cleanup"]["steps"].clone());
+            }
         }
         if matches!(DB::string(run, "status")?.as_str(), "completed" | "failed")
             && DB::optional_string(run, "cancellation_request_command_id")?.is_some()

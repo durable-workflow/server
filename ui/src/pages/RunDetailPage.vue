@@ -267,6 +267,9 @@ async function openUpdate(updateId: string): Promise<void> {
           <strong>The cleanup failed<template v-if="describe.cleanup_failure.activity_type"> in {{ describe.cleanup_failure.activity_type }}</template>:</strong>
           {{ describe.cleanup_failure.type ? `${describe.cleanup_failure.type}: ` : '' }}{{ describe.cleanup_failure.message }}
         </p>
+        <p v-if="describe.cleanup_steps !== undefined" class="notice notice--info" role="status">
+          <strong>Steps after the cancellation:</strong> {{ describe.cleanup_steps }}
+        </p>
 
         <StepsPanel
           :events="events"
