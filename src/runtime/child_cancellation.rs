@@ -113,8 +113,8 @@ where
 
     /// `ChildCancellation::prepare`, called under the parent's transition
     /// lock with the delivery's claimed task. Records the request to the
-    /// child and its resolution once the child closes. Returns whether the
-    /// delivery waits for the child.
+    /// child and its resolution once the child closes. Returns until when the
+    /// delivery waits for the child, if it does.
     pub(super) async fn prepare_child_cancellation(
         tx: &mut Transaction<'_, DB>,
         task: &DB::Row,
@@ -123,20 +123,24 @@ where
         sequence: i64,
         boundary: &ChildBoundary,
         codec: Arc<Semaphore>,
-    ) -> Result<bool> {
+    ) -> Result<Option<DateTime<Utc>>> {
         let parent_run = DB::string(task, "workflow_run_id")?;
         let task_id = DB::string(task, "id")?;
-        let marks = Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type IN ('ChildCancellationRequested','ChildCancellationResolved')")
+        let marks = Self::query("SELECT event_type,payload,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type IN ('ChildCancellationRequested','ChildCancellationResolved')")
             .bind(&parent_run).bind(request_id).fetch_all(&mut **tx).await?;
         // The call is asked once. A child that continued as new since then
         // took the request along (Server #2088).
         let mut requested = None;
         let mut resolved = false;
+        let mut begun = now();
         for mark in &marks {
             let payload = DB::document_row(mark, "payload")?;
             if payload["sequence"] == sequence && payload["child_workflow_instance_id"] == boundary.child_instance.as_str() {
                 match DB::string(mark, "event_type")?.as_str() {
-                    "ChildCancellationRequested" => requested = Some(payload),
+                    "ChildCancellationRequested" => {
+                        begun = DB::instant(mark, "recorded_at")?;
+                        requested = Some(payload);
+                    }
                     _ => resolved = true,
                 }
             }
@@ -182,7 +186,11 @@ where
             payload["task"] = snapshot;
             Self::append_by_command_id(tx, &parent_run, "ChildCancellationResolved", payload, Some(&task_id), request_id).await?;
         }
-        Ok(boundary.policy == "wait_cancellation_completed" && terminal.is_none())
+        if boundary.policy != "wait_cancellation_completed" || terminal.is_some() {
+            return Ok(None);
+        }
+        let ends = parent_context["cleanup_deadline_at"].as_str().and_then(|ends| DateTime::parse_from_rfc3339(ends).ok());
+        Ok(ends.map(|ends| super::cleanup_lease::wait_limit(begun, ends.with_timezone(&Utc))).filter(|limit| now() < *limit))
     }
 
     /// The fields `ChildCancellationRequested` and `...Resolved` share: the

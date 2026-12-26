@@ -682,6 +682,40 @@ async fn a_waiting_local_policy_holds_delivery_until_the_stop_receipt() {
     assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
 }
 
+/// Server #2095: the worker that ran the local activity is gone, and its lease
+/// has ended. The next worker gets the cancellation at once.
+#[tokio::test]
+async fn a_lost_host_of_a_waiting_local_activity_does_not_hold_the_delivery() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let capabilities = json!(["cooperative_cancellation", PREPARED, "prepared_local_activity_cancellation_policies"]);
+    register(&app, "lost-worker", capabilities.clone()).await;
+    let run = start(&app, "lost-host").await;
+    let task = claim(&app, "lost-worker").await;
+    let (status, prepared) = prepare(&app, &task, 1, "first", descriptor(json!({"cancellation_policy":"wait_cancellation_completed"}))).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let (status, requested) = request(&app, "POST", "/api/workflows/lost-host/cancel", json!({"cleanup_timeout_seconds":60})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    for table in ["workflow_tasks", "activity_attempts"] {
+        database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET lease_expires_at='2020-01-02 03:04:05.000000' WHERE lease_expires_at IS NOT NULL"))).await;
+    }
+    register(&app, "next-worker", capabilities).await;
+    let mut next = Value::Null;
+    for _ in 0..200 {
+        next = claim(&app, "next-worker").await;
+        if next.is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(next.is_object(), "the next worker gets the run");
+    let (status, delivered) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", next["task_id"].as_str().unwrap()),
+        json!({"lease_owner":next["lease_owner"],"workflow_task_attempt":next["workflow_task_attempt"],
+            "request_id":requested["cancellation_request"]["request_id"],"sequence":1,"call_kind":"local_activity"}), "1.20").await;
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered} {history}");
+}
+
 // Server #2085: before the delivery, the prefix of a local activity accepts
 // what a completion accepts.
 #[tokio::test]

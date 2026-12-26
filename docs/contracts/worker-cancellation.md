@@ -72,6 +72,43 @@ the error that ended the cleanup, with the reason `cleanup_failed`. Don't send
 the marker if a step of the cleanup failed, even if the error has the
 cancellation as its cause. Otherwise nobody sees that a refund is missing.
 
+## How long a cancellation waits
+
+An activity or a child workflow with the policy `wait_cancellation_completed`
+holds the cancellation until it has stopped. Its worker can be gone, or never
+notice. So the wait always ends, and what comes first counts:
+
+1. **It has stopped.** The worker confirms it, the activity's result or error
+   arrives late, or the child has closed.
+2. **The activity's lease or one of its time limits ends:** the heartbeat timeout,
+   the start-to-close or the schedule-to-close timeout. No new attempt follows.
+3. **The limit of the wait.** For the cancellation of a run, that is a third of the
+   time that is left for the cleanup when the step is asked to stop. It's at least
+   15 seconds, but never more than half of that time: 200 seconds of 10 minutes,
+   20 of a minute, 15 of 30 seconds. A scope that is cancelled by itself waits as
+   long as its cleanup time lasts. In a cancelled run, a scope waits no longer
+   than the run.
+
+The rule is the same for runs and scopes, and for local activities.
+
+- **While an activity is still stopping,** its worker can go on with heartbeats and
+  renewals. They extend the lease, and heartbeats the heartbeat timeout too. The
+  answer still says `cancel_requested`, and nothing is recorded.
+- **In cases 2 and 3 the step may still be running** while the workflow cleans up.
+  If the cleanup must not overlap with it, let the activity send heartbeats and
+  give it a heartbeat timeout: then the wait ends only when its worker is silent,
+  or at the limit. A child goes on with its own cleanup.
+- **History says why the wait for an activity ended.** The Server records
+  `ActivityCancellationAcknowledged` before the workflow gets its cancellation.
+  `evidence_source` is `activity_worker`, `workflow_worker` or `activity_result`
+  in case 1, `lease_expired`, `heartbeat_timeout`, `start_to_close_timeout` or
+  `schedule_to_close_timeout` in case 2, and `wait_limit` in case 3. For a child
+  that is still open there is no event: `CooperativeCancellationDelivered` or
+  `CancellationScopeDelivered` follows its `ChildCancellationRequested` without a
+  `ChildCancellationResolved`. A worker has to accept that in a replay.
+- **What the worker says after the end of the wait changes nothing.** A
+  confirmation gets `duplicate: true`, a result `409 stale_attempt`.
+
 ## What a cleanup can do
 
 Everything a workflow can do otherwise: parallel groups, races, child
@@ -138,9 +175,8 @@ scope for it:
   at its context, runs to its end.
 - **`try_cancel`, the default:** the workflow doesn't wait for the activity.
 - **`wait_cancellation_completed`:** the workflow gets the cancellation when the
-  activity has ended, or when its worker confirms that the code has stopped.
-  Every worker confirms it as soon as the code has ended. The wait lasts at most
-  until the end of the cleanup time.
+  activity has stopped, or when [the wait for that](#how-long-a-cancellation-waits)
+  ends. Every worker confirms the stop as soon as the code has ended.
 - **`abandon`:** the activity is independent of the cancellation and hears
   nothing. It needs a schedule-to-close timeout, and a local activity can't use
   it.

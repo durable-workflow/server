@@ -262,6 +262,8 @@ pub(crate) struct ActivityRules {
     pub(crate) restart: bool,
     /// The activity heartbeats, sees cancellation and acknowledges it.
     pub(crate) cancellable: bool,
+    /// At the end of a path, the worker never confirms the stop.
+    pub(crate) silent: bool,
 }
 
 pub(crate) struct Scenario {
@@ -630,7 +632,16 @@ impl World {
         let scheduled =
             self.debug["execution"]["next_scheduled_event"]["available_at"].as_str().and_then(parse).filter(|at| *at > self.server.now())
                 .filter(|at| Some(*at) != self.cleanup_ends());
-        [self.next_timer(), scheduled, self.paused()].into_iter().flatten().min()
+        [self.next_timer(), scheduled, self.paused(), self.stop_wait_ends()].into_iter().flatten().min()
+    }
+
+    /// When the Server ends its wait for a cancelled step, as the run's
+    /// description says.
+    fn stop_wait_ends(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let execution = &self.debug["execution"];
+        let (_, until) = execution["liveness_reason"].as_str().filter(|_| execution["liveness_state"] == "waiting_for_cancellation")?
+            .rsplit_once("at the latest until ")?;
+        at(&json!(until.trim_end_matches('.'))).filter(|at| *at > self.server.now())
     }
 
     /// When the Server offers a blocked task of the run again.
@@ -920,11 +931,13 @@ impl World {
             ));
         }
         let activities = self.debug["pending_activities"].as_array().map(Vec::len).unwrap_or(0);
-        if self.all_sent() && activities == 0 && self.activity.is_none() && self.next_timer().is_none() && self.open_child().is_none() {
+        if self.all_sent() && activities == 0 && self.activity.is_none() && self.next_timer().is_none() && self.open_child().is_none()
+            && self.stop_wait_ends().is_none()
+        {
             return Err(fail(
                 "liveness",
                 format!(
-                    "the run is {} with nothing able to wake it: no workflow task, activity or timer (liveness_state {}, {})",
+                    "the run is {} with nothing able to wake it: no workflow task, activity, timer or end of a wait (liveness_state {}, {})",
                     self.status, self.debug["execution"]["liveness_state"], self.debug["execution"]["liveness_reason"]
                 ),
             ));
@@ -2201,6 +2214,11 @@ impl World {
             self.trace.pop();
             if let Some(held) = self.activity.as_ref() {
                 let rules = (self.scenario.activity)(held.task["activity_type"].as_str().unwrap_or_default());
+                if rules.silent && self.history.iter().any(|event| event["event_type"] == "ActivityCancelled") {
+                    // Another worker takes what comes next.
+                    self.activity = None;
+                    continue;
+                }
                 let action = if held.reserved {
                     Action::AdmitActivity
                 } else if held.cancel_requested {

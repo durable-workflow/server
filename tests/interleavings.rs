@@ -400,9 +400,9 @@ fn a_held_scope_delivery_wakes_once_when_the_simulated_clock_passes_its_cleanup_
         server.advance(20).await;
         server.tick().await;
         let woken = server.call("POST", &path, body.clone()).await.1["task"].clone();
-        assert_eq!((&woken["resume_source_kind"], &woken["resume_source_id"]),
-            (&json!("cancellation_scope_cleanup_ended"), &prepared["preparation_history_event_id"]), "{woken}");
-        // Its time is over, so the delivery no longer waits for the stop.
+        assert_eq!((&woken["resume_source_kind"], &woken["workflow_command_id"]),
+            (&json!("activity_cancellation_acknowledged"), &request), "{woken}");
+        // The Server has written down the stop, so the delivery goes through.
         let (status, delivered) = server.call("POST", &route(&woken, "cancellation-scopes/deliver"), fence(&woken, at)).await;
         assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
         let (status, ended) = server.call("POST", &route(&woken, "complete"), fence(&woken, json!({"commands": [

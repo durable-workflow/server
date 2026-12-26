@@ -1,6 +1,7 @@
 //! Root cancellation keeps one durable request, budget and claim-time proof.
 //! Unsupported propagation remains explicit while the wider corpus is pending.
 use super::background_rows::Due;
+use super::cancellation_scopes::{cancellation_facts, stop_deadline, stop_limit};
 use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
@@ -226,10 +227,11 @@ impl Reach {
 #[derive(Default)]
 struct Held {
     /// Activities whose `wait_cancellation_completed` policy holds the
-    /// delivery until their workers acknowledge the stop (Server #958).
+    /// delivery until they have stopped (Server #958, #2095).
     activities: Vec<String>,
-    /// A child workflow under the same policy is still open.
-    child: bool,
+    /// Until when it waits for a child workflow under the same policy that is
+    /// still open.
+    child: Option<DateTime<Utc>>,
 }
 
 impl<DB: Backend> Store<DB>
@@ -697,7 +699,7 @@ where
                     .map_err(refusal)?;
             }
         }
-        if held.child || waiting_for_service.is_some() || !held.activities.is_empty() {
+        if held.child.is_some() || waiting_for_service.is_some() || !held.activities.is_empty() {
             let task_payload = DB::optional_document_row(&task, "payload")?;
             let turn = task_payload.as_ref().and_then(|payload| payload[super::workflow_turns::CLAIM_ORDINAL].as_i64());
             let at = now();
@@ -726,6 +728,9 @@ where
                 "cancellation_waiting_for_activity"
             };
             Self::release_held_activities(&mut tx, &run).await?;
+            if let Some(limit) = held.child {
+                Self::look_again(&mut tx, &run_id, limit).await?;
+            }
             // The prerequisite wakes a different task. Close this writer's
             // turn in the same transaction as releasing its claim.
             if let Some(ordinal) = turn {
@@ -785,7 +790,7 @@ where
     /// name another:
     /// - `try_cancel` cancels the live attempt and the delivery proceeds;
     /// - `wait_cancellation_completed` cancels it too, and returns the
-    ///   execution while its worker has not acknowledged the stop;
+    ///   execution until it has stopped (`end_stop_waits`);
     /// - `abandon` leaves the activity running, which needs its finite
     ///   schedule-to-close deadline (`ActivityAbandonment::prepare`).
     async fn cancel_activity_member(
@@ -814,6 +819,7 @@ where
             }
             "wait_cancellation_completed" => {
                 Self::deliver_activity_cancellation(tx, run_id, request_id, sequence, now()).await?;
+                Self::end_stop_waits(tx, run_id).await?;
                 Ok((!Self::activity_cancellation_resolved(tx, run_id, request_id, &execution).await?).then_some(execution))
             }
             _ => {
@@ -881,7 +887,7 @@ where
     /// `ActivityCancellationCompletion::resolved` for one execution under
     /// the request: it resolved before this request cancelled it, it was
     /// cancelled before any attempt started or between two attempts, or the
-    /// cancelled attempt's worker acknowledged the stop.
+    /// history has the stop of the cancelled attempt.
     pub(super) async fn activity_cancellation_resolved(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -945,8 +951,10 @@ where
             .is_some_and(|options| options["execution_mode"] == "local");
         if let Some(attempt_id) = &attempt_id {
             // Between two attempts, the last one keeps its own end.
-            Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2 AND activity_execution_id=$3 AND workflow_run_id=$4 AND status='running'")
-                .bind(DB::bind_time(at)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
+            let waits = DB::optional_document_row(&activity, "activity_options")?
+                .is_some_and(|options| options["cancellation_policy"] == "wait_cancellation_completed");
+            Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=CASE WHEN $1=1 THEN COALESCE(lease_expires_at,$2) ELSE NULL END,closed_at=COALESCE(closed_at,$3) WHERE id=$4 AND activity_execution_id=$5 AND workflow_run_id=$6 AND status='running'")
+                .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
             let attempt = Self::query("SELECT * FROM activity_attempts WHERE id=$1 AND activity_execution_id=$2 AND workflow_run_id=$3")
                 .bind(attempt_id).bind(&activity_id).bind(run_id).fetch_one(&mut **tx).await?;
             let mut live = DB::string(&attempt, "workflow_task_id")?;
@@ -1012,8 +1020,10 @@ where
         if events.iter().any(|event| event.kind == "ChildWorkflowScheduled" && event.payload["sequence"] == sequence) {
             if !super::cancellation_scopes::resolved_before(events, sequence, request_sequence) {
                 let boundary = Self::validate_child_cancellation_boundary(tx, &run_id, sequence, request_sequence).await?;
-                held.child |= boundary.policy != "abandon"
-                    && Self::prepare_child_cancellation(tx, task, request_id, context, sequence, &boundary, codec.clone()).await?;
+                if boundary.policy != "abandon" {
+                    held.child = held.child.max(
+                        Self::prepare_child_cancellation(tx, task, request_id, context, sequence, &boundary, codec.clone()).await?);
+                }
             }
             return Ok(());
         }
@@ -1342,7 +1352,7 @@ where
         }
         Self::query("UPDATE workflow_tasks SET lease_expires_at=NULL WHERE workflow_run_id=$1 AND status='completed'")
             .bind(&run_id).execute(&mut **tx).await?;
-        Self::query("UPDATE activity_attempts SET lease_expires_at=NULL WHERE workflow_run_id=$1 AND status='completed'")
+        Self::query("UPDATE activity_attempts SET lease_expires_at=NULL WHERE workflow_run_id=$1 AND status IN ('completed','cancelled')")
             .bind(&run_id).execute(&mut **tx).await?;
         Self::cancel_open_activities(tx, &run_id, Some(&request_id), activities, at, None).await?;
         for timer in timers {
@@ -1473,6 +1483,14 @@ where
         tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str, request_id: &str, payload: Value,
     ) -> Result<()> {
         Self::append(tx, run_id, "CooperativeCancellationRequested", payload, None, Some(request_id)).await?;
+        // A scope that waits for its steps to stop waits less long now.
+        let run = Self::query("SELECT cancellation_scope_recovery_until,cancellation_deadline_at FROM workflow_runs WHERE id=$1")
+            .bind(run_id).fetch_one(&mut **tx).await?;
+        if DB::optional_instant(&run, "cancellation_scope_recovery_until")?.is_some()
+            && let Some(deadline) = DB::optional_instant(&run, "cancellation_deadline_at")?
+        {
+            Self::look_again(tx, run_id, super::cleanup_lease::wait_limit(now(), deadline)).await?;
+        }
         match Self::request_scope_descendants(tx, run_id, super::cancellation_scopes::ROOT, super::cleanup_lease::SHORTEST_SECONDS).await {
             // The time is over already, as it can be for a parent's request.
             // The run's deadline closes it.
@@ -1722,6 +1740,161 @@ where
         );
         receipt["reason"] = Value::Null;
         Ok((StatusCode::ACCEPTED, receipt))
+    }
+}
+
+// How long a cancellation waits for the steps that it stopped (Server #2095).
+//
+// An activity or a child with the policy `wait_cancellation_completed` holds
+// the cancellation of its run or scope until it has stopped. Its worker can be
+// gone, or never notice. So every wait has an end, and what comes first counts:
+//
+// - the stop: the worker's confirmation or the late result of the attempt, or
+//   the end of the child
+// - for an activity, the end of the attempt's lease or of one of its time
+//   limits, because nobody works on it with the Server's knowledge any more
+// - the limit of the wait (`cleanup_lease::wait_limit`)
+//
+// The Server writes down the end of an activity's wait as the stop, in the
+// transaction that lets the delivery go on. SDK Go replays no delivery without
+// it. Until then, a cancelled attempt keeps `lease_expires_at`, and
+// `cancellation_scope_recovery_until` of its run says when to look again.
+const WAITING_STOPS: &str = "SELECT p.id AS attempt_id,p.lease_owner,p.lease_expires_at,p.workflow_task_id,e.id AS execution_id,e.sequence,e.heartbeat_deadline_at,e.close_deadline_at,e.schedule_to_close_deadline_at FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id WHERE p.workflow_run_id=$1 AND p.status='cancelled' AND p.lease_expires_at IS NOT NULL ORDER BY e.sequence";
+
+/// Runs whose cancellation waits for a step, and where a wait has ended. Only a
+/// cancelled run has a `cancellation_deadline_at`, so the scan reads no others.
+/// Scopes of other runs have time until the next repair pass.
+pub(super) const CANCELLATION_WAITS_ENDED: &str = "SELECT id FROM workflow_runs WHERE status='waiting' AND cancellation_deadline_at>$1 AND cancellation_scope_recovery_until<=$2 AND cancellation_delivery_sequence IS NULL AND NOT EXISTS (SELECT 1 FROM workflow_tasks t WHERE t.workflow_run_id=workflow_runs.id AND t.task_type='workflow' AND t.status IN ('ready','leased')) ORDER BY cancellation_deadline_at,id LIMIT $3";
+
+store_methods! {
+    /// The scheduler tick's part of the repair pass's `deadline_expired_task`:
+    /// a cleanup can be too short to wait for that pass.
+    pub(super) async fn resume_ended_waits(&self) -> Result<()> {
+        const PASS: &str = "cancellation_waits";
+        const BATCH: usize = 50;
+        let at = now();
+        let due = Self::query(CANCELLATION_WAITS_ENDED).bind(DB::bind_time(at)).bind(DB::bind_time(at))
+            .bind(self.failed_rows.limit(PASS, BATCH)).fetch_all(&self.pool).await?
+            .iter().map(|run| DB::string(run, "id").map(Due::run)).collect::<Result<Vec<_>>>()?;
+        let mut woke = false;
+        for run in &self.failed_rows.select(PASS, due, BATCH) {
+            let resumed = self.failed_rows.settle(PASS, run, self.deadline_expired_task(&run.id).await)?;
+            woke |= resumed.is_some_and(|(woke, _)| woke);
+        }
+        if woke {
+            self.wake.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Records the stop of every cancelled activity of an open run whose wait
+    /// is over, and wakes the delivery that it held. Returns whether it woke,
+    /// and when the next wait ends.
+    pub(super) async fn end_stop_waits(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(bool, Option<DateTime<Utc>>)> {
+        let mut woke = false;
+        let mut next: Option<DateTime<Utc>> = None;
+        for wait in Self::query(WAITING_STOPS).bind(run_id).fetch_all(&mut **tx).await? {
+            let (attempt, execution) = (DB::string(&wait, "attempt_id")?, DB::string(&wait, "execution_id")?);
+            let (run, facts) = Self::scope_run(tx, run_id).await?;
+            let events = Self::scope_events(tx, run_id).await?;
+            let Some(cancelled) = events.iter().find(|event| event.kind == "ActivityCancelled"
+                && event.payload["activity_execution_id"] == execution.as_str() && event.payload["activity_attempt_id"] == attempt.as_str())
+            else {
+                continue;
+            };
+            let (Some((request_id, root_request_id, requested_end)), Some(cleanup_ends), Some(limit)) = (cancellation_facts(&events, &facts, cancelled),
+                stop_deadline(&events, &facts, cancelled), stop_limit(&events, &facts, cancelled))
+            else {
+                continue;
+            };
+            let mut ends = (limit, "wait_limit");
+            for (column, evidence) in [
+                ("schedule_to_close_deadline_at", "schedule_to_close_timeout"),
+                ("close_deadline_at", "start_to_close_timeout"),
+                ("heartbeat_deadline_at", "heartbeat_timeout"),
+                ("lease_expires_at", "lease_expired"),
+            ] {
+                if let Some(at) = DB::optional_instant(&wait, column)? && at <= ends.0 {
+                    ends = (at, evidence);
+                }
+            }
+            let at = now();
+            if at < ends.0 {
+                next = Some(next.map_or(ends.0, |next| next.min(ends.0)));
+                continue;
+            }
+            let task_id = DB::string(&wait, "workflow_task_id")?;
+            let mut payload = json!({"sequence":DB::number(&wait,"sequence")?,"activity_execution_id":execution,
+                "activity_attempt_id":attempt,"lease_owner":DB::optional_string(&wait,"lease_owner")?,
+                "cancellation_history_event_id":cancelled.id,"request_id":request_id,"root_request_id":root_request_id,
+                "cleanup_deadline_at":requested_end,"callback_state":"stopped","evidence_source":ends.1,
+                "wait_ended_at":timestamp(ends.0),"acknowledged_at":timestamp(at),
+                "cleanup_ends_at":timestamp(cleanup_ends),"received_after_deadline":at >= cleanup_ends});
+            payload["task"] = cancelled.payload["task"].clone();
+            if cancelled.payload["local_activity"] == true {
+                // As in the worker's own receipt: the claim that ran it.
+                payload["task"] = events.iter().find(|event| event.kind == "ActivityStarted" && event.payload["activity_attempt_id"] == attempt.as_str())
+                    .map_or(Value::Null, |started| started.payload["task"].clone());
+                payload["execution_mode"] = json!("local");
+                payload["local_activity"] = json!(true);
+                payload["workflow_task_id"] = json!(task_id);
+            }
+            Self::append_by_command_id(tx, run_id, "ActivityCancellationAcknowledged", payload, Some(&task_id), &request_id).await?;
+            Self::stop_wait_ended(tx, &attempt).await?;
+            let receipt = Self::query("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 ORDER BY sequence DESC LIMIT 1")
+                .bind(run_id).fetch_one(&mut **tx).await?;
+            woke |= Self::resume_after_stop(tx, &run, &facts, &request_id, &execution, &DB::string(&receipt, "id")?).await?;
+            tx.summary_changed(run_id);
+        }
+        if let Some(next) = next {
+            Self::look_again(tx, run_id, next).await?;
+        }
+        Ok((woke, next))
+    }
+
+    /// History has the stop of this attempt.
+    pub(super) async fn stop_wait_ended(tx: &mut Transaction<'_, DB>, attempt_id: &str) -> Result<()> {
+        Self::query("UPDATE activity_attempts SET lease_expires_at=NULL WHERE id=$1 AND status='cancelled'")
+            .bind(attempt_id).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// The repair pass looks at a waiting run at this time, or earlier.
+    pub(super) async fn look_again(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>) -> Result<()> {
+        Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2 AND (cancellation_scope_recovery_until IS NULL OR cancellation_scope_recovery_until>$3)")
+            .bind(DB::bind_time(at)).bind(run_id).bind(DB::bind_time(at)).execute(&mut **tx).await?;
+        tx.summary_changed(run_id);
+        Ok(())
+    }
+
+    /// Ends the waits of a waiting run that are over, and wakes what they held.
+    /// Returns whether it woke, and when to look again.
+    pub(super) async fn resume_after_waits(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(bool, Option<DateTime<Utc>>)> {
+        let (stopped, next_stop) = Self::end_stop_waits(tx, run_id).await?;
+        let (scope, next_scope) = Self::resume_overdue_scope_delivery(tx, run_id).await?;
+        let (child, next_child) = Self::resume_after_child_wait(tx, run_id).await?;
+        Ok((stopped || scope || child, [next_stop, next_scope, next_child].into_iter().flatten().min()))
+    }
+
+    /// The same for a run whose cancellation waits for a child to end.
+    async fn resume_after_child_wait(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(bool, Option<DateTime<Utc>>)> {
+        let (run, facts) = Self::scope_run(tx, run_id).await?;
+        let (Some(request_id), Some(deadline)) = (facts.request_id.as_deref(), DB::optional_instant(&run, "cancellation_deadline_at")?) else {
+            return Ok((false, None));
+        };
+        if facts.status != "waiting" || DB::optional_number(&run, "cancellation_delivery_sequence")?.is_some() || Self::turn_open(tx, run_id).await? {
+            return Ok((false, None));
+        }
+        let limit = Self::scope_events(tx, run_id).await?.iter()
+            .filter(|event| event.kind == "ChildCancellationRequested" && event.command_id.as_deref() == Some(request_id)
+                && event.payload["policy"] == "wait_cancellation_completed")
+            .filter_map(|event| Some(super::cleanup_lease::wait_limit(event.recorded_at?, deadline)))
+            .max();
+        match limit {
+            Some(limit) if now() < limit => Ok((false, Some(limit))),
+            Some(_) => Ok((Self::resume_undelivered_cancellation(tx, &run, &DB::string(&run, "queue")?).await?.is_some(), None)),
+            None => Ok((false, None)),
+        }
     }
 }
 

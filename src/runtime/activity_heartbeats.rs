@@ -76,7 +76,8 @@ where
         let activity_status = DB::string(&activity, "status")?;
         let attempt_status = DB::string(&attempt, "status")?;
         let task_status = DB::string(&task, "status")?;
-        let expires = DB::optional_instant(&attempt, "lease_expires_at")?
+        // What a cancelled attempt has there is no lease (`end_stop_waits`).
+        let expires = DB::optional_instant(&attempt, "lease_expires_at")?.filter(|_| attempt_status != "cancelled")
             .or(DB::optional_instant(&task, "lease_expires_at")?);
         let activity_expiry = super::activity_deadlines::expired_kind::<DB>(&activity, now())?;
         // An activity abandoned at its run's cooperative close keeps working
@@ -263,6 +264,7 @@ where
                 "heartbeat_recorded":false,"lease_expires_at":observed["lease_expires_at"],
                 "last_heartbeat_at":observed["last_heartbeat_at"],"worker_session":observed["worker_session"],
                 "protocol_version":super::WORKER_PROTOCOL_VERSION,"server_capabilities":super::store::capabilities_slot()});
+            self.still_stopping(&mut tx, attempt_id, true).await?;
             tx.commit().await?;
             return Ok(response);
         }

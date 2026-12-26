@@ -421,3 +421,103 @@ async fn an_explicit_abandon_needs_a_deadline_and_a_cooperative_claim() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #2095: a worker that is alive and still stopping keeps the wait
+/// going with its heartbeats. Once they are missing, the wait ends.
+#[tokio::test]
+async fn heartbeats_of_a_stopping_activity_keep_the_cancellation_waiting() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (started, activity, request_id) = cancel_with_policy(&app, "still-stopping",
+        json!({"cancellation_policy":"wait_cancellation_completed","heartbeat_timeout":3})).await;
+    let (status, held) = deliver(&app, &cooperative_poll(&app, "workflow").await, &request_id).await;
+    assert_eq!((status, &held["reason"]), (StatusCode::OK, &json!("cancellation_waiting_for_activity")), "{held}");
+    let shown = request(&app, "GET", "/api/workflows/still-stopping/debug", Value::Null).await.1;
+    let reason = shown["execution"]["liveness_reason"].as_str().unwrap_or_default().to_owned();
+    assert!(reason.contains("activity stop-activity (attempt 1) has stopped, at the latest until"), "{reason}");
+    let before = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    for _ in 0..8 {
+        let (status, beat) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/heartbeat", activity["task_id"].as_str().unwrap()),
+            json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":activity["lease_owner"]}), "1.20").await;
+        assert_eq!((status, &beat["cancel_requested"], &beat["heartbeat_recorded"], &beat["lease_expires_at"]),
+            (StatusCode::OK, &json!(true), &json!(false), &Value::Null), "{beat}");
+        assert_eq!(cooperative_poll(&app, "workflow").await, Value::Null, "the activity is still stopping");
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    }
+    assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, before, "a heartbeat records nothing");
+    let mut turn = Value::Null;
+    for _ in 0..200 {
+        turn = cooperative_poll(&app, "workflow").await;
+        if turn.is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(turn["resume_source_kind"], "activity_cancellation_acknowledged", "{turn}");
+    let (status, delivered) = deliver(&app, &turn, &request_id).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let stop = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityCancellationAcknowledged").unwrap();
+    assert_eq!(stop["payload"]["evidence_source"], "heartbeat_timeout", "{stop}");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #2095: the activity's worker has no cooperative cancellation, so it
+/// can't acknowledge the stop. The run gets its cancellation after the
+/// activity's own result, and also when the worker never answers.
+#[tokio::test]
+async fn a_worker_that_cannot_acknowledge_does_not_take_the_cleanup() {
+    use super::scope_execution::{Outcome, report};
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let registered = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"plain-worker","task_queue":"plain","runtime":"php",
+        "supported_workflow_types":[],"supported_activity_types":["stop-activity"]}), "1.20").await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    register_cooperative(&app).await;
+    for (workflow, outcome, evidence) in [("plain-returns", Some(Outcome::Complete), "activity_result"), ("plain-throws", Some(Outcome::Fail), "activity_result"),
+        ("plain-silent", None, "start_to_close_timeout")]
+    {
+        let run = start(&app, workflow).await;
+        let task = cooperative_poll(&app, "workflow").await;
+        let (status, body) = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"stop-activity","queue":"plain",
+            "arguments":envelope(Payload::Array(vec![])),"start_to_close_timeout":if outcome.is_some() { 300 } else { 2 },
+            "cancellation_policy":"wait_cancellation_completed"}])).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+        let (status, claimed) = request_protocol(&app, "POST", "/api/worker/activity-tasks/poll",
+            json!({"worker_id":"plain-worker","task_queue":"plain","timeout_seconds":0}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {claimed}");
+        let activity = &claimed["task"];
+        let (status, requested) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"), json!({"cleanup_timeout_seconds":60})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{workflow}: {requested}");
+        let request_id = &requested["cancellation_request"]["request_id"];
+        let (status, held) = deliver(&app, &cooperative_poll(&app, "workflow").await, request_id).await;
+        assert_eq!((status, &held["reason"]), (StatusCode::OK, &json!("cancellation_waiting_for_activity")), "{workflow}: {held}");
+        let (status, refused) = acknowledge(&app, &activity["task_id"], &activity["activity_attempt_id"], &activity["lease_owner"], request_id).await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("activity_cancellation_acknowledgement_not_supported")), "{workflow}: {refused}");
+        if let Some(outcome) = outcome {
+            let (status, refused) = report(&app, activity, outcome).await;
+            assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("stale_attempt")), "{workflow}: {refused}");
+        }
+        let mut turn = Value::Null;
+        for _ in 0..200 {
+            turn = cooperative_poll(&app, "workflow").await;
+            if turn.is_object() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (status, delivered) = deliver(&app, &turn, request_id).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {delivered}");
+        let (status, ended) = finish_task(&app, &turn, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {ended}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let stops: Vec<&Value> = history.as_array().unwrap().iter()
+            .filter(|event| event["event_type"] == "ActivityCancellationAcknowledged").map(|event| &event["payload"]["evidence_source"]).collect();
+        assert_eq!(stops, [evidence], "{workflow}: {history}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
