@@ -28,6 +28,15 @@ pub(super) fn expiry(at: DateTime<Utc>, deadline: DateTime<Utc>, ordinary: i64) 
     deadline.min(at + Duration::seconds(ordinary.min(share)))
 }
 
+/// Until when a cancellation waits for a step that it stopped at `begun`, if
+/// the step's end never comes: a third of the time that is left for the
+/// cleanup, but at least [`SHORTEST_SECONDS`], and never more than half of it.
+/// So the workflow has at least half of that time to clean up.
+pub(super) fn wait_limit(begun: DateTime<Utc>, deadline: DateTime<Utc>) -> DateTime<Utc> {
+    let left = (deadline - begun).max(Duration::zero());
+    begun + (left / 3).max(Duration::seconds(SHORTEST_SECONDS)).min(left / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +46,8 @@ mod tests {
         let at = Utc::now();
         let lease = |left: i64, ordinary: i64| (expiry(at, at + Duration::seconds(left), ordinary) - at).num_seconds();
         assert_eq!([lease(600, 300), lease(180, 300), lease(60, 300), lease(30, 300), lease(12, 300), lease(8, 300)], [60, 60, 20, 15, 12, 8]);
+        let wait = |left: i64| (wait_limit(at, at + Duration::seconds(left)) - at).num_seconds();
+        assert_eq!([wait(600), wait(60), wait(30), wait(10), wait(-5)], [200, 20, 15, 5, 0]);
         assert_eq!([lease(600, 30), lease(600, 10), lease(-5, 300)], [30, 10, -5], "a shorter setting or the cleanup's end counts");
     }
 }

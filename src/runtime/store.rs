@@ -6486,6 +6486,7 @@ where
         // Expired root authority wins before any ordinary due timer fires.
         use super::background_rows::{Due, goes_on, one_by_one};
         goes_on("cancellation_deadlines", self.expire_cooperative_deadlines().await)?;
+        goes_on("cancellation_waits", self.resume_ended_waits().await)?;
         // An opted-in run reaches its work deadline even while idle (#1201).
         goes_on("timeout_cleanups", self.enter_due_timeout_cleanups().await)?;
         goes_on("activity_deadlines", self.expire_activity_deadlines().await)?;

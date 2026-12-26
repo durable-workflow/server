@@ -1011,10 +1011,10 @@ async fn stale_result_stop(outcome: Outcome, within_claim: bool) {
 
 /// Server #1991, #2054: a held delivery whose activity never answers, as when
 /// its worker has crashed, waits only until the scope's cleanup time is over,
-/// and nothing else would wake the run then. The maintenance pass leaves
-/// exactly one workflow task (`resume_source_kind:
-/// cancellation_scope_cleanup_ended`), however many passes run, and the worker
-/// delivers. A result that arrives later records its stop without another task.
+/// and nothing else would wake the run then. The maintenance pass records the
+/// stop with the reason `wait_limit` (Server #2095) and leaves exactly one
+/// workflow task, however many passes run, and the worker delivers. A result
+/// that arrives later records nothing.
 #[tokio::test]
 async fn a_held_scope_delivery_wakes_once_when_its_cleanup_time_is_over() {
     const PASS: &str = "/api/system/repair/pass";
@@ -1024,7 +1024,6 @@ async fn a_held_scope_delivery_wakes_once_when_its_cleanup_time_is_over() {
     let prepared_at = chrono::Utc::now();
     let held = hold(&app, "scope-cleanup-ends", 2).await;
     wait_for_history(&app, &held.delivering).await;
-    let preparation_id = ids(&app, &held.run["workflow_id"], &held.run["run_id"], "CancellationScopeDeliveryPrepared").await[0].clone();
     let (status, early) = request(&app, "POST", PASS, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{early}");
     if chrono::Utc::now() < prepared_at + chrono::Duration::seconds(2) {
@@ -1039,8 +1038,8 @@ async fn a_held_scope_delivery_wakes_once_when_its_cleanup_time_is_over() {
         + early["deadline_expired_tasks_created"].as_i64().unwrap(), 1, "{early} {first} {second}");
     let woken = claim(&app, "scope-worker", "test").await;
     assert!(woken.is_object(), "the end of the cleanup time wakes the run");
-    assert_eq!((&woken["resume_source_kind"], &woken["resume_source_id"]),
-        (&json!("cancellation_scope_cleanup_ended"), &preparation_id), "{woken}");
+    assert_eq!((&woken["resume_source_kind"], &woken["workflow_command_id"]),
+        (&json!("activity_cancellation_acknowledged"), &held.request_id), "{woken}");
     assert!(claim(&app, "scope-worker", "test").await.is_null(), "one workflow task");
     let (status, delivered) = task_call(&app, &woken, "cancellation-scopes/deliver", held.at.clone()).await;
     assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
@@ -1054,9 +1053,10 @@ async fn a_held_scope_delivery_wakes_once_when_its_cleanup_time_is_over() {
     assert_eq!((status, &late["reason"]), (StatusCode::CONFLICT, &json!("stale_attempt")), "{late}");
     let history = run_history(&app, &held.run["workflow_id"], &held.run["run_id"]).await;
     let receipts = events_of(&history, "ActivityCancellationAcknowledged");
-    assert_eq!((receipts.len(), &receipts[0]["payload"]["received_after_deadline"]), (1, &json!(true)), "{history}");
-    assert!(claim(&app, "scope-worker", "test").await.is_null(), "the late stop adds no task");
-    assert_eq!(resumes(&database, &held.run, "cancellation_scope_cleanup_ended").await, 1);
+    assert_eq!((receipts.len(), &receipts[0]["payload"]["received_after_deadline"], &receipts[0]["payload"]["evidence_source"]),
+        (1, &json!(true), &json!("wait_limit")), "{history}");
+    assert!(claim(&app, "scope-worker", "test").await.is_null(), "the late result adds no task");
+    assert_eq!(resumes(&database, &held.run, "activity_cancellation_acknowledged").await, 1);
 }
 
 /// Server #2063: an update's task doesn't deliver the scope's cancellation,

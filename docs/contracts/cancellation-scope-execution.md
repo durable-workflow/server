@@ -119,7 +119,9 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `cancellation_history_event_id`. A `wait_cancellation_completed` member
   holds the scope's delivery
   (`cancellation_scope_activity_stop_not_acknowledged`) until
-  `acknowledge-cancellation` names the scope's request. When the run is
+  `acknowledge-cancellation` names the scope's request, or until
+  [the wait ends](worker-cancellation.md#how-long-a-cancellation-waits)
+  (Server #2095). When the run is
   waiting with no workflow task open, because the delivering task ended
   before the acknowledgement, the acknowledgement leaves one workflow task
   (`resume_source_kind: activity_cancellation_acknowledged`) once the
@@ -143,15 +145,13 @@ needs worker protocol 1.20 and a claim from a worker that registered
   holds for the cancellation of a whole run (Server #2165).
   An activity that waits for its next attempt has no worker that could report
   a stop, so its cancellation is final at once.
-- A delivery waits for an activity to stop only until the scope's cleanup time
-  is over. If the run is then waiting with no workflow task open, the
-  maintenance pass leaves one workflow task with `resume_source_kind:
-  cancellation_scope_cleanup_ended`, `resume_source_id` (the
-  `CancellationScopeDeliveryPrepared` event) and `scope_id`, and the worker
-  delivers. This covers an activity whose worker never answers, for example
-  because it crashed. A stop that arrives after that time leaves the same task
-  if the maintenance pass has not yet done so. Each preparation gets at most one
-  such task, however many passes or late stops follow (Server #1991, #2054).
+- When the wait for an activity ends without a word from its worker, the Server
+  records the stop itself, with the reason in `evidence_source`, and wakes the
+  run as an acknowledgement would. When it ends for an open child, one workflow
+  task is left with `resume_source_kind: cancellation_scope_cleanup_ended`,
+  `resume_source_id` (the `CancellationScopeDeliveryPrepared` event) and
+  `scope_id`, and the worker delivers. Each preparation gets at most one such
+  task (Server #1991, #2054, #2095).
 - Shielded cleanup inside a delivered scope (a timer, or a prepared local
   activity) proves that delivery with `cancellation_cleanup` `{scope_id,
   request_id, delivery_history_event_id}` and is not a member
@@ -307,7 +307,10 @@ then `deliver` at the same boundary.
 - **Barrier.** `CancellationScopeDelivered` is recorded once every member
   is ready. `try_cancel` and `abandon` children are ready when their receipt
   is recorded. A `wait_cancellation_completed` child, or one that was
-  `already_terminal`, needs its resolution. Until then `deliver` answers 409
+  `already_terminal`, needs its resolution. In a cancelled run, an open child
+  holds the scope only until
+  [the wait ends](worker-cancellation.md#how-long-a-cancellation-waits); its
+  `ready` then stays false. Until then `deliver` answers 409
   with `delivered: false` and `reason:
   "cancellation_scope_child_completion_not_established"`, with the receipts
   recorded so far. The child's close resolves the parent's child call and

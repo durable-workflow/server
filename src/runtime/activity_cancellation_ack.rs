@@ -146,6 +146,7 @@ store_methods! {
         let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
             .bind(&run_id).fetch_one(&mut *tx).await?;
         let event = DB::string(&event, "id")?;
+        Self::stop_wait_ended(&mut tx, attempt_id).await?;
         let resumed = Self::resume_after_stop(&mut tx, &run_row, &facts, request_id, &execution_id, &event).await?;
         tx.summary_changed(&run_id);
         tx.commit().await?;
@@ -158,7 +159,7 @@ store_methods! {
     /// A whole-run delivery held for this stop resumes (Server #958), and so
     /// does a scope's (Server #1946), also once its cleanup time is over
     /// (Server #1991).
-    async fn resume_after_stop(tx: &mut Transaction<'_, DB>, run: &DB::Row, facts: &super::cancellation_scopes::RunFacts, request_id: &str,
+    pub(super) async fn resume_after_stop(tx: &mut Transaction<'_, DB>, run: &DB::Row, facts: &super::cancellation_scopes::RunFacts, request_id: &str,
         execution_id: &str, event: &str) -> Result<bool>
     {
         if facts.request_id.as_deref() == Some(request_id) {
@@ -264,7 +265,7 @@ store_methods! {
         let mut payload = json!({"sequence":DB::number(activity,"sequence")?,"activity_execution_id":execution_id,
             "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancelled.id,
             "request_id":request_id,"root_request_id":root_request_id,"cleanup_deadline_at":micros(deadline),
-            "callback_state":"stopped","evidence_source":super::cancellation_scopes::RESULT_EVIDENCE,"acknowledged_at":micros(at),
+            "callback_state":"stopped","evidence_source":"activity_result","acknowledged_at":micros(at),
             "cleanup_ends_at":micros(ends),"received_after_deadline":at >= ends});
         payload["task"] = Self::task_snapshot(task)?;
         Self::append_by_command_id(tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(task_id), &request_id).await?;
@@ -273,6 +274,7 @@ store_methods! {
         let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
             .bind(&run_id).fetch_one(&mut **tx).await?;
         let event = DB::string(&event, "id")?;
+        Self::stop_wait_ended(tx, attempt_id).await?;
         let resumed = Self::resume_after_stop(tx, &run_row, &facts, &request_id, &execution_id, &event).await?;
         tx.summary_changed(&run_id);
         Ok(Some(resumed))
@@ -380,6 +382,7 @@ store_methods! {
         let event = Self::query("SELECT h.id FROM workflow_history_events h JOIN workflow_runs r ON r.id=h.workflow_run_id AND r.last_history_sequence=h.sequence WHERE h.workflow_run_id=$1")
             .bind(&run_id).fetch_one(&mut **tx).await?;
         let event = DB::string(&event, "id")?;
+        Self::stop_wait_ended(tx, attempt_id).await?;
         Self::resume_activity_cancellation_wait(tx, &run_id, request_id, &execution_id, &event).await?;
         tx.summary_changed(&run_id);
         Ok(json!({"acknowledged":true,"duplicate":false,"reason":null,"history_event_id":event}))

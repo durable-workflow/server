@@ -53,6 +53,9 @@ enum End {
     ChildContinuedCompleted,
     /// The child continues as new, and that run times out.
     ChildContinuedTimedOut,
+    /// Never, as far as the Server can tell: the worker is gone or silent, and
+    /// the wait ends for this reason (Server #2095).
+    Lost(&'static str),
 }
 
 impl End {
@@ -143,6 +146,7 @@ impl Case<'_> {
                         command["start_to_close_timeout"] = json!(if field.starts_with("schedule_to_close") { 1 } else { 300 });
                         command[field] = json!(1);
                     }
+                    End::Lost(field) if command.get(field).is_some() || field == "heartbeat_timeout" => command[field] = json!(2),
                     End::RetryAfterFailure => command["retry_policy"] = json!({"max_attempts": 3, "backoff_seconds": [600]}),
                     End::RetryAfterTimeout => {
                         command["start_to_close_timeout"] = json!(1);
@@ -192,6 +196,13 @@ impl Case<'_> {
             Err(format!("no {event}"))
         };
         match (self.step, self.end) {
+            (_, End::Lost("lease_expired")) => {
+                let past = "2020-01-02 03:04:05.000000";
+                self.database.execute(sqlx::AssertSqlSafe(format!("UPDATE activity_attempts SET lease_expires_at='{past}' WHERE lease_expires_at IS NOT NULL"))).await;
+                self.database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET cancellation_scope_recovery_until='{past}' WHERE cancellation_scope_recovery_until IS NOT NULL"))).await;
+                Ok(())
+            }
+            (_, End::Lost(_)) => Ok(()),
             ("activity", End::TimedOut(_)) => kind("ActivityTimedOut").await,
             ("activity", End::RetryAfterTimeout) => kind("ActivityRetryScheduled").await,
             ("activity", _) => {
@@ -274,8 +285,44 @@ impl Case<'_> {
     }
 
     async fn request_run(&self) -> Check {
-        let (status, body) = request(self.app, "POST", &format!("/api/workflows/{}/cancel", self.workflow), json!({"cleanup_timeout_seconds": 300})).await;
+        let (status, body) = request(self.app, "POST", &format!("/api/workflows/{}/cancel", self.workflow), json!({"cleanup_timeout_seconds": self.cleanup_seconds()})).await;
         ensure!(status == StatusCode::ACCEPTED, "request: {status} {body}");
+        Ok(())
+    }
+
+    fn cleanup_seconds(&self) -> i64 {
+        match (self.end, self.cancel) {
+            // The run waits for half of it, and the scope for all of it.
+            (End::Lost("wait_limit"), Cancel::Scope) => 3,
+            (End::Lost("wait_limit"), _) => 6,
+            _ => 300,
+        }
+    }
+
+    /// The wait has ended without a word from the worker. History says why, and
+    /// what the worker says now changes nothing.
+    async fn check_lost(&self, leased: &Value, why: &str) -> Check {
+        let stops = |history: &Value| history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityCancellationAcknowledged")
+            .map(|event| event["payload"]["evidence_source"].clone()).collect::<Vec<_>>();
+        let before = self.history().await;
+        if self.step == "child" {
+            ensure!(!kinds(&before).contains("ChildRunC") && !has(&before, "ChildCancellationResolved"), "the child has ended: {}", kinds(&before));
+            return Ok(());
+        }
+        ensure!(stops(&before) == [json!(why)], "stops {:?}", stops(&before));
+        let path = |route: &str| format!("/api/worker/activity-tasks/{}/{route}", leased["task_id"].as_str().unwrap());
+        let late = json!({"activity_attempt_id": leased["activity_attempt_id"], "lease_owner": leased["lease_owner"]});
+        let mut result = late.clone();
+        result["result"] = envelope(Payload::Long(1));
+        let (status, body) = post(self.app, &path("complete"), result).await;
+        ensure!(status == StatusCode::CONFLICT && body["reason"] == "stale_attempt", "late result: {status} {body}");
+        let mut stopped = late.clone();
+        stopped["request_id"] = self.request_id(if self.cancel == Cancel::Run { REQUEST } else { "CancellationScopeRequested" }).await?;
+        let (status, body) = post(self.app, &path("acknowledge-cancellation"), stopped).await;
+        ensure!(status == StatusCode::OK && body["duplicate"] == true, "late confirmation: {status} {body}");
+        let (status, body) = post(self.app, &path("heartbeat"), late).await;
+        ensure!(status == StatusCode::OK && body["cancel_requested"] == true, "late heartbeat: {status} {body}");
+        ensure!(self.history().await == before, "a late answer changed the history");
         Ok(())
     }
 
@@ -297,7 +344,7 @@ impl Case<'_> {
             command
         };
         let stop = scope.iter().filter(|_| self.cancel == Cancel::Scope)
-            .map(|scope| json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "stop", "cleanup_timeout_seconds": 300})).collect::<Vec<_>>();
+            .map(|scope| json!({"type": "request_scope_cancellation", "scope_id": scope, "reason": "stop", "cleanup_timeout_seconds": self.cleanup_seconds()})).collect::<Vec<_>>();
         let timer = scoped(json!({"type": "start_timer", "delay_seconds": 600}));
 
         // The step starts, and what will end it is leased.
@@ -403,9 +450,25 @@ impl Case<'_> {
                 let (queue, kind) = if self.step == "child" { ("kids", "workflow") } else { return Err(format!("held for an open {}: {delivered}", self.step)); };
                 finish(app, &next(app, queue, kind).await?, json!([{"type": "complete_workflow", "result": envelope(Payload::Long(1))}])).await?;
             }
+            // The end of a scope's own wait is found by the repair pass, which
+            // doesn't run by itself here.
+            for _ in 0..50 {
+                if !matches!(self.end, End::Lost(_)) || self.cancel != Cancel::Scope {
+                    break;
+                }
+                let (status, passed) = request(app, "POST", "/api/system/repair/pass", json!({})).await;
+                ensure!(status == StatusCode::OK, "repair pass: {status} {passed}");
+                if passed["deadline_expired_tasks_created"] != 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             task = next(app, "test", "workflow").await.map_err(|error| format!("{error} after {delivered}"))?;
         }
         ensure!(delivered["delivered"] == true, "not delivered: {}", delivered["reason"]);
+        if let End::Lost(why) = self.end {
+            self.check_lost(&leased, why).await?;
+        }
 
         // The cleanup goes on, and the workflow ends its own run.
         let (status, body) = call(app, &task, "complete", json!({"commands": [{"type": "complete_workflow", "result": envelope(Payload::Long(1))}]})).await;
@@ -452,6 +515,8 @@ async fn table(step: &'static str, policies: &[&'static str], ends: &[End], mome
                         || when == When::Held && policy != "wait_cancellation_completed"
                         // A child that holds a request isn't retried.
                         || when == When::Held && end == End::ChildRetriedCompleted
+                        // It has the cleanup time of its scope, and then ends.
+                        || step == "child" && matches!(end, End::Lost(_)) && cancel == Cancel::Scope
                         // Server #2089: a stop is awaited although the attempt
                         // has ended and only its retry is left.
                         || when != When::Held && policy == "wait_cancellation_completed"
@@ -498,6 +563,19 @@ async fn table(step: &'static str, policies: &[&'static str], ends: &[End], mome
     runtime.close().await;
     database.remove().await;
     assert!(failures.is_empty(), "{} of {cases} cases failed:\n  {}", failures.len(), failures.join("\n  "));
+}
+
+/// Server #2095: whatever happens to the worker of a step that has to stop
+/// first, the workflow gets its cancellation while it can still clean up.
+#[tokio::test]
+async fn a_lost_or_silent_worker_does_not_take_the_cleanup() {
+    table("activity", &["wait_cancellation_completed"], &[End::Lost("lease_expired"), End::Lost("heartbeat_timeout"), End::Lost("start_to_close_timeout"), End::Lost("wait_limit")],
+        &[When::Held]).await;
+}
+
+#[tokio::test]
+async fn a_child_that_does_not_end_does_not_take_the_cleanup() {
+    table("child", &["wait_cancellation_completed"], &[End::Lost("wait_limit")], &[When::Held]).await;
 }
 
 const POLICIES: [&str; 2] = ["try_cancel", "wait_cancellation_completed"];

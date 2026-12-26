@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 const CENSUS: &str = "SELECT waits.*,tasks.*,(SELECT COUNT(*) FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received') AS received_signals,(SELECT COUNT(*) FROM workflow_failures WHERE workflow_run_id=$2) AS failures FROM \
     (SELECT COUNT(CASE WHEN status='open' OR source_status='timed_out' THEN 1 END) AS waits,COUNT(CASE WHEN kind='update' AND status='open' THEN 1 END) AS updates FROM workflow_run_waits WHERE workflow_run_id=$3) waits CROSS JOIN \
     (SELECT COUNT(CASE WHEN repair_count>0 THEN 1 END) AS repairs,COUNT(CASE WHEN status IN ('ready','leased') AND blocked_since IS NOT NULL THEN 1 END) AS blocked_tasks,MAX(CASE WHEN status='completed' THEN leased_at END) AS last_turn FROM workflow_tasks WHERE workflow_run_id=$4 AND task_type='workflow') tasks";
+const STOPPING_ACTIVITY: &str = "SELECT e.activity_type,p.attempt_number FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id WHERE p.workflow_run_id=$1 AND p.status='cancelled' AND p.lease_expires_at IS NOT NULL ORDER BY e.sequence LIMIT 1";
 const TASK: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND status IN ('ready','leased') ORDER BY CASE WHEN status='leased' AND lease_expires_at<=$2 THEN 0 ELSE 1 END,CASE WHEN status='leased' THEN 0 ELSE 1 END,CASE WHEN available_at IS NULL THEN 1 ELSE 0 END,available_at,CASE WHEN created_at IS NULL THEN 1 ELSE 0 END,created_at,id LIMIT 1";
 const LAST_TURN: &str = "SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1";
 const BLOCKED_TASK: &str = "SELECT last_error FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') AND blocked_since IS NOT NULL ORDER BY id DESC LIMIT 1";
@@ -162,13 +163,14 @@ store_methods! {
         // A cancelled scope, too, is delivered once its steps have stopped.
         let scope_until = DB::optional_instant(run, "cancellation_scope_recovery_until")?.filter(|until| *until > at);
         if wait.is_none() && (stopping || idle && scope_until.is_some()) {
-            let (what, deadline) = if stopping {
-                ("run", DB::optional_instant(run, "cancellation_deadline_at")?)
-            } else {
-                ("cancellation scope", scope_until)
+            let what = if stopping { "run" } else { "cancellation scope" };
+            let deadline = if stopping && scope_until.is_none() { DB::optional_instant(run, "cancellation_deadline_at")? } else { scope_until };
+            let steps = match Self::query(STOPPING_ACTIVITY).bind(run_id).fetch_optional(&mut **tx).await? {
+                Some(activity) => format!("activity {} (attempt {}) has stopped", DB::string(&activity, "activity_type")?, DB::number(&activity, "attempt_number")?),
+                None => "its steps have stopped".into(),
             };
             let until = deadline.map(|at| format!(", at the latest until {}", json_time(at))).unwrap_or_default();
-            summary.waits("waiting_for_cancellation".into(), format!("The {what} was cancelled. The Server waits until its steps have stopped{until}."));
+            summary.waits("waiting_for_cancellation".into(), format!("The {what} was cancelled. The Server waits until {steps}{until}."));
             summary.wait = Some(SummaryWait {
                 kind: "cancellation",
                 id: format!("cancellation:{run_id}"),

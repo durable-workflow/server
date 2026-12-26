@@ -27,9 +27,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) const ROOT: &str = "root";
-/// The evidence source of a stop receipt that an attempt's own result
-/// recorded (Server #1991).
-pub(super) const RESULT_EVIDENCE: &str = "activity_result";
 /// The resume source of the task left when the cleanup time of a held
 /// delivery is over, so that the worker delivers it (Server #1991, #2054).
 pub(super) const CLEANUP_ENDED_RESUME: &str = "cancellation_scope_cleanup_ended";
@@ -427,12 +424,12 @@ fn context_deadline(context: &Value) -> Option<DateTime<Utc>> {
 
 /// The run request's `CancellationContext`, from its requested event.
 fn run_context<'a>(events: &'a [Event], run: &RunFacts) -> Option<&'a Value> {
+    run_request(events, run).map(|event| &event.payload["cancellation"]).filter(|context| context.is_object())
+}
+
+fn run_request<'a>(events: &'a [Event], run: &RunFacts) -> Option<&'a Event> {
     let request = run.request_id.as_deref()?;
-    events
-        .iter()
-        .find(|event| event.kind == "CooperativeCancellationRequested" && event.command_id.as_deref() == Some(request))
-        .map(|event| &event.payload["cancellation"])
-        .filter(|context| context.is_object())
+    events.iter().find(|event| event.kind == "CooperativeCancellationRequested" && event.command_id.as_deref() == Some(request))
 }
 
 /// `ScopedCancellationContext::fromRunContext` for a root request.
@@ -570,6 +567,19 @@ fn cleanup_end(events: &[Event], run: &RunFacts, preparation: &Event) -> DateTim
         let request = preparation.payload["scope_id"].as_str().and_then(|scope| accepted(events, scope).ok().flatten());
         cleanup_time::end(request.map_or(&Value::Null, |request| &request.payload), preparation.recorded_at.unwrap_or_default(), run_ends(events, run))
     })
+}
+
+/// Until when a prepared scope waits for its steps to stop, at the latest: as
+/// long as its cleanup time lasts, and in a cancelled run no longer than the
+/// run itself waits, so that the run still gets its cleanup (Server #2095).
+fn wait_end(events: &[Event], run: &RunFacts, preparation: &Event) -> DateTime<Utc> {
+    let own = cleanup_end(events, run, preparation);
+    let Some(request) = run_request(events, run) else {
+        return own;
+    };
+    let begun = preparation.recorded_at.max(request.recorded_at).unwrap_or_default();
+    instant(&request.payload["cancellation"]["cleanup_deadline_at"])
+        .map_or(own, |ends| own.min(super::cleanup_lease::wait_limit(begun, ends)))
 }
 
 /// The same for the preparation with this ID.
@@ -1718,8 +1728,8 @@ fn child_cancellation(member: &Value, receipt: &Event, resolved: Option<&Event>)
 
 /// `ScopedChildCancellationDelivery::assertReady` for one reference: each
 /// child has its receipt, and a waited or already closed one its
-/// resolution after it.
-fn children_ready(events: &[Event], reference: &Reference) -> Result<()> {
+/// resolution after it. Once the wait is `over`, an open child holds nothing.
+fn children_ready(events: &[Event], reference: &Reference, over: bool) -> Result<()> {
     for member in &reference.child_members {
         let receipt = child_receipt(events, reference, member, "ChildCancellationRequested")?
             .ok_or_else(|| no("cancellation_scope_child_delivery_not_established"))?;
@@ -1727,6 +1737,9 @@ fn children_ready(events: &[Event], reference: &Reference) -> Result<()> {
             continue;
         }
         let resolved = child_receipt(events, reference, member, "ChildCancellationResolved")?;
+        if over && resolved.is_none() && receipt.payload["request_outcome"] != "already_terminal" {
+            continue;
+        }
         if resolved.is_none_or(|resolved| resolved.sequence <= receipt.sequence) {
             return Err(no("cancellation_scope_child_completion_not_established"));
         }
@@ -2181,6 +2194,8 @@ store_methods! {
         if preparing {
             return Ok(response);
         }
+        // A delivery that has to wait does so no longer than this.
+        Self::look_again(tx, run_id, wait_end(&events, &facts, &preparation)).await?;
         let scopes = scopes(&events, run_id)?;
         if let Err(error) = operation_addresses(&events, &scopes) {
             return Self::scope_partial(response, error);
@@ -2270,6 +2285,7 @@ store_methods! {
                 }
             }
         }
+        Self::end_stop_waits(tx, run_id).await?;
         match self.write_boundary(tx, task_id, run_id, owner, attempt, scope_id, request_id, boundary, false).await {
             Ok(delivery) => {
                 frame(&mut response, run_id, &delivery.payload, &preparation.id);
@@ -2430,15 +2446,12 @@ store_methods! {
         Ok(Event { id: event_id, sequence, kind: kind.to_owned(), payload: Arc::new(payload), command_id: None, recorded_at: Some(now()) })
     }
 
-    /// `renewHosting`: raises the run's scope recovery horizon to the end of
-    /// the scope's cleanup time and renews the claim's cleanup lease.
+    /// `renewHosting`: looks at the run again when the scope's cleanup time
+    /// ends, and renews the claim's cleanup lease.
     async fn renew_hosting(&self, tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, until: Option<DateTime<Utc>>) -> Result<()> {
         let (run, _) = Self::scope_run(tx, run_id).await?;
-        if let Some(captured) = until
-            && DB::optional_instant(&run, "cancellation_scope_recovery_until")?.is_none_or(|until| captured > until)
-        {
-            Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2")
-                .bind(DB::bind_time(captured)).bind(run_id).execute(&mut **tx).await?;
+        if let Some(until) = until {
+            Self::look_again(tx, run_id, until).await?;
         }
         let expires = self.renewed_workflow_lease(&run, &self.task_row(tx, task_id).await?)?;
         Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2").bind(DB::bind_time(expires)).bind(task_id).execute(&mut **tx).await?;
@@ -2447,20 +2460,20 @@ store_methods! {
     }
 
     /// The delivery barrier (`writeBoundary` while recording): every frozen
-    /// member and descendant has its fence. It waits for an activity to stop
-    /// only until the cleanup time is over (Server #2054).
+    /// member and descendant has its fence, and what it waits for has stopped
+    /// or its wait is over (`end_stop_waits`, `wait_end`).
     async fn assert_scope_ready(tx: &mut Transaction<'_, DB>, events: &[Event], scopes: &[Scope], facts: &RunFacts, context: &Value,
         preparation: &Event) -> Result<()>
     {
-        let over = now() >= cleanup_end(events, facts, preparation);
+        let over = now() >= wait_end(events, facts, preparation);
         for member in preparation.payload["activity_members"].as_array().into_iter().flatten() {
-            Self::activity_ready(tx, events, facts, context, member["sequence"].as_i64().unwrap_or_default(), over).await?;
+            Self::activity_ready(tx, events, facts, context, member["sequence"].as_i64().unwrap_or_default()).await?;
         }
         let own = reference(events, scopes, facts, preparation.payload["scope_id"].as_str().unwrap_or_default(), Some(&preparation.id))?
             .ok_or_else(|| no("cancellation_scope_preparation_reference_invalid"))?;
         waits_ready(events, facts, &own)?;
         Self::timers_ready(tx, events, facts, &own).await?;
-        children_ready(events, &own)?;
+        children_ready(events, &own, over)?;
         for member in preparation.payload["descendant_members"].as_array().into_iter().flatten() {
             let scope_id = member["scope_id"].as_str().unwrap_or_default();
             let descendant = reference(events, scopes, facts, scope_id, Some(&preparation.id))?
@@ -2483,11 +2496,11 @@ store_methods! {
                 return Err(no("cancellation_scope_descendant_delivery_pending"));
             }
             for activity in &descendant.activity_members {
-                Self::activity_ready(tx, events, facts, &descendant.context, activity["sequence"].as_i64().unwrap_or_default(), over).await?;
+                Self::activity_ready(tx, events, facts, &descendant.context, activity["sequence"].as_i64().unwrap_or_default()).await?;
             }
             waits_ready(events, facts, &descendant)?;
             Self::timers_ready(tx, events, facts, &descendant).await?;
-            children_ready(events, &descendant)?;
+            children_ready(events, &descendant, over)?;
         }
         Ok(())
     }
@@ -2600,9 +2613,8 @@ store_methods! {
         Ok(child_cancellation(member, &requested, resolved.as_ref()))
     }
 
-    /// `ScopedActivityDeliveryPolicy::assertReady` for one sequence. Once the
-    /// cleanup time is `over`, nothing waits for a stop any more.
-    async fn activity_ready(tx: &mut Transaction<'_, DB>, events: &[Event], facts: &RunFacts, context: &Value, sequence: i64, over: bool) -> Result<()> {
+    /// `ScopedActivityDeliveryPolicy::assertReady` for one sequence.
+    async fn activity_ready(tx: &mut Transaction<'_, DB>, events: &[Event], facts: &RunFacts, context: &Value, sequence: i64) -> Result<()> {
         let invalid = || no("cancellation_scope_activity_history_invalid");
         for scheduled in events.iter().filter(|event| event.kind == "ActivityScheduled" && event.payload["sequence"] == sequence) {
             let execution = scheduled.payload["activity_execution_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?;
@@ -2637,7 +2649,7 @@ store_methods! {
             if !established {
                 return Err(no("cancellation_scope_activity_fence_not_established"));
             }
-            if policy == "wait_cancellation_completed" && !over && !activity_resolved(events, facts, execution) {
+            if policy == "wait_cancellation_completed" && !activity_resolved(events, facts, execution) {
                 return Err(no("cancellation_scope_activity_stop_not_acknowledged"));
             }
         }
@@ -2977,9 +2989,9 @@ store_methods! {
         };
         let mut receipt = fenced_activity(&event, &context);
         if policy == "wait_cancellation_completed" {
+            Self::end_stop_waits(tx, run_id).await?;
             let events = Self::scope_events(tx, run_id).await?;
-            let over = cleanup_end_of(&events, &facts, &preparation.event_id).is_none_or(|end| now() >= end);
-            receipt["waiting_for_stop"] = json!(!over && !activity_resolved(&events, &facts, execution_id));
+            receipt["waiting_for_stop"] = json!(!activity_resolved(&events, &facts, execution_id));
         }
         Ok(receipt)
     }
@@ -3052,8 +3064,10 @@ store_methods! {
         if let Some(attempt) = attempt {
             let attempt_id = DB::string(attempt, "id")?;
             if DB::string(attempt, "status")? == "running" {
-                Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
-                    .bind(DB::bind_time(at)).bind(&attempt_id).execute(&mut **tx).await?;
+                let waits = scope.is_some() && DB::optional_document_row(execution, "activity_options")?
+                    .is_some_and(|options| options["cancellation_policy"] == "wait_cancellation_completed");
+                Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=CASE WHEN $1=1 THEN COALESCE(lease_expires_at,$2) ELSE NULL END,closed_at=COALESCE(closed_at,$3) WHERE id=$4")
+                    .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&attempt_id).execute(&mut **tx).await?;
             }
             let attempt = Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(&attempt_id).fetch_one(&mut **tx).await?;
             attempt_snapshot = json!({"id": attempt_id, "activity_execution_id": execution_id, "task_id": DB::string(&attempt, "workflow_task_id")?,
@@ -3232,8 +3246,8 @@ store_methods! {
         Ok(true)
     }
 
-    /// Server #1991, #2054: a scope's delivery waits for an activity to stop
-    /// only until the cleanup time is over. While the run waits with no
+    /// Server #1991, #2054: a scope's delivery waits for its steps to stop
+    /// only until `wait_end`. While the run waits with no
     /// workflow task open, one workflow task is left for the first such
     /// preparation (`resume_source_kind: cancellation_scope_cleanup_ended`,
     /// `resume_source_id`: the preparation), and the worker delivers. Each
@@ -3255,7 +3269,7 @@ store_methods! {
         let mut woken = None;
         let mut later: Option<DateTime<Utc>> = None;
         for preparation in events.iter().filter(|event| event.kind == "CancellationScopeDeliveryPrepared") {
-            let deadline = cleanup_end(&events, &facts, preparation);
+            let deadline = wait_end(&events, &facts, preparation);
             let scope_id = preparation.payload["scope_id"].as_str().unwrap_or_default();
             let held = (|| -> Result<bool> {
                 Ok(recorded(&events, &scopes, scope_id)?.is_none()
@@ -3308,7 +3322,7 @@ store_methods! {
     {
         let open = Self::query("SELECT id,status,lease_expires_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
             .bind(run_id).fetch_all(&mut **tx).await?;
-        let (run, facts) = Self::scope_run(tx, run_id).await?;
+        let (_, facts) = Self::scope_run(tx, run_id).await?;
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
         assert_scope(&scopes, scope_id)?;
@@ -3381,10 +3395,7 @@ store_methods! {
         let horizon = cleanup_time::end(&payload, now(), current.run_ends);
         let event_id = Self::append_returning(tx, run_id, "CancellationScopeRequested", payload, None, None).await?;
         Self::scope_progress(tx, run_id).await?;
-        if DB::optional_instant(&run, "cancellation_scope_recovery_until")?.is_none_or(|until| horizon > until) {
-            Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2")
-                .bind(DB::bind_time(horizon)).bind(run_id).execute(&mut **tx).await?;
-        }
+        Self::look_again(tx, run_id, horizon).await?;
         let (run, _) = Self::scope_run(tx, run_id).await?;
         let expiry = Self::lease_expiry(&run, lease_seconds)?;
         for task in &open {
@@ -3670,14 +3681,12 @@ fn stop_receipt<'a>(events: &'a [Event], facts: &RunFacts, cancelled: &Event) ->
         return None;
     }
     let local = cancelled.payload["local_activity"] == true;
-    // A remote attempt's stop is its worker's acknowledgement or the
-    // attempt's own late result (Server #1991, #2165).
-    let source = |source: &Value| {
-        if local {
-            source == "workflow_worker"
-        } else {
-            source == "activity_worker" || source == RESULT_EVIDENCE
-        }
+    // Who said so: the worker itself, the attempt's own late result (Server
+    // #1991, #2165), or the Server, when the wait was over (Server #2095).
+    let source = |source: &Value| match source.as_str() {
+        Some("workflow_worker") => local,
+        Some("activity_worker" | "activity_result") => !local,
+        source => source.is_some(),
     };
     events.iter().find(|event| {
         event.kind == "ActivityCancellationAcknowledged"
@@ -3700,14 +3709,29 @@ fn stop_receipt<'a>(events: &'a [Event], facts: &RunFacts, cancelled: &Event) ->
 /// with the run's cancellation. Its worker repeats an unanswered confirmation
 /// of the stop until then.
 pub(super) fn stop_deadline(events: &[Event], facts: &RunFacts, cancelled: &Event) -> Option<DateTime<Utc>> {
-    let Some(scope_id) = cancelled.payload.get("cancellation_scope").map(|snapshot| &snapshot["scope_id"]) else {
-        return instant(&run_context(events, facts)?["cleanup_deadline_at"]);
-    };
-    events.iter().rev()
+    match stopping_preparation(events, cancelled) {
+        Some(preparation) => preparation.map(|preparation| cleanup_end(events, facts, preparation)),
+        None => instant(&run_context(events, facts)?["cleanup_deadline_at"]),
+    }
+}
+
+/// Until when the delivery waits for a cancelled activity to stop, at the
+/// latest.
+pub(super) fn stop_limit(events: &[Event], facts: &RunFacts, cancelled: &Event) -> Option<DateTime<Utc>> {
+    match stopping_preparation(events, cancelled) {
+        Some(preparation) => preparation.map(|preparation| wait_end(events, facts, preparation)),
+        None => Some(super::cleanup_lease::wait_limit(cancelled.recorded_at?, stop_deadline(events, facts, cancelled)?)),
+    }
+}
+
+/// The preparation that cancelled an activity of a scope; `None` if the run's
+/// own cancellation did.
+fn stopping_preparation<'a>(events: &'a [Event], cancelled: &Event) -> Option<Option<&'a Event>> {
+    let scope_id = &cancelled.payload.get("cancellation_scope")?["scope_id"];
+    Some(events.iter().rev()
         .find(|event| event.kind == "CancellationScopeDeliveryPrepared" && event.sequence < cancelled.sequence
             && (event.payload["scope_id"] == *scope_id
-                || event.payload["descendant_members"].as_array().into_iter().flatten().any(|member| member["scope_id"] == *scope_id)))
-        .map(|preparation| cleanup_end(events, facts, preparation))
+                || event.payload["descendant_members"].as_array().into_iter().flatten().any(|member| member["scope_id"] == *scope_id))))
 }
 
 /// An activity fence's request, root request and cleanup deadline: the

@@ -785,7 +785,7 @@ store_methods! {
     /// is enforced under a control task; another expired deadline gets a
     /// workflow task, and native closes the run when that task runs. Returns
     /// whether a task was created and whether a cleanup deadline was enforced.
-    async fn deadline_expired_task(&self, run_id: &str) -> Result<(bool, bool)> {
+    pub(super) async fn deadline_expired_task(&self, run_id: &str) -> Result<(bool, bool)> {
         let mut tx = self.begin().await?;
         let Some(run) = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_optional(&mut *tx).await? else {
             tx.commit().await?;
@@ -831,12 +831,11 @@ store_methods! {
             return Ok((false, false));
         }
         if horizon {
-            // Server #1991: the cleanup time of every scope is over. A
-            // delivery that still waited for an activity to stop goes on now,
-            // so it gets one workflow task. The horizon moves to a held
-            // delivery whose time is still running, or clears, so the run
+            // Server #1991, #2095: a wait for a cancelled step may be over.
+            // The delivery that it held gets one workflow task then. The
+            // horizon moves to the next end of a wait, or clears, so the run
             // leaves this scan.
-            let (woke, later) = if timed_out { (false, None) } else { Self::resume_overdue_scope_delivery(&mut tx, run_id).await? };
+            let (woke, later) = if timed_out { (false, None) } else { Self::resume_after_waits(&mut tx, run_id).await? };
             Self::query("UPDATE workflow_runs SET cancellation_scope_recovery_until=$1 WHERE id=$2")
                 .bind(DB::optional_time(later)).bind(run_id).execute(&mut *tx).await?;
             if !timed_out {

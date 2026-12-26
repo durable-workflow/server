@@ -87,6 +87,9 @@ store_methods! {
         if observed["can_continue"] != true {
             let mut response = observed;
             response["lease_renewed"] = json!(false);
+            if self.still_stopping(&mut tx, attempt_id, false).await? {
+                tx.commit().await?;
+            }
             return Err(worker(outcome_status(response["reason"].as_str()), response));
         }
         // The renewal itself requires the owner of both the attempt and its
@@ -275,7 +278,11 @@ store_methods! {
             "attempt_status": text(attempt, "status")?,
             "task_status": text(task, "status")?,
             "lease_owner": first([text(attempt, "lease_owner")?, text(task, "lease_owner")?]),
-            "lease_expires_at": time([instant(attempt, "lease_expires_at")?, instant(task, "lease_expires_at")?]),
+            // A cancelled attempt has no lease any more. The column says until
+            // when the Server waits for its stop (`end_stop_waits`).
+            "lease_expires_at": if DB::string(&rows.attempt, "status")? == "cancelled" { None } else {
+                time([instant(attempt, "lease_expires_at")?, instant(task, "lease_expires_at")?])
+            },
             "last_heartbeat_at": time([instant(attempt, "last_heartbeat_at")?, instant(activity, "last_heartbeat_at")?]),
             "heartbeat_deadline_at": time([instant(activity, "heartbeat_deadline_at")?, None]),
         }))
@@ -358,5 +365,41 @@ store_methods! {
             }
         }
         Ok((true, false, None))
+    }
+
+    /// A heartbeat or a renewal of a cancelled attempt that the Server still
+    /// waits for shows that its worker is alive, so its lease goes on, and with
+    /// a heartbeat its heartbeat timeout too. Nothing else is recorded. The
+    /// other limits stay. Returns whether the Server still waits.
+    pub(super) async fn still_stopping(&self, tx: &mut Transaction<'_, DB>, attempt_id: &str, heartbeat: bool) -> Result<bool> {
+        let Some(rows) = Self::attempt_rows(tx, attempt_id).await? else {
+            return Ok(false);
+        };
+        let (Some(activity), Some(run), Some(task)) = (&rows.activity, &rows.run, &rows.task) else {
+            return Ok(false);
+        };
+        let at = now();
+        let beat = DB::optional_instant(activity, "heartbeat_deadline_at")?;
+        let Some(lease) = DB::optional_instant(&rows.attempt, "lease_expires_at")?.filter(|lease| at < *lease) else {
+            return Ok(false);
+        };
+        if DB::string(&rows.attempt, "status")? != "cancelled" || !matches!(DB::string(run, "status")?.as_str(), "pending" | "running" | "waiting")
+            || beat.is_some_and(|beat| beat <= at)
+        {
+            return Ok(false);
+        }
+        let renewed = match DB::optional_instant(task, "leased_at")? {
+            Some(leased_at) => self.activity_lease(run, false, leased_at)?.max(lease),
+            None => lease,
+        };
+        Self::query("UPDATE activity_attempts SET lease_expires_at=$1 WHERE id=$2")
+            .bind(DB::bind_time(renewed)).bind(attempt_id).execute(&mut **tx).await?;
+        if heartbeat && beat.is_some() {
+            let policy = DB::optional_document_row(activity, "retry_policy")?.unwrap_or(Value::Null);
+            Self::query("UPDATE activity_executions SET heartbeat_deadline_at=$1 WHERE id=$2")
+                .bind(DB::optional_time(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?)).bind(DB::string(activity, "id")?)
+                .execute(&mut **tx).await?;
+        }
+        Ok(true)
     }
 }

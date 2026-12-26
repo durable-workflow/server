@@ -88,6 +88,9 @@ store_methods! {
         let rows = sqlx::query::<DB>(explained(super::cooperative::COOPERATIVE_DEADLINES_EXPIRED)).bind(DB::bind_time(at)).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         plans.push(("cooperative deadlines", None, Self::plan_lines(rows)));
+        let rows = sqlx::query::<DB>(explained(super::cooperative::CANCELLATION_WAITS_ENDED)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(50_i64)
+            .fetch_all(&self.pool).await.unwrap();
+        plans.push(("cancellation waits", Some("dw_workflow_runs_status_deadline"), Self::plan_lines(rows)));
         let rows = sqlx::query::<DB>(explained(DB::TIMEOUT_CLEANUP_DUE)).bind(stamp.as_str()).bind(stamp.as_str()).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         plans.push(("timeout cleanup", Some("dw_workflow_runs_status_deadline"), Self::plan_lines(rows)));

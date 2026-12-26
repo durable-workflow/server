@@ -2659,7 +2659,7 @@
       },
       "ActivityCancellationAcknowledged": {
         "type": "object",
-        "description": "An activity confirmed it stopped after cancellation.",
+        "description": "A cancelled activity counts as stopped, so that the workflow can be given the cancellation. evidence_source says why.",
         "additionalProperties": true,
         "required": [
           "sequence",
@@ -2716,7 +2716,21 @@
           },
           "evidence_source": {
             "type": "string",
-            "enum": ["activity_worker", "activity_result", "workflow_worker"]
+            "enum": [
+              "activity_worker",
+              "activity_result",
+              "workflow_worker",
+              "lease_expired",
+              "heartbeat_timeout",
+              "start_to_close_timeout",
+              "schedule_to_close_timeout",
+              "wait_limit"
+            ],
+            "description": "Who said that the activity has stopped: its worker (activity_worker; workflow_worker for a local activity) or the late result of the attempt (activity_result). With the other values nobody did. The Server's wait ended with the attempt's lease or one of its time limits, or at the limit of the wait, and the code of the activity may still run."
+          },
+          "wait_ended_at": {
+            "type": "string",
+            "description": "When the Server's wait ended, if it ended without a word from the worker."
           },
           "execution_mode": {
             "type": "string"

@@ -838,9 +838,10 @@ receives a `cancellation-context/v1`; Native does not send v2. See the
 The cleanup time starts when a worker prepares the delivery, not with the
 request. If all workers are away for longer than `cleanup_timeout_seconds`, for
 example during a deployment, the next one still delivers the cancellation, and
-the workflow goes on. After the cleanup time, the Server no longer waits for a
-`wait_cancellation_completed` activity that hasn't confirmed its stop, and a
-child workflow that the scope cancelled is closed.
+the workflow goes on. The Server doesn't wait forever for a
+`wait_cancellation_completed` activity or child to stop: see
+[how long a cancellation waits](contracts/worker-cancellation.md#how-long-a-cancellation-waits).
+After the cleanup time, a child workflow that the scope cancelled is closed.
 
 Once a run's cancellation is delivered, its cleanup may write every command.
 The time for the cleanup is the only limit. `continue_as_new` closes the run as
