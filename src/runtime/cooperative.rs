@@ -234,6 +234,8 @@ struct Held {
     /// Until when it waits for a child workflow under the same policy that is
     /// still open.
     child: Option<DateTime<Utc>>,
+    /// The same for a service call.
+    service: Option<DateTime<Utc>>,
 }
 
 fn parse_awaited(
@@ -665,14 +667,12 @@ where
                 "cancellation_request_mismatch",
             )));
         }
-        if DB::optional_instant(&run, "cancellation_deadline_at")?
-            .is_none_or(|deadline| deadline <= now())
-        {
+        let Some(deadline) = DB::optional_instant(&run, "cancellation_deadline_at")?.filter(|deadline| *deadline > now()) else {
             return Err(refuse(
                 StatusCode::CONFLICT,
                 "cancellation_deadline_expired",
             ));
-        }
+        };
         let mut response = json!({"delivered":true,"task_id":task_id,"workflow_run_id":run_id,"request_id":request_id,
             "sequence":sequence,"call_kind":call_kind,"sequence_span":span,"operation_sequence":operation_sequence,
             "operation_sequence_span":operation_span,"reason":null});
@@ -775,7 +775,9 @@ where
         let mut waiting_for_service: Option<Value> = None;
         let lone_service = steps.len() == 1 && events.iter().any(|event| event.payload["sequence"] == steps[0]
             && matches!(event.kind.as_str(), "ServiceOperationScheduled" | "ServiceCallStarted"));
-        if lone_service {
+        let service_end = if lone_service { Self::service_wait_end(&mut tx, &run_id, request_id).await? } else { None };
+        // The wait for the call is over, so the delivery goes on without it.
+        if lone_service && service_end.is_none_or(|end| now() < end) {
             // The target the call started is asked to cancel, and the
             // delivery waits for the call to close (Server #1746). A selection
             // handle that holds the wait is the one that resumes it.
@@ -784,11 +786,14 @@ where
                     if operation_sequence.is_some() {
                         wait["boundary"] = super::service_calls::cancellation::held_boundary(sequence, call_kind, operation_sequence, operation_span);
                     }
+                    let end = service_end.unwrap_or_else(|| super::cleanup_lease::wait_limit(now(), deadline));
+                    wait[super::service_calls::cancellation::WAIT_ENDS] = json!(timestamp(end));
+                    held.service = Some(end);
                     wait
                 }),
                 Err(reason) => return Err(delivery_refusal(task_id, &run_id, reason)),
             }
-        } else {
+        } else if !lone_service {
             // Everything still open at the boundary ends, whatever its kind.
             // A step that isn't scheduled yet has nothing to end.
             for &step in &steps {
@@ -826,7 +831,7 @@ where
                 "cancellation_waiting_for_activity"
             };
             Self::release_held_activities(&mut tx, &run).await?;
-            if let Some(limit) = held.child {
+            if let Some(limit) = held.child.or(held.service) {
                 Self::look_again(&mut tx, &run_id, limit).await?;
             }
             // The prerequisite wakes a different task. Close this writer's
@@ -1845,11 +1850,12 @@ where
 // How long a cancellation waits for the steps that it stopped (Server #2095).
 //
 // An activity or a child with the policy `wait_cancellation_completed` holds
-// the cancellation of its run or scope until it has stopped. Its worker can be
+// the cancellation of its run or scope until it has stopped, and a service call
+// that of its run. Its worker can be
 // gone, or never notice. So every wait has an end, and what comes first counts:
 //
 // - the stop: the worker's confirmation or the late result of the attempt, or
-//   the end of the child
+//   the end of the child or the call
 // - for an activity, the end of the attempt's lease or of one of its time
 //   limits, because nobody works on it with the Server's knowledge any more
 // - the limit of the wait (`cleanup_lease::wait_limit`)
@@ -1971,12 +1977,13 @@ store_methods! {
     pub(super) async fn resume_after_waits(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(bool, Option<DateTime<Utc>>)> {
         let (stopped, next_stop) = Self::end_stop_waits(tx, run_id).await?;
         let (scope, next_scope) = Self::resume_overdue_scope_delivery(tx, run_id).await?;
-        let (child, next_child) = Self::resume_after_child_wait(tx, run_id).await?;
+        let (child, next_child) = Self::resume_after_other_run(tx, run_id).await?;
         Ok((stopped || scope || child, [next_stop, next_scope, next_child].into_iter().flatten().min()))
     }
 
-    /// The same for a run whose cancellation waits for a child to end.
-    async fn resume_after_child_wait(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(bool, Option<DateTime<Utc>>)> {
+    /// The same for a run whose cancellation waits for a child or a service
+    /// call to end.
+    async fn resume_after_other_run(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<(bool, Option<DateTime<Utc>>)> {
         let (run, facts) = Self::scope_run(tx, run_id).await?;
         let (Some(request_id), Some(deadline)) = (facts.request_id.as_deref(), DB::optional_instant(&run, "cancellation_deadline_at")?) else {
             return Ok((false, None));
@@ -1988,7 +1995,8 @@ store_methods! {
             .filter(|event| event.kind == "ChildCancellationRequested" && event.command_id.as_deref() == Some(request_id)
                 && event.payload["policy"] == "wait_cancellation_completed")
             .filter_map(|event| Some(super::cleanup_lease::wait_limit(event.recorded_at?, deadline)))
-            .max();
+            .max()
+            .max(Self::service_wait_end(tx, run_id, request_id).await?);
         match limit {
             Some(limit) if now() < limit => Ok((false, Some(limit))),
             Some(_) => Ok((Self::resume_undelivered_cancellation(tx, &run, &DB::string(&run, "queue")?).await?.is_some(), None)),

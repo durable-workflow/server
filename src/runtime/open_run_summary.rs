@@ -167,7 +167,10 @@ store_methods! {
             let deadline = if stopping && scope_until.is_none() { DB::optional_instant(run, "cancellation_deadline_at")? } else { scope_until };
             let steps = match Self::query(STOPPING_ACTIVITY).bind(run_id).fetch_optional(&mut **tx).await? {
                 Some(activity) => format!("activity {} (attempt {}) has stopped", DB::string(&activity, "activity_type")?, DB::number(&activity, "attempt_number")?),
-                None => "its steps have stopped".into(),
+                None => match Self::query(SERVICE_CALL).bind(run_id).fetch_optional(&mut **tx).await?.filter(|_| stopping) {
+                    Some(call) => format!("service call {} has closed", DB::optional_string(&call, "operation_name")?.unwrap_or_default()),
+                    None => "its steps have stopped".into(),
+                },
             };
             let until = deadline.map(|at| format!(", at the latest until {}", json_time(at))).unwrap_or_default();
             summary.waits("waiting_for_cancellation".into(), format!("The {what} was cancelled. The Server waits until {steps}{until}."));

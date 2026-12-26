@@ -85,11 +85,12 @@ cancellation as its cause. Otherwise nobody sees that a refund is missing.
 ## How long a cancellation waits
 
 An activity or a child workflow with the policy `wait_cancellation_completed`
-holds the cancellation until it has stopped. Its worker can be gone, or never
-notice. So the wait always ends, and what comes first counts:
+holds the cancellation until it has stopped, and so does a service call that the
+workflow waits for. Its worker can be gone, or never notice. So the wait always
+ends, and what comes first counts:
 
 1. **It has stopped.** The worker confirms it, the activity's result or error
-   arrives late, or the child has closed.
+   arrives late, or the child or the service call has closed.
 2. **The activity's lease or one of its time limits ends:** the heartbeat timeout,
    the start-to-close or the schedule-to-close timeout. No new attempt follows.
 3. **The limit of the wait.** For the cancellation of a run, that is a third of the
@@ -107,7 +108,8 @@ The rule is the same for runs and scopes, and for local activities.
 - **In cases 2 and 3 the step may still be running** while the workflow cleans up.
   If the cleanup must not overlap with it, let the activity send heartbeats and
   give it a heartbeat timeout: then the wait ends only when its worker is silent,
-  or at the limit. A child goes on with its own cleanup.
+  or at the limit. A child, or the workflow behind a service call, goes on with
+  its own cleanup.
 - **History says why the wait for an activity ended.** The Server records
   `ActivityCancellationAcknowledged` before the workflow gets its cancellation.
   `evidence_source` is `activity_worker`, `workflow_worker` or `activity_result`
@@ -115,7 +117,8 @@ The rule is the same for runs and scopes, and for local activities.
   `schedule_to_close_timeout` in case 2, and `wait_limit` in case 3. For a child
   that is still open there is no event: `CooperativeCancellationDelivered` or
   `CancellationScopeDelivered` follows its `ChildCancellationRequested` without a
-  `ChildCancellationResolved`. A worker has to accept that in a replay.
+  `ChildCancellationResolved`, or the `ServiceCallStarted` without the call's
+  outcome. A worker has to accept that in a replay.
 - **What the worker says after the end of the wait changes nothing.** A
   confirmation gets `duplicate: true`, a result `409 stale_attempt`.
 
