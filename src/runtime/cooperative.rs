@@ -169,6 +169,10 @@ const VALIDATION_REASONS: [&str; 9] = [
     "cancellation_delivery_requires_scope",
 ];
 
+/// The run's cancellation arrives where the scope's error leaves the
+/// outermost scope (durable-workflow/.github#904).
+const SCOPE_EXIT: &str = "cancellation_scope";
+
 /// A refused delivery whose reason is not one of the fixed validation
 /// reasons: a held service-call wait or a refused preparation (Server #1746).
 fn delivery_refusal(task_id: &str, run_id: &str, reason: String) -> RuntimeError {
@@ -525,7 +529,7 @@ where
                 .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span) && sequence.checked_add(*span).is_some())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery"))?,
         };
-        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity" | "service_operation") {
+        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity" | "service_operation" | SCOPE_EXIT) {
             return Err(refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "cancellation_delivery_boundary_not_available",
@@ -646,6 +650,11 @@ where
                 StatusCode::CONFLICT,
                 "cancellation_delivery_history_missing",
             )));
+        }
+        // At the exit of a scope the workflow made no call. The scope has
+        // received this request, and its error came out of it.
+        if call_kind == SCOPE_EXIT && Self::delivered_in_scope(&mut tx, &run_id, request_id).await?.is_none() {
+            return Err(refusal(refuse(StatusCode::CONFLICT, "cancellation_delivery_not_eligible")));
         }
         // `ServiceOperationCancellation::validateBoundary`: a delivery held
         // for a service call resumes only there, or at the selection handle
