@@ -45,7 +45,8 @@ async fn close(app: &Router, run: &Value, task: &Value, end: Value) -> Value {
 #[tokio::test]
 async fn the_run_cancellation_arrives_where_the_scope_ends() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     register_scope_workers(&app).await;
     let run = start(&app, "scope-exit").await;
     let first = claim(&app, "scope-worker", "test").await;
@@ -110,6 +111,7 @@ async fn the_run_cancellation_arrives_where_the_scope_ends() {
     let (_, debug) = request(&app, "GET", &format!("/api/workflows/scope-exit/runs/{}/debug", run["run_id"].as_str().unwrap()), Value::Null).await;
     let node = &debug["cancellation_cascade"]["runs"][0];
     assert_eq!((&node["cleanup"]["steps"], &node["delivery"]["call_kind"]), (&json!(2), &json!("cancellation_scope")), "{node}");
+    runtime.close().await;
     database.remove().await;
 }
 
@@ -117,7 +119,8 @@ async fn the_run_cancellation_arrives_where_the_scope_ends() {
 #[tokio::test]
 async fn a_scope_with_another_request_does_not_deliver_the_run_cancellation() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     register_scope_workers(&app).await;
     let run = start(&app, "own-scope").await;
     let first = claim(&app, "scope-worker", "test").await;
@@ -142,6 +145,7 @@ async fn a_scope_with_another_request_does_not_deliver_the_run_cancellation() {
         "failure": {"interruption": "cancellation"}})).await;
     let ended = &closed["cancellation_cleanup"];
     assert_eq!((&ended["outcome"], &ended["steps"]), (&json!("completed"), &json!(0)), "{closed}");
+    runtime.close().await;
     database.remove().await;
 }
 
@@ -150,7 +154,8 @@ async fn a_scope_with_another_request_does_not_deliver_the_run_cancellation() {
 #[tokio::test]
 async fn a_waiting_inner_scope_holds_the_run_cancellation() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     register_scope_workers(&app).await;
     let run = start(&app, "inner-waits").await;
     let first = claim(&app, "scope-worker", "test").await;
@@ -179,6 +184,7 @@ async fn a_waiting_inner_scope_holds_the_run_cancellation() {
     assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{body}");
     let closed = close(&app, &run, &task, json!({"type": "complete_workflow", "result": envelope(Payload::Null)})).await;
     assert_eq!((&closed["cancellation_cleanup"]["outcome"], &closed["cancellation_cleanup"]["steps"]), (&json!("completed"), &json!(0)), "{closed}");
+    runtime.close().await;
     database.remove().await;
 }
 
@@ -187,7 +193,8 @@ async fn a_waiting_inner_scope_holds_the_run_cancellation() {
 #[tokio::test]
 async fn steps_count_from_the_first_delivery_in_a_scope() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     register_scope_workers(&app).await;
     let run = start(&app, "steps-in-scope").await;
     let first = claim(&app, "scope-worker", "test").await;
@@ -209,5 +216,6 @@ async fn steps_count_from_the_first_delivery_in_a_scope() {
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let ended = &events_of(&history, "WorkflowCancelled")[0]["payload"]["cancellation_cleanup"];
     assert_eq!((&ended["outcome"], &ended["steps"]), (&json!("completed"), &json!(1)), "{ended}");
+    runtime.close().await;
     database.remove().await;
 }
