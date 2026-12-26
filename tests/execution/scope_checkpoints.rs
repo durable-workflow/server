@@ -24,7 +24,7 @@ async fn snapshot_pages(app: &Router, task: &Value, mut token: Value, cut: &Valu
     let mut events = Vec::new();
     let mut turns = Vec::new();
     let mut inputs = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..40 {
         let (status, page) = request_protocol(app, "POST", &path, json!({
             "lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
             "next_history_page_token":token,"history_page_size":1,
@@ -759,4 +759,34 @@ async fn an_inner_scope_opens_after_a_local_activity_of_the_outer_one() {
     let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
     let position = |kind: &str| recorded.iter().rposition(|event| event == kind).unwrap();
     assert!(position("ActivityCompleted") < position("CancellationScopeOpened"), "{recorded:?}");
+}
+
+/// Server #2259: the history that a receipt points to ends with the local
+/// activities of its own checkpoint, also when they are its last commands.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_receipt_points_to_a_history_with_the_checkpoints_local_activities() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap().with_workflow_turn_recording();
+    let app = router(runtime.clone());
+    register(&app, "local-worker", json!(["cooperative_cancellation", "local_activities"])).await;
+    let run = start(&app, "local-prefix").await;
+    let task = claim(&app, "local-worker").await;
+    let local = |id: &str| json!({"type":"record_local_activity","activity_type":"local.echo","arguments":envelope(Payload::Array(vec![])),
+        "result":envelope(Payload::Long(1)),"outcome":"completed","attempts":[{"attempt_id":id,"attempt_number":1,"outcome":"completed","duration_ms":1}]});
+    for (id, sequence, commands, recorded) in [("one", 1, json!([marker("first"), local("a")]), 1), ("two", 3, json!([local("b"), local("c")]), 3),
+        ("inside", 5, json!([local("d"), marker("last")]), 4)]
+    {
+        let (status, receipt) = checkpoint(&app, &task, json!({"checkpoint_id":id,"start_sequence":sequence,"commands":commands}), "1.20").await;
+        assert_eq!((status, &receipt["checkpointed"]), (StatusCode::OK, &json!(true)), "{id}: {receipt}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        assert_eq!(events_of(&history, "ActivityCompleted").len(), recorded, "{id}: {history}");
+        let cut = &history.as_array().unwrap().last().unwrap()["sequence"];
+        let (events, _, _) = snapshot_pages(&app, &task, receipt["history_refresh_page_token"].clone(), cut).await;
+        assert_eq!(events.len(), history.as_array().unwrap().len(), "{id}");
+        assert_eq!(events.last().unwrap()["sequence"], *cut, "{id}");
+    }
+    drop(app);
+    runtime.close().await;
+    database.remove().await;
 }
