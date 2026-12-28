@@ -7,7 +7,9 @@ registration capabilities. Use the registration response's `registration_token`
 for the new operations. A poll with `admission_required: true` reserves an
 ordinary remote activity for that worker. It includes the usual task and queue
 fields, a fresh `activity_attempt_id`, its proposed `attempt_number`, and the
-provisional `lease_expires_at`.
+provisional `lease_expires_at`. An unadmitted reservation lasts at most 30
+seconds (or the activity's lease if shorter); admission grants the activity's
+ordinary lease.
 
 In a cancelled run, only a [strict Avro JSON worker](avro-json-strict-mode.md)
 gets reservations. For any other worker, the claim starts the activity at once.

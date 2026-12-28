@@ -4202,6 +4202,11 @@ where
                 payload.remove(super::activity_deliveries::DELIVERY_KEY);
             }
             let count = if delivery.is_some() { attempt - 1 } else { attempt };
+            let expires = if delivery.is_some() {
+                expires.min(super::activity_deliveries::reservation_expiry(leased_at))
+            } else {
+                expires
+            };
             if kind == "workflow" && cancellation.is_some() {
                 task_payload[super::cooperative::CLAIM_KEY]["carried_cancellation"] = json!(true);
             }
