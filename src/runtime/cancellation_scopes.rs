@@ -1988,7 +1988,7 @@ store_methods! {
             &self.namespace,
             owner,
             self.worker_stale_after_seconds,
-            super::lease_credentials::has_token(body),
+            body,
         ).await? {
             return Ok(Err((StatusCode::CONFLICT, reason)));
         }

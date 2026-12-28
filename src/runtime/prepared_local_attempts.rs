@@ -621,7 +621,7 @@ store_methods! {
             &self.namespace,
             &owner,
             self.worker_stale_after_seconds,
-            super::lease_credentials::has_token(&body),
+            &body,
         ).await? {
             tx.rollback().await?;
             return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": reason}))));
@@ -1907,7 +1907,7 @@ store_methods! {
             &self.namespace,
             &owner,
             self.worker_stale_after_seconds,
-            super::lease_credentials::has_token(&body),
+            &body,
         ).await?;
         let current = lost.is_none();
         let answer = match operation {

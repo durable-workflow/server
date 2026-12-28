@@ -6863,7 +6863,7 @@ where
                 &DB::string(task, "namespace")?,
                 lease_owner,
                 stale_after_seconds,
-                super::lease_credentials::has_token(body),
+                body,
             ).await?
         {
             return Err(refused(
