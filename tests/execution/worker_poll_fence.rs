@@ -844,3 +844,38 @@ async fn a_workflow_task_result_with_the_current_token_succeeds_after_an_outage(
     })).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
+
+// A held workflow poll whose registration ages mid-flight answers stale, but
+// must never cache that stale answer under its poll_request_id: once the
+// worker heartbeats again, retrying the same poll_request_id leases work at
+// once instead of replaying stale until the poll cache expires (.github#1038).
+#[tokio::test]
+async fn a_held_workflow_poll_going_stale_is_not_remembered() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for kinds in [json!(["workflow"]), json!(["workflow", "update_validation"])] {
+        let worker = format!("held-stale-{}", kinds.as_array().unwrap().len());
+        let poll_id = format!("{worker}-poll");
+        token_of(&app, &worker).await;
+        let held = {
+            let mut body = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":6,"poll_request_id":poll_id});
+            if kinds.as_array().unwrap().len() > 1 {
+                body["task_kinds"] = kinds.clone();
+            }
+            let app = app.clone();
+            tokio::spawn(async move { request(&app, "POST", "/api/worker/workflow-tasks/poll", body).await })
+        };
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        database.execute(sqlx::AssertSqlSafe(format!("{AGED} WHERE worker_id='{worker}'"))).await;
+        assert_eq!(outcome(&answer(held).await, &worker), stale(), "{worker}");
+
+        heartbeat(&app, &worker, None).await;
+        start_on(&app, &worker).await;
+        let mut retry = json!({"worker_id":worker,"task_queue":worker,"timeout_seconds":0,"poll_request_id":poll_id});
+        if kinds.as_array().unwrap().len() > 1 {
+            retry["task_kinds"] = kinds.clone();
+        }
+        let (status, body) = request(&app, "POST", "/api/worker/workflow-tasks/poll", retry).await;
+        assert_eq!((status, outcome(&body, &worker)), (StatusCode::OK, leased()), "{worker}: {body}");
+    }
+}
