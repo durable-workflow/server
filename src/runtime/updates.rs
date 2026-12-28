@@ -5,7 +5,10 @@ use super::{
     Result, RuntimeError,
     backend::Backend,
     envelope, refuse,
-    store::{PreparedControlArguments, Store, id, now, validate_arguments},
+    store::{
+        PreparedControlArguments, Store, id, now, parameter_allows_null, validate_arguments,
+        value_matches_parameter_type,
+    },
     text, wire,
 };
 use axum::http::StatusCode;
@@ -221,22 +224,12 @@ fn update_argument_errors(contract: &Value, name: &str, values: &[crate::codec::
     let check = |parameter: &Value, value: &Payload| -> Option<String> {
         let label = parameter["name"].as_str().unwrap_or("argument");
         if matches!(value, Payload::Null) {
-            let allows_null = parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "");
-            return (!allows_null).then(|| format!("The {label} argument cannot be null."));
+            return (!parameter_allows_null(parameter))
+                .then(|| format!("The {label} argument cannot be null."));
         }
         let kind = parameter["type"].as_str().map(str::trim).unwrap_or_default();
-        let valid = match kind {
-            "" | "mixed" => true,
-            "array" => matches!(value, Payload::Array(_) | Payload::Map(_)),
-            "int" => matches!(value, Payload::Long(_)),
-            "float" => matches!(value, Payload::Double(_) | Payload::Long(_)),
-            "bool" => matches!(value, Payload::Boolean(_)),
-            "string" => matches!(value, Payload::String(_)),
-            _ => true,
-        };
-        (!valid).then(|| format!("The {label} argument must be of type {kind}."))
+        (!value_matches_parameter_type(value, kind))
+            .then(|| format!("The {label} argument must be of type {kind}."))
     };
     let mut consumed = 0;
     for parameter in &parameters {

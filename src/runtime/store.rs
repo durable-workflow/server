@@ -8006,6 +8006,86 @@ pub(super) async fn prepare_rejected_command(
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, unavailable))?
 }
 
+fn split_declared_type(kind: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, character) in kind.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if character == delimiter && depth == 0 => {
+                parts.push(kind[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(kind[start..].trim());
+    parts.into_iter().filter(|part| !part.is_empty()).collect()
+}
+
+pub(super) fn parameter_allows_null(parameter: &Value) -> bool {
+    match parameter["allows_null"].as_bool() {
+        Some(allows) => allows,
+        None => parameter["type"]
+            .as_str()
+            .map(str::trim)
+            .is_none_or(|kind| {
+                kind.is_empty()
+                    || kind == "mixed"
+                    || kind.starts_with('?')
+                    || split_declared_type(kind, '|').iter().any(|part| *part == "null")
+            }),
+    }
+}
+
+pub(super) fn value_matches_parameter_type(value: &crate::codec::Value, kind: &str) -> bool {
+    use crate::codec::Value as Payload;
+    let kind = kind.trim();
+    if kind.is_empty() || kind == "mixed" {
+        return true;
+    }
+    if let Some(inner) = kind.strip_prefix('?') {
+        return matches!(value, Payload::Null) || value_matches_parameter_type(value, inner);
+    }
+    let union = split_declared_type(kind, '|');
+    if union.len() > 1 {
+        return union.iter().any(|part| value_matches_parameter_type(value, part));
+    }
+    let intersection = split_declared_type(kind, '&');
+    if intersection.len() > 1 {
+        return intersection.iter().all(|part| value_matches_parameter_type(value, part));
+    }
+    let kind = kind.trim_matches(|character: char| {
+        character == '(' || character == ')' || character.is_whitespace() || character == '\0'
+    });
+    match kind {
+        "" | "mixed" => true,
+        "array" | "iterable" => matches!(value, Payload::Array(_) | Payload::Map(_)),
+        "int" => matches!(value, Payload::Long(_)),
+        "float" => matches!(value, Payload::Double(_) | Payload::Long(_)),
+        "bool" => matches!(value, Payload::Boolean(_)),
+        "true" => matches!(value, Payload::Boolean(true)),
+        "false" => matches!(value, Payload::Boolean(false)),
+        "string" => matches!(value, Payload::String(_)),
+        "scalar" => matches!(
+            value,
+            Payload::Long(_) | Payload::Double(_) | Payload::String(_) | Payload::Boolean(_)
+        ),
+        "null" => matches!(value, Payload::Null),
+        "never" | "void" | "callable" => false,
+        // Unknown type names are left unchecked rather than refused (Server #2263).
+        _ => true,
+    }
+}
+
+fn parameter_required(parameter: &Value) -> bool {
+    parameter["required"]
+        .as_bool()
+        .unwrap_or(parameter["default_available"] != true && parameter["variadic"] != true)
+}
+
 fn signal_argument_errors(contract: &Value, name: &str, values: &[crate::codec::Value]) -> Value {
     let parameters = contract["declared_signal_contracts"]
         .as_array()
@@ -8013,10 +8093,34 @@ fn signal_argument_errors(contract: &Value, name: &str, values: &[crate::codec::
         .and_then(|contract| contract["parameters"].as_array())
         .expect("validated signal contract");
     let mut errors = serde_json::Map::new();
-    for (index, parameter) in parameters.iter().enumerate() {
+    let check = |parameter: &Value, value: &crate::codec::Value| -> bool {
+        if matches!(value, crate::codec::Value::Null) {
+            parameter_allows_null(parameter)
+        } else {
+            parameter["type"]
+                .as_str()
+                .is_none_or(|kind| value_matches_parameter_type(value, kind))
+        }
+    };
+    let mut consumed = 0;
+    for parameter in parameters {
         let label = parameter["name"].as_str().unwrap_or("arguments");
-        let Some(value) = values.get(index) else {
-            if parameter["required"] == true {
+        if parameter["variadic"] == true {
+            while let Some(value) = values.get(consumed) {
+                if !check(parameter, value) {
+                    let kind = parameter["type"].as_str().unwrap_or("mixed");
+                    errors.insert(
+                        label.into(),
+                        json!([format!("The {label} argument must be of type {kind}.")]),
+                    );
+                    break;
+                }
+                consumed += 1;
+            }
+            continue;
+        }
+        let Some(value) = values.get(consumed) else {
+            if parameter_required(parameter) {
                 errors.insert(
                     label.into(),
                     json!([format!("The {label} argument is required.")]),
@@ -8024,23 +8128,8 @@ fn signal_argument_errors(contract: &Value, name: &str, values: &[crate::codec::
             }
             continue;
         };
-        use crate::codec::Value as Payload;
-        let valid = if matches!(value, Payload::Null) {
-            parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "")
-        } else {
-            match parameter["type"].as_str() {
-                None | Some("mixed") => true,
-                Some("array") => matches!(value, Payload::Array(_) | Payload::Map(_)),
-                Some("int") => matches!(value, Payload::Long(_)),
-                Some("float") => matches!(value, Payload::Long(_) | Payload::Double(_)),
-                Some("bool") => matches!(value, Payload::Boolean(_)),
-                Some("string") => matches!(value, Payload::String(_)),
-                _ => false,
-            }
-        };
-        if !valid {
+        consumed += 1;
+        if !check(parameter, value) {
             let kind = parameter["type"].as_str().unwrap_or("mixed");
             errors.insert(
                 label.into(),
@@ -8087,39 +8176,30 @@ pub(super) fn validate_arguments(
         .is_some_and(|parameter| parameter["variadic"] == true);
     let fixed_count = parameters.len() - usize::from(variadic);
     if parameters.iter().enumerate().any(|(index, parameter)| {
-        parameter["default_available"] == true
-            || (parameter["variadic"] == true && index + 1 != parameters.len())
-            || (variadic && index < fixed_count && parameter["required"] != true)
+        parameter["variadic"] == true && index + 1 != parameters.len()
     }) {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported));
     }
-    if values.len() < fixed_count || (!variadic && parameters.len() != values.len()) {
+    if (!variadic && values.len() > parameters.len())
+        || parameters
+            .iter()
+            .take(fixed_count)
+            .enumerate()
+            .any(|(index, parameter)| index >= values.len() && parameter_required(parameter))
+    {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
     }
     for (index, value) in values.iter().enumerate() {
         let parameter = &parameters[index.min(fixed_count)];
         if matches!(value, crate::codec::Value::Null) {
-            if parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "")
-            {
+            if parameter_allows_null(parameter) {
                 continue;
             }
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
         }
-        use crate::codec::Value as Payload;
-        let valid = match parameter["type"].as_str() {
-            None | Some("mixed") => true,
-            Some("array") => matches!(value, Payload::Array(_) | Payload::Map(_)),
-            Some("int") => matches!(value, Payload::Long(_)),
-            Some("float") => matches!(value, Payload::Double(_) | Payload::Long(_)),
-            Some("bool") => matches!(value, Payload::Boolean(_)),
-            Some("string") => matches!(value, Payload::String(_)),
-            _ => {
-                return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported));
-            }
-        };
-        if !valid {
+        if let Some(kind) = parameter["type"].as_str()
+            && !value_matches_parameter_type(value, kind)
+        {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
         }
     }
