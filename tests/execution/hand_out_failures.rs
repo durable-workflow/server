@@ -261,3 +261,100 @@ async fn a_query_that_cannot_be_handed_out_does_not_stop_the_others() {
     runtime.close().await;
     database.remove().await;
 }
+
+// Server #2224: one run whose stored history can't be read must not take down
+// health, operator metrics or its task queue page. Each answers 200, counts
+// the readable runs and names the damaged run; the damaged run's own pages
+// refuse with workflow_history_unreadable rather than storage_unavailable.
+#[tokio::test]
+async fn operator_pages_still_answer_when_one_run_history_is_unreadable() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let damage = match &database {
+        TestDatabase::Postgres { .. } => {
+            "UPDATE workflow_history_events SET payload='{\"message\":\"a\\ud800b\"}' WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')"
+        }
+        TestDatabase::Sqlite(_) => {
+            "UPDATE workflow_history_events SET payload='{\"message\":' WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE workflow_instance_id='bad')"
+        }
+        TestDatabase::MySql { .. } => {
+            // MySQL and MariaDB reject invalid JSON when written.
+            runtime.close().await;
+            database.remove().await;
+            return;
+        }
+    };
+    let bad_run_id = start(&app, "bad").await["run_id"].as_str().unwrap().to_owned();
+    for run in 0..3 {
+        start(&app, &format!("good-{run}")).await;
+    }
+    repair_worker(&app).await;
+    database.execute(damage).await;
+
+    let expected_skipped = json!([{"workflow_id": "bad", "run_id": bad_run_id, "reason": "workflow_history_unreadable"}]);
+
+    // Before polling: bad is still due and ready on queue "test", exercising
+    // definition_for_queue as well as command_contract_metrics.
+    let (status, metrics) = request(&app, "GET", "/api/system/operator-metrics", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{metrics}");
+    let contracts = &metrics["operator_metrics"]["command_contracts"];
+    assert_eq!(
+        (&metrics["operator_metrics"]["runs"]["total"], &contracts["actionable_backfill_needed_runs"], &contracts["unreadable_runs"], &contracts["skipped_runs"]),
+        (&json!(4), &json!(3), &json!(1), &expected_skipped),
+        "{metrics}"
+    );
+
+    let (status, health) = request(&app, "GET", "/api/system/health", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    let check = health["health"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "command_contract_snapshots")
+        .unwrap();
+    assert_eq!(
+        (&check["status"], &check["data"]["unreadable_runs"], &check["data"]["skipped_runs"]),
+        (&json!("warning"), &json!(1), &expected_skipped),
+        "{health}"
+    );
+
+    let (status, queue) = request(&app, "GET", "/api/task-queues/test", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    assert_eq!(queue["definition_routing"]["runs"].as_array().unwrap().len(), 3, "{queue}");
+    assert_eq!(
+        (&queue["definition_routing"]["unreadable_runs"], &queue["definition_routing"]["skipped_runs"], &queue["repair"]["needs_attention"]),
+        (&json!(1), &expected_skipped, &json!(true)),
+        "{queue}"
+    );
+
+    // Polling sets bad aside and runs every good workflow to completion; the
+    // three operator pages still answer 200 afterwards.
+    for run in 0..3 {
+        let turn = unsafe_poll(&app, "workflow").await;
+        assert_eq!(turn["workflow_id"], format!("good-{run}"), "{turn}");
+        assert_eq!(finish_task(&app, &turn, completes_run()).await.0, StatusCode::OK);
+    }
+    for path in ["/api/system/health", "/api/system/operator-metrics", "/api/task-queues/test"] {
+        let (status, body) = request(&app, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+
+    // Single-run pages of the damaged run refuse with workflow_history_unreadable
+    // instead of 503 storage_unavailable.
+    for path in [
+        "/api/workflows/bad".to_owned(),
+        format!("/api/workflows/bad/runs/{bad_run_id}/history"),
+        "/api/workflows/bad/debug".to_owned(),
+    ] {
+        let (status, body) = request(&app, "GET", &path, Value::Null).await;
+        assert_eq!(
+            (status, &body["reason"]),
+            (StatusCode::INTERNAL_SERVER_ERROR, &json!("workflow_history_unreadable")),
+            "{path}: {body}"
+        );
+    }
+
+    runtime.close().await;
+    database.remove().await;
+}

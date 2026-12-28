@@ -661,9 +661,11 @@ where
     /// class snapshot to backfill from, so none is available.
     async fn command_contract_metrics(&self) -> Result<Value> {
         let (mut needed, mut actionable) = (0_i64, 0_i64);
+        let mut unreadable_runs = Vec::new();
+        let mut unreadable_count = 0_i64;
         let mut after = String::new();
         loop {
-            let rows = Self::query("SELECT r.id,r.status,h.payload FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id AND h.event_type='WorkflowStarted' WHERE r.namespace=$1 AND r.id>$2 ORDER BY r.id,h.sequence LIMIT 200")
+            let rows = Self::query("SELECT r.id,r.workflow_instance_id,r.status,h.payload FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id AND h.event_type='WorkflowStarted' WHERE r.namespace=$1 AND r.id>$2 ORDER BY r.id,h.sequence LIMIT 200")
                 .bind(self.namespace.as_ref())
                 .bind(after.as_str())
                 .fetch_all(&self.pool)
@@ -676,8 +678,23 @@ where
                 if id == after {
                     continue;
                 }
-                after = id;
-                let payload = DB::optional_document_row(row, "payload")?.unwrap_or(Value::Null);
+                after = id.clone();
+                let payload = match DB::optional_document_row(row, "payload") {
+                    Ok(payload) => payload.unwrap_or(Value::Null),
+                    // Server #2224: one run whose stored history can't be read
+                    // is reported and skipped so health and operator metrics
+                    // still answer for every other run.
+                    Err(error) if super::storage_faults::transient_reason(&error).is_none() => {
+                        let workflow_id = DB::optional_string(row, "workflow_instance_id")?.unwrap_or_default();
+                        eprintln!("{}", json!({"event": "operator_metrics_run_unreadable", "section": "command_contracts", "run_id": id, "workflow_id": workflow_id, "error": error.bounded()}));
+                        unreadable_count += 1;
+                        if unreadable_runs.len() < 50 {
+                            unreadable_runs.push(json!({"workflow_id": workflow_id, "run_id": id, "reason": "workflow_history_unreadable"}));
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if super::run_observation::command_contract(Some(&payload))["backfill_needed"]
                     != true
                 {
@@ -693,7 +710,7 @@ where
                 break;
             }
         }
-        Ok(json!({
+        let mut snapshot = json!({
             "backfill_needed_runs": needed,
             "backfill_available_runs": 0,
             "backfill_unavailable_runs": needed,
@@ -701,7 +718,12 @@ where
             "actionable_backfill_available_runs": 0,
             "actionable_backfill_unavailable_runs": actionable,
             "closed_backfill_needed_runs": needed - actionable,
-        }))
+        });
+        if unreadable_count > 0 {
+            snapshot["unreadable_runs"] = json!(unreadable_count);
+            snapshot["skipped_runs"] = json!(unreadable_runs);
+        }
+        Ok(snapshot)
     }
 
     async fn run_metrics(&self, now: DateTime<Utc>) -> Result<Value> {

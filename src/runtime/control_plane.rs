@@ -101,6 +101,26 @@ impl Operation<'_> {
             {
                 (status, response)
             }
+            other
+                if matches!(self, Self::Describe | Self::History | Self::Debug)
+                    && matches!(
+                        other,
+                        super::RuntimeError::Json(_)
+                            | super::RuntimeError::Database(
+                                sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)
+                            )
+                    ) =>
+            {
+                eprintln!("{}", json!({"event": "workflow_history_unreadable", "workflow_id": workflow_id, "run_id": run_id, "error": other.bounded()}));
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "reason": "workflow_history_unreadable",
+                        "message": "The workflow run's stored history can't be read.",
+                        "workflow_id": workflow_id,
+                    }),
+                )
+            }
             other => return other,
         };
         if let Some(run_id) = run_id {
