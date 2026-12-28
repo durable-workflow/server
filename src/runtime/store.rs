@@ -8006,25 +8006,6 @@ pub(super) async fn prepare_rejected_command(
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, unavailable))?
 }
 
-fn split_declared_type(kind: &str, delimiter: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (index, character) in kind.char_indices() {
-        match character {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ if character == delimiter && depth == 0 => {
-                parts.push(kind[start..index].trim());
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(kind[start..].trim());
-    parts.into_iter().filter(|part| !part.is_empty()).collect()
-}
-
 pub(super) fn parameter_allows_null(parameter: &Value) -> bool {
     match parameter["allows_null"].as_bool() {
         Some(allows) => allows,
@@ -8035,49 +8016,17 @@ pub(super) fn parameter_allows_null(parameter: &Value) -> bool {
                 kind.is_empty()
                     || kind == "mixed"
                     || kind.starts_with('?')
-                    || split_declared_type(kind, '|').iter().any(|part| *part == "null")
+                    || super::query_contract::split(kind, '|').iter().any(|part| *part == "null")
             }),
     }
 }
 
 pub(super) fn value_matches_parameter_type(value: &crate::codec::Value, kind: &str) -> bool {
-    use crate::codec::Value as Payload;
-    let kind = kind.trim();
-    if kind.is_empty() || kind == "mixed" {
-        return true;
-    }
-    if let Some(inner) = kind.strip_prefix('?') {
-        return matches!(value, Payload::Null) || value_matches_parameter_type(value, inner);
-    }
-    let union = split_declared_type(kind, '|');
-    if union.len() > 1 {
-        return union.iter().any(|part| value_matches_parameter_type(value, part));
-    }
-    let intersection = split_declared_type(kind, '&');
-    if intersection.len() > 1 {
-        return intersection.iter().all(|part| value_matches_parameter_type(value, part));
-    }
-    let kind = kind.trim_matches(|character: char| {
-        character == '(' || character == ')' || character.is_whitespace() || character == '\0'
-    });
-    match kind {
-        "" | "mixed" => true,
-        "array" | "iterable" => matches!(value, Payload::Array(_) | Payload::Map(_)),
-        "int" => matches!(value, Payload::Long(_)),
-        "float" => matches!(value, Payload::Double(_) | Payload::Long(_)),
-        "bool" => matches!(value, Payload::Boolean(_)),
-        "true" => matches!(value, Payload::Boolean(true)),
-        "false" => matches!(value, Payload::Boolean(false)),
-        "string" => matches!(value, Payload::String(_)),
-        "scalar" => matches!(
-            value,
-            Payload::Long(_) | Payload::Double(_) | Payload::String(_) | Payload::Boolean(_)
-        ),
-        "null" => matches!(value, Payload::Null),
-        "never" | "void" | "callable" => false,
-        // Unknown type names are left unchecked rather than refused (Server #2263).
-        _ => true,
-    }
+    super::query_contract::matches_declared_type(
+        super::query_contract::ValueKind::of_value(value),
+        kind,
+        true,
+    )
 }
 
 fn parameter_required(parameter: &Value) -> bool {
