@@ -2042,15 +2042,37 @@ store_methods! {
             .bind(DB::bind_time(started.unwrap_or(imported).wall)).bind(DB::bind_time(progress.unwrap_or(imported).wall))
             .execute(&mut **tx).await.map_err(db)?;
         rows[row("workflow_runs")] += 1;
-        // An open run's cancellation is pending until a worker takes it.
-        if plan.revision == Revision::Legacy && !summary.terminal()
+        // An open run keeps its cancellation request and, if already delivered,
+        // its delivery so the workflow doesn't receive it a second time.
+        if !summary.terminal()
             && let Some(request) = events.iter().find(|event| text(event.get("type")) == Some("CooperativeCancellationRequested"))
         {
-            let requested = time(request.at(&["payload", "cancellation", "requested_at"]))?;
+            let request_id = text(request.at(&["payload", "workflow_command_id"]))
+                .or_else(|| text(request.get("workflow_command_id")));
+            let requested = match time(request.at(&["payload", "cancellation", "requested_at"]))? {
+                Some(stamp) => Some(stamp),
+                None => time(request.get("recorded_at"))?,
+            };
             let deadline = time(request.at(&["payload", "cleanup_deadline_at"]))?;
-            Self::query("UPDATE workflow_runs SET cancellation_request_command_id=$1,cancellation_requested_at=$2,cancellation_deadline_at=$3 WHERE id=$4")
-                .bind(text(request.at(&["payload", "workflow_command_id"]))).bind(DB::optional_time(wall(requested)))
-                .bind(DB::optional_time(wall(deadline))).bind(run_id).execute(&mut **tx).await.map_err(db)?;
+            let delivery = events.iter().find(|event| {
+                text(event.get("type")) == Some("CooperativeCancellationDelivered")
+                    && (request_id.is_none()
+                        || text(event.at(&["payload", "workflow_command_id"]))
+                            .or_else(|| text(event.get("workflow_command_id"))) == request_id)
+            });
+            let delivery_sequence = delivery.and_then(|event| int(event.at(&["payload", "sequence"])));
+            let delivered_at = match delivery {
+                Some(event) => time(event.get("recorded_at"))?,
+                None => None,
+            };
+            Self::query("UPDATE workflow_runs SET cancellation_request_command_id=$1,cancellation_requested_at=$2,cancellation_deadline_at=$3,cancellation_delivery_sequence=$4,cancellation_delivered_at=$5 WHERE id=$6")
+                .bind(request_id)
+                .bind(DB::optional_time(wall(requested)))
+                .bind(DB::optional_time(wall(deadline)))
+                .bind(DB::optional_integer(delivery_sequence))
+                .bind(DB::optional_time(wall(delivered_at)))
+                .bind(run_id)
+                .execute(&mut **tx).await.map_err(db)?;
         }
 
         // The run becomes current when it says so, or when it closes an
