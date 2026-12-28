@@ -28,6 +28,14 @@ pub(super) struct Delivery {
     pub(super) attempt_id: String,
     registration_digest: [u8; 32],
     pub(super) admitted: bool,
+    /// Whether the poll that created this reservation proved the active
+    /// registration's token. A verified reservation belongs to that active
+    /// process and is never cancelled by an old token's refusal; an unverified
+    /// poll (no token or a replaced token) may have gone to a replaced process,
+    /// so an unadmitted mismatch returns the activity to the queue at once
+    /// (Server #2201).
+    #[serde(default)]
+    poll_verified: bool,
 }
 
 pub(super) struct Start<'a> {
@@ -44,7 +52,10 @@ fn registration_digest(token: &str) -> [u8; 32] {
 }
 
 impl Delivery {
-    pub(super) fn for_registration<DB: Backend>(worker: &DB::Row) -> Result<Option<Self>> {
+    pub(super) fn for_registration<DB: Backend>(
+        worker: &DB::Row,
+        polled_token: Option<&str>,
+    ) -> Result<Option<Self>> {
         let supported = DB::optional_document_row(worker, "capabilities")?
             .as_ref()
             .and_then(Value::as_array)
@@ -57,6 +68,8 @@ impl Delivery {
                 attempt_id: store::id(),
                 registration_digest: registration_digest(&token),
                 admitted: false,
+                poll_verified: polled_token
+                    .is_some_and(|supplied| super::constant_time::eq_str(&token, supplied)),
             }),
         )
     }
@@ -176,7 +189,7 @@ store_methods! {
             return Err(if matches_registration { error } else { stale_delivery() });
         }
         if !matches_registration {
-            return if delivery.admitted {
+            return if delivery.admitted || delivery.poll_verified {
                 Err(stale_delivery())
             } else {
                 Ok(Fenced::ReturnToQueue {
