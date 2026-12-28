@@ -228,6 +228,127 @@ store_methods! {
         assert_eq!(self.delivery_test_event_count(&case, "ActivityRetryScheduled").await, 1);
     }
 
+    async fn qualify_reservation_lease_expiry(&self, other: &Self) {
+        let parse_expiry = |value: &Value| {
+            chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap())
+                .unwrap()
+                .to_utc()
+        };
+
+        // Case 1: reserved activity gets a ~30s reservation lease (not 300s),
+        // expires after 31s without consuming an attempt, transfers to an idle
+        // second worker as attempt 1, and grants the full 300s lease on admit.
+        let case = self.delivery_test_case("reservation-lease").await;
+        let reserved_expires = parse_expiry(&case.task["lease_expires_at"]);
+        let reserved_left = (reserved_expires - now()).num_seconds();
+        assert!(
+            (20..=31).contains(&reserved_left),
+            "Server #2238: reservation lease should be ~30s, got {reserved_left}s ({})",
+            case.task["lease_expires_at"]
+        );
+
+        // Shift the stored lease back by 31 seconds to simulate 31s elapsing.
+        let after_31s = reserved_expires - chrono::Duration::seconds(31);
+        Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
+            .bind(DB::bind_time(after_31s))
+            .bind(case.task_id())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        // A late confirmation arriving after the reservation ended is refused
+        // even before the lease-expiry sweep runs, and nothing starts.
+        assert!(
+            self.admit_activity_delivery(case.task_id(), case.fence.clone())
+                .await
+                .is_err(),
+            "late admit after reservation expiry must be refused"
+        );
+        assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 0);
+
+        // Sweep returns the expired reservation to ready without consuming an attempt.
+        assert!(matches!(
+            other.enforce_lease_expiry(case.task_id()).await.unwrap(),
+            Enforcement::Enforced { retried: false }
+        ));
+        assert_eq!(self.delivery_test_state(&case).await, ("ready".to_owned(), 0));
+        assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 0);
+
+        // Idle second worker takes over as attempt 1.
+        let backup = other.register_delivery_test_worker("backup", &case.name, true).await;
+        let takeover = other
+            .poll(poll("backup", &case.name, "takeover"), "activity", "1.20")
+            .await
+            .unwrap()["task"]
+            .clone();
+        assert_eq!(takeover["task_id"], case.task["task_id"]);
+        assert_eq!(takeover["attempt_number"], 1);
+        assert_eq!(takeover["admission_required"], true);
+        let takeover_left = (parse_expiry(&takeover["lease_expires_at"]) - now()).num_seconds();
+        assert!(
+            (20..=31).contains(&takeover_left),
+            "takeover reservation lease should be ~30s, got {takeover_left}s"
+        );
+
+        // Late admit from the original worker is still refused after takeover.
+        assert!(
+            self.admit_activity_delivery(case.task_id(), case.fence.clone())
+                .await
+                .is_err()
+        );
+
+        // Backup confirms in time and receives the ordinary 300s activity lease.
+        let admitted = other
+            .admit_activity_delivery(case.task_id(), fence(&takeover, &backup))
+            .await
+            .unwrap();
+        assert_eq!(admitted["outcome"], "admitted");
+        assert_eq!(admitted["attempt_number"], 1);
+        let admitted_expires = parse_expiry(&admitted["lease_expires_at"]);
+        let admitted_left = (admitted_expires - now()).num_seconds();
+        assert!(
+            (285..=305).contains(&admitted_left),
+            "admitted activity must get the ordinary 300s lease, got {admitted_left}s"
+        );
+        let row = Self::query("SELECT lease_expires_at FROM workflow_tasks WHERE id=$1")
+            .bind(case.task_id())
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        let stored_left = (DB::instant(&row, "lease_expires_at").unwrap() - now()).num_seconds();
+        assert!(
+            (285..=305).contains(&stored_left),
+            "stored task lease must be ~300s after admit, got {stored_left}s"
+        );
+
+        // Complete the activity and workflow; it must have run exactly once.
+        let done = other
+            .complete_activity(
+                case.task_id(),
+                json!({"lease_owner":"backup","activity_attempt_id":takeover["activity_attempt_id"],"result":input()}),
+                None,
+                no_carried_poll(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done["recorded"], true);
+        let workflow = self
+            .poll(poll("backup", &case.name, "resume"), "workflow", "1.20")
+            .await
+            .unwrap()["task"]
+            .clone();
+        self.delivery_test_workflow(&case.name, &workflow, json!({"type":"complete_workflow","result":input()}))
+            .await;
+        for (kind, expected) in [
+            ("ActivityStarted", 1),
+            ("ActivityCompleted", 1),
+            ("ActivityRetryScheduled", 0),
+            ("ActivityFailed", 0),
+            ("WorkflowCompleted", 1),
+        ] {
+            assert_eq!(self.delivery_test_event_count(&case, kind).await, expected, "{kind}");
+        }
+    }
+
     pub(super) async fn qualify_activity_deliveries(&self, peer: &Self) {
         let first = self.in_namespace("delivery-history");
         let second = peer.in_namespace("delivery-history");
@@ -238,6 +359,9 @@ store_methods! {
         let first = self.in_namespace("delivery-legacy-replacement");
         let second = peer.in_namespace("delivery-legacy-replacement");
         first.qualify_legacy_replacement(&second).await;
+        let first = self.in_namespace("delivery-reservation-lease");
+        let second = peer.in_namespace("delivery-reservation-lease");
+        first.qualify_reservation_lease_expiry(&second).await;
     }
 }
 

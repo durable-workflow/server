@@ -14,6 +14,14 @@ use subtle::ConstantTimeEq;
 
 pub(super) const CAPABILITY: &str = "activity_delivery_release_v1";
 pub(super) const DELIVERY_KEY: &str = "_native_activity_delivery";
+/// How long an unadmitted activity reservation lasts before returning to the
+/// queue without consuming an attempt (Server #2238). Confirmation (`admit`)
+/// grants the activity's ordinary lease.
+pub(super) const RESERVATION_LEASE_SECONDS: i64 = 30;
+
+pub(super) fn reservation_expiry(at: DateTime<Utc>) -> DateTime<Utc> {
+    at + chrono::Duration::seconds(RESERVATION_LEASE_SECONDS)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Delivery {
