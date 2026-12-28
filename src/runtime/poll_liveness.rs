@@ -54,17 +54,6 @@ fn owned<DB: Backend>(row: &DB::Row, body: &Value) -> Result<bool> {
 }
 
 store_methods! {
-    /// Whether a poll carries its worker's active registration token, however
-    /// old the last heartbeat is.
-    pub(super) async fn polls_as_active_registration(&self, body: &Value) -> Result<bool> {
-        if !body["registration_token"].is_string() {
-            return Ok(false);
-        }
-        let row = Self::query(FENCE_ROW).bind(self.namespace.as_ref()).bind(text(body, "worker_id")?)
-            .fetch_optional(&self.pool).await?;
-        row.map_or(Ok(false), |row| owned::<DB>(&row, body))
-    }
-
     /// Counts a poll that arrived at `arrived` with its registration token as
     /// a heartbeat. It is decided under the write lock, so a recovery of the
     /// worker's leases or a replacement that committed first wins.
