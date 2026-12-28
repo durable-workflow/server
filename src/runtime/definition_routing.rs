@@ -288,30 +288,49 @@ where
     }
 
     /// `forQueue`: bounded examples of the queue's runs with a due ready
-    /// workflow task, never a repair or a payload read.
-    pub(super) async fn definition_for_queue(&self, tx: &mut Transaction<'_, DB>, task_queue: &str) -> Result<Value> {
+    /// workflow task, never a repair or a payload read. Runs whose stored
+    /// history can't be read are reported and skipped so the queue page still
+    /// answers for every other run (Server #2224).
+    pub(super) async fn definition_for_queue(&self, task_queue: &str) -> Result<Value> {
         let runs = Self::query("SELECT * FROM workflow_runs WHERE namespace=$1 AND queue=$2 AND id IN (SELECT workflow_run_id FROM workflow_tasks WHERE task_type='workflow' AND status='ready' AND queue=$3 AND (available_at IS NULL OR available_at<=$4)) ORDER BY id LIMIT 11")
             .bind(self.namespace.as_ref())
             .bind(task_queue)
             .bind(task_queue)
             .bind(DB::bind_time(now()))
-            .fetch_all(&mut **tx)
+            .fetch_all(&self.pool)
             .await?;
         let mut examples = Vec::new();
+        let mut skipped = Vec::new();
         for run in runs.iter().take(10) {
             if !matches!(DB::string(run, "status")?.as_str(), "pending" | "running" | "waiting") {
                 continue;
             }
-            let mut example = json!({"workflow_id": DB::string(run, "workflow_instance_id")?, "run_id": DB::string(run, "id")?});
-            if let (Some(example), Value::Object(inspected)) =
-                (example.as_object_mut(), self.definition_inspect(tx, run, Some(task_queue), None).await?)
-            {
-                example.extend(inspected);
+            let workflow_id = DB::string(run, "workflow_instance_id")?;
+            let run_id = DB::string(run, "id")?;
+            let mut tx = self.begin_read().await?;
+            match self.definition_inspect(&mut tx, run, Some(task_queue), None).await {
+                Ok(inspected) => {
+                    tx.commit().await?;
+                    let mut example = json!({"workflow_id": workflow_id, "run_id": run_id});
+                    if let (Some(example), Value::Object(inspected)) = (example.as_object_mut(), inspected) {
+                        example.extend(inspected);
+                    }
+                    examples.push(example);
+                }
+                Err(error) if super::storage_faults::transient_reason(&error).is_none() => {
+                    eprintln!("{}", json!({"event": "task_queue_definition_run_unreadable", "task_queue": task_queue, "run_id": run_id, "workflow_id": workflow_id, "error": error.bounded()}));
+                    skipped.push(json!({"workflow_id": workflow_id, "run_id": run_id, "reason": "workflow_history_unreadable"}));
+                }
+                Err(error) => return Err(error),
             }
-            examples.push(example);
         }
         let blocked = examples.iter().filter(|row| row["blocked"] == true).count();
-        Ok(json!({"sample_limit": 10, "has_more_ready_runs": runs.len() > 10,
-            "blocked_sample_count": blocked, "runs": examples}))
+        let mut view = json!({"sample_limit": 10, "has_more_ready_runs": runs.len() > 10,
+            "blocked_sample_count": blocked, "runs": examples});
+        if !skipped.is_empty() {
+            view["unreadable_runs"] = json!(skipped.len());
+            view["skipped_runs"] = json!(skipped);
+        }
+        Ok(view)
     }
 }
