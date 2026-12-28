@@ -90,6 +90,14 @@ enum Admission<R> {
     Refused(&'static str),
 }
 
+/// Whether an activity delivery request passed its registration fence.
+enum Fenced<R> {
+    Ready(R, Value, Delivery),
+    /// Server #2201: the reservation is still unadmitted, and the process that
+    /// received it can neither admit nor release it under another registration.
+    ReturnToQueue { task: R, payload: Value, delivery: Delivery, reason: &'static str },
+}
+
 struct Request<'a> {
     attempt_id: &'a str,
     owner: &'a str,
@@ -153,25 +161,59 @@ pub(super) fn capability() -> Value {
 store_methods! {
     async fn fenced_activity_delivery(
         &self, tx: &mut Transaction<'_, DB>, task_id: &str, body: &Value, request: &Request<'_>,
-    ) -> Result<(DB::Row, Value, Delivery)> {
+    ) -> Result<Fenced<DB::Row>> {
         let task = self.task_row(tx, task_id).await?;
         if DB::string(&task, "task_type")? != "activity" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
         let payload = DB::document_row(&task, "payload")?;
         let delivery = Delivery::read(&payload)?.ok_or_else(stale_delivery)?;
-        if delivery.attempt_id != request.attempt_id || !delivery.matches_registration(request.registration_token) {
+        if delivery.attempt_id != request.attempt_id {
             return Err(stale_delivery());
         }
-        Self::fence(&task, body)?;
+        let matches_registration = delivery.matches_registration(request.registration_token);
+        if let Err(error) = Self::fence(&task, body) {
+            return Err(if matches_registration { error } else { stale_delivery() });
+        }
+        if !matches_registration {
+            return if delivery.admitted {
+                Err(stale_delivery())
+            } else {
+                Ok(Fenced::ReturnToQueue {
+                    task,
+                    payload,
+                    delivery,
+                    reason: "stale_activity_delivery",
+                })
+            };
+        }
         let registration = Self::query("SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND token=$3 AND status='active'")
             .bind(self.namespace.as_ref()).bind(request.owner).bind(request.registration_token)
             .fetch_optional(&mut **tx).await?;
         if registration.is_none() {
             let reason = Self::registration_refusal(&mut **tx, self.namespace.as_ref(), request.owner, super::worker_refusals::STALE).await?;
-            return Err(refuse(StatusCode::CONFLICT, reason));
+            return if delivery.admitted {
+                Err(refuse(StatusCode::CONFLICT, reason))
+            } else {
+                Ok(Fenced::ReturnToQueue {
+                    task,
+                    payload,
+                    delivery,
+                    reason,
+                })
+            };
         }
-        Ok((task, payload, delivery))
+        Ok(Fenced::Ready(task, payload, delivery))
+    }
+
+    async fn return_refused_delivery<T>(
+        &self, mut tx: Transaction<'_, DB>, task: &DB::Row, payload: Value, delivery: &Delivery,
+        at: DateTime<Utc>, reason: &'static str,
+    ) -> Result<T> {
+        Self::return_activity_delivery(&mut tx, task, payload, delivery, "released", at).await?;
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Err(refuse(StatusCode::CONFLICT, reason))
     }
 
     async fn delivery_activity(
@@ -198,16 +240,19 @@ store_methods! {
     pub(crate) async fn admit_activity_delivery(&self, task_id: &str, body: Value) -> Result<Value> {
         let request = Request::parse(&body)?;
         let mut tx = self.begin().await?;
-        let (task, mut payload, mut delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
         let at = store::now();
+        let (task, mut payload, mut delivery) = match self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await? {
+            Fenced::Ready(task, payload, delivery) => (task, payload, delivery),
+            Fenced::ReturnToQueue { task, payload, delivery, reason } => {
+                return self.return_refused_delivery(tx, &task, payload, &delivery, at, reason).await;
+            }
+        };
         let (activity, run, closed) = match Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await? {
             Admission::Open { activity, run, closed } => (activity, run, closed),
             // The worker won't start it, so it keeps nothing.
             Admission::Refused(reason) => {
                 if !delivery.admitted {
-                    Self::return_activity_delivery(&mut tx, &task, payload, &delivery, "released", at).await?;
-                    tx.commit().await?;
-                    self.wake.notify_waiters();
+                    return self.return_refused_delivery(tx, &task, payload, &delivery, at, reason).await;
                 }
                 return Err(refuse(StatusCode::CONFLICT, reason));
             }
@@ -264,7 +309,12 @@ store_methods! {
             tx.commit().await?;
             return Ok(response);
         }
-        let (task, payload, delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
+        let (task, payload, delivery) = match self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await? {
+            Fenced::Ready(task, payload, delivery) => (task, payload, delivery),
+            Fenced::ReturnToQueue { task, payload, delivery, reason } => {
+                return self.return_refused_delivery(tx, &task, payload, &delivery, store::now(), reason).await;
+            }
+        };
         if delivery.admitted {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
@@ -287,7 +337,12 @@ store_methods! {
             "registration_token": token});
         let request = Request::parse(&body)?;
         let mut tx = self.begin().await?;
-        let (row, mut payload, delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
+        let (row, mut payload, delivery) = match self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await? {
+            Fenced::Ready(row, payload, delivery) => (row, payload, delivery),
+            Fenced::ReturnToQueue { task, payload, delivery, reason } => {
+                return self.return_refused_delivery(tx, &task, payload, &delivery, store::now(), reason).await;
+            }
+        };
         if delivery.admitted {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
