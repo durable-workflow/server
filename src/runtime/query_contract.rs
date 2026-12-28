@@ -164,7 +164,7 @@ fn parameter_error(parameter: &Json, name: &str, value: &Value) -> Option<String
 
 /// `splitDeclaredType`: the parts of a union or intersection, outside
 /// parentheses.
-fn split(kind: &str, delimiter: char) -> Vec<&str> {
+pub(super) fn split(kind: &str, delimiter: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;
@@ -183,41 +183,90 @@ fn split(kind: &str, delimiter: char) -> Vec<&str> {
     parts.into_iter().filter(|part| !part.is_empty()).collect()
 }
 
-/// Whether a decoded value fits a declared PHP type. The PHP SDK gives a
-/// handler bytes and some maps as objects, so a map is an array or an object.
-fn matches_type(value: &Value, kind: &str) -> bool {
+/// Value shape for matching against a declared parameter type string.
+#[derive(Clone, Copy)]
+pub(super) enum ValueKind {
+    Null,
+    Bool(bool),
+    Int,
+    Float,
+    String,
+    Bytes,
+    Array,
+    Map,
+}
+
+impl ValueKind {
+    fn of_ordered(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Boolean(flag) => Self::Bool(*flag),
+            Value::Long(_) => Self::Int,
+            Value::Double(_) => Self::Float,
+            Value::String(_) => Self::String,
+            Value::Bytes(_) => Self::Bytes,
+            Value::Array(_) => Self::Array,
+            Value::Map(_) => Self::Map,
+        }
+    }
+
+    pub(super) fn of_value(value: &crate::codec::Value) -> Self {
+        use crate::codec::Value as Payload;
+        match value {
+            Payload::Null => Self::Null,
+            Payload::Boolean(flag) => Self::Bool(*flag),
+            Payload::Long(_) => Self::Int,
+            Payload::Double(_) => Self::Float,
+            Payload::String(_) => Self::String,
+            Payload::Bytes(_) => Self::Bytes,
+            Payload::Array(_) => Self::Array,
+            Payload::Map(_) => Self::Map,
+        }
+    }
+}
+
+/// Whether `value` matches a declared parameter type string. `allow_unknown`
+/// controls whether an unrecognized type name passes unchecked (`true` for
+/// signals and updates) or requires an object/bytes shape (`false` for queries).
+pub(super) fn matches_declared_type(value: ValueKind, kind: &str, allow_unknown: bool) -> bool {
     let kind = kind.trim();
     if kind.is_empty() || kind == "mixed" {
         return true;
     }
     if let Some(inner) = kind.strip_prefix('?') {
-        return matches!(value, Value::Null) || matches_type(value, inner);
+        return matches!(value, ValueKind::Null) || matches_declared_type(value, inner, allow_unknown);
     }
     let union = split(kind, '|');
     if union.len() > 1 {
-        return union.iter().any(|part| matches_type(value, part));
+        return union.iter().any(|part| matches_declared_type(value, part, allow_unknown));
     }
     let intersection = split(kind, '&');
     if intersection.len() > 1 {
-        return intersection.iter().all(|part| matches_type(value, part));
+        return intersection.iter().all(|part| matches_declared_type(value, part, allow_unknown));
     }
     let kind = kind.trim_matches(|character: char| character == '(' || character == ')' || character.is_whitespace() || character == '\0');
     match kind {
-        "int" => matches!(value, Value::Long(_)),
-        "float" => matches!(value, Value::Double(_) | Value::Long(_)),
-        "string" => matches!(value, Value::String(_)),
-        "bool" => matches!(value, Value::Boolean(_)),
-        "array" | "iterable" => matches!(value, Value::Array(_) | Value::Map(_)),
-        "scalar" => matches!(value, Value::Long(_) | Value::Double(_) | Value::String(_) | Value::Boolean(_)),
-        "true" => matches!(value, Value::Boolean(true)),
-        "false" => matches!(value, Value::Boolean(false)),
-        "null" => matches!(value, Value::Null),
-        "mixed" => true,
-        "never" | "void" => false,
-        "callable" => false,
-        // A named class: the Server loads no class, so any object passes.
-        _ => matches!(value, Value::Bytes(_) | Value::Map(_)),
+        "" | "mixed" => true,
+        "int" => matches!(value, ValueKind::Int),
+        "float" => matches!(value, ValueKind::Float | ValueKind::Int),
+        "string" => matches!(value, ValueKind::String),
+        "bool" => matches!(value, ValueKind::Bool(_)),
+        "array" | "iterable" => matches!(value, ValueKind::Array | ValueKind::Map),
+        "scalar" => matches!(value, ValueKind::Int | ValueKind::Float | ValueKind::String | ValueKind::Bool(_)),
+        "true" => matches!(value, ValueKind::Bool(true)),
+        "false" => matches!(value, ValueKind::Bool(false)),
+        "null" => matches!(value, ValueKind::Null),
+        "never" | "void" | "callable" => false,
+        // A named class or language-specific type: queries check object/bytes;
+        // signals and updates leave unknown types unchecked (Server #2263).
+        _ => allow_unknown || matches!(value, ValueKind::Bytes | ValueKind::Map),
     }
+}
+
+/// Whether a decoded value fits a declared PHP type. The PHP SDK gives a
+/// handler bytes and some maps as objects, so a map is an array or an object.
+fn matches_type(value: &Value, kind: &str) -> bool {
+    matches_declared_type(ValueKind::of_ordered(value), kind, false)
 }
 
 /// A parameter's registered default as an Avro value.

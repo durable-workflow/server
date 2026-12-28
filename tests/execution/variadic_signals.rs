@@ -148,3 +148,178 @@ async fn variadic_signal_arguments_preserve_values_and_refuse_invalid_tails() {
         database.remove().await;
     }
 }
+
+#[tokio::test]
+async fn optional_nullable_union_and_unknown_parameter_contracts_work_across_signals_updates_and_signal_with_start() {
+    let param = |name: &str, position: usize, kind: Value, required: bool, default_available: bool, allows_null: bool| {
+        json!({
+            "name": name,
+            "position": position,
+            "type": kind,
+            "required": required,
+            "variadic": false,
+            "default_available": default_available,
+            "default": null,
+            "allows_null": allows_null,
+        })
+    };
+    let cases = [
+        (
+            "int-default",
+            json!([param("n", 0, json!("int"), false, true, false)]),
+            vec![vec![], vec![Payload::Long(5)]],
+            vec![vec![Payload::Null], vec![Payload::String("x".into())], vec![Payload::Long(5), Payload::Long(6)]],
+        ),
+        (
+            "untyped-default",
+            json!([param("n", 0, Value::Null, false, true, true)]),
+            vec![vec![], vec![Payload::Long(5)], vec![Payload::Null], vec![Payload::String("x".into())]],
+            vec![vec![Payload::Long(5), Payload::Long(6)]],
+        ),
+        (
+            "nullable-int-default",
+            json!([param("n", 0, json!("?int"), false, true, true)]),
+            vec![vec![], vec![Payload::Long(5)], vec![Payload::Null]],
+            vec![vec![Payload::String("x".into())]],
+        ),
+        (
+            "string-then-optional-int",
+            json!([
+                param("a", 0, json!("string"), true, false, false),
+                param("n", 1, json!("int"), false, true, false),
+            ]),
+            vec![vec![Payload::String("hi".into())], vec![Payload::String("hi".into()), Payload::Long(2)]],
+            vec![
+                vec![],
+                vec![Payload::String("hi".into()), Payload::String("bad".into())],
+                vec![Payload::String("hi".into()), Payload::Long(2), Payload::Long(3)],
+            ],
+        ),
+        (
+            "required-nullable-int",
+            json!([param("n", 0, json!("?int"), true, false, true)]),
+            vec![vec![Payload::Long(5)], vec![Payload::Null]],
+            vec![vec![], vec![Payload::String("x".into())]],
+        ),
+        (
+            "union-int-string",
+            json!([param("n", 0, json!("int|string"), true, false, false)]),
+            vec![vec![Payload::Long(5)], vec![Payload::String("hi".into())]],
+            vec![vec![], vec![Payload::Boolean(true)], vec![Payload::Null]],
+        ),
+        (
+            "unknown-type-unchecked",
+            json!([param("dto", 0, json!("App\\Value\\Money"), true, false, false)]),
+            vec![vec![Payload::String("10 USD".into())], vec![Payload::Long(10)]],
+            vec![vec![], vec![Payload::Null]],
+        ),
+    ];
+
+    for (label, parameters, accepted, rejected) in cases {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        let registered = request(
+            &app,
+            "POST",
+            "/api/worker/register",
+            json!({
+                "worker_id": format!("contract-worker-{label}"),
+                "runtime": "php",
+                "task_queue": "test",
+                "supported_workflow_types": ["echo"],
+                "supported_activity_types": [],
+                "workflow_command_contracts": {
+                    "echo": {
+                        "signals": ["approve"],
+                        "signal_contracts": [{"name": "approve", "parameters": parameters}],
+                        "updates": ["approve"],
+                        "update_validators": [],
+                        "update_contracts": [{"name": "approve", "parameters": parameters}],
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(registered.0, StatusCode::CREATED, "{label}: {}", registered.1);
+
+        let wf = format!("wf-{label}");
+        let _started = start(&app, &wf).await;
+        let _task = poll(&app, &format!("contract-worker-{label}"), "workflow").await;
+
+        for values in &accepted {
+            let sig = request(
+                &app,
+                "POST",
+                &format!("/api/workflows/{wf}/signal/approve"),
+                json!({"input": envelope(Payload::Array(values.clone()))}),
+            )
+            .await;
+            assert_eq!(sig.0, StatusCode::ACCEPTED, "{label} signal {values:?}: {}", sig.1);
+
+            let upd = request(
+                &app,
+                "POST",
+                &format!("/api/workflows/{wf}/update/approve"),
+                json!({"input": envelope(Payload::Array(values.clone())), "wait_for": "accepted"}),
+            )
+            .await;
+            assert_eq!(upd.0, StatusCode::ACCEPTED, "{label} update {values:?}: {}", upd.1);
+        }
+
+        for values in &rejected {
+            let sig = request(
+                &app,
+                "POST",
+                &format!("/api/workflows/{wf}/signal/approve"),
+                json!({"input": envelope(Payload::Array(values.clone()))}),
+            )
+            .await;
+            assert_eq!(sig.0, StatusCode::UNPROCESSABLE_ENTITY, "{label} rejected signal {values:?}: {}", sig.1);
+            assert_eq!(sig.1["reason"], "invalid_signal_arguments", "{label} signal {values:?}: {}", sig.1);
+
+            let upd = request(
+                &app,
+                "POST",
+                &format!("/api/workflows/{wf}/update/approve"),
+                json!({"input": envelope(Payload::Array(values.clone())), "wait_for": "accepted"}),
+            )
+            .await;
+            assert_eq!(upd.0, StatusCode::UNPROCESSABLE_ENTITY, "{label} rejected update {values:?}: {}", upd.1);
+            assert_eq!(upd.1["reason"], "invalid_update_arguments", "{label} update {values:?}: {}", upd.1);
+        }
+
+        // signalWithStart uses the same signal contract validation.
+        let sws_ok = request(
+            &app,
+            "POST",
+            &format!("/api/workflows/sws-{label}/signal-with-start/approve"),
+            json!({
+                "workflow_type": "echo",
+                "task_queue": "test",
+                "input": envelope(Payload::Array(vec![])),
+                "signal_input": envelope(Payload::Array(accepted[0].clone())),
+            }),
+        )
+        .await;
+        assert_eq!(sws_ok.0, StatusCode::CREATED, "{label} signal-with-start: {}", sws_ok.1);
+
+        let sws_bad = request(
+            &app,
+            "POST",
+            &format!("/api/workflows/sws-bad-{label}/signal-with-start/approve"),
+            json!({
+                "workflow_type": "echo",
+                "task_queue": "test",
+                "input": envelope(Payload::Array(vec![])),
+                "signal_input": envelope(Payload::Array(rejected[0].clone())),
+            }),
+        )
+        .await;
+        assert_eq!(sws_bad.0, StatusCode::UNPROCESSABLE_ENTITY, "{label} signal-with-start bad: {}", sws_bad.1);
+        assert_eq!(sws_bad.1["reason"], "invalid_signal_arguments", "{label} signal-with-start bad: {}", sws_bad.1);
+
+        runtime.close().await;
+        database.remove().await;
+    }
+}
