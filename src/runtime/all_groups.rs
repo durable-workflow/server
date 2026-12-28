@@ -131,17 +131,14 @@ fn validate_metadata(value: &Value, kind: &str, selected_children: bool) -> Resu
         .filter(|path| !path.is_empty())
         .ok_or_else(invalid)?;
     // Only a child-only all barrier may be nested inside a selection. Outside
-    // a selection a child is a member of a single-level child-only barrier,
-    // of a mixed group (Server #1826), or of a child-only barrier nested in
-    // mixed groups; every frame is distinct.
+    // a selection a child is a member of a child-only barrier (including
+    // nested child-only barriers, Server #2244), of a mixed group (Server
+    // #1826), or of a child-only barrier nested in mixed groups; a child-only
+    // group cannot enclose a mixed group, and every frame is distinct.
     if kind == "child" && !selected_children {
         let kinds: Vec<_> = path.iter().map(|entry| entry["parallel_group_kind"].as_str()).collect();
-        let (last, outer) = kinds.split_last().ok_or_else(invalid)?;
-        let admitted = match last {
-            Some("child") => outer.iter().all(|kind| *kind == Some("mixed")),
-            Some("mixed") => outer.iter().all(|kind| *kind == Some("mixed")),
-            _ => false,
-        };
+        let admitted = kinds.iter().all(|kind| matches!(*kind, Some("child" | "mixed")))
+            && !kinds.windows(2).any(|pair| pair == [Some("child"), Some("mixed")]);
         let ids: BTreeSet<_> = path.iter().map(|entry| entry["parallel_group_id"].to_string()).collect();
         if !admitted || ids.len() != path.len() {
             return Err(invalid());
@@ -796,5 +793,27 @@ mod tests {
         assert!(history.apply("ConditionWaitOpened", &changed));
         assert!(history.groups.values().all(|group| group.members.len() == group.size));
         assert!(history.apply("ConditionWaitSatisfied", &changed));
+    }
+
+    #[test]
+    fn nested_child_only_barriers_are_admitted_while_mixed_inside_child_is_refused() {
+        let child_frame = |kind: &str, base: i64, size: i64, index: i64| {
+            let prefix = if kind == "child" { "parallel-children" } else { "parallel-calls" };
+            json!({"parallel_group_id": format!("{prefix}:{base}:{size}"),
+                "parallel_group_kind": kind, "parallel_group_base_sequence": base,
+                "parallel_group_size": size, "parallel_group_index": index})
+        };
+        let nested_children = command(vec![
+            child_frame("child", 1, 3, 1),
+            child_frame("child", 2, 2, 0),
+        ]);
+        let admitted = metadata(&nested_children, "child").unwrap();
+        assert_eq!(admitted["parallel_group_path"].as_array().unwrap().len(), 2);
+
+        let mixed_inside_child = command(vec![
+            child_frame("child", 1, 3, 1),
+            child_frame("mixed", 2, 2, 0),
+        ]);
+        assert!(metadata(&mixed_inside_child, "child").is_err());
     }
 }
