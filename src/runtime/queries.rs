@@ -1773,6 +1773,53 @@ where
         Ok(true)
     }
 
+    /// Server #2236: returns every leased query held by `owner` in `namespace`
+    /// back to `pending` so an idle worker can claim it at once. Keeping
+    /// `query_task_attempt` unchanged ensures the next claim gets a higher
+    /// attempt and any late answer from the old owner is refused.
+    pub(super) async fn release_worker_query_leases(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        owner: &str,
+    ) -> Result<()> {
+        for id in Self::open_set(tx, namespace).await? {
+            let cache_key = key(&id)?;
+            let Some(row) = Self::query(DB::QUERY_CACHE_GET)
+                .bind(&cache_key)
+                .fetch_optional(&mut **tx)
+                .await?
+            else {
+                continue;
+            };
+            if DB::number(&row, "expiration")? <= now() {
+                continue;
+            }
+            let Ok(mut task) = serde_json::from_str::<Value>(&DB::string(&row, "value")?) else {
+                continue;
+            };
+            if task["namespace"] != namespace
+                || task["status"] != "leased"
+                || task["lease_owner"] != owner
+            {
+                continue;
+            }
+            let Some(fields) = task.as_object_mut() else {
+                continue;
+            };
+            fields.insert("status".into(), json!("pending"));
+            for field in [
+                "lease_owner",
+                "lease_expires_at",
+                "registration_incarnation",
+                "poll_request_id",
+            ] {
+                fields.shift_remove(field);
+            }
+            Self::put_query(tx, &cache_key, &task, authority::expiration(&task)?).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn release_unsupported_query_patch(
         &self, task_id: &str, body: &Value, config: &QueryTaskConfig,
     ) -> Result<Value> {

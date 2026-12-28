@@ -2796,11 +2796,10 @@ where
                 .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
             // A started activity keeps its lease (Server #2033).
             Self::return_unadmitted_activity_deliveries(&mut tx, self.namespace.as_ref(), worker_id).await?;
-            // The new registration's token must not settle a validation the
-            // replaced process holds: its leased update validations return to
-            // pending and a later poll opens a new attempt.
-            Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND status='leased'")
-                .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
+            // The new registration's token must not settle a validation or
+            // query the replaced process holds: return them to pending so an
+            // idle worker can claim a fresh attempt at once (Server #2236).
+            Self::release_worker_query_and_validation_leases(&mut tx, self.namespace.as_ref(), worker_id).await?;
         }
         Self::query(DB::WORKER_REGISTRATION_SQL)
             .bind(self.namespace.as_ref())
@@ -2872,6 +2871,7 @@ where
         }
         self.retire_incarnation(&mut tx, worker_id).await?;
         Self::revoke_worker_activity_leases(&mut tx, self.namespace.as_ref(), worker_id, None).await?;
+        Self::release_worker_query_and_validation_leases(&mut tx, self.namespace.as_ref(), worker_id).await?;
         // Revocation expires the existing fence; later polling creates a new
         // attempt before work can be accepted from another worker.
         let recovered = DB::affected(Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE lease_owner=$2 AND namespace=$3 AND status='leased' AND task_type='workflow'")
@@ -2881,6 +2881,18 @@ where
         Ok(
             json!({"worker_id": worker_id, "outcome": "deregistered", "recovered_workflow_task_count": recovered}),
         )
+    }
+
+    /// Server #2236: returns a worker's leased update validation tasks and
+    /// leased query tasks back to `pending` inside `tx`.
+    pub(super) async fn release_worker_query_and_validation_leases(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        worker_id: &str,
+    ) -> Result<()> {
+        Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND status='leased'")
+            .bind(DB::bind_time(now())).bind(namespace).bind(worker_id).execute(&mut **tx).await?;
+        Self::release_worker_query_leases(tx, namespace, worker_id).await
     }
 
     /// A poll with the default page sizes and PHP's default 30-second wait.
