@@ -299,43 +299,6 @@ where
             || metadata["continuation_count"].as_i64().is_some_and(|continued| continued > 0)
     }
 
-    /// `externalCommandContract`: the type's contract from the most recently
-    /// heartbeated active worker, in the start's cohort when it has one.
-    pub(super) async fn attach_workflow_contract(
-        tx: &mut Transaction<'_, DB>,
-        queue: &str,
-        workflow_type: &str,
-        cohort: Option<&super::start_definition::Cohort>,
-        started: &mut Value,
-    ) -> Result<()> {
-        let instance = Self::query("SELECT namespace FROM workflow_instances WHERE id=$1")
-            .bind(text(started, "workflow_instance_id")?)
-            .fetch_one(&mut **tx)
-            .await?;
-        let namespace = DB::string(&instance, "namespace")?;
-        let workers = Self::query("SELECT build_id,supported_workflow_types,workflow_command_contracts FROM workflow_worker_registrations WHERE task_queue=$1 AND status='active' AND workflow_command_contracts IS NOT NULL AND last_heartbeat_at>$2 AND namespace=$3 ORDER BY last_heartbeat_at DESC,id DESC LIMIT 100")
-            .bind(queue).bind(DB::bind_time(now() - chrono::Duration::seconds(60))).bind(&namespace).fetch_all(&mut **tx).await?;
-        for worker in workers {
-            let build = DB::optional_string(&worker, "build_id")?;
-            if cohort.is_some_and(|cohort| !cohort.admits(build.as_deref())) {
-                continue;
-            }
-            if DB::document_row(&worker, "supported_workflow_types")?
-                .as_array()
-                .is_some_and(|types| types.iter().any(|value| value == workflow_type))
-            {
-                let contracts = DB::document_row(&worker, "workflow_command_contracts")?;
-                if let Some(fields) = super::update_contracts::started_fields(workflow_type, contracts.get(workflow_type)) {
-                    for (key, value) in fields {
-                        started[key] = value;
-                    }
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_child(
         tx: &mut Transaction<'_, DB>,
