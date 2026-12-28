@@ -1773,6 +1773,46 @@ where
         Ok(true)
     }
 
+    /// Server #2236: expires every leased query held by `owner` in `namespace`
+    /// so an idle worker can claim a fresh attempt at once, while preserving
+    /// `lease_owner` and `registration_incarnation` so a late answer from the
+    /// departed or replaced worker still reports the registration refusal.
+    pub(super) async fn expire_worker_query_leases(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        owner: &str,
+    ) -> Result<()> {
+        let at = authority::wire(authority::now());
+        for id in Self::open_set(tx, namespace).await? {
+            let cache_key = key(&id)?;
+            let Some(row) = Self::query(DB::QUERY_CACHE_GET)
+                .bind(&cache_key)
+                .fetch_optional(&mut **tx)
+                .await?
+            else {
+                continue;
+            };
+            if DB::number(&row, "expiration")? <= now() {
+                continue;
+            }
+            let Ok(mut task) = serde_json::from_str::<Value>(&DB::string(&row, "value")?) else {
+                continue;
+            };
+            if task["namespace"] != namespace
+                || task["status"] != "leased"
+                || task["lease_owner"] != owner
+            {
+                continue;
+            }
+            let Some(fields) = task.as_object_mut() else {
+                continue;
+            };
+            fields.insert("lease_expires_at".into(), json!(&at));
+            Self::put_query(tx, &cache_key, &task, authority::expiration(&task)?).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn release_unsupported_query_patch(
         &self, task_id: &str, body: &Value, config: &QueryTaskConfig,
     ) -> Result<Value> {
