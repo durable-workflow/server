@@ -140,6 +140,13 @@ async fn repeated_starts_are_recorded_on_the_existing_run() {
     assert_eq!(refused["command_status"], "rejected");
     assert_eq!(refused["run_id"], started["run_id"]);
     assert_eq!(refused["control_plane"]["operation"], "start");
+    let start_reasons = refused["control_plane"]["contract"]["rejection_reasons"]
+        .as_array()
+        .expect("start rejection_reasons");
+    assert!(
+        start_reasons.iter().any(|reason| reason == "instance_already_started"),
+        "start contract must list instance_already_started: {start_reasons:?}"
+    );
     let history = events(&app, &started).await;
     let kinds: Vec<_> = history.iter().map(|event| event["event_type"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["StartAccepted", "WorkflowStarted", "StartAccepted", "StartRejected"]);

@@ -307,20 +307,43 @@ impl Operation<'_> {
         Some(match self {
             Self::Start => (
                 "workflow_id command_status command_source outcome reason rejection_reason message",
-                "workflow_id_reserved_in_namespace task_queue_draining compatibility_blocked",
+                "workflow_id_reserved_in_namespace instance_already_started task_queue_draining \
+                 compatibility_blocked structural_limit_exceeded workflow_memo_updates_unavailable \
+                 workflow_timeout_storage_range invalid_request v1_projection_read_only",
             ),
             Self::DescribeRun | Self::History => (
                 "workflow_id run_id reason message retryable error_id exception",
-                "control_plane_internal_error",
+                "instance_not_found run_not_found workflow_history_unreadable \
+                 control_plane_internal_error",
             ),
             Self::Redrive => ("workflow_id continued_from_run_id run_id reason message", ""),
-            Self::Cancel | Self::Terminate | Self::Archive | Self::Repair => {
-                ("workflow_id run_id reason message remediation", "v1_projection_read_only")
-            }
+            Self::Cancel => (
+                "workflow_id run_id reason message remediation",
+                "instance_not_found run_not_found selected_run_not_current run_not_active \
+                 invalid_cleanup_timeout cancellation_inventory_exceeds_budget \
+                 v1_projection_read_only",
+            ),
+            Self::Terminate => (
+                "workflow_id run_id reason message remediation",
+                "instance_not_found run_not_found historical_run_command_rejected run_not_active \
+                 v1_projection_read_only",
+            ),
+            Self::Archive => (
+                "workflow_id run_id reason message remediation",
+                "instance_not_found historical_run_command_rejected run_not_active \
+                 archive_codec_unavailable v1_projection_read_only",
+            ),
+            Self::Repair => (
+                "workflow_id run_id reason message remediation",
+                "instance_not_found historical_run_command_rejected run_not_active \
+                 invalid_request request_id_conflict v1_projection_read_only",
+            ),
             Self::Update(_) => (
                 "workflow_id run_id update_id update_name update_status outcome reason \
                  rejection_reason validation_errors retryable message remediation",
-                "update_validator_rejected update_validator_contract_missing \
+                "instance_not_found historical_run_command_rejected contract_pending run_not_active \
+                 unknown_update structural_limit_exceeded request_id_conflict request_id_ambiguous \
+                 update_validator_rejected update_validator_contract_missing \
                  update_validation_request_id_required update_validation_idempotency_conflict \
                  update_validation_capability_unsupported update_validator_worker_unavailable \
                  update_validator_worker_incompatible update_validator_worker_lost \
@@ -335,7 +358,9 @@ impl Operation<'_> {
                  query_not_found rejected_unknown_query invalid_query_arguments workflow_definition_unavailable \
                  query_rejected query_worker_unavailable query_worker_incompatible \
                  query_task_queue_full query_task_queue_unavailable query_task_not_claimed \
-                 query_worker_execution_timeout query_worker_timeout v1_projection_read_only",
+                 query_worker_execution_timeout query_worker_timeout query_snapshot_exceeds_budget \
+                 query_task_timed_out query_outcome_unavailable query_codec_unavailable \
+                 v1_projection_read_only",
             ),
             Self::Signal(_) => (
                 "workflow_id run_id signal_name command_status command_source target_scope outcome \
@@ -344,7 +369,9 @@ impl Operation<'_> {
                  declared_signals signal_admission retryable error_id",
                 "instance_not_found historical_run_command_rejected unknown_signal \
                  invalid_signal_arguments run_not_active instance_not_started \
-                 selected_run_not_current configured_workflow_type_invalid v1_projection_read_only \
+                 selected_run_not_current configured_workflow_type_invalid \
+                 structural_limit_exceeded runtime_reserved_signal request_id_conflict \
+                 request_id_ambiguous v1_projection_read_only \
                  backend_lock_pressure control_plane_internal_error",
             ),
             Self::SignalWithStart(_) => (
@@ -354,7 +381,8 @@ impl Operation<'_> {
                  retained_command_id conflict",
                 "workflow_id_reserved_in_namespace workflow_type_conflict task_queue_conflict \
                  instance_already_started run_not_active task_queue_draining compatibility_blocked \
-                 unknown_signal invalid_signal_arguments structural_limit_exceeded runtime_reserved_signal \
+                 unknown_signal invalid_signal_name invalid_signal_arguments \
+                 structural_limit_exceeded runtime_reserved_signal \
                  request_id_conflict request_id_ambiguous v1_projection_read_only",
             ),
             Self::List | Self::VersionUsage | Self::ListRuns | Self::Describe | Self::Observe | Self::Debug | Self::ImportEmbeddedV2 | Self::ImportHistoryV3 => return None,
@@ -414,4 +442,95 @@ pub(super) async fn admission_response(request: Request, mut body: Value) -> Val
         }
     }
     operation.response(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reasons(operation: Operation<'_>) -> Vec<String> {
+        operation
+            .response(json!({"workflow_id": "wf-contract"}))["control_plane"]["contract"]
+            ["rejection_reasons"]
+            .as_array()
+            .expect("rejection_reasons array")
+            .iter()
+            .map(|value| value.as_str().expect("reason string").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn control_plane_contracts_list_every_returned_rejection_reason() {
+        for (operation, required) in [
+            (
+                Operation::Start,
+                &[
+                    "workflow_id_reserved_in_namespace",
+                    "instance_already_started",
+                    "task_queue_draining",
+                    "compatibility_blocked",
+                    "structural_limit_exceeded",
+                    "workflow_timeout_storage_range",
+                ][..],
+            ),
+            (
+                Operation::DescribeRun,
+                &["instance_not_found", "run_not_found", "workflow_history_unreadable", "control_plane_internal_error"],
+            ),
+            (
+                Operation::History,
+                &["instance_not_found", "run_not_found", "workflow_history_unreadable", "control_plane_internal_error"],
+            ),
+            (
+                Operation::Cancel,
+                &["instance_not_found", "run_not_found", "selected_run_not_current", "run_not_active", "v1_projection_read_only"],
+            ),
+            (
+                Operation::Terminate,
+                &["instance_not_found", "run_not_found", "historical_run_command_rejected", "run_not_active", "v1_projection_read_only"],
+            ),
+            (
+                Operation::Archive,
+                &["instance_not_found", "historical_run_command_rejected", "run_not_active", "archive_codec_unavailable", "v1_projection_read_only"],
+            ),
+            (
+                Operation::Repair,
+                &["instance_not_found", "historical_run_command_rejected", "run_not_active", "request_id_conflict", "v1_projection_read_only"],
+            ),
+            (
+                Operation::Update("u"),
+                &[
+                    "instance_not_found",
+                    "historical_run_command_rejected",
+                    "contract_pending",
+                    "run_not_active",
+                    "unknown_update",
+                    "structural_limit_exceeded",
+                    "request_id_conflict",
+                    "request_id_ambiguous",
+                    "update_validator_rejected",
+                ],
+            ),
+            (
+                Operation::Query("q"),
+                &["instance_not_found", "query_snapshot_exceeds_budget", "query_task_timed_out", "query_outcome_unavailable"],
+            ),
+            (
+                Operation::Signal("s"),
+                &["instance_not_found", "structural_limit_exceeded", "runtime_reserved_signal", "request_id_conflict", "request_id_ambiguous"],
+            ),
+            (
+                Operation::SignalWithStart("s"),
+                &["instance_already_started", "invalid_signal_name", "structural_limit_exceeded", "request_id_conflict"],
+            ),
+        ] {
+            let listed = reasons(operation);
+            for expected in required {
+                assert!(
+                    listed.iter().any(|reason| reason == expected),
+                    "missing {expected} in {listed:?}"
+                );
+            }
+        }
+    }
 }
