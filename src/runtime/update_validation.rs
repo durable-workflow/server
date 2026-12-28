@@ -1134,11 +1134,6 @@ where
             Some(("update_validation_lease_owner_mismatch", "Update validation lease is owned by another worker."))
         } else if current != attempt {
             Some(("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt."))
-        } else if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires <= now())
-            || signal && DB::optional_instant(&task, "created_at")?.is_none_or(|created| {
-                created + chrono::Duration::seconds(timeouts().0) <= now()
-            }) {
-            Some(("update_validation_lease_expired", "Update validation task lease has expired."))
         } else {
             let worker = Self::query("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
                 .bind(self.namespace.as_ref())
@@ -1153,7 +1148,16 @@ where
                 }
                 None => false,
             };
-            (!fresh).then_some(("update_validator_worker_lost", "The validator worker is no longer active."))
+            if !fresh {
+                Some(("update_validator_worker_lost", "The validator worker is no longer active."))
+            } else if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires <= now())
+                || signal && DB::optional_instant(&task, "created_at")?.is_none_or(|created| {
+                    created + chrono::Duration::seconds(timeouts().0) <= now()
+                }) {
+                Some(("update_validation_lease_expired", "Update validation task lease has expired."))
+            } else {
+                None
+            }
         };
         if let Some((reason, message)) = guard {
             tx.commit().await?;

@@ -1773,15 +1773,16 @@ where
         Ok(true)
     }
 
-    /// Server #2236: returns every leased query held by `owner` in `namespace`
-    /// back to `pending` so an idle worker can claim it at once. Keeping
-    /// `query_task_attempt` unchanged ensures the next claim gets a higher
-    /// attempt and any late answer from the old owner is refused.
-    pub(super) async fn release_worker_query_leases(
+    /// Server #2236: expires every leased query held by `owner` in `namespace`
+    /// so an idle worker can claim a fresh attempt at once, while preserving
+    /// `lease_owner` and `registration_incarnation` so a late answer from the
+    /// departed or replaced worker still reports the registration refusal.
+    pub(super) async fn expire_worker_query_leases(
         tx: &mut Transaction<'_, DB>,
         namespace: &str,
         owner: &str,
     ) -> Result<()> {
+        let at = authority::wire(authority::now());
         for id in Self::open_set(tx, namespace).await? {
             let cache_key = key(&id)?;
             let Some(row) = Self::query(DB::QUERY_CACHE_GET)
@@ -1806,15 +1807,7 @@ where
             let Some(fields) = task.as_object_mut() else {
                 continue;
             };
-            fields.insert("status".into(), json!("pending"));
-            for field in [
-                "lease_owner",
-                "lease_expires_at",
-                "registration_incarnation",
-                "poll_request_id",
-            ] {
-                fields.shift_remove(field);
-            }
+            fields.insert("lease_expires_at".into(), json!(&at));
             Self::put_query(tx, &cache_key, &task, authority::expiration(&task)?).await?;
         }
         Ok(())
