@@ -395,6 +395,7 @@ pub(super) struct Store<DB: Backend> {
     pub(super) repair_loop_throttle_seconds: u64,
     pub(super) poll_sweep_config: super::poll_sweeps::Config,
     pub(super) poll_sweeps: Arc<super::poll_sweeps::Sweeps>,
+    pub(super) cross_kind_wakes: Arc<super::cross_kind_wakes::CrossKindWakes>,
     /// The storage pressure observation (Server #951), shared by every
     /// namespace's store, the request guard and the maintenance loop.
     pub(super) storage_admission: Arc<super::storage_admission::StorageAdmission>,
@@ -763,6 +764,7 @@ where
             repair_loop_throttle_seconds: super::repair_pass::DEFAULT_LOOP_THROTTLE_SECONDS,
             poll_sweep_config: super::poll_sweeps::Config::default(),
             poll_sweeps: Arc::default(),
+            cross_kind_wakes: Arc::default(),
             storage_admission: Arc::default(),
             poll_capacity: Arc::default(),
             probe_slots,
@@ -824,6 +826,7 @@ where
             repair_loop_throttle_seconds: self.repair_loop_throttle_seconds,
             poll_sweep_config: self.poll_sweep_config,
             poll_sweeps: self.poll_sweeps.clone(),
+            cross_kind_wakes: self.cross_kind_wakes.clone(),
             storage_admission: self.storage_admission.clone(),
             poll_capacity: self.poll_capacity.clone(),
             probe_slots: self.probe_slots.clone(),
@@ -3175,6 +3178,9 @@ where
                 other => other?,
             };
             if let Some(mut task) = claimed {
+                if let (Some(task_id), Ok(queue)) = (task["task_id"].as_str(), text(&body, "task_queue")) {
+                    self.cross_kind_wakes.forget_claimed(&self.namespace, worker_id, queue, &format!("task:{task_id}"));
+                }
                 // Compressed after the claim commits; a replayed receipt keeps
                 // the plain events and takes this request's encoding.
                 super::history_pages::compress(&mut task, encoding)?;
