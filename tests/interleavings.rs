@@ -151,9 +151,13 @@ fn ordering(spec: &str) -> (&'static model::Scenario, Vec<model::Action>) {
 
 /// Orderings that broke an invariant once and that the fast tier's search
 /// doesn't reach.
-const FOUND: [(&str, &str); 1] = [
+const FOUND: [(&str, &str); 3] = [
     ("Server #2165", "cancel-child-update:start,register[u],poll-workflow,turn-step,fail-child,poll-workflow,turn-step,\
         poll-activity,cancel,poll-workflow,turn-step,complete-activity"),
+    ("Server #2247 (30s)", "cancel-given-up:register[s],start,poll-workflow,cancel:30s,expire-silent-lease,\
+        poll-workflow,turn-step,turn-step,poll-activity,complete-activity,poll-workflow,turn-step"),
+    ("Server #2247 (60s)", "cancel-given-up:register[s],start,poll-workflow,cancel:60s,expire-silent-lease,\
+        poll-workflow,turn-step,turn-step,poll-activity,complete-activity,poll-workflow,turn-step"),
 ];
 
 #[test]
@@ -325,7 +329,13 @@ fn every_step_label_parses_back() {
     for scenario in scenarios::SCENARIOS.iter() {
         let mut actions: Vec<model::Action> = (0..scenario.declarations.len() as u8).map(model::Action::Register).collect();
         actions.extend((0..scenario.events.len() as u8).map(model::Action::Send));
-        actions.extend([model::Action::PollWorkflow, model::Action::TurnStep, model::Action::AdvanceClock]);
+        actions.extend([
+            model::Action::PollWorkflow,
+            model::Action::TurnStep,
+            model::Action::ExpireLease,
+            model::Action::ExpireSilentLease,
+            model::Action::AdvanceClock,
+        ]);
         for action in actions {
             assert_eq!(scenario.parse(&scenario.label(action)), Some(action), "{}", scenario.name);
         }

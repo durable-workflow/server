@@ -94,6 +94,9 @@ pub(crate) enum Action {
     TurnStep,
     /// The worker loses its leased turn; the clock passes the lease.
     ExpireLease,
+    /// Server #2247: the worker loses its leased turn without renewing since
+    /// the cancellation request; the clock passes the Server's current lease.
+    ExpireSilentLease,
     PollActivity,
     /// The worker confirms an activity that a poll reserved for it.
     AdmitActivity,
@@ -301,6 +304,7 @@ impl Scenario {
             Action::PollWorkflow => "poll-workflow".into(),
             Action::TurnStep => "turn-step".into(),
             Action::ExpireLease => "expire-lease".into(),
+            Action::ExpireSilentLease => "expire-silent-lease".into(),
             Action::PollActivity => "poll-activity".into(),
             Action::AdmitActivity => "admit-activity".into(),
             Action::Heartbeat => "heartbeat".into(),
@@ -327,6 +331,7 @@ impl Scenario {
             Action::PollWorkflow,
             Action::TurnStep,
             Action::ExpireLease,
+            Action::ExpireSilentLease,
             Action::PollActivity,
             Action::AdmitActivity,
             Action::Heartbeat,
@@ -589,6 +594,9 @@ impl World {
         }
         if self.turn.is_some() && self.scenario.lease_expiry && self.expiries_used == 0 {
             actions.push(Action::ExpireLease);
+            if self.scenario.events.iter().any(|event| matches!(event, Event::CancelWithin(_))) {
+                actions.push(Action::ExpireSilentLease);
+            }
         }
         if self.turn.is_some() && self.blocks_used < self.scenario.replay_blocks {
             actions.push(Action::BlockReplay);
@@ -998,7 +1006,8 @@ impl World {
             Action::Send(index) => self.send(index).await,
             Action::PollWorkflow => self.poll_workflow().await.map(|leased| self.idle = !leased),
             Action::TurnStep => self.turn_step().await,
-            Action::ExpireLease => self.expire_lease().await,
+            Action::ExpireLease => self.expire_lease(true).await,
+            Action::ExpireSilentLease => self.expire_lease(false).await,
             Action::PollActivity => self.poll_activity().await.map(|leased| self.idle = !leased),
             Action::AdmitActivity => self.admit_activity().await,
             Action::Heartbeat => self.heartbeat().await,
@@ -1755,17 +1764,34 @@ impl World {
         }
     }
 
-    async fn expire_lease(&mut self) -> Check {
+    async fn expire_lease(&mut self, renew_when_timed: bool) -> Check {
         let Some(turn) = self.turn.take() else { return self.nothing_to_do() };
         self.expiries_used += 1;
+        let task_id = turn.task["task_id"].as_str().unwrap_or_default();
         let mut lease = turn.task["lease_expires_at"].clone();
         if self.scenario.events.iter().any(|event| matches!(event, Event::CancelWithin(_))) {
-            let path = format!("/api/worker/workflow-tasks/{}/heartbeat", turn.task["task_id"].as_str().unwrap_or_default());
-            let (status, renewed) = self.server.call("POST", &path, self.fence(&turn.task)).await;
-            if status != StatusCode::OK {
-                return Err(fail("claim-renews", format!("heartbeat -> {status}: {}", short(&renewed, 400))));
+            if renew_when_timed {
+                let path = format!("/api/worker/workflow-tasks/{task_id}/heartbeat");
+                let (status, renewed) = self.server.call("POST", &path, self.fence(&turn.task)).await;
+                if status != StatusCode::OK {
+                    return Err(fail("claim-renews", format!("heartbeat -> {status}: {}", short(&renewed, 400))));
+                }
+                lease = renewed["lease_expires_at"].clone();
+            } else {
+                // Server #2247: the worker died without renewing since the
+                // cancellation request; advance past the Server's stored lease.
+                let (_, debug) = self.server.call("GET", &format!("/api/workflows/{WORKFLOW_ID}/debug"), Value::Null).await;
+                if let Some(current) = debug["pending_workflow_tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|task| task["task_id"] == task_id)
+                    .and_then(|task| task.get("lease_expires_at"))
+                    .filter(|value| value.is_string())
+                {
+                    lease = current.clone();
+                }
             }
-            lease = renewed["lease_expires_at"].clone();
         }
         let expires = lease
             .as_str()

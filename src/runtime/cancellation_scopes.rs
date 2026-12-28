@@ -3325,8 +3325,6 @@ store_methods! {
     async fn request_scope(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, parent_scope_id: Option<&str>,
         direct: Option<&ScopeCancellationRequest>, lease_seconds: i64) -> Result<Accepted>
     {
-        let open = Self::query("SELECT id,status,lease_expires_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
-            .bind(run_id).fetch_all(&mut **tx).await?;
         let (_, facts) = Self::scope_run(tx, run_id).await?;
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
@@ -3403,14 +3401,7 @@ store_methods! {
         Self::look_again(tx, run_id, horizon).await?;
         let (run, _) = Self::scope_run(tx, run_id).await?;
         let expiry = Self::lease_expiry(&run, lease_seconds)?;
-        for task in &open {
-            if DB::string(task, "status")? == "leased"
-                && DB::optional_instant(task, "lease_expires_at")?.is_some_and(|lease| now() < lease && expiry < lease)
-            {
-                Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2").bind(DB::bind_time(expiry)).bind(DB::string(task, "id")?)
-                    .execute(&mut **tx).await?;
-            }
-        }
+        Self::shorten_open_workflow_leases(tx, run_id, expiry).await?;
         // An update's task doesn't deliver the request (Server #2063).
         if !Self::turn_open(tx, run_id).await? {
             Self::create_task(tx, run_id, &DB::string(&run, "queue")?, "workflow", json!({"resume_source_kind": "cancellation_scope_request",
