@@ -377,11 +377,11 @@ async fn a_reregistration_ends_a_held_query_poll_whatever_its_metadata_and_timin
     }
 }
 
-/// A workflow task claim whose owner's registration has gone stale is
-/// refused on every workflow-task route that checks the claim, as published
-/// 2.11.5's ownership guard refuses it; another worker's poll on the queue
-/// recovers the task at the next attempt, fencing the stale owner as
-/// superseded, and the old claim then belongs to another worker.
+/// A workflow task claim whose owner's registration was superseded is refused
+/// on every workflow-task route that checks the claim; an active registration
+/// whose heartbeat merely aged is accepted when it proves its current token
+/// (Server #2264), while another worker's poll recovers an abandoned lease of
+/// a silent owner at the next attempt and fences that owner as superseded.
 #[tokio::test]
 async fn a_stale_owners_workflow_task_claim_is_refused_and_recovered() {
     let database = TestDatabase::new().await;
@@ -402,7 +402,7 @@ async fn a_stale_owners_workflow_task_claim_is_refused_and_recovered() {
     let (status, body) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{id}/heartbeat"), claim.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2000-01-01 00:00:00' WHERE worker_id='stale-owner'").await;
+    database.execute("UPDATE workflow_worker_registrations SET status='superseded', last_heartbeat_at='2000-01-01 00:00:00' WHERE worker_id='stale-owner'").await;
     let token = task["next_history_page_token"].as_str().unwrap_or("MQ==").to_owned();
     for (route, extra) in [
         ("heartbeat", json!({})),
@@ -756,6 +756,93 @@ async fn a_poll_never_renews_a_superseded_replaced_or_deregistered_registration(
     let (status, body) = poll("gone", token).await;
     assert_ne!((status, body["poll_status"].clone()), (StatusCode::OK, json!("empty")), "{body}");
     assert_eq!(registration_status(&database, "gone").await, "", "{body}");
+}
+
+// Server #2264: after an outage longer than the stale window, a worker whose
+// workflow task lease is still current completes it when it presents its
+// current registration token, renewing its registration. Superseded, replaced
+// or deleted registrations are still refused.
+#[tokio::test]
+async fn a_workflow_task_result_with_the_current_token_succeeds_after_an_outage() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+
+    // Active registration whose last heartbeat aged past the stale window:
+    // completing with its current registration token succeeds and renews it.
+    let token = token_of(&app, "aged-complete").await;
+    start_on(&app, "aged-complete").await;
+    let task = poll_now(&app, "aged-complete", "workflow").await["task"].clone();
+    database.execute(sqlx::AssertSqlSafe(format!("{AGED} WHERE worker_id='aged-complete'"))).await;
+    let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let (status, body) = request(&app, "POST", &path, json!({
+        "lease_owner": task["lease_owner"],
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "registration_token": token,
+        "commands": [{"type": "complete_workflow", "result": envelope(Payload::Long(7))}],
+    })).await;
+    assert_eq!((status, body["recorded"].clone()), (StatusCode::OK, json!(true)), "{body}");
+    assert!(is_fresh(&database, "aged-complete").await);
+
+    // Wrong token on an aged active registration is still refused.
+    let _token = token_of(&app, "wrong-token-complete").await;
+    start_on(&app, "wrong-token-complete").await;
+    let task = poll_now(&app, "wrong-token-complete", "workflow").await["task"].clone();
+    database.execute(sqlx::AssertSqlSafe(format!("{AGED} WHERE worker_id='wrong-token-complete'"))).await;
+    let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let (status, body) = request(&app, "POST", &path, json!({
+        "lease_owner": task["lease_owner"],
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "registration_token": "0123456789abcdef0123456789abcdef",
+        "commands": [{"type": "complete_workflow", "result": envelope(Payload::Long(7))}],
+    })).await;
+    assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("lease_credential_mismatch")), "{body}");
+    assert!(!is_fresh(&database, "wrong-token-complete").await);
+
+    // Superseded registration is still refused even with its token.
+    let token = token_of(&app, "superseded-complete").await;
+    start_on(&app, "superseded-complete").await;
+    let task = poll_now(&app, "superseded-complete", "workflow").await["task"].clone();
+    database.execute(sqlx::AssertSqlSafe(format!(
+        "{AGED}, status='superseded' WHERE worker_id='superseded-complete'"
+    ))).await;
+    let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let (status, body) = request(&app, "POST", &path, json!({
+        "lease_owner": task["lease_owner"],
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "registration_token": token,
+        "commands": [{"type": "complete_workflow", "result": envelope(Payload::Long(7))}],
+    })).await;
+    assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("stale_worker_registration")), "{body}");
+
+    // Deleted registration is still refused with worker_not_registered.
+    let token = token_of(&app, "deleted-complete").await;
+    start_on(&app, "deleted-complete").await;
+    let task = poll_now(&app, "deleted-complete", "workflow").await["task"].clone();
+    database.execute("DELETE FROM workflow_worker_registrations WHERE worker_id='deleted-complete'").await;
+    let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let (status, body) = request(&app, "POST", &path, json!({
+        "lease_owner": task["lease_owner"],
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "registration_token": token,
+        "commands": [{"type": "complete_workflow", "result": envelope(Payload::Long(7))}],
+    })).await;
+    assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("worker_not_registered")), "{body}");
+
+    // Replaced registration (same worker ID registered again) is still refused.
+    let old_token = token_of(&app, "replaced-complete").await;
+    start_on(&app, "replaced-complete").await;
+    let task = poll_now(&app, "replaced-complete", "workflow").await["task"].clone();
+    let new_token = token_of(&app, "replaced-complete").await;
+    assert_ne!(old_token, new_token);
+    database.execute(sqlx::AssertSqlSafe(format!("{AGED} WHERE worker_id='replaced-complete'"))).await;
+    let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let (status, body) = request(&app, "POST", &path, json!({
+        "lease_owner": task["lease_owner"],
+        "workflow_task_attempt": task["workflow_task_attempt"],
+        "registration_token": old_token,
+        "commands": [{"type": "complete_workflow", "result": envelope(Payload::Long(7))}],
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
 // A held workflow poll whose registration ages mid-flight answers stale, but

@@ -256,14 +256,45 @@ store_methods! {
             && !row.as_ref().map_or(Ok(false), super::worker_admission::outdated::<DB>)?)
     }
 
-    /// Why a lease owner's registration can't act, or None when it is fresh.
-    pub(super) async fn lease_owner_refusal(tx: &mut super::transaction::Transaction<'_, DB>, namespace: &str, owner: &str,
-        stale_after_seconds: i64) -> Result<Option<&'static str>>
-    {
-        if Self::lease_owner_fresh(tx, namespace, owner, stale_after_seconds).await? {
+    /// Why a lease owner's registration can't act, or None when it can.
+    ///
+    /// Callers verify `registration_token` in `tx` (`verify_lease_credential`)
+    /// before calling this. When `body` carries a non-empty token, an active,
+    /// supported registration whose last heartbeat merely aged past
+    /// `stale_after_seconds` (for instance during an outage) is renewed to
+    /// `now()` and accepted (Server #2264), matching poll liveness (Server
+    /// #2033). Superseded, replaced, outdated or deleted registrations are
+    /// still refused.
+    pub(super) async fn lease_owner_refusal(
+        tx: &mut super::transaction::Transaction<'_, DB>,
+        namespace: &str,
+        owner: &str,
+        stale_after_seconds: i64,
+        body: &Value,
+    ) -> Result<Option<&'static str>> {
+        let row = Self::query("SELECT status,last_heartbeat_at,sdk_version FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+            .bind(namespace).bind(owner).fetch_optional(&mut **tx).await?;
+        let Some(row) = row else {
+            return Ok(Some(NOT_REGISTERED));
+        };
+        if super::worker_admission::outdated::<DB>(&row)? {
+            return Ok(Some(STALE));
+        }
+        if owner_fresh::<DB>(Some(&row), stale_after_seconds)? {
             return Ok(None);
         }
-        Ok(Some(Self::registration_refusal(&mut **tx, namespace, owner, STALE).await?))
+        let proven_token = body
+            .get("registration_token")
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.is_empty());
+        if proven_token && DB::optional_string(&row, "status")?.as_deref() == Some("active") {
+            let at = now();
+            Self::query("UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2 WHERE namespace=$3 AND worker_id=$4")
+                .bind(DB::bind_time(at)).bind(DB::bind_time(at))
+                .bind(namespace).bind(owner).execute(&mut **tx).await?;
+            return Ok(None);
+        }
+        Ok(Some(STALE))
     }
 
     #[cfg(test)]

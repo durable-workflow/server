@@ -616,7 +616,13 @@ store_methods! {
             return Ok(refused(&body, &["worker_claim_capability"], Capability::Prepared));
         };
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
-        if let Some(reason) = Self::lease_owner_refusal(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await? {
+        if let Some(reason) = Self::lease_owner_refusal(
+            &mut tx,
+            &self.namespace,
+            &owner,
+            self.worker_stale_after_seconds,
+            &body,
+        ).await? {
             tx.rollback().await?;
             return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": reason}))));
         }
@@ -1896,7 +1902,13 @@ store_methods! {
             return Ok(refused(&body, &["original_prepared_local_claim"], Capability::Prepared));
         }
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
-        let lost = Self::lease_owner_refusal(&mut tx, &self.namespace, &owner, self.worker_stale_after_seconds).await?;
+        let lost = Self::lease_owner_refusal(
+            &mut tx,
+            &self.namespace,
+            &owner,
+            self.worker_stale_after_seconds,
+            &body,
+        ).await?;
         let current = lost.is_none();
         let answer = match operation {
             // A dead, drained or replaced registration may still report the

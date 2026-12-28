@@ -1398,7 +1398,7 @@ async fn random_versioning_traces_match_the_model_and_invariants() {
                 VersioningOp::Retire { worker } => {
                     database
                         .execute(sqlx::AssertSqlSafe(format!(
-                            "UPDATE workflow_worker_registrations SET last_heartbeat_at={LONG_AGO} WHERE worker_id='{}'",
+                            "UPDATE workflow_worker_registrations SET status='superseded', last_heartbeat_at={LONG_AGO} WHERE worker_id='{}'",
                             workers[*worker]
                         )))
                         .await;
