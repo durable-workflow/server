@@ -1954,7 +1954,7 @@ store_methods! {
     /// The scope controller's checks before the engine, in PHP's order: the
     /// task and its run in this namespace, the claim's owner, attempt and
     /// issued capability, and a fresh worker registration.
-    async fn scope_route_gate(&self, tx: &mut Transaction<'_, DB>, task_id: &str, owner: &str, attempt: i64)
+    async fn scope_route_gate(&self, tx: &mut Transaction<'_, DB>, task_id: &str, owner: &str, attempt: i64, body: &Value)
         -> Result<std::result::Result<(DB::Row, DB::Row), (StatusCode, &'static str)>>
     {
         let not_found = Ok(Err((StatusCode::NOT_FOUND, "task_not_found")));
@@ -1982,7 +1982,14 @@ store_methods! {
         if !Self::claim_supports_cancellation(&task)? {
             return Ok(Err((StatusCode::CONFLICT, "active_claim_cancellation_not_supported")));
         }
-        if let Some(reason) = Self::lease_owner_refusal(tx, &self.namespace, owner, self.worker_stale_after_seconds).await? {
+        Self::verify_lease_credential(tx, &self.namespace, owner, body).await?;
+        if let Some(reason) = Self::lease_owner_refusal(
+            tx,
+            &self.namespace,
+            owner,
+            self.worker_stale_after_seconds,
+            super::lease_credentials::has_token(body),
+        ).await? {
             return Ok(Err((StatusCode::CONFLICT, reason)));
         }
         Ok(Ok((task, run)))
@@ -2001,11 +2008,10 @@ store_methods! {
         let parent = body["parent_scope_id"].as_str().unwrap_or(ROOT).to_owned();
         let shield = body["shield_parent"].as_bool().unwrap_or(false);
         let mut tx = self.begin().await?;
-        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt).await? {
+        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt, &body).await? {
             Ok((_, run)) => run,
             Err((status, reason)) => return short(status, reason),
         };
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let run_id = DB::string(&run, "id")?;
         match self.open_scope(&mut tx, task_id, &run_id, &owner, attempt, sequence, &parent, shield).await {
             Ok(mut response) => {
@@ -2124,11 +2130,10 @@ store_methods! {
             cleanup_ends: cleanup_time::accepted_by(&body),
         };
         let mut tx = self.begin().await?;
-        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt).await? {
+        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt, &body).await? {
             Ok((_, run)) => run,
             Err((status, reason)) => return refused(status, reason),
         };
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let run_id = DB::string(&run, "id")?;
         let mut response = match self.scope_delivery_engine(&mut tx, task_id, &run_id, &owner, attempt, &scope_id, &request_id, &boundary, preparing).await {
             Ok(response) => {

@@ -37,6 +37,16 @@ fn same_token(left: &str, right: &str) -> bool {
     super::constant_time::eq_str(left, right)
 }
 
+/// Whether `body` carries a non-empty `registration_token`. After
+/// `verify_lease_credential` succeeds, this tells the caller that the active
+/// registration's token was actually presented (rather than omitted in unit
+/// tests where `TOKEN_REQUIRED` is false).
+pub(crate) fn has_token(body: &Value) -> bool {
+    body.get("registration_token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty())
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,

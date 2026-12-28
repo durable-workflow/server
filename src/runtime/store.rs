@@ -6858,7 +6858,13 @@ where
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
-            && let Some(reason) = Self::lease_owner_refusal(tx, &DB::string(task, "namespace")?, lease_owner, stale_after_seconds).await?
+            && let Some(reason) = Self::lease_owner_refusal(
+                tx,
+                &DB::string(task, "namespace")?,
+                lease_owner,
+                stale_after_seconds,
+                super::lease_credentials::has_token(body),
+            ).await?
         {
             return Err(refused(
                 "Workflow task lease owner is no longer an active worker.",
