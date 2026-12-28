@@ -1514,6 +1514,24 @@ where
             .bind(DB::string(run, "id")?).bind(cut).bind(request_id).fetch_optional(&mut **tx).await?.is_some())
     }
 
+    /// Shorten any live leased workflow task of `run_id` so it ends no later
+    /// than `expiry` (Server #2247).
+    pub(super) async fn shorten_open_workflow_leases(
+        tx: &mut Transaction<'_, DB>, run_id: &str, expiry: DateTime<Utc>,
+    ) -> Result<()> {
+        let open = Self::query("SELECT id,lease_expires_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' ORDER BY id")
+            .bind(run_id).fetch_all(&mut **tx).await?;
+        let current = now();
+        for task in &open {
+            if DB::optional_instant(task, "lease_expires_at")?.is_some_and(|lease| current < lease && expiry < lease) {
+                Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
+                    .bind(DB::bind_time(expiry)).bind(DB::string(task, "id")?)
+                    .execute(&mut **tx).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every cancellation of a run comes here, whoever asks for it: the client,
     /// the run's time limit, its parent, or a service call. It records the
     /// request, passes it on to the open scopes, and leaves the workflow task
@@ -1524,7 +1542,7 @@ where
     ) -> Result<()> {
         Self::append(tx, run_id, "CooperativeCancellationRequested", payload, None, Some(request_id)).await?;
         // A scope that waits for its steps to stop waits less long now.
-        let run = Self::query("SELECT cancellation_scope_recovery_until,cancellation_deadline_at FROM workflow_runs WHERE id=$1")
+        let run = Self::query("SELECT cancellation_scope_recovery_until,cancellation_request_command_id,cancellation_deadline_at FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut **tx).await?;
         if DB::optional_instant(&run, "cancellation_scope_recovery_until")?.is_some()
             && let Some(deadline) = DB::optional_instant(&run, "cancellation_deadline_at")?
@@ -1541,6 +1559,11 @@ where
             }
             requested => requested?,
         }
+        // Server #2247: shorten any live workflow task lease in every run, not
+        // only runs with open scopes, so losing a worker that just renewed its
+        // task doesn't consume a short cleanup window.
+        let expiry = Self::lease_expiry(&run, super::cleanup_lease::SHORTEST_SECONDS)?;
+        Self::shorten_open_workflow_leases(tx, run_id, expiry).await?;
         // A task that couldn't be handed out gets one more try now. If that fails
         // too, no cleanup can run, and the poll closes the run.
         Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE workflow_run_id=$2 AND task_type='workflow' AND status='ready' AND last_claim_error IS NOT NULL")

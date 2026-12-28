@@ -144,3 +144,65 @@ async fn a_request_shortens_the_lease_of_a_task_that_opened_a_scope() {
     runtime.close().await;
     database.remove().await;
 }
+
+// Server #2247: a worker renews its workflow task right before the run is
+// cancelled with 60 or 30 seconds of cleanup time and no open scopes, then
+// dies without renewing again. The request shortens the open task lease to
+// 15 seconds so a second worker takes over in time and finishes the cleanup,
+// while a worker that stays alive and renews keeps its task.
+#[tokio::test]
+async fn a_cleanup_finishes_when_a_worker_dies_right_after_renewing_without_open_scopes() {
+    let (database, runtime, app) = setup().await;
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "backup", "task_queue": "test", "runtime": "go",
+        "supported_workflow_types": ["echo"], "supported_activity_types": ["clean"], "capabilities": ["cooperative_cancellation"]}), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    for cleanup in [60, 30] {
+        let workflow = format!("renewed-before-cancel-{cleanup}");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let first = claim(&app).await;
+        // Renew right before the cancellation, getting the full ordinary lease.
+        assert!(renewed(&app, &first).await > 60, "{cleanup}: ordinary lease before cancellation");
+        let request_id = cancel(&app, &workflow, cleanup).await;
+
+        // Without any open scope or another renewal, the stored lease is
+        // already shortened to <= 15s (leaving plenty of cleanup time).
+        let (_, debug) = request(&app, "GET", &format!("/api/workflows/{workflow}/debug"), Value::Null).await;
+        let shortened = left(&debug["pending_workflow_tasks"][0]);
+        assert!((12..=15).contains(&shortened), "{cleanup}: stored lease must shorten to ~15s, got {shortened}s: {debug}");
+
+        // While the first worker is alive and renews, it keeps its task and
+        // the backup worker cannot claim it.
+        let kept = renewed(&app, &first).await;
+        assert!((12..=15).contains(&kept), "{cleanup}: alive renewal must keep ~15s lease, got {kept}s");
+        let (status, empty) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id": "backup", "task_queue": "test", "timeout_seconds": 0}), "1.20").await;
+        assert_eq!((status, &empty["task"]), (StatusCode::OK, &Value::Null), "{cleanup}: alive worker must keep task");
+
+        // Now simulate the first worker dying without another renewal; the
+        // shortened lease expires and the backup worker takes over and cleans up.
+        end_lease(&database, &first).await;
+        let (status, takeover) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
+            json!({"worker_id": "backup", "task_queue": "test", "timeout_seconds": 0}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{takeover}");
+        let second = takeover["task"].clone();
+        assert_eq!((&second["lease_owner"], &second["cancellation_request"]["request_id"]), (&json!("backup"), &request_id), "{second}");
+        let (_, delivered) = call(&app, &second, "deliver-cancellation", json!({"request_id": request_id, "sequence": 1, "call_kind": "timer"})).await;
+        assert_eq!(delivered["delivered"], true, "{delivered}");
+        let (status, body) = call(&app, &second, "complete", json!({"commands": [{"type": "schedule_activity", "activity_type": "clean",
+            "arguments": envelope(Payload::Array(vec![]))}]})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let step = next(&app, "activity").await;
+        let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", step["task_id"].as_str().unwrap()),
+            json!({"activity_attempt_id": step["activity_attempt_id"], "lease_owner": step["lease_owner"], "result": envelope(Payload::Null)}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let last = claim(&app).await;
+        let (status, body) = call(&app, &last, "complete", json!({"commands": [{"type": "complete_workflow", "result": envelope(Payload::Null)}]})).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("cancelled")), "{body}");
+        let history = run_history(&app, &json!(workflow), &run).await;
+        let cancelled = history.as_array().unwrap().iter().find(|event| event["event_type"] == "WorkflowCancelled").unwrap();
+        assert_eq!(cancelled["payload"]["cancellation_cleanup"]["outcome"], "completed", "{history}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
