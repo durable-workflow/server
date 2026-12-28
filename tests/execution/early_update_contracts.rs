@@ -92,3 +92,43 @@ async fn a_worker_without_a_contract_binds_no_updates() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
     assert_eq!(unknown["outcome"], "rejected_unknown_update", "{unknown}");
 }
+
+// Server #2240: continue_as_new captures the target type/queue/build's
+// workflow command contract on the successor's WorkflowStarted event, so an
+// update sent before any worker polls the new run is accepted (202) instead
+// of being refused with 409 contract_pending.
+#[tokio::test]
+async fn an_update_succeeds_right_after_continue_as_new_before_the_new_run_is_polled() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    update_worker(&app, "update-a").await;
+    start(&app, "continued-update").await;
+    let task = poll(&app, "update-a", "workflow").await;
+    let (status, body) = finish_task(
+        &app,
+        &task,
+        json!([{"type": "continue_as_new", "arguments": envelope(Payload::Array(vec![]))}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // No worker has polled the new run yet; the update is still accepted at once.
+    let (status, admitted) = update(&app, "continued-update", "set", 5).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+
+    // The bound contract's argument validation applies immediately too.
+    let (status, invalid) = request(
+        &app,
+        "POST",
+        "/api/workflows/continued-update/update/set",
+        json!({"input": envelope(Payload::Array(vec![Payload::String("five".into())]))}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+    assert_eq!(invalid["reason"], "invalid_update_arguments", "{invalid}");
+
+    // An unknown update is rejected immediately rather than returning contract_pending.
+    let (status, unknown) = update(&app, "continued-update", "other", 1).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["outcome"], "rejected_unknown_update", "{unknown}");
+}
