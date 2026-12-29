@@ -36,7 +36,8 @@ A worker may have reserved an activity when the run is cancelled:
   again at once.
 
 A refused admission ends the reservation. The activity is back in its queue at
-once, whatever the reason was, and the worker has nothing to release.
+once, and the worker has nothing to release. Only a request that doesn't hold the
+reservation (`stale_activity_delivery`, or a registration that is over) changes nothing.
 
 While the reservation is live, send one of these worker-plane requests with
 `activity_attempt_id`, `lease_owner`, and `registration_token` in the JSON body.

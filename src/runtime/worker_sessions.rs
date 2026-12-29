@@ -998,7 +998,14 @@ store_methods! {
                 StatusCode::CONFLICT, Map::new())));
         };
         let current = self.current_token(tx, worker_id).await?;
-        Ok((!current.is_some_and(|current| same_token(&current, token))).then(|| failure("stale_worker_registration",
+        let matches = current.is_some_and(|current| same_token(&current, token));
+        if matches {
+            let last = self.last_heard(tx, worker_id).await?;
+            if self.silent(last) {
+                self.hear(tx, self.namespace.as_ref(), worker_id, last, now()).await?;
+            }
+        }
+        Ok((!matches).then(|| failure("stale_worker_registration",
             "The registration token is not the worker's current registration. Register again and reacquire the session.",
             StatusCode::CONFLICT, Map::new())))
     }
@@ -1009,12 +1016,17 @@ store_methods! {
         let Some(owner) = owner else {
             return Ok(true);
         };
-        let row = Self::query(HOLDER).bind(self.namespace.as_ref()).bind(owner).fetch_optional(&mut **tx).await?;
-        let heartbeat = match row {
-            Some(row) => DB::optional_instant(&row, "last_heartbeat_at")?,
-            None => None,
-        };
-        Ok(heartbeat.is_none_or(|heartbeat| heartbeat < now() - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1))))
+        let last = self.last_heard(tx, owner).await?;
+        Ok(last.is_none() || self.silence_counts() && self.silent(last))
+    }
+
+    async fn last_heard(&self, tx: &mut Transaction<'_, DB>, worker_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let row = Self::query(HOLDER).bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&mut **tx).await?;
+        row.map_or(Ok(None), |row| DB::optional_instant(&row, "last_heartbeat_at"))
+    }
+
+    fn silent(&self, last: Option<DateTime<Utc>>) -> bool {
+        last.is_none_or(|last| last < now() - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1)))
     }
 
     async fn save(&self, tx: &mut Transaction<'_, DB>, session: &Session) -> Result<()> {

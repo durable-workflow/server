@@ -380,6 +380,8 @@ pub(super) struct Store<DB: Backend> {
     pub(super) search_attribute_limit: i64,
     /// When a silent registration stops counting (`server.workers.stale_after_seconds`).
     pub(super) worker_stale_after_seconds: i64,
+    /// When this Server last couldn't hear its workers (Server #2264).
+    pub(super) deaf: super::worker_silence::Deaf,
     /// How long a silent registration is kept before it is deleted
     /// (DW_WORKER_REGISTRATION_RETENTION_SECONDS, Server #553).
     pub(super) worker_registration_retention_seconds: i64,
@@ -755,6 +757,7 @@ where
             update_wait_seconds: 10,
             search_attribute_limit: 100,
             worker_stale_after_seconds: 30,
+            deaf: Default::default(),
             worker_registration_retention_seconds: super::query_authority::DEFAULT_WORKER_REGISTRATION_RETENTION_SECONDS,
             workflow_task_recovery_scan_limit: 5,
             repair_codec: Arc::new(Semaphore::new(1)),
@@ -816,6 +819,7 @@ where
             update_wait_seconds: self.update_wait_seconds,
             search_attribute_limit: self.search_attribute_limit,
             worker_stale_after_seconds: self.worker_stale_after_seconds,
+            deaf: self.deaf.clone(),
             worker_registration_retention_seconds: self.worker_registration_retention_seconds,
             workflow_task_recovery_scan_limit: self.workflow_task_recovery_scan_limit,
             repair_codec: self.repair_codec.clone(),
@@ -1020,8 +1024,13 @@ where
     }
 
     pub(super) async fn begin_with_permit(&self, queued: TransitionPermit) -> Result<Transaction<'static, DB>> {
-        DB::begin(&self.pool)
-            .await
+        let asked = std::time::Instant::now();
+        let inner = DB::begin(&self.pool).await;
+        // No heartbeat gets through either while the database is away.
+        if inner.is_err() || asked.elapsed() >= super::worker_silence::STALLED {
+            self.deaf.note();
+        }
+        inner
             .map(|inner| {
                 Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
                     Some(queued.begun()), Some(self.history_wakes.clone()))
@@ -4671,7 +4680,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         let run = Self::active_run(&mut tx, &DB::string(&task, "workflow_run_id")?).await?;
         let expires = self.renewed_workflow_lease(&run, &task)?;
         tx.summary_changed(&DB::string(&run, "id")?);
@@ -4705,7 +4714,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let namespace = DB::string(&task, "namespace")?;
         let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_default();
@@ -4838,7 +4847,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
+        self.workflow_task_guard(&mut tx, &task, &body)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
         if promoted_refusal {
@@ -5415,7 +5424,7 @@ where
             }
             return Ok((deferred.then_some(tx), response));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
+        self.workflow_task_guard(&mut tx, &task, &body)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
         // An exact recorded completion can be replayed above after flag authoring
@@ -6890,7 +6899,7 @@ where
             }
         };
         let refusal = if DB::string(&task, "task_type")? == "workflow" {
-            Self::workflow_task_guard(&mut tx, &task, claim, self.worker_stale_after_seconds)
+            self.workflow_task_guard(&mut tx, &task, claim)
                 .await
                 .err()
                 .filter(|error| !matches!(error, super::RuntimeError::Database(_) | super::RuntimeError::TransitionQueueTimeout))
@@ -6905,14 +6914,15 @@ where
     /// PHP's workflow task ownership guard, in PHP's order: a task that is
     /// no longer leased first (run_closed when its run has closed), then the
     /// lease's expiry, owner and attempt, and finally the owner's
-    /// registration: a claim whose owner is no longer fresh
-    /// (`WorkerPollFence::isFresh`) is refused `stale_worker_registration`, and
-    /// one whose owner has no record `worker_not_registered`.
+    /// registration: a claim whose owner was superseded is refused
+    /// `stale_worker_registration`, and one whose owner has no record
+    /// `worker_not_registered`. PHP also refused an owner with an old
+    /// heartbeat; here the lease decides (Server #2264).
     pub(super) async fn workflow_task_guard(
+        &self,
         tx: &mut Transaction<'_, DB>,
         task: &DB::Row,
         body: &Value,
-        stale_after_seconds: i64,
     ) -> Result<()> {
         use super::query_authority::wire;
         let lease_owner = text(body, "lease_owner")?;
@@ -6987,19 +6997,50 @@ where
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
-            && let Some(reason) = Self::lease_owner_refusal(
-                tx,
-                &DB::string(task, "namespace")?,
-                lease_owner,
-                stale_after_seconds,
-                body,
-            ).await?
+            && let Some(reason) = self.lease_owner_refusal(tx, &DB::string(task, "namespace")?, lease_owner).await?
         {
             return Err(refused(
                 "Workflow task lease owner is no longer an active worker.",
                 reason,
                 json!({"task_status":"leased","lease_owner":lease_owner,"lease_expires_at":wire(expires)}),
             ));
+        }
+        Ok(())
+    }
+
+    /// Notes a worker that is back at `at` after a silence: others may be on
+    /// their way back, too.
+    pub(super) fn heard_from(&self, last: Option<DateTime<Utc>>, at: DateTime<Utc>) {
+        if last.is_some_and(|last| last < at - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1))) {
+            self.deaf.note();
+        }
+    }
+
+    /// Counts a request that carried `worker_id`'s current registration token
+    /// as a heartbeat. The caller has checked the token in this transaction.
+    pub(super) async fn hear(&self, tx: &mut Transaction<'_, DB>, namespace: &str, worker_id: &str,
+        last: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<()>
+    {
+        self.heard_from(last, at);
+        Self::query("UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2 WHERE namespace=$3 AND worker_id=$4")
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(namespace).bind(worker_id).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Whether an old heartbeat says that its worker is gone (`worker_silence`).
+    pub(super) fn silence_counts(&self) -> bool {
+        !self.deaf.within(Duration::from_secs(self.worker_stale_after_seconds.max(1).unsigned_abs()))
+    }
+
+    /// At start: if no active worker was heard for half a stale window, the
+    /// Servers were away, not the workers.
+    pub(super) async fn note_an_outage_before_the_start(&self) -> Result<()> {
+        let newest = Self::query("SELECT last_heartbeat_at FROM workflow_worker_registrations WHERE status='active' AND last_heartbeat_at IS NOT NULL ORDER BY last_heartbeat_at DESC LIMIT 1")
+            .fetch_optional(&self.pool).await?;
+        let Some(newest) = newest else { return Ok(()); };
+        let heard = DB::optional_instant(&newest, "last_heartbeat_at")?;
+        if heard.is_some_and(|heard| heard < now() - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1) / 2)) {
+            self.deaf.note();
         }
         Ok(())
     }
@@ -7015,6 +7056,9 @@ where
     /// superseded and the task repaired (`expired_workflow_task_lease`), ready
     /// for the next claim. Whether anything was recovered.
     async fn recover_abandoned_workflow_leases(&self, queue: &str) -> Result<bool> {
+        if !self.silence_counts() {
+            return Ok(false);
+        }
         // The reads outside the transition lock share one budgeted probe
         // connection, back in the pool before the first recovery
         // transaction, so a held workflow poll's recovery check never

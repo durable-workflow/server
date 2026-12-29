@@ -982,6 +982,11 @@ impl Runtime {
             runtime.close().await;
             return Err(error);
         }
+        match &*runtime.storage {
+            Storage::Sqlite(store) => store.note_an_outage_before_the_start().await?,
+            Storage::Postgres(store) => store.note_an_outage_before_the_start().await?,
+            Storage::MySql(store) => store.note_an_outage_before_the_start().await?,
+        }
         runtime.scheduler.start(runtime.storage.clone());
         // Server #1746: deferred service-call handlers whose lease lapsed. The
         // loop's runtime has its own idle scheduler, so the loop does not

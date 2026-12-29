@@ -520,9 +520,15 @@ curl -X POST $SERVER/api/worker/heartbeat \
 Without heartbeats the registration goes stale after a few missed intervals.
 Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
 until the worker sends a heartbeat or registers again. A poll that carries the
-current `registration_token` counts as a heartbeat, so a worker that polls with
-its token goes on after an outage. A registration that was superseded stays
-over: its worker has to register again.
+current `registration_token` counts as a heartbeat, and so does a workflow
+task's result, failure or heartbeat, so a worker goes on after an outage. **The
+lease decides whether a result is accepted, not the age of the last heartbeat.**
+A registration that was superseded stays over: its worker has to register again.
+
+If a worker is silent for `DW_WORKER_STALE_AFTER_SECONDS`, an idle worker on its
+queue takes over its workflow tasks before their leases end. After an outage of
+the Server or its database, that starts only when the workers have had the same
+time to come back.
 
 If the Server has no record of the worker, every worker route except the
 activity task routes answers `worker_not_registered`. That happens after a

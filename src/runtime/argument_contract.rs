@@ -257,11 +257,11 @@ fn matches_type(value: Shape, kind: &str) -> bool {
     }
     let union = split(kind, '|');
     if union.len() > 1 {
-        return union.iter().any(|part| matches_declared_type(value, part, allow_unknown));
+        return union.iter().any(|part| matches_type(value, part));
     }
     let intersection = split(kind, '&');
     if intersection.len() > 1 {
-        return intersection.iter().all(|part| matches_declared_type(value, part, allow_unknown));
+        return intersection.iter().all(|part| matches_type(value, part));
     }
     let kind = kind.trim_matches(|character: char| character == '(' || character == ')' || character.is_whitespace() || character == '\0');
     match kind {
@@ -277,12 +277,6 @@ fn matches_type(value: Shape, kind: &str) -> bool {
         "null" => value == Shape::Null,
         _ => true,
     }
-}
-
-/// Whether a decoded value fits a declared PHP type. The PHP SDK gives a
-/// handler bytes and some maps as objects, so a map is an array or an object.
-fn matches_type(value: &Value, kind: &str) -> bool {
-    matches_declared_type(ValueKind::of_ordered(value), kind, false)
 }
 
 /// A parameter's registered default as an Avro value.

@@ -318,6 +318,7 @@ mod worker_incarnations;
 mod worker_poll_fence;
 mod worker_refusals;
 mod worker_sessions;
+mod worker_silence;
 mod workflow_poll_requests;
 mod worker_management;
 mod worker_admission;

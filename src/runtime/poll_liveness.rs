@@ -67,9 +67,7 @@ store_methods! {
         }
         let mut heard = DB::optional_instant(&row, "last_heartbeat_at")?;
         if heard.is_none_or(|heard| heard < arrived) {
-            Self::query("UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2 WHERE namespace=$3 AND worker_id=$4")
-                .bind(DB::bind_time(arrived)).bind(DB::bind_time(arrived))
-                .bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
+            self.hear(&mut tx, self.namespace.as_ref(), worker_id, heard, arrived).await?;
             heard = Some(arrived);
         }
         tx.commit().await?;

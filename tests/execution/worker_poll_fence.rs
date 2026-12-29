@@ -845,6 +845,50 @@ async fn a_workflow_task_result_with_the_current_token_succeeds_after_an_outage(
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
+// While the Server was away, every worker looks silent. The first empty poll
+// afterwards doesn't take the tasks that the others are working on.
+#[tokio::test]
+async fn an_outage_leaves_every_worker_its_workflow_task() {
+    let database = TestDatabase::new().await;
+    for restarted in [true, false] {
+        let runtime = database.open().await.unwrap();
+        let mut app = router(runtime.clone());
+        let queue = format!("outage-{restarted}");
+        let mut definition = registration(&format!("{queue}-owner"), None);
+        definition["task_queue"] = json!(queue);
+        let (status, owner) = request(&app, "POST", "/api/worker/register", definition).await;
+        assert_eq!(status, StatusCode::CREATED, "{owner}");
+        start_run(&app, &queue, &queue).await;
+        let task = poll_for(&app, &format!("{queue}-owner"), &queue, 0).await["task"].clone();
+        assert!(task.is_object(), "{task}");
+        let other = format!("{queue}-other");
+        register_for(&app, &other, &queue).await;
+        database.execute(AGED).await;
+        if restarted {
+            runtime.close().await;
+            app = router(database.open().await.unwrap());
+        }
+        // The other one is back first and finds nothing to do.
+        let (status, body) = request(&app, "POST", "/api/worker/heartbeat", json!({"worker_id":other})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let polled = poll_for(&app, &other, &queue, 0).await;
+        assert_eq!((polled["poll_status"].clone(), polled["task"].clone()), (json!("empty"), Value::Null), "{polled}");
+        // Reading a page of history takes no write, so it's no sign of life.
+        let claim = json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "registration_token":owner["registration_token"]});
+        let path = |route: &str| format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap());
+        let mut page = claim.clone();
+        page["next_history_page_token"] = json!(task["next_history_page_token"].as_str().unwrap_or("MQ=="));
+        let (status, body) = request(&app, "POST", &path("history"), page).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut done = claim;
+        done["commands"] = json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}]);
+        let (status, body) = request(&app, "POST", &path("complete"), done).await;
+        assert_eq!((status, body["recorded"].clone()), (StatusCode::OK, json!(true)), "{body}");
+        assert!(is_fresh(&database, &format!("{queue}-owner")).await);
+    }
+}
+
 // A held workflow poll whose registration ages mid-flight answers stale, but
 // must never cache that stale answer under its poll_request_id: once the
 // worker heartbeats again, retrying the same poll_request_id leases work at

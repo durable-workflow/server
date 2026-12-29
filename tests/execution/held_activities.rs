@@ -442,6 +442,7 @@ async fn a_portable_import_does_not_redeliver_a_cancellation() {
     turn_reader(&target).await;
     let first = registers(&target, "first", false).await;
     let cleanup = takes_at_once(&target, &first, "cleanup activity on target").await;
+    does(&target, &cleanup, &first, "admit", json!({})).await;
     does(&target, &cleanup, &first, "complete", json!({"result":envelope(Payload::Null)})).await;
 
     let task = turn_claim(&target).await;

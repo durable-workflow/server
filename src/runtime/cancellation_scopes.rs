@@ -2045,13 +2045,7 @@ store_methods! {
             return Ok(Err((StatusCode::CONFLICT, "active_claim_cancellation_not_supported")));
         }
         Self::verify_lease_credential(tx, &self.namespace, owner, body).await?;
-        if let Some(reason) = Self::lease_owner_refusal(
-            tx,
-            &self.namespace,
-            owner,
-            self.worker_stale_after_seconds,
-            body,
-        ).await? {
+        if let Some(reason) = self.lease_owner_refusal(tx, &self.namespace, owner).await? {
             return Ok(Err((StatusCode::CONFLICT, reason)));
         }
         Ok(Ok((task, run)))
