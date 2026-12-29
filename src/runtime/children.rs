@@ -807,8 +807,16 @@ where
         if policy.is_null() {
             return Ok(false);
         }
-        let attempts = Self::scalar("SELECT COUNT(*) FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND link_type='child_workflow'")
-            .bind(&parent_run).bind(sequence).fetch_one(&mut **tx).await?;
+        // Server #2090: count retry attempts from workflow_child_calls.metadata
+        // rather than workflow_links, because continue_as_new creates a new link
+        // without consuming a retry attempt.
+        let mut metadata = DB::optional_document_row(call, "metadata")?
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let attempts = metadata["attempt_count"]
+            .as_i64()
+            .filter(|count| *count >= 1)
+            .unwrap_or(1);
         if attempts >= super::child_retries::max_attempts(&policy) {
             return Ok(false);
         }
@@ -934,7 +942,6 @@ where
                 .bind(DB::bind_time(available_at)).bind(DB::bind_time(available_at)).bind(&task).execute(&mut **tx).await?;
         }
         // `markChildCallRetryStarted`.
-        let mut metadata = DB::optional_document_row(call, "metadata")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
         metadata["child_call_id"] = json!(call_id);
         metadata["attempt_count"] = json!(attempts + 1);
         metadata["last_retry_of_child_workflow_run_id"] = json!(failed_run);
