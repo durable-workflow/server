@@ -290,7 +290,7 @@ async fn storage_diagnostic_verifies_shared_payload_volume_across_nodes() {
 
     // 3. Expired markers from crashed/gone nodes are pruned and do not fail the test.
     let ns_hash = &digest(b"default")[..16];
-    let stale_key = format!("dw-native-storage-node:{ns_hash}:01GONE00000000000000000000");
+    let stale_key = format!("dw-native-vol:{ns_hash}:01GONE00000000000000000000");
     let stale_value = json!({"node_id":"01GONE00000000000000000000","token":"stale","namespace":"default"}).to_string();
     let key_column = match &database {
         TestDatabase::MySql { .. } => "`key`",
