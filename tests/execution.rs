@@ -105,6 +105,8 @@ mod command_context;
 mod signal_claims;
 #[path = "execution/arrivals.rs"]
 mod arrivals;
+#[path = "execution/awaited_cancellation.rs"]
+mod awaited_cancellation;
 #[path = "execution/parallel_cancellation.rs"]
 mod parallel_cancellation;
 #[path = "execution/unscheduled_group_cancellation.rs"]

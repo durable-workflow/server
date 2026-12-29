@@ -243,6 +243,41 @@ struct Held {
     child: Option<DateTime<Utc>>,
 }
 
+fn parse_awaited(
+    body: &Value,
+    call_kind: &str,
+    range_start: i64,
+    range_span: i64,
+) -> Result<Option<Vec<i64>>> {
+    let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery");
+    let Some(raw) = body.get("awaited").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    if call_kind == SCOPE_EXIT {
+        return Err(invalid());
+    }
+    let items = raw.as_array().ok_or_else(invalid)?;
+    if items.is_empty() || items.len() > PARALLEL_SPAN_LIMIT as usize {
+        return Err(invalid());
+    }
+    let mut awaited = Vec::with_capacity(items.len());
+    let mut prev = 0_i64;
+    for item in items {
+        let seq = item.as_i64().filter(|seq| *seq >= 1).ok_or_else(invalid)?;
+        if seq <= prev {
+            return Err(invalid());
+        }
+        prev = seq;
+        awaited.push(seq);
+    }
+    for seq in range_start..range_start + range_span {
+        if awaited.binary_search(&seq).is_err() {
+            return Err(invalid());
+        }
+    }
+    Ok(Some(awaited))
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -544,6 +579,7 @@ where
                 "sequence_span",
                 "operation_sequence",
                 "operation_sequence_span",
+                "awaited",
             ],
         )?;
         let request_id = super::text(&body, "request_id")?;
@@ -592,6 +628,15 @@ where
         {
             return Err(invalid());
         }
+        let (range_start, range_span) = match operation_sequence {
+            Some(start) => (start, operation_span),
+            None => (sequence, span),
+        };
+        let awaited = parse_awaited(&body, call_kind, range_start, range_span)?;
+        let steps: Vec<i64> = match &awaited {
+            Some(list) => list.clone(),
+            None => (range_start..range_start + range_span).collect(),
+        };
         let mut tx = self.begin().await?;
         let task = self.task_row(&mut tx, task_id).await?;
         if DB::string(&task, "task_type")? != "workflow" {
@@ -641,22 +686,21 @@ where
                 "cancellation_deadline_expired",
             ));
         }
-        let response = json!({"delivered":true,"task_id":task_id,"workflow_run_id":run_id,"request_id":request_id,
+        let mut response = json!({"delivered":true,"task_id":task_id,"workflow_run_id":run_id,"request_id":request_id,
             "sequence":sequence,"call_kind":call_kind,"sequence_span":span,"operation_sequence":operation_sequence,
             "operation_sequence_span":operation_span,"reason":null});
+        if let Some(ref awaited) = awaited {
+            response["awaited"] = json!(awaited);
+        }
         let requested=Self::query("SELECT sequence,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type='CooperativeCancellationRequested' ORDER BY sequence LIMIT 1")
             .bind(&run_id).bind(request_id).fetch_optional(&mut *tx).await?
             .ok_or_else(|| refusal(refuse(StatusCode::CONFLICT,"cancellation_request_history_missing")))?;
         let request_sequence = DB::number(&requested, "sequence")?;
         let requested = DB::document_row(&requested, "payload")?;
         // `validateRootOperationMembership`: root delivery has no frozen
-        // scoped inventory, so a scoped operation in its range needs scope
-        // delivery.
-        let (range_start, range_span) = match operation_sequence {
-            Some(start) => (start, operation_span),
-            None => (sequence, span),
-        };
-        if call_kind != SCOPE_EXIT && let Some(reason) = Self::root_operation_membership(&mut tx, &run_id, range_start, range_span).await? {
+        // scoped inventory, so a scoped operation in its range or `awaited`
+        // list needs scope delivery.
+        if call_kind != SCOPE_EXIT && let Some(reason) = Self::root_operation_membership(&mut tx, &run_id, &steps).await? {
             return Err(RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
                 response: super::cancellation_scopes::enveloped(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,
@@ -675,10 +719,16 @@ where
         if let Some(delivery)=Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationDelivered' ORDER BY sequence LIMIT 1")
             .bind(&run_id).fetch_optional(&mut *tx).await? {
             let payload=DB::document_row(&delivery,"payload")?;
+            let recorded_awaited: Option<Vec<i64>> = payload
+                .get("awaited")
+                .filter(|value| !value.is_null())
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_i64).collect());
             if payload["workflow_command_id"]!=request_id || payload["sequence"]!=sequence || payload["call_kind"]!=call_kind
                 || payload["sequence_span"].as_i64().unwrap_or(1)!=span
                 || payload["operation_sequence"].as_i64()!=operation_sequence
                 || payload["operation_sequence_span"].as_i64().unwrap_or(1)!=operation_span
+                || recorded_awaited != awaited
                 || payload["cancellation"]!=requested["cancellation"] || DB::optional_number(&run,"cancellation_delivery_sequence")?!=Some(sequence) {
                 return Err(refusal(refuse(StatusCode::CONFLICT,"cancellation_delivery_mismatch")));
             }
@@ -721,15 +771,28 @@ where
         if let Some(reason) = super::cancellation_scopes::call_boundary(&events, next, request_sequence, known, &boundary) {
             return Err(refusal(refuse(StatusCode::CONFLICT, reason)));
         }
+        if let Some(ref awaited) = awaited
+            && let Some(reason) = super::cancellation_scopes::awaited_boundary(
+                &events,
+                next,
+                request_sequence,
+                known,
+                range_start,
+                range_span,
+                awaited,
+            )
+        {
+            return Err(refusal(refuse(StatusCode::CONFLICT, reason)));
+        }
         let mut held = Held::default();
         let mut waiting_for_service: Option<Value> = None;
-        let lone_service = range_span == 1 && events.iter().any(|event| event.payload["sequence"] == range_start
+        let lone_service = steps.len() == 1 && events.iter().any(|event| event.payload["sequence"] == steps[0]
             && matches!(event.kind.as_str(), "ServiceOperationScheduled" | "ServiceCallStarted"));
         if lone_service {
             // The target the call started is asked to cancel, and the
             // delivery waits for the call to close (Server #1746). A selection
             // handle that holds the wait is the one that resumes it.
-            match Box::pin(Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], range_start, codec)).await? {
+            match Box::pin(Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], steps[0], codec)).await? {
                 Ok(wait) => waiting_for_service = wait.map(|mut wait| {
                     if operation_sequence.is_some() {
                         wait["boundary"] = super::service_calls::cancellation::held_boundary(sequence, call_kind, operation_sequence, operation_span);
@@ -741,7 +804,7 @@ where
         } else {
             // Everything still open at the boundary ends, whatever its kind.
             // A step that isn't scheduled yet has nothing to end.
-            for step in range_start..range_start + range_span {
+            for &step in &steps {
                 Box::pin(Self::cancel_step(&mut tx, &run, &task, request_id, &requested["cancellation"], step, &events, request_sequence, &codec, &mut held))
                     .await
                     .map_err(refusal)?;
@@ -813,6 +876,9 @@ where
         }
         if operation_span != 1 {
             payload["operation_sequence_span"] = json!(operation_span);
+        }
+        if let Some(ref awaited) = awaited {
+            payload["awaited"] = json!(awaited);
         }
         Self::query("UPDATE workflow_runs SET cancellation_delivery_sequence=$1,cancellation_delivered_at=$2,last_progress_at=$3 WHERE id=$4")
             .bind(sequence).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
@@ -1213,7 +1279,7 @@ where
         })
     }
 
-    async fn root_operation_membership(tx: &mut Transaction<'_, DB>, run_id: &str, start: i64, span: i64) -> Result<Option<&'static str>> {
+    async fn root_operation_membership(tx: &mut Transaction<'_, DB>, run_id: &str, steps: &[i64]) -> Result<Option<&'static str>> {
         for event in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened') ORDER BY sequence")
             .bind(run_id).fetch_all(&mut **tx).await?
         {
@@ -1221,7 +1287,7 @@ where
             let Some(sequence) = payload["sequence"].as_i64() else {
                 continue;
             };
-            if sequence < start || sequence - start >= span {
+            if steps.binary_search(&sequence).is_err() {
                 continue;
             }
             let descriptor = match DB::string(&event, "event_type")?.as_str() {
