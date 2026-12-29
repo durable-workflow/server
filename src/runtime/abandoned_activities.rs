@@ -82,8 +82,9 @@ store_methods! {
     /// The run an activity's outcome, heartbeat or deadline writes to: its
     /// active run, or a run closed by its canonical cooperative cancellation
     /// while the activity keeps its abandon authority. Also returns whether
-    /// that run is closed, in which case nothing resumes it. Every other
-    /// refusal is `active_run`'s.
+    /// that run is closed, in which case nothing resumes it. That is so from the
+    /// end of its cleanup time on, which the Server closes it a moment after.
+    /// Every other refusal is `active_run`'s.
     pub(super) async fn activity_run(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -91,7 +92,7 @@ store_methods! {
     ) -> Result<(std::sync::Arc<DB::Row>, bool)> {
         match Self::active_run(tx, run_id).await {
             Ok(run) => Ok((run, false)),
-            Err(refusal @ RuntimeError::Refused { reason: "run_closed", .. }) => {
+            Err(refusal @ RuntimeError::Refused { reason: "run_closed" | "cancellation_deadline_expired", .. }) => {
                 let run = Self::run_row(tx, run_id).await?;
                 if !Self::abandoned_activity_allowed(&mut **tx, &run, activity).await? {
                     return Err(refusal);
