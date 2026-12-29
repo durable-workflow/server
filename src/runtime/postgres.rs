@@ -45,6 +45,21 @@ macro_rules! postgres_task_candidates_sql {
     };
 }
 
+macro_rules! postgres_activity_task_candidates_sql {
+    ($limit:literal) => {
+        concat!(
+            "SELECT t.*,r.workflow_type FROM workflow_tasks t ",
+            "JOIN LATERAL (SELECT r.workflow_type FROM workflow_runs r ",
+            "WHERE r.id=t.workflow_run_id AND r.status IN ('pending','running','waiting','cancelled') ",
+            "AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$4) LIMIT 1) r ON true ",
+            "WHERE t.namespace COLLATE \"C\"=$1 AND t.queue COLLATE \"C\"=$2 AND t.task_type COLLATE \"C\"='activity' AND t.status COLLATE \"C\"='ready' ",
+            "AND (t.available_at IS NULL OR t.available_at<=$3) ",
+            "ORDER BY t.priority,t.available_at,t.id LIMIT ",
+            $limit
+        )
+    };
+}
+
 // The disjoint ranges keep their first 100 fully filtered candidates. LATERAL
 // keeps each fully filtered run lookup correlated, including before the tables
 // have statistics. Keep compatibility under its LIMIT rather than estimating a
@@ -54,6 +69,10 @@ macro_rules! postgres_task_candidates_sql {
 // does not change the priority/availability/id ordering.
 pub(super) const TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!("100");
 pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!("10");
+// Activity polls never reclaim leased tasks and never take the same-run
+// workflow lease fence, so they execute one ready-only index scan (Server #2248).
+pub(super) const ACTIVITY_TASK_CANDIDATES_SQL: &str = postgres_activity_task_candidates_sql!("100");
+pub(super) const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = postgres_activity_task_candidates_sql!("10");
 
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
@@ -105,6 +124,10 @@ fn options(options: PgConnectOptions) -> PgConnectOptions {
             ("timezone", "UTC"),
             ("lock_timeout", "5000ms"),
             ("statement_timeout", "30000ms"),
+            // Reuse cached generic plans across polls and completions instead
+            // of re-planning hot prepared statements under skewed queue
+            // backlogs or fresh ULIDs (Server #2248).
+            ("plan_cache_mode", "force_generic_plan"),
         ])
 }
 
