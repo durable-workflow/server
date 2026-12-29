@@ -59,6 +59,11 @@ fn ordered_ranges(plan: &Value, activity: bool) -> bool {
     }
     let mut ranges = Vec::new();
     branches(plan, &mut ranges);
+    if activity && ranges.is_empty() {
+        let mut access = Vec::new();
+        task_access(plan, &mut access);
+        return access == [true] && !sorted(plan);
+    }
     let mut scans = 0;
     let ordered = ranges.len() == 2 && ranges.iter().enumerate().all(|(position, range)| {
         let mut access = Vec::new();
@@ -273,11 +278,21 @@ store_methods! {
                     } else if build.is_none() {
                         assert!(new.iter().any(|row| DB::string(row,"status").unwrap() == "leased"));
                     }
-                    for (first, sql) in [(false, DB::TASK_CANDIDATES_SQL), (true, DB::FIRST_TASK_CANDIDATES_SQL)] {
+                    let queries = if kind == "activity" {
+                        [(false, DB::ACTIVITY_TASK_CANDIDATES_SQL), (true, DB::FIRST_ACTIVITY_TASK_CANDIDATES_SQL)]
+                    } else {
+                        [(false, DB::TASK_CANDIDATES_SQL), (true, DB::FIRST_TASK_CANDIDATES_SQL)]
+                    };
+                    for (first, sql) in queries {
                         let mut explain = sqlx::query::<DB>(AssertSqlSafe(format!("EXPLAIN FORMAT=JSON {}",DB::statement(sql))));
-                        for _ in 0..2 {
-                            explain = explain.bind(self.namespace.as_ref()).bind(&queue).bind(kind)
-                                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(build).bind(DB::bind_time(at));
+                        if kind == "activity" {
+                            explain = explain.bind(self.namespace.as_ref()).bind(&queue)
+                                .bind(DB::bind_time(at)).bind(build);
+                        } else {
+                            for _ in 0..2 {
+                                explain = explain.bind(self.namespace.as_ref()).bind(&queue).bind(kind)
+                                    .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(build).bind(DB::bind_time(at));
+                            }
                         }
                         let row = explain.fetch_one(&self.pool).await.unwrap();
                         let plan: Value = serde_json::from_str(&DB::string(&row,"EXPLAIN").unwrap()).unwrap();
