@@ -71,6 +71,31 @@ pub(super) enum End {
     Terminated,
 }
 
+/// What an event means for workflow replay (Server #2066).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplayKind {
+    /// A step the workflow authored; replay must match it against workflow code.
+    Step,
+    /// An outcome, input, or cancellation the workflow observes; replay must apply it.
+    Outcome,
+    /// Operational, audit, or schedule metadata; replay may safely ignore it.
+    Information,
+    /// Terminal event closing the run; nothing after it is for this workflow run.
+    RunEnd,
+}
+
+impl ReplayKind {
+    #[cfg(test)]
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::Outcome => "outcome",
+            Self::Information => "information",
+            Self::RunEnd => "run_end",
+        }
+    }
+}
+
 /// What an event ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ending {
@@ -139,6 +164,105 @@ impl HistoryEvent {
             HistoryEvent::SelectionCandidateReady | HistoryEvent::WorkflowTimeoutCleanupStarted |
             HistoryEvent::ParentCloseCancellationRequested | HistoryEvent::ActivityOutcomeRejected |
             HistoryEvent::ServiceOperationScheduled => Nothing,
+        }
+    }
+
+    /// How workflow replay treats this event type (Server #2066).
+    /// No default arm: a new event type does not compile until its replay kind
+    /// is declared here and in `history-event-payloads.schema.json`.
+    #[cfg(test)]
+    pub(super) fn replay_kind(self) -> ReplayKind {
+        use ReplayKind::{Information, Outcome, RunEnd, Step};
+        match self {
+            HistoryEvent::ActivityScheduled
+            | HistoryEvent::TimerScheduled
+            | HistoryEvent::ChildWorkflowScheduled
+            | HistoryEvent::ChildWorkflowAwaited
+            | HistoryEvent::ConditionWaitOpened
+            | HistoryEvent::SignalWaitOpened
+            | HistoryEvent::SideEffectRecorded
+            | HistoryEvent::VersionMarkerRecorded
+            | HistoryEvent::SearchAttributesUpserted
+            | HistoryEvent::MemoUpserted
+            | HistoryEvent::ExternalSignalRequested
+            | HistoryEvent::ServiceOperationScheduled
+            | HistoryEvent::ServiceCallStarted
+            | HistoryEvent::CancellationScopeOpened
+            | HistoryEvent::ScopeCancellationRequested
+            | HistoryEvent::CooperativeCancellationDelivered
+            | HistoryEvent::CancellationScopeDeliveryPrepared
+            | HistoryEvent::SelectionOperationCancelled
+            | HistoryEvent::SdkBehaviorFlagsActivated
+            | HistoryEvent::FailureHandled
+            | HistoryEvent::UpdateCompleted => Step,
+
+            HistoryEvent::WorkflowStarted
+            | HistoryEvent::ActivityStarted
+            | HistoryEvent::ActivityRetryScheduled
+            | HistoryEvent::ActivityCompleted
+            | HistoryEvent::ActivityFailed
+            | HistoryEvent::ActivityCancelled
+            | HistoryEvent::ActivityTimedOut
+            | HistoryEvent::ActivityCancellationAcknowledged
+            | HistoryEvent::TimerFired
+            | HistoryEvent::TimerCancelled
+            | HistoryEvent::ConditionWaitSatisfied
+            | HistoryEvent::ConditionWaitTimedOut
+            | HistoryEvent::ConditionWaitCancelled
+            | HistoryEvent::SignalReceived
+            | HistoryEvent::SignalApplied
+            | HistoryEvent::SignalWaitCancelled
+            | HistoryEvent::UpdateAccepted
+            | HistoryEvent::UpdateApplied
+            | HistoryEvent::MessageCursorAdvanced
+            | HistoryEvent::ChildRunStarted
+            | HistoryEvent::ChildRunCompleted
+            | HistoryEvent::ChildRunFailed
+            | HistoryEvent::ChildRunCancelled
+            | HistoryEvent::ChildRunTerminated
+            | HistoryEvent::ChildCancellationRequested
+            | HistoryEvent::ChildCancellationResolved
+            | HistoryEvent::ExternalSignalDelivered
+            | HistoryEvent::ExternalSignalFailed
+            | HistoryEvent::ServiceCallCompleted
+            | HistoryEvent::ServiceCallFailed
+            | HistoryEvent::ServiceCallCancelled
+            | HistoryEvent::SelectionCandidateReady
+            | HistoryEvent::SelectionResolved
+            | HistoryEvent::CooperativeCancellationRequested
+            | HistoryEvent::CancellationScopeRequested
+            | HistoryEvent::CancellationScopeDelivered
+            | HistoryEvent::CancellationScopeRequestConflicted => Outcome,
+
+            HistoryEvent::WorkflowCompleted
+            | HistoryEvent::WorkflowFailed
+            | HistoryEvent::WorkflowTimedOut
+            | HistoryEvent::WorkflowCancelled
+            | HistoryEvent::WorkflowTerminated
+            | HistoryEvent::WorkflowContinuedAsNew => RunEnd,
+
+            HistoryEvent::StartAccepted
+            | HistoryEvent::StartRejected
+            | HistoryEvent::RepairRequested
+            | HistoryEvent::CancelRequested
+            | HistoryEvent::TerminateRequested
+            | HistoryEvent::ArchiveRequested
+            | HistoryEvent::WorkflowArchived
+            | HistoryEvent::ActivityHeartbeatRecorded
+            | HistoryEvent::ActivityOutcomeRejected
+            | HistoryEvent::UpdateRejected
+            | HistoryEvent::SignalRejected
+            | HistoryEvent::ParentClosePolicyApplied
+            | HistoryEvent::ParentClosePolicyFailed
+            | HistoryEvent::ParentCloseCancellationRequested
+            | HistoryEvent::WorkflowTimeoutCleanupStarted
+            | HistoryEvent::ScheduleCreated
+            | HistoryEvent::SchedulePaused
+            | HistoryEvent::ScheduleResumed
+            | HistoryEvent::ScheduleUpdated
+            | HistoryEvent::ScheduleTriggered
+            | HistoryEvent::ScheduleDeleted
+            | HistoryEvent::ScheduleTriggerSkipped => Information,
         }
     }
 }
@@ -222,6 +346,42 @@ mod tests {
         for event in HistoryEvent::ALL {
             assert_eq!(HistoryEvent::parse(event.name()), Some(*event));
         }
+
+        // Server #2066: every published history event type declares its replay kind,
+        // and every payload schema under $defs.payloads carries the matching kind.
+        let kinds = schema["$defs"]["historyEventType"]["x-durable-workflow-replay-kinds"]
+            .as_object()
+            .expect("x-durable-workflow-replay-kinds map must be present");
+        let declared_names: BTreeSet<&str> = kinds.keys().map(String::as_str).collect();
+        assert_eq!(declared_names, published, "every published event type must declare a replay kind");
+        for event in HistoryEvent::ALL {
+            assert_eq!(
+                kinds[event.name()].as_str(),
+                Some(event.replay_kind().as_str()),
+                "replay kind mismatch for {}",
+                event.name()
+            );
+        }
+        let payloads = schema["$defs"]["payloads"].as_object().unwrap();
+        for (event_name, definition) in payloads {
+            let event = HistoryEvent::parse(event_name)
+                .unwrap_or_else(|| panic!("unknown event in $defs.payloads: {event_name}"));
+            assert_eq!(
+                definition["x-durable-workflow-replay-kind"].as_str(),
+                Some(event.replay_kind().as_str()),
+                "$defs.payloads.{event_name} must declare matching x-durable-workflow-replay-kind"
+            );
+        }
+        let rules = schema["$defs"]["historyEventType"]["x-durable-workflow-replay-kind-rules"]
+            .as_object()
+            .expect("x-durable-workflow-replay-kind-rules must be present");
+        for kind in ["step", "outcome", "information", "run_end"] {
+            assert!(rules["kinds"].get(kind).is_some(), "missing rule for replay kind {kind}");
+        }
+        assert!(
+            rules["non_ignorable_payload_keys"].as_array().is_some_and(|keys| !keys.is_empty()),
+            "x-durable-workflow-replay-kind-rules.non_ignorable_payload_keys must be non-empty"
+        );
     }
 
     #[test]

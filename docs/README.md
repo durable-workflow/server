@@ -37,6 +37,7 @@ and [cluster info](../resources/platform-protocol-specs/cluster-info-envelope.sc
 The [contracts](contracts/) explain single parts of it.
 
 - **Tasks:** [replay clock](contracts/worker-replay-entry-clock.md),
+  [history event replay kinds](contracts/history-event-replay.md),
   [capabilities](contracts/server-capabilities-digest.md),
   [poll progress](worker-poll-progress.md),
   [command declarations](worker-command-contracts.md),
