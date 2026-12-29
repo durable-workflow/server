@@ -385,7 +385,7 @@ store_methods! {
         }
         let mut outcome = Self::timeout_cleanup_outcome(tx, run, "failed", None, now()).await?;
         outcome["reason"] = json!(reason);
-        let control = Self::timeout_cleanup_control_task(tx, run, "history_too_long").await?;
+        let control = Self::timeout_cleanup_control_task(tx, run, "cleanup_not_delivered").await?;
         let closing = Closing { timeout_cleanup: Some(outcome), cancellation_cleanup: None };
         Self::time_out_run_with(tx, run, &control, &Value::Null, Some(closing)).await?;
         Ok(true)

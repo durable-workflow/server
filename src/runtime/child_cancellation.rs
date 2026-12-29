@@ -307,7 +307,7 @@ where
     /// of its continue-as-new chain handed to it (`ChildSupervision`).
     pub(super) async fn enforce_parent_close_policies(tx: &mut Transaction<'_, DB>, parent: &DB::Row, closed_reason: &str, depth: u8) -> Result<()> {
         let parent_run = DB::string(parent, "id")?;
-        let links = Self::query("SELECT * FROM workflow_links WHERE parent_workflow_run_id=$1 AND link_type='child_workflow' AND parent_close_policy IN ('request_cancel','terminate','request_cancellation') ORDER BY sequence,id LIMIT 1001")
+        let links = Self::query("SELECT workflow_links.* FROM workflow_links JOIN workflow_runs ON workflow_runs.id=workflow_links.child_workflow_run_id WHERE workflow_links.parent_workflow_run_id=$1 AND workflow_links.link_type='child_workflow' AND workflow_links.parent_close_policy IN ('request_cancel','terminate','request_cancellation') AND workflow_runs.status IN ('pending','running','waiting') ORDER BY workflow_links.sequence,workflow_links.id")
             .bind(&parent_run).fetch_all(&mut **tx).await?;
         let mut targets = Vec::with_capacity(links.len());
         for link in &links {
