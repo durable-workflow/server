@@ -1858,4 +1858,18 @@ mod tests {
             db.remove().await;
         }
     }
+
+    #[tokio::test]
+    #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
+    async fn qualification_schedule_pass_lock_serializes_and_releases_on_disconnect() {
+        let db = Database::new().await;
+        let pool_a = MySqlStorage::open(db.options.clone()).await.unwrap().into_pool();
+        let pool_b = MySqlStorage::open(db.options.clone()).await.unwrap().into_pool();
+        super::super::backend::assert_schedule_pass_lock_serializes(pool_a.clone(), pool_b.clone()).await;
+        let store = super::super::store::Store::new(pool_b).with_maintenance_pool();
+        assert!(!store.for_maintenance().fire_due_schedules_batch().await.unwrap());
+        store.close().await;
+        pool_a.close().await;
+        db.remove().await;
+    }
 }

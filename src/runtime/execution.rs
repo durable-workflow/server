@@ -172,10 +172,19 @@ impl TimerScheduler {
         let task = tokio::spawn(async move {
             // Ended Waterline sessions (server#1691) are deleted once a minute.
             let mut last_session_sweep = std::time::Instant::now();
+            let mut next_wait = Duration::from_millis(250);
             loop {
                 tokio::select! {
+                    biased;
                     _ = stop.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    _ = async {
+                        if next_wait.is_zero() {
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::time::sleep(next_wait).await;
+                        }
+                    } => {
+                        next_wait = Duration::from_millis(250);
                         if !admission.snapshot().accepts_new_work() {
                             continue;
                         }
@@ -188,10 +197,11 @@ impl TimerScheduler {
                         // repair, activity and service-call timeouts.
                         let pass = repair.load(Ordering::Relaxed)
                             .then(|| super::repair_pass::PassRequest { respect_throttle: true, ..Default::default() });
+                        let mut more_schedules = false;
                         let result: Result<()> = async { match &*storage {
-                            Storage::Sqlite(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
-                            Storage::Postgres(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
-                            Storage::MySql(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::Sqlite(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; match store.fire_due_schedules_batch().await { Ok(more) => more_schedules = more, Err(error) => goes_on("schedules", Err(error))? } if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::Postgres(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; match store.fire_due_schedules_batch().await { Ok(more) => more_schedules = more, Err(error) => goes_on("schedules", Err(error))? } if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::MySql(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; match store.fire_due_schedules_batch().await { Ok(more) => more_schedules = more, Err(error) => goes_on("schedules", Err(error))? } if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
                         }}.await;
                         let result = match result {
                             Ok(()) if last_session_sweep.elapsed() >= Duration::from_secs(super::waterline::SESSION_SWEEP_INTERVAL_SECONDS) => {
@@ -210,6 +220,9 @@ impl TimerScheduler {
                         let success = !result.is_err_and(|error| super::storage_faults::transient_reason(&error) == Some("backend_unavailable"));
                         if healthy.swap(success,Ordering::Relaxed) && !success {
                             eprintln!("runtime_scheduler_storage_unavailable");
+                        }
+                        if more_schedules && success {
+                            next_wait = Duration::ZERO;
                         }
                         // Server #1683: run summaries that a crash or an upgrade
                         // left in the outbox, from the first tick after start

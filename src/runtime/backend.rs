@@ -579,6 +579,18 @@ pub(super) trait Backend: Database {
     fn begin_repeatable_read_on(connection: &mut Self::Connection) -> impl Future<Output = Result<Transaction<'_, Self>>> + Send {
         Self::begin_read_on(connection)
     }
+    /// Non-blocking cluster-wide pass lock for due schedules (Server #2040).
+    /// Held on the single connection that executes the pass so a 1-connection
+    /// maintenance pool never deadlocks, and released automatically by the
+    /// database if the node stops mid-pass.
+    type SchedulePassGuard: Send;
+    fn try_acquire_schedule_pass(
+        connection: &mut Self::Connection,
+    ) -> impl Future<Output = Result<Option<Self::SchedulePassGuard>>> + Send;
+    fn release_schedule_pass(
+        connection: &mut Self::Connection,
+        guard: Self::SchedulePassGuard,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn history_ready(pool: &Pool<Self>) -> impl Future<Output = bool> + Send;
 }
 
@@ -787,6 +799,35 @@ DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (
     async fn begin_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::READ_SNAPSHOT_BEGIN).await?)
     }
+    type SchedulePassGuard = Option<tokio::sync::OwnedMutexGuard<()>>;
+    async fn try_acquire_schedule_pass(connection: &mut Self::Connection) -> Result<Option<Self::SchedulePassGuard>> {
+        static FILE_LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+            std::sync::OnceLock::new();
+        let rows = sqlx::query("PRAGMA database_list").fetch_all(&mut *connection).await?;
+        let file = rows
+            .into_iter()
+            .find(|row| row.try_get::<String, _>("name").is_ok_and(|name| name == "main"))
+            .and_then(|row| row.try_get::<String, _>("file").ok())
+            .unwrap_or_default();
+        if file.is_empty() {
+            return Ok(Some(None));
+        }
+        let mutex = {
+            let mut locks = FILE_LOCKS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks
+                .entry(file)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        Ok(mutex.try_lock_owned().ok().map(Some))
+    }
+    async fn release_schedule_pass(_connection: &mut Self::Connection, guard: Self::SchedulePassGuard) -> Result<()> {
+        drop(guard);
+        Ok(())
+    }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
             return false;
@@ -925,6 +966,19 @@ impl Backend for Postgres {
     }
     async fn begin_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::READ_SNAPSHOT_BEGIN).await?)
+    }
+    type SchedulePassGuard = ();
+    async fn try_acquire_schedule_pass(connection: &mut Self::Connection) -> Result<Option<Self::SchedulePassGuard>> {
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(4924501473315676164)")
+            .fetch_one(connection)
+            .await?;
+        Ok(locked.then_some(()))
+    }
+    async fn release_schedule_pass(connection: &mut Self::Connection, _guard: Self::SchedulePassGuard) -> Result<()> {
+        let _: bool = sqlx::query_scalar("SELECT pg_advisory_unlock(4924501473315676164)")
+            .fetch_one(connection)
+            .await?;
+        Ok(())
     }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
@@ -1276,6 +1330,21 @@ impl Backend for MySql {
     async fn begin_repeatable_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::REPEATABLE_READ_SNAPSHOT_BEGIN).await?)
     }
+    type SchedulePassGuard = ();
+    async fn try_acquire_schedule_pass(connection: &mut Self::Connection) -> Result<Option<Self::SchedulePassGuard>> {
+        let locked: Option<i64> =
+            sqlx::query_scalar("SELECT GET_LOCK(CONCAT('dw-native-schedules:',SHA1(DATABASE())),0)")
+                .fetch_one(connection)
+                .await?;
+        Ok((locked == Some(1)).then_some(()))
+    }
+    async fn release_schedule_pass(connection: &mut Self::Connection, _guard: Self::SchedulePassGuard) -> Result<()> {
+        let _: Option<i64> =
+            sqlx::query_scalar("SELECT RELEASE_LOCK(CONCAT('dw-native-schedules:',SHA1(DATABASE())))")
+                .fetch_one(connection)
+                .await?;
+        Ok(())
+    }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
             return false;
@@ -1540,4 +1609,31 @@ mod json_with_nul_tests {
         }
         assert!(guarded > 25, "{guarded}");
     }
+}
+
+#[cfg(test)]
+pub(super) async fn assert_schedule_pass_lock_serializes<DB: Backend>(pool_a: Pool<DB>, pool_b: Pool<DB>) {
+    let mut conn_a = pool_a.acquire().await.unwrap();
+    let mut conn_b = pool_b.acquire().await.unwrap();
+    let guard = DB::try_acquire_schedule_pass(&mut conn_a)
+        .await
+        .unwrap()
+        .expect("node A acquires schedule pass lock");
+    assert!(
+        DB::try_acquire_schedule_pass(&mut conn_b)
+            .await
+            .unwrap()
+            .is_none(),
+        "node B skips immediately while node A holds the lock"
+    );
+    // Closing conn_a without explicit release simulates a node stopping mid-pass.
+    let _ = guard;
+    conn_a.close().await.unwrap();
+    let guard_b = DB::try_acquire_schedule_pass(&mut conn_b)
+        .await
+        .unwrap()
+        .expect("node B takes over immediately once node A disconnects");
+    DB::release_schedule_pass(&mut conn_b, guard_b)
+        .await
+        .unwrap();
 }
