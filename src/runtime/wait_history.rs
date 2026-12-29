@@ -163,9 +163,16 @@ fn int(value: &Value) -> Option<i64> {
 /// Whether the run's cancellation was delivered at a boundary that holds this
 /// step.
 fn delivered_at(delivery: &Value, sequence: i64) -> bool {
-    [("sequence", "sequence_span"), ("operation_sequence", "operation_sequence_span")].into_iter().any(|(base, span)| {
-        int(&delivery[base]).is_some_and(|base| sequence >= base && sequence - base < int(&delivery[span]).unwrap_or(1).max(1))
-    })
+    delivery["awaited"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| int(item) == Some(sequence)))
+        || [("sequence", "sequence_span"), ("operation_sequence", "operation_sequence_span")]
+            .into_iter()
+            .any(|(base, span)| {
+                int(&delivery[base]).is_some_and(|base| {
+                    sequence >= base && sequence - base < int(&delivery[span]).unwrap_or(1).max(1)
+                })
+            })
 }
 
 /// Whether a cancelled selection's member range holds a sequence.
@@ -967,5 +974,11 @@ mod tests {
         let elsewhere = fold(&[("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":1})),
             ("CooperativeCancellationDelivered", json!({"sequence":2,"sequence_span":3}))]);
         assert!(elsewhere.open_condition(1).is_some());
+        let awaited_condition = fold(&[("ConditionWaitOpened", json!({"condition_wait_id":"a","sequence":4})),
+            ("CooperativeCancellationDelivered", json!({"sequence":1,"awaited":[1,4]}))]);
+        assert!(awaited_condition.open_condition(4).is_none());
+        let awaited_signal = fold(&[("SignalWaitOpened", json!({"signal_name":"go","signal_wait_id":"w4","sequence":4})),
+            ("CooperativeCancellationDelivered", json!({"sequence":1,"awaited":[1,4]}))]);
+        assert!(awaited_signal.latest_open_signal("go").is_none());
     }
 }

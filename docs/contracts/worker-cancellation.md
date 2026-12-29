@@ -152,6 +152,35 @@ The worker calls `deliver-cancellation` with `call_kind: "cancellation_scope"`.
 If the workflow handles the scope's error inside the scope, nothing leaves it.
 The run's cancellation then arrives at the next step outside.
 
+## Awaiting several steps without a group
+
+When a workflow awaits several recorded root-scope steps at once without
+wrapping them in a parallel group (for example, `Promise.all` over plain steps),
+`POST /api/worker/workflow-tasks/{task_id}/deliver-cancellation` takes an
+optional `awaited` field: a sorted list without duplicates of every recorded
+step sequence the workflow awaits at that moment
+([Server #2215](https://github.com/durable-workflow/server/issues/2215)).
+
+- `sequence`, `call_kind`, `sequence_span`, `operation_sequence`, and
+  `operation_sequence_span` keep their meaning and name the first awaited step
+  or group; `awaited` must include that full range and be at most the command
+  batch limit (1,000 entries).
+- Every sequence in `awaited` must name an already-recorded root-scope step
+  (a step in another cancellation scope is refused with
+  `409 cancellation_delivery_requires_scope`, an unrecorded sequence with
+  `409 cancellation_delivery_sequence_mismatch`, a service operation alongside
+  another step with `409 cancellation_delivery_shape_mismatch`, and a step that
+  ended before the cancellation request with
+  `409 cancellation_delivery_not_eligible`).
+- Each still-open step in `awaited` is cancelled in sequence order by its own
+  `cancellation_policy`, in one transaction, before recording
+  `CooperativeCancellationDelivered` with `awaited` in its payload. A step that
+  ended between the request and the delivery is left as it is.
+- Repeating the delivery with the same `awaited` returns the original answer;
+  a different `awaited` (or omitting it when the first delivery included it) is
+  refused with `409 cancellation_delivery_mismatch`. Without `awaited`,
+  `deliver-cancellation` behaves exactly as before.
+
 ## What a cleanup can do
 
 Everything a workflow can do otherwise: parallel groups, races, child

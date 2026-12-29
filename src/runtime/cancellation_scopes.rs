@@ -1246,6 +1246,68 @@ pub(super) fn call_boundary(events: &[Event], next: i64, request_sequence: i64, 
     resolved_before(events, boundary.sequence, request_sequence).then_some("cancellation_delivery_not_eligible")
 }
 
+/// Validates every step listed in `awaited` on a root `deliver-cancellation`
+/// request (Server #2215): every step is already recorded as an awaitable
+/// operation, a service operation is accepted only if awaited alone, and no
+/// extra step outside the primary range resolved before the cancellation
+/// request.
+pub(super) fn awaited_boundary(
+    events: &[Event],
+    next: i64,
+    request_sequence: i64,
+    known: i64,
+    range_start: i64,
+    range_span: i64,
+    awaited: &[i64],
+) -> Option<&'static str> {
+    let in_primary = |step: i64| step >= range_start && step - range_start < range_span;
+    for &step in awaited {
+        if step >= next {
+            return Some("cancellation_delivery_sequence_mismatch");
+        }
+        let is_service = events.iter().any(|event| {
+            event.payload["sequence"] == step
+                && matches!(event.kind.as_str(), "ServiceOperationScheduled" | "ServiceCallStarted")
+        });
+        if is_service {
+            if awaited.len() > 1 {
+                return Some("cancellation_delivery_shape_mismatch");
+            }
+            continue;
+        }
+        let is_operation = events.iter().any(|event| {
+            event.payload["sequence"] == step && OPERATION_EVENTS.contains(&event.kind.as_str())
+        });
+        if !is_operation {
+            return Some("cancellation_delivery_shape_mismatch");
+        }
+    }
+    let mut checked_groups: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for &step in awaited {
+        if in_primary(step) {
+            continue;
+        }
+        let containing_group = group_path(events, step).into_iter().find_map(|group| {
+            let base = group["parallel_group_base_sequence"].as_i64()?;
+            let size = group["parallel_group_size"].as_i64()?;
+            (size > 1
+                && (base..base + size)
+                    .all(|seq| !in_primary(seq) && awaited.binary_search(&seq).is_ok()))
+            .then_some((base, size))
+        });
+        if let Some((base, size)) = containing_group {
+            if checked_groups.insert((base, size))
+                && let Some(reason) = parallel_eligibility(events, base, size, request_sequence, known)
+            {
+                return Some(reason);
+            }
+        } else if resolved_before(events, step, request_sequence) {
+            return Some("cancellation_delivery_not_eligible");
+        }
+    }
+    None
+}
+
 /// `validateCallBoundary` for a selection handle (Server #1808): the handle
 /// is awaited at the next sequence over an operation range already authored
 /// below it. A range of one is eligible unless it resolved before the

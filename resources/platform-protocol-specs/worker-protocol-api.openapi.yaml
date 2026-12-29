@@ -3540,6 +3540,13 @@ components:
         sequence_span: { type: [integer, "null"], minimum: 1, default: 1, description: "The size of the parallel group. next_sequence_after_parallel_delivery says which sequence the next command gets." }
         operation_sequence: { type: [integer, "null"], minimum: 1 }
         operation_sequence_span: { type: [integer, "null"], minimum: 1, default: 1 }
+        awaited:
+          type: [array, "null"]
+          minItems: 1
+          maxItems: 1000
+          uniqueItems: true
+          items: { type: integer, minimum: 1 }
+          description: "Sorted sequences of all recorded root-scope steps the workflow awaits at this boundary (Server #2215). Must include the range named by sequence/sequence_span or operation_sequence/operation_sequence_span."
     CooperativeCancellationDeliveryResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
@@ -3556,6 +3563,12 @@ components:
                 sequence_span: { type: integer, minimum: 1 }
                 operation_sequence: { type: [integer, "null"], minimum: 1 }
                 operation_sequence_span: { type: integer, minimum: 1 }
+                awaited:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  uniqueItems: true
+                  items: { type: integer, minimum: 1 }
                 reason: { type: "null" }
             - type: object
               required: [delivered, task_id, workflow_run_id, request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, reason, claim_released]

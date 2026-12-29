@@ -2352,6 +2352,14 @@
           },
           "operation_sequence_span": {
             "type": "integer"
+          },
+          "awaited": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
           }
         }
       },
