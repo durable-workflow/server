@@ -82,22 +82,22 @@ async fn bulk_repair_filters_previews_bounds_and_repairs_blocked_runs() {
     // Pin distinct blocked_since timestamps and far-future pauses so only repair makes them pollable.
     database
         .execute(sqlx::AssertSqlSafe(format!(
-            "UPDATE workflow_tasks SET available_at='2099-01-01 00:00:00', blocked_since='2026-01-01 00:00:00' WHERE workflow_run_id='{run_a}'"
+            "UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00', blocked_since='2026-01-01 00:00:00' WHERE workflow_run_id='{run_a}'"
         )))
         .await;
     database
         .execute(sqlx::AssertSqlSafe(format!(
-            "UPDATE workflow_tasks SET available_at='2099-01-01 00:00:00', blocked_since='2026-06-01 00:00:00' WHERE workflow_run_id='{run_b}'"
+            "UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00', blocked_since='2026-06-01 00:00:00' WHERE workflow_run_id='{run_b}'"
         )))
         .await;
     database
         .execute(sqlx::AssertSqlSafe(format!(
-            "UPDATE workflow_tasks SET available_at='2099-01-01 00:00:00', blocked_since='2026-06-01 00:00:00' WHERE workflow_run_id='{run_c}'"
+            "UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00', blocked_since='2026-06-01 00:00:00' WHERE workflow_run_id='{run_c}'"
         )))
         .await;
     database
         .execute(sqlx::AssertSqlSafe(format!(
-            "UPDATE workflow_tasks SET available_at='2099-01-01 00:00:00', blocked_since='2026-06-01 00:00:00' WHERE workflow_run_id='{run_d}'"
+            "UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00', blocked_since='2026-06-01 00:00:00' WHERE workflow_run_id='{run_d}'"
         )))
         .await;
 
@@ -246,7 +246,7 @@ async fn bulk_repair_reports_per_run_refusals_without_aborting_batch() {
         .await;
     database
         .execute(sqlx::AssertSqlSafe(format!(
-            "UPDATE workflow_tasks SET available_at='2099-01-01 00:00:00' WHERE workflow_run_id IN ('{run_expired}','{run_ok}')"
+            "UPDATE workflow_tasks SET available_at='2035-01-01 00:00:00' WHERE workflow_run_id IN ('{run_expired}','{run_ok}')"
         )))
         .await;
 
