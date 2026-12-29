@@ -4986,7 +4986,7 @@ where
         let queue = DB::string(&run, "queue")?;
         // A worker that saw the request and waits is inside a shielded scope.
         // One that was handed its task before the request gets another task.
-        if Self::cancellation_requested_since_claim(&mut tx, &run, &payload).await? {
+        if Self::unseen_cancellation_or_own_event(&mut tx, &run, &payload, None).await? {
             Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await?;
         }
         // PHP releases the run and schedules its next message together.
@@ -5819,7 +5819,12 @@ where
         let mut run_status = Self::read_run_status(&mut tx, &run_id).await?;
         if Self::open_run_status(&run_status) {
             let queue = DB::string(&run, "queue")?;
-            if let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await? {
+            // A task that recorded nothing counts as waiting, as in `fail`:
+            // its worker would answer the next one the same way, without end.
+            if (tx.history_sequences.contains_key(&run_id)
+                || Self::unseen_cancellation_or_own_event(&mut tx, &run, &DB::document_row(&task, "payload")?, Some(task_id)).await?)
+                && let Some(successor) = Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await?
+            {
                 created.push(successor);
             }
             // Server #1683: one census decides which follow-up reads below

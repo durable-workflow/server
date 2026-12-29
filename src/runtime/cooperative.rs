@@ -1574,15 +1574,18 @@ where
     }
 
     /// Whether the run's cancellation was requested after the task with
-    /// `payload` was handed out, so that its worker doesn't know of it.
-    pub(super) async fn cancellation_requested_since_claim(tx: &mut Transaction<'_, DB>, run: &DB::Row, payload: &Value) -> Result<bool> {
+    /// `payload` was handed out, so that its worker doesn't know of it, or
+    /// whether that task, named by `task_id`, has recorded something since.
+    pub(super) async fn unseen_cancellation_or_own_event(
+        tx: &mut Transaction<'_, DB>, run: &DB::Row, payload: &Value, task_id: Option<&str>,
+    ) -> Result<bool> {
         let (Some(request_id), Some(cut)) =
             (DB::optional_string(run, "cancellation_request_command_id")?, payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64()) else {
             return Ok(false);
         };
         Ok(Self::query("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2
-            AND event_type='CooperativeCancellationRequested' AND workflow_command_id=$3")
-            .bind(DB::string(run, "id")?).bind(cut).bind(request_id).fetch_optional(&mut **tx).await?.is_some())
+            AND (event_type='CooperativeCancellationRequested' AND workflow_command_id=$3 OR workflow_task_id=$4) LIMIT 1")
+            .bind(DB::string(run, "id")?).bind(cut).bind(request_id).bind(task_id).fetch_optional(&mut **tx).await?.is_some())
     }
 
     /// Shorten any live leased workflow task of `run_id` so it ends no later
