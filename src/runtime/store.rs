@@ -1798,9 +1798,9 @@ where
         // Read the scope, page and sequence watermark from the same committed
         // snapshot. A concurrent append must not turn an empty page into
         // a spurious page-budget refusal.
-        let (run, events, next) = {
+        let (run, events, mut next) = {
             let mut snapshot = self.begin_repeatable_read().await?;
-            let run = Self::query("SELECT compatibility,queue,import_source,imported_at,import_dedupe_key,last_history_sequence,details_pruned_at FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
+            let run = Self::query("SELECT status,compatibility,queue,import_source,imported_at,import_dedupe_key,last_history_sequence,details_pruned_at FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
                 .bind(run_id)
                 .bind(workflow_id)
                 .bind(self.namespace.as_ref())
@@ -1814,6 +1814,22 @@ where
             snapshot.commit().await?;
             (run, events, next)
         };
+        let pruned = DB::optional_instant(&run, "details_pruned_at")?.is_some();
+        // Server #2030: when following an open, unpruned run (`wait_new_event=1`),
+        // issue a cursor for the final page's last sequence so callers can wait
+        // for subsequent events without restarting from sequence 0.
+        if wait_seconds > 0
+            && next.is_none()
+            && !pruned
+            && matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting")
+        {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let cursor = events
+                .last()
+                .and_then(|event| event["sequence"].as_i64())
+                .unwrap_or_else(|| after_sequence.max(0));
+            next = Some(STANDARD.encode(cursor.to_string()));
+        }
         let compatibility = self.compatibility_fields(&run).await?;
         let public_events: Vec<Value> = events
             .into_iter()
@@ -1836,7 +1852,7 @@ where
         // Server #1365: retention pruned this run's events but kept its
         // history sequence. The page is empty and final, and says why, as the
         // export reports the same run.
-        if DB::optional_instant(&run, "details_pruned_at")?.is_some() {
+        if pruned {
             body["history_complete"] = json!(false);
             body["details_state"] = json!("pruned");
         }

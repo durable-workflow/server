@@ -1819,7 +1819,12 @@ On both the PHP and native servers, `wait_new_event=1` on the run history
 endpoint waits for a committed event after `next_page_token`. If the page
 already has events, the server returns it immediately. If the configured
 `DW_WORKER_POLL_TIMEOUT` expires first, the server returns an empty page.
-Use `wait_new_event=0` or omit the flag for an immediate read.
+On the native server, while the run is open and unpruned, a `wait_new_event=1`
+request returns a `next_page_token` pointing at the last sequence on the final
+page (or the requested cursor when the wait times out empty) so callers can
+continue following the run. Requests with `wait_new_event=0` or without the
+flag, and requests for closed runs, return `next_page_token: null` on the final
+page. Use `wait_new_event=0` or omit the flag for an immediate read.
 
 A run whose details history retention pruned has no events left. Its history
 endpoint answers `200` with `events: []` and `next_page_token: null` for the
