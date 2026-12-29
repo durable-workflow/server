@@ -915,35 +915,12 @@ where
         if request.dry_run {
             let runs: Vec<Value> = candidates
                 .iter()
-                .map(|candidate| {
-                    json!({
-                        "workflow_id": candidate.workflow_id,
-                        "run_id": candidate.run_id,
-                        "workflow_type": candidate.workflow_type,
-                        "queue": candidate.queue,
-                        "blocked_since": candidate.blocked_since.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
-                        "outcome": "matched",
-                        "command_id": null,
-                        "reason": null,
-                        "message": null,
-                    })
-                })
+                .map(|candidate| candidate.entry("matched", Value::Null, Value::Null, Value::Null))
                 .collect();
             let remaining = matched.saturating_sub(runs.len() as i64);
             return Ok((
                 StatusCode::OK,
-                json!({
-                    "dry_run": true,
-                    "wake": request.wake,
-                    "limit": request.limit,
-                    "matched": matched,
-                    "processed": 0,
-                    "repaired": 0,
-                    "not_needed": 0,
-                    "refused": 0,
-                    "remaining": remaining,
-                    "runs": runs,
-                }),
+                bulk_repair_response(&request, matched, 0, 0, 0, 0, remaining, runs),
             ));
         }
 
@@ -957,10 +934,7 @@ where
             if let Some(target) = run_context.get_mut("target").and_then(Value::as_object_mut) {
                 target.insert("workflow_id".to_owned(), json!(candidate.workflow_id));
             }
-            let blocked_since = candidate
-                .blocked_since
-                .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
-            match self
+            let entry = match self
                 .repair_workflow(
                     &candidate.workflow_id,
                     Some(&candidate.run_id),
@@ -977,31 +951,16 @@ where
                     } else {
                         not_needed += 1;
                     }
-                    runs.push(json!({
-                        "workflow_id": candidate.workflow_id,
-                        "run_id": candidate.run_id,
-                        "workflow_type": candidate.workflow_type,
-                        "queue": candidate.queue,
-                        "blocked_since": blocked_since,
-                        "outcome": outcome,
-                        "command_id": response["command_id"],
-                        "reason": null,
-                        "message": null,
-                    }));
+                    candidate.entry(outcome, response["command_id"].clone(), Value::Null, Value::Null)
                 }
                 Ok((_, response)) => {
                     refused += 1;
-                    runs.push(json!({
-                        "workflow_id": candidate.workflow_id,
-                        "run_id": candidate.run_id,
-                        "workflow_type": candidate.workflow_type,
-                        "queue": candidate.queue,
-                        "blocked_since": blocked_since,
-                        "outcome": "refused",
-                        "command_id": response["command_id"],
-                        "reason": response["reason"],
-                        "message": response["message"],
-                    }));
+                    candidate.entry(
+                        "refused",
+                        response["command_id"].clone(),
+                        response["reason"].clone(),
+                        response["message"].clone(),
+                    )
                 }
                 Err(error) if error.is_storage_unavailable() => return Err(error),
                 Err(error) => {
@@ -1013,36 +972,18 @@ where
                         }
                         _ => (json!(error.safe_reason()), Value::Null),
                     };
-                    runs.push(json!({
-                        "workflow_id": candidate.workflow_id,
-                        "run_id": candidate.run_id,
-                        "workflow_type": candidate.workflow_type,
-                        "queue": candidate.queue,
-                        "blocked_since": blocked_since,
-                        "outcome": "refused",
-                        "command_id": null,
-                        "reason": reason,
-                        "message": message,
-                    }));
+                    candidate.entry("refused", Value::Null, reason, message)
                 }
-            }
+            };
+            runs.push(entry);
         }
         let processed = runs.len() as i64;
         let remaining = matched.saturating_sub(processed);
         Ok((
             StatusCode::OK,
-            json!({
-                "dry_run": false,
-                "wake": request.wake,
-                "limit": request.limit,
-                "matched": matched,
-                "processed": processed,
-                "repaired": repaired,
-                "not_needed": not_needed,
-                "refused": refused,
-                "remaining": remaining,
-                "runs": runs,
-            }),
+            bulk_repair_response(
+                &request, matched, processed, repaired, not_needed, refused, remaining, runs,
+            ),
         ))
     }
 
@@ -1076,14 +1017,7 @@ where
                      AND t.status IN ('ready','leased')\
                  )))"
             );
-            if let Some(workflow_type) = &request.workflow_type {
-                let p = placeholder(&mut binds, BulkBind::Text(workflow_type.clone()));
-                from_where.push_str(&format!(" AND r.workflow_type = {p}"));
-            }
-            if let Some(queue) = &request.queue {
-                let p = placeholder(&mut binds, BulkBind::Text(queue.clone()));
-                from_where.push_str(&format!(" AND r.queue = {p}"));
-            }
+            append_bulk_common_filters::<DB>(&mut from_where, &mut binds, request);
             let count_sql = format!("SELECT COUNT(*) AS n {from_where}");
             let mut list_binds = binds.clone();
             let p_limit = placeholder(&mut list_binds, BulkBind::Int(request.limit));
@@ -1108,14 +1042,7 @@ where
                  AND t.namespace = {p_task_ns} AND t.task_type = 'workflow' \
                  AND t.status = 'ready' AND t.blocked_since IS NOT NULL"
             );
-            if let Some(workflow_type) = &request.workflow_type {
-                let p = placeholder(&mut binds, BulkBind::Text(workflow_type.clone()));
-                from_where.push_str(&format!(" AND r.workflow_type = {p}"));
-            }
-            if let Some(queue) = &request.queue {
-                let p = placeholder(&mut binds, BulkBind::Text(queue.clone()));
-                from_where.push_str(&format!(" AND r.queue = {p}"));
-            }
+            append_bulk_common_filters::<DB>(&mut from_where, &mut binds, request);
             if let Some(after) = request.blocked_after {
                 let p = placeholder(&mut binds, BulkBind::Time(after));
                 from_where.push_str(&format!(" AND t.blocked_since >= {p}"));
@@ -1136,26 +1063,13 @@ where
             ((count_sql, binds), (list_sql, list_binds))
         };
 
-        let mut count_query = sqlx::query::<DB>(sqlx::AssertSqlSafe(count_sql.0));
-        for bind in count_sql.1 {
-            count_query = match bind {
-                BulkBind::Text(value) => count_query.bind(value),
-                BulkBind::Time(value) => count_query.bind(DB::bind_time(value)),
-                BulkBind::Int(value) => count_query.bind(value),
-            };
-        }
-        let count_row = count_query.fetch_one(&mut *tx).await?;
+        let count_row = build_bulk_query::<DB>(count_sql.0, count_sql.1)
+            .fetch_one(&mut *tx)
+            .await?;
         let matched = DB::number(&count_row, "n")?;
-
-        let mut list_query = sqlx::query::<DB>(sqlx::AssertSqlSafe(list_sql.0));
-        for bind in list_sql.1 {
-            list_query = match bind {
-                BulkBind::Text(value) => list_query.bind(value),
-                BulkBind::Time(value) => list_query.bind(DB::bind_time(value)),
-                BulkBind::Int(value) => list_query.bind(value),
-            };
-        }
-        let rows = list_query.fetch_all(&mut *tx).await?;
+        let rows = build_bulk_query::<DB>(list_sql.0, list_sql.1)
+            .fetch_all(&mut *tx)
+            .await?;
         tx.commit().await?;
 
         let mut candidates = Vec::with_capacity(rows.len());
@@ -1172,6 +1086,71 @@ where
     }
 }
 
+fn append_bulk_common_filters<DB: Backend>(
+    from_where: &mut String,
+    binds: &mut Vec<BulkBind>,
+    request: &BulkRepairRequest,
+) {
+    let mut push = |clause: &str, value: String| {
+        binds.push(BulkBind::Text(value));
+        let p = match DB::NAME {
+            "MySQL" => "?".to_owned(),
+            _ => format!("${}", binds.len()),
+        };
+        from_where.push_str(&format!(" AND {clause} = {p}"));
+    };
+    if let Some(workflow_type) = &request.workflow_type {
+        push("r.workflow_type", workflow_type.clone());
+    }
+    if let Some(queue) = &request.queue {
+        push("r.queue", queue.clone());
+    }
+}
+
+fn build_bulk_query<DB: Backend>(
+    sql: String,
+    binds: Vec<BulkBind>,
+) -> sqlx::query::Query<'static, DB, DB::Arguments>
+where
+    for<'q> String: Encode<'q, DB> + Type<DB>,
+    for<'q> i64: Encode<'q, DB> + Type<DB>,
+{
+    let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql));
+    for bind in binds {
+        query = match bind {
+            BulkBind::Text(value) => query.bind(value),
+            BulkBind::Time(value) => query.bind(DB::bind_time(value)),
+            BulkBind::Int(value) => query.bind(value),
+        };
+    }
+    query
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bulk_repair_response(
+    request: &BulkRepairRequest,
+    matched: i64,
+    processed: i64,
+    repaired: i64,
+    not_needed: i64,
+    refused: i64,
+    remaining: i64,
+    runs: Vec<Value>,
+) -> Value {
+    json!({
+        "dry_run": request.dry_run,
+        "wake": request.wake,
+        "limit": request.limit,
+        "matched": matched,
+        "processed": processed,
+        "repaired": repaired,
+        "not_needed": not_needed,
+        "refused": refused,
+        "remaining": remaining,
+        "runs": runs,
+    })
+}
+
 #[derive(Clone)]
 enum BulkBind {
     Text(String),
@@ -1185,6 +1164,22 @@ struct BulkRepairCandidate {
     workflow_type: String,
     queue: String,
     blocked_since: Option<DateTime<Utc>>,
+}
+
+impl BulkRepairCandidate {
+    fn entry(&self, outcome: &str, command_id: Value, reason: Value, message: Value) -> Value {
+        json!({
+            "workflow_id": self.workflow_id,
+            "run_id": self.run_id,
+            "workflow_type": self.workflow_type,
+            "queue": self.queue,
+            "blocked_since": self.blocked_since.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+            "outcome": outcome,
+            "command_id": command_id,
+            "reason": reason,
+            "message": message,
+        })
+    }
 }
 
 struct BulkRepairRequest {
