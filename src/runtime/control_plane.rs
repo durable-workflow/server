@@ -340,8 +340,7 @@ impl Operation<'_> {
             Self::Cancel => (
                 "workflow_id run_id reason message remediation",
                 "instance_not_found run_not_found selected_run_not_current run_not_active \
-                 invalid_cleanup_timeout cancellation_inventory_exceeds_budget \
-                 v1_projection_read_only",
+                 invalid_cleanup_timeout v1_projection_read_only",
             ),
             Self::Terminate => (
                 "workflow_id run_id reason message remediation",

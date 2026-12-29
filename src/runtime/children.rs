@@ -210,19 +210,12 @@ where
         group_wake: Option<&super::workflow_turns::GroupWakeInput>,
     ) -> Result<ChildParentResume> {
         let run_id = DB::string(parent, "id")?;
-        let tasks = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id LIMIT 1001")
+        let tasks = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
             .bind(&run_id).fetch_all(&mut **tx).await?;
         if tasks.is_empty() {
             return Ok(ChildParentResume::New);
         }
         let cancelling = Self::cancellation_request(parent)?.is_some();
-        if cancelling && tasks.len() > 1000 {
-            return Err(refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cancellation_inventory_exceeds_budget",
-            ));
-        }
-
         let frozen_writer = if let Some(wake) = group_wake {
             let row = Self::query("SELECT writing_task_id FROM dw_workflow_turns WHERE workflow_run_id=$1 AND open_guard=1 AND history_start_sequence<$2")
                 .bind(&run_id).bind(wake.history_sequence).fetch_optional(&mut **tx).await?;

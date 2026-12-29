@@ -15,16 +15,12 @@ use sqlx::Error;
 /// from there.
 pub(super) const TRIES: usize = 20;
 
-/// The reason of a run whose history is too long to work out a cancellation.
-pub(super) const TOO_LONG: &str = "cancellation_inventory_exceeds_budget";
-
 /// The refusals that name what is stored for the run: its history, its task, or
 /// what belongs to them.
 ///
 /// `scripts/ci/claim_refusals.py` walks through everything that a poll can answer
 /// after it has chosen a task. It fails if a reason is on neither list.
 const OWN: &[&str] = &[
-    TOO_LONG,
     "cancellation_deadline_expired",
     "cancellation_deadline_missing",
     "cancellation_parent_context_unavailable",
@@ -197,7 +193,6 @@ mod tests {
             ("a payload that can't be parsed", RuntimeError::Json(json), true),
             ("a column of another type", RuntimeError::Database(Error::Decode("x".into())), true),
             ("a missing row", RuntimeError::Database(Error::RowNotFound), true),
-            ("a history that is too long", refused(StatusCode::SERVICE_UNAVAILABLE, TOO_LONG), true),
             ("an event that is too large", refused(StatusCode::PAYLOAD_TOO_LARGE, "history_event_exceeds_page_budget"), true),
             ("a task payload of another shape", refused(StatusCode::CONFLICT, "invalid_workflow_task_payload"), true),
             ("a refusal with an answer", RuntimeError::Protocol { status: StatusCode::CONFLICT, response: json!({"reason": "child_call_mismatch"}) }, true),
