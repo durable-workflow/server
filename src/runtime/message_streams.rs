@@ -538,7 +538,7 @@ where
         run: &DB::Row,
         task_id: &str,
         completion: &Completion,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         let run_id = DB::string(run, "id")?;
         let mut checkpoints = BTreeMap::new();
         let mut signals = Vec::new();
@@ -611,7 +611,7 @@ where
             }
         }
         if signals.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         signals.sort_by(|a, b| (a.0.is_none(), a.0, a.1, &a.2).cmp(&(b.0.is_none(), b.0, b.1, &b.2)));
         let mut seen = std::collections::HashSet::new();
@@ -643,10 +643,7 @@ where
             .await?;
             position = position.max(message_sequence);
         }
-        if let Some(position) = position {
-            Self::advance_message_cursor(tx, run, task_id, position).await?;
-        }
-        Ok(())
+        Ok(position)
     }
 
     /// `MessageStreamService::recordCompletion`, after the completion has
