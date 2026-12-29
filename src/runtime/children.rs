@@ -408,6 +408,11 @@ where
             scheduled["cancellation_scope_id"] = scope.clone();
         }
         let mut started = scheduled.clone();
+        // Server #2042: record the child's encoded arguments (or external
+        // payload reference) in ChildWorkflowScheduled so replay and exports
+        // can compare them; ChildRunStarted does not duplicate them.
+        scheduled["arguments"] = wire(&arguments);
+        scheduled["payload_codec"] = json!("avro");
         if let Some(identifier) = requested {
             scheduled["requested_child_id"] = json!(identifier);
         }

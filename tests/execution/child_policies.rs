@@ -87,3 +87,69 @@ async fn cooperative_child_policies_need_a_cooperative_claim() {
     let (status, applied) = finish_task(&app, &task, json!([with(json!({"parent_close_policy":"terminate"}))])).await;
     assert_eq!(status, StatusCode::OK, "{applied}");
 }
+
+// Server #2042: ChildWorkflowScheduled records the child's encoded arguments
+// and history exports include the field and its payload manifest entry;
+// ChildRunStarted does not duplicate the arguments.
+#[tokio::test]
+async fn child_workflow_scheduled_records_arguments_in_history_and_export() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "child-args-worker", json!(["echo", "child"]), json!([])).await;
+    let run = start(&app, "child-args-parent").await;
+    let task = poll(&app, "child-args-worker", "workflow").await;
+    let expected_args = envelope(Payload::Array(vec![Payload::String("order-42".into()), Payload::Long(99)]));
+    let (status, applied) = finish_task(
+        &app,
+        &task,
+        json!([{
+            "type": "start_child_workflow",
+            "workflow_type": "child",
+            "arguments": expected_args,
+        }]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let events = history.as_array().unwrap();
+    let scheduled = events
+        .iter()
+        .find(|event| event["event_type"] == "ChildWorkflowScheduled")
+        .unwrap();
+    assert_eq!(scheduled["payload"]["arguments"], expected_args, "{scheduled}");
+    assert_eq!(scheduled["payload"]["payload_codec"], "avro", "{scheduled}");
+    let started = events
+        .iter()
+        .find(|event| event["event_type"] == "ChildRunStarted")
+        .unwrap();
+    assert!(started["payload"].get("arguments").is_none(), "{started}");
+
+    let export_path = format!(
+        "/api/workflows/{}/runs/{}/history/export",
+        run["workflow_id"].as_str().unwrap(),
+        run["run_id"].as_str().unwrap()
+    );
+    let (status, exported) = request(&app, "GET", &export_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let exported_events = exported["history_events"].as_array().unwrap();
+    let (scheduled_index, exported_scheduled) = exported_events
+        .iter()
+        .enumerate()
+        .find(|(_, event)| event["type"] == "ChildWorkflowScheduled")
+        .unwrap();
+    assert_eq!(exported_scheduled["payload"]["arguments"], expected_args, "{exported_scheduled}");
+    let expected_manifest_path = format!("history_events.{scheduled_index}.payload.arguments");
+    let manifest_entry = exported["payload_manifest"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == expected_manifest_path)
+        .expect("payload manifest includes ChildWorkflowScheduled arguments");
+    assert_eq!(manifest_entry["available"], json!(true), "{manifest_entry}");
+    assert_eq!(manifest_entry["codec"], json!("avro"), "{manifest_entry}");
+
+    runtime.close().await;
+    database.remove().await;
+}
