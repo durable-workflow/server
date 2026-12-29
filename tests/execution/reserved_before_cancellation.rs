@@ -1,7 +1,7 @@
 //! Server #2199: a worker has reserved an activity and hasn't confirmed it
 //! when the run is cancelled. What the cancellation leaves open still starts,
 //! what it may end doesn't, and a refused reservation is free at once.
-use super::steps_before_cancellation::{call, cancel, claim, clean, closes_cancelled, completes, delivers, opens, payloads, worker};
+use super::steps_before_cancellation::{call, cancel, claim, clean, checkpoints, closes_cancelled, completes, delivers, effect, in_group_at, opens, payloads, worker};
 use super::strict_cleanup_activities::{acts, count, does, lose, polls, refused, registers, seconds_left, strict};
 use super::*;
 use std::time::Duration;
@@ -296,6 +296,130 @@ async fn an_activity_that_the_cancellation_may_end_waits_for_the_workflow() {
             }
             assert_eq!(count(&app, &name, &run, "ActivityStarted").await, 1, "{name}");
         }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+async fn until(app: &Router, workflow: &str, run: &Value, kind: &str, times: usize) {
+    for _ in 0..400 {
+        if count(app, workflow, run, kind).await >= times {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{workflow}: no {kind}");
+}
+
+async fn starts_clean(app: &Router, id: &str, token: &Value) -> Value {
+    let task = takes(app, id, token).await;
+    does(app, &task, token, "admit", json!({})).await;
+    task
+}
+
+async fn ends_clean(app: &Router, task: &Value, token: &Value) {
+    does(app, task, token, "complete", json!({"result":envelope(Payload::Null)})).await;
+}
+
+/// A run whose race is over, and whose losing timer has fired since. Its next
+/// task, and the command that cancels that timer: the Server takes it, and it
+/// records nothing.
+async fn cancels_a_fired_timer(app: &Router, name: &str, token: &Value) -> (Value, Value, Value) {
+    let run = start(app, name).await["run_id"].clone();
+    let race = json!([in_group_at(1, json!({"type":"start_timer","delay_seconds":1}), 0, true), in_group_at(1, clean(), 1, true)]);
+    completes(app, &claim(app, &run).await, race).await;
+    ends_clean(app, &starts_clean(app, "first", token).await, token).await;
+    let task = claim(app, &run).await;
+    until(app, name, &run, "TimerFired", 1).await;
+    let timer = payloads(&run_history(app, &json!(name), &run).await, "TimerScheduled")[0].clone();
+    let nothing = json!({"type":"cancel_selection_operation","selection_group_id":timer["parallel_group_id"],
+        "member_key":timer["selection_member_key"],"member_index":0,"member_base_sequence":1,"member_size":1,
+        "operation_kind":"timer","operation_identity":timer["timer_id"]});
+    (run, task, nothing)
+}
+
+async fn signals(app: &Router, workflow: &str) {
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow}/signal/go"), json!([])).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+// The workflow waits in a shield, and sends a command in every task that
+// records nothing. That is the same as an answer that it waits: it gets no
+// further task for its cancellation, and the lost activity's next attempt
+// starts. A worker that waits without knowing of the request gets one more.
+#[tokio::test]
+async fn an_answer_that_records_nothing_gets_no_further_task_and_the_retry_starts() {
+    let database = TestDatabase::new().await;
+    let runtime = strict(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let first = registers(&app, "first", false).await;
+    let second = registers(&app, "second", false).await;
+    for name in ["asked-before-the-task", "asked-during-the-task"] {
+        let (run, task, nothing) = cancels_a_fired_timer(&app, name, &first).await;
+        let mut step = clean();
+        step["retry_policy"] = json!({"max_attempts":3,"backoff_seconds":[0]});
+        completes(&app, &task, json!([nothing, step])).await;
+        let lost = starts_clean(&app, "first", &first).await;
+        let request_id = if name == "asked-before-the-task" {
+            cancel(&app, &database, name).await
+        } else {
+            signals(&app, name).await;
+            let task = claim(&app, &run).await;
+            let request_id = cancel(&app, &database, name).await;
+            waits(&app, &task).await;
+            request_id
+        };
+        let task = claim(&app, &run).await;
+        assert!(task["cancellation_request"].is_object(), "{name}: {task}");
+        lose(&database, &lost).await;
+        until(&app, name, &run, "ActivityRetryScheduled", 1).await;
+        takes_nothing(&app, "second", &second, &format!("{name}, before the workflow's answer")).await;
+        let answer = completes(&app, &task, json!([nothing])).await;
+        assert_eq!(answer["created_task_ids"], json!([]), "{name}: {answer}");
+
+        let retry = starts_clean(&app, "second", &second).await;
+        assert_eq!(retry["attempt_number"], 2, "{name}: {retry}");
+        ends_clean(&app, &retry, &second).await;
+        let task = claim(&app, &run).await;
+        delivers(&app, &task, &request_id, 4).await;
+        closes_cancelled(&app, &task).await;
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// What happens while such an answer is on its way still brings the workflow its
+// next task, and so does a task that records a step,
+// with its answer or before it.
+#[tokio::test]
+async fn whatever_goes_on_during_an_answer_that_records_nothing_brings_the_next_task() {
+    let database = TestDatabase::new().await;
+    let runtime = strict(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let first = registers(&app, "first", false).await;
+    for name in ["a-signal", "a-timer", "an-activity", "a-step", "a-checkpoint"] {
+        let (run, task, nothing) = cancels_a_fired_timer(&app, name, &first).await;
+        let timer = json!({"type":"start_timer","delay_seconds":if name == "a-timer" { 1 } else { 3600 }});
+        completes(&app, &task, json!([nothing, clean(), timer])).await;
+        let running = starts_clean(&app, "first", &first).await;
+        let request_id = cancel(&app, &database, name).await;
+        let task = claim(&app, &run).await;
+        let mut answer = json!([nothing]);
+        match name {
+            "a-signal" => signals(&app, name).await,
+            "a-timer" => until(&app, name, &run, "TimerFired", 2).await,
+            "an-activity" => ends_clean(&app, &running, &first).await,
+            "a-checkpoint" => {
+                checkpoints(&app, &task, "part", 5, &json!([effect()])).await;
+            }
+            _ => answer = json!([nothing, effect()]),
+        }
+        completes(&app, &task, answer).await;
+        let task = claim(&app, &run).await;
+        delivers(&app, &task, &request_id, if matches!(name, "a-step" | "a-checkpoint") { 6 } else { 5 }).await;
+        closes_cancelled(&app, &task).await;
     }
     runtime.close().await;
     database.remove().await;

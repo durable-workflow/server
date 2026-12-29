@@ -231,6 +231,11 @@ cancellation with its next task, because the cancellation may end it. That takes
 only a moment if a worker is free for that task, and otherwise until one is. One in
 a shielded scope, or with the `abandon` policy, starts at any time.
 
+**A task that ends without the cancellation** gets a next one at once if it recorded
+something, or if the request came after the worker took it. A completion that recorded
+nothing, such as one that only cancels a step that has already ended, counts as waiting:
+the next task comes with whatever happens to the run next.
+
 **A shield alone isn't a shielded scope, except in Go.** The shields of the other
 SDKs are known only to the worker: `cancellationShield()` in PHP and TypeScript,
 `cancellation_shield()` in Python and Rust. An activity in one of them that has no
