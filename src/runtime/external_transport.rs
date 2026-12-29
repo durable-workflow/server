@@ -260,7 +260,17 @@ pub(super) fn local_policy(body: Value) -> Result<Value> {
 
 pub(super) async fn local(runtime: &Runtime) -> Result<LocalStorage> {
     let metadata = runtime.describe_namespace(runtime.namespace()).await?;
-    local_for(&metadata["external_payload_storage"], runtime.namespace())
+    let policy = &metadata["external_payload_storage"];
+    if let Some(root) = &runtime.external.local_root_override {
+        if policy.is_null() || policy["enabled"] == false || policy["driver"] != "local" {
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "external_payload_unavailable",
+            ));
+        }
+        return LocalStorage::open(root.clone()).await.map_err(snapshot_error);
+    }
+    local_for(policy, runtime.namespace())
         .await?
         .ok_or_else(|| {
             refuse(

@@ -1748,7 +1748,14 @@ payloads through the namespace's configured policy. The Server stores
 external payloads only with the `local` driver. The diagnostic answers
 `storage_driver_unavailable` when the request names a driver other than the
 namespace's, or when the namespace's policy names a driver other than `local`.
-See the
+After the round-trip succeeds, the diagnostic also writes a short-lived node
+marker file in the local directory, registers it in the database, and checks
+that every other active Server node's marker (as well as the latest live
+registered object under that root) is visible in the same directory. If another
+active node's marker or a live object is missing, the diagnostic fails with
+`422 external_storage_volume_not_shared` ("Mount one shared volume at the
+configured path on every node."). Leftover markers from nodes that have stopped
+or expired are pruned automatically and do not fail the test. See the
 [external-payload backing-storage setup](contracts/external-payload-storage.md#self-hosted-backing-storage)
 for the directory a multi-node deployment shares.
 

@@ -269,6 +269,91 @@ impl LocalStorage {
         .map_err(unavailable)?
     }
 
+    /// Whether the content-addressed object file for `reference` exists under this root.
+    pub async fn object_exists(&self, reference: &Reference) -> Result<bool, SnapshotError> {
+        let path = self.path(reference)?;
+        tokio::task::spawn_blocking(move || Ok(path.is_file()))
+            .await
+            .map_err(unavailable)?
+    }
+
+    fn marker_path(&self, node_id: &str) -> Result<PathBuf, SnapshotError> {
+        if node_id.is_empty()
+            || node_id.len() > 64
+            || !node_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(SnapshotError::Unavailable);
+        }
+        Ok(self.root.join(".dw-node-markers").join(node_id))
+    }
+
+    /// Writes this node's short-lived shared-volume marker file under
+    /// `<root>/.dw-node-markers/<node_id>` (Server #2038).
+    pub async fn write_node_marker(
+        &self,
+        node_id: &str,
+        token: &str,
+    ) -> Result<PathBuf, SnapshotError> {
+        let path = self.marker_path(node_id)?;
+        let root = self.root.clone();
+        let token = token.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let directory = path.parent().ok_or(SnapshotError::Unavailable)?;
+            fs::create_dir_all(directory).map_err(io_failure)?;
+            let directory = directory.canonicalize().map_err(io_failure)?;
+            if !directory.starts_with(root.as_ref()) || directory == *root {
+                return Err(SnapshotError::Unavailable);
+            }
+            let tmp = directory.join(format!(".{}.tmp", ulid::Ulid::new()));
+            let mut file = File::create(&tmp).map_err(io_failure)?;
+            file.write_all(token.as_bytes()).map_err(io_failure)?;
+            file.sync_all().map_err(io_failure)?;
+            drop(file);
+            fs::rename(&tmp, &path).map_err(io_failure)?;
+            Ok(path)
+        })
+        .await
+        .map_err(unavailable)?
+    }
+
+    /// Reads another active node's shared-volume marker token, returning
+    /// `Ok(None)` when the marker file does not exist in this directory.
+    pub async fn read_node_marker(&self, node_id: &str) -> Result<Option<String>, SnapshotError> {
+        let path = self.marker_path(node_id)?;
+        tokio::task::spawn_blocking(move || match fs::read_to_string(&path) {
+            Ok(content) => Ok(Some(content)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_failure(error)),
+        })
+        .await
+        .map_err(unavailable)?
+    }
+
+    /// Removes leftover marker files in `<root>/.dw-node-markers` for nodes
+    /// that are no longer active in the database.
+    pub async fn prune_node_markers(&self, active_ids: &std::collections::HashSet<String>) {
+        let directory = self.root.join(".dw-node-markers");
+        let active_ids = active_ids.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') || active_ids.contains(name) {
+                    continue;
+                }
+                let _ = fs::remove_file(entry.path());
+            }
+        })
+        .await;
+    }
+
     /// The content address a `uri_for` URI names under this root.
     fn path_for_uri(&self, uri: &str) -> Result<PathBuf, SnapshotError> {
         let encoded = uri
