@@ -666,3 +666,288 @@ async fn awaited_refusals_and_omitted_field_keep_existing_contract() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn deliver_cancellation_returns_receipts_and_delivery_sequence_for_fresh_and_repeated_calls() {
+    // Part A: parallel group where member 1 finishes after cancel request but before delivery,
+    // while member 2 is cancelled by delivery (Server #2062).
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_cooperative(&app).await;
+    let started = start(&app, "receipts-parallel-race").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    let group_id = "parallel-activities:1:2";
+    let with_group = |mut cmd: Value, index: i64| {
+        let entry = json!({
+            "parallel_group_id": group_id,
+            "parallel_group_kind": "activity",
+            "parallel_group_base_sequence": 1,
+            "parallel_group_size": 2,
+            "parallel_group_index": index,
+        });
+        for (k, v) in entry.as_object().unwrap() {
+            cmd[k] = v.clone();
+        }
+        cmd["parallel_group_path"] = json!([entry]);
+        cmd
+    };
+    let act1 = with_group(plain_activity(None, None), 0);
+    let act2 = with_group(plain_activity(None, None), 1);
+    let scheduled = finish_task(&app, &task, json!([act1, act2])).await;
+    assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
+
+    let act_poll = request_protocol(
+        &app,
+        "POST",
+        "/api/worker/activity-tasks/poll",
+        json!({"worker_id": "cleanup-worker", "task_queue": "test", "timeout_seconds": 0}),
+        "1.20",
+    )
+    .await;
+    assert_eq!(act_poll.0, StatusCode::OK, "{}", act_poll.1);
+    let act1_task = act_poll.1["task"].clone();
+
+    let requested = request(
+        &app,
+        "POST",
+        "/api/workflows/receipts-parallel-race/cancel",
+        json!({"reason": "stop group", "cleanup_timeout_seconds": 60}),
+    )
+    .await;
+    assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
+    let request_id = requested.1["cancellation_request"]["request_id"].clone();
+
+    // Member 1 finishes after cancellation was requested, before delivery.
+    let completed = request_protocol(
+        &app,
+        "POST",
+        &format!("/api/worker/activity-tasks/{}/complete", act1_task["task_id"].as_str().unwrap()),
+        json!({
+            "lease_owner": act1_task["lease_owner"],
+            "activity_attempt_id": act1_task["activity_attempt_id"],
+            "result": envelope(Payload::String("done-before-delivery".into())),
+        }),
+        "1.20",
+    )
+    .await;
+    assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
+
+    let resumed = cooperative_poll(&app, "workflow").await;
+    let delivery_body = json!({
+        "request_id": request_id,
+        "sequence": 1,
+        "call_kind": "parallel",
+        "sequence_span": 2,
+    });
+    let delivered = deliver(&app, &resumed, delivery_body.clone()).await;
+    assert_eq!(delivered.0, StatusCode::OK, "{}", delivered.1);
+    assert_eq!(delivered.1["delivered"], json!(true));
+
+    let (status, exported) = request(
+        &app,
+        "GET",
+        &format!(
+            "/api/workflows/{}/runs/{}/history/export",
+            started["workflow_id"].as_str().unwrap(),
+            started["run_id"].as_str().unwrap(),
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let events = exported["history_events"].as_array().unwrap();
+    let delivery_event = events
+        .iter()
+        .find(|e| e["type"] == "CooperativeCancellationDelivered")
+        .unwrap();
+    let cancelled_event = events
+        .iter()
+        .find(|e| e["type"] == "ActivityCancelled" && e["payload"]["sequence"] == 2)
+        .unwrap();
+    assert_eq!(delivered.1["delivery_history_sequence"], delivery_event["sequence"]);
+    let acts = delivered.1["activity_cancellations"].as_array().unwrap();
+    assert_eq!(acts.len(), 2, "{}", delivered.1);
+    assert_eq!(acts[0]["sequence"], json!(1));
+    assert_eq!(acts[0]["fenced"], json!(false));
+    assert_eq!(acts[0]["abandoned"], json!(false));
+    assert_eq!(acts[0]["waiting_for_stop"], json!(false));
+    assert!(acts[0]["history_event_id"].is_null(), "{}", acts[0]);
+    assert_eq!(acts[1]["sequence"], json!(2));
+    assert_eq!(acts[1]["fenced"], json!(true));
+    assert_eq!(acts[1]["abandoned"], json!(false));
+    assert_eq!(acts[1]["waiting_for_stop"], json!(false));
+    assert_eq!(acts[1]["history_event_id"], cancelled_event["id"]);
+    assert_eq!(delivered.1["timer_cancellations"], json!([]));
+    assert_eq!(delivered.1["wait_cancellations"], json!([]));
+    assert_eq!(delivered.1["child_cancellations"], json!([]));
+
+    // Repeated idempotent delivery returns the exact same receipts and sequence.
+    let repeated = deliver(&app, &resumed, delivery_body).await;
+    assert_eq!(repeated.0, StatusCode::OK, "{}", repeated.1);
+    for field in [
+        "delivery_history_sequence",
+        "activity_cancellations",
+        "timer_cancellations",
+        "wait_cancellations",
+        "child_cancellations",
+    ] {
+        assert_eq!(repeated.1[field], delivered.1[field], "repeated mismatch on {field}");
+    }
+    runtime.close().await;
+    database.remove().await;
+
+    // Part B: mixed boundary with abandoned activity, timer, signal wait, and try-cancel child.
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_cooperative(&app).await;
+    let started = start(&app, "receipts-mixed-awaited").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    let scheduled = finish_task(
+        &app,
+        &task,
+        json!([
+            plain_activity(Some("abandon"), Some(600)),
+            {"type": "start_timer", "delay_seconds": 60},
+            {"type": "open_signal_wait", "signal_name": "go"},
+            {
+                "type": "start_child_workflow",
+                "workflow_id": "receipts-mixed-child",
+                "workflow_type": "echo",
+                "task_queue": "child-queue",
+                "arguments": envelope(Payload::Array(vec![])),
+                "cancellation_policy": "try_cancel",
+            },
+        ]),
+    )
+    .await;
+    assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
+
+    let act_poll = request_protocol(
+        &app,
+        "POST",
+        "/api/worker/activity-tasks/poll",
+        json!({"worker_id": "cleanup-worker", "task_queue": "test", "timeout_seconds": 0}),
+        "1.20",
+    )
+    .await;
+    assert_eq!(act_poll.0, StatusCode::OK, "{}", act_poll.1);
+    let abandoned_task = act_poll.1["task"].clone();
+
+    let requested = request(
+        &app,
+        "POST",
+        "/api/workflows/receipts-mixed-awaited/cancel",
+        json!({"reason": "stop mixed", "cleanup_timeout_seconds": 60}),
+    )
+    .await;
+    assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
+    let request_id = requested.1["cancellation_request"]["request_id"].clone();
+
+    let mut parent_task = None;
+    for _ in 0..4 {
+        let polled = cooperative_poll(&app, "workflow").await;
+        if polled["workflow_id"] == "receipts-mixed-awaited" {
+            parent_task = Some(polled);
+            break;
+        }
+        let _ = finish_task(&app, &polled, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
+    }
+    let resumed = parent_task.expect("parent workflow task");
+    let delivery_body = json!({
+        "request_id": request_id,
+        "sequence": 1,
+        "call_kind": "activity",
+        "awaited": [1, 2, 3, 4],
+    });
+    let delivered = deliver(&app, &resumed, delivery_body.clone()).await;
+    assert_eq!(delivered.0, StatusCode::OK, "{}", delivered.1);
+    assert_eq!(delivered.1["delivered"], json!(true));
+
+    let (status, exported) = request(
+        &app,
+        "GET",
+        &format!(
+            "/api/workflows/{}/runs/{}/history/export",
+            started["workflow_id"].as_str().unwrap(),
+            started["run_id"].as_str().unwrap(),
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let events = exported["history_events"].as_array().unwrap();
+    let delivery_event = events
+        .iter()
+        .find(|e| e["type"] == "CooperativeCancellationDelivered")
+        .unwrap();
+    let timer_cancelled = events
+        .iter()
+        .find(|e| e["type"] == "TimerCancelled")
+        .unwrap();
+    let child_requested = events
+        .iter()
+        .find(|e| e["type"] == "ChildCancellationRequested")
+        .unwrap();
+
+    assert_eq!(delivered.1["delivery_history_sequence"], delivery_event["sequence"]);
+    let acts = delivered.1["activity_cancellations"].as_array().unwrap();
+    assert_eq!(acts.len(), 1, "{}", delivered.1);
+    assert_eq!(acts[0]["sequence"], json!(1));
+    assert_eq!(acts[0]["fenced"], json!(false));
+    assert_eq!(acts[0]["abandoned"], json!(true));
+    assert!(acts[0]["history_event_id"].is_null());
+
+    let timers = delivered.1["timer_cancellations"].as_array().unwrap();
+    assert_eq!(timers.len(), 1, "{}", delivered.1);
+    assert_eq!(timers[0]["sequence"], json!(2));
+    assert_eq!(timers[0]["fenced"], json!(true));
+    assert_eq!(timers[0]["history_event_id"], timer_cancelled["id"]);
+
+    let waits = delivered.1["wait_cancellations"].as_array().unwrap();
+    assert_eq!(waits.len(), 1, "{}", delivered.1);
+    assert_eq!(waits[0]["kind"], json!("signal"));
+    assert_eq!(waits[0]["sequence"], json!(3));
+    assert_eq!(waits[0]["cancelled"], json!(true));
+    assert_eq!(waits[0]["history_event_id"], delivery_event["id"]);
+
+    let children = delivered.1["child_cancellations"].as_array().unwrap();
+    assert_eq!(children.len(), 1, "{}", delivered.1);
+    assert_eq!(children[0]["sequence"], json!(4));
+    assert_eq!(children[0]["cancelled"], json!(true));
+    assert_eq!(children[0]["policy"], json!("try_cancel"));
+    assert_eq!(children[0]["ready"], json!(true));
+    assert_eq!(children[0]["history_event_id"], child_requested["id"]);
+    assert!(children[0]["request_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Complete the abandoned activity AFTER delivery; repeated delivery still returns
+    // the exact same receipts recorded before delivery_history_sequence.
+    let completed = request_protocol(
+        &app,
+        "POST",
+        &format!("/api/worker/activity-tasks/{}/complete", abandoned_task["task_id"].as_str().unwrap()),
+        json!({
+            "lease_owner": abandoned_task["lease_owner"],
+            "activity_attempt_id": abandoned_task["activity_attempt_id"],
+            "result": envelope(Payload::String("after-delivery".into())),
+        }),
+        "1.20",
+    )
+    .await;
+    assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
+
+    let repeated = deliver(&app, &resumed, delivery_body).await;
+    assert_eq!(repeated.0, StatusCode::OK, "{}", repeated.1);
+    for field in [
+        "delivery_history_sequence",
+        "activity_cancellations",
+        "timer_cancellations",
+        "wait_cancellations",
+        "child_cancellations",
+    ] {
+        assert_eq!(repeated.1[field], delivered.1[field], "post-activity repeated mismatch on {field}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}

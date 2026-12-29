@@ -209,6 +209,167 @@ const STEPS_AFTER_SQL: &str = "SELECT payload FROM workflow_history_events WHERE
 /// they stand at their activity's sequence, and heartbeats are unbounded.
 const BOUNDARY_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CancellationScopeOpened','ActivityScheduled','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityCancelled','ActivityTimedOut','ChildWorkflowScheduled','ChildRunStarted','ChildRunCompleted','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','ServiceOperationScheduled','ServiceCallStarted','ServiceCallCompleted','ServiceCallFailed','ServiceCallCancelled','WorkflowContinuedAsNew','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SignalWaitOpened','SignalApplied','MemoUpserted','SearchAttributesUpserted','SideEffectRecorded','VersionMarkerRecorded','TimerScheduled','TimerFired','TimerCancelled','SelectionResolved','SelectionOperationCancelled') ORDER BY sequence LIMIT 10001";
 
+const RECEIPT_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence<$2 AND event_type IN ('ActivityScheduled','ActivityCancelled','TimerScheduled','TimerFired','TimerCancelled','SignalWaitOpened','SignalReceived','SignalApplied','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','SelectionOperationCancelled','ChildWorkflowScheduled','ChildRunStarted','ChildCancellationRequested','ChildCancellationResolved') ORDER BY sequence LIMIT 10001";
+
+#[derive(Default)]
+struct DeliveryReceipts {
+    activities: Vec<Value>,
+    timers: Vec<Value>,
+    waits: Vec<Value>,
+    children: Vec<Value>,
+}
+
+fn attach_delivery_receipts(response: &mut Value, delivery_history_sequence: i64, receipts: DeliveryReceipts) {
+    response["delivery_history_sequence"] = json!(delivery_history_sequence);
+    response["activity_cancellations"] = json!(receipts.activities);
+    response["timer_cancellations"] = json!(receipts.timers);
+    response["wait_cancellations"] = json!(receipts.waits);
+    response["child_cancellations"] = json!(receipts.children);
+}
+
+fn selection_cancelled_step(event: &super::cancellation_scopes::Event, step: i64) -> bool {
+    event.kind == "SelectionOperationCancelled"
+        && event.payload["member_base_sequence"]
+            .as_i64()
+            .zip(event.payload["member_size"].as_i64())
+            .is_some_and(|(base, size)| base >= 1 && step >= base && size > step - base)
+}
+
+fn build_delivery_receipts(
+    events: &[super::cancellation_scopes::Event],
+    request_id: &str,
+    steps: &[i64],
+    delivery_event_id: &str,
+) -> DeliveryReceipts {
+    let mut receipts = DeliveryReceipts::default();
+    for &step in steps {
+        let stands_at = super::cancellation_scopes::stands_at(events, step);
+        if let Some(scheduled) = events
+            .iter()
+            .find(|event| event.kind == "ActivityScheduled" && event.payload["sequence"] == step)
+            && let Some(execution_id) = scheduled.payload["activity_execution_id"].as_str().filter(|id| !id.is_empty())
+        {
+            let abandoned = scheduled.payload["activity"]["cancellation_policy"] == "abandon";
+            let cancelled = (!abandoned).then(|| {
+                events.iter().find(|event| {
+                    event.kind == "ActivityCancelled"
+                        && event.command_id.as_deref() == Some(request_id)
+                        && event.payload["activity_execution_id"] == execution_id
+                })
+            }).flatten();
+            receipts.activities.push(json!({
+                "sequence": step,
+                "activity_execution_id": execution_id,
+                "fenced": cancelled.is_some(),
+                "abandoned": abandoned,
+                "waiting_for_stop": false,
+                "history_event_id": cancelled.map(|event| event.id.as_str()),
+            }));
+        }
+        if let Some(scheduled) = events
+            .iter()
+            .find(|event| event.kind == "TimerScheduled" && event.payload["sequence"] == stands_at)
+            && let Some(timer_id) = scheduled.payload["timer_id"].as_str().filter(|id| !id.is_empty())
+        {
+            let cancelled = events.iter().find(|event| {
+                event.kind == "TimerCancelled"
+                    && event.command_id.as_deref() == Some(request_id)
+                    && event.payload["timer_id"] == timer_id
+            });
+            receipts.timers.push(json!({
+                "sequence": step,
+                "timer_id": timer_id,
+                "fenced": cancelled.is_some(),
+                "history_event_id": cancelled.map(|event| event.id.as_str()),
+            }));
+        }
+        if let Some(opened) = events.iter().find(|event| {
+            matches!(event.kind.as_str(), "SignalWaitOpened" | "ConditionWaitOpened")
+                && event.payload["sequence"] == stands_at
+        }) {
+            let signal = opened.kind == "SignalWaitOpened";
+            let (kind, id_key) = if signal {
+                ("signal", "signal_wait_id")
+            } else {
+                ("condition", "condition_wait_id")
+            };
+            if let Some(wait_id) = opened.payload[id_key].as_str().filter(|id| !id.is_empty()) {
+                let timer_id = events
+                    .iter()
+                    .find(|event| event.kind == "TimerScheduled" && event.payload[id_key] == wait_id)
+                    .and_then(|event| event.payload["timer_id"].as_str());
+                let terminal = events.iter().find(|event| {
+                    let direct_outcome = if signal {
+                        matches!(event.kind.as_str(), "SignalReceived" | "SignalApplied")
+                            && event.payload["signal_wait_id"] == wait_id
+                    } else {
+                        matches!(event.kind.as_str(), "ConditionWaitSatisfied" | "ConditionWaitTimedOut")
+                            && event.payload["condition_wait_id"] == wait_id
+                    };
+                    let timer_outcome = timer_id.is_some_and(|tid| {
+                        event.payload["timer_id"] == tid
+                            && (event.kind == "TimerFired"
+                                || (signal && event.kind == "TimerCancelled" && event.command_id.is_none()))
+                    });
+                    direct_outcome || timer_outcome || selection_cancelled_step(event, step)
+                });
+                let (cancelled, history_event_id) = match terminal {
+                    Some(event) => (false, event.id.as_str()),
+                    None => (true, delivery_event_id),
+                };
+                receipts.waits.push(json!({
+                    "kind": kind,
+                    "sequence": step,
+                    "wait_id": wait_id,
+                    "cancelled": cancelled,
+                    "history_event_id": history_event_id,
+                }));
+            }
+        }
+        if let Some(scheduled) = events
+            .iter()
+            .find(|event| event.kind == "ChildWorkflowScheduled" && event.payload["sequence"] == step)
+            && let Some(child_call_id) = scheduled.payload["child_call_id"].as_str().filter(|id| !id.is_empty())
+        {
+            let child_workflow_run_id = events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "ChildRunStarted" && event.payload["sequence"] == step)
+                .and_then(|event| event.payload["child_workflow_run_id"].as_str())
+                .or_else(|| scheduled.payload["child_workflow_run_id"].as_str())
+                .filter(|id| !id.is_empty());
+            if let Some(child_workflow_run_id) = child_workflow_run_id {
+                let policy = scheduled.payload["cancellation_policy"]
+                    .as_str()
+                    .filter(|policy| matches!(*policy, "try_cancel" | "wait_cancellation_completed" | "abandon"))
+                    .unwrap_or("abandon");
+                let requested = events.iter().find(|event| {
+                    event.kind == "ChildCancellationRequested"
+                        && event.command_id.as_deref() == Some(request_id)
+                        && event.payload["sequence"] == step
+                });
+                let resolved = events.iter().find(|event| {
+                    event.kind == "ChildCancellationResolved"
+                        && event.command_id.as_deref() == Some(request_id)
+                        && event.payload["sequence"] == step
+                });
+                receipts.children.push(json!({
+                    "sequence": step,
+                    "child_call_id": child_call_id,
+                    "child_workflow_run_id": child_workflow_run_id,
+                    "cancelled": requested.is_some(),
+                    "history_event_id": requested.map(|event| event.id.as_str()),
+                    "resolution_history_event_id": resolved.map(|event| event.id.as_str()),
+                    "request_id": requested.and_then(|event| event.payload["child_request_id"].as_str()),
+                    "policy": policy,
+                    "ready": true,
+                }));
+            }
+        }
+    }
+    receipts
+}
+
 /// What a run's cancellation may still end: the workflow has the request before
 /// it, and hasn't answered it yet.
 pub(super) struct Reach {
@@ -716,8 +877,10 @@ where
                 "cancellation_request_history_missing",
             )));
         }
-        if let Some(delivery)=Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationDelivered' ORDER BY sequence LIMIT 1")
+        if let Some(delivery)=Self::query("SELECT id,sequence,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationDelivered' ORDER BY sequence LIMIT 1")
             .bind(&run_id).fetch_optional(&mut *tx).await? {
+            let delivery_event_id = DB::string(&delivery, "id")?;
+            let delivery_history_sequence = DB::number(&delivery, "sequence")?;
             let payload=DB::document_row(&delivery,"payload")?;
             let recorded_awaited: Option<Vec<i64>> = payload
                 .get("awaited")
@@ -732,6 +895,16 @@ where
                 || payload["cancellation"]!=requested["cancellation"] || DB::optional_number(&run,"cancellation_delivery_sequence")?!=Some(sequence) {
                 return Err(refusal(refuse(StatusCode::CONFLICT,"cancellation_delivery_mismatch")));
             }
+            let receipts = Self::delivery_receipts(
+                &mut tx,
+                &run_id,
+                request_id,
+                &steps,
+                delivery_history_sequence,
+                &delivery_event_id,
+            )
+            .await?;
+            attach_delivery_receipts(&mut response, delivery_history_sequence, receipts);
             Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(self.cancellation_lease_expiry(&run)?))
                 .bind(task_id).execute(&mut *tx).await?;
@@ -884,19 +1057,56 @@ where
             .bind(sequence).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
         // PHP records the delivery with the request's id, not its command,
         // so it carries no command snapshot or principal.
-        Self::append_by_command_id(
+        let delivery_history_sequence = Self::allocate_history_sequence(&mut tx, &run_id).await?;
+        let delivery_event_id = Self::record_allocated(
             &mut tx,
             &run_id,
+            delivery_history_sequence,
             "CooperativeCancellationDelivered",
             payload,
             Some(task_id),
-            request_id,
+            Some(request_id),
+            None,
+            false,
         )
         .await?;
+        let receipts = Self::delivery_receipts(
+            &mut tx,
+            &run_id,
+            request_id,
+            &steps,
+            delivery_history_sequence,
+            &delivery_event_id,
+        )
+        .await?;
+        attach_delivery_receipts(&mut response, delivery_history_sequence, receipts);
         Self::release_held_activities(&mut tx, &run).await?;
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(response)
+    }
+
+    async fn delivery_receipts(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        request_id: &str,
+        steps: &[i64],
+        delivery_history_sequence: i64,
+        delivery_event_id: &str,
+    ) -> Result<DeliveryReceipts> {
+        let rows = Self::query(RECEIPT_EVENTS_SQL)
+            .bind(run_id)
+            .bind(delivery_history_sequence)
+            .fetch_all(&mut **tx)
+            .await?;
+        if rows.len() > 10000 {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "cancellation_inventory_exceeds_budget"));
+        }
+        let events: Vec<super::cancellation_scopes::Event> = rows
+            .iter()
+            .map(Self::scope_event)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(build_delivery_receipts(&events, request_id, steps, delivery_event_id))
     }
 
     /// `cancelOpenWaitAtSequence` for an activity under its own

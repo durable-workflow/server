@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "134"
+  version: "135"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -3552,7 +3552,7 @@ components:
         - $ref: "#/components/schemas/WorkerEnvelope"
         - oneOf:
             - type: object
-              required: [delivered, task_id, workflow_run_id, request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, reason]
+              required: [delivered, task_id, workflow_run_id, request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, delivery_history_sequence, activity_cancellations, timer_cancellations, wait_cancellations, child_cancellations, reason]
               properties:
                 delivered: { type: boolean, const: true }
                 task_id: { type: string, minLength: 1 }
@@ -3569,6 +3569,63 @@ components:
                   maxItems: 1000
                   uniqueItems: true
                   items: { type: integer, minimum: 1 }
+                delivery_history_sequence:
+                  type: integer
+                  minimum: 1
+                  description: "History event sequence of the recorded CooperativeCancellationDelivered event (Server #2062). Operations whose outcomes appear before this sequence finished before delivery."
+                activity_cancellations:
+                  type: array
+                  description: "Per-activity cancellation receipts for boundary steps (Server #2062). An activity that finished before delivery or used policy abandon has fenced=false."
+                  items:
+                    type: object
+                    required: [sequence, activity_execution_id, fenced, abandoned, waiting_for_stop, history_event_id]
+                    properties:
+                      sequence: { type: integer, minimum: 1 }
+                      activity_execution_id: { type: string, minLength: 1 }
+                      fenced: { type: boolean }
+                      abandoned: { type: boolean }
+                      waiting_for_stop: { type: boolean }
+                      history_event_id: { type: [string, "null"], minLength: 1 }
+                timer_cancellations:
+                  type: array
+                  description: "Per-timer cancellation receipts for boundary steps (Server #2062). A timer that fired before delivery has fenced=false."
+                  items:
+                    type: object
+                    required: [sequence, timer_id, fenced, history_event_id]
+                    properties:
+                      sequence: { type: integer, minimum: 1 }
+                      timer_id: { type: string, minLength: 1 }
+                      fenced: { type: boolean }
+                      history_event_id: { type: [string, "null"], minLength: 1 }
+                wait_cancellations:
+                  type: array
+                  description: "Per-wait cancellation receipts for boundary steps (Server #2062). A signal or condition wait that resolved before delivery has cancelled=false and names its natural outcome event."
+                  items:
+                    type: object
+                    required: [kind, sequence, wait_id, cancelled, history_event_id]
+                    properties:
+                      kind: { type: string, enum: [signal, condition] }
+                      sequence: { type: integer, minimum: 1 }
+                      wait_id: { type: string, minLength: 1 }
+                      cancelled: { type: boolean }
+                      history_event_id: { type: string, minLength: 1 }
+                child_cancellations:
+                  type: array
+                  description: "Per-child cancellation receipts for boundary steps (Server #2062). A child that finished before delivery or used policy abandon has cancelled=false."
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [sequence, child_call_id, child_workflow_run_id, cancelled, history_event_id, resolution_history_event_id, request_id, policy, ready]
+                    properties:
+                      sequence: { type: integer, minimum: 1 }
+                      child_call_id: { type: string, minLength: 1 }
+                      child_workflow_run_id: { type: string, minLength: 1 }
+                      cancelled: { type: boolean }
+                      history_event_id: { type: [string, "null"], minLength: 1 }
+                      resolution_history_event_id: { type: [string, "null"], minLength: 1 }
+                      request_id: { type: [string, "null"], minLength: 1 }
+                      policy: { type: string, enum: [try_cancel, wait_cancellation_completed, abandon] }
+                      ready: { type: boolean }
                 reason: { type: "null" }
             - type: object
               required: [delivered, task_id, workflow_run_id, request_id, sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, reason, claim_released]

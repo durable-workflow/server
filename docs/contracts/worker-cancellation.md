@@ -181,6 +181,40 @@ step sequence the workflow awaits at that moment
   refused with `409 cancellation_delivery_mismatch`. Without `awaited`,
   `deliver-cancellation` behaves exactly as before.
 
+## Per-operation delivery receipts
+
+When `deliver-cancellation` returns `delivered: true` (both on the first
+delivery and on any repeated idempotent delivery), the response includes the
+recorded delivery's history position and per-operation receipts for every
+scheduled operation at the boundary
+([Server #2062](https://github.com/durable-workflow/server/issues/2062)):
+
+- `delivery_history_sequence`: the history event `sequence` of the recorded
+  `CooperativeCancellationDelivered` event. Any operation whose outcome appears
+  before this sequence finished before delivery.
+- `activity_cancellations`: one entry per scheduled activity at the boundary
+  (`sequence`, `activity_execution_id`, `fenced`, `abandoned`,
+  `waiting_for_stop`, `history_event_id`). An activity that finished before
+  delivery or ran with policy `abandon` has `fenced: false`.
+- `timer_cancellations`: one entry per scheduled timer at the boundary
+  (`sequence`, `timer_id`, `fenced`, `history_event_id`). A timer that fired
+  before delivery has `fenced: false`.
+- `wait_cancellations`: one entry per opened signal or condition wait at the
+  boundary (`kind`, `sequence`, `wait_id`, `cancelled`, `history_event_id`). A
+  wait that resolved before delivery has `cancelled: false` and names its
+  natural outcome event; one ended by delivery has `cancelled: true` and names
+  the `CooperativeCancellationDelivered` event.
+- `child_cancellations`: one entry per scheduled child workflow at the boundary
+  (`sequence`, `child_call_id`, `child_workflow_run_id`, `cancelled`,
+  `history_event_id`, `resolution_history_event_id`, `request_id`, `policy`,
+  `ready`). A child that finished before delivery or ran with policy `abandon`
+  has `cancelled: false`.
+
+Receipts are rebuilt strictly from history events before
+`delivery_history_sequence`, so repeating `deliver-cancellation` always returns
+the exact same receipts even if an abandoned or later operation records events
+afterward.
+
 ## What a cleanup can do
 
 Everything a workflow can do otherwise: parallel groups, races, child
