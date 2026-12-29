@@ -4827,6 +4827,7 @@ where
             .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\0' | '\x0b'));
         let waiting = !promoted_refusal && waiting_acknowledgement(&body["failure"]);
         let selection_handle = failure.get("selection_handle");
+        let cancellation_point = super::cooperative::point_of(&body)?.filter(|_| waiting);
         if selection_handle.is_some() && !waiting {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_child_selection_await"));
         }
@@ -4969,6 +4970,9 @@ where
         payload["waiting_for_history_acknowledged"] = json!(true);
         tx.summary_changed(&run_id);
         payload["waiting_for_history_message"] = json!(message);
+        if let Some(point) = cancellation_point {
+            payload[super::cooperative::POINT_KEY] = point.clone();
+        }
         if !kind.is_empty() {
             payload["waiting_for_history_failure_type"] = json!(kind);
         }
@@ -5476,6 +5480,7 @@ where
         Box::pin(self.guard_parallel_group_policies(&mut tx, &task, commands)).await?;
         // `MessageStreamService::validateCompletion`, before anything changes.
         let streams = super::message_streams::Completion::of(&body);
+        let cancellation_point = super::cooperative::point_of(&body)?.cloned();
         let stream_instance = Self::run_columns(&mut tx, &DB::string(&task, "workflow_run_id")?,
             "SELECT workflow_instance_id FROM workflow_runs WHERE id=$1").await?;
         let stream_instance = DB::string(&stream_instance, "workflow_instance_id")?;
@@ -5821,11 +5826,16 @@ where
             false
         };
         // PHP clears a completed task's lease expiry and keeps its owner.
-        Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL WHERE id=$2")
-            .bind(if failed { "failed" } else { "completed" })
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await?;
+        let ended = if failed { "failed" } else { "completed" };
+        if let Some(point) = cancellation_point {
+            let mut payload = task_payload.clone();
+            payload[super::cooperative::POINT_KEY] = point;
+            Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL,payload=$2 WHERE id=$3")
+                .bind(ended).bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
+        } else {
+            Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL WHERE id=$2")
+                .bind(ended).bind(task_id).execute(&mut *tx).await?;
+        }
         // Commands and failure handling have finished changing the run status.
         // The follow-up operations below only create tasks, under this same
         // transition, so they and the completion response can share the read.

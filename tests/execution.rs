@@ -107,6 +107,8 @@ mod signal_claims;
 mod arrivals;
 #[path = "execution/awaited_cancellation.rs"]
 mod awaited_cancellation;
+#[path = "execution/cancellation_points.rs"]
+mod cancellation_points;
 #[path = "execution/parallel_cancellation.rs"]
 mod parallel_cancellation;
 #[path = "execution/unscheduled_group_cancellation.rs"]

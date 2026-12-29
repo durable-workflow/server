@@ -172,6 +172,8 @@ pub(crate) enum Step {
     Complete(Vec<Value>),
     /// The same, and the messages of `inbox` up to this position are taken.
     CompleteTaking(Vec<Value>, i64),
+    /// The same, and the workflow then waits at this `cancellation_point`.
+    CompleteAt(Vec<Value>, Value),
 }
 
 /// A leased workflow task as the script sees it.
@@ -1650,16 +1652,21 @@ impl World {
                 }
                 Ok(())
             }
-            step @ (Step::Complete(_) | Step::CompleteTaking(..)) => {
-                let (steps, taken) = match step {
-                    Step::CompleteTaking(steps, through) => (steps, Some(through)),
-                    Step::Complete(steps) => (steps, None),
+            step @ (Step::Complete(_) | Step::CompleteTaking(..) | Step::CompleteAt(..)) => {
+                let (steps, taken, point) = match step {
+                    Step::CompleteTaking(steps, through) => (steps, Some(through), None),
+                    Step::CompleteAt(steps, point) => (steps, None, Some(point)),
+                    Step::Complete(steps) => (steps, None, None),
                     Step::Call(..) => unreachable!(),
                 };
                 // The worker answers the updates that this task applied, and
                 // the workflow goes on in the same turn.
                 let mut commands = turn.answers();
                 commands.extend(steps);
+                let mut fence = fence;
+                if let Some(point) = point {
+                    fence["cancellation_point"] = point;
+                }
                 let (route, body) = if commands.is_empty() {
                     let mut body = fence;
                     body["failure"] = json!({"message": "turn ends without a new command", "type": WAITING});

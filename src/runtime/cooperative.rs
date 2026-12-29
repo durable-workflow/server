@@ -273,6 +273,94 @@ fn parse_awaited(
     Ok(Some(awaited))
 }
 
+pub(super) const POINT_KEY: &str = "cancellation_point";
+/// How many runs get their cancellation in the transaction that requests it. A
+/// tree of children can be large; the workers of the others ask.
+const DELIVERIES_AT_ONCE: u32 = 32;
+
+/// The place in a workflow where it gets the run's cancellation.
+struct Point {
+    sequence: i64,
+    call_kind: String,
+    span: i64,
+    operation_sequence: Option<i64>,
+    operation_span: i64,
+    /// The first step that the workflow awaits there, and how many follow.
+    range_start: i64,
+    range_span: i64,
+    awaited: Option<Vec<i64>>,
+}
+
+impl Point {
+    fn parse(body: &Value) -> Result<Self> {
+        let sequence = body["sequence"]
+            .as_i64()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| {
+                refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_cancellation_delivery",
+                )
+            })?;
+        let call_kind = super::text(body, "call_kind")?;
+        // `validateBoundarySyntax`: only a parallel boundary spans more than
+        // one sequence, at most a command batch of them.
+        let span = match body.get("sequence_span").filter(|v| !v.is_null()) {
+            None => 1,
+            Some(value) => value
+                .as_i64()
+                .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span) && sequence.checked_add(*span).is_some())
+                .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery"))?,
+        };
+        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity" | "service_operation" | SCOPE_EXIT) {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cancellation_delivery_boundary_not_available",
+            ));
+        }
+        // A selection handle names the operation range it awaits: an
+        // operation sequence, and a span of at most a command batch.
+        let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery");
+        let operation_sequence = match body.get("operation_sequence").filter(|v| !v.is_null()) {
+            None => None,
+            Some(value) => Some(value.as_i64().filter(|value| *value >= 1).ok_or_else(invalid)?),
+        };
+        let operation_span = match body.get("operation_sequence_span").filter(|v| !v.is_null()) {
+            None => 1,
+            Some(value) => value
+                .as_i64()
+                .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span))
+                .ok_or_else(invalid)?,
+        };
+        if (call_kind != "parallel" && span != 1)
+            || (call_kind == "selection_handle") != operation_sequence.is_some()
+            || (call_kind != "selection_handle" && operation_span != 1)
+        {
+            return Err(invalid());
+        }
+        let (range_start, range_span) = match operation_sequence {
+            Some(start) => (start, operation_span),
+            None => (sequence, span),
+        };
+        let awaited = parse_awaited(body, call_kind, range_start, range_span)?;
+        Ok(Self { sequence, call_kind: call_kind.to_owned(), span, operation_sequence, operation_span, range_start, range_span, awaited })
+    }
+}
+
+/// The `cancellation_point` of a completed workflow task: where its workflow
+/// waits now, in the fields of a delivery. Without one, only the worker can
+/// say it, with a task of its own.
+pub(super) fn point_of(body: &Value) -> Result<Option<&Value>> {
+    let Some(point) = body.get(POINT_KEY).filter(|point| !point.is_null()) else { return Ok(None) };
+    reject_fields(point, &["scope_id", "sequence", "call_kind", "sequence_span", "operation_sequence", "operation_sequence_span", "awaited"])?;
+    let place = Point::parse(point)?;
+    let scope = &point["scope_id"];
+    if !scope.is_null() && (scope.as_str().is_none_or(str::is_empty) || place.awaited.is_some() || place.call_kind == SCOPE_EXIT) {
+        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery"));
+    }
+    Ok(Some(point))
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -293,10 +381,13 @@ where
     /// before the request, the lease is short until it has delivered the
     /// cancellation: a worker that gives the task up says nothing.
     pub(super) fn renewed_workflow_lease(&self, run: &DB::Row, task: &DB::Row) -> Result<DateTime<Utc>> {
+        Self::renewed_lease(run, task, self.workflow_task_lease_seconds)
+    }
+
+    pub(super) fn renewed_lease(run: &DB::Row, task: &DB::Row, ordinary: i64) -> Result<DateTime<Utc>> {
         if DB::optional_instant(run, "cancellation_delivered_at")?.is_some() || Self::carried_cancellation(task)? {
-            return self.cancellation_lease_expiry(run);
+            return Self::lease_expiry(run, ordinary);
         }
-        let ordinary = self.workflow_task_lease_seconds;
         let cancelled = DB::optional_string(run, "cancellation_request_command_id")?.is_some();
         Self::lease_expiry(run, if cancelled { ordinary.min(super::cleanup_lease::SHORTEST_SECONDS) } else { ordinary })
     }
@@ -578,60 +669,7 @@ where
             ],
         )?;
         let request_id = super::text(&body, "request_id")?;
-        let sequence = body["sequence"]
-            .as_i64()
-            .filter(|value| *value >= 1)
-            .ok_or_else(|| {
-                refuse(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_cancellation_delivery",
-                )
-            })?;
-        let call_kind = super::text(&body, "call_kind")?;
-        // `validateBoundarySyntax`: only a parallel boundary spans more than
-        // one sequence, at most a command batch of them.
-        let span = match body.get("sequence_span").filter(|v| !v.is_null()) {
-            None => 1,
-            Some(value) => value
-                .as_i64()
-                .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span) && sequence.checked_add(*span).is_some())
-                .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery"))?,
-        };
-        if !matches!(call_kind, "timer" | "child" | "parallel" | "selection_handle" | "condition" | "signal" | "activity" | "local_activity" | "service_operation" | SCOPE_EXIT) {
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "cancellation_delivery_boundary_not_available",
-            ));
-        }
-        // A selection handle names the operation range it awaits: an
-        // operation sequence, and a span of at most a command batch.
-        let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_cancellation_delivery");
-        let operation_sequence = match body.get("operation_sequence").filter(|v| !v.is_null()) {
-            None => None,
-            Some(value) => Some(value.as_i64().filter(|value| *value >= 1).ok_or_else(invalid)?),
-        };
-        let operation_span = match body.get("operation_sequence_span").filter(|v| !v.is_null()) {
-            None => 1,
-            Some(value) => value
-                .as_i64()
-                .filter(|span| (1..=PARALLEL_SPAN_LIMIT).contains(span))
-                .ok_or_else(invalid)?,
-        };
-        if (call_kind != "parallel" && span != 1)
-            || (call_kind == "selection_handle") != operation_sequence.is_some()
-            || (call_kind != "selection_handle" && operation_span != 1)
-        {
-            return Err(invalid());
-        }
-        let (range_start, range_span) = match operation_sequence {
-            Some(start) => (start, operation_span),
-            None => (sequence, span),
-        };
-        let awaited = parse_awaited(&body, call_kind, range_start, range_span)?;
-        let steps: Vec<i64> = match &awaited {
-            Some(list) => list.clone(),
-            None => (range_start..range_start + range_span).collect(),
-        };
+        let point = Point::parse(&body)?;
         let mut tx = self.begin_with_history(super::cancellation_scopes::TASK_RUN, task_id).await?;
         let task = self.task_row(&mut tx, task_id).await?;
         if DB::string(&task, "task_type")? != "workflow" {
@@ -645,7 +683,7 @@ where
             ));
         }
         // The Server's guard for a delivery at a service call (Server #1746).
-        if call_kind == "service_operation" && !Self::claim_supports_nexus_cancellation(&task)? {
+        if point.call_kind == "service_operation" && !Self::claim_supports_nexus_cancellation(&task)? {
             return Err(RuntimeError::Protocol { status: StatusCode::CONFLICT, response: json!({"delivered": false,
                 "reason": super::service_calls::cancellation::NOT_SUPPORTED, "unavailable": ["active_claim_nexus_cancellation"]}) });
         }
@@ -667,27 +705,49 @@ where
                 "cancellation_request_mismatch",
             )));
         }
-        let Some(deadline) = DB::optional_instant(&run, "cancellation_deadline_at")?.filter(|deadline| *deadline > now()) else {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                "cancellation_deadline_expired",
-            ));
+        let known = super::claims::known_history(&DB::document_row(&task, "payload")?);
+        let lease = Some(self.cancellation_lease_expiry(&run)?);
+        let answer = Box::pin(Self::deliver_at(&mut tx, &run, &task, request_id, &point, known, lease, codec)).await?;
+        tx.commit().await?;
+        self.wake.notify_waiters();
+        Ok(answer)
+    }
+
+    /// Delivers the run's cancellation at `point`, or asks the steps that hold
+    /// it to stop. `known` is the last event that the workflow had seen when it
+    /// came there, and `lease` the new lease of the worker that holds the task.
+    /// Without one, the Server delivers, and `task` waits for its worker.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_at(
+        tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, request_id: &str, point: &Point, known: i64,
+        lease: Option<DateTime<Utc>>, codec: Arc<Semaphore>,
+    ) -> Result<Value> {
+        let (task_id, run_id) = (&DB::string(task, "id")?, DB::string(run, "id")?);
+        let Some(deadline) = DB::optional_instant(run, "cancellation_deadline_at")?.filter(|deadline| *deadline > now()) else {
+            return Err(refuse(StatusCode::CONFLICT, "cancellation_deadline_expired"));
+        };
+        let refusal = |error: RuntimeError| validation_refusal(task_id, &run_id, error);
+        let &Point { sequence, span, operation_sequence, operation_span, range_start, range_span, .. } = point;
+        let (call_kind, awaited) = (point.call_kind.as_str(), &point.awaited);
+        let steps: Vec<i64> = match awaited {
+            Some(list) => list.clone(),
+            None => (range_start..range_start + range_span).collect(),
         };
         let mut response = json!({"delivered":true,"task_id":task_id,"workflow_run_id":run_id,"request_id":request_id,
             "sequence":sequence,"call_kind":call_kind,"sequence_span":span,"operation_sequence":operation_sequence,
             "operation_sequence_span":operation_span,"reason":null});
-        if let Some(ref awaited) = awaited {
+        if let Some(awaited) = awaited {
             response["awaited"] = json!(awaited);
         }
         let requested=Self::query("SELECT sequence,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type='CooperativeCancellationRequested' ORDER BY sequence LIMIT 1")
-            .bind(&run_id).bind(request_id).fetch_optional(&mut *tx).await?
+            .bind(&run_id).bind(request_id).fetch_optional(&mut **tx).await?
             .ok_or_else(|| refusal(refuse(StatusCode::CONFLICT,"cancellation_request_history_missing")))?;
         let request_sequence = DB::number(&requested, "sequence")?;
         let requested = DB::document_row(&requested, "payload")?;
         // `validateRootOperationMembership`: root delivery has no frozen
         // scoped inventory, so a scoped operation in its range or `awaited`
         // list needs scope delivery.
-        if call_kind != SCOPE_EXIT && let Some(reason) = Self::root_operation_membership(&mut tx, &run_id, &steps).await? {
+        if call_kind != SCOPE_EXIT && let Some(reason) = Self::root_operation_membership(tx, &run_id, &steps).await? {
             return Err(RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
                 response: super::cancellation_scopes::enveloped(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,
@@ -704,7 +764,7 @@ where
             )));
         }
         if let Some(delivery)=Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='CooperativeCancellationDelivered' ORDER BY sequence LIMIT 1")
-            .bind(&run_id).fetch_optional(&mut *tx).await? {
+            .bind(&run_id).fetch_optional(&mut **tx).await? {
             let payload=DB::document_row(&delivery,"payload")?;
             let recorded_awaited: Option<Vec<i64>> = payload
                 .get("awaited")
@@ -715,17 +775,14 @@ where
                 || payload["sequence_span"].as_i64().unwrap_or(1)!=span
                 || payload["operation_sequence"].as_i64()!=operation_sequence
                 || payload["operation_sequence_span"].as_i64().unwrap_or(1)!=operation_span
-                || recorded_awaited != awaited
-                || payload["cancellation"]!=requested["cancellation"] || DB::optional_number(&run,"cancellation_delivery_sequence")?!=Some(sequence) {
+                || recorded_awaited != *awaited
+                || payload["cancellation"]!=requested["cancellation"] || DB::optional_number(run,"cancellation_delivery_sequence")?!=Some(sequence) {
                 return Err(refusal(refuse(StatusCode::CONFLICT,"cancellation_delivery_mismatch")));
             }
-            Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(self.cancellation_lease_expiry(&run)?))
-                .bind(task_id).execute(&mut *tx).await?;
-            tx.commit().await?;
+            Self::lease_cleanup(tx, task_id, lease).await?;
             return Ok(response);
         }
-        if DB::optional_number(&run, "cancellation_delivery_sequence")?.is_some() {
+        if DB::optional_number(run, "cancellation_delivery_sequence")?.is_some() {
             return Err(refusal(refuse(
                 StatusCode::CONFLICT,
                 "cancellation_delivery_history_missing",
@@ -734,10 +791,10 @@ where
         // `ServiceOperationCancellation::validateBoundary`: a delivery held
         // for a service call resumes only there, or at the selection handle
         // that held it (Server #1746).
-        if let Some(reason) = Self::service_wait_boundary(&mut tx, &run, request_id, sequence, call_kind, operation_sequence, operation_span).await? {
+        if let Some(reason) = Self::service_wait_boundary(tx, run, request_id, sequence, call_kind, operation_sequence, operation_span).await? {
             return Err(delivery_refusal(task_id, &run_id, reason.to_owned()));
         }
-        let next = Self::authored_sequence(&mut tx, &run_id)
+        let next = Self::authored_sequence(tx, &run_id)
             .await?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
@@ -747,18 +804,17 @@ where
                 "cancellation_delivery_sequence_mismatch",
             )));
         }
-        if call_kind == SCOPE_EXIT && Self::delivered_in_scope(&mut tx, &run_id, request_id).await?.is_none() {
+        if call_kind == SCOPE_EXIT && Self::delivered_in_scope(tx, &run_id, request_id).await?.is_none() {
             return Err(refusal(refuse(StatusCode::CONFLICT, "cancellation_delivery_not_eligible")));
         }
         // The same check as for a scope (`CooperativeCancellationDelivery::
         // validateCallBoundary`), whatever stands at the boundary.
-        let events = Box::pin(Self::scope_events(&mut tx, &run_id)).await?;
+        let events = Box::pin(Self::scope_events(tx, &run_id)).await?;
         let boundary = super::cancellation_scopes::Boundary::new(sequence, call_kind, span, operation_sequence, operation_span);
-        let known = super::claims::known_history(&DB::document_row(&task, "payload")?);
         if let Some(reason) = super::cancellation_scopes::call_boundary(&events, next, request_sequence, known, &boundary) {
             return Err(refusal(refuse(StatusCode::CONFLICT, reason)));
         }
-        if let Some(ref awaited) = awaited
+        if let Some(awaited) = awaited
             && let Some(reason) = super::cancellation_scopes::awaited_boundary(
                 &events,
                 next,
@@ -775,13 +831,13 @@ where
         let mut waiting_for_service: Option<Value> = None;
         let lone_service = steps.len() == 1 && events.iter().any(|event| event.payload["sequence"] == steps[0]
             && matches!(event.kind.as_str(), "ServiceOperationScheduled" | "ServiceCallStarted"));
-        let service_end = if lone_service { Self::service_wait_end(&mut tx, &run_id, request_id).await? } else { None };
+        let service_end = if lone_service { Self::service_wait_end(tx, &run_id, request_id).await? } else { None };
         // The wait for the call is over, so the delivery goes on without it.
         if lone_service && service_end.is_none_or(|end| now() < end) {
             // The target the call started is asked to cancel, and the
             // delivery waits for the call to close (Server #1746). A selection
             // handle that holds the wait is the one that resumes it.
-            match Box::pin(Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], steps[0], codec)).await? {
+            match Box::pin(Self::prepare_service_operation_cancellation(tx, run, request_id, &requested["cancellation"], steps[0], codec)).await? {
                 Ok(wait) => waiting_for_service = wait.map(|mut wait| {
                     if operation_sequence.is_some() {
                         wait["boundary"] = super::service_calls::cancellation::held_boundary(sequence, call_kind, operation_sequence, operation_span);
@@ -797,27 +853,27 @@ where
             // Everything still open at the boundary ends, whatever its kind.
             // A step that isn't scheduled yet has nothing to end.
             for &step in &steps {
-                Box::pin(Self::cancel_step(&mut tx, &run, &task, request_id, &requested["cancellation"], step, &events, request_sequence, &codec, &mut held))
+                Box::pin(Self::cancel_step(tx, run, task, request_id, &requested["cancellation"], step, &events, request_sequence, &codec, &mut held))
                     .await
                     .map_err(refusal)?;
             }
         }
         if held.child.is_some() || waiting_for_service.is_some() || !held.activities.is_empty() {
-            let task_payload = DB::optional_document_row(&task, "payload")?;
+            let task_payload = DB::optional_document_row(task, "payload")?;
             let turn = task_payload.as_ref().and_then(|payload| payload[super::workflow_turns::CLAIM_ORDINAL].as_i64());
             let at = now();
             Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
+                .bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
             let reason = if let Some(wait) = waiting_for_service {
                 // The released task holds the call it waits on.
                 let mut payload = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
                 payload[super::service_calls::cancellation::SERVICE_WAIT] = wait;
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
-                    .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
+                    .bind(DB::document(&payload)).bind(task_id).execute(&mut **tx).await?;
                 "cancellation_waiting_for_service_operation"
             } else if held.activities.is_empty() {
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL WHERE id=$1")
-                    .bind(task_id).execute(&mut *tx).await?;
+                    .bind(task_id).execute(&mut **tx).await?;
                 "cancellation_waiting_for_child"
             } else {
                 // The released workflow task retains the activity stop wait
@@ -827,37 +883,30 @@ where
                     "root_request_id":requested["cancellation"]["root_request_id"],
                     "cleanup_deadline_at":requested["cancellation"]["cleanup_deadline_at"],"execution_ids":held.activities});
                 Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
-                    .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
+                    .bind(DB::document(&payload)).bind(task_id).execute(&mut **tx).await?;
                 "cancellation_waiting_for_activity"
             };
-            Self::release_held_activities(&mut tx, &run).await?;
+            Self::release_held_activities(tx, run).await?;
             if let Some(limit) = held.child.or(held.service) {
-                Self::look_again(&mut tx, &run_id, limit).await?;
+                Self::look_again(tx, &run_id, limit).await?;
             }
             // The prerequisite wakes a different task. Close this writer's
             // turn in the same transaction as releasing its claim.
             if let Some(ordinal) = turn {
-                Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
+                Self::advance_workflow_turn(tx, &run_id, ordinal, task_id).await?;
             }
             tx.summary_changed(&run_id);
-            tx.commit().await?;
-            self.wake.notify_waiters();
             return Ok(json!({"delivered":false,"task_id":task_id,"workflow_run_id":run_id,"request_id":null,
                 "sequence":null,"call_kind":null,"sequence_span":null,"operation_sequence":null,
                 "operation_sequence_span":null,"reason":reason,"claim_released":true}));
         }
         let at = now();
-        let expires = self.cancellation_lease_expiry(&run)?;
-        Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(expires))
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await?;
+        Self::lease_cleanup(tx, task_id, lease).await?;
         let mut payload = json!({"workflow_command_id":request_id,"workflow_run_id":run_id,"sequence":sequence,"call_kind":call_kind,
-            "cancellation":requested["cancellation"],"task":{"id":task_id,"type":"workflow","status":"leased",
-                "available_at":DB::optional_instant(&task,"available_at")?,"leased_at":DB::optional_instant(&task,"leased_at")?,
-                "lease_owner":DB::optional_string(&task,"lease_owner")?,"lease_expires_at":expires,
-                "attempt_count":DB::number(&task,"attempt_count")?}});
+            "cancellation":requested["cancellation"],"task":{"id":task_id,"type":"workflow","status":DB::string(task,"status")?,
+                "available_at":DB::optional_instant(task,"available_at")?,"leased_at":DB::optional_instant(task,"leased_at")?,
+                "lease_owner":DB::optional_string(task,"lease_owner")?,"lease_expires_at":lease,
+                "attempt_count":DB::number(task,"attempt_count")?}});
         // PHP records `sequence_span` only beyond one sequence, and a
         // selection handle's operation range.
         if span != 1 {
@@ -869,15 +918,15 @@ where
         if operation_span != 1 {
             payload["operation_sequence_span"] = json!(operation_span);
         }
-        if let Some(ref awaited) = awaited {
+        if let Some(awaited) = awaited {
             payload["awaited"] = json!(awaited);
         }
         Self::query("UPDATE workflow_runs SET cancellation_delivery_sequence=$1,cancellation_delivered_at=$2,last_progress_at=$3 WHERE id=$4")
-            .bind(sequence).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut *tx).await?;
+            .bind(sequence).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
         // PHP records the delivery with the request's id, not its command,
         // so it carries no command snapshot or principal.
         Self::append_by_command_id(
-            &mut tx,
+            tx,
             &run_id,
             "CooperativeCancellationDelivered",
             payload,
@@ -885,10 +934,74 @@ where
             request_id,
         )
         .await?;
-        Self::release_held_activities(&mut tx, &run).await?;
-        tx.commit().await?;
-        self.wake.notify_waiters();
+        Self::release_held_activities(tx, run).await?;
         Ok(response)
+    }
+
+    async fn lease_cleanup(tx: &mut Transaction<'_, DB>, task_id: &str, lease: Option<DateTime<Utc>>) -> Result<()> {
+        let Some(expires) = lease else { return Ok(()) };
+        Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2").bind(DB::bind_time(expires)).bind(task_id)
+            .execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Delivers a new request, and those that it makes for children, one after
+    /// the other: a call for each generation would need a stack without end.
+    fn deliver_where_they_wait<'a>(
+        tx: &'a mut Transaction<'_, DB>, first: [String; 3],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(others) = &mut tx.cancellations_to_deliver {
+                others.push_back(first);
+                return Ok(());
+            }
+            tx.cancellations_to_deliver = Some([first].into());
+            let mut delivered = Ok(());
+            for _ in 0..DELIVERIES_AT_ONCE {
+                let next = tx.cancellations_to_deliver.as_mut().and_then(std::collections::VecDeque::pop_front);
+                let Some([run_id, request_id, task_id]) = next.filter(|_| delivered.is_ok()) else { break };
+                delivered = match Self::deliver_where_it_waits(tx, &run_id, &request_id, &task_id).await {
+                    // The worker gets the refusal itself, with its own delivery.
+                    // A step that was asked to stop stays asked, as in a
+                    // delivery that waits for it.
+                    Err(RuntimeError::Refused { .. } | RuntimeError::Protocol { .. }) => Ok(()),
+                    other => other,
+                };
+            }
+            tx.cancellations_to_deliver = None;
+            delivered
+        })
+    }
+
+    /// Delivers a new request at once where the workflow said that it waits,
+    /// if it hasn't had a task since. Its worker can be busy for long, often
+    /// with the very activity that the cancellation should stop. `task_id` is
+    /// the new task, with which the worker takes the delivery from history.
+    /// Without a point, or where nothing can be delivered, its worker asks.
+    async fn deliver_where_it_waits(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str, task_id: &str) -> Result<()> {
+        let Some(last) = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND leased_at IS NOT NULL ORDER BY leased_at DESC,id DESC LIMIT 1")
+            .bind(run_id).fetch_optional(&mut **tx).await? else { return Ok(()) };
+        let payload = DB::optional_document_row(&last, "payload")?.unwrap_or(Value::Null);
+        if DB::string(&last, "status")? != "completed" || payload[POINT_KEY].is_null() {
+            return Ok(());
+        }
+        let point = Point::parse(&payload[POINT_KEY])?;
+        // A task of an update is open beside the new one: its worker comes.
+        let open: i64 = Self::scalar("SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')")
+            .bind(run_id).fetch_one(&mut **tx).await?;
+        if open != 1 || !Self::claim_supports_cancellation(&last)?
+            || point.call_kind == "service_operation" && !Self::claim_supports_nexus_cancellation(&last)?
+        {
+            return Ok(());
+        }
+        let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_one(&mut **tx).await?;
+        if let Some(scope) = payload[POINT_KEY]["scope_id"].as_str() {
+            let boundary = super::cancellation_scopes::Boundary::new(point.sequence, &point.call_kind, point.span, point.operation_sequence, point.operation_span);
+            return Box::pin(Self::deliver_to_waiting_scope(tx, run_id, &task, &payload[CLAIM_KEY], scope, boundary)).await;
+        }
+        let known = super::claims::known_history(&payload);
+        Box::pin(Self::deliver_at(tx, &run, &task, request_id, &point, known, None, Arc::new(Semaphore::new(1)))).await.map(|_| ())
     }
 
     /// `cancelOpenWaitAtSequence` for an activity under its own
@@ -1596,6 +1709,7 @@ where
         tx: &mut Transaction<'_, DB>, run_id: &str, queue: &str, request_id: &str, payload: Value,
     ) -> Result<()> {
         Self::append(tx, run_id, "CooperativeCancellationRequested", payload, None, Some(request_id)).await?;
+        let waits = !Self::turn_open(tx, run_id).await?;
         // A scope that waits for its steps to stop waits less long now.
         let run = Self::query("SELECT cancellation_scope_recovery_until,cancellation_request_command_id,cancellation_deadline_at FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut **tx).await?;
@@ -1620,11 +1734,15 @@ where
         Self::query("UPDATE workflow_tasks SET available_at=$1 WHERE workflow_run_id=$2 AND task_type='workflow' AND status='ready' AND last_claim_error IS NOT NULL")
             .bind(DB::bind_time(now())).bind(run_id).execute(&mut **tx).await?;
         // An update's task doesn't deliver the request (Server #2063).
+        // An open scope has its request by now, and a task for it.
         if !Self::turn_open(tx, run_id).await? {
             Self::create_task(tx, run_id, queue, "workflow", json!({"resume_source_kind":"cancellation_request",
                 "resume_source_id":request_id,"workflow_command_id":request_id})).await?;
         }
         Self::hold_waiting_activities(tx, run_id).await?;
+        if waits && let Some(task) = Self::ready_turn(tx, run_id).await? {
+            Self::deliver_where_they_wait(tx, [run_id.to_owned(), request_id.to_owned(), task]).await?;
+        }
         tx.summary_changed(run_id);
         Ok(())
     }
@@ -1661,7 +1779,7 @@ where
         context: Option<Value>,
         trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
-        let mut tx = self.begin_with_history(super::cancellation_scopes::SCOPED_RUN, workflow_id).await?;
+        let mut tx = self.begin_with_history(super::cancellation_scopes::OPEN_RUN, workflow_id).await?;
         let answer = self.request_cancellation_in(&mut tx, workflow_id, selected_run, reason, budget, codec, context, trace_parent).await?;
         tx.commit().await?;
         self.wake.notify_waiters();

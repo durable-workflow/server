@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "135"
+  version: "136"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -3550,6 +3550,30 @@ components:
           uniqueItems: true
           items: { type: integer, minimum: 1 }
           description: "Sorted sequences of all recorded root-scope steps the workflow awaits at this boundary (Server #2215). Must include the range named by sequence/sequence_span or operation_sequence/operation_sequence_span."
+    CancellationPoint:
+      type: [object, "null"]
+      additionalProperties: false
+      required: [sequence, call_kind]
+      description: >-
+        Where the workflow waits after this task: the boundary that the worker would now name in
+        deliver-cancellation, in the same fields. If the run is cancelled before it gets another task, the Server
+        delivers the cancellation there itself, with the request. The next task then has
+        CooperativeCancellationDelivered in its history, or CancellationScopeDelivered for a scope. Leave the
+        field out while the workflow waits in a shield. The Server reads it only after a completion and after
+        WorkflowTaskWaitingForHistory. 422 as for deliver-cancellation if a field is invalid.
+      properties:
+        scope_id: { type: [string, "null"], minLength: 1, maxLength: 255, description: "The scope that gets the cancellation first, if the workflow waits in one. Not with awaited, nor with call_kind cancellation_scope." }
+        sequence: { type: integer, minimum: 1 }
+        call_kind: { type: string, enum: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle, service_operation, cancellation_scope] }
+        sequence_span: { type: [integer, "null"], minimum: 1, default: 1 }
+        operation_sequence: { type: [integer, "null"], minimum: 1 }
+        operation_sequence_span: { type: [integer, "null"], minimum: 1, default: 1 }
+        awaited:
+          type: [array, "null"]
+          minItems: 1
+          maxItems: 1000
+          uniqueItems: true
+          items: { type: integer, minimum: 1 }
     CooperativeCancellationDeliveryResponse:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
@@ -4786,6 +4810,8 @@ components:
           description: An ordinary completion can be empty when it confirms a marked condition wait.
           items:
             $ref: "#/components/schemas/WorkflowCommand"
+        cancellation_point:
+          $ref: "#/components/schemas/CancellationPoint"
         message_stream_cursors:
           type: array
           maxItems: 100
@@ -5380,6 +5406,8 @@ components:
               $ref: "#/components/schemas/LeaseRegistrationToken"
             lease_owner: { type: string, minLength: 1 }
             workflow_task_attempt: { type: integer, minimum: 1 }
+            cancellation_point:
+              $ref: "#/components/schemas/CancellationPoint"
             failure:
               type: object
               required: [message]

@@ -27,6 +27,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2] / "src/runtime"
 STARTS = ["claim_next", "claim_update_validation_in", "claim_query_in", "project_run_summary", "order_waits", "write_local_activities"]
 COMPLETIONS = ["complete_or_checkpoint", "complete_or_checkpoint_in", "checked", "check_completion_fields"]
 CHOSEN = "tx.handing_out = Some"
+# It lets no refusal out: the worker gets it with its own delivery (Server #2300).
+KEEPS_REFUSALS = "deliver_where_they_wait"
 UNPROCESSABLE = "UNPROCESSABLE_ENTITY"
 REFUSE_422 = re.compile(r'refuse\(\s*(?:[a-z_]+::)*StatusCode::UNPROCESSABLE_ENTITY,\s*(?:"([a-z_0-9]+)"|(?:\w+::)*([A-Z][A-Z_]+))')
 LITERAL = r'b?r(?P<hashes>#*)".*?"(?P=hashes)|b?"(?:\\.|[^"\\])*"|b?\'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\'\\])\''
@@ -201,7 +203,7 @@ class Runtime:
             for reason in self.reasons(module, body):
                 found.setdefault(reason, " > ".join(path[-4:]))
             for name, target, text in self.called(module, body):
-                if (name, target, text) not in seen:
+                if name != KEEPS_REFUSALS and (name, target, text) not in seen:
                     seen.add((name, target, text))
                     waiting.append((target, text, [*path, f"{target}::{name}"]))
         return found, len(seen)
