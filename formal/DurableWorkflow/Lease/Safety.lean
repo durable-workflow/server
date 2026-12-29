@@ -699,13 +699,13 @@ theorem strict_worker_never_gets_binary {s : State} {w : WorkerId} {k : TaskId} 
       · simp [hc, hp, hstrict] at h
     · simp [hc] at h
 
-/-- **Provisional delivery requires an open run and an unstarted activity.**
-An abandoned activity polled after cooperative cancellation is delivered
-directly instead of provisionally (`store.rs`). -/
-theorem provisional_delivery_requires_open_unstarted {s : State} {w : WorkerId} {k : TaskId}
+/-- **Provisional delivery requires an unstarted activity.** The run's
+cancellation makes no difference: an abandoned activity polled after it is
+delivered provisionally, too (`store.rs`). -/
+theorem provisional_delivery_requires_unstarted {s : State} {w : WorkerId} {k : TaskId}
     {admission : Bool} {attempt : Nat} {encoding : Encoding}
     (h : (step s (.poll w k admission)).2 = .delivered attempt encoding true) :
-    s.run = .open ∧ ∃ t, s.tasks k = some t ∧ t.kind = .activity ∧ t.started = false := by
+    ∃ t, s.tasks k = some t ∧ t.kind = .activity ∧ t.started = false := by
   cases hw : s.workers w with
   | none => simp [step, hw] at h
   | some worker =>
@@ -719,7 +719,7 @@ theorem provisional_delivery_requires_open_unstarted {s : State} {w : WorkerId} 
       simp only [Outcome.delivered.injEq] at h
       have hp := h.2.2
       simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hp
-      exact ⟨hp.1.2, t, rfl, hp.1.1.2, hp.2⟩
+      exact ⟨t, rfl, hp.1.2, hp.2⟩
 
 /-- **Provisional `admit` and `release` need a run that allows the task.** After
 a cooperative cancel that is only an abandoned activity, which a worker may

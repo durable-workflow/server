@@ -4271,14 +4271,8 @@ where
             if kind == "activity" && let Some(grant) = &tx.trace_grant {
                 task_payload[super::cooperative::CLAIM_KEY][super::observability_context::ACTIVITY_GRANT] = json!(grant);
             }
-            let cancelled_run = cancellation.is_some()
-                || !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting");
-            // In a cancelled run a claim starts the activity at once. Only a
-            // strict worker confirms there too, because its arguments may
-            // turn out not to fit in Avro JSON.
             let delivery = if tx.activity_delivery_admission
                 && session.is_none()
-                && (!cancelled_run || strict.is_some())
                 && let Some(activity) = activity.as_ref()
                 && DB::string(activity, "status")? == "pending"
             {
@@ -4294,8 +4288,10 @@ where
                 payload.remove(super::activity_deliveries::DELIVERY_KEY);
             }
             let count = if delivery.is_some() { attempt - 1 } else { attempt };
+            // Confirming it gives the activity its ordinary lease.
             let expires = if delivery.is_some() {
-                expires.min(super::activity_deliveries::reservation_expiry(leased_at))
+                let cleanup = if cancellation.is_some() { DB::optional_instant(&run, "cancellation_deadline_at")? } else { None };
+                expires.min(super::activity_deliveries::reservation_expiry(now(), cleanup))
             } else {
                 expires
             };

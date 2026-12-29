@@ -224,9 +224,9 @@ info: 'DurableWorkflow.Lease.spent_attempt_never_redelivered' depends on axioms:
 #guard_msgs in
 #print axioms spent_attempt_never_redelivered
 
-/-- info: 'DurableWorkflow.Lease.provisional_delivery_requires_open_unstarted' depends on axioms: [propext] -/
+/-- info: 'DurableWorkflow.Lease.provisional_delivery_requires_unstarted' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms provisional_delivery_requires_open_unstarted
+#print axioms provisional_delivery_requires_unstarted
 
 /-- info: 'DurableWorkflow.Lease.provisional_actions_need_an_allowing_run' depends on axioms: [propext] -/
 #guard_msgs in

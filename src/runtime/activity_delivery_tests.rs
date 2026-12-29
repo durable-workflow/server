@@ -235,22 +235,22 @@ store_methods! {
                 .to_utc()
         };
 
-        // Case 1: reserved activity gets a ~30s reservation lease (not 300s),
-        // expires after 31s without consuming an attempt, transfers to an idle
+        // Case 1: reserved activity gets a reservation of 10 seconds (not 300),
+        // expires after 11 seconds without consuming an attempt, transfers to an idle
         // second worker as attempt 1, and grants the full 300s lease on admit.
         let case = self.delivery_test_case("reservation-lease").await;
         let reserved_expires = parse_expiry(&case.task["lease_expires_at"]);
         let reserved_left = (reserved_expires - now()).num_seconds();
         assert!(
-            (20..=31).contains(&reserved_left),
-            "Server #2238: reservation lease should be ~30s, got {reserved_left}s ({})",
+            (5..=10).contains(&reserved_left),
+            "a reservation lasts 10 seconds, got {reserved_left}s ({})",
             case.task["lease_expires_at"]
         );
 
-        // Shift the stored lease back by 31 seconds to simulate 31s elapsing.
-        let after_31s = reserved_expires - chrono::Duration::seconds(31);
+        // 11 seconds go by.
+        let later = reserved_expires - chrono::Duration::seconds(11);
         Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(after_31s))
+            .bind(DB::bind_time(later))
             .bind(case.task_id())
             .execute(&self.pool)
             .await
@@ -285,8 +285,8 @@ store_methods! {
         assert_eq!(takeover["admission_required"], true);
         let takeover_left = (parse_expiry(&takeover["lease_expires_at"]) - now()).num_seconds();
         assert!(
-            (20..=31).contains(&takeover_left),
-            "takeover reservation lease should be ~30s, got {takeover_left}s"
+            (5..=10).contains(&takeover_left),
+            "the next reservation lasts 10 seconds, got {takeover_left}s"
         );
 
         // Late admit from the original worker is still refused after takeover.

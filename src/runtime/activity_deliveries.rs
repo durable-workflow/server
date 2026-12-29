@@ -14,13 +14,18 @@ use subtle::ConstantTimeEq;
 
 pub(super) const CAPABILITY: &str = "activity_delivery_release_v1";
 pub(super) const DELIVERY_KEY: &str = "_native_activity_delivery";
-/// How long an unadmitted activity reservation lasts before returning to the
-/// queue without consuming an attempt (Server #2238). Confirmation (`admit`)
-/// grants the activity's ordinary lease.
-pub(super) const RESERVATION_LEASE_SECONDS: i64 = 30;
+/// How long a worker may take to confirm an activity.
+const RESERVATION_SECONDS: i64 = 10;
 
-pub(super) fn reservation_expiry(at: DateTime<Utc>) -> DateTime<Utc> {
-    at + chrono::Duration::seconds(RESERVATION_LEASE_SECONDS)
+/// When a reservation ends that a worker takes at `at` and doesn't confirm. A
+/// worker confirms as soon as it has the answer to its poll. If it's gone,
+/// another one gets the activity with no attempt used. In a cancelled run, a
+/// reservation takes at most a third of the time until `cleanup_ends`, so that a
+/// second and a third worker still have time. One that confirms too late starts
+/// nothing, so no step runs twice.
+pub(super) fn reservation_expiry(at: DateTime<Utc>, cleanup_ends: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    let longest = chrono::Duration::seconds(RESERVATION_SECONDS);
+    at + cleanup_ends.map_or(longest, |ends| longest.min((ends - at).max(chrono::Duration::zero()) / 3))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -328,5 +333,17 @@ store_methods! {
             .bind(at.timestamp() + RECEIPT_RETENTION_SECONDS).execute(&mut **tx).await?;
         tx.summary_changed(&DB::string(task, "workflow_run_id")?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_is_short_and_shorter_in_a_short_cleanup() {
+        let at = Utc::now();
+        let lasts = |left: Option<i64>| (reservation_expiry(at, left.map(|left| at + chrono::Duration::seconds(left))) - at).num_seconds();
+        assert_eq!([None, Some(600), Some(30), Some(18), Some(6), Some(-5)].map(lasts), [10, 10, 10, 6, 2, 0]);
     }
 }
