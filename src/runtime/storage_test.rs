@@ -103,11 +103,11 @@ async fn verify_shared_volume(
         .write_node_marker(node_id, &token)
         .await
         .map_err(super::external_transport::snapshot_error)?;
-    let cache_key = format!("dw-native-storage-node:{ns_hash}:{node_id}");
+    let cache_key = format!("dw-native-vol:{ns_hash}:{node_id}");
     runtime
         .storage_markers
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(cache_key, marker_path);
     let active = runtime
         .sync_storage_volume_markers(ns_hash, node_id, &token, STORAGE_MARKER_TTL_SECONDS)
@@ -246,4 +246,21 @@ pub(super) async fn storage_test(runtime: &Runtime, body: Value) -> Result<Value
         json!({"status":"passed","namespace":namespace,"driver":driver,
         "small_payload":small,"large_payload":large,"shared_volume":shared_volume}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_volume_marker_key_fits_mysql_query_cache_column() {
+        let ns_hash = &hex(Sha256::digest(b"default"))[..16];
+        let node_id = id();
+        let key = format!("dw-native-vol:{ns_hash}:{node_id}");
+        assert!(
+            key.len() <= 64,
+            "dw_query_cache.key is varchar(64) on MySQL/MariaDB, got {} bytes: {key}",
+            key.len()
+        );
+    }
 }

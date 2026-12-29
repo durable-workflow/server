@@ -547,7 +547,7 @@ where
         token: &str,
         ttl_seconds: i64,
     ) -> Result<Vec<StorageVolumeMarker>> {
-        let prefix = format!("dw-native-storage-node:{namespace_hash}:");
+        let prefix = format!("dw-native-vol:{namespace_hash}:");
         let own_key = format!("{prefix}{node_id}");
         let now_secs = now().timestamp();
         let expiration = now_secs + ttl_seconds.max(1);

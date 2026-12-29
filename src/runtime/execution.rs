@@ -1024,14 +1024,14 @@ impl Runtime {
         let markers: Vec<(String, std::path::PathBuf)> = self
             .storage_markers
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
             .collect();
         if !markers.is_empty() {
             let keys: Vec<String> = markers.iter().map(|(key, _)| key.clone()).collect();
             let _ = self.clear_storage_volume_markers(&keys).await;
             for (_, path) in markers {
-                let _ = std::fs::remove_file(path);
+                let _ = tokio::fs::remove_file(path).await;
             }
         }
         self.scheduler.close().await;
