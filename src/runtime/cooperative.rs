@@ -550,7 +550,18 @@ where
             ))
     }
 
-    pub(crate) async fn deliver_cancellation(
+    /// Not an `async fn`: builds and boxes the cancellation-delivery future so
+    /// callers do not carry its state on debug test threads' 2 MiB stacks (Server #2075).
+    pub(crate) fn deliver_cancellation<'a>(
+        &'a self,
+        task_id: &'a str,
+        body: Value,
+        codec: Arc<Semaphore>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
+        Box::pin(self.deliver_cancellation_inner(task_id, body, codec))
+    }
+
+    pub(super) async fn deliver_cancellation_inner(
         &self,
         task_id: &str,
         body: Value,
@@ -754,7 +765,7 @@ where
         }
         // The same check as for a scope (`CooperativeCancellationDelivery::
         // validateCallBoundary`), whatever stands at the boundary.
-        let events = Self::boundary_events(&mut tx, &run_id).await?;
+        let events = Box::pin(Self::boundary_events(&mut tx, &run_id)).await?;
         let boundary = super::cancellation_scopes::Boundary::new(sequence, call_kind, span, operation_sequence, operation_span);
         let known = super::claims::known_history(&DB::document_row(&task, "payload")?);
         if let Some(reason) = super::cancellation_scopes::call_boundary(&events, next, request_sequence, known, &boundary) {
@@ -781,7 +792,7 @@ where
             // The target the call started is asked to cancel, and the
             // delivery waits for the call to close (Server #1746). A selection
             // handle that holds the wait is the one that resumes it.
-            match Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], steps[0], codec).await? {
+            match Box::pin(Self::prepare_service_operation_cancellation(&mut tx, &run, request_id, &requested["cancellation"], steps[0], codec)).await? {
                 Ok(wait) => waiting_for_service = wait.map(|mut wait| {
                     if operation_sequence.is_some() {
                         wait["boundary"] = super::service_calls::cancellation::held_boundary(sequence, call_kind, operation_sequence, operation_span);
@@ -794,7 +805,7 @@ where
             // Everything still open at the boundary ends, whatever its kind.
             // A step that isn't scheduled yet has nothing to end.
             for &step in &steps {
-                Self::cancel_step(&mut tx, &run, &task, request_id, &requested["cancellation"], step, &events, request_sequence, &codec, &mut held)
+                Box::pin(Self::cancel_step(&mut tx, &run, &task, request_id, &requested["cancellation"], step, &events, request_sequence, &codec, &mut held))
                     .await
                     .map_err(refusal)?;
             }

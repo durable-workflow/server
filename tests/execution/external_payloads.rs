@@ -29,6 +29,8 @@ mod continuations_v2;
 mod service_calls;
 #[path = "external_payloads/redrive.rs"]
 mod redrive;
+#[path = "external_payloads/lock_free_io.rs"]
+mod lock_free_io;
 use axum::{body::Bytes, http::HeaderMap};
 use durable_workflow_server::runtime::ExternalPayloadConfig;
 use sha2::{Digest, Sha256};

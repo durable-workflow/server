@@ -74,21 +74,53 @@ store_methods! {
         Ok((policy, generation))
     }
 
-    /// Must run in the same transaction that admits the writing registration.
-    pub(super) async fn admit_storage_binding(
-        tx: &mut Transaction<'_, DB>, namespace: &str, local: &LocalStorage,
-        reference: &Reference, uri: &str,
-    ) -> Result<StorageBinding> {
+    /// Resolve the namespace's current local storage policy outside a write
+    /// transaction so filesystem resolution does not hold the cluster-wide
+    /// write lock (Server #2039).
+    pub(super) async fn resolve_admitted_storage_binding(
+        &self,
+        local: &LocalStorage,
+        reference: &Reference,
+        uri: &str,
+    ) -> Result<(Value, i64, StorageBinding)> {
+        let (policy, generation) = {
+            let mut tx = self.begin_read().await?;
+            let result = Self::external_storage_policy(&mut tx, self.namespace.as_ref()).await?;
+            tx.rollback().await?;
+            result
+        };
+        if policy.is_null() || policy["driver"] != "local" || policy["enabled"] == false {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable"));
+        }
+        let selected = retained_local(&policy, self.namespace.as_ref())
+            .await?
+            .ok_or_else(unavailable)?;
+        if selected.uri_for(reference).ok().as_deref() != Some(uri)
+            || local.uri_for(reference).ok().as_deref() != Some(uri)
+        {
+            return Err(unavailable());
+        }
+        let binding = StorageBinding::new(self.namespace.as_ref(), generation, local)
+            .ok_or_else(unavailable)?;
+        Ok((policy, generation, binding))
+    }
+
+    /// Re-verify inside the admitting write transaction that the namespace's
+    /// external storage policy has not changed since pre-resolution.
+    pub(super) async fn confirm_admitted_storage_binding(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        expected_policy: &Value,
+        expected_generation: i64,
+    ) -> Result<()> {
         let (policy, generation) = Self::external_storage_policy(tx, namespace).await?;
         if policy.is_null() || policy["driver"] != "local" || policy["enabled"] == false {
             return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable"));
         }
-        let selected = retained_local(&policy, namespace).await?.ok_or_else(unavailable)?;
-        if selected.uri_for(reference).ok().as_deref() != Some(uri)
-            || local.uri_for(reference).ok().as_deref() != Some(uri) {
+        if generation != expected_generation || policy != *expected_policy {
             return Err(unavailable());
         }
-        StorageBinding::new(namespace, generation, local).ok_or_else(unavailable)
+        Ok(())
     }
 
     async fn persist_storage_binding(

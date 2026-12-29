@@ -2772,7 +2772,7 @@ impl Runtime {
         // for the lookup.
         let authored_calls = body["commands"].as_array()
             .is_some_and(|commands| commands.iter().any(|command| command["type"] == super::service_calls::authored::COMMAND));
-        let completed = self.complete_or_checkpoint_checked(task_id, body, worker, protocol, checkpoint).await;
+        let completed = Box::pin(self.complete_or_checkpoint_checked(task_id, body, worker, protocol, checkpoint)).await;
         if authored_calls
             && let Ok(answer) = &completed
             && answer["recorded"] == true

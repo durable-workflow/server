@@ -63,6 +63,26 @@ ORDER BY t.priority,t._dw_available_order,t.id LIMIT "#, $limit, "\n")
     };
 }
 
+macro_rules! sqlite_activity_task_candidates_sql {
+    ($limit:literal) => {
+        concat!(r#"
+WITH utc_tasks AS (
+    SELECT t.*,
+        replace(replace(replace(t.available_at,'T',' '),'Z',''),'+00:00','') AS _dw_available_utc
+    FROM workflow_tasks t WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type='activity' AND t.status='ready'
+), ordered_tasks AS (
+    SELECT *,
+        rtrim(rtrim(CASE WHEN length(_dw_available_utc)=19 THEN _dw_available_utc||'.0' ELSE _dw_available_utc END,'0'),'.') AS _dw_available_order
+    FROM utc_tasks
+)
+SELECT t.*,r.workflow_type FROM ordered_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id
+WHERE r.status IN ('pending','running','waiting','cancelled')
+    AND (t.available_at IS NULL OR t._dw_available_order<=rtrim(rtrim($3,'0'),'.'))
+    AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$4)
+ORDER BY t.priority,t._dw_available_order,t.id LIMIT "#, $limit, "\n")
+    };
+}
+
 /// How long a pre-checkout ping waits for the database (Server #1355).
 pub(super) const CHECKOUT_PING_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -423,6 +443,8 @@ pub(super) trait Backend: Database {
     const TASK_CANDIDATES_SQL: &str = super::store::TASK_CANDIDATES_SQL;
     const TASK_CANDIDATE_BIND_SETS: usize = 1;
     const FIRST_TASK_CANDIDATES_SQL: &str = super::store::FIRST_TASK_CANDIDATES_SQL;
+    const ACTIVITY_TASK_CANDIDATES_SQL: &str = super::store::ACTIVITY_TASK_CANDIDATES_SQL;
+    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = super::store::FIRST_ACTIVITY_TASK_CANDIDATES_SQL;
     const POLL_WAKE_TASKS_SQL: &str = super::cross_kind_poll::TASKS_SQL;
     const POLL_RECEIPT_CLEANUP_SQL: &str = super::store::POLL_RECEIPT_CLEANUP_SQL;
     const TIMER_TASK_SQL: &str;
@@ -722,6 +744,8 @@ ORDER BY t.available_order,t.id LIMIT 100
     // native precision; SQLite's floating-point date functions are avoided.
     const TASK_CANDIDATES_SQL: &str = sqlite_task_candidates_sql!("100");
     const FIRST_TASK_CANDIDATES_SQL: &str = sqlite_task_candidates_sql!("10");
+    const ACTIVITY_TASK_CANDIDATES_SQL: &str = sqlite_activity_task_candidates_sql!("100");
+    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = sqlite_activity_task_candidates_sql!("10");
     const POLL_RECEIPT_CLEANUP_SQL: &str = r#"
 DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (
     SELECT p.namespace,p.worker_id,p.kind,p.request_id
@@ -835,6 +859,8 @@ impl Backend for Postgres {
     const HISTORY_SEQUENCE_MAX: i64 = i32::MAX as i64;
     const TASK_CANDIDATES_SQL: &str = super::postgres::TASK_CANDIDATES_SQL;
     const FIRST_TASK_CANDIDATES_SQL: &str = super::postgres::FIRST_TASK_CANDIDATES_SQL;
+    const ACTIVITY_TASK_CANDIDATES_SQL: &str = super::postgres::ACTIVITY_TASK_CANDIDATES_SQL;
+    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = super::postgres::FIRST_ACTIVITY_TASK_CANDIDATES_SQL;
     type EncodedInteger = Option<i64>;
     type EncodedFloat = Option<f64>;
     type EncodedFlag = Option<bool>;
@@ -962,6 +988,20 @@ macro_rules! mysql_task_candidates_sql {
     };
 }
 
+macro_rules! mysql_activity_task_candidates_sql {
+    ($limit:literal) => {
+        concat!(
+            "SELECT t.*,r.workflow_type FROM workflow_tasks t FORCE INDEX (dw_workflow_tasks_scoped_dispatch) STRAIGHT_JOIN workflow_runs r FORCE INDEX (PRIMARY) ON r.id=t.workflow_run_id ",
+            "WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type='activity' AND t.status='ready' ",
+            "AND r.status IN ('pending','running','waiting','cancelled') ",
+            "AND (t.available_at IS NULL OR t.available_at<=$3) ",
+            "AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$4) ",
+            "ORDER BY t.priority,t.available_at,t.id LIMIT ",
+            $limit
+        )
+    };
+}
+
 impl Backend for MySql {
     fn lift_statement_reply_bound(connection: &mut Self::Connection) {
         connection.set_reply_timeout(None);
@@ -1002,6 +1042,8 @@ impl Backend for MySql {
     }
     const TASK_CANDIDATES_SQL: &str = mysql_task_candidates_sql!("100");
     const FIRST_TASK_CANDIDATES_SQL: &str = mysql_task_candidates_sql!("10");
+    const ACTIVITY_TASK_CANDIDATES_SQL: &str = mysql_activity_task_candidates_sql!("100");
+    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = mysql_activity_task_candidates_sql!("10");
     const TASK_CANDIDATE_BIND_SETS: usize = 2;
     // The wake query can otherwise start from a run and range-check every
     // task in its queue, even with the explicit live-status predicate. Keep
@@ -1335,7 +1377,93 @@ mod timestamp_tests {
             let statement = MySql::statement(sql);
             assert_eq!(statement.matches('?').count(), 14);
         }
+        for sql in [MySql::ACTIVITY_TASK_CANDIDATES_SQL, MySql::FIRST_ACTIVITY_TASK_CANDIDATES_SQL] {
+            let statement = MySql::statement(sql);
+            assert_eq!(statement.matches('?').count(), 4);
+        }
         assert_eq!(MySql::TASK_CANDIDATE_BIND_SETS, 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_activity_candidates_match_general_query_and_skip_leased_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = super::super::Runtime::open(
+            directory.path().join("activity-candidates.sqlite").to_str().unwrap(),
+            "test-token".into(),
+        )
+        .await
+        .unwrap();
+        let started = runtime
+            .start(
+                json!({"workflow_id":"activity-candidates","workflow_type":"echo","task_queue":"test","input":{"codec":"avro","blob":"wwHioz3/VYAiNwA="}}),
+                None,
+            )
+            .await
+            .unwrap();
+        let run_id = started["run_id"].as_str().unwrap().to_owned();
+        let pool = runtime.sqlite_pool();
+        let clock = DateTime::parse_from_rfc3339("2026-01-02T03:04:05.123456Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let past = Sqlite::bind_time(clock - chrono::Duration::seconds(10));
+        let future = Sqlite::bind_time(clock + chrono::Duration::seconds(10));
+        for (task_id, status, available_at, compat, priority) in [
+            ("act-ready-0", "ready", Some(past.as_str()), None, 0_i64),
+            ("act-ready-build", "ready", Some(past.as_str()), Some("v2"), 1_i64),
+            ("act-future", "ready", Some(future.as_str()), None, 0_i64),
+            ("act-leased", "leased", Some(past.as_str()), None, 0_i64),
+        ] {
+            sqlx::query(
+                "INSERT INTO workflow_tasks(id,workflow_run_id,namespace,queue,task_type,status,priority,available_at,lease_expires_at,compatibility) VALUES ($1,$2,'default','test','activity',$3,$4,$5,$6,$7)",
+            )
+            .bind(task_id)
+            .bind(&run_id)
+            .bind(status)
+            .bind(priority)
+            .bind(available_at)
+            .bind(if status == "leased" { Some(past.as_str()) } else { None })
+            .bind(compat)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        for run_status in ["running", "cancelled", "completed"] {
+            sqlx::query("UPDATE workflow_runs SET status=$1 WHERE id=$2")
+                .bind(run_status)
+                .bind(&run_id)
+                .execute(pool)
+                .await
+                .unwrap();
+            for build in [None, Some("v2"), Some("other")] {
+                let general: Vec<String> = sqlx::query(Sqlite::TASK_CANDIDATES_SQL)
+                    .bind("default")
+                    .bind("test")
+                    .bind("activity")
+                    .bind(Sqlite::bind_time(clock))
+                    .bind(Sqlite::bind_time(clock))
+                    .bind(build)
+                    .bind(Sqlite::bind_time(clock))
+                    .fetch_all(pool)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.get::<String, _>("id"))
+                    .collect();
+                let specialized: Vec<String> = sqlx::query(Sqlite::ACTIVITY_TASK_CANDIDATES_SQL)
+                    .bind("default")
+                    .bind("test")
+                    .bind(Sqlite::bind_time(clock))
+                    .bind(build)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.get::<String, _>("id"))
+                    .collect();
+                assert_eq!(specialized, general, "status={run_status} build={build:?}");
+            }
+        }
+        runtime.close().await;
     }
 
     #[tokio::test]
