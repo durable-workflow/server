@@ -1,6 +1,7 @@
 //! Recoverable registry transitions for the development byte transport.
-//! Provider writes must occur between prepare and promote under the same
-//! object lock as cleanup. Completion admission/lease fencing remains separate.
+//! Provider bytes are written and deleted outside the cluster-wide write lock
+//! (`Store::begin()`) and fenced via `writing`/`deleting` states under the
+//! object lock (Server #2039). Completion admission/lease fencing remains separate.
 use super::transaction::Transaction;
 use super::{
     Result,
@@ -46,6 +47,14 @@ fn hash(value: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+/// `upload_status` / `failure_code` marker while an object is being deleted
+/// outside the cluster-wide write lock (Server #2039).
+pub(super) const DELETING_STATUS: &str = "deleting";
+
+/// Seconds before a `deleting` claim left by a crashed node may be retried by
+/// another cleanup pass.
+pub(super) const DELETING_LEASE_SECONDS: i64 = 300;
 
 /// `storage_uri_sha256`.
 pub(super) fn uri_hash(uri: &str) -> String {
@@ -139,10 +148,102 @@ where
         Ok(())
     }
 
+    /// Whether any namespace currently has a deletion in flight for this
+    /// content-addressed URI (either an expired upload or a committed retention
+    /// deletion). Uploads and diagnostics refuse retryably while true so they
+    /// never race an active unlink of the same file.
+    async fn deletion_in_flight(
+        tx: &mut Transaction<'_, DB>,
+        uri_hash: &str,
+        uri: &str,
+    ) -> Result<bool> {
+        let deleting_uploads = Self::scalar(
+            "SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2 AND upload_status=$3",
+        )
+        .bind(uri_hash)
+        .bind(uri)
+        .bind(DELETING_STATUS)
+        .fetch_one(&mut **tx)
+        .await?;
+        if deleting_uploads > 0 {
+            return Ok(true);
+        }
+        let deleting_retained = Self::scalar(
+            "SELECT COUNT(*) FROM dw_external_payload_deletions WHERE storage_uri_sha256=$1 AND storage_uri=$2 AND failure_code=$3",
+        )
+        .bind(uri_hash)
+        .bind(uri)
+        .bind(DELETING_STATUS)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(deleting_retained > 0)
+    }
+
+    /// Deletes a diagnostic object outside the cluster-wide write lock while
+    /// fencing concurrent uploads of the same content-addressed URI. Returns
+    /// `Ok(None)` when a registered payload owns the object.
+    async fn delete_unregistered_diagnostic(
+        &self,
+        local: &crate::external_payload::LocalStorage,
+        reference: &Reference,
+        uri: &str,
+        uri_hash: &str,
+    ) -> Result<Option<std::result::Result<(), crate::external_payload::SnapshotError>>> {
+        let fence_id = {
+            let mut tx = self.begin().await?;
+            Self::payload_object_lock(&mut tx, uri).await?;
+            let registered = Self::scalar(
+                "SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2",
+            )
+            .bind(uri_hash)
+            .bind(uri)
+            .fetch_one(&mut *tx)
+            .await?
+                > 0;
+            if registered {
+                tx.commit().await?;
+                return Ok(None);
+            }
+            let fence_id = id();
+            let fence_ns = format!("__storage_test__:{fence_id}");
+            let policy = serde_json::json!({
+                "driver": "local",
+                "enabled": true,
+                "config": { "uri": format!("file://{}", local.canonical_root().display()) }
+            });
+            let at = now();
+            Self::query(
+                "INSERT INTO dw_external_payload_deletions(id,namespace,storage_uri,storage_uri_sha256,storage_policy,attempts,failure_code,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8)",
+            )
+            .bind(&fence_id)
+            .bind(&fence_ns)
+            .bind(uri)
+            .bind(uri_hash)
+            .bind(policy.to_string())
+            .bind(DELETING_STATUS)
+            .bind(DB::bind_time(at))
+            .bind(DB::bind_time(at))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            fence_id
+        };
+        let outcome = local.delete(reference).await;
+        let mut tx = self.begin().await?;
+        Self::payload_object_lock(&mut tx, uri).await?;
+        Self::query("DELETE FROM dw_external_payload_deletions WHERE id=$1")
+            .bind(&fence_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(outcome))
+    }
+
     /// The storage diagnostic's write, read and delete of a generated object,
-    /// under the object lock that uploads and cleanup take. Local objects are
-    /// content-addressed, so a registered payload with the same bytes keeps
-    /// its object: the diagnostic deletes only an object nothing references.
+    /// executed outside the cluster-wide write lock (Server #2039). Local
+    /// objects are content-addressed, so a registered payload with the same
+    /// bytes keeps its object: the diagnostic deletes only an object nothing
+    /// references.
     ///
     /// A storage refusal names the step it happened at (Server #589). When the
     /// read fails after a write, the unreferenced object is still deleted once;
@@ -158,14 +259,7 @@ where
     ) -> Result<std::result::Result<(), StorageStepFailure>> {
         use super::external_transport::snapshot_error;
         let uri = local.uri_for(&reference).map_err(snapshot_error)?;
-        let mut tx = self.begin().await?;
-        Self::payload_object_lock(&mut tx, &uri).await?;
-        let registered =
-            Self::scalar("SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri=$1")
-                .bind(&uri)
-                .fetch_one(&mut *tx)
-                .await?
-                > 0;
+        let uri_hash = hash(&uri);
         let snapshot = crate::external_payload::capture(
             std::io::Cursor::new(payload),
             reference.clone(),
@@ -175,6 +269,16 @@ where
         )
         .await
         .map_err(snapshot_error)?;
+        {
+            let mut tx = self.begin_read().await?;
+            if Self::deletion_in_flight(&mut tx, &uri_hash, &uri).await? {
+                return Err(refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "external_payload_unavailable",
+                ));
+            }
+            tx.rollback().await?;
+        }
         let failure = |operation, error, cleanup| Ok(Err(StorageStepFailure { operation, error, cleanup }));
         if let Err(error) = local.put(reference.clone(), snapshot).await {
             return failure("put", error, None);
@@ -184,18 +288,22 @@ where
             .fetch(reference.clone(), &uri, max_bytes, std::env::temp_dir(), workers)
             .await
         {
-            let cleanup = if registered {
-                None
-            } else {
-                Some(if local.delete(&reference).await.is_ok() { "deleted" } else { "failed" })
+            let cleanup = match self
+                .delete_unregistered_diagnostic(local, &reference, &uri, &uri_hash)
+                .await?
+            {
+                None => None,
+                Some(Ok(())) => Some("deleted"),
+                Some(Err(_)) => Some("failed"),
             };
-            tx.commit().await?;
             return failure("get", error, cleanup);
         }
-        if !registered && let Err(error) = local.delete(&reference).await {
+        if let Some(Err(error)) = self
+            .delete_unregistered_diagnostic(local, &reference, &uri, &uri_hash)
+            .await?
+        {
             return failure("delete", error, None);
         }
-        tx.commit().await?;
         Ok(Ok(()))
     }
 
@@ -281,6 +389,8 @@ where
 
     /// The committed registration is the authority for a previously admitted
     /// write, including when the namespace policy changes between phases.
+    /// Bytes are written outside the cluster-wide write lock, then rechecked
+    /// under the object lock before the row becomes `ready` (Server #2039).
     async fn finish_external_local_upload(
         &self,
         reference: Reference,
@@ -288,27 +398,129 @@ where
         snapshot: crate::external_payload::Snapshot,
         gate: UploadGate<'_>,
     ) -> Result<Reference> {
-        let mut tx = self.begin().await?;
-        Self::payload_object_lock(&mut tx, uri).await?;
-        // Recheck registration after acquiring the provider lock. Cleanup may
-        // have removed an abandoned row before this write was admitted.
-        let admitted = Self::query("SELECT storage_binding FROM runtime_external_payloads WHERE id=$1 AND namespace=$2 AND storage_uri=$3")
-            .bind(&reference.reference_id).bind(self.namespace.as_ref()).bind(uri)
-            .fetch_optional(&mut *tx).await?.ok_or_else(super::external_storage_binding::unavailable)?;
-        let binding = DB::optional_string(&admitted, "storage_binding")?.ok_or_else(super::external_storage_binding::unavailable)?;
-        let binding = crate::external_payload::StorageBinding::decode_stored(&binding, self.namespace.as_ref(), &reference, uri)
+        let (binding, local) = {
+            let mut tx = self.begin_read().await?;
+            let admitted = Self::query(
+                "SELECT storage_binding,upload_status FROM runtime_external_payloads WHERE id=$1 AND namespace=$2 AND storage_uri=$3",
+            )
+            .bind(&reference.reference_id)
+            .bind(self.namespace.as_ref())
+            .bind(uri)
+            .fetch_optional(&mut *tx)
+            .await?
             .ok_or_else(super::external_storage_binding::unavailable)?;
-        let local = binding.storage().await.map_err(super::external_storage_binding::storage_failure)?;
-        self.recheck_upload(&mut tx, gate).await?;
+            let status = DB::string(&admitted, "upload_status")?;
+            if status != "writing" && status != "ready" {
+                return Err(refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "external_payload_unavailable",
+                ));
+            }
+            let encoded = DB::optional_string(&admitted, "storage_binding")?
+                .ok_or_else(super::external_storage_binding::unavailable)?;
+            let binding = crate::external_payload::StorageBinding::decode_stored(
+                &encoded,
+                self.namespace.as_ref(),
+                &reference,
+                uri,
+            )
+            .ok_or_else(super::external_storage_binding::unavailable)?;
+            self.recheck_upload(&mut tx, gate).await?;
+            tx.rollback().await?;
+            let local = binding
+                .storage()
+                .await
+                .map_err(super::external_storage_binding::storage_failure)?;
+            (binding, local)
+        };
         local
             .put(reference.clone(), snapshot)
             .await
             .map_err(super::external_transport::snapshot_error)?;
-        self.recheck_upload(&mut tx, gate).await?;
-        self.promote_external_upload(&mut tx, &reference, uri)
-            .await?;
-        tx.commit().await?;
-        Ok(reference)
+        let mut tx = self.begin().await?;
+        Self::payload_object_lock(&mut tx, uri).await?;
+        let existing = Self::query(
+            "SELECT * FROM runtime_external_payloads WHERE id=$1 AND namespace=$2 AND storage_uri=$3",
+        )
+        .bind(&reference.reference_id)
+        .bind(self.namespace.as_ref())
+        .bind(uri)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match existing {
+            Some(row) if matches!(DB::string(&row, "upload_status")?.as_str(), "writing" | "ready") => {
+                self.recheck_upload(&mut tx, gate).await?;
+                Self::match_payload(&row, &reference, Some(uri))?;
+                Self::query("UPDATE runtime_external_payloads SET upload_status='ready',updated_at=$1 WHERE id=$2 AND namespace=$3")
+                    .bind(DB::bind_time(now()))
+                    .bind(&reference.reference_id)
+                    .bind(self.namespace.as_ref())
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(reference)
+            }
+            Some(row) if DB::string(&row, "upload_status")? == DELETING_STATUS => {
+                // Expired-upload cleanup claimed this row while our slow put was
+                // in flight. Flip it back to `writing` (keeping its expired
+                // deadline) so cleanup's Phase 2 leaves it for the next pass to
+                // delete any bytes we just wrote.
+                Self::query("UPDATE runtime_external_payloads SET upload_status='writing',updated_at=$1 WHERE id=$2 AND namespace=$3")
+                    .bind(DB::bind_time(now()))
+                    .bind(&reference.reference_id)
+                    .bind(self.namespace.as_ref())
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Err(refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "external_payload_unavailable",
+                ))
+            }
+            Some(_) => Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "external_payload_unavailable",
+            )),
+            None => {
+                // Cleanup removed our expired row while `local.put()` ran. If
+                // nothing else owns this content-addressed URI, record a pending
+                // deletion so cleanup can find and reclaim the bytes we wrote.
+                let uri_hash = hash(uri);
+                let owners = Self::scalar(
+                    "SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2",
+                )
+                .bind(&uri_hash)
+                .bind(uri)
+                .fetch_one(&mut *tx)
+                .await?;
+                if owners == 0 {
+                    let already_pending = Self::scalar(
+                        "SELECT COUNT(*) FROM dw_external_payload_deletions WHERE namespace=$1 AND storage_uri_sha256=$2",
+                    )
+                    .bind(self.namespace.as_ref())
+                    .bind(&uri_hash)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if already_pending == 0 {
+                        let at = now();
+                        Self::query(
+                            "INSERT INTO dw_external_payload_deletions(id,namespace,storage_uri,storage_uri_sha256,storage_policy,attempts,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,0,$6,$7)",
+                        )
+                        .bind(id())
+                        .bind(self.namespace.as_ref())
+                        .bind(uri)
+                        .bind(&uri_hash)
+                        .bind(binding.deletion_policy().to_string())
+                        .bind(DB::bind_time(at))
+                        .bind(DB::bind_time(at))
+                        .execute(&mut *tx)
+                        .await?;
+                        tx.commit().await?;
+                    }
+                }
+                Err(super::external_storage_binding::unavailable())
+            }
+        }
     }
 
     #[cfg(test)]
@@ -331,14 +543,36 @@ where
         {
             return Err(mismatch());
         }
-        let mut tx = self.begin().await?;
-        let binding = match admission {
-            StorageAdmission::Current(local) => Some(Self::admit_storage_binding(&mut tx, self.namespace.as_ref(), local, expected, uri).await?),
+        let resolved = match admission {
+            StorageAdmission::Current(local) => Some(
+                self.resolve_admitted_storage_binding(local, expected, uri)
+                    .await?,
+            ),
             #[cfg(test)]
             StorageAdmission::LegacyTest => None,
         };
+        let mut tx = self.begin().await?;
+        let binding = match resolved {
+            Some((policy, generation, binding)) => {
+                Self::confirm_admitted_storage_binding(
+                    &mut tx,
+                    self.namespace.as_ref(),
+                    &policy,
+                    generation,
+                )
+                .await?;
+                Some(binding)
+            }
+            None => None,
+        };
         Self::payload_object_lock(&mut tx, uri).await?;
         let uri_hash = hash(uri);
+        if Self::deletion_in_flight(&mut tx, &uri_hash, uri).await? {
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "external_payload_unavailable",
+            ));
+        }
         let existing = Self::query(
             "SELECT * FROM runtime_external_payloads WHERE namespace=$1 AND storage_uri_sha256=$2",
         )
@@ -429,6 +663,7 @@ where
 
     /// Call after a provider write, while retaining its object lock. A failed
     /// transaction rolls back promotion, leaving the precommitted writing row.
+    #[cfg(test)]
     pub(super) async fn promote_external_upload(
         &self,
         tx: &mut Transaction<'_, DB>,
@@ -848,6 +1083,429 @@ mod tests {
                 .unwrap()
                 .reference,
             reference
+        );
+        store.close().await;
+    }
+
+    fn object_path(root: &std::path::Path, reference: &Reference) -> std::path::PathBuf {
+        root.join("avro")
+            .join(&reference.sha256[..2])
+            .join(&reference.sha256)
+    }
+
+    async fn setup_store_with_root(
+        temp: &tempfile::TempDir,
+        namespaces: &[&str],
+    ) -> (Store<Sqlite>, LocalStorage, std::path::PathBuf) {
+        let store = Store::<Sqlite>::new(
+            super::super::sqlite::open(temp.path().join("db.sqlite").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.initialize_namespace_registry().await.unwrap();
+        let root = temp.path().join("objects");
+        let local = LocalStorage::open(root.clone()).await.unwrap();
+        let policy = serde_json::json!({
+            "driver": "local",
+            "enabled": true,
+            "config": { "uri": format!("file://{}", local.canonical_root().display()) }
+        });
+        for namespace in namespaces {
+            if *namespace != "default" {
+                sqlx::query(
+                    "INSERT INTO workflow_namespaces(name,created_at,updated_at) VALUES ($1,'2026-01-01 00:00:00','2026-01-01 00:00:00')",
+                )
+                .bind(*namespace)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            }
+            store.set_external_policy(namespace, policy.clone()).await.unwrap();
+        }
+        (store, local, root)
+    }
+
+    #[tokio::test]
+    async fn slow_payload_put_does_not_block_concurrent_store_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, local, _root) = setup_store_with_root(&temp, &["default"]).await;
+        let bytes = b"payload written on a slow volume";
+        let metadata = expected(bytes);
+        let path = object_path(local.canonical_root(), &metadata);
+        let (entered, release) = crate::external_payload::local::arm_test_io_pause("put", path.clone());
+        let snapshot = capture(
+            Cursor::new(bytes.to_vec()),
+            metadata.clone(),
+            1024,
+            temp.path().into(),
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        let upload_store = store.in_namespace("default");
+        let upload_local = local.clone();
+        let upload = tokio::spawn(async move {
+            upload_store
+                .upload_external_local(
+                    upload_local,
+                    metadata,
+                    snapshot,
+                    now() + chrono::Duration::seconds(60),
+                    Quota::default(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("upload reached local.put");
+        })
+        .await
+        .unwrap();
+        // While local.put() is paused, an unrelated write transaction must not wait.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut tx = store.begin().await.unwrap();
+            sqlx::query("UPDATE workflow_namespaces SET updated_at='2026-01-02 00:00:00' WHERE name='default'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        })
+        .await
+        .expect("unrelated write completed while payload put was paused");
+        assert!(!upload.is_finished(), "upload is still paused in local.put");
+        release.send(()).unwrap();
+        let reference = upload.await.unwrap().unwrap();
+        let status: String = sqlx::query_scalar("SELECT upload_status FROM runtime_external_payloads WHERE id=$1")
+            .bind(&reference.reference_id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "ready");
+        assert!(path.exists());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn slow_payload_delete_does_not_block_writes_and_fences_same_bytes_upload() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, local, _root) = setup_store_with_root(&temp, &["default", "other"]).await;
+        let bytes = b"payload deleted on a slow volume";
+        let metadata = expected(bytes);
+        let path = object_path(local.canonical_root(), &metadata);
+        let snapshot = capture(
+            Cursor::new(bytes.to_vec()),
+            metadata.clone(),
+            1024,
+            temp.path().into(),
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        let reference = store
+            .upload_external_local(
+                local.clone(),
+                metadata.clone(),
+                snapshot,
+                now() - chrono::Duration::seconds(60),
+                Quota::default(),
+            )
+            .await
+            .unwrap();
+        assert!(path.exists());
+
+        // 1. Expired-upload cleanup pauses in local.delete().
+        let (entered, release) =
+            crate::external_payload::local::arm_test_io_pause("delete", path.clone());
+        let cleanup_store = store.in_namespace("default");
+        let cleanup = tokio::spawn(async move { cleanup_store.payload_cleanup_pass(10, 60).await });
+        tokio::task::spawn_blocking(move || {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("cleanup reached local.delete");
+        })
+        .await
+        .unwrap();
+
+        // Unrelated write completes immediately while local.delete() is paused.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut tx = store.begin().await.unwrap();
+            sqlx::query("UPDATE workflow_namespaces SET updated_at='2026-01-02 00:00:00' WHERE name='default'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        })
+        .await
+        .expect("unrelated write completed while cleanup delete was paused");
+
+        // Same-namespace AND cross-namespace uploads of the same bytes are fenced.
+        for ns in ["default", "other"] {
+            let ns_store = store.in_namespace(ns);
+            let snap = capture(
+                Cursor::new(bytes.to_vec()),
+                metadata.clone(),
+                1024,
+                temp.path().into(),
+                Arc::new(Semaphore::new(1)),
+            )
+            .await
+            .unwrap();
+            let err = ns_store
+                .upload_external_local(
+                    local.clone(),
+                    metadata.clone(),
+                    snap,
+                    now() + chrono::Duration::seconds(60),
+                    Quota::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(reason(err), "external_payload_unavailable", "namespace {ns}");
+        }
+
+        release.send(()).unwrap();
+        let report = cleanup.await.unwrap().unwrap();
+        assert_eq!(report["deleted_backing_objects"], 1, "{report}");
+        assert!(!path.exists());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runtime_external_payloads WHERE id=$1")
+                .bind(&reference.reference_id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // 2. Committed retention deletion pauses in local.delete_uri().
+        let snap = capture(
+            Cursor::new(bytes.to_vec()),
+            metadata.clone(),
+            1024,
+            temp.path().into(),
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        let reuploaded = store
+            .upload_external_local(
+                local.clone(),
+                metadata.clone(),
+                snap,
+                now() + chrono::Duration::seconds(60),
+                Quota::default(),
+            )
+            .await
+            .unwrap();
+        let uri = local.uri_for(&reuploaded).unwrap();
+        let deletion_id = {
+            let mut tx = store.begin().await.unwrap();
+            sqlx::query("DELETE FROM runtime_external_payloads WHERE id=$1")
+                .bind(&reuploaded.reference_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let policy = serde_json::json!({
+                "driver": "local",
+                "enabled": true,
+                "config": { "uri": format!("file://{}", local.canonical_root().display()) }
+            });
+            let deletion_id = Store::<Sqlite>::stage_payload_deletion(&mut tx, "default", &uri, &policy)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            deletion_id
+        };
+        let (entered, release) =
+            crate::external_payload::local::arm_test_io_pause("delete_uri", path.clone());
+        let settle_store = store.in_namespace("default");
+        let settle_ids = vec![deletion_id.clone()];
+        let settle = tokio::spawn(async move { settle_store.settle_payload_deletions(&settle_ids).await });
+        tokio::task::spawn_blocking(move || {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("settle reached local.delete_uri");
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut tx = store.begin().await.unwrap();
+            sqlx::query("UPDATE workflow_namespaces SET updated_at='2026-01-03 00:00:00' WHERE name='default'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        })
+        .await
+        .expect("unrelated write completed while retention delete was paused");
+
+        let other_snap = capture(
+            Cursor::new(bytes.to_vec()),
+            metadata.clone(),
+            1024,
+            temp.path().into(),
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        let err = store
+            .in_namespace("other")
+            .upload_external_local(
+                local.clone(),
+                metadata.clone(),
+                other_snap,
+                now() + chrono::Duration::seconds(60),
+                Quota::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(reason(err), "external_payload_unavailable");
+
+        release.send(()).unwrap();
+        settle.await.unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dw_external_payload_deletions")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn slow_upload_racing_expired_cleanup_leaves_no_orphan_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, local, _root) = setup_store_with_root(&temp, &["default"]).await;
+
+        // Ordering A: cleanup removes the expired row completely before slow local.put() finishes.
+        let bytes_a = b"slow upload finishes after cleanup removed its row";
+        let meta_a = expected(bytes_a);
+        let path_a = object_path(local.canonical_root(), &meta_a);
+        let (entered, release) =
+            crate::external_payload::local::arm_test_io_pause("put", path_a.clone());
+        let snap_a = capture(
+            Cursor::new(bytes_a.to_vec()),
+            meta_a.clone(),
+            1024,
+            temp.path().into(),
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        let upload_store = store.in_namespace("default");
+        let upload_local = local.clone();
+        let upload_a = tokio::spawn(async move {
+            upload_store
+                .upload_external_local(
+                    upload_local,
+                    meta_a,
+                    snap_a,
+                    now() - chrono::Duration::seconds(60),
+                    Quota::default(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("upload A paused in local.put");
+        })
+        .await
+        .unwrap();
+        // Cleanup runs and removes the expired writing row while local.put() is still paused.
+        let report = store.payload_cleanup_pass(10, 60).await.unwrap();
+        assert_eq!(report["deleted_references"], 1, "{report}");
+        release.send(()).unwrap();
+        let err = upload_a.await.unwrap().unwrap_err();
+        assert_eq!(reason(err), "external_payload_storage_binding_unavailable");
+        // The file was written after cleanup ran, so Phase 2 must have staged a
+        // pending deletion that the next cleanup pass removes cleanly.
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dw_external_payload_deletions")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            1
+        );
+        let report2 = store.payload_cleanup_pass(10, 60).await.unwrap();
+        assert_eq!(report2["retention_cleanup"]["pending"], 0, "{report2}");
+        assert!(!path_a.exists());
+
+        // Ordering B: cleanup marks row `deleting` and pauses in local.delete(); slow local.put()
+        // finishes and runs Phase 2 BEFORE cleanup Phase 2.
+        let bytes_b = b"slow upload finishes while cleanup is mid-delete";
+        let meta_b = expected(bytes_b);
+        let path_b = object_path(local.canonical_root(), &meta_b);
+        let (put_entered, put_release) =
+            crate::external_payload::local::arm_test_io_pause("put", path_b.clone());
+        let (del_entered, del_release) =
+            crate::external_payload::local::arm_test_io_pause("delete", path_b.clone());
+        let snap_b = capture(
+            Cursor::new(bytes_b.to_vec()),
+            meta_b.clone(),
+            1024,
+            temp.path().into(),
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        let upload_store = store.in_namespace("default");
+        let upload_local = local.clone();
+        let upload_b = tokio::spawn(async move {
+            upload_store
+                .upload_external_local(
+                    upload_local,
+                    meta_b,
+                    snap_b,
+                    now() - chrono::Duration::seconds(60),
+                    Quota::default(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            put_entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("upload B paused in local.put");
+        })
+        .await
+        .unwrap();
+        let cleanup_store = store.in_namespace("default");
+        let cleanup_b = tokio::spawn(async move { cleanup_store.payload_cleanup_pass(10, 60).await });
+        tokio::task::spawn_blocking(move || {
+            del_entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("cleanup B paused in local.delete");
+        })
+        .await
+        .unwrap();
+        // Let upload B finish writing & run Phase 2 while cleanup B is still paused in delete.
+        put_release.send(()).unwrap();
+        let err = upload_b.await.unwrap().unwrap_err();
+        assert_eq!(reason(err), "external_payload_unavailable");
+        // Now let cleanup B finish: its Phase 2 sees the claim was superseded and keeps the row.
+        del_release.send(()).unwrap();
+        let report_b = cleanup_b.await.unwrap().unwrap();
+        assert_eq!(report_b["skipped"], 1, "{report_b}");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runtime_external_payloads")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            1
+        );
+        // Next cleanup pass deletes both the row and any file left on disk.
+        let report_b2 = store.payload_cleanup_pass(10, 60).await.unwrap();
+        assert_eq!(report_b2["deleted_backing_objects"], 1, "{report_b2}");
+        assert!(!path_b.exists());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runtime_external_payloads")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            0
         );
         store.close().await;
     }

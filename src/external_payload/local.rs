@@ -10,6 +10,45 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[cfg(test)]
+type PauseEntry = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(test)]
+fn pause_registry() -> &'static std::sync::Mutex<std::collections::HashMap<(&'static str, PathBuf), PauseEntry>> {
+    static PAUSES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(&'static str, PathBuf), PauseEntry>>,
+    > = std::sync::OnceLock::new();
+    PAUSES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Test-only hook: pauses the next `op` (`"put"`, `"delete"`, or `"delete_uri"`)
+/// on `path`, signaling `entered` and waiting until `release` is sent.
+#[cfg(test)]
+pub(crate) fn arm_test_io_pause(
+    op: &'static str,
+    path: PathBuf,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    pause_registry()
+        .lock()
+        .unwrap()
+        .insert((op, path), (entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+fn wait_test_io_pause(op: &'static str, path: &std::path::Path) {
+    let entry = pause_registry()
+        .lock()
+        .unwrap()
+        .remove(&(op, path.to_path_buf()));
+    if let Some((entered_tx, release_rx)) = entry {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }
+}
+
 #[derive(Clone)]
 pub struct LocalStorage {
     root: Arc<PathBuf>,
@@ -128,6 +167,8 @@ impl LocalStorage {
         }
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            wait_test_io_pause("put", &path);
             let directory = path.parent().ok_or(SnapshotError::Unavailable)?;
             fs::create_dir_all(directory).map_err(io_failure)?;
             let directory = directory.canonicalize().map_err(io_failure)?;
@@ -197,10 +238,14 @@ impl LocalStorage {
     /// that no registered payload shares it.
     pub async fn delete(&self, reference: &Reference) -> Result<(), SnapshotError> {
         let path = self.path(reference)?;
-        tokio::task::spawn_blocking(move || match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_failure(error)),
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            wait_test_io_pause("delete", &path);
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_failure(error)),
+            }
         })
         .await
         .map_err(unavailable)?
@@ -211,10 +256,14 @@ impl LocalStorage {
     /// accepted; an already absent object is deleted.
     pub async fn delete_uri(&self, uri: &str) -> Result<(), SnapshotError> {
         let path = self.path_for_uri(uri)?;
-        tokio::task::spawn_blocking(move || match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_failure(error)),
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            wait_test_io_pause("delete_uri", &path);
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_failure(error)),
+            }
         })
         .await
         .map_err(unavailable)?
