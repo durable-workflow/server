@@ -1755,12 +1755,22 @@ pub(super) async fn assert_schedule_pass_lock_serializes<DB: Backend>(pool_a: Po
         "node B skips immediately while node A holds the lock"
     );
     // Closing conn_a without explicit release simulates a node stopping mid-pass.
+    // The client returns once COM_QUIT/Terminate is flushed, so poll briefly
+    // while the database server finishes tearing down the session and releases
+    // its session-scoped lock.
     let _ = guard;
     conn_a.close().await.unwrap();
-    let guard_b = DB::try_acquire_schedule_pass(&mut conn_b)
-        .await
-        .unwrap()
-        .expect("node B takes over immediately once node A disconnects");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let guard_b = loop {
+        if let Some(guard_b) = DB::try_acquire_schedule_pass(&mut conn_b).await.unwrap() {
+            break guard_b;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node B takes over once node A disconnects"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     DB::release_schedule_pass(&mut conn_b, guard_b)
         .await
         .unwrap();
