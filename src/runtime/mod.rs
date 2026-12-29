@@ -267,6 +267,8 @@ mod continuation_v2_tests;
 mod run_snapshot_tests;
 #[cfg(test)]
 mod history_wait_tests;
+#[cfg(test)]
+mod stack_budget_tests;
 mod run_snapshot;
 mod replay_census;
 mod schema;

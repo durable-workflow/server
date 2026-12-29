@@ -541,7 +541,24 @@ where
         Self::query_bookkeeping_idle(tx, self.namespace.as_ref()).await
     }
 
-    pub(super) async fn coordinated_query_poll(
+    /// Not an `async fn`: builds and boxes the coordinated query-poll future so
+    /// callers stay well within debug test threads' 2 MiB stacks (Server #2075).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn coordinated_query_poll<'a>(
+        &'a self,
+        body: &'a Value,
+        config: &'a QueryTaskConfig,
+        reader: QueryReader<'a>,
+        fence: Option<&'a crate::runtime::worker_poll_fence::WorkerPollFence>,
+        timeout: u64,
+        deadline: tokio::time::Instant,
+        keys: &'a PollKeys,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
+        Box::pin(self.coordinated_query_poll_inner(body, config, reader, fence, timeout, deadline, keys))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn coordinated_query_poll_inner(
         &self,
         body: &Value,
         config: &QueryTaskConfig,
@@ -552,14 +569,14 @@ where
         keys: &PollKeys,
     ) -> Result<Value> {
         if timeout == 0 {
-            if self.peek_empty_poll(body, config, reader.proof, fence, keys, std::future::ready(())).await? {
+            if Box::pin(self.peek_empty_poll(body, config, reader.proof, fence, keys, std::future::ready(()))).await? {
                 return Ok(poll_result(None, "empty"));
             }
             let mut tries = 0;
             loop {
-                match self.immediate_query_poll(body, config, reader, fence, keys).await {
+                match Box::pin(self.immediate_query_poll(body, config, reader, fence, keys)).await {
                     Err(crate::runtime::RuntimeError::TaskFault(fault)) => {
-                        if !self.go_on_without(*fault, &mut tries, tokio::time::Instant::now()).await? {
+                        if !Box::pin(self.go_on_without(*fault, &mut tries, tokio::time::Instant::now())).await? {
                             return Ok(poll_result(None, "empty"));
                         }
                     }
@@ -591,15 +608,16 @@ where
             if current.as_deref() != Some(reader.proof) || fenced {
                 return Ok(poll_result(None, "stale_worker_registration"));
             }
-            if let Some(cached) = self.cached_query_poll(keys, body, reader, config).await? {
+            if let Some(cached) = Box::pin(self.cached_query_poll(keys, body, reader, config)).await? {
                 return Ok(cached);
             }
             if self.try_start_query_poll(keys, config).await? {
-                let outcome = self
-                    .wait_for_query(body, config, reader, fence, timeout, deadline, Some(keys))
-                    .await;
+                let outcome = Box::pin(
+                    self.wait_for_query(body, config, reader, fence, timeout, deadline, Some(keys)),
+                )
+                .await;
                 match &outcome {
-                    Ok(response) => self.remember_query_poll(keys, response, config).await?,
+                    Ok(response) => Box::pin(self.remember_query_poll(keys, response, config)).await?,
                     Err(_) => self.forget_pending_query_poll(keys).await?,
                 }
                 return outcome;

@@ -35,6 +35,59 @@ const SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub(super) const ARGUMENT_BYTES: usize = 64 * 1024;
 pub(super) const RESULT_BYTES: usize = 256 * 1024;
 
+#[cfg(test)]
+pub(super) fn coordinated_query_poll_future_sizes<DB: super::backend::Backend>() -> (usize, usize)
+where
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+    DB::Arguments: sqlx::IntoArguments<DB>,
+    for<'q> &'q str: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    for<'q> Option<&'q str>: sqlx::Encode<'q, DB>,
+    for<'q> Option<DB::EncodedDocument>: sqlx::Encode<'q, DB>,
+    for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    for<'q> i64: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    for<'r> i64: sqlx::Decode<'r, DB>,
+    usize: sqlx::ColumnIndex<DB::Row>,
+{
+    fn size_of_future<A, F: std::future::Future>(_: impl FnOnce(A) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    type Args<DB> = (
+        &'static super::store::Store<DB>,
+        &'static serde_json::Value,
+        &'static super::QueryTaskConfig,
+        &'static poll_requests::PollKeys,
+    );
+    let outer = size_of_future(|(store, body, cfg, keys): Args<DB>| {
+        store.coordinated_query_poll(
+            body,
+            cfg,
+            QueryReader {
+                proof: "",
+                flag_protocol: false,
+            },
+            None,
+            0,
+            tokio::time::Instant::now(),
+            keys,
+        )
+    });
+    let inner = size_of_future(|(store, body, cfg, keys): Args<DB>| {
+        store.coordinated_query_poll_inner(
+            body,
+            cfg,
+            QueryReader {
+                proof: "",
+                flag_protocol: false,
+            },
+            None,
+            0,
+            tokio::time::Instant::now(),
+            keys,
+        )
+    });
+    (outer, inner)
+}
+
 #[path = "query_poll_requests.rs"]
 mod poll_requests;
 #[cfg(test)]
