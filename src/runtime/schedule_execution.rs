@@ -216,6 +216,16 @@ where
         Ok(response)
     }
 
+    async fn begin_schedule_tx<'c>(&self, connection: Option<&'c mut DB::Connection>) -> Result<Transaction<'c, DB>> {
+        match connection {
+            Some(connection) => {
+                let queued = self.queue_transition().await?;
+                self.begin_on(connection, queued).await
+            }
+            None => self.begin().await,
+        }
+    }
+
     /// `ScheduleManager::triggerDetailed` on the schedule row `key`.
     pub(super) async fn trigger_detailed(
         &self,
@@ -225,9 +235,21 @@ where
         occurrence: Option<DateTime<Utc>>,
         outcome: &str,
     ) -> Result<Trigger> {
+        self.trigger_detailed_on(None, key, overlap, context, occurrence, outcome).await
+    }
+
+    async fn trigger_detailed_on(
+        &self,
+        mut connection: Option<&mut DB::Connection>,
+        key: &str,
+        overlap: Option<&str>,
+        context: Option<&Value>,
+        occurrence: Option<DateTime<Utc>>,
+        outcome: &str,
+    ) -> Result<Trigger> {
         let mut closed = false;
         loop {
-            let mut tx = self.begin().await?;
+            let mut tx = self.begin_schedule_tx(connection.as_deref_mut()).await?;
             let row = Self::query("SELECT * FROM workflow_schedules WHERE id=$1")
                 .bind(key)
                 .fetch_one(&mut *tx)
@@ -247,9 +269,15 @@ where
                     drop(tx);
                     let reason = overlap_reason("terminate_other");
                     let blob = super::cooperative::encode_command_now(json!({"reason": reason}))?;
-                    let _ = store
-                        .close_workflow(super::cancellation::TerminalCommand::Terminate, &workflow, None, Some(reason), Some(blob), None)
-                        .await;
+                    if let Ok(mut tx) = store.begin_schedule_tx(connection.as_deref_mut()).await
+                        && let Ok(answer) = store
+                            .close_workflow_in(&mut tx, super::cancellation::TerminalCommand::Terminate, &workflow, None, Some(reason), Some(blob), None)
+                            .await
+                        && tx.commit().await.is_ok()
+                        && answer.0 == StatusCode::OK
+                    {
+                        self.wake.notify_waiters();
+                    }
                     closed = true;
                 }
                 Decision::Start { policy } => {
@@ -265,7 +293,7 @@ where
                             // The start was refused: PHP's
                             // WorkflowExecutionUnavailableException path.
                             drop(tx);
-                            let mut tx = self.begin().await?;
+                            let mut tx = self.begin_schedule_tx(connection.as_deref_mut()).await?;
                             let row = Self::query("SELECT * FROM workflow_schedules WHERE id=$1")
                                 .bind(key)
                                 .fetch_one(&mut *tx)
@@ -539,7 +567,11 @@ where
 
     /// `recordFailure`, committed on its own after a failed evaluation.
     pub(super) async fn record_failure(&self, key: &str, reason: &str) -> Result<()> {
-        let mut tx = self.begin().await?;
+        self.record_failure_on(None, key, reason).await
+    }
+
+    async fn record_failure_on(&self, connection: Option<&mut DB::Connection>, key: &str, reason: &str) -> Result<()> {
+        let mut tx = self.begin_schedule_tx(connection).await?;
         let row = Self::query("SELECT * FROM workflow_schedules WHERE id=$1")
             .bind(key)
             .fetch_one(&mut *tx)
@@ -650,29 +682,76 @@ where
     /// `ScheduleManager::tick`: drain buffered actions whose run finished,
     /// then evaluate due schedules, in every namespace.
     pub(crate) async fn fire_due_schedules(&self) -> Result<()> {
-        // A bounded read probe avoids the global transition lock on idle ticks.
+        self.fire_due_schedules_batch().await.map(|_| ())
+    }
+
+    /// One cluster-serialized schedule pass (Server #2040). Returns `true`
+    /// when a full batch made progress so the maintenance loop can continue
+    /// immediately without waiting 250 ms.
+    pub(crate) async fn fire_due_schedules_batch(&self) -> Result<bool> {
+        // Fast idle probe without taking any lock on quiet ticks.
+        let has_buffered = Self::query("SELECT id FROM workflow_schedules WHERE status='active' AND buffered_actions IS NOT NULL ORDER BY updated_at,id LIMIT 1")
+            .fetch_optional(&self.pool).await?.is_some();
+        let has_due = has_buffered
+            || Self::query("SELECT id FROM workflow_schedules WHERE status='active' AND next_fire_at IS NOT NULL AND next_fire_at<=$1 ORDER BY next_fire_at,id LIMIT 1")
+                .bind(DB::bind_time(now())).fetch_optional(&self.pool).await?.is_some();
+        if !has_due {
+            return Ok(false);
+        }
+        let mut connection = self.pool.acquire().await?;
+        let Some(guard) = DB::try_acquire_schedule_pass(&mut connection).await? else {
+            return Ok(false);
+        };
+        let result = self.run_schedule_pass_on(&mut connection).await;
+        if DB::release_schedule_pass(&mut connection, guard).await.is_err() {
+            let _ = connection.close().await;
+        }
+        result
+    }
+
+    async fn run_schedule_pass_on(&self, connection: &mut DB::Connection) -> Result<bool> {
+        let mut progressed = false;
         let buffered = Self::query("SELECT id FROM workflow_schedules WHERE status='active' AND buffered_actions IS NOT NULL ORDER BY updated_at,id LIMIT 100")
-            .fetch_all(&self.pool).await?;
+            .fetch_all(&mut *connection).await?;
+        let full_buffered = buffered.len() == 100;
         for candidate in buffered {
             let key = DB::string(&candidate, "id")?;
-            if let Err(error) = self.drain_one(&key).await {
-                self.settle_failed_admission(&key, error).await?;
+            match self.drain_one_on(&mut *connection, &key).await {
+                Ok(drained) => progressed |= drained,
+                Err(error) => {
+                    self.settle_failed_admission_on(Some(&mut *connection), &key, error).await?;
+                    progressed = true;
+                }
             }
         }
         let due = Self::query("SELECT id,next_fire_at FROM workflow_schedules WHERE status='active' AND next_fire_at IS NOT NULL AND next_fire_at<=$1 ORDER BY next_fire_at,id LIMIT 100")
-            .bind(DB::bind_time(now())).fetch_all(&self.pool).await?;
+            .bind(DB::bind_time(now())).fetch_all(&mut *connection).await?;
+        let full_due = due.len() == 100;
         for candidate in due {
             let key = DB::string(&candidate, "id")?;
             let occurrence = DB::optional_instant(&candidate, "next_fire_at")?;
             match self
-                .trigger_detailed(&key, None, None, occurrence, "scheduled")
+                .trigger_detailed_on(Some(&mut *connection), &key, None, None, occurrence, "scheduled")
                 .await
             {
-                Ok(_) => self.wake.notify_waiters(),
-                Err(error) => self.settle_failed_admission(&key, error).await?,
+                Ok(trigger) => {
+                    if !matches!(&trigger, Trigger::Skipped(reason) if reason == "stale_occurrence") {
+                        progressed = true;
+                    }
+                    self.wake.notify_waiters();
+                }
+                Err(error) => {
+                    self.settle_failed_admission_on(Some(&mut *connection), &key, error).await?;
+                    progressed = true;
+                }
             }
         }
-        Ok(())
+        Ok(progressed && (full_buffered || full_due))
+    }
+
+    #[cfg(test)]
+    async fn settle_failed_admission(&self, key: &str, error: RuntimeError) -> Result<()> {
+        self.settle_failed_admission_on(None, key, error).await
     }
 
     /// One schedule's failed admission in a maintenance tick, as PHP's
@@ -682,7 +761,7 @@ where
     /// failure is recorded, which moves the schedule to its next occurrence,
     /// and the batch goes on. One schedule that always fails can then stop
     /// neither the other schedules, the repair pass nor readiness.
-    async fn settle_failed_admission(&self, key: &str, error: RuntimeError) -> Result<()> {
+    async fn settle_failed_admission_on(&self, connection: Option<&mut DB::Connection>, key: &str, error: RuntimeError) -> Result<()> {
         if super::storage_faults::transient_reason(&error).is_some() {
             return Err(error);
         }
@@ -692,12 +771,25 @@ where
         let reason = error.safe_reason();
         // If that can't be recorded either, the occurrence is retried and the
         // batch goes on. Only a storage failure ends the tick.
-        self.failed_rows.settle("schedules", &super::background_rows::Due { id: key.to_owned(), run_id: None }, self.record_failure(key, &reason).await).map(|_| ())
+        self.failed_rows
+            .settle(
+                "schedules",
+                &super::background_rows::Due { id: key.to_owned(), run_id: None },
+                self.record_failure_on(connection, key, &reason).await,
+            )
+            .map(|_| ())
     }
 
-    /// One buffered action of the tick's first phase.
+    #[cfg(test)]
     async fn drain_one(&self, key: &str) -> Result<()> {
-        let mut tx = self.begin().await?;
+        let mut connection = self.pool.acquire().await?;
+        self.drain_one_on(&mut connection, key).await.map(|_| ())
+    }
+
+    /// One buffered action of the tick's first phase. Returns `true` when it
+    /// drained or settled an action, `false` when the workflow is still running.
+    async fn drain_one_on(&self, connection: &mut DB::Connection, key: &str) -> Result<bool> {
+        let mut tx = self.begin_schedule_tx(Some(&mut *connection)).await?;
         let row = Self::query("SELECT * FROM workflow_schedules WHERE id=$1")
             .bind(key)
             .fetch_one(&mut *tx)
@@ -707,7 +799,7 @@ where
             .and_then(|items| items.as_array().cloned())
             .unwrap_or_default();
         if buffered.is_empty() || store.running_workflow(&mut tx, &row).await?.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let action = buffered.remove(0);
         let rest = (!buffered.is_empty()).then(|| DB::document(&json!(buffered)));
@@ -720,15 +812,15 @@ where
         {
             store.skip_fired(&mut tx, &row, occurrence, None, Some(buffered.len() as u64)).await?;
             tx.commit().await?;
-            return Ok(());
+            return Ok(true);
         }
         if DB::string(&row, "status")? != "active" {
             drop(tx);
-            let mut tx = self.begin().await?;
+            let mut tx = self.begin_schedule_tx(Some(&mut *connection)).await?;
             let row = Self::query("SELECT * FROM workflow_schedules WHERE id=$1").bind(key).fetch_one(&mut *tx).await?;
             Self::record_skip(&mut tx, &row, "schedule_not_triggerable", None, None).await?;
             tx.commit().await?;
-            return Ok(());
+            return Ok(true);
         }
         let policy = DB::string(&row, "overlap_policy")?;
         match store
@@ -738,16 +830,16 @@ where
             Ok(_) => {
                 tx.commit().await?;
                 self.wake.notify_waiters();
-                Ok(())
+                Ok(true)
             }
             Err(RuntimeError::Refused { reason, .. }) => {
                 // The drained action is kept: PHP rolls the drain back too.
                 drop(tx);
-                let mut tx = self.begin().await?;
+                let mut tx = self.begin_schedule_tx(Some(&mut *connection)).await?;
                 let row = Self::query("SELECT * FROM workflow_schedules WHERE id=$1").bind(key).fetch_one(&mut *tx).await?;
                 Self::record_skip(&mut tx, &row, reason, None, None).await?;
                 tx.commit().await?;
-                Ok(())
+                Ok(true)
             }
             Err(error) => Err(error),
         }
