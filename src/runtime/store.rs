@@ -5607,6 +5607,9 @@ where
         let mut created = Vec::new();
         let codec = transition_codec.clone();
         Self::record_task_inputs(&mut tx, &run_id, task_id, &task_payload).await?;
+        if !streams.cursors.is_empty() {
+            self.apply_consumed_stream_signals(&mut tx, &stream_instance, &run, task_id, &streams).await?;
+        }
         if let Some(handle) = selection_handle.filter(|_| !selection_waiting) {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         }

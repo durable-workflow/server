@@ -316,7 +316,7 @@ store_methods! {
 
     /// `MessageStreamCursor::advanceCursor`: it only moves forward. An
     /// imported run's cursor is already behind every message of its export.
-    async fn advance_message_cursor(tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, position: i64) -> Result<()> {
+    pub(super) async fn advance_message_cursor(tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, position: i64) -> Result<()> {
         let (run_id, previous) = (DB::string(run, "id")?, DB::number(run, "message_cursor_position")?);
         if position <= previous {
             return Ok(());
