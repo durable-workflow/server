@@ -432,6 +432,85 @@ async fn a_finished_local_activity_is_recorded_when_the_step_after_it_is_refused
     database.remove().await;
 }
 
+// The workflow can start a step without awaiting it and then run a local
+// activity. When the request arrives during that activity, the workflow has
+// passed both, so both are recorded, whatever the step is and whatever follows.
+#[tokio::test]
+async fn a_finished_local_activity_is_recorded_with_every_step_before_it() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let target = request(&app, "POST", "/api/workflows",
+        json!({"workflow_id":"target","workflow_type":"echo","task_queue":"unpolled","input":[]})).await;
+    assert_eq!(target.0, StatusCode::CREATED, "{}", target.1);
+    let child = json!({"type":"start_child_workflow","workflow_type":"echo","queue":"unpolled","arguments":envelope(Payload::Array(vec![]))});
+    let timer = json!({"type":"start_timer","delay_seconds":3600});
+    let mut stopped = child.clone();
+    stopped["cancellation_policy"] = json!("try_cancel");
+    let mut parked = clean();
+    parked["queue"] = json!("unpolled");
+    let started = [
+        ("child", json!([child]), "ChildWorkflowScheduled", 1),
+        ("awaited", json!([stopped]), "ChildWorkflowScheduled", 1),
+        ("two", json!([child, child]), "ChildWorkflowScheduled", 2),
+        ("group", json!([in_group(parked.clone(), 0, false), in_group(timer.clone(), 1, false)]), "ActivityScheduled", 2),
+        ("selection", json!([in_group(parked, 0, true), in_group(timer, 1, true)]), "ActivityScheduled", 2),
+        ("signal", json!([{"type":"open_signal_wait","signal_name":"go"}]), "SignalWaitOpened", 1),
+        ("external", json!([{"type":"signal_external_workflow","workflow_id":"target","signal_name":"go",
+            "arguments":envelope(Payload::Array(vec![]))}]), "ExternalSignalRequested", 1),
+    ];
+    for (name, before, event, steps) in started {
+        for (end, after) in [("child", Some(child.clone())), ("activity", Some(clean())), ("nothing", None)] {
+            let workflow = format!("passed-{name}-{end}");
+            let run = start(&app, &workflow).await["run_id"].clone();
+            let task = claim(&app, &run).await;
+            let request_id = cancel(&app, &database, &workflow).await;
+            let mut commands = before.as_array().unwrap().clone();
+            commands.push(json!({"type":"record_local_activity","activity_type":"charge","arguments":envelope(Payload::Array(vec![])),
+                "result":envelope(Payload::Long(1)),"outcome":"completed",
+                "attempts":[{"attempt_id":workflow,"attempt_number":1,"outcome":"completed","duration_ms":5}]}));
+            commands.extend(after);
+            let sent = json!({"commands":commands});
+            let answer = call(&app, &task, "complete", sent.clone()).await;
+            // Only a step after the local activity can be refused.
+            if end == "child" {
+                claim_is_over(&task, &answer);
+            } else {
+                assert_eq!(answer.0, StatusCode::OK, "{workflow}: {}", answer.1);
+            }
+            let recorded = run_history(&app, &json!(workflow), &run).await;
+            let sequences = |history: &Value, kind: &str| payloads(history, kind).iter()
+                .map(|payload| payload["sequence"].as_i64().unwrap()).collect::<Vec<_>>();
+            let events = if matches!(name, "group" | "selection") { vec![1] } else { (1..=steps).collect() };
+            assert_eq!(sequences(&recorded, event)[..events.len()], events, "{workflow}: {recorded}");
+            assert_eq!(sequences(&recorded, "ActivityCompleted"), [steps + 1], "{workflow}: {recorded}");
+            call(&app, &task, "complete", sent).await;
+            assert_eq!(run_history(&app, &json!(workflow), &run).await, recorded, "{workflow}: the repeat records nothing");
+
+            let task = claim(&app, &run).await;
+            assert_eq!((&task["cancellation_request"]["request_id"], &task["cancellation_request"]["delivered_at"]),
+                (&request_id, &Value::Null), "{workflow}: {task}");
+            // The workflow may also wait for the child that it had started.
+            let (sequence, call_kind) = match (name, end) {
+                ("awaited", _) => (1, "child"),
+                (_, "activity") => (steps + 2, "activity"),
+                _ => (steps + 2, "timer"),
+            };
+            let delivered = call(&app, &task, "deliver-cancellation",
+                json!({"request_id":request_id,"sequence":sequence,"call_kind":call_kind})).await;
+            assert_eq!((delivered.0, &delivered.1["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {}", delivered.1);
+            let told = payloads(&run_history(&app, &json!(workflow), &run).await, "ChildCancellationRequested").len();
+            assert_eq!(told, usize::from(name == "awaited"), "{workflow}: only the awaited child hears of it");
+            completes(&app, &task, json!([clean()])).await;
+            finish_clean(&app).await;
+            closes_cancelled(&app, &claim(&app, &run).await).await;
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 // Server #2073: only the claim that didn't carry the request ends. A worker
 // that knows the request can write the step, because a shield may hold the
 // cancellation back. The cancellation is then delivered at that step.

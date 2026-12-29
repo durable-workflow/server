@@ -33,10 +33,13 @@ then goes to the next call. Any other step that ends behind the request gets the
 cancellation itself.
 
 A worker reports a local activity only when its task ends, and may not know of
-the request by then. If the step after the activity can't follow the request,
-the Server answers `409 task_not_leased`, as for any such task. It still records
-the commands up to the last local activity. So the next task has the outcome,
-and the activity doesn't run again. A worker that knows of the request can also
+the request by then. The Server records the commands up to the last local
+activity in any case, whatever they are: the workflow had passed them. If a step
+after the activity can't follow the request, the Server answers
+`409 task_not_leased`, as for any such task, but keeps that part. So the next
+task has the outcome, and the activity doesn't run again. A step that the
+workflow started before the activity and didn't await, such as a child, has
+started then and stays open. A worker that knows of the request can also
 end the task right behind the activity.
 
 ## How a cleanup ends
@@ -215,7 +218,8 @@ An activity that a worker takes after the request, such as a step of the cleanup
 has a shorter lease, so that another worker can still finish the cleanup if this
 one is lost: at most 60 seconds, and if less than three minutes are left for the
 cleanup, a third of that. It's never shorter than 15 seconds unless the cleanup
-time ends before. A claim, an admission, a heartbeat and a renewal all give the
+time ends before. Only an activity with `abandon` keeps its lease beyond the end
+of the cleanup, because it goes on then. A claim, an admission, a heartbeat and a renewal all give the
 same one. A worker renews it while the activity runs, with
 `POST /api/worker/activity-tasks/{task_id}/renew-lease` or a heartbeat, best
 after a third of the lease that the last answer gave. If it doesn't, the Server

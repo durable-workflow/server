@@ -227,7 +227,7 @@ store_methods! {
             let attempt = DB::number(&task, "attempt_count")?.checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
             let leased_at = DB::instant(&task, "leased_at")?;
-            let expires = self.activity_lease(&run, closed, leased_at)?;
+            let expires = self.activity_lease(&run, closed, Some(&activity), leased_at)?;
             let start = Start {
                 attempt_id: request.attempt_id, attempt, worker_id: request.owner,
                 leased_at, expires, started_at: at,

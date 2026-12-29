@@ -129,6 +129,12 @@ fn excluded(command: &Value, kind: Kind) -> bool {
     )
 }
 
+/// How many commands end with the last local activity that has finished. The
+/// workflow has passed all of them.
+pub(super) fn finished_local_activities(commands: &[Value]) -> usize {
+    commands.iter().rposition(|command| command["type"] == super::local_activities::COMMAND).map_or(0, |last| last + 1)
+}
+
 /// The prefix's identity for retries: SHA-256 over its commands' JSON, with
 /// keys sorted so that a retry's key order does not change it.
 fn fingerprint(commands: &[Value]) -> String {
@@ -199,20 +205,16 @@ store_methods! {
     /// left it, or `None` when there is nothing to keep.
     pub(super) async fn record_finished_local_activities(
         &self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, attempt: &Value, commands: &[Value],
-        recorded: &super::store::RecordedCommands<'_>, under_request: bool,
+        recorded: &super::store::RecordedCommands<'_>,
     ) -> Result<Option<DB::Row>> {
         let run_id = DB::string(run, "id")?;
         let task_id = DB::string(task, "id")?;
         let mut sequence = Self::authored_sequence(tx, &run_id).await?;
-        let Some(end) = (1..=commands.len()).rev().find(|end| commands[end - 1]["type"] == super::local_activities::COMMAND
-            && (!under_request || super::store::refused_under_request(&commands[..*end], false, sequence).is_none()))
-        else {
+        let commands = &commands[..finished_local_activities(commands)];
+        if commands.is_empty() {
             return Ok(None);
-        };
-        let commands = &commands[..end];
-        // Another run's signal gets its turn from the completion alone.
-        if commands.iter().any(|command| command["type"] == super::external_signals::COMMAND)
-            || Self::condition_ended_since_claim(tx, &run_id, task, commands).await?.is_some()
+        }
+        if Self::condition_ended_since_claim(tx, &run_id, task, commands).await?.is_some()
             || Self::cancellation_scope_completion_refusal(tx, &run_id, &commands.iter().collect::<Vec<_>>(), Some(sequence)).await?.0.is_some()
         {
             return Ok(None);
@@ -223,7 +225,7 @@ store_methods! {
         let apply = super::store::Apply {
             codec: recorded.codec, run, task, task_id: &task_id, run_id: &run_id, attempt, limits: recorded.limits,
             external: recorded.external, local: recorded.local, exceptions: recorded.exceptions,
-            start_turn: &std::sync::Mutex::new(None), resolved_waits: &super::condition_waits::resolved_waits(commands), worker: None,
+            start_turn: &std::sync::Mutex::new(None), resolved_waits: &super::condition_waits::resolved_waits(commands), worker: recorded.worker,
         };
         let mut created = Vec::new();
         for (index, command) in commands.iter().enumerate() {
@@ -248,11 +250,10 @@ store_methods! {
             return Err(super::refuse(StatusCode::CONFLICT, "run_deadline_expired"));
         }
         // These steps wake the run through the completion alone.
-        let apart = |command: &Value| command["type"] == super::service_calls::authored::COMMAND
+        let apart = |command: &Value| matches!(command["type"].as_str(), Some(super::service_calls::authored::COMMAND | super::external_signals::COMMAND))
             || command["type"] == "start_child_workflow" && command["await"] == super::children::AWAIT_STARTED;
-        let told = DB::optional_string(&run, "cancellation_request_command_id")?.is_none() || Self::carried_cancellation(task)?;
-        let kept = if commands.iter().any(apart) { None } else {
-            self.record_finished_local_activities(&mut tx, &run, task, &body["workflow_task_attempt"], commands, recorded, !told).await?
+        let kept = if commands[..finished_local_activities(commands)].iter().any(apart) { None } else {
+            self.record_finished_local_activities(&mut tx, &run, task, &body["workflow_task_attempt"], commands, recorded).await?
         };
         Self::mark_refused(&mut tx, kept.as_ref().unwrap_or(task), &body["workflow_task_attempt"], &checkpoint.id).await?;
         tx.commit().await?;

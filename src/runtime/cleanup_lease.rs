@@ -24,8 +24,15 @@ pub(super) const SHORTEST_SECONDS: i64 = 15;
 /// also finish a short cleanup. It never lasts longer than the cleanup, nor than
 /// a shorter ordinary lease.
 pub(super) fn expiry(at: DateTime<Utc>, deadline: DateTime<Utc>, ordinary: i64) -> DateTime<Utc> {
+    deadline.min(beyond(at, deadline, ordinary))
+}
+
+/// The same for an activity with the policy `abandon`, which goes on after the
+/// cleanup. A lease that ended with the cleanup would take it from a worker that
+/// is alive, and the activity would run twice.
+pub(super) fn beyond(at: DateTime<Utc>, deadline: DateTime<Utc>, ordinary: i64) -> DateTime<Utc> {
     let share = ((deadline - at).num_seconds() / 3).clamp(SHORTEST_SECONDS, SECONDS);
-    deadline.min(at + Duration::seconds(ordinary.min(share)))
+    at + Duration::seconds(ordinary.min(share))
 }
 
 /// Until when a cancellation waits for a step that it stopped at `begun`, if
@@ -46,6 +53,8 @@ mod tests {
         let at = Utc::now();
         let lease = |left: i64, ordinary: i64| (expiry(at, at + Duration::seconds(left), ordinary) - at).num_seconds();
         assert_eq!([lease(600, 300), lease(180, 300), lease(60, 300), lease(30, 300), lease(12, 300), lease(8, 300)], [60, 60, 20, 15, 12, 8]);
+        let abandoned = |left: i64, ordinary: i64| (beyond(at, at + Duration::seconds(left), ordinary) - at).num_seconds();
+        assert_eq!([abandoned(600, 300), abandoned(60, 300), abandoned(8, 300), abandoned(8, 10)], [60, 20, 15, 10], "the cleanup's end doesn't count");
         let wait = |left: i64| (wait_limit(at, at + Duration::seconds(left)) - at).num_seconds();
         assert_eq!([wait(600), wait(60), wait(30), wait(10), wait(-5)], [200, 20, 15, 5, 0]);
         assert_eq!([lease(600, 30), lease(600, 10), lease(-5, 300)], [30, 10, -5], "a shorter setting or the cleanup's end counts");
