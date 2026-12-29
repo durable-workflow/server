@@ -317,3 +317,106 @@ async fn zero_timeout_polls_keep_the_existing_empty_reply() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #2087: a task that becomes ready in the gap between two polls of a
+/// serial worker wakes the next poll immediately instead of waiting for its
+/// full timeout, while a task that remains unclaimed does not spin later polls.
+#[tokio::test]
+async fn a_task_ready_between_two_polls_wakes_immediately_without_spinning() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_mixed(&app, "default", true).await;
+
+    // 1. Establish the worker's baseline via an empty activity poll.
+    let first = call(
+        &app,
+        "default",
+        "/api/worker/activity-tasks/poll",
+        json!({"worker_id":"mixed","task_queue":"test","timeout_seconds":1}),
+    )
+    .await;
+    assert_eq!((first.0, &first.1["poll_status"]), (StatusCode::OK, &json!("empty")), "{}", first.1);
+
+    // 2. A workflow task becomes ready while no poll is open (the gap).
+    let started = admitted(&app, "default", "test", "gap-workflow").await;
+
+    // 3. The next activity poll wakes immediately instead of waiting 5 seconds.
+    let begin = tokio::time::Instant::now();
+    let woke = call(
+        &app,
+        "default",
+        "/api/worker/activity-tasks/poll",
+        json!({"worker_id":"mixed","task_queue":"test","timeout_seconds":5}),
+    )
+    .await;
+    hint(woke);
+    assert!(
+        begin.elapsed() < Duration::from_secs(2),
+        "poll should wake immediately when work became ready in the gap, took {:?}",
+        begin.elapsed()
+    );
+
+    // 4. If the worker polls activity again without claiming the workflow task,
+    // it does not spin: the task is already in its remembered readiness set.
+    let begin = tokio::time::Instant::now();
+    let still_unclaimed = call(
+        &app,
+        "default",
+        "/api/worker/activity-tasks/poll",
+        json!({"worker_id":"mixed","task_queue":"test","timeout_seconds":1}),
+    )
+    .await;
+    assert_eq!(
+        (still_unclaimed.0, &still_unclaimed.1["poll_status"]),
+        (StatusCode::OK, &json!("empty")),
+        "{}",
+        still_unclaimed.1
+    );
+    assert!(
+        begin.elapsed() >= Duration::from_millis(800),
+        "still-unclaimed task must not spin the poll, returned in {:?}",
+        begin.elapsed()
+    );
+
+    // 5. Claim the workflow task, establish a workflow-poll baseline, schedule an
+    // activity in the gap, and verify the next workflow poll wakes immediately.
+    let wf_task = poll(&app, "mixed", "workflow").await;
+    assert_eq!(wf_task["run_id"], started["run_id"]);
+    let wf_empty = call(
+        &app,
+        "default",
+        "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"mixed","task_queue":"test","timeout_seconds":1}),
+    )
+    .await;
+    assert_eq!((wf_empty.0, &wf_empty.1["poll_status"]), (StatusCode::OK, &json!("empty")), "{}", wf_empty.1);
+    assert_eq!(
+        finish_task(
+            &app,
+            &wf_task,
+            json!([{"type":"schedule_activity","activity_type":"echo_activity",
+                "arguments":envelope(Payload::Array(vec![]))}])
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let begin = tokio::time::Instant::now();
+    let woke_wf = call(
+        &app,
+        "default",
+        "/api/worker/workflow-tasks/poll",
+        json!({"worker_id":"mixed","task_queue":"test","timeout_seconds":5}),
+    )
+    .await;
+    hint(woke_wf);
+    assert!(
+        begin.elapsed() < Duration::from_secs(2),
+        "workflow poll should wake immediately for an activity scheduled in the gap, took {:?}",
+        begin.elapsed()
+    );
+
+    runtime.close().await;
+    database.remove().await;
+}

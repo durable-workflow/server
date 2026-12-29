@@ -1,12 +1,8 @@
 //! Optional, scoped hints. Readiness observation never claims another task kind.
+use super::cross_kind_wakes::PollWakeSnapshot;
 use super::{Result, backend::Backend, store::Store, text};
 use serde_json::Value;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-
-pub(super) struct PollWakeSnapshot {
-    registration: String,
-    ready: Vec<String>,
-}
 
 macro_rules! poll_wake_tasks_sql {
     ($tables:literal) => {
@@ -29,6 +25,20 @@ where
     usize: ColumnIndex<DB::Row>,
 {
     pub(super) async fn poll_wake_snapshot(
+        &self,
+        connection: &mut DB::Connection,
+        body: &Value,
+        kind: &str,
+    ) -> Result<Option<PollWakeSnapshot>> {
+        let Some(current) = self.read_poll_wake_snapshot(connection, body, kind).await? else {
+            return Ok(None);
+        };
+        let worker_id = text(body, "worker_id")?;
+        let queue = text(body, "task_queue")?;
+        Ok(Some(self.cross_kind_wakes.baseline(&self.namespace, worker_id, queue, kind, current)))
+    }
+
+    async fn read_poll_wake_snapshot(
         &self,
         connection: &mut DB::Connection,
         body: &Value,
@@ -109,7 +119,7 @@ where
         let Some(before) = previous else {
             return Ok(false);
         };
-        let Some(current) = self.poll_wake_snapshot(connection, body, kind).await? else {
+        let Some(current) = self.read_poll_wake_snapshot(connection, body, kind).await? else {
             *previous = None;
             return Ok(false);
         };
@@ -120,6 +130,9 @@ where
             return Ok(false);
         }
         let changed = current.ready.iter().any(|id| !before.ready.contains(id));
+        if let (Ok(worker_id), Ok(queue)) = (text(body, "worker_id"), text(body, "task_queue")) {
+            self.cross_kind_wakes.remember(&self.namespace, worker_id, queue, kind, current.clone());
+        }
         *previous = Some(current);
         Ok(changed)
     }
