@@ -545,10 +545,16 @@ async fn protected_child_and_continue_as_new_keep_external_payloads_for_replay()
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = prune(&retry["run_id"]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
-    assert!(!super::retention::object(&root, &input).exists());
+    // Server #2042: the parent's ChildWorkflowScheduled event still holds the
+    // external child arguments reference until the parent itself is pruned.
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 0, "{body}");
+    assert!(super::retention::object(&root, &input).exists());
     let resumed = take(&app, worker, queue).await;
     assert_eq!(resumed["run_id"], parent["run_id"]);
+    let scheduled = resumed["history_events"].as_array().unwrap().iter()
+        .find(|event| event["event_type"] == "ChildWorkflowScheduled").unwrap();
+    assert_eq!(scheduled["payload"]["arguments"], external(&input));
+    assert_eq!(scheduled["payload"]["payload_codec"], "avro");
     let completed = resumed["history_events"].as_array().unwrap().iter()
         .find(|event| event["event_type"] == "ChildRunCompleted").unwrap();
     assert_eq!(completed["payload"]["result"], external(&result));
@@ -570,7 +576,8 @@ async fn protected_child_and_continue_as_new_keep_external_payloads_for_replay()
     assert_eq!(successor["arguments"], external(&replacement));
     let (status, body) = prune(&parent["run_id"]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
+    assert_eq!(body["results"][0]["external_payloads_deleted"], 2, "{body}");
+    assert!(!super::retention::object(&root, &input).exists());
     assert!(!super::retention::object(&root, &result).exists());
 
     let (status, body) = finish(&app, &successor, json!({"type":"continue_as_new"})).await;

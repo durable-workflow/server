@@ -72,13 +72,20 @@ store_methods! {
         owner: HistoryPayloadOwner<'_>,
     ) -> Result<Option<Vec<Reference>>> {
         let (scope, value) = owner.query_scope();
-        let mut references = Vec::new();
+        let mut references: Vec<Reference> = Vec::new();
         for row in Self::query(DB::HISTORY_EXTERNAL_PAYLOAD_QUERIES[0][scope]).bind(value).fetch_all(&mut **tx).await? {
             let payload = DB::document_row(&row, "payload")?;
-            let Ok(reference) = Reference::validate(&payload["result"]["external_payload"]) else {
+            let candidate = if payload.get("arguments").is_some_and(|args| args.get("external_payload").is_some()) {
+                &payload["arguments"]["external_payload"]
+            } else {
+                &payload["result"]["external_payload"]
+            };
+            let Ok(reference) = Reference::validate(candidate) else {
                 return Ok(None);
             };
-            references.push(reference);
+            if !references.iter().any(|known| known.reference_id == reference.reference_id) {
+                references.push(reference);
+            }
         }
         Ok(Some(references))
     }
@@ -90,7 +97,7 @@ store_methods! {
     ) -> Result<bool> {
         let (scope, value) = owner.query_scope();
         Ok(Self::scalar(DB::HISTORY_EXTERNAL_PAYLOAD_QUERIES[1][scope])
-            .bind(value).bind(reference_id).fetch_one(&mut **tx).await? > 0)
+            .bind(value).bind(reference_id).bind(reference_id).fetch_one(&mut **tx).await? > 0)
     }
 
     /// The run's references and which of them no retained run holds, or the

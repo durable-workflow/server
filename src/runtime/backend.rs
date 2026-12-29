@@ -229,28 +229,36 @@ where
         })
 }
 
-// The external results only history holds: side effects, child results and,
-// in a run a redrive started, the activity results it reuses, which have no
-// `activity_executions` row there.
+// The external payloads held by history: side effects, child results, child
+// workflow arguments (Server #2042) and, in a run a redrive started, the
+// activity results it reuses, which have no `activity_executions` row there.
 macro_rules! history_payload_references {
-    ($reference:expr, $column:literal) => {
+    ($result_ref:expr, $arguments_ref:expr, $column:literal) => {
         concat!("SELECT h.payload FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
-            $column, "=$1 AND (h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ", $reference, " IS NOT NULL")
+            $column, "=$1 AND (((h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ",
+            $result_ref, " IS NOT NULL) OR (h.event_type='ChildWorkflowScheduled' AND ", $arguments_ref, " IS NOT NULL))")
     };
 }
 
 macro_rules! retained_history_payload {
-    ($reference:expr, $column:literal) => {
+    ($result_ref:expr, $arguments_ref:expr, $column:literal) => {
         concat!("SELECT COUNT(*) FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
-            $column, "<>$1 AND r.details_pruned_at IS NULL AND (h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ", $reference, "=$2")
+            $column, "<>$1 AND r.details_pruned_at IS NULL AND (((h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ",
+            $result_ref, "=$2) OR (h.event_type='ChildWorkflowScheduled' AND ", $arguments_ref, "=$3))")
     };
 }
 
 macro_rules! history_payload_reference_queries {
-    ($reference:expr) => {
+    ($result_ref:expr, $arguments_ref:expr) => {
         [
-            [history_payload_references!($reference, "r.id"), history_payload_references!($reference, "r.namespace")],
-            [retained_history_payload!($reference, "r.id"), retained_history_payload!($reference, "r.namespace")],
+            [
+                history_payload_references!($result_ref, $arguments_ref, "r.id"),
+                history_payload_references!($result_ref, $arguments_ref, "r.namespace"),
+            ],
+            [
+                retained_history_payload!($result_ref, $arguments_ref, "r.id"),
+                retained_history_payload!($result_ref, $arguments_ref, "r.namespace"),
+            ],
         ]
     };
 }
@@ -436,7 +444,10 @@ pub(super) trait Backend: Database {
         WHERE workflow_run_id=$1 AND event_type='ActivityHeartbeatRecorded' \
         AND json_typeof(", json_with_nul!("payload"), "->'activity_execution_id')='string' AND ", json_with_nul!("payload"), "->>'activity_execution_id'=$2 \
         AND ", json_with_nul!("payload"), " #>> '{progress,details}' IS NOT NULL ORDER BY sequence DESC LIMIT 1");
-    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!(concat!(json_with_nul!("h.payload"), "->'result'->'external_payload'->>'reference_id'"));
+    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!(
+        concat!(json_with_nul!("h.payload"), "->'result'->'external_payload'->>'reference_id'"),
+        concat!(json_with_nul!("h.payload"), "->'arguments'->'external_payload'->>'reference_id'")
+    );
     const ACTIVITY_RESULT_EVENT_SQL: &str = concat!("SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (", json_with_nul!("payload"), "->>'activity_execution_id'=$2 OR ", json_with_nul!("payload"), "->'activity'->>'id'=$3) ORDER BY sequence DESC LIMIT 1");
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS BIGINT) FROM runtime_external_payloads WHERE namespace=$1";
     const WORKER_REGISTRATION_SQL: &str = super::store::WORKER_REGISTRATION_SQL;
@@ -676,7 +687,10 @@ SELECT id,ordinal FROM ordinals WHERE position IS NOT ordinal ORDER BY ordinal L
         AND json_type(payload,'$.activity_execution_id')='text' \
         AND json_extract(payload,'$.activity_execution_id') COLLATE BINARY=$2 \
         AND json_type(payload,'$.progress.details')<>'null' ORDER BY sequence DESC LIMIT 1";
-    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("json_extract(h.payload,'$.result.external_payload.reference_id') COLLATE BINARY");
+    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!(
+        "json_extract(h.payload,'$.result.external_payload.reference_id') COLLATE BINARY",
+        "json_extract(h.payload,'$.arguments.external_payload.reference_id') COLLATE BINARY"
+    );
     const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (json_extract(payload,'$.activity_execution_id') COLLATE BINARY=$2 OR json_extract(payload,'$.activity.id') COLLATE BINARY=$3) ORDER BY sequence DESC LIMIT 1";
     const SESSION_RUNNING_ATTEMPTS: &str = "SELECT t.payload FROM activity_attempts p JOIN activity_executions e ON e.id=p.activity_execution_id JOIN workflow_tasks t ON t.id=p.workflow_task_id WHERE t.namespace=$1 AND p.status='running' AND p.lease_expires_at>$2 AND p.lease_owner=$3 AND json_extract(e.activity_options,'$.worker_session.session_id')=$4 AND p.workflow_task_id<>$5";
     const POLL_WAKE_TASKS_SQL: &str = r#"
@@ -1124,7 +1138,10 @@ impl Backend for MySql {
         AND JSON_TYPE(JSON_EXTRACT(payload,'$.activity_execution_id'))='STRING' \
         AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id')) AS BINARY)=CAST($2 AS BINARY) \
         AND JSON_TYPE(JSON_EXTRACT(payload,'$.progress.details'))<>'NULL' ORDER BY sequence DESC LIMIT 1";
-    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!("CAST(JSON_UNQUOTE(JSON_EXTRACT(h.payload,'$.result.external_payload.reference_id')) AS BINARY)");
+    const HISTORY_EXTERNAL_PAYLOAD_QUERIES: [[&str; 2]; 2] = history_payload_reference_queries!(
+        "CAST(JSON_UNQUOTE(JSON_EXTRACT(h.payload,'$.result.external_payload.reference_id')) AS BINARY)",
+        "CAST(JSON_UNQUOTE(JSON_EXTRACT(h.payload,'$.arguments.external_payload.reference_id')) AS BINARY)"
+    );
     const ACTIVITY_RESULT_EVENT_SQL: &str = "SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE CAST(workflow_run_id AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id')) AS BINARY)=CAST(? AS BINARY) OR CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity.id')) AS BINARY)=CAST(? AS BINARY)) ORDER BY sequence DESC LIMIT 1";
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS SIGNED) FROM runtime_external_payloads WHERE namespace=$1";
     const MEMO_UPSERT: &str = "INSERT INTO workflow_memos(workflow_run_id,workflow_instance_id,`key`,value,upserted_at_sequence,inherited_from_parent,created_at,updated_at,portable_value,portable_value_sequence) VALUES ($1,$2,$3,$4,$5,false,$6,$7,$8,$9) ON DUPLICATE KEY UPDATE value=VALUES(value),upserted_at_sequence=VALUES(upserted_at_sequence),inherited_from_parent=false,updated_at=VALUES(updated_at),portable_value=VALUES(portable_value),portable_value_sequence=VALUES(portable_value_sequence)";
