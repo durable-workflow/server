@@ -349,6 +349,112 @@ store_methods! {
         }
     }
 
+    async fn qualify_reregistration_returns_reservation(&self, other: &Self) {
+        // Server #2201: when a worker ID is registered again right as an old
+        // process receives a reservation, refusing the old process's admit or
+        // release returns the unadmitted reservation to the queue in the same
+        // request instead of waiting for the lease to expire.
+        for action in ["admit", "release"] {
+            let name = format!("reregister-{action}");
+            let old = self.register_delivery_test_worker("original", &name, true).await;
+            let result = self
+                .start(
+                    json!({"workflow_id":name,"workflow_type":"delivery","task_queue":name,"input":input()}),
+                    BTreeMap::new(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let run_id = result["run_id"].as_str().unwrap().to_owned();
+            let workflow = self
+                .poll(poll("original", &name, "opening"), "workflow", "1.20")
+                .await
+                .unwrap()["task"]
+                .clone();
+            self.delivery_test_workflow(
+                &name,
+                &workflow,
+                json!({"type":"schedule_activity","activity_type":"delivery","arguments":input(),
+                    "schedule_to_start_timeout":1200,"schedule_to_close_timeout":1800,
+                    "start_to_close_timeout":900,"heartbeat_timeout":600}),
+            )
+            .await;
+
+            // A second process registers the same worker ID before the old
+            // process's open poll claims the activity.
+            let replacement = other.register_delivery_test_worker("original", &name, true).await;
+            let stray = self
+                .poll(poll("original", &name, "stray"), "activity", "1.20")
+                .await
+                .unwrap()["task"]
+                .clone();
+            assert_eq!(stray["admission_required"], true);
+            assert_eq!(stray["attempt_number"], 1);
+            let case = Case {
+                name: name.clone(),
+                run_id,
+                task: stray.clone(),
+                fence: fence(&stray, &old),
+            };
+            assert_eq!(self.delivery_test_state(&case).await, ("leased".to_owned(), 0));
+
+            let refused = if action == "admit" {
+                self.admit_activity_delivery(case.task_id(), case.fence.clone()).await
+            } else {
+                self.release_activity_delivery(case.task_id(), case.fence.clone()).await
+            };
+            assert!(refused.is_err(), "{action} under superseded token must be refused");
+            assert_eq!(
+                self.delivery_test_state(&case).await,
+                ("ready".to_owned(), 0),
+                "{action} refusal must return unadmitted reservation to queue immediately"
+            );
+            assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 0);
+
+            // Replacement process immediately receives the task without waiting
+            // for any lease expiry and completes it as attempt 1.
+            let taken = other
+                .poll(poll("original", &name, "takeover"), "activity", "1.20")
+                .await
+                .unwrap()["task"]
+                .clone();
+            assert_eq!(taken["task_id"], stray["task_id"]);
+            assert_eq!(taken["attempt_number"], 1);
+            assert_ne!(taken["activity_attempt_id"], stray["activity_attempt_id"]);
+            let admitted = other
+                .admit_activity_delivery(case.task_id(), fence(&taken, &replacement))
+                .await
+                .unwrap();
+            assert_eq!(admitted["outcome"], "admitted");
+            // Once admitted, a late request with the old token must NOT release it.
+            assert!(
+                self.admit_activity_delivery(case.task_id(), fence(&taken, &old))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                self.release_activity_delivery(case.task_id(), fence(&taken, &old))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(self.delivery_test_state(&case).await, ("leased".to_owned(), 1));
+
+            let done = other
+                .complete_activity(
+                    case.task_id(),
+                    json!({"lease_owner":"original","activity_attempt_id":taken["activity_attempt_id"],"result":input()}),
+                    None,
+                    no_carried_poll(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(done["recorded"], true);
+            assert_eq!(self.delivery_test_event_count(&case, "ActivityStarted").await, 1);
+            assert_eq!(self.delivery_test_event_count(&case, "ActivityCompleted").await, 1);
+        }
+    }
+
     pub(super) async fn qualify_activity_deliveries(&self, peer: &Self) {
         let first = self.in_namespace("delivery-history");
         let second = peer.in_namespace("delivery-history");
@@ -362,6 +468,9 @@ store_methods! {
         let first = self.in_namespace("delivery-reservation-lease");
         let second = peer.in_namespace("delivery-reservation-lease");
         first.qualify_reservation_lease_expiry(&second).await;
+        let first = self.in_namespace("delivery-reregister-return");
+        let second = peer.in_namespace("delivery-reregister-return");
+        first.qualify_reregistration_returns_reservation(&second).await;
     }
 }
 
