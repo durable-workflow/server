@@ -58,12 +58,14 @@ signal and condition leaves, groups inside select, named activity/timer admissio
 installed consumers and whole-source acceptance remain separate gates. They are
 not silently reinterpreted as the supported shapes.
 
-Child members (Server #1826). A child workflow is admitted as a member of a
-single-level child-only barrier (`parallel-children`), of a mixed group
-(`parallel-calls`, kind `mixed`), or of a child-only barrier nested in mixed
-groups. Every frame on its path is distinct; any other shape, a committed-start
-handle (`await: started`) and a cancellation scope on a grouped child stay
-refused with `development_parallel_group_unqualified`. A child member follows
+Child members (Server #1826, #2244). A child workflow is admitted as a member
+of a child-only barrier (`parallel-children`), including nested child-only
+barriers, of a mixed group (`parallel-calls`, kind `mixed`), or of a child-only
+barrier nested in mixed groups. Every frame on its path is distinct, and a
+child-only group cannot enclose a mixed group; any other shape, a
+committed-start handle (`await: started`) and a cancellation scope on a grouped
+child stay refused with `development_parallel_group_unqualified`. A child
+member follows
 the barrier rules above: a completed child resumes the parent only once every
 member of every enclosing group has closed successfully, a failed, cancelled or
 terminated child resumes it at once (after every outcome under `settle`), and
