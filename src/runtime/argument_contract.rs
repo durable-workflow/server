@@ -1,8 +1,62 @@
-//! A declared query's arguments, positional or named, matched to its durable
-//! parameter contract. The broker sends the worker the normalized positional
-//! list and refuses the query with every violation it finds.
+//! The arguments of a signal, an update or a query, matched to the
+//! parameters that the handler's declaration names. One rule for all three:
+//! refuse what certainly doesn't fit, and leave the rest to the worker. A
+//! query's worker also gets the normalized positional list, with the defaults
+//! filled in; a signal and an update keep the arguments as they were sent.
 use crate::codec::OrderedValue as Value;
 use serde_json::{Map, Value as Json};
+
+/// What a parameter's type can be compared with.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Null,
+    Boolean(bool),
+    Long,
+    Double,
+    Bytes,
+    String,
+    Array,
+    Map,
+}
+
+trait Argument {
+    fn shape(&self) -> Shape;
+}
+
+macro_rules! argument {
+    ($value:ty) => {
+        impl Argument for $value {
+            fn shape(&self) -> Shape {
+                match self {
+                    Self::Null => Shape::Null,
+                    Self::Boolean(flag) => Shape::Boolean(*flag),
+                    Self::Long(_) => Shape::Long,
+                    Self::Double(_) => Shape::Double,
+                    Self::Bytes(_) => Shape::Bytes,
+                    Self::String(_) => Shape::String,
+                    Self::Array(_) => Shape::Array,
+                    Self::Map(_) => Shape::Map,
+                }
+            }
+        }
+    };
+}
+argument!(crate::codec::Value);
+argument!(Value);
+
+/// The entry of `name` in one of a contract's lists, such as
+/// `declared_signal_contracts`.
+pub(super) fn handler<'a>(contract: &'a Json, field: &str, name: &str) -> Option<&'a Json> {
+    contract[field].as_array()?.iter().find(|entry| entry["name"] == name)
+}
+
+/// Why a signal's or an update's arguments (`command`) don't fit, by argument
+/// name. `None` if they fit, or if nothing is declared for the handler.
+pub(super) fn violations(command: &str, handler: Option<&Json>, name: &str, values: &[crate::codec::Value]) -> Option<Json> {
+    let mut errors = Errors::default();
+    positional(handler?["parameters"].as_array()?, command, name, values, &mut errors);
+    (!errors.found.is_empty()).then(|| errors_json(&errors.found))
+}
 
 /// A query's decoded arguments: a list, or a map of named arguments.
 #[derive(Clone)]
@@ -38,32 +92,36 @@ pub(super) fn validate(contract: Option<&Json>, query: &str, arguments: Argument
     let parameters = contract["parameters"].as_array().cloned().unwrap_or_default();
     let mut errors = Errors::default();
     let normalized = match arguments {
-        Arguments::Positional(values) => positional(&parameters, query, &values, &mut errors),
+        Arguments::Positional(mut values) => {
+            let defaults = positional(&parameters, "query", query, &values, &mut errors);
+            values.extend(defaults.into_iter().map(from_json));
+            values
+        }
         Arguments::Named(entries) => named(&parameters, &entries, &mut errors),
     };
     errors.into_result(normalized)
 }
 
-/// `normalizePositionalArguments`.
-fn positional(parameters: &[Json], query: &str, values: &[Value], errors: &mut Errors) -> Vec<Value> {
-    let mut normalized = Vec::new();
-    let mut consumed = 0;
+/// `normalizePositionalArguments`: checks the values in order, and returns the
+/// defaults of the parameters that got none. Those are always the last ones.
+fn positional<'a, V: Argument>(parameters: &'a [Json], command: &str, name: &str, values: &[V], errors: &mut Errors) -> Vec<&'a Json> {
+    let mut defaults = Vec::new();
+    let mut rest = values;
     for parameter in parameters {
-        let take = if parameter["variadic"] == true { values.len() - consumed } else { usize::from(consumed < values.len()) };
-        if take > 0 {
-            for value in &values[consumed..consumed + take] {
-                errors.check(parameter, value);
-                normalized.push(value.clone());
-            }
-            consumed += take;
-        } else if parameter["variadic"] != true {
-            missing(parameter, &mut normalized, errors);
+        let variadic = parameter["variadic"] == true;
+        let (taken, left) = rest.split_at(if variadic { rest.len() } else { rest.len().min(1) });
+        rest = left;
+        for value in taken {
+            errors.check(parameter, value);
+        }
+        if taken.is_empty() && !variadic {
+            defaults.extend(missing(parameter, errors));
         }
     }
-    if consumed < values.len() {
-        errors.push("arguments", format!("Too many arguments were provided for query [{query}]."));
+    if !rest.is_empty() {
+        errors.push("arguments", format!("Too many arguments were provided for {command} [{name}]."));
     }
-    normalized
+    defaults
 }
 
 /// `normalizeNamedArguments`.
@@ -84,7 +142,7 @@ fn named(parameters: &[Json], entries: &[(String, Value)], errors: &mut Errors) 
                 normalized.push(value.clone());
             }
             (None, true) => {}
-            (None, false) => missing(parameter, &mut normalized, errors),
+            (None, false) => normalized.extend(missing(parameter, errors).map(from_json)),
         }
     }
     for (key, _) in entries {
@@ -106,12 +164,14 @@ fn spread(value: &Value) -> Vec<&Value> {
 }
 
 /// A missing argument takes its default, or is reported if required.
-fn missing(parameter: &Json, normalized: &mut Vec<Value>, errors: &mut Errors) {
+fn missing<'a>(parameter: &'a Json, errors: &mut Errors) -> Option<&'a Json> {
     if parameter["default_available"] == true {
-        normalized.push(from_json(&parameter["default"]));
-    } else if parameter["required"] == true {
+        return Some(&parameter["default"]);
+    }
+    if parameter["required"] == true {
         errors.required(parameter);
     }
+    None
 }
 
 /// The violations by argument name, in the order they were found.
@@ -134,9 +194,9 @@ impl Errors {
     }
 
     /// `appendParameterValidationErrors`.
-    fn check(&mut self, parameter: &Json, value: &Value) {
+    fn check(&mut self, parameter: &Json, value: &impl Argument) {
         let name = parameter["name"].as_str().unwrap_or("argument");
-        if let Some(message) = parameter_error(parameter, name, value) {
+        if let Some(message) = parameter_error(parameter, name, value.shape()) {
             self.push(name, message);
         }
     }
@@ -147,9 +207,9 @@ impl Errors {
 }
 
 /// `validationErrorsForParameterValue`.
-fn parameter_error(parameter: &Json, name: &str, value: &Value) -> Option<String> {
+fn parameter_error(parameter: &Json, name: &str, value: Shape) -> Option<String> {
     let declared = parameter["type"].as_str().map(str::trim);
-    if matches!(value, Value::Null) {
+    if value == Shape::Null {
         let allows = match parameter["allows_null"].as_bool() {
             Some(allows) => allows,
             None => declared.is_none_or(|kind| {
@@ -183,15 +243,17 @@ fn split(kind: &str, delimiter: char) -> Vec<&str> {
     parts.into_iter().filter(|part| !part.is_empty()).collect()
 }
 
-/// Whether a decoded value fits a declared PHP type. The PHP SDK gives a
+/// Whether a decoded value can fit a declared type. The PHP SDK gives a
 /// handler bytes and some maps as objects, so a map is an array or an object.
-fn matches_type(value: &Value, kind: &str) -> bool {
+/// Only a type that the Server knows refuses anything: a class, an enum or a
+/// callable may take any value, and its worker decides.
+fn matches_type(value: Shape, kind: &str) -> bool {
     let kind = kind.trim();
     if kind.is_empty() || kind == "mixed" {
         return true;
     }
     if let Some(inner) = kind.strip_prefix('?') {
-        return matches!(value, Value::Null) || matches_type(value, inner);
+        return value == Shape::Null || matches_type(value, inner);
     }
     let union = split(kind, '|');
     if union.len() > 1 {
@@ -203,20 +265,17 @@ fn matches_type(value: &Value, kind: &str) -> bool {
     }
     let kind = kind.trim_matches(|character: char| character == '(' || character == ')' || character.is_whitespace() || character == '\0');
     match kind {
-        "int" => matches!(value, Value::Long(_)),
-        "float" => matches!(value, Value::Double(_) | Value::Long(_)),
-        "string" => matches!(value, Value::String(_)),
-        "bool" => matches!(value, Value::Boolean(_)),
-        "array" | "iterable" => matches!(value, Value::Array(_) | Value::Map(_)),
-        "scalar" => matches!(value, Value::Long(_) | Value::Double(_) | Value::String(_) | Value::Boolean(_)),
-        "true" => matches!(value, Value::Boolean(true)),
-        "false" => matches!(value, Value::Boolean(false)),
-        "null" => matches!(value, Value::Null),
-        "mixed" => true,
-        "never" | "void" => false,
-        "callable" => false,
-        // A named class: the Server loads no class, so any object passes.
-        _ => matches!(value, Value::Bytes(_) | Value::Map(_)),
+        "int" => value == Shape::Long,
+        "float" => matches!(value, Shape::Double | Shape::Long),
+        "string" => value == Shape::String,
+        "bool" => matches!(value, Shape::Boolean(_)),
+        "array" | "iterable" => matches!(value, Shape::Array | Shape::Map),
+        "scalar" => matches!(value, Shape::Long | Shape::Double | Shape::String | Shape::Boolean(_)),
+        "object" => matches!(value, Shape::Bytes | Shape::Map),
+        "true" => value == Shape::Boolean(true),
+        "false" => value == Shape::Boolean(false),
+        "null" => value == Shape::Null,
+        _ => true,
     }
 }
 
@@ -303,10 +362,31 @@ mod tests {
         for (kind, value, expected) in [
             ("?string", Value::Null, true), ("int|string", Value::String("x".into()), true), ("int|string", Value::Boolean(true), false),
             ("float", Value::Long(1), true), ("array", Value::Map(vec![]), true), ("scalar", Value::Array(vec![]), false),
-            ("object", Value::Bytes(vec![1]), true), ("App\\Thing", Value::String("x".into()), false), ("true", Value::Boolean(false), false),
+            ("object", Value::Bytes(vec![1]), true), ("App\\Thing", Value::String("x".into()), true), ("App\\Level|int", Value::String("x".into()), true), ("true", Value::Boolean(false), false),
         ] {
-            assert_eq!(matches_type(&value, kind), expected, "{kind}");
+            assert_eq!(matches_type(value.shape(), kind), expected, "{kind}");
         }
+    }
+
+    #[test]
+    fn signals_and_updates_follow_the_same_rule() {
+        use crate::codec::Value;
+        let parameter = |kind: Json, required: bool, nullable: bool| json!({"name":"value","position":0,"type":kind,"required":required,
+            "variadic":false,"default_available":!required,"default":null,"allows_null":nullable});
+        let refused = |parameter: Json, values: &[Value]|
+            violations("signal", Some(&json!({"name":"set","parameters":[parameter]})), "set", values).map(|errors| errors.to_string());
+        let (long, text) = (Value::Long(5), Value::String("x".into()));
+        for accepted in [json!("int"), json!("?int"), json!("int|null"), json!("int|string"), json!("App\\Level"), json!(null)] {
+            assert_eq!(refused(parameter(accepted.clone(), false, true), std::slice::from_ref(&long)), None, "{accepted}");
+            assert_eq!(refused(parameter(accepted.clone(), false, true), &[]), None, "{accepted}");
+            assert_eq!(refused(parameter(accepted.clone(), true, true), &[Value::Null]), None, "{accepted}");
+        }
+        assert_eq!(refused(parameter(json!("?int"), false, true), &[text]).unwrap(), r#"{"value":["The value argument must be of type ?int."]}"#);
+        assert_eq!(refused(parameter(json!("int"), true, false), &[]).unwrap(), r#"{"value":["The value argument is required."]}"#);
+        assert_eq!(refused(parameter(json!("int"), false, false), &[Value::Null]).unwrap(), r#"{"value":["The value argument cannot be null."]}"#);
+        assert_eq!(refused(parameter(json!("int"), false, false), &[long.clone(), long.clone()]).unwrap(),
+            r#"{"arguments":["Too many arguments were provided for signal [set]."]}"#);
+        assert_eq!(violations("update", None, "set", &[long]), None);
     }
 
     #[test]
@@ -337,7 +417,5 @@ mod tests {
             "default_available":false,"allows_null":false}]});
         let rest = named(&[("rest", Value::Map(vec![("z".into(), Value::Long(20)), ("a".into(), Value::Long(10))]))]);
         assert_eq!(validate(Some(&items), "items", rest).ok(), Some(vec![Value::Long(20), Value::Long(10)]));
-        assert!(!matches_type(&Value::Bytes(vec![1]), "callable"));
-        assert!(!matches_type(&Value::Map(vec![]), "callable"));
     }
 }

@@ -1302,7 +1302,119 @@
         "ParentCloseCancellationRequested",
         "ActivityOutcomeRejected",
         "ServiceOperationScheduled"
-      ]
+      ],
+      "x-durable-workflow-replay-kind-rules": {
+        "kinds": {
+          "step": "A step the workflow authored; replay must match it against workflow code. Refuse if unknown.",
+          "outcome": "An outcome, input, or cancellation the workflow observes; replay must apply it. Refuse if unknown.",
+          "information": "Operational, audit, or schedule metadata; replay may safely ignore it.",
+          "run_end": "The terminal event of a run; nothing after it is for this workflow run. Refuse if unknown."
+        },
+        "unknown_event_rule": "Ignore unknown event types that declare payload.replay_kind == 'information' or carry none of non_ignorable_payload_keys; refuse all other unknown event types.",
+        "new_event_rule": "New information event types must omit all non_ignorable_payload_keys (and may set payload.replay_kind = 'information'). New step, outcome, or run_end event types must carry at least one non_ignorable_payload_keys entry or be gated behind a negotiated worker capability.",
+        "non_ignorable_payload_keys": [
+          "sequence",
+          "workflow_sequence",
+          "operation_sequence",
+          "turn_sequence",
+          "activity_execution_id",
+          "child_call_id",
+          "condition_wait_id",
+          "scope_id",
+          "selection_group_id",
+          "service_call_id",
+          "signal_wait_id",
+          "timer_id"
+        ]
+      },
+      "x-durable-workflow-replay-kinds": {
+        "StartAccepted": "information",
+        "StartRejected": "information",
+        "WorkflowStarted": "outcome",
+        "WorkflowContinuedAsNew": "run_end",
+        "ChildWorkflowScheduled": "step",
+        "ChildRunStarted": "outcome",
+        "ChildRunCompleted": "outcome",
+        "ChildRunFailed": "outcome",
+        "ChildRunCancelled": "outcome",
+        "ChildRunTerminated": "outcome",
+        "ConditionWaitOpened": "step",
+        "ConditionWaitSatisfied": "outcome",
+        "ConditionWaitTimedOut": "outcome",
+        "SignalWaitOpened": "step",
+        "SignalReceived": "outcome",
+        "SignalApplied": "outcome",
+        "UpdateAccepted": "outcome",
+        "UpdateRejected": "information",
+        "UpdateApplied": "outcome",
+        "UpdateCompleted": "step",
+        "RepairRequested": "information",
+        "CancelRequested": "information",
+        "WorkflowCancelled": "run_end",
+        "TerminateRequested": "information",
+        "WorkflowTerminated": "run_end",
+        "ArchiveRequested": "information",
+        "WorkflowArchived": "information",
+        "ActivityScheduled": "step",
+        "ActivityStarted": "outcome",
+        "ActivityHeartbeatRecorded": "information",
+        "ActivityRetryScheduled": "outcome",
+        "ActivityCompleted": "outcome",
+        "ActivityFailed": "outcome",
+        "ActivityCancelled": "outcome",
+        "ActivityTimedOut": "outcome",
+        "FailureHandled": "step",
+        "SideEffectRecorded": "step",
+        "VersionMarkerRecorded": "step",
+        "TimerScheduled": "step",
+        "TimerFired": "outcome",
+        "TimerCancelled": "outcome",
+        "SearchAttributesUpserted": "step",
+        "MemoUpserted": "step",
+        "WorkflowTimedOut": "run_end",
+        "WorkflowCompleted": "run_end",
+        "WorkflowFailed": "run_end",
+        "ParentClosePolicyApplied": "information",
+        "ParentClosePolicyFailed": "information",
+        "MessageCursorAdvanced": "outcome",
+        "ScheduleCreated": "information",
+        "SchedulePaused": "information",
+        "ScheduleResumed": "information",
+        "ScheduleUpdated": "information",
+        "ScheduleTriggered": "information",
+        "ScheduleDeleted": "information",
+        "ScheduleTriggerSkipped": "information",
+        "ChildWorkflowAwaited": "step",
+        "ExternalSignalRequested": "step",
+        "ExternalSignalDelivered": "outcome",
+        "ExternalSignalFailed": "outcome",
+        "ChildCancellationRequested": "outcome",
+        "ChildCancellationResolved": "outcome",
+        "ServiceCallStarted": "step",
+        "ServiceCallCompleted": "outcome",
+        "ServiceCallFailed": "outcome",
+        "ServiceCallCancelled": "outcome",
+        "ConditionWaitCancelled": "outcome",
+        "SignalWaitCancelled": "outcome",
+        "SignalRejected": "information",
+        "CooperativeCancellationRequested": "outcome",
+        "CooperativeCancellationDelivered": "step",
+        "CancellationScopeOpened": "step",
+        "ScopeCancellationRequested": "step",
+        "CancellationScopeRequested": "outcome",
+        "CancellationScopeDeliveryPrepared": "step",
+        "CancellationScopeDelivered": "outcome",
+        "CancellationScopeRequestConflicted": "outcome",
+        "ActivityCancellationAcknowledged": "outcome",
+        "SdkBehaviorFlagsActivated": "step",
+        "SelectionCandidateReady": "outcome",
+        "SelectionResolved": "outcome",
+        "SelectionOperationCancelled": "step",
+        "WorkflowTimeoutCleanupStarted": "information",
+        "ParentCloseCancellationRequested": "information",
+        "ActivityOutcomeRejected": "information",
+        "ServiceOperationScheduled": "step"
+      }
     },
     "activityAttemptFailure": {
       "type": "object",
@@ -1335,6 +1447,7 @@
     "payloads": {
       "WorkflowCompleted": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "run_end",
         "additionalProperties": true,
         "properties": {
           "cancellation_too_late": { "$ref": "#/$defs/cancellationTooLate" }
@@ -1342,6 +1455,7 @@
       },
       "WorkflowFailed": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "run_end",
         "additionalProperties": true,
         "properties": {
           "cancellation_too_late": { "$ref": "#/$defs/cancellationTooLate" }
@@ -1349,6 +1463,7 @@
       },
       "ActivityScheduled": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "additionalProperties": true,
         "properties": {
           "activity": {
@@ -1369,6 +1484,7 @@
       },
       "ActivityStarted": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "additionalProperties": true,
         "properties": {
           "attempts_not_recorded": {
@@ -1385,6 +1501,7 @@
       },
       "ActivityCompleted": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "additionalProperties": true,
         "properties": {
           "last_failure": { "$ref": "#/$defs/activityAttemptFailure" }
@@ -1392,6 +1509,7 @@
       },
       "ActivityTimedOut": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "additionalProperties": true,
         "properties": {
           "last_failure": { "$ref": "#/$defs/activityAttemptFailure" }
@@ -1399,6 +1517,7 @@
       },
       "ActivityCancelled": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "additionalProperties": true,
         "properties": {
           "last_failure": { "$ref": "#/$defs/activityAttemptFailure" }
@@ -1406,6 +1525,7 @@
       },
       "ActivityFailed": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The last attempt of an activity failed. The activity's worker was lost if failure_reason is present here, at the top level. In an event of an old Server without it, a lost worker shows as exception_class Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException here. Neither exception_type nor any member of exception says so, because the activity's own code can fill them.",
         "additionalProperties": true,
         "properties": {
@@ -1426,6 +1546,7 @@
       },
       "ChildWorkflowAwaited": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "A selection that awaits a child workflow names the child it now waits on.",
         "additionalProperties": true,
         "properties": {
@@ -1466,6 +1587,7 @@
       },
       "ExternalSignalRequested": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "The workflow asked to signal another workflow.",
         "additionalProperties": true,
         "required": [
@@ -1506,6 +1628,7 @@
       },
       "ExternalSignalDelivered": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The requested signal reached its target.",
         "additionalProperties": true,
         "required": [
@@ -1552,6 +1675,7 @@
       },
       "ExternalSignalFailed": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The requested signal did not reach its target.",
         "additionalProperties": true,
         "required": [
@@ -1598,6 +1722,7 @@
       },
       "ChildCancellationRequested": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The parent asked a child workflow to cancel.",
         "additionalProperties": true,
         "required": [
@@ -1665,6 +1790,7 @@
       },
       "ChildCancellationResolved": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "A child the parent asked to cancel closed.",
         "additionalProperties": true,
         "required": [
@@ -1735,6 +1861,7 @@
       },
       "ServiceCallStarted": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "The workflow's service call was admitted.",
         "additionalProperties": true,
         "required": ["sequence", "service_call"],
@@ -1836,6 +1963,7 @@
       },
       "ServiceCallCompleted": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The workflow's service call completed.",
         "additionalProperties": true,
         "properties": {
@@ -1933,6 +2061,7 @@
       },
       "ServiceCallFailed": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The workflow's service call failed.",
         "additionalProperties": true,
         "required": ["exception_type", "message"],
@@ -2031,6 +2160,7 @@
       },
       "ServiceCallCancelled": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The workflow's service call was cancelled.",
         "additionalProperties": true,
         "required": ["status"],
@@ -2129,6 +2259,7 @@
       },
       "ConditionWaitSatisfied": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The worker found the condition of an open wait true.",
         "additionalProperties": true,
         "properties": {
@@ -2162,6 +2293,7 @@
       },
       "ConditionWaitCancelled": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "A condition wait closed without being satisfied: its cancellation scope was delivered, or a parallel group cancelled its remaining members.",
         "additionalProperties": true,
         "properties": {
@@ -2205,6 +2337,7 @@
       },
       "SignalWaitCancelled": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "A signal wait closed when its cancellation scope was delivered.",
         "additionalProperties": true,
         "properties": {
@@ -2248,6 +2381,7 @@
       },
       "SignalRejected": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "information",
         "description": "A received signal was never applied because the run closed first.",
         "additionalProperties": true,
         "required": [
@@ -2288,6 +2422,7 @@
       },
       "CooperativeCancellationRequested": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "Cooperative cancellation was requested for the run.",
         "additionalProperties": true,
         "required": ["workflow_command_id", "command_type"],
@@ -2321,6 +2456,7 @@
       },
       "CooperativeCancellationDelivered": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "A requested cooperative cancellation was delivered to the workflow.",
         "additionalProperties": true,
         "required": ["workflow_command_id", "sequence", "call_kind"],
@@ -2352,11 +2488,20 @@
           },
           "operation_sequence_span": {
             "type": "integer"
+          },
+          "awaited": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
           }
         }
       },
       "CancellationScopeOpened": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "The workflow opened a cancellation scope.",
         "additionalProperties": true,
         "required": [
@@ -2393,6 +2538,7 @@
       },
       "ScopeCancellationRequested": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "The workflow asked to cancel one of its cancellation scopes.",
         "additionalProperties": true,
         "required": [
@@ -2442,6 +2588,7 @@
       },
       "CancellationScopeRequested": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "Cancellation reached a cancellation scope.",
         "additionalProperties": true,
         "required": [
@@ -2479,6 +2626,7 @@
       },
       "CancellationScopeDeliveryPrepared": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "The scope's cancellation was prepared: the members it reaches are recorded.",
         "additionalProperties": true,
         "required": [
@@ -2559,6 +2707,7 @@
       },
       "CancellationScopeDelivered": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The scope's cancellation was delivered to the workflow.",
         "additionalProperties": true,
         "required": [
@@ -2623,6 +2772,7 @@
       },
       "CancellationScopeRequestConflicted": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "A second cancellation for a scope disagreed with the one it already accepted.",
         "additionalProperties": true,
         "required": [
@@ -2660,6 +2810,7 @@
       },
       "ActivityCancellationAcknowledged": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "A cancelled activity counts as stopped, so that the workflow can be given the cancellation. evidence_source says why.",
         "additionalProperties": true,
         "required": [
@@ -2749,6 +2900,7 @@
       },
       "SdkBehaviorFlagsActivated": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "A workflow-task completion turned on SDK behavior flags for the rest of the run.",
         "additionalProperties": true,
         "required": [
@@ -2778,6 +2930,7 @@
       },
       "SelectionResolved": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "outcome",
         "description": "The selection resolved with this member.",
         "additionalProperties": true,
         "required": [
@@ -2834,6 +2987,7 @@
       },
       "SelectionOperationCancelled": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "step",
         "description": "A pending selection member's activity or timer was cancelled.",
         "additionalProperties": true,
         "required": ["member_base_sequence", "member_size"],
@@ -2869,6 +3023,7 @@
       },
       "WorkflowTimeoutCleanupStarted": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "information",
         "description": "The run's execution or run timeout passed and its cleanup window began.",
         "additionalProperties": true,
         "required": [
@@ -2906,6 +3061,7 @@
       },
       "ParentCloseCancellationRequested": {
         "type": "object",
+        "x-durable-workflow-replay-kind": "information",
         "description": "The parent closed, and its parent-close policy asks this child to cancel.",
         "additionalProperties": true,
         "required": [

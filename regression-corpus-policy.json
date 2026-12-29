@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/policy-schema.json",
   "schema": "durable-workflow.regression-corpus-policy/v1",
   "repository": "server",
-  "binding": "php",
+  "binding": "rust",
   "categories": {
     "codec": {
       "fixtures": [
@@ -13,118 +13,22 @@
       ],
       "guards": [
         {
-          "glob": "app/Http/Controllers/Api/*.php",
-          "content_patterns": [
-            "Avro",
-            "codec",
-            "Codec",
-            "payload"
-          ]
-        },
-        {
-          "glob": "app/*.php",
-          "content_patterns": [
-            "Workflow\\\\Serializers\\\\",
-            "Workflow\\\\V2\\\\Support\\\\[A-Za-z0-9_]*Payload[A-Za-z0-9_]*",
-            "\\bExternalPayloadEnvelopeService\\b"
-          ]
-        },
-        {
-          "glob": "app/**/*.php",
-          "content_patterns": [
-            "Workflow\\\\Serializers\\\\",
-            "Workflow\\\\V2\\\\Support\\\\[A-Za-z0-9_]*Payload[A-Za-z0-9_]*",
-            "\\bExternalPayloadEnvelopeService\\b"
-          ]
-        },
-        {
-          "glob": "app/Http/Controllers/Api/ActivityController.php"
-        },
-        {
-          "glob": "app/Http/Controllers/Api/ActivityTaskController.php"
-        },
-        {
-          "glob": "app/Http/Controllers/Api/BridgeAdapterController.php"
-        },
-        {
-          "glob": "app/Http/Controllers/Api/HistoryController.php"
-        },
-        {
-          "glob": "app/Http/Controllers/Api/WorkerController.php"
-        },
-        {
-          "glob": "app/Http/Controllers/Api/WorkflowController.php"
-        },
-        {
-          "glob": "app/Support/*Payload*.php"
-        },
-        {
-          "glob": "app/Support/ActivityTaskPoller.php"
-        },
-        {
-          "glob": "app/Support/ExternalWorkflowUpdateAdmission.php"
-        },
-        {
-          "glob": "app/Support/InvocableCarrierResultMapper.php"
-        },
-        {
-          "glob": "app/Support/ServerWorkflowControlPlane.php"
-        },
-        {
-          "glob": "app/Support/WorkflowQueryTaskBroker.php"
-        },
-        {
-          "glob": "app/Support/WorkflowStartService.php"
-        },
-        {
-          "glob": "app/Support/WorkflowTaskPoller.php"
-        },
-        {
-          "glob": "rust/src/codec.rs"
-        },
-        {
           "glob": "src/codec.rs"
-        },
-        {
-          "glob": "rust/src/codec/*.rs"
         },
         {
           "glob": "src/codec/*.rs"
         },
         {
-          "glob": "rust/src/runtime/command_payloads.rs"
-        },
-        {
           "glob": "src/runtime/command_payloads.rs"
-        },
-        {
-          "glob": "rust/src/runtime/input_envelope.rs"
         },
         {
           "glob": "src/runtime/input_envelope.rs"
         },
         {
-          "glob": "rust/src/runtime/start_request.rs"
-        },
-        {
           "glob": "src/runtime/start_request.rs"
         },
         {
-          "glob": "rust/src/runtime/execution.rs",
-          "content_patterns": [
-            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
-            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
-          ]
-        },
-        {
           "glob": "src/runtime/execution.rs",
-          "content_patterns": [
-            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
-            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
-          ]
-        },
-        {
-          "glob": "rust/src/runtime/external_resolution.rs",
           "content_patterns": [
             "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
             "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
@@ -138,21 +42,7 @@
           ]
         },
         {
-          "glob": "rust/src/runtime/store.rs",
-          "content_patterns": [
-            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
-            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
-          ]
-        },
-        {
           "glob": "src/runtime/store.rs",
-          "content_patterns": [
-            "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
-            "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"
-          ]
-        },
-        {
-          "glob": "rust/src/runtime/workflow_streams.rs",
           "content_patterns": [
             "(?i)\\b(?:codec|payload|envelope|input_envelope|output_envelope)\\b",
             "(?:ingress_diagnosis|decode_ordered|encode_ordered_value|\\.decode\\(|\\.encode\\()"

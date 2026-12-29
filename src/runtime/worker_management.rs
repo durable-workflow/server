@@ -529,7 +529,7 @@ where
         let metrics = process_metrics(&body)?;
         let interval = bounded(&body, "heartbeat_interval_seconds", 1, 3600)?;
         let mut tx = self.begin().await?;
-        let Some(worker) = Self::query("SELECT task_queue,build_id,status,max_concurrent_workflow_tasks,max_concurrent_activity_tasks,max_concurrent_worker_sessions,process_metrics FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
+        let Some(worker) = Self::query("SELECT task_queue,build_id,status,last_heartbeat_at,max_concurrent_workflow_tasks,max_concurrent_activity_tasks,max_concurrent_worker_sessions,process_metrics FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
             .bind(worker_id).bind(self.namespace.as_ref()).fetch_optional(&mut *tx).await?
         else {
             return Err(RuntimeError::Protocol {
@@ -552,6 +552,7 @@ where
         // its liveness the same way, so another worker cannot keep it listed
         // as active after it stopped.
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), worker_id, &body).await?;
+        self.heard_from(DB::optional_instant(&worker, "last_heartbeat_at")?, now());
         let capacity = [
             DB::number(&worker, "max_concurrent_workflow_tasks")?,
             DB::number(&worker, "max_concurrent_activity_tasks")?,

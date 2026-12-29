@@ -380,6 +380,8 @@ pub(super) struct Store<DB: Backend> {
     pub(super) search_attribute_limit: i64,
     /// When a silent registration stops counting (`server.workers.stale_after_seconds`).
     pub(super) worker_stale_after_seconds: i64,
+    /// When this Server last couldn't hear its workers (Server #2264).
+    pub(super) deaf: super::worker_silence::Deaf,
     /// How long a silent registration is kept before it is deleted
     /// (DW_WORKER_REGISTRATION_RETENTION_SECONDS, Server #553).
     pub(super) worker_registration_retention_seconds: i64,
@@ -755,6 +757,7 @@ where
             update_wait_seconds: 10,
             search_attribute_limit: 100,
             worker_stale_after_seconds: 30,
+            deaf: Default::default(),
             worker_registration_retention_seconds: super::query_authority::DEFAULT_WORKER_REGISTRATION_RETENTION_SECONDS,
             workflow_task_recovery_scan_limit: 5,
             repair_codec: Arc::new(Semaphore::new(1)),
@@ -816,6 +819,7 @@ where
             update_wait_seconds: self.update_wait_seconds,
             search_attribute_limit: self.search_attribute_limit,
             worker_stale_after_seconds: self.worker_stale_after_seconds,
+            deaf: self.deaf.clone(),
             worker_registration_retention_seconds: self.worker_registration_retention_seconds,
             workflow_task_recovery_scan_limit: self.workflow_task_recovery_scan_limit,
             repair_codec: self.repair_codec.clone(),
@@ -1020,8 +1024,13 @@ where
     }
 
     pub(super) async fn begin_with_permit(&self, queued: TransitionPermit) -> Result<Transaction<'static, DB>> {
-        DB::begin(&self.pool)
-            .await
+        let asked = std::time::Instant::now();
+        let inner = DB::begin(&self.pool).await;
+        // No heartbeat gets through either while the database is away.
+        if inner.is_err() || asked.elapsed() >= super::worker_silence::STALLED {
+            self.deaf.note();
+        }
+        inner
             .map(|inner| {
                 Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
                     Some(queued.begun()), Some(self.history_wakes.clone()))
@@ -1444,6 +1453,43 @@ where
         Ok(response)
     }
 
+    /// `externalCommandContract`: the type's contract from the most recently
+    /// heartbeated active worker, in the start's cohort when it has one.
+    pub(super) async fn attach_workflow_contract(
+        tx: &mut Transaction<'_, DB>,
+        queue: &str,
+        workflow_type: &str,
+        cohort: Option<&super::start_definition::Cohort>,
+        started: &mut Value,
+    ) -> Result<()> {
+        let instance = Self::query("SELECT namespace FROM workflow_instances WHERE id=$1")
+            .bind(text(started, "workflow_instance_id")?)
+            .fetch_one(&mut **tx)
+            .await?;
+        let namespace = DB::string(&instance, "namespace")?;
+        let workers = Self::query("SELECT build_id,supported_workflow_types,workflow_command_contracts FROM workflow_worker_registrations WHERE task_queue=$1 AND status='active' AND workflow_command_contracts IS NOT NULL AND last_heartbeat_at>$2 AND namespace=$3 ORDER BY last_heartbeat_at DESC,id DESC LIMIT 100")
+            .bind(queue).bind(DB::bind_time(now() - chrono::Duration::seconds(60))).bind(&namespace).fetch_all(&mut **tx).await?;
+        for worker in workers {
+            let build = DB::optional_string(&worker, "build_id")?;
+            if cohort.is_some_and(|cohort| !cohort.admits(build.as_deref())) {
+                continue;
+            }
+            if DB::document_row(&worker, "supported_workflow_types")?
+                .as_array()
+                .is_some_and(|types| types.iter().any(|value| value == workflow_type))
+            {
+                let contracts = DB::document_row(&worker, "workflow_command_contracts")?;
+                if let Some(fields) = super::update_contracts::started_fields(workflow_type, contracts.get(workflow_type)) {
+                    for (key, value) in fields {
+                        started[key] = value;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `WorkflowStartVersionPin::definitionFingerprintForCohort` over the
     /// queue's active registrations: unexpired or never heartbeated, and
     /// not draining or deregistered.
@@ -1758,9 +1804,9 @@ where
         // Read the scope, page and sequence watermark from the same committed
         // snapshot. A concurrent append must not turn an empty page into
         // a spurious page-budget refusal.
-        let (run, events, next) = {
+        let (run, events, mut next) = {
             let mut snapshot = self.begin_repeatable_read().await?;
-            let run = Self::query("SELECT compatibility,queue,import_source,imported_at,import_dedupe_key,last_history_sequence,details_pruned_at FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
+            let run = Self::query("SELECT status,compatibility,queue,import_source,imported_at,import_dedupe_key,last_history_sequence,details_pruned_at FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
                 .bind(run_id)
                 .bind(workflow_id)
                 .bind(self.namespace.as_ref())
@@ -1774,6 +1820,22 @@ where
             snapshot.commit().await?;
             (run, events, next)
         };
+        let pruned = DB::optional_instant(&run, "details_pruned_at")?.is_some();
+        // Server #2030: when following an open, unpruned run (`wait_new_event=1`),
+        // issue a cursor for the final page's last sequence so callers can wait
+        // for subsequent events without restarting from sequence 0.
+        if wait_seconds > 0
+            && next.is_none()
+            && !pruned
+            && matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting")
+        {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let cursor = events
+                .last()
+                .and_then(|event| event["sequence"].as_i64())
+                .unwrap_or_else(|| after_sequence.max(0));
+            next = Some(STANDARD.encode(cursor.to_string()));
+        }
         let compatibility = self.compatibility_fields(&run).await?;
         let public_events: Vec<Value> = events
             .into_iter()
@@ -1796,7 +1858,7 @@ where
         // Server #1365: retention pruned this run's events but kept its
         // history sequence. The page is empty and final, and says why, as the
         // export reports the same run.
-        if DB::optional_instant(&run, "details_pruned_at")?.is_some() {
+        if pruned {
             body["history_complete"] = json!(false);
             body["details_state"] = json!("pruned");
         }
@@ -2103,9 +2165,7 @@ where
         // declared signal without a parameter contract takes its arguments
         // as given.
         let durable = super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
-        let parameters = contract["declared_signal_contracts"]
-            .as_array()
-            .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name));
+        let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
         if verified.is_some_and(|target| target.run_id != current_run || parameters != Some(&target.contract)) {
             return Err(super::signal_payloads::stale_validation());
         }
@@ -2122,24 +2182,16 @@ where
                 "unknown_signal",
                 Some("rejected_unknown_signal"),
             ))
-        } else if parameters.is_none() {
-            None
         } else if let PreparedSignal::Plain(prepared) = prepared {
-            match validate_signal_arguments(&contract, name, &prepared.values) {
-                Ok(()) => None,
-                Err(super::RuntimeError::Refused {
-                    reason: "invalid_signal_arguments",
-                    ..
-                }) => {
-                    validation_errors = signal_argument_errors(&contract, name, &prepared.values);
-                    Some((
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid_signal_arguments",
-                        Some("rejected_invalid_arguments"),
-                    ))
-                }
-                Err(error) => return Err(error),
-            }
+            // A run that started before its worker had registered checks them
+            // by the contract that it bound since (`update_contracts`).
+            let bound = Self::later_contract(&mut **tx, current_run, &contract).await?;
+            let parameters = parameters.or_else(|| bound.as_ref()
+                .and_then(|bound| super::argument_contract::handler(bound, "declared_signal_contracts", name)));
+            super::argument_contract::violations("signal", parameters, name, &prepared.values).map(|errors| {
+                validation_errors = errors;
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments", Some("rejected_invalid_arguments"))
+            })
         } else {
             None
         };
@@ -2625,6 +2677,11 @@ where
         Ok(None)
     }
 
+    /// The contract that a run bound because its start captured none.
+    pub(super) async fn later_contract(connection: &mut DB::Connection, run_id: &str, started: &Value) -> Result<Option<Value>> {
+        if super::update_contracts::captured(started) { Ok(None) } else { Self::bound_contract(connection, run_id).await }
+    }
+
     /// `UnprojectedSignalDelivery::allows`: the server cannot load an
     /// external worker's workflow class, so a run delivers a received signal
     /// its worker declared even without an open wait. A run without a worker
@@ -2801,6 +2858,9 @@ where
             // pending and a later poll opens a new attempt.
             Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND status='leased'")
                 .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
+            // Expire leased queries held by the replaced process so an idle
+            // worker can claim a fresh attempt at once (Server #2236).
+            Self::expire_worker_query_leases(&mut tx, self.namespace.as_ref(), worker_id).await?;
         }
         Self::query(DB::WORKER_REGISTRATION_SQL)
             .bind(self.namespace.as_ref())
@@ -2872,6 +2932,7 @@ where
         }
         self.retire_incarnation(&mut tx, worker_id).await?;
         Self::revoke_worker_activity_leases(&mut tx, self.namespace.as_ref(), worker_id, None).await?;
+        Self::expire_worker_query_and_validation_leases(&mut tx, self.namespace.as_ref(), worker_id).await?;
         // Revocation expires the existing fence; later polling creates a new
         // attempt before work can be accepted from another worker.
         let recovered = DB::affected(Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE lease_owner=$2 AND namespace=$3 AND status='leased' AND task_type='workflow'")
@@ -2881,6 +2942,20 @@ where
         Ok(
             json!({"worker_id": worker_id, "outcome": "deregistered", "recovered_workflow_task_count": recovered}),
         )
+    }
+
+    /// Server #2236: expires a worker's leased update validation tasks and
+    /// leased query tasks inside `tx` so an idle worker can claim a fresh
+    /// attempt at once, while preserving lease ownership for refusal diagnostics.
+    pub(super) async fn expire_worker_query_and_validation_leases(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        worker_id: &str,
+    ) -> Result<()> {
+        let at = now();
+        Self::query("UPDATE workflow_update_validation_tasks SET lease_expires_at=$1,updated_at=$2 WHERE namespace=$3 AND lease_owner=$4 AND status='leased'")
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(namespace).bind(worker_id).execute(&mut **tx).await?;
+        Self::expire_worker_query_leases(tx, namespace, worker_id).await
     }
 
     /// A poll with the default page sizes and PHP's default 30-second wait.
@@ -2910,7 +2985,28 @@ where
         self.poll_with_trace_registration(body, kind, protocol_version, pages, default_wait, Default::default()).await
     }
 
-    pub(super) async fn poll_with_trace_registration(
+    /// Not an `async fn`: builds and boxes the poll future so callers (and
+    /// debug test threads' 2 MiB stacks) do not carry its state (Server #2075).
+    pub(super) fn poll_with_trace_registration<'a>(
+        &'a self,
+        body: Value,
+        kind: &'static str,
+        protocol_version: &'a str,
+        pages: super::history_pages::HistoryPages,
+        default_wait: u64,
+        grants: super::avro_json_strict::PollGrants<'a>,
+    ) -> super::group_commit::BoxedTurn<'a, Value> {
+        Box::pin(self.poll_with_trace_registration_inner(
+            body,
+            kind,
+            protocol_version,
+            pages,
+            default_wait,
+            grants,
+        ))
+    }
+
+    pub(super) async fn poll_with_trace_registration_inner(
         &self,
         body: Value,
         kind: &'static str,
@@ -2964,7 +3060,7 @@ where
         }
         if kind == "activity" && body["poll_request_id"].is_string()
             && let Some(fence) = fence.as_ref()
-            && let Some(task) = self.replay_activity_poll_read_only_on(admission.get(), &body, fence, true).await?
+            && let Some(task) = Box::pin(self.replay_activity_poll_read_only_on(admission.get(), &body, fence, true)).await?
         {
             return Ok(activity_server_time(kind, json!({"task":task,"poll_status":"leased","server_capabilities":capabilities_slot()})));
         }
@@ -2983,12 +3079,12 @@ where
             _ => None,
         };
         if let (Some(request), Some(fence)) = (poll_request.as_ref(), fence.as_ref())
-            && let Some(answer) = self.replay_workflow_poll_read_only_on(admission.get(), request, text(&body, "worker_id")?, text(&body, "task_queue")?, fence).await?
+            && let Some(answer) = Box::pin(self.replay_workflow_poll_read_only_on(admission.get(), request, text(&body, "worker_id")?, text(&body, "task_queue")?, fence)).await?
         {
             return replayed_poll(answer, encoding);
         }
         let mut cross_kind = if timeout > 0 {
-            self.poll_wake_snapshot(admission.get(), &body, kind).await?
+            Box::pin(self.poll_wake_snapshot(admission.get(), &body, kind)).await?
         } else {
             None
         };
@@ -3020,7 +3116,7 @@ where
             // Register the notification before probing.
             let wake = self.wake.notified();
             if self.stopping() {
-                return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
                     .map(|answer| activity_server_time(kind, answer));
             }
             let first_probe = std::mem::take(&mut first);
@@ -3028,18 +3124,18 @@ where
                 && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
             let (current, mut claimed) = match (&poll_request, first_activity_fence) {
                 (Some(request), _) if first_probe => {
-                    match self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until, grants).await? {
+                    match Box::pin(self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until, grants)).await? {
                         FirstProbe::Replayed(answer) => return replayed_poll(answer, encoding),
                         FirstProbe::Claimed(claimed) => (true, claimed),
                     }
                 }
                 (None, Some(fence)) => {
-                    let (current, ready) = self.first_activity_readiness(&body, fence, worker_id).await?;
+                    let (current, ready) = Box::pin(self.first_activity_readiness(&body, fence, worker_id)).await?;
                     check_storage_admission()?;
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
                     } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
-                        self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, grants).await
+                        Box::pin(self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, grants)).await
                     } else {
                         Ok(None)
                     };
@@ -3059,11 +3155,11 @@ where
                                 super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::WorkflowReadSlot).await;
                             }
                             let Some(connection) = self.probe_reads(first_probe, deadline).await? else {
-                                return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
+                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
                                     .map(|answer| activity_server_time(kind, answer));
                             };
                             let reads = reads.insert(connection);
-                            let (holds, row) = self.worker_poll_fence_check(reads.get(), fence, worker_id).await?;
+                            let (holds, row) = Box::pin(self.worker_poll_fence_check(reads.get(), fence, worker_id)).await?;
                             checked = row;
                             holds
                         }
@@ -3072,13 +3168,13 @@ where
                     let ready = if current && !first_probe {
                         if reads.is_none() {
                             let Some(connection) = self.probe_connection_by(deadline).await? else {
-                                return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
+                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
                                     .map(|answer| activity_server_time(kind, answer));
                             };
                             reads = Some(connection);
                         }
                         let reads = reads.as_mut().expect("the probe connection");
-                        self.task_poll_ready(reads.get(), &body, kind, poll_request.as_ref(), checked.as_ref()).await?
+                        Box::pin(self.task_poll_ready(reads.get(), &body, kind, poll_request.as_ref(), checked.as_ref())).await?
                     } else {
                         false
                     };
@@ -3093,7 +3189,7 @@ where
                     let claimed = if !current {
                         Err(super::worker_poll_fence::stale_claim())
                     } else if first_probe || ready {
-                        self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants).await
+                        Box::pin(self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants)).await
                     } else {
                         Ok(None)
                     };
@@ -3106,16 +3202,16 @@ where
             if current
                 && kind == "workflow"
                 && matches!(claimed, Ok(None))
-                && self.recover_abandoned_workflow_leases(text(&body, "task_queue")?).await?
+                && Box::pin(self.recover_abandoned_workflow_leases(text(&body, "task_queue")?)).await?
             {
-                claimed = self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants).await;
+                claimed = Box::pin(self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants)).await;
             }
             let claimed = match claimed {
                 // A fenced poll records stale_worker_registration like any
                 // other no-task answer: a live lease a duplicate committed
                 // under the same request ID replays instead.
                 Err(error) if super::worker_poll_fence::is_stale_claim(&error) => {
-                    return self.no_task_answer(&body, poll_request.as_ref(), super::worker_refusals::STALE, encoding).await;
+                    return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), super::worker_refusals::STALE, encoding)).await;
                 }
                 other => other?,
             };
@@ -3128,22 +3224,22 @@ where
                 return Ok(activity_server_time(kind, answer));
             }
             if tokio::time::Instant::now() >= deadline {
-                return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
                     .map(|answer| activity_server_time(kind, answer));
             }
             let changed = if cross_kind.is_some() {
                 let Some(mut reads) = self.probe_connection_by(deadline).await? else {
-                    return self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding).await
+                    return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
                         .map(|answer| activity_server_time(kind, answer));
                 };
-                let changed = self.poll_queue_changed(reads.get(), &body, kind, &mut cross_kind).await;
+                let changed = Box::pin(self.poll_queue_changed(reads.get(), &body, kind, &mut cross_kind)).await;
                 reads.finish().await;
                 changed?
             } else {
                 false
             };
             if changed && tokio::time::Instant::now() < deadline {
-                return self.no_task_answer(&body, poll_request.as_ref(), "task_queue_changed", encoding).await
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "task_queue_changed", encoding)).await
                     .map(|answer| activity_server_time(kind, answer));
             }
             // `LongPoller::until`: only a poll that would wait takes a wait
@@ -4179,14 +4275,8 @@ where
             if kind == "activity" && let Some(grant) = &tx.trace_grant {
                 task_payload[super::cooperative::CLAIM_KEY][super::observability_context::ACTIVITY_GRANT] = json!(grant);
             }
-            let cancelled_run = cancellation.is_some()
-                || !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting");
-            // In a cancelled run a claim starts the activity at once. Only a
-            // strict worker confirms there too, because its arguments may
-            // turn out not to fit in Avro JSON.
             let delivery = if tx.activity_delivery_admission
                 && session.is_none()
-                && (!cancelled_run || strict.is_some())
                 && let Some(activity) = activity.as_ref()
                 && DB::string(activity, "status")? == "pending"
             {
@@ -4202,6 +4292,13 @@ where
                 payload.remove(super::activity_deliveries::DELIVERY_KEY);
             }
             let count = if delivery.is_some() { attempt - 1 } else { attempt };
+            // Confirming it gives the activity its ordinary lease.
+            let expires = if delivery.is_some() {
+                let cleanup = if cancellation.is_some() { DB::optional_instant(&run, "cancellation_deadline_at")? } else { None };
+                expires.min(super::activity_deliveries::reservation_expiry(now(), cleanup))
+            } else {
+                expires
+            };
             if kind == "workflow" && cancellation.is_some() {
                 task_payload[super::cooperative::CLAIM_KEY]["carried_cancellation"] = json!(true);
             }
@@ -4583,7 +4680,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         let run = Self::active_run(&mut tx, &DB::string(&task, "workflow_run_id")?).await?;
         let expires = self.renewed_workflow_lease(&run, &task)?;
         tx.summary_changed(&DB::string(&run, "id")?);
@@ -4617,7 +4714,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let namespace = DB::string(&task, "namespace")?;
         let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_default();
@@ -4750,7 +4847,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
+        self.workflow_task_guard(&mut tx, &task, &body)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
         if promoted_refusal {
@@ -5018,8 +5115,42 @@ where
     /// deadline close, timeout cleanup and SDK behavior flags. It hands the
     /// transaction back instead of committing it, or `None` for a replay,
     /// which keeps nothing.
+    /// Not an `async fn`: builds and boxes the completion future so its callers
+    /// do not embed its frame on debug test threads' 2 MiB stacks (Server #2075).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn complete_or_checkpoint_in<'tx>(
+    pub(super) fn complete_or_checkpoint_in<'a, 'tx: 'a>(
+        &'a self,
+        task_id: &'a str,
+        body: Value,
+        transition_codec: Arc<Semaphore>,
+        external: super::external_resolution::PreparedCommands,
+        worker: Option<super::runtime_credentials::Principal>,
+        polling: super::carried_polls::Config<'a>,
+        limits: super::memo_limits::StructuralLimits,
+        checkpoint: Option<&'a super::scope_checkpoint::Checkpoint>,
+        transaction: Option<Transaction<'tx, DB>>,
+        continuation_after: Option<i64>,
+        grouped: bool,
+        admitted: Option<super::carried_polls::Carriers>,
+    ) -> super::group_commit::BoxedTurn<'a, (Option<Transaction<'tx, DB>>, Value)> {
+        Box::pin(self.complete_or_checkpoint_in_inner(
+            task_id,
+            body,
+            transition_codec,
+            external,
+            worker,
+            polling,
+            limits,
+            checkpoint,
+            transaction,
+            continuation_after,
+            grouped,
+            admitted,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn complete_or_checkpoint_in_inner<'tx>(
         &self,
         task_id: &str,
         body: Value,
@@ -5246,8 +5377,8 @@ where
         } else if activity_poll.is_some() || workflow_poll.is_some() {
             let owner = text(&body, "lease_owner")?;
             if super::carried_polls::paired_owners_match(activity_poll.as_ref(), workflow_poll.as_ref(), owner) {
-                (self.admit_activity_carrier(activity_poll, owner, protocol).await?,
-                    self.admit_workflow_carrier(workflow_poll, owner, polling).await?)
+                (Box::pin(self.admit_activity_carrier(activity_poll, owner, protocol)).await?,
+                    Box::pin(self.admit_workflow_carrier(workflow_poll, owner, polling)).await?)
             } else { (None, None) }
         } else { (None, None) };
         let (activity_poll, workflow_poll) = carriers;
@@ -5293,7 +5424,7 @@ where
             }
             return Ok((deferred.then_some(tx), response));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
+        self.workflow_task_guard(&mut tx, &task, &body)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
         // An exact recorded completion can be replayed above after flag authoring
@@ -5326,9 +5457,9 @@ where
         // PHP admits cancellation scopes before it guards worker-session
         // commands, and guards both before validating streams.
         Box::pin(Self::cancellation_scope_admission(&mut tx, &task, &body, commands, protocol)).await?;
-        self.guard_worker_session_commands(&mut tx, &task, task_id, &body, protocol, commands).await?;
+        Box::pin(self.guard_worker_session_commands(&mut tx, &task, task_id, &body, protocol, commands)).await?;
         // .github#232: explicit group failure policies, before anything changes.
-        self.guard_parallel_group_policies(&mut tx, &task, commands).await?;
+        Box::pin(self.guard_parallel_group_policies(&mut tx, &task, commands)).await?;
         // `MessageStreamService::validateCompletion`, before anything changes.
         let streams = super::message_streams::Completion::of(&body);
         let stream_instance = Self::run_columns(&mut tx, &DB::string(&task, "workflow_run_id")?,
@@ -5433,10 +5564,10 @@ where
             }
             tx
         } else {
-            self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"]).await?
+            Box::pin(self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"])).await?
         };
-        if let Some(response) = self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred,
-            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits }).await? {
+        if let Some(response) = Box::pin(self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred,
+            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits })).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
@@ -5444,7 +5575,7 @@ where
         // Server #1201: a completion that first notices the work deadline
         // enters timeout cleanup before its commands apply, so the outcome
         // does not depend on whether the idle wake ran first.
-        let run = if !deferred && self.enter_timeout_cleanup(&mut tx, &run, now()).await? {
+        let run = if !deferred && Box::pin(self.enter_timeout_cleanup(&mut tx, &run, now())).await? {
             Self::run_row(&mut tx, &run_id).await?
         } else {
             run
@@ -5525,7 +5656,7 @@ where
         // prepared scope admits no new member, and an undelivered preparation
         // reserves its boundary for every command.
         let non_terminal: Vec<&Value> = commands.iter().filter(|command| !is_terminal(command)).collect();
-        let (scope_refusal, mut sequence) = Self::cancellation_scope_completion_refusal(&mut tx, &run_id, &non_terminal, None).await?;
+        let (scope_refusal, mut sequence) = Box::pin(Self::cancellation_scope_completion_refusal(&mut tx, &run_id, &non_terminal, None)).await?;
         if let Some(reason) = scope_refusal {
             return Err(super::RuntimeError::Protocol {
                 status: StatusCode::CONFLICT,
@@ -5547,6 +5678,13 @@ where
         let mut created = Vec::new();
         let codec = transition_codec.clone();
         Self::record_task_inputs(&mut tx, &run_id, task_id, &task_payload).await?;
+        if !streams.cursors.is_empty()
+            && let Some(position) = self
+                .apply_consumed_stream_signals(&mut tx, &stream_instance, &run, task_id, &streams)
+                .await?
+        {
+            Self::advance_message_cursor(&mut tx, &run, task_id, position).await?;
+        }
         if let Some(handle) = selection_handle.filter(|_| !selection_waiting) {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
         }
@@ -5594,16 +5732,16 @@ where
             } else if command["type"] == "continue_as_new" {
                 sequence += 1;
                 if !continues {
-                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), Some("A cancelled workflow can't continue as new."), None).await?;
+                    Box::pin(Self::finish_root_cancellation(&mut tx, &run, Some(&task), Some("A cancelled workflow can't continue as new."), None)).await?;
                 } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
                     Self::mark_run_waiting(&mut tx, &run_id).await?;
                 } else {
                     let build = continued_build.as_ref().expect("resolved continue-as-new build");
                     let prepared = external.get(&(index, "arguments")).filter(|payload| payload.protected);
-                    created.push(self.continue_run(&mut tx, &run, &task, command, sequence, build, prepared).await?);
+                    created.push(Box::pin(self.continue_run(&mut tx, &run, &task, command, sequence, build, prepared)).await?);
                 }
             } else if command["type"] != "complete_workflow" {
-                self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created)
+                Box::pin(self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created))
                     .await
                     .map_err(|error| super::search_attribute_upserts::with_memo_commands(commands, error))?;
                 // The completion leaves the run waiting on what it scheduled
@@ -5617,7 +5755,7 @@ where
                 }
             } else {
                 if too_late.is_none() && Self::cancellation_request(&run)?.is_some() {
-                    Self::finish_root_cancellation(&mut tx, &run, Some(&task), None, None).await?;
+                    Box::pin(Self::finish_root_cancellation(&mut tx, &run, Some(&task), None, None)).await?;
                 } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
                     // A signal arrived after the worker read history: give it
                     // a turn before the close (Server 2.10.0).
@@ -5635,7 +5773,7 @@ where
                         self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri)
                             .await?;
                     }
-                    Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at).await?;
+                    Box::pin(Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at)).await?;
                     let mut completed = json!({"output": wire(&output), "payload_codec": "avro", "task":Self::task_snapshot(&task)?});
                     if let Some(too_late) = &too_late {
                         completed[super::claims::TOO_LATE] = too_late.clone();
@@ -5651,9 +5789,9 @@ where
                     .await?;
                     Self::query("UPDATE workflow_runs SET status='completed',closed_reason='completed',output=$1,closed_at=$2 WHERE id=$3")
                     .bind(&output).bind(DB::bind_time(closed_at)).bind(&run_id).execute(&mut *tx).await?;
-                    Self::close_pending_updates(&mut tx, &run_id, Some(&task)).await?;
-                    Self::enforce_parent_close_policies(&mut tx, &run, "completed", 0).await?;
-                    Self::complete_child(&mut tx, &run, &output, closed_at).await?;
+                    Box::pin(Self::close_pending_updates(&mut tx, &run_id, Some(&task))).await?;
+                    Box::pin(Self::enforce_parent_close_policies(&mut tx, &run, "completed", 0)).await?;
+                    Box::pin(Self::complete_child(&mut tx, &run, &output, closed_at)).await?;
                 }
             }
         }
@@ -5665,7 +5803,7 @@ where
             .iter()
             .find(|command| command["type"] == "fail_workflow")
         {
-            Self::apply_workflow_failure(&mut tx, &run, &task, command, too_late.as_ref()).await?
+            Box::pin(Self::apply_workflow_failure(&mut tx, &run, &task, command, too_late.as_ref())).await?
         } else {
             false
         };
@@ -5735,19 +5873,19 @@ where
         // `MessageStreamService::recordCompletion`: only a continued run
         // changes the instance's current run, which then receives the streams.
         if !streams.is_empty() || commands.iter().any(|command| command["type"] == "continue_as_new") {
-            self.record_stream_completion(&mut tx, &stream_instance, &run_id, task_id, &streams, transition_codec_for_streams, limits)
+            Box::pin(self.record_stream_completion(&mut tx, &stream_instance, &run_id, task_id, &streams, transition_codec_for_streams, limits))
                 .await?;
         }
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
-        Self::release_held_activities(&mut tx, &run).await?;
+        Box::pin(Self::release_held_activities(&mut tx, &run)).await?;
         tx.summary_changed(&run_id);
         // With a tail, only an activity this completion created can be
         // carried, so the tail ends in its `ActivityStarted`.
         let carried = match activity_poll.as_ref() {
-            Some(poll) => self.claim_carried_activity(&mut tx, poll, &DB::string(&task, "lease_owner")?,
-                tail.is_some().then_some(created.as_slice())).await?,
+            Some(poll) => Box::pin(self.claim_carried_activity(&mut tx, poll, &DB::string(&task, "lease_owner")?,
+                tail.is_some().then_some(created.as_slice()))).await?,
             None => super::carried_polls::Outcome::Declined,
         };
         let carried_workflow = if matches!(&carried, super::carried_polls::Outcome::Leased(_)) {
@@ -5756,21 +5894,21 @@ where
             super::carried_polls::Outcome::Declined
         } else {
             match workflow_poll.as_ref() {
-                Some(poll) => self.claim_carried_workflow(&mut tx, poll, &DB::string(&task, "lease_owner")?).await?,
+                Some(poll) => Box::pin(self.claim_carried_workflow(&mut tx, poll, &DB::string(&task, "lease_owner")?)).await?,
                 None => super::carried_polls::Outcome::Declined,
             }
         };
         // Server #1181: after every write of the completion, before the claim
         // records the boundary the worker's cache then holds.
         let tail = match tail {
-            Some(request) => Some(self.continuation_tail(
+            Some(request) => Some(Box::pin(self.continuation_tail(
                 &mut tx, &run_id, &DB::string(&task, "namespace")?, request.after_sequence,
-            ).await?),
+            )).await?),
             None => None,
         };
         if let Some(metrics) = sticky_metrics {
             let cached_through = tail.as_ref().map(super::continuation_tail::Tail::cached_through);
-            Self::record_sticky_cache(&mut tx, self.namespace.as_ref(), &run_id, task_id, &body, &run_status, metrics, cached_through).await?;
+            Box::pin(Self::record_sticky_cache(&mut tx, self.namespace.as_ref(), &run_id, task_id, &body, &run_status, metrics, cached_through)).await?;
         }
         let mut receipt = json!({COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": created});
         // Store the original logical boundary separately from the live poll
@@ -6761,7 +6899,7 @@ where
             }
         };
         let refusal = if DB::string(&task, "task_type")? == "workflow" {
-            Self::workflow_task_guard(&mut tx, &task, claim, self.worker_stale_after_seconds)
+            self.workflow_task_guard(&mut tx, &task, claim)
                 .await
                 .err()
                 .filter(|error| !matches!(error, super::RuntimeError::Database(_) | super::RuntimeError::TransitionQueueTimeout))
@@ -6776,14 +6914,15 @@ where
     /// PHP's workflow task ownership guard, in PHP's order: a task that is
     /// no longer leased first (run_closed when its run has closed), then the
     /// lease's expiry, owner and attempt, and finally the owner's
-    /// registration: a claim whose owner is no longer fresh
-    /// (`WorkerPollFence::isFresh`) is refused `stale_worker_registration`, and
-    /// one whose owner has no record `worker_not_registered`.
+    /// registration: a claim whose owner was superseded is refused
+    /// `stale_worker_registration`, and one whose owner has no record
+    /// `worker_not_registered`. PHP also refused an owner with an old
+    /// heartbeat; here the lease decides (Server #2264).
     pub(super) async fn workflow_task_guard(
+        &self,
         tx: &mut Transaction<'_, DB>,
         task: &DB::Row,
         body: &Value,
-        stale_after_seconds: i64,
     ) -> Result<()> {
         use super::query_authority::wire;
         let lease_owner = text(body, "lease_owner")?;
@@ -6858,13 +6997,50 @@ where
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
-            && let Some(reason) = Self::lease_owner_refusal(tx, &DB::string(task, "namespace")?, lease_owner, stale_after_seconds).await?
+            && let Some(reason) = self.lease_owner_refusal(tx, &DB::string(task, "namespace")?, lease_owner).await?
         {
             return Err(refused(
                 "Workflow task lease owner is no longer an active worker.",
                 reason,
                 json!({"task_status":"leased","lease_owner":lease_owner,"lease_expires_at":wire(expires)}),
             ));
+        }
+        Ok(())
+    }
+
+    /// Notes a worker that is back at `at` after a silence: others may be on
+    /// their way back, too.
+    pub(super) fn heard_from(&self, last: Option<DateTime<Utc>>, at: DateTime<Utc>) {
+        if last.is_some_and(|last| last < at - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1))) {
+            self.deaf.note();
+        }
+    }
+
+    /// Counts a request that carried `worker_id`'s current registration token
+    /// as a heartbeat. The caller has checked the token in this transaction.
+    pub(super) async fn hear(&self, tx: &mut Transaction<'_, DB>, namespace: &str, worker_id: &str,
+        last: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<()>
+    {
+        self.heard_from(last, at);
+        Self::query("UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2 WHERE namespace=$3 AND worker_id=$4")
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(namespace).bind(worker_id).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Whether an old heartbeat says that its worker is gone (`worker_silence`).
+    pub(super) fn silence_counts(&self) -> bool {
+        !self.deaf.within(Duration::from_secs(self.worker_stale_after_seconds.max(1).unsigned_abs()))
+    }
+
+    /// At start: if no active worker was heard for half a stale window, the
+    /// Servers were away, not the workers.
+    pub(super) async fn note_an_outage_before_the_start(&self) -> Result<()> {
+        let newest = Self::query("SELECT last_heartbeat_at FROM workflow_worker_registrations WHERE status='active' AND last_heartbeat_at IS NOT NULL ORDER BY last_heartbeat_at DESC LIMIT 1")
+            .fetch_optional(&self.pool).await?;
+        let Some(newest) = newest else { return Ok(()); };
+        let heard = DB::optional_instant(&newest, "last_heartbeat_at")?;
+        if heard.is_some_and(|heard| heard < now() - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1) / 2)) {
+            self.deaf.note();
         }
         Ok(())
     }
@@ -6880,6 +7056,9 @@ where
     /// superseded and the task repaired (`expired_workflow_task_lease`), ready
     /// for the next claim. Whether anything was recovered.
     async fn recover_abandoned_workflow_leases(&self, queue: &str) -> Result<bool> {
+        if !self.silence_counts() {
+            return Ok(false);
+        }
         // The reads outside the transition lock share one budgeted probe
         // connection, back in the pool before the first recovery
         // transaction, so a held workflow poll's recovery check never
@@ -7962,126 +8141,6 @@ pub(super) async fn prepare_rejected_command(
     })
     .await
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, unavailable))?
-}
-
-fn signal_argument_errors(contract: &Value, name: &str, values: &[crate::codec::Value]) -> Value {
-    let parameters = contract["declared_signal_contracts"]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name))
-        .and_then(|contract| contract["parameters"].as_array())
-        .expect("validated signal contract");
-    let mut errors = serde_json::Map::new();
-    for (index, parameter) in parameters.iter().enumerate() {
-        let label = parameter["name"].as_str().unwrap_or("arguments");
-        let Some(value) = values.get(index) else {
-            if parameter["required"] == true {
-                errors.insert(
-                    label.into(),
-                    json!([format!("The {label} argument is required.")]),
-                );
-            }
-            continue;
-        };
-        use crate::codec::Value as Payload;
-        let valid = if matches!(value, Payload::Null) {
-            parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "")
-        } else {
-            match parameter["type"].as_str() {
-                None | Some("mixed") => true,
-                Some("array") => matches!(value, Payload::Array(_) | Payload::Map(_)),
-                Some("int") => matches!(value, Payload::Long(_)),
-                Some("float") => matches!(value, Payload::Long(_) | Payload::Double(_)),
-                Some("bool") => matches!(value, Payload::Boolean(_)),
-                Some("string") => matches!(value, Payload::String(_)),
-                _ => false,
-            }
-        };
-        if !valid {
-            let kind = parameter["type"].as_str().unwrap_or("mixed");
-            errors.insert(
-                label.into(),
-                json!([format!("The {label} argument must be of type {kind}.")]),
-            );
-        }
-    }
-    if errors.is_empty() {
-        errors.insert("arguments".into(), json!(["Unexpected signal arguments."]));
-    }
-    Value::Object(errors)
-}
-
-fn validate_signal_arguments(
-    contract: &Value,
-    name: &str,
-    values: &[crate::codec::Value],
-) -> Result<()> {
-    validate_arguments(
-        contract,
-        "declared_signal_contracts",
-        name,
-        values,
-        "unsupported_signal_contract",
-        "invalid_signal_arguments",
-    )
-}
-
-pub(super) fn validate_arguments(
-    contract: &Value,
-    field: &str,
-    name: &str,
-    values: &[crate::codec::Value],
-    unsupported: &'static str,
-    invalid: &'static str,
-) -> Result<()> {
-    let parameters = contract[field]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name))
-        .and_then(|contract| contract["parameters"].as_array())
-        .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported))?;
-    let variadic = parameters
-        .last()
-        .is_some_and(|parameter| parameter["variadic"] == true);
-    let fixed_count = parameters.len() - usize::from(variadic);
-    if parameters.iter().enumerate().any(|(index, parameter)| {
-        parameter["default_available"] == true
-            || (parameter["variadic"] == true && index + 1 != parameters.len())
-            || (variadic && index < fixed_count && parameter["required"] != true)
-    }) {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported));
-    }
-    if values.len() < fixed_count || (!variadic && parameters.len() != values.len()) {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-    }
-    for (index, value) in values.iter().enumerate() {
-        let parameter = &parameters[index.min(fixed_count)];
-        if matches!(value, crate::codec::Value::Null) {
-            if parameter["allows_null"]
-                .as_bool()
-                .unwrap_or(parameter["type"].is_null() || parameter["type"] == "")
-            {
-                continue;
-            }
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-        }
-        use crate::codec::Value as Payload;
-        let valid = match parameter["type"].as_str() {
-            None | Some("mixed") => true,
-            Some("array") => matches!(value, Payload::Array(_) | Payload::Map(_)),
-            Some("int") => matches!(value, Payload::Long(_)),
-            Some("float") => matches!(value, Payload::Double(_) | Payload::Long(_)),
-            Some("bool") => matches!(value, Payload::Boolean(_)),
-            Some("string") => matches!(value, Payload::String(_)),
-            _ => {
-                return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported));
-            }
-        };
-        if !valid {
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]

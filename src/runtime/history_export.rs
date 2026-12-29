@@ -663,12 +663,13 @@ fn manifest(bundle: &Value) -> Value {
     let section = |name: &str| bundle[name].as_array().cloned().unwrap_or_default();
     for (index, event) in section("history_events").iter().enumerate() {
         let kind = event["type"].as_str().unwrap_or_default();
+        let payload = &event["payload"];
         let fields: &[&str] = match kind {
             "WorkflowCompleted" => &["output"],
             "ChildRunCompleted" => &["output", "result"],
+            "ChildWorkflowScheduled" if payload.get("arguments").is_some_and(|value| !value.is_null()) => &["arguments"],
             _ => continue,
         };
-        let payload = &event["payload"];
         let codec = text(&payload["payload_codec"]).or((kind == "WorkflowCompleted").then_some(output_codec));
         for field in fields {
             entries.push(manifest_entry(format!("history_events.{index}.payload.{field}"), codec, &payload[*field]));

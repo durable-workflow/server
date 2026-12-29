@@ -103,6 +103,7 @@ async fn every_answer_to_a_cancellation_puts_the_held_activity_back() {
         }
         assert_eq!(held(&database).await, 0, "{way}");
         let taken = takes_at_once(&app, &first, way).await;
+        does(&app, &taken, &first, "admit", json!({})).await;
         does(&app, &taken, &first, "complete", json!({"result":envelope(Payload::Null)})).await;
         assert_eq!(count(&app, "holds", &run, "ActivityCompleted").await, 1, "{way}");
         let (_, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
@@ -254,6 +255,7 @@ async fn a_request_holds_every_activity_that_it_may_end() {
     cancel(&app, &database, "many").await;
     assert_eq!(held(&database).await, 119);
     let task = takes_at_once(&app, &first, "the one that goes on").await;
+    does(&app, &task, &first, "admit", json!({})).await;
     does(&app, &task, &first, "heartbeat", json!({})).await;
     takes_nothing(&app, "first", &first, "the others wait").await;
     waits(&app, &claim(&app, &run).await).await;
@@ -352,4 +354,113 @@ async fn turn_completes(app: &Router, task: &Value, commands: Value) {
     let (status, body) = request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
         completion(task, commands), "1.24").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn turn_deliver(app: &Router, task: &Value, request_id: &Value, sequence: i64, call_kind: &str) -> (StatusCode, Value) {
+    request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "request_id":request_id,"sequence":sequence,"call_kind":call_kind}), "1.20").await
+}
+
+// Server #2245: a portable history import keeps a pending cancellation with
+// the same request ID and cleanup deadline, and lets the target Server deliver it.
+#[tokio::test]
+async fn a_portable_import_keeps_a_pending_cancellation() {
+    let (source_db, target_db) = (TestDatabase::new().await, TestDatabase::new().await);
+    let source_runtime = strict(source_db.open().await.unwrap().with_workflow_turn_negotiation());
+    let source = router(source_runtime.clone());
+    turn_reader(&source).await;
+    let run = start(&source, "pending-cancel").await["run_id"].clone();
+    let task = turn_claim(&source).await;
+    turn_completes(&source, &task, json!([clean()])).await;
+    picked_up(&source_db).await;
+    let (status, cancelled) = request(&source, "POST", "/api/workflows/pending-cancel/cancel",
+        json!({"reason":"stop","cleanup_timeout_seconds":180})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{cancelled}");
+    let expected_request_id = cancelled["cancellation_request"]["request_id"].clone();
+    let expected_deadline = cancelled["cancellation_request"]["cleanup_deadline_at"].clone();
+
+    let (status, bundle) = request(&source, "GET",
+        &format!("/api/workflows/pending-cancel/runs/{}/history/export?schema_version=3", run.as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+
+    let target_runtime = strict(target_db.open().await.unwrap().with_workflow_turn_negotiation());
+    let target = router(target_runtime.clone());
+    let (status, imported) = request(&target, "POST", "/api/workflows/import/history", json!({"bundle":bundle})).await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    turn_reader(&target).await;
+    let task = turn_claim(&target).await;
+    assert_eq!(task["resume_source_kind"], "cancellation_request", "{task}");
+    assert_eq!(task["cancellation_request"]["request_id"], expected_request_id, "{task}");
+    assert_eq!(task["cancellation_request"]["cleanup_deadline_at"], expected_deadline, "{task}");
+    assert!(task["cancellation_request"]["delivery_sequence"].is_null(), "{task}");
+    assert!(task["cancellation_request"]["delivered_at"].is_null(), "{task}");
+    let (status, delivered) = turn_deliver(&target, &task, &expected_request_id, 1, "activity").await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let (status, closed) = request_protocol(&target, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        completion(&task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["run_status"], "cancelled", "{closed}");
+    source_runtime.close().await;
+    target_runtime.close().await;
+    source_db.remove().await;
+    target_db.remove().await;
+}
+
+// Server #2245: a cancellation that was already delivered before export stays
+// delivered on the target Server and is not delivered a second time.
+#[tokio::test]
+async fn a_portable_import_does_not_redeliver_a_cancellation() {
+    let (source_db, target_db) = (TestDatabase::new().await, TestDatabase::new().await);
+    let source_runtime = strict(source_db.open().await.unwrap().with_workflow_turn_negotiation());
+    let source = router(source_runtime.clone());
+    turn_reader(&source).await;
+    let run = start(&source, "delivered-cancel").await["run_id"].clone();
+    let task = turn_claim(&source).await;
+    turn_completes(&source, &task, json!([clean()])).await;
+    picked_up(&source_db).await;
+    let (status, cancelled) = request(&source, "POST", "/api/workflows/delivered-cancel/cancel",
+        json!({"reason":"stop","cleanup_timeout_seconds":180})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{cancelled}");
+    let expected_request_id = cancelled["cancellation_request"]["request_id"].clone();
+    let expected_deadline = cancelled["cancellation_request"]["cleanup_deadline_at"].clone();
+
+    let task = turn_claim(&source).await;
+    let (status, delivered) = turn_deliver(&source, &task, &expected_request_id, 1, "activity").await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    turn_completes(&source, &task, json!([clean()])).await;
+
+    let (status, bundle) = request(&source, "GET",
+        &format!("/api/workflows/delivered-cancel/runs/{}/history/export?schema_version=3", run.as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+
+    let target_runtime = strict(target_db.open().await.unwrap().with_workflow_turn_negotiation());
+    let target = router(target_runtime.clone());
+    let (status, imported) = request(&target, "POST", "/api/workflows/import/history", json!({"bundle":bundle})).await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    turn_reader(&target).await;
+    let first = registers(&target, "first", false).await;
+    let cleanup = takes_at_once(&target, &first, "cleanup activity on target").await;
+    does(&target, &cleanup, &first, "admit", json!({})).await;
+    does(&target, &cleanup, &first, "complete", json!({"result":envelope(Payload::Null)})).await;
+
+    let task = turn_claim(&target).await;
+    assert_eq!(task["cancellation_request"]["request_id"], expected_request_id, "{task}");
+    assert_eq!(task["cancellation_request"]["cleanup_deadline_at"], expected_deadline, "{task}");
+    assert_eq!(task["cancellation_request"]["delivery_sequence"], 1, "{task}");
+    assert!(task["cancellation_request"]["delivered_at"].is_string(), "{task}");
+    let (status, second) = turn_deliver(&target, &task, &expected_request_id, 2, "activity").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{second}");
+    assert_eq!(second["reason"], "cancellation_delivery_mismatch", "{second}");
+    let (status, closed) = request_protocol(&target, "POST",
+        &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+        completion(&task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])), "1.24").await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["run_status"], "cancelled", "{closed}");
+    assert_eq!(count(&target, "delivered-cancel", &run, "CooperativeCancellationDelivered").await, 1);
+    source_runtime.close().await;
+    target_runtime.close().await;
+    source_db.remove().await;
+    target_db.remove().await;
 }

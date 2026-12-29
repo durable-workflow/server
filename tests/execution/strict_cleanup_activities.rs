@@ -1,6 +1,6 @@
 //! A strict Avro JSON worker gets the activities of a cancelled run's cleanup
 //! as it gets any other: reserved, in Avro JSON, and started when it confirms.
-//! Workers that read binary Avro keep their claim, which starts at once.
+//! Workers that read binary Avro confirm them too, if they can.
 use super::steps_before_cancellation::{call, cancel, clean, closes_cancelled, completes, delivers, finish_clean, opens, payloads, worker};
 use super::*;
 use durable_workflow_server::runtime::StructuralLimits;
@@ -198,9 +198,10 @@ async fn a_cleanup_reserved_and_never_confirmed_goes_to_the_next_worker_uncounte
     database.remove().await;
 }
 
-// The five SDKs read binary Avro. In a cleanup their claim starts the activity.
+// The five SDKs read binary Avro. In a cleanup they confirm, too. Only the claim
+// of a worker that can't confirm starts the activity.
 #[tokio::test]
-async fn other_workers_keep_their_claim_in_a_cleanup() {
+async fn other_workers_confirm_in_a_cleanup_if_they_can() {
     let database = TestDatabase::new().await;
     let runtime = strict(database.open().await.unwrap());
     let app = router(runtime.clone());
@@ -222,12 +223,11 @@ async fn other_workers_keep_their_claim_in_a_cleanup() {
     assert_eq!(count(&app, "mixed", &run, "ActivityStarted").await, 0);
 
     let claimed = polls(&app, "sdk", &sdk, "claim").await;
-    assert_eq!((claimed.get("admission_required"), &claimed["attempt_number"], &claimed["arguments"]["codec"]), (None, &json!(1), &json!("avro")), "{claimed}");
-    assert!((45..=60).contains(&seconds_left(&claimed)), "{claimed}");
-    let (_, payload) = text_rows(&database, "SELECT id,CAST(payload AS TEXT) FROM workflow_tasks WHERE status='leased'",
-        "SELECT id,payload::text FROM workflow_tasks WHERE status='leased'",
-        "SELECT CAST(id AS CHAR),CAST(payload AS CHAR) FROM workflow_tasks WHERE status='leased'").await.remove(0);
-    assert!(!payload.contains("_native_activity_delivery"), "{payload}");
+    assert_eq!((&claimed["admission_required"], &claimed["attempt_number"], &claimed["arguments"]["codec"]), (&json!(true), &json!(1), &json!("avro")), "{claimed}");
+    assert!((5..=10).contains(&seconds_left(&claimed)), "{claimed}");
+    assert_eq!(count(&app, "mixed", &run, "ActivityStarted").await, 0);
+    let admitted = does(&app, &claimed, &sdk, "admit", json!({})).await;
+    assert!((45..=60).contains(&seconds_left(&admitted)), "{admitted}");
     assert_eq!(count(&app, "mixed", &run, "ActivityStarted").await, 1);
     does(&app, &claimed, &sdk, "complete", json!({"result":envelope(Payload::Null)})).await;
     completes(&app, &cooperative_poll(&app, "workflow").await, json!([clean()])).await;
@@ -244,18 +244,20 @@ async fn nothing_starts_once_the_run_or_its_cleanup_has_ended() {
     let app = router(runtime.clone());
     worker(&app).await;
     let token = registers(&app, "script", true).await;
-    for workflow in ["terminated", "too-late"] {
+    let sdk = registers(&app, "sdk", false).await;
+    for (workflow, id, token) in [("terminated", "script", &token), ("too-late", "script", &token), ("terminated-sdk", "sdk", &sdk), ("too-late-sdk", "sdk", &sdk)] {
         let (run, task) = cleaning(&app, &database, workflow).await;
         completes(&app, &task, json!([clean()])).await;
-        let reserved = reserves(&app, "script", &token).await;
-        if workflow == "terminated" {
-            let (status, body) = request(&app, "POST", "/api/workflows/terminated/terminate", json!({"reason":"now"})).await;
+        let reserved = super::reserved_before_cancellation::takes(&app, id, token).await;
+        assert_eq!(reserved["admission_required"], true, "{workflow}: {reserved}");
+        if workflow.starts_with("terminated") {
+            let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({"reason":"now"})).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            refused(&app, &reserved, &token, "admit", "task_not_leased").await;
+            refused(&app, &reserved, token, "admit", "task_not_leased").await;
         } else {
             database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_runs SET cancellation_deadline_at={LONG_AGO} WHERE id='{}'", run.as_str().unwrap()))).await;
             // The deadline's own sweep can close the run first.
-            let (status, body) = acts(&app, &reserved, &token, "admit", json!({})).await;
+            let (status, body) = acts(&app, &reserved, token, "admit", json!({})).await;
             assert!(status == StatusCode::CONFLICT && ["cancellation_deadline_expired", "run_closed", "task_not_leased"].contains(&body["reason"].as_str().unwrap()), "{body}");
         }
         for _ in 0..200 {
@@ -265,7 +267,7 @@ async fn nothing_starts_once_the_run_or_its_cleanup_has_ended() {
         let described = request(&app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await.1;
         assert_eq!(described["is_terminal"], true, "{workflow}: {described}");
         assert_eq!(count(&app, workflow, &run, "ActivityStarted").await, 0, "{workflow}");
-        assert!(polls(&app, "script", &token, &format!("after-{workflow}")).await.is_null(), "{workflow}");
+        assert!(polls(&app, id, token, &format!("after-{workflow}")).await.is_null(), "{workflow}");
     }
 
     // Reserved before the cancellation: it may not start any more.
@@ -308,7 +310,8 @@ async fn a_strict_worker_does_an_abandoned_activity_of_a_closed_run() {
         closes_cancelled(&app, &task).await;
         if workflow == "claimed" {
             let claimed = polls(&app, "sdk", &sdk, "claim").await;
-            assert_eq!((claimed.get("admission_required"), &claimed["attempt_number"]), (None, &json!(1)), "{claimed}");
+            assert_eq!((&claimed["admission_required"], &claimed["attempt_number"]), (&json!(true), &json!(1)), "{claimed}");
+            assert_eq!(does(&app, &claimed, &sdk, "admit", json!({})).await["outcome"], "admitted");
             assert_eq!(count(&app, workflow, &run, "ActivityStarted").await, 1);
             does(&app, &claimed, &sdk, "complete", json!({"result":envelope(Payload::Null)})).await;
         }
@@ -327,6 +330,60 @@ async fn a_strict_worker_does_an_abandoned_activity_of_a_closed_run() {
     finishes(&app, &task, &token).await;
     for kind in ["ActivityStarted", "ActivityCompleted"] {
         assert_eq!(count(&app, "abandoned", &run, kind).await, 1, "{kind}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// A refund with one attempt, in a cleanup of 30 seconds. A worker that stops
+// gives it back, one that is lost says nothing, and one confirms after its time.
+// That is refused. Another worker does the refund each time, and it's still the
+// first attempt.
+#[tokio::test]
+async fn a_worker_that_goes_away_before_it_confirms_costs_a_short_cleanup_no_attempt() {
+    let database = TestDatabase::new().await;
+    let runtime = strict(database.open().await.unwrap());
+    let app = router(runtime.clone());
+    worker(&app).await;
+    let first = registers(&app, "first", false).await;
+    let second = registers(&app, "second", false).await;
+    for workflow in ["stops", "is-lost", "confirms-late"] {
+        let run = start(&app, workflow).await["run_id"].clone();
+        completes(&app, &cooperative_poll(&app, "workflow").await, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+        let (status, requested) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"),
+            json!({"reason":"stop","cleanup_timeout_seconds":30})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+        let task = cooperative_poll(&app, "workflow").await;
+        delivers(&app, &task, &requested["cancellation_request"]["request_id"], 1).await;
+        let mut refund = clean();
+        refund["retry_policy"] = json!({"max_attempts":1});
+        completes(&app, &task, json!([refund])).await;
+
+        let reserved = super::reserved_before_cancellation::takes(&app, "first", &first).await;
+        assert_eq!(reserved["admission_required"], true, "{workflow}: {reserved}");
+        assert!(seconds_left(&reserved) <= 10, "{workflow}: {reserved}");
+        let since = std::time::Instant::now();
+        if workflow == "stops" {
+            assert_eq!(does(&app, &reserved, &first, "release", json!({})).await["outcome"], "released");
+        } else if workflow == "confirms-late" {
+            tokio::time::sleep(std::time::Duration::from_millis(10_100)).await;
+            let (status, body) = acts(&app, &reserved, &first, "admit", json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(count(&app, workflow, &run, "ActivityStarted").await, 0, "{body}");
+        }
+        let mut taken = Value::Null;
+        while taken.is_null() && since.elapsed().as_secs() < 25 {
+            taken = polls(&app, "second", &second, &format!("{workflow}-{}", ulid::Ulid::new())).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let waited = since.elapsed().as_secs();
+        assert!(waited <= if workflow == "stops" { 5 } else { 15 }, "{workflow}: {waited} seconds until another worker had it");
+        assert_eq!(taken["attempt_number"], 1, "{workflow}: {taken}");
+        refused(&app, &reserved, &first, "admit", "stale_activity_delivery").await;
+        does(&app, &taken, &second, "admit", json!({})).await;
+        does(&app, &taken, &second, "complete", json!({"result":envelope(Payload::Null)})).await;
+        assert_eq!(count(&app, workflow, &run, "ActivityStarted").await, 1, "{workflow}");
+        cleaned_up(&app, workflow, &run).await;
     }
     runtime.close().await;
     database.remove().await;

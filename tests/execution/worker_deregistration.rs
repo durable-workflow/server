@@ -806,3 +806,199 @@ async fn expired_receipt_refuses_then_bounded_cleanup_preserves_newer_original_l
     drop(app);
     database.remove().await;
 }
+
+// Server #2236: a worker's fenced sign-off frees its leased queries and update
+// validation tasks at once so an idle worker can claim them without waiting
+// for the lease to expire; registering the same worker ID again does the same
+// for queries; a late answer from the signed-off or replaced worker is refused.
+#[tokio::test]
+async fn deregister_and_reregister_release_leased_queries_and_update_validations() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+
+    let register_query_and_validator = |worker: &str, queue: &str| {
+        let app = app.clone();
+        let worker = worker.to_owned();
+        let queue = queue.to_owned();
+        async move {
+            let int_param = json!({"name":"value","type":"int","required":true,"variadic":false,
+                "default_available":false,"allows_null":false});
+            let (status, body) = request(&app, "POST", "/api/worker/register", json!({
+                "worker_id": worker,
+                "task_queue": queue,
+                "runtime": "python",
+                "supported_workflow_types": ["echo"],
+                "supported_activity_types": [],
+                "capabilities": ["query_tasks", "workflow_updates", "update_validation_tasks"],
+                "workflow_command_contracts": {
+                    "echo": {
+                        "signals": ["finish"],
+                        "queries": ["state"],
+                        "query_contracts": [{"name": "state", "parameters": [int_param.clone()]}],
+                        "updates": ["approve_me"],
+                        "update_contracts": [{"name": "approve_me", "parameters": [int_param]}],
+                        "update_validators": ["approve_me"],
+                    }
+                }
+            })).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body
+        }
+    };
+
+    // 1. Fenced deregister releases a leased query task at once.
+    let q_first = register_query_and_validator("dereg-q-1", "test").await;
+    let _q_second = register_query_and_validator("dereg-q-2", "test").await;
+    let started = start(&app, "dereg-query-run").await;
+    let wf_task = poll(&app, "dereg-q-1", "workflow").await;
+    assert_eq!(
+        finish_task(&app, &wf_task, json!([{"type":"open_signal_wait","signal_name":"finish"}])).await.0,
+        StatusCode::OK
+    );
+    let query_call = {
+        let app = app.clone();
+        let path = format!("/api/workflows/dereg-query-run/runs/{}/query/state", started["run_id"].as_str().unwrap());
+        tokio::spawn(async move {
+            request(&app, "POST", &path, json!({"input": envelope(Payload::Array(vec![Payload::Long(1)]))})).await
+        })
+    };
+    let (status, leased) = request(&app, "POST", "/api/worker/query-tasks/poll",
+        json!({"worker_id": "dereg-q-1", "task_queue": "test", "timeout_seconds": 5})).await;
+    assert_eq!((status, leased["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{leased}");
+    let q_id = leased["task"]["query_task_id"].as_str().unwrap().to_owned();
+    assert_eq!(leased["task"]["query_task_attempt"], 1, "{leased}");
+
+    assert_eq!(deregister(&app, "dereg-q-1", &q_first).await.0, StatusCode::OK);
+
+    // An idle worker claims the released query immediately (timeout_seconds: 0).
+    let (status, taken) = request(&app, "POST", "/api/worker/query-tasks/poll",
+        json!({"worker_id": "dereg-q-2", "task_queue": "test", "timeout_seconds": 0})).await;
+    assert_eq!((status, taken["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{taken}");
+    assert_eq!(taken["task"]["query_task_id"], q_id, "{taken}");
+    assert_eq!(taken["task"]["query_task_attempt"], 2, "{taken}");
+
+    // Late answer from the signed-off worker is refused.
+    let (status, late) = request(&app, "POST", &format!("/api/worker/query-tasks/{q_id}/complete"), json!({
+        "lease_owner": "dereg-q-1",
+        "query_task_attempt": 1,
+        "registration_token": q_first["registration_token"],
+        "result_envelope": envelope(Payload::Long(99)),
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+
+    // The idle worker completes the query and the caller receives the answer.
+    let (status, done) = request(&app, "POST", &format!("/api/worker/query-tasks/{q_id}/complete"), json!({
+        "lease_owner": "dereg-q-2",
+        "query_task_attempt": 2,
+        "result_envelope": envelope(Payload::Long(42)),
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (q_status, q_answer) = query_call.await.unwrap();
+    assert_eq!(q_status, StatusCode::OK, "{q_answer}");
+
+    // 2. Fenced deregister releases a leased update validation task at once.
+    let v_first = register_query_and_validator("dereg-v-1", "test").await;
+    let _v_second = register_query_and_validator("dereg-v-2", "test").await;
+    let update_call = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            request(&app, "POST", "/api/workflows/dereg-query-run/update/approve_me", json!({
+                "input": envelope(Payload::Array(vec![Payload::Long(7)])),
+                "request_id": "dereg-val-1",
+            })).await
+        })
+    };
+    let (status, leased) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
+        json!({"worker_id": "dereg-v-1", "task_queue": "test", "timeout_seconds": 5})).await;
+    assert_eq!((status, leased["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{leased}");
+    let v_id = leased["task"]["update_validation_task_id"].as_str().unwrap().to_owned();
+    assert_eq!(leased["task"]["update_validation_attempt"], 1, "{leased}");
+
+    assert_eq!(deregister(&app, "dereg-v-1", &v_first).await.0, StatusCode::OK);
+
+    // An idle worker claims the released validation task immediately.
+    let (status, taken) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
+        json!({"worker_id": "dereg-v-2", "task_queue": "test", "timeout_seconds": 0})).await;
+    assert_eq!((status, taken["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{taken}");
+    assert_eq!(taken["task"]["update_validation_task_id"], v_id, "{taken}");
+    assert_eq!(taken["task"]["update_validation_attempt"], 2, "{taken}");
+
+    // Late verdict from the signed-off worker is refused.
+    let (status, late) = request(&app, "POST", &format!("/api/worker/update-validation-tasks/{v_id}/approve"), json!({
+        "lease_owner": "dereg-v-1",
+        "update_validation_attempt": 1,
+        "registration_token": v_first["registration_token"],
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+
+    // The idle worker approves attempt 2 and the update is accepted.
+    let (status, done) = request(&app, "POST", &format!("/api/worker/update-validation-tasks/{v_id}/approve"), json!({
+        "lease_owner": "dereg-v-2",
+        "update_validation_attempt": 2,
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (u_status, u_answer) = update_call.await.unwrap();
+    assert_eq!(u_status, StatusCode::ACCEPTED, "{u_answer}");
+
+    // 3. Re-registering the same worker ID releases its leased query task at once.
+    let r_old = register_query_and_validator("rereg-q-1", "rereg-queue").await;
+    let _r_peer = register_query_and_validator("rereg-q-2", "rereg-queue").await;
+    let (status, started_2) = request(&app, "POST", "/api/workflows", json!({
+        "workflow_id": "rereg-query-run",
+        "workflow_type": "echo",
+        "task_queue": "rereg-queue",
+        "input": envelope(Payload::Array(vec![])),
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{started_2}");
+    let (status, wf_polled_2) = request(&app, "POST", "/api/worker/workflow-tasks/poll",
+        json!({"worker_id": "rereg-q-1", "task_queue": "rereg-queue", "timeout_seconds": 0})).await;
+    assert_eq!(status, StatusCode::OK, "{wf_polled_2}");
+    assert_eq!(
+        finish_task(&app, &wf_polled_2["task"], json!([{"type":"open_signal_wait","signal_name":"finish"}])).await.0,
+        StatusCode::OK
+    );
+    let query_call_2 = {
+        let app = app.clone();
+        let path = format!("/api/workflows/rereg-query-run/runs/{}/query/state", started_2["run_id"].as_str().unwrap());
+        tokio::spawn(async move {
+            request(&app, "POST", &path, json!({"input": envelope(Payload::Array(vec![Payload::Long(2)]))})).await
+        })
+    };
+    let (status, leased) = request(&app, "POST", "/api/worker/query-tasks/poll",
+        json!({"worker_id": "rereg-q-1", "task_queue": "rereg-queue", "timeout_seconds": 5})).await;
+    assert_eq!((status, leased["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{leased}");
+    let q2_id = leased["task"]["query_task_id"].as_str().unwrap().to_owned();
+    assert_eq!(leased["task"]["query_task_attempt"], 1, "{leased}");
+
+    // Re-registering the same worker ID frees its leased query at once.
+    let r_new = register_query_and_validator("rereg-q-1", "rereg-queue").await;
+    assert_ne!(r_old["registration_token"], r_new["registration_token"]);
+
+    let (status, taken) = request(&app, "POST", "/api/worker/query-tasks/poll",
+        json!({"worker_id": "rereg-q-2", "task_queue": "rereg-queue", "timeout_seconds": 0})).await;
+    assert_eq!((status, taken["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{taken}");
+    assert_eq!(taken["task"]["query_task_id"], q2_id, "{taken}");
+    assert_eq!(taken["task"]["query_task_attempt"], 2, "{taken}");
+
+    let (status, late) = request(&app, "POST", &format!("/api/worker/query-tasks/{q2_id}/complete"), json!({
+        "lease_owner": "rereg-q-1",
+        "query_task_attempt": 1,
+        "registration_token": r_old["registration_token"],
+        "result_envelope": envelope(Payload::Long(99)),
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+
+    let (status, done) = request(&app, "POST", &format!("/api/worker/query-tasks/{q2_id}/complete"), json!({
+        "lease_owner": "rereg-q-2",
+        "query_task_attempt": 2,
+        "result_envelope": envelope(Payload::Long(84)),
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (q2_status, q2_answer) = query_call_2.await.unwrap();
+    assert_eq!(q2_status, StatusCode::OK, "{q2_answer}");
+
+    runtime.close().await;
+    drop(app);
+    database.remove().await;
+}

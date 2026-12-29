@@ -265,7 +265,7 @@ store_methods! {
     pub(crate) async fn block_refused_completion(&self, task_id: &str, body: Value, text: &str) -> Result<()> {
         let mut tx = self.begin().await?;
         let task = self.task_row(&mut tx, task_id).await?;
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         Self::mark_refused(&mut tx, &task, &body["workflow_task_attempt"], text).await?;
         tx.commit().await
     }
@@ -285,8 +285,29 @@ store_methods! {
     /// Core's `checkpointCommands` for a cancellation scope prefix, after
     /// Server's guards: refusals answer Core's refused checkpoint and change
     /// nothing; an accepted prefix commits its commands and the receipt.
+    ///
+    /// Not an `async fn`: builds and boxes the checkpoint future so callers do
+    /// not carry its state on debug test threads' 2 MiB stacks (Server #2075).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn checkpoint_prefix(
+    pub(super) fn checkpoint_prefix<'a, 'tx: 'a>(
+        &'a self,
+        tx: Transaction<'tx, DB>,
+        task: DB::Row,
+        body: &'a Value,
+        commands: &'a [Value],
+        checkpoint: &'a Checkpoint,
+        external: &'a super::external_resolution::PreparedCommands,
+        local: &'a std::collections::BTreeMap<usize, super::local_activities::Record>,
+        exceptions: &'a std::collections::BTreeMap<usize, String>,
+        limits: super::memo_limits::StructuralLimits,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
+        Box::pin(self.checkpoint_prefix_inner(
+            tx, task, body, commands, checkpoint, external, local, exceptions, limits,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn checkpoint_prefix_inner(
         &self,
         mut tx: Transaction<'_, DB>,
         task: DB::Row,
@@ -389,7 +410,7 @@ store_methods! {
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && checkpoint.kind == Kind::Group {
             // Its local activities belong to the cleanup, so the request is
             // delivered, and then its other members may start too.
-            if let Some(reason) = Self::group_cleanup_refusal(&mut tx, &run, &checkpoint.members, checkpoint.start_sequence).await? {
+            if let Some(reason) = Box::pin(Self::group_cleanup_refusal(&mut tx, &run, &checkpoint.members, checkpoint.start_sequence)).await? {
                 tx.rollback().await?;
                 return refusal(reason);
             }
@@ -417,7 +438,7 @@ store_methods! {
             return refusal(&format!("{name}_checkpoint_sequence_mismatch"));
         }
         let members: Vec<&Value> = commands.iter().collect();
-        let (scope_refusal, _) = Self::cancellation_scope_completion_refusal(&mut tx, &run_id, &members, Some(sequence)).await?;
+        let (scope_refusal, _) = Box::pin(Self::cancellation_scope_completion_refusal(&mut tx, &run_id, &members, Some(sequence))).await?;
         if let Some(reason) = scope_refusal {
             tx.rollback().await?;
             return refusal(reason);
@@ -471,7 +492,7 @@ store_methods! {
         for (index, command) in commands.iter().enumerate() {
             if let Some(raw) = checkpoint.members.get(&index) {
                 Self::guard_pending(&mut tx, &run_id, super::memo_limits::Pending::Activities, &limits, &task_id, &body["workflow_task_attempt"]).await?;
-                match self.admit_group_member(&mut tx, &run, &task, &mut sequence, raw, command, &checkpoint.id, &fingerprint, attempt).await? {
+                match Box::pin(self.admit_group_member(&mut tx, &run, &task, &mut sequence, raw, command, &checkpoint.id, &fingerprint, attempt)).await? {
                     Ok(member) => members.push(member),
                     Err(reason) => {
                         tx.rollback().await?;
@@ -480,7 +501,7 @@ store_methods! {
                 }
                 continue;
             }
-            match self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created).await {
+            match Box::pin(self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created)).await {
                 Ok(()) => {}
                 // `parallelCommandsMatchSequences`, and the meter's refusal.
                 Err(RuntimeError::Refused { reason: "parallel_sequence_mismatch", .. }) => {
@@ -496,6 +517,15 @@ store_methods! {
                 Err(error) => return Err(error),
             }
         }
+        if let Some(error) = tx.meter.as_ref().and_then(|meter| meter.tripped()) {
+            tx.rollback().await?;
+            return match error {
+                RuntimeError::Protocol { .. } => refusal("history_transaction_limit_exceeded"),
+                error => Err(error),
+            };
+        }
+        // Before the receipt: the history that it points to ends with them.
+        Self::write_local_activities(&mut tx).await?;
         // Command application can change the task payload (a consumed
         // signal): keep that, and add the receipt.
         let current = Self::query("SELECT payload FROM workflow_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut *tx).await?;
@@ -535,13 +565,6 @@ store_methods! {
             .bind(&task_id)
             .execute(&mut *tx)
             .await?;
-        if let Some(error) = tx.meter.as_ref().and_then(|meter| meter.tripped()) {
-            tx.rollback().await?;
-            return match error {
-                RuntimeError::Protocol { .. } => refusal("history_transaction_limit_exceeded"),
-                error => Err(error),
-            };
-        }
         // Core projects the run at completion, not at a checkpoint: the run's
         // status and summary stay as the claim found them.
         tx.commit().await?;

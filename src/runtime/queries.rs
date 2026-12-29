@@ -35,6 +35,59 @@ const SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub(super) const ARGUMENT_BYTES: usize = 64 * 1024;
 pub(super) const RESULT_BYTES: usize = 256 * 1024;
 
+#[cfg(test)]
+pub(super) fn coordinated_query_poll_future_sizes<DB: super::backend::Backend>() -> (usize, usize)
+where
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+    DB::Arguments: sqlx::IntoArguments<DB>,
+    for<'q> &'q str: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    for<'q> Option<&'q str>: sqlx::Encode<'q, DB>,
+    for<'q> Option<DB::EncodedDocument>: sqlx::Encode<'q, DB>,
+    for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    for<'q> i64: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    for<'r> i64: sqlx::Decode<'r, DB>,
+    usize: sqlx::ColumnIndex<DB::Row>,
+{
+    fn size_of_future<A, F: std::future::Future>(_: impl FnOnce(A) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    type Args<DB> = (
+        &'static super::store::Store<DB>,
+        &'static serde_json::Value,
+        &'static super::QueryTaskConfig,
+        &'static poll_requests::PollKeys,
+    );
+    let outer = size_of_future(|(store, body, cfg, keys): Args<DB>| {
+        store.coordinated_query_poll(
+            body,
+            cfg,
+            QueryReader {
+                proof: "",
+                flag_protocol: false,
+            },
+            None,
+            0,
+            tokio::time::Instant::now(),
+            keys,
+        )
+    });
+    let inner = size_of_future(|(store, body, cfg, keys): Args<DB>| {
+        store.coordinated_query_poll_inner(
+            body,
+            cfg,
+            QueryReader {
+                proof: "",
+                flag_protocol: false,
+            },
+            None,
+            0,
+            tokio::time::Instant::now(),
+            keys,
+        )
+    });
+    (outer, inner)
+}
+
 #[path = "query_poll_requests.rs"]
 mod poll_requests;
 #[cfg(test)]
@@ -217,7 +270,7 @@ pub(super) async fn decode(
 /// (`validateContractedQueryArguments`); otherwise the worker receives the
 /// arguments as given. A map holds named arguments.
 pub(super) enum QueryArguments {
-    Decoded(super::query_contract::Arguments),
+    Decoded(super::argument_contract::Arguments),
     Undecodable,
     NotAList,
     /// A supported ProtectedValue frame. Only the worker opens its arguments.
@@ -240,7 +293,7 @@ pub(super) async fn read_arguments(semaphore: Arc<Semaphore>, blob: String) -> R
             return QueryArguments::Undecodable;
         };
         match codec.decode_ordered(&blob) {
-            Ok(value) => super::query_contract::Arguments::from_value(value)
+            Ok(value) => super::argument_contract::Arguments::from_value(value)
                 .map_or(QueryArguments::NotAList, QueryArguments::Decoded),
             Err(_) => QueryArguments::Undecodable,
         }
@@ -311,7 +364,7 @@ fn history_unavailable(workflow_id: &str, run_id: &str, name: &str, status: &str
 
 /// `validateContractedQueryArguments`: a run that declares no queries leaves
 /// the name and arguments to the worker (`None`). A declared query's
-/// arguments must decode to a list or a map; `query_contract` then matches
+/// arguments must decode to a list or a map; `argument_contract` then matches
 /// them to the query's parameter contract, and the worker receives the
 /// normalized positional list.
 fn check_query_contract(
@@ -344,13 +397,11 @@ fn check_query_contract(
         QueryArguments::NotAList => return Err(refused(format!("Workflow query [{name}] arguments must decode to an array."),
             json!({"arguments": ["Query arguments must decode to an array."]}))),
     };
-    let parameters = contract["declared_query_contracts"]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|entry| entry["name"] == name));
-    match super::query_contract::validate(parameters, name, arguments.clone()) {
+    let parameters = super::argument_contract::handler(contract, "declared_query_contracts", name);
+    match super::argument_contract::validate(parameters, name, arguments.clone()) {
         Ok(normalized) => Ok(Some(normalized)),
         Err(errors) => Err(refused(
-            format!("Workflow query [{name}] argument validation failed."), super::query_contract::errors_json(&errors))),
+            format!("Workflow query [{name}] argument validation failed."), super::argument_contract::errors_json(&errors))),
     }
 }
 
@@ -736,7 +787,12 @@ where
         // The worker receives a declared query's normalized arguments, encoded
         // again (`Serializer::serializeWithCodec`).
         let started = DB::document_row(&contract, "payload")?;
-        let normalized = check_query_contract(&started, workflow_id, &run_id, name, values)?;
+        // A run that started before its worker had registered checks the
+        // arguments by the contract that it bound since (`update_contracts`).
+        // A name that isn't in there still goes to the worker.
+        let bound = Self::later_contract(&mut *self.pool.acquire().await?, &run_id, &started).await?
+            .filter(|bound| super::argument_contract::handler(bound, "declared_query_contracts", name).is_some());
+        let normalized = check_query_contract(bound.as_ref().unwrap_or(&started), workflow_id, &run_id, name, values)?;
         let arguments = routed_arguments(normalized, arguments)?;
         let protected = matches!(values, QueryArguments::Protected);
         let route = self.query_route(&run, config.worker_stale_after_seconds, protected).await?;
@@ -1771,6 +1827,46 @@ where
         tx.commit().await?;
         self.wake.notify_waiters();
         Ok(true)
+    }
+
+    /// Server #2236: expires every leased query held by `owner` in `namespace`
+    /// so an idle worker can claim a fresh attempt at once, while preserving
+    /// `lease_owner` and `registration_incarnation` so a late answer from the
+    /// departed or replaced worker still reports the registration refusal.
+    pub(super) async fn expire_worker_query_leases(
+        tx: &mut Transaction<'_, DB>,
+        namespace: &str,
+        owner: &str,
+    ) -> Result<()> {
+        let at = authority::wire(authority::now());
+        for id in Self::open_set(tx, namespace).await? {
+            let cache_key = key(&id)?;
+            let Some(row) = Self::query(DB::QUERY_CACHE_GET)
+                .bind(&cache_key)
+                .fetch_optional(&mut **tx)
+                .await?
+            else {
+                continue;
+            };
+            if DB::number(&row, "expiration")? <= now() {
+                continue;
+            }
+            let Ok(mut task) = serde_json::from_str::<Value>(&DB::string(&row, "value")?) else {
+                continue;
+            };
+            if task["namespace"] != namespace
+                || task["status"] != "leased"
+                || task["lease_owner"] != owner
+            {
+                continue;
+            }
+            let Some(fields) = task.as_object_mut() else {
+                continue;
+            };
+            fields.insert("lease_expires_at".into(), json!(&at));
+            Self::put_query(tx, &cache_key, &task, authority::expiration(&task)?).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn release_unsupported_query_patch(

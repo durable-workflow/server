@@ -1246,6 +1246,68 @@ pub(super) fn call_boundary(events: &[Event], next: i64, request_sequence: i64, 
     resolved_before(events, boundary.sequence, request_sequence).then_some("cancellation_delivery_not_eligible")
 }
 
+/// Validates every step listed in `awaited` on a root `deliver-cancellation`
+/// request (Server #2215): every step is already recorded as an awaitable
+/// operation, a service operation is accepted only if awaited alone, and no
+/// extra step outside the primary range resolved before the cancellation
+/// request.
+pub(super) fn awaited_boundary(
+    events: &[Event],
+    next: i64,
+    request_sequence: i64,
+    known: i64,
+    range_start: i64,
+    range_span: i64,
+    awaited: &[i64],
+) -> Option<&'static str> {
+    let in_primary = |step: i64| step >= range_start && step - range_start < range_span;
+    for &step in awaited {
+        if step >= next {
+            return Some("cancellation_delivery_sequence_mismatch");
+        }
+        let is_service = events.iter().any(|event| {
+            event.payload["sequence"] == step
+                && matches!(event.kind.as_str(), "ServiceOperationScheduled" | "ServiceCallStarted")
+        });
+        if is_service {
+            if awaited.len() > 1 {
+                return Some("cancellation_delivery_shape_mismatch");
+            }
+            continue;
+        }
+        let is_operation = events.iter().any(|event| {
+            event.payload["sequence"] == step && OPERATION_EVENTS.contains(&event.kind.as_str())
+        });
+        if !is_operation {
+            return Some("cancellation_delivery_shape_mismatch");
+        }
+    }
+    let mut checked_groups: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for &step in awaited {
+        if in_primary(step) {
+            continue;
+        }
+        let containing_group = group_path(events, step).into_iter().find_map(|group| {
+            let base = group["parallel_group_base_sequence"].as_i64()?;
+            let size = group["parallel_group_size"].as_i64()?;
+            (size > 1
+                && (base..base + size)
+                    .all(|seq| !in_primary(seq) && awaited.binary_search(&seq).is_ok()))
+            .then_some((base, size))
+        });
+        if let Some((base, size)) = containing_group {
+            if checked_groups.insert((base, size))
+                && let Some(reason) = parallel_eligibility(events, base, size, request_sequence, known)
+            {
+                return Some(reason);
+            }
+        } else if resolved_before(events, step, request_sequence) {
+            return Some("cancellation_delivery_not_eligible");
+        }
+    }
+    None
+}
+
 /// `validateCallBoundary` for a selection handle (Server #1808): the handle
 /// is awaited at the next sequence over an operation range already authored
 /// below it. A range of one is eligible unless it resolved before the
@@ -1954,7 +2016,7 @@ store_methods! {
     /// The scope controller's checks before the engine, in PHP's order: the
     /// task and its run in this namespace, the claim's owner, attempt and
     /// issued capability, and a fresh worker registration.
-    async fn scope_route_gate(&self, tx: &mut Transaction<'_, DB>, task_id: &str, owner: &str, attempt: i64)
+    async fn scope_route_gate(&self, tx: &mut Transaction<'_, DB>, task_id: &str, owner: &str, attempt: i64, body: &Value)
         -> Result<std::result::Result<(DB::Row, DB::Row), (StatusCode, &'static str)>>
     {
         let not_found = Ok(Err((StatusCode::NOT_FOUND, "task_not_found")));
@@ -1982,7 +2044,8 @@ store_methods! {
         if !Self::claim_supports_cancellation(&task)? {
             return Ok(Err((StatusCode::CONFLICT, "active_claim_cancellation_not_supported")));
         }
-        if let Some(reason) = Self::lease_owner_refusal(tx, &self.namespace, owner, self.worker_stale_after_seconds).await? {
+        Self::verify_lease_credential(tx, &self.namespace, owner, body).await?;
+        if let Some(reason) = self.lease_owner_refusal(tx, &self.namespace, owner).await? {
             return Ok(Err((StatusCode::CONFLICT, reason)));
         }
         Ok(Ok((task, run)))
@@ -2001,11 +2064,10 @@ store_methods! {
         let parent = body["parent_scope_id"].as_str().unwrap_or(ROOT).to_owned();
         let shield = body["shield_parent"].as_bool().unwrap_or(false);
         let mut tx = self.begin().await?;
-        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt).await? {
+        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt, &body).await? {
             Ok((_, run)) => run,
             Err((status, reason)) => return short(status, reason),
         };
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let run_id = DB::string(&run, "id")?;
         match self.open_scope(&mut tx, task_id, &run_id, &owner, attempt, sequence, &parent, shield).await {
             Ok(mut response) => {
@@ -2124,11 +2186,10 @@ store_methods! {
             cleanup_ends: cleanup_time::accepted_by(&body),
         };
         let mut tx = self.begin().await?;
-        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt).await? {
+        let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt, &body).await? {
             Ok((_, run)) => run,
             Err((status, reason)) => return refused(status, reason),
         };
-        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), &owner, &body).await?;
         let run_id = DB::string(&run, "id")?;
         let mut response = match self.scope_delivery_engine(&mut tx, task_id, &run_id, &owner, attempt, &scope_id, &request_id, &boundary, preparing).await {
             Ok(response) => {
@@ -3320,8 +3381,6 @@ store_methods! {
     async fn request_scope(tx: &mut Transaction<'_, DB>, run_id: &str, scope_id: &str, parent_scope_id: Option<&str>,
         direct: Option<&ScopeCancellationRequest>, lease_seconds: i64) -> Result<Accepted>
     {
-        let open = Self::query("SELECT id,status,lease_expires_at FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased') ORDER BY id")
-            .bind(run_id).fetch_all(&mut **tx).await?;
         let (_, facts) = Self::scope_run(tx, run_id).await?;
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
@@ -3398,14 +3457,7 @@ store_methods! {
         Self::look_again(tx, run_id, horizon).await?;
         let (run, _) = Self::scope_run(tx, run_id).await?;
         let expiry = Self::lease_expiry(&run, lease_seconds)?;
-        for task in &open {
-            if DB::string(task, "status")? == "leased"
-                && DB::optional_instant(task, "lease_expires_at")?.is_some_and(|lease| now() < lease && expiry < lease)
-            {
-                Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2").bind(DB::bind_time(expiry)).bind(DB::string(task, "id")?)
-                    .execute(&mut **tx).await?;
-            }
-        }
+        Self::shorten_open_workflow_leases(tx, run_id, expiry).await?;
         // An update's task doesn't deliver the request (Server #2063).
         if !Self::turn_open(tx, run_id).await? {
             Self::create_task(tx, run_id, &DB::string(&run, "queue")?, "workflow", json!({"resume_source_kind": "cancellation_scope_request",

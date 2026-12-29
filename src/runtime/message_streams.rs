@@ -255,6 +255,33 @@ fn control_plane_context() -> Value {
     json!({"caller":{"type":"control_plane","label":"Control Plane"},"auth":{"status":"not_applicable","method":"none"}})
 }
 
+/// Whether a runtime stream signal's encoded arguments carry a cursor
+/// checkpoint covered by `checkpoints` (`stream_name -> through_position`).
+fn checkpoint_matches(arguments: &str, checkpoints: &BTreeMap<String, i64>) -> bool {
+    let Ok(codec) = crate::codec::ValueCodec::new() else {
+        return false;
+    };
+    let Ok(crate::codec::Value::Array(values)) = codec.decode(arguments) else {
+        return false;
+    };
+    let Some(crate::codec::Value::Map(delivery)) = values.first() else {
+        return false;
+    };
+    let Some(crate::codec::Value::String(schema)) = delivery.get("schema") else {
+        return false;
+    };
+    if schema != CURSOR_SCHEMA {
+        return false;
+    }
+    let Some(crate::codec::Value::String(stream)) = delivery.get("stream_name") else {
+        return false;
+    };
+    let Some(crate::codec::Value::Long(position)) = delivery.get("through_position") else {
+        return false;
+    };
+    checkpoints.get(stream).is_some_and(|through| *position <= *through)
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -499,6 +526,124 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Applies received runtime stream signals covered by `completion.cursors`
+    /// before the completion's commands run (Server #2206), so a task that
+    /// closes the run never rejects messages its own cursor says were read.
+    pub(super) async fn apply_consumed_stream_signals(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        instance_id: &str,
+        run: &DB::Row,
+        task_id: &str,
+        completion: &Completion,
+    ) -> Result<Option<i64>> {
+        let run_id = DB::string(run, "id")?;
+        let mut checkpoints = BTreeMap::new();
+        let mut signals = Vec::new();
+        for cursor in &completion.cursors {
+            let stream = cursor["stream_name"].as_str().unwrap_or_default();
+            let through = cursor["through_position"].as_i64().unwrap_or(0);
+            let Some(row) = Self::query(
+                "SELECT id,cursor_checkpoint_run_id FROM workflow_inbound_streams WHERE namespace=$1 AND workflow_instance_id=$2 AND stream_name=$3",
+            )
+            .bind(self.namespace.as_ref())
+            .bind(instance_id)
+            .bind(stream)
+            .fetch_optional(&mut **tx)
+            .await?
+            else {
+                continue;
+            };
+            if DB::optional_string(&row, "cursor_checkpoint_run_id")?.as_deref() == Some(run_id.as_str()) {
+                checkpoints.insert(stream.to_owned(), through);
+            }
+            let rows = Self::query(
+                "SELECT s.id,s.workflow_command_id,s.command_sequence,s.received_at,c.message_sequence \
+                 FROM workflow_inbound_stream_items i \
+                 JOIN workflow_signal_records s ON s.workflow_command_id=i.workflow_command_id AND s.workflow_run_id=$1 \
+                 JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id \
+                 WHERE i.stream_id=$2 AND i.delivered_run_id=$3 AND i.position<=$4 AND s.status='received' AND s.closed_at IS NULL",
+            )
+            .bind(&run_id)
+            .bind(DB::number(&row, "id")?)
+            .bind(&run_id)
+            .bind(through)
+            .fetch_all(&mut **tx)
+            .await?;
+            for signal in rows {
+                signals.push((
+                    DB::optional_number(&signal, "command_sequence")?,
+                    DB::optional_instant(&signal, "received_at")?,
+                    DB::string(&signal, "id")?,
+                    DB::string(&signal, "workflow_command_id")?,
+                    DB::optional_number(&signal, "message_sequence")?,
+                ));
+            }
+        }
+        if !checkpoints.is_empty() {
+            let rows = Self::query(
+                "SELECT s.id,s.workflow_command_id,s.command_sequence,s.received_at,s.arguments,c.message_sequence \
+                 FROM workflow_signal_records s \
+                 JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id \
+                 WHERE s.workflow_run_id=$1 AND s.signal_name=$2 AND s.status='received' AND s.closed_at IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM workflow_inbound_stream_items i WHERE i.delivered_run_id=$3 AND i.workflow_command_id=s.workflow_command_id)",
+            )
+            .bind(&run_id)
+            .bind(INTERNAL_SIGNAL)
+            .bind(&run_id)
+            .fetch_all(&mut **tx)
+            .await?;
+            for signal in rows {
+                let Some(arguments) = DB::optional_string(&signal, "arguments")? else {
+                    continue;
+                };
+                if checkpoint_matches(&arguments, &checkpoints) {
+                    signals.push((
+                        DB::optional_number(&signal, "command_sequence")?,
+                        DB::optional_instant(&signal, "received_at")?,
+                        DB::string(&signal, "id")?,
+                        DB::string(&signal, "workflow_command_id")?,
+                        DB::optional_number(&signal, "message_sequence")?,
+                    ));
+                }
+            }
+        }
+        if signals.is_empty() {
+            return Ok(None);
+        }
+        signals.sort_by(|a, b| (a.0.is_none(), a.0, a.1, &a.2).cmp(&(b.0.is_none(), b.0, b.1, &b.2)));
+        let mut seen = std::collections::HashSet::new();
+        let mut position = None;
+        for (_, _, signal_id, command_id, message_sequence) in signals {
+            if !seen.insert(signal_id.clone()) {
+                continue;
+            }
+            let at = now();
+            Self::query("UPDATE workflow_commands SET applied_at=$1 WHERE id=$2")
+                .bind(DB::bind_time(at))
+                .bind(&command_id)
+                .execute(&mut **tx)
+                .await?;
+            Self::query("UPDATE workflow_signal_records SET status='applied',applied_at=$1,closed_at=$2 WHERE id=$3")
+                .bind(DB::bind_time(at))
+                .bind(DB::bind_time(at))
+                .bind(&signal_id)
+                .execute(&mut **tx)
+                .await?;
+            Self::append_application(
+                tx,
+                &run_id,
+                task_id,
+                "SignalApplied",
+                json!({"workflow_command_id": command_id, "signal_id": signal_id, "signal_name": INTERNAL_SIGNAL}),
+                &command_id,
+            )
+            .await?;
+            position = position.max(message_sequence);
+        }
+        Ok(position)
     }
 
     /// `MessageStreamService::recordCompletion`, after the completion has

@@ -898,11 +898,11 @@ where
     pub(crate) async fn describe_task_queue(&self, queue: &str, config: &QueryTaskConfig) -> Result<Value> {
         let mut payload = self.queue_view(queue, config, true).await?;
         // `TaskQueueController::show`: sampled definition routes of the
-        // queue's ready runs; a blocked one needs attention.
-        let mut tx = self.begin_read().await?;
-        let routing = self.definition_for_queue(&mut tx, queue).await?;
-        tx.commit().await?;
-        if routing["blocked_sample_count"].as_u64().unwrap_or(0) > 0 {
+        // queue's ready runs; a blocked or unreadable one needs attention.
+        let routing = self.definition_for_queue(queue).await?;
+        if routing["blocked_sample_count"].as_u64().unwrap_or(0) > 0
+            || routing["unreadable_runs"].as_u64().unwrap_or(0) > 0
+        {
             payload["repair"]["needs_attention"] = json!(true);
         }
         payload["definition_routing"] = routing;

@@ -520,9 +520,15 @@ curl -X POST $SERVER/api/worker/heartbeat \
 Without heartbeats the registration goes stale after a few missed intervals.
 Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
 until the worker sends a heartbeat or registers again. A poll that carries the
-current `registration_token` counts as a heartbeat, so a worker that polls with
-its token goes on after an outage. A registration that was superseded stays
-over: its worker has to register again.
+current `registration_token` counts as a heartbeat, and so does a workflow
+task's result, failure or heartbeat, so a worker goes on after an outage. **The
+lease decides whether a result is accepted, not the age of the last heartbeat.**
+A registration that was superseded stays over: its worker has to register again.
+
+If a worker is silent for `DW_WORKER_STALE_AFTER_SECONDS`, an idle worker on its
+queue takes over its workflow tasks before their leases end. After an outage of
+the Server or its database, that starts only when the workers have had the same
+time to come back.
 
 If the Server has no record of the worker, every worker route except the
 activity task routes answers `worker_not_registered`. That happens after a
@@ -1319,10 +1325,15 @@ To see blocked runs, list the workflows with `task_attention=true` or look at
 `next_try_at`. It changes nothing else, so a run that is repaired without a worker
 that can replay it is blocked again after the next try.
 
-Signals and updates that arrive meanwhile are kept. Timers, activities and child
-workflows go on, and when one of them ends, the run gets another try at once. A
-cancelled run can go on until its cleanup time is over; after that a repair answers
-`409 cancellation_deadline_expired`.
+Signals and updates that arrive meanwhile are kept without shortening the
+blocked task's pause or creating a second workflow task, and are delivered on
+the next try (at `next_try_at`, after a new worker process registers, or on
+`POST /api/workflows/{id}/repair`). If the worker still cannot replay on that
+try, the run stays blocked with `consecutive` incremented and the messages are
+retained for the next try once a fixed worker is running. Timers, activities
+and child workflows go on, and when one of them ends, the run gets another try
+at once. A cancelled run can go on until its cleanup time is over; after that a
+repair answers `409 cancellation_deadline_expired`.
 
 A run is blocked in the same way, with the same fields and pauses, in three more
 cases:
@@ -1497,6 +1508,25 @@ update route, `GET /api/workflows/{id}/updates/{updateId}` and
 `GET /api/workflows/{id}/runs/{runId}/updates/{updateId}`. `result_envelope`
 is always returned unchanged and remains the authoritative value. Before
 3.52.0, these query answers and every update response had `result: null`.
+
+**How the arguments of a signal, an update and a query are checked.** A worker declares the
+parameters of its handlers when it registers. The same rule holds for all three:
+
+- A parameter with a default value, or one that isn't `required`, may be left out. A query's
+  worker gets the default filled in. A signal and an update keep the arguments as they were
+  sent, and the handler uses its own default.
+- A value is refused if it certainly doesn't fit: a missing required argument, one too many,
+  `null` where `allows_null` is false, or a value of another type. Nullable types (`?int`)
+  and unions (`int|string`) count as declared.
+- The Server knows `int`, `float`, `string`, `bool`, `array`, `iterable`, `scalar`, `object`,
+  `true`, `false`, `null` and `mixed`. Any other type, such as a class, takes any value, and
+  the worker decides.
+
+A refusal is `422` with `invalid_signal_arguments`, `invalid_update_arguments` or
+`invalid_query_arguments`, and `validation_errors` names each argument. A run that started
+before its worker had registered has nothing to check against until its first workflow task
+is completed. Until then it takes every signal, and an update gets the retryable
+`contract_pending`.
 
 Every query failure has the query response shape (`workflow_id`, `run_id`,
 `target_scope`, `query_name`, `result: null`, `reason`, `message`, and the
@@ -1819,7 +1849,12 @@ On both the PHP and native servers, `wait_new_event=1` on the run history
 endpoint waits for a committed event after `next_page_token`. If the page
 already has events, the server returns it immediately. If the configured
 `DW_WORKER_POLL_TIMEOUT` expires first, the server returns an empty page.
-Use `wait_new_event=0` or omit the flag for an immediate read.
+On the native server, while the run is open and unpruned, a `wait_new_event=1`
+request returns a `next_page_token` pointing at the last sequence on the final
+page (or the requested cursor when the wait times out empty) so callers can
+continue following the run. Requests with `wait_new_event=0` or without the
+flag, and requests for closed runs, return `next_page_token: null` on the final
+page. Use `wait_new_event=0` or omit the flag for an immediate read.
 
 A run whose details history retention pruned has no events left. Its history
 endpoint answers `200` with `events: []` and `next_page_token: null` for the

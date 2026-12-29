@@ -299,43 +299,6 @@ where
             || metadata["continuation_count"].as_i64().is_some_and(|continued| continued > 0)
     }
 
-    /// `externalCommandContract`: the type's contract from the most recently
-    /// heartbeated active worker, in the start's cohort when it has one.
-    pub(super) async fn attach_workflow_contract(
-        tx: &mut Transaction<'_, DB>,
-        queue: &str,
-        workflow_type: &str,
-        cohort: Option<&super::start_definition::Cohort>,
-        started: &mut Value,
-    ) -> Result<()> {
-        let instance = Self::query("SELECT namespace FROM workflow_instances WHERE id=$1")
-            .bind(text(started, "workflow_instance_id")?)
-            .fetch_one(&mut **tx)
-            .await?;
-        let namespace = DB::string(&instance, "namespace")?;
-        let workers = Self::query("SELECT build_id,supported_workflow_types,workflow_command_contracts FROM workflow_worker_registrations WHERE task_queue=$1 AND status='active' AND workflow_command_contracts IS NOT NULL AND last_heartbeat_at>$2 AND namespace=$3 ORDER BY last_heartbeat_at DESC,id DESC LIMIT 100")
-            .bind(queue).bind(DB::bind_time(now() - chrono::Duration::seconds(60))).bind(&namespace).fetch_all(&mut **tx).await?;
-        for worker in workers {
-            let build = DB::optional_string(&worker, "build_id")?;
-            if cohort.is_some_and(|cohort| !cohort.admits(build.as_deref())) {
-                continue;
-            }
-            if DB::document_row(&worker, "supported_workflow_types")?
-                .as_array()
-                .is_some_and(|types| types.iter().any(|value| value == workflow_type))
-            {
-                let contracts = DB::document_row(&worker, "workflow_command_contracts")?;
-                if let Some(fields) = super::update_contracts::started_fields(workflow_type, contracts.get(workflow_type)) {
-                    for (key, value) in fields {
-                        started[key] = value;
-                    }
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_child(
         tx: &mut Transaction<'_, DB>,
@@ -445,6 +408,11 @@ where
             scheduled["cancellation_scope_id"] = scope.clone();
         }
         let mut started = scheduled.clone();
+        // Server #2042: record the child's encoded arguments (or external
+        // payload reference) in ChildWorkflowScheduled so replay and exports
+        // can compare them; ChildRunStarted does not duplicate them.
+        scheduled["arguments"] = wire(&arguments);
+        scheduled["payload_codec"] = json!("avro");
         if let Some(identifier) = requested {
             scheduled["requested_child_id"] = json!(identifier);
         }
@@ -844,8 +812,16 @@ where
         if policy.is_null() {
             return Ok(false);
         }
-        let attempts = Self::scalar("SELECT COUNT(*) FROM workflow_links WHERE parent_workflow_run_id=$1 AND sequence=$2 AND link_type='child_workflow'")
-            .bind(&parent_run).bind(sequence).fetch_one(&mut **tx).await?;
+        // Server #2090: count retry attempts from workflow_child_calls.metadata
+        // rather than workflow_links, because continue_as_new creates a new link
+        // without consuming a retry attempt.
+        let mut metadata = DB::optional_document_row(call, "metadata")?
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let attempts = metadata["attempt_count"]
+            .as_i64()
+            .filter(|count| *count >= 1)
+            .unwrap_or(1);
         if attempts >= super::child_retries::max_attempts(&policy) {
             return Ok(false);
         }
@@ -971,7 +947,6 @@ where
                 .bind(DB::bind_time(available_at)).bind(DB::bind_time(available_at)).bind(&task).execute(&mut **tx).await?;
         }
         // `markChildCallRetryStarted`.
-        let mut metadata = DB::optional_document_row(call, "metadata")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
         metadata["child_call_id"] = json!(call_id);
         metadata["attempt_count"] = json!(attempts + 1);
         metadata["last_retry_of_child_workflow_run_id"] = json!(failed_run);

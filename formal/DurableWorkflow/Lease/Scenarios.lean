@@ -309,8 +309,10 @@ def scenarios : List Scenario := [
     act .heartbeat "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1], true, false⟩,
-  ⟨"activity-abandoned-poll-after-cooperative-cancel-skips-provisional", .activity, [
+  ⟨"activity-abandoned-poll-after-cooperative-cancel-is-provisional", .activity, [
     register "a", cancelRunCooperatively, poll "a" true,
+    act .complete "a" ("a", 1) 1,
+    act .admit "a" ("a", 1) 1,
     act .heartbeat "a" ("a", 1) 1,
     act .complete "a" ("a", 1) 1], true, false⟩,
   ⟨"activity-reregistration-keeps-an-admitted-attempt", .activity, [
@@ -355,7 +357,8 @@ def scenarios : List Scenario := [
     register "a", register "b", poll "a" true, cancelRunCooperatively,
     act .release "a" ("a", 1) 1,
     act .admit "a" ("a", 1) 1,
-    poll "b",
+    poll "b" true,
+    act .admit "b" ("b", 1) 2,
     act .complete "b" ("b", 1) 2], true, false⟩,
   ⟨"activity-provisional-refused-after-cooperative-cancel", .activity, [
     register "a", poll "a" true, cancelRunCooperatively,

@@ -318,3 +318,148 @@ async fn a_child_only_barrier_nested_in_a_mixed_group_is_admitted_and_duplicate_
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #2244: `all([child_a, all([child_b, child_c])])` with the given policy.
+fn nested_children_commands(policy: Option<&str>, try_cancel: bool) -> Value {
+    let outer = |index| frame("child", 1, 3, index, policy);
+    let make = |value: i64| {
+        let mut command = child(value);
+        if try_cancel {
+            command["cancellation_policy"] = json!("try_cancel");
+        }
+        command
+    };
+    json!([
+        member(make(1), vec![outer(0)]),
+        member(make(2), vec![outer(1), frame("child", 2, 2, 0, policy)]),
+        member(make(3), vec![outer(2), frame("child", 2, 2, 1, policy)]),
+    ])
+}
+
+async fn cancel_child_run(app: &Router, child_task: &Value) {
+    let workflow_id = child_task["workflow_id"].as_str().unwrap();
+    let (status, body) = request(app, "POST", &format!("/api/workflows/{workflow_id}/cancel"),
+        json!({"reason": "cancel nested child", "cleanup_timeout_seconds": 60})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let request_id = body["cancellation_request"]["request_id"].clone();
+    let (status, delivered) = request_protocol(app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", child_task["task_id"].as_str().unwrap()),
+        json!({"lease_owner": child_task["lease_owner"], "workflow_task_attempt": child_task["workflow_task_attempt"],
+            "request_id": request_id, "sequence": 1, "call_kind": "timer"}), "1.20").await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let (status, closed) = cooperative_finish(app, child_task, done(0)).await;
+    assert_eq!((status, &closed["run_status"]), (StatusCode::OK, &json!("cancelled")), "{closed}");
+}
+
+// Server #2244: a group of children nested inside a group of children works
+// across a cold reopen, failing and cancelled children, and propagate,
+// cancel_remaining and settle policies.
+#[tokio::test]
+async fn nested_child_only_barriers_work_across_policies_outcomes_and_cold_reopen() {
+    // 1. Cold reopen + all three children succeed (plus invalid mixed-inside-child refused).
+    let database = TestDatabase::new().await;
+    let first = database.open().await.unwrap();
+    let app = router(first.clone());
+    workers(&app, true).await;
+    let run = start(&app, "nested-children-reopen").await;
+    let initial = poll(&app, "parent-worker", "workflow").await;
+    let invalid_mixed = json!([
+        member(child(1), vec![frame("child", 1, 3, 0, None)]),
+        member(child(2), vec![frame("child", 1, 3, 1, None), frame("mixed", 2, 2, 0, None)]),
+        member(child(3), vec![frame("child", 1, 3, 2, None), frame("mixed", 2, 2, 1, None)]),
+    ]);
+    let refused = finish_task(&app, &initial, invalid_mixed).await;
+    assert_eq!((refused.0, &refused.1["reason"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("development_parallel_group_unqualified")), "{}", refused.1);
+
+    let commands = nested_children_commands(Some("propagate"), false);
+    assert_eq!(cooperative_finish(&app, &initial, commands.clone()).await.0, StatusCode::OK);
+    let c1 = child_poll(&app).await;
+    let c2 = child_poll(&app).await;
+    assert_eq!(finish_task(&app, &c1, done(1)).await.0, StatusCode::OK);
+    assert_eq!(ready_parent_tasks(&database, &run).await, 0);
+    drop(app);
+    first.close().await;
+
+    let second = database.open().await.unwrap();
+    let app = router(second.clone());
+    let c3 = child_poll(&app).await;
+    assert_eq!(finish_task(&app, &c2, done(2)).await.0, StatusCode::OK);
+    assert_eq!(ready_parent_tasks(&database, &run).await, 0);
+    assert_eq!(finish_task(&app, &c3, done(3)).await.0, StatusCode::OK);
+    assert_eq!(ready_parent_tasks(&database, &run).await, 1);
+    let resumed = poll(&app, "parent-worker", "workflow").await;
+    assert_eq!(events(&resumed["history_events"], "ChildRunCompleted").len(), 3);
+    assert_eq!(finish_task(&app, &resumed, done(99)).await.0, StatusCode::OK);
+    second.close().await;
+    database.remove().await;
+
+    // 2. Failing and cancelled children under propagate, cancel_remaining, and settle.
+    for (policy, cancelled_outcome) in [
+        ("propagate", false),
+        ("propagate", true),
+        ("cancel_remaining", false),
+        ("cancel_remaining", true),
+        ("settle", false),
+        ("settle", true),
+    ] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        let mut parent_reg = json!({"worker_id": "cooperative-parent", "task_queue": "test", "runtime": "php",
+            "supported_workflow_types": ["echo"], "supported_activity_types": ["echo_activity"],
+            "capabilities": [POLICIES, "cooperative_cancellation"], "capability_manifest": affinity()});
+        parent_reg["capability_manifest"][POLICIES] = json!({"supported": true, "version": 1,
+            "policies": ["propagate", "cancel_remaining", "settle"]});
+        assert_eq!(request_protocol(&app, "POST", "/api/worker/register", parent_reg, "1.20").await.0, StatusCode::CREATED);
+        assert_eq!(request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "cooperative-child",
+            "task_queue": "children", "runtime": "php", "supported_workflow_types": ["child"],
+            "supported_activity_types": [], "capabilities": ["cooperative_cancellation"]}), "1.20").await.0, StatusCode::CREATED);
+
+        let name = format!("nested-children-{policy}-{}", if cancelled_outcome { "cancel" } else { "fail" });
+        let run = start(&app, &name).await;
+        let initial = cooperative_poll(&app, "cooperative-parent", "test", "workflow").await;
+        let commands = nested_children_commands(Some(policy), policy == "cancel_remaining");
+        let (status, body) = cooperative_finish(&app, &initial, commands).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+
+        let c1 = cooperative_poll(&app, "cooperative-child", "children", "workflow").await;
+        let c2 = cooperative_poll(&app, "cooperative-child", "children", "workflow").await;
+        let c3 = cooperative_poll(&app, "cooperative-child", "children", "workflow").await;
+
+        // End an inner-group child (c2) via failure or cancellation.
+        if cancelled_outcome {
+            cancel_child_run(&app, &c2).await;
+        } else {
+            assert_eq!(cooperative_finish(&app, &c2, fail_child()).await.0, StatusCode::OK, "{name}");
+        }
+
+        if policy == "settle" {
+            assert_eq!(ready_parent_tasks(&database, &run).await, 0, "{name}: settle waits for remaining children");
+            assert_eq!(cooperative_finish(&app, &c1, done(1)).await.0, StatusCode::OK, "{name}");
+            assert_eq!(ready_parent_tasks(&database, &run).await, 0, "{name}: settle still waits for third child");
+            assert_eq!(cooperative_finish(&app, &c3, done(3)).await.0, StatusCode::OK, "{name}");
+            assert_eq!(ready_parent_tasks(&database, &run).await, 1, "{name}: settle wakes once all three end");
+        } else {
+            assert_eq!(ready_parent_tasks(&database, &run).await, 1, "{name}: wakes immediately on first error");
+            if policy == "cancel_remaining" {
+                let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+                let requests = events(&history, "ChildCancellationRequested");
+                assert_eq!(requests.len(), 2, "{name}: both outer and inner siblings must be cancelled: {history}");
+                for req in &requests {
+                    assert_eq!(req["payload"]["parallel_group_policy"], "cancel_remaining", "{name}: {req}");
+                }
+            }
+            let resumed = cooperative_poll(&app, "cooperative-parent", "test", "workflow").await;
+            acknowledge_waiting(&app, &resumed).await;
+            // Completing a later sibling does not wake the parent again.
+            if policy == "propagate" {
+                assert_eq!(cooperative_finish(&app, &c1, done(1)).await.0, StatusCode::OK, "{name}");
+                assert_eq!(cooperative_finish(&app, &c3, done(3)).await.0, StatusCode::OK, "{name}");
+                assert!(cooperative_poll(&app, "cooperative-parent", "test", "workflow").await.is_null(), "{name}");
+            }
+        }
+        runtime.close().await;
+        database.remove().await;
+    }
+}

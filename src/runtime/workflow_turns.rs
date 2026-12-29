@@ -733,7 +733,7 @@ where
         {
             return Ok(receipt);
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         if payload[PATCH_CLAIM_INCARNATION] != incarnation {
             return Err(lost());
         }

@@ -378,3 +378,222 @@ async fn an_append_over_a_structural_limit_names_the_limit() {
     let (status, next) = append(&app, "streams-oversized", "orders", json!({"message_id":"small","input":[{"n":1}]})).await;
     assert_eq!((status, &next["position"]), (StatusCode::ACCEPTED, &json!(1)), "the refused message took no position: {next}");
 }
+
+/// Checks that history, run describe and export all agree on which stream
+/// signals were applied vs rejected (Server #2206).
+async fn assert_stream_signal_disposition(
+    app: &Router,
+    workflow: &str,
+    run_id: &str,
+    expected_applied: usize,
+    expected_rejected: usize,
+) {
+    let history = run_history(app, &json!(workflow), &json!(run_id)).await;
+    let applied_ids: Vec<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["event_type"] == "SignalApplied" && event["payload"]["signal_name"] == STREAM_SIGNAL)
+        .map(|event| event["payload"]["workflow_command_id"].as_str().unwrap())
+        .collect();
+    let rejected_ids: Vec<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["event_type"] == "SignalRejected" && event["payload"]["signal_name"] == STREAM_SIGNAL)
+        .map(|event| event["payload"]["workflow_command_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(applied_ids.len(), expected_applied, "history applied: {history}");
+    assert_eq!(rejected_ids.len(), expected_rejected, "history rejected: {history}");
+
+    let (status, described) = request(app, "GET", &format!("/api/workflows/{workflow}/runs/{run_id}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{described}");
+    let stream_commands: Vec<&Value> = described["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|cmd| cmd["target_name"] == STREAM_SIGNAL)
+        .collect();
+    assert_eq!(stream_commands.len(), expected_applied + expected_rejected, "describe commands: {described}");
+    let described_applied: Vec<&str> = stream_commands
+        .iter()
+        .filter(|cmd| !cmd["applied_at"].is_null())
+        .map(|cmd| cmd["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(described_applied, applied_ids, "describe applied commands must match history");
+
+    let (status, exported) = request(
+        app,
+        "GET",
+        &format!("/api/workflows/{workflow}/runs/{run_id}/history/export"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    let exported_signals: Vec<&Value> = exported["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|sig| sig["name"] == STREAM_SIGNAL)
+        .collect();
+    assert_eq!(exported_signals.len(), expected_applied + expected_rejected, "export signals: {exported}");
+    let export_applied: Vec<&str> = exported_signals
+        .iter()
+        .filter(|sig| sig["status"] == "applied" && sig["rejection_reason"].is_null() && !sig["applied_at"].is_null())
+        .map(|sig| sig["command_id"].as_str().unwrap())
+        .collect();
+    let export_rejected: Vec<&str> = exported_signals
+        .iter()
+        .filter(|sig| sig["status"] == "rejected" && sig["rejection_reason"] == "run_closed_before_signal_applied")
+        .map(|sig| sig["command_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(export_applied, applied_ids, "export applied signals must match history");
+    assert_eq!(export_rejected, rejected_ids, "export rejected signals must match history");
+}
+
+/// Server #2206: stream messages up to `message_stream_cursors` count as
+/// `SignalApplied`, and only later unread messages are rejected, across
+/// completion, failure, continue_as_new (plus the continued run's cursor
+/// checkpoint), and cancellation.
+#[tokio::test]
+async fn closing_with_stream_cursor_applies_read_messages_and_rejects_only_later_ones() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let (status, registered) = request_protocol(
+        &app,
+        "POST",
+        "/api/worker/register",
+        json!({
+            "worker_id": "streams",
+            "task_queue": "test",
+            "runtime": "php",
+            "supported_workflow_types": ["echo"],
+            "supported_activity_types": [],
+            "capabilities": ["message_streams", "cooperative_cancellation"],
+        }),
+        "1.20",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{registered}");
+
+    let cases = [
+        (
+            "stream-close-complete",
+            false,
+            "completed",
+            json!([{"type":"complete_workflow","result":envelope(Payload::String("ok".into()))}]),
+        ),
+        (
+            "stream-close-fail",
+            false,
+            "failed",
+            json!([{"type":"fail_workflow","message":"boom","exception_type":"RuntimeException","category":"application","retryable":false}]),
+        ),
+        (
+            "stream-close-cancel",
+            true,
+            "cancelled",
+            json!([{"type":"complete_workflow","result":envelope(Payload::String("cancelled".into()))}]),
+        ),
+        (
+            "stream-close-continue",
+            false,
+            "completed",
+            json!([{"type":"continue_as_new","arguments":envelope(Payload::Array(vec![]))}]),
+        ),
+    ];
+
+    for (workflow, cancel_first, expected_status, commands) in cases {
+        let started = start(&app, workflow).await;
+        let run_id = started["run_id"].as_str().unwrap().to_owned();
+        let pending_cancel = if cancel_first {
+            // Park the run on a timer so `/cancel` requests cooperative cancellation
+            // and gives the workflow a cleanup task that reads stream messages.
+            let (_, first_poll) = request_protocol(
+                &app,
+                "POST",
+                "/api/worker/workflow-tasks/poll",
+                json!({"worker_id":"streams","task_queue":"test","timeout_seconds":0}),
+                "1.20",
+            )
+            .await;
+            let (status, parked) = complete(
+                &app,
+                &first_poll["task"],
+                json!([{"type":"start_timer","delay_seconds":600}]),
+                json!({}),
+                "1.20",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{parked}");
+            let (status, cancelled) = request(
+                &app,
+                "POST",
+                &format!("/api/workflows/{workflow}/cancel"),
+                json!({"reason":"stop","cleanup_timeout_seconds":30}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{cancelled}");
+            Some(cancelled["cancellation_request"].clone())
+        } else {
+            None
+        };
+        for pos in 1..=8 {
+            let (status, appended) = append(
+                &app,
+                workflow,
+                "orders",
+                json!({"message_id": format!("m{pos}"), "input": [{"n": pos}]}),
+            )
+            .await;
+            assert_eq!((status, appended["position"].as_i64()), (StatusCode::ACCEPTED, Some(pos)), "{appended}");
+        }
+        let (_, polled) = request_protocol(
+            &app,
+            "POST",
+            "/api/worker/workflow-tasks/poll",
+            json!({"worker_id":"streams","task_queue":"test","timeout_seconds":0}),
+            "1.20",
+        )
+        .await;
+        let task = &polled["task"];
+        assert_eq!(task["run_id"], run_id, "{polled}");
+        if let Some(pending) = &pending_cancel {
+            let (status, delivered) = super::cooperative_children::deliver(&app, task, pending, 1, "timer").await;
+            assert_eq!(status, StatusCode::OK, "{delivered}");
+        }
+        let cursor = json!({"message_stream_cursors":[{"stream_name":"orders","through_position":5}]});
+        let (status, body) = complete(&app, task, commands, cursor, "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+        assert_eq!(body["run_status"], expected_status, "{workflow}: {body}");
+        assert_stream_signal_disposition(&app, workflow, &run_id, 5, 3).await;
+
+        if workflow == "stream-close-continue" {
+            // Continued run receives the cursor checkpoint (5) and unread messages 6..=8.
+            // Reading all 3 and completing applies the checkpoint and all 3 messages with 0 rejected.
+            let next_task = poll(&app, "streams", "workflow").await;
+            let next_run = next_task["run_id"].as_str().unwrap().to_owned();
+            assert_ne!(next_run, run_id);
+            assert_eq!(
+                deliveries(&next_task["history_events"]),
+                [
+                    ("cursor".into(), "orders".into(), "5".into()),
+                    ("message".into(), "orders".into(), "m6".into()),
+                    ("message".into(), "orders".into(), "m7".into()),
+                    ("message".into(), "orders".into(), "m8".into()),
+                ]
+            );
+            let cursor = json!({"message_stream_cursors":[{"stream_name":"orders","through_position":8}]});
+            let (status, done) = complete(
+                &app,
+                &next_task,
+                json!([{"type":"complete_workflow","result":envelope(Payload::String("continued-done".into()))}]),
+                cursor,
+                "1.20",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{done}");
+            assert_stream_signal_disposition(&app, workflow, &next_run, 4, 0).await;
+        }
+    }
+}

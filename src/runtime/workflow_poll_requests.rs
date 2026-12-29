@@ -450,8 +450,10 @@ store_methods! {
     /// `task_queue_changed`), in its own transaction. A duplicate may have
     /// leased under this ID after this poll's last probe; its deliverable
     /// lease is returned for the caller to replay, and stays recorded. A
-    /// stale answer to a poll that carries the active registration's token is
-    /// not remembered, because that poll may go on (`poll_liveness`).
+    /// `stale_worker_registration` answer is never remembered: registration
+    /// staleness is transient, and caching it traps a worker that retries the
+    /// same `poll_request_id` after heartbeating or renewing (`poll_liveness`,
+    /// `.github#1038`).
     pub(super) async fn remember_empty_workflow_poll(
         &self,
         request: &WorkflowPollRequest,
@@ -459,7 +461,7 @@ store_methods! {
         poll_status: &str,
     ) -> Result<Option<Value>> {
         let (worker_id, queue) = (super::text(body, "worker_id")?, super::text(body, "task_queue")?);
-        let remembered = poll_status != super::worker_refusals::STALE || !self.polls_as_active_registration(body).await?;
+        let remembered = poll_status != super::worker_refusals::STALE;
         #[cfg(debug_assertions)]
         super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Terminal).await;
         let mut tx = self.begin().await?;

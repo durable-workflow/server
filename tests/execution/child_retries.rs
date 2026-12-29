@@ -291,3 +291,62 @@ async fn a_retried_child_keeps_the_namespace_timeout_it_captured_at_its_first_st
     runtime.close().await;
     database.remove().await;
 }
+
+// Server #2090: continued runs of a child workflow must not consume the child
+// call's retry attempts; only actual retries count against max_attempts.
+#[tokio::test]
+async fn continued_runs_of_a_child_do_not_consume_retry_attempts() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let parent = parent_with_child(
+        &app,
+        "continued-retry",
+        json!({"retry_policy":{"max_attempts":3,"backoff_seconds":[0]}}),
+    )
+    .await;
+
+    // Continue as new three times (runs 1 -> 2 -> 3 -> 4): none is a retry.
+    for _ in 0..3 {
+        let task = child_task(&app).await;
+        let (status, body) = finish_task(
+            &app,
+            &task,
+            json!([{"type":"continue_as_new","arguments":envelope(Payload::Array(vec![]))}]),
+        )
+        .await;
+        assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+    }
+
+    // Fail twice (runs 4 and 5): both must retry as retry_attempt 2 and 3.
+    for expected_retry in [2, 3] {
+        let task = child_task(&app).await;
+        let (status, body) = finish_task(&app, &task, fail(false)).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("failed")), "{body}");
+        let events = child_events(&run_history(&app, &json!("continued-retry"), &parent["run_id"]).await);
+        let started = events.last().unwrap();
+        assert_eq!(started["event_type"], "ChildRunStarted", "{events:?}");
+        assert_eq!(started["payload"]["retry_attempt"], expected_retry, "{started}");
+    }
+
+    // Complete on retry attempt 3 (run 6) and resume parent.
+    let final_child = child_task(&app).await;
+    let (status, body) = finish_task(
+        &app,
+        &final_child,
+        json!([{"type":"complete_workflow","result":envelope(Payload::Array(vec![]))}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resumed = poll(&app, "worker", "workflow").await;
+    assert_eq!(resumed["workflow_type"], "echo", "{resumed}");
+    let events = child_events(&run_history(&app, &json!("continued-retry"), &parent["run_id"]).await);
+    let completed = events.last().unwrap();
+    assert_eq!(
+        (&completed["event_type"], &completed["payload"]["child_run_number"]),
+        (&json!("ChildRunCompleted"), &json!(6)),
+        "{completed}"
+    );
+    runtime.close().await;
+    database.remove().await;
+}

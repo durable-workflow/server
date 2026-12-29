@@ -256,14 +256,27 @@ store_methods! {
             && !row.as_ref().map_or(Ok(false), super::worker_admission::outdated::<DB>)?)
     }
 
-    /// Why a lease owner's registration can't act, or None when it is fresh.
-    pub(super) async fn lease_owner_refusal(tx: &mut super::transaction::Transaction<'_, DB>, namespace: &str, owner: &str,
-        stale_after_seconds: i64) -> Result<Option<&'static str>>
+    /// Why a lease owner's registration can't act, or `None` if it can. The
+    /// caller checks the request's registration token in the same transaction,
+    /// so an old heartbeat is no reason: the request counts as one
+    /// (`worker_silence`, Server #2264). A superseded registration stays over,
+    /// and so does an [`outdated`](super::worker_admission::outdated) one.
+    pub(super) async fn lease_owner_refusal(&self, tx: &mut super::transaction::Transaction<'_, DB>, namespace: &str, owner: &str)
+        -> Result<Option<&'static str>>
     {
-        if Self::lease_owner_fresh(tx, namespace, owner, stale_after_seconds).await? {
-            return Ok(None);
+        let Some(row) = Self::query("SELECT status,last_heartbeat_at,sdk_version FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+            .bind(namespace).bind(owner).fetch_optional(&mut **tx).await?
+        else {
+            return Ok(Some(NOT_REGISTERED));
+        };
+        if DB::optional_string(&row, "status")?.as_deref() != Some("active") || super::worker_admission::outdated::<DB>(&row)? {
+            return Ok(Some(STALE));
         }
-        Ok(Some(Self::registration_refusal(&mut **tx, namespace, owner, STALE).await?))
+        // A page of history is read in a transaction that can't write.
+        if tx.writes() && !owner_fresh::<DB>(Some(&row), self.worker_stale_after_seconds)? {
+            self.hear(tx, namespace, owner, DB::optional_instant(&row, "last_heartbeat_at")?, now()).await?;
+        }
+        Ok(None)
     }
 
     #[cfg(test)]

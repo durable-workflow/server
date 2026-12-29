@@ -234,6 +234,11 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         }
     }
 
+    /// Whether this is a transition, or one of its members, and not a read.
+    pub(super) fn writes(&self) -> bool {
+        self._queue_guard.is_some() || self.group.is_some()
+    }
+
     pub(super) fn leasing_workflow_tasks_for(mut self, seconds: i64) -> Self {
         self.workflow_task_lease_seconds = seconds;
         self

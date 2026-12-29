@@ -111,7 +111,10 @@ fn history_check(history: &Value) -> Value {
 fn command_contract_check(metrics: &Value) -> Value {
     let needed = integer(&metrics["backfill_needed_runs"]);
     let actionable = integer(&metrics["actionable_backfill_needed_runs"]);
-    let message = if actionable > 0 {
+    let unreadable = integer(&metrics["unreadable_runs"]);
+    let message = if unreadable > 0 {
+        "Some runs could not be read from workflow history; command-contract counts omit those runs."
+    } else if actionable > 0 {
         "Some open runs need WorkflowStarted command-contract backfill before operators can trust command forms."
     } else if needed > 0 {
         "Historical WorkflowStarted command-contract gaps are retained as informational metrics; no open run depends on them."
@@ -120,7 +123,7 @@ fn command_contract_check(metrics: &Value) -> Value {
     };
     check(
         "command_contract_snapshots",
-        when(actionable == 0),
+        when(actionable == 0 && unreadable == 0),
         message,
         CORRECTNESS,
         metrics.clone(),

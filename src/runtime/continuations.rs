@@ -572,6 +572,15 @@ where
             ("parent_workflow_run_id", parent["parent_workflow_run_id"].clone()), ("parent_sequence", parent["parent_sequence"].clone())] {
             successor_started[key] = value;
         }
+        // Server #2240: attach the active worker contract for the successor's
+        // type, queue, and build so updates succeed right after continue-as-new.
+        let cohort = build
+            .compatibility
+            .as_deref()
+            .map(str::trim)
+            .filter(|pin| !pin.is_empty())
+            .map(|pin| super::start_definition::Cohort::Build(pin.to_owned()));
+        Self::attach_workflow_contract(tx, &queue, &kind, cohort.as_ref(), &mut successor_started).await?;
         Self::append(tx,&next,"WorkflowStarted",successor_started,None,None).await?;
         // Server #1143 (.github#243): a scheduled run's continuation is the
         // same scheduled execution, so it keeps the schedule origin. The

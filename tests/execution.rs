@@ -105,6 +105,8 @@ mod command_context;
 mod signal_claims;
 #[path = "execution/arrivals.rs"]
 mod arrivals;
+#[path = "execution/awaited_cancellation.rs"]
+mod awaited_cancellation;
 #[path = "execution/parallel_cancellation.rs"]
 mod parallel_cancellation;
 #[path = "execution/unscheduled_group_cancellation.rs"]
@@ -492,6 +494,8 @@ mod selections;
 #[path = "execution/selection_pairs.rs"]
 mod selection_pairs;
 
+#[path = "execution/optional_parameters.rs"]
+mod optional_parameters;
 #[path = "execution/variadic_signals.rs"]
 mod variadic_signals;
 

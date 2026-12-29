@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 import tempfile
@@ -33,12 +32,12 @@ SUPPORTED_FORMATS = {
     "replay-regression-v1",
 }
 SUPPORTED_CATEGORIES = {"codec", "replay"}
-SUPPORTED_BINDINGS = {"php", "python", "rust"}
+SUPPORTED_BINDINGS = {"go", "php", "python", "rust"}
 OWNED_CATEGORIES = {
     "server": {"codec"},
 }
 SERVER_CODEC_RUNNER_FORMATS = {"codec-regression-v1"}
-PORTABLE_PHP_FIXTURE_GLOB = re.compile(
+PORTABLE_FIXTURE_GLOB = re.compile(
     r"^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\*)\.json$"
 )
 SERVER_CODEC_PROOF_SCHEMA = "durable-workflow.server-codec-counterfactual/v1"
@@ -47,7 +46,7 @@ NATIVE_CODEC_PROOF_SCHEMA = "durable-workflow.native-server-codec-counterfactual
 NATIVE_CODEC_PROOF_GLOB = "tests/Fixtures/NativeCodecRegressionProofs/*.json"
 NATIVE_CODEC_FIXTURE_PATH = re.compile(r"tests/Fixtures/CodecRegression/[a-z0-9][a-z0-9_-]*\.json")
 NATIVE_CODEC_BOUNDARY_PATH = re.compile(r"src/(?:[a-z_][a-z0-9_]*/)*[a-z_][a-z0-9_]*\.rs")
-SERVER_CODEC_EXECUTOR_FILES = (
+RETIRED_PHP_EXECUTOR_FILES = (
     "tests/Support/ServerCodecRegressionBoundary.php",
     "tests/Support/ServerCodecRegressionBoundaryV2.php",
     "tests/Support/ServerCodecRegressionFixture.php",
@@ -57,209 +56,6 @@ SERVER_CODEC_EXECUTOR_FILES = (
     "tests/Support/ServerCodecRegressionLegacyRegistry.php",
 )
 PHP_SOURCE_ARCHIVE = "resources/release/retired-php-source.json"
-SERVER_CODEC_EXECUTOR_CLASS = "ServerCodecRegressionFixtureExecutor"
-SERVER_CODEC_EXECUTOR_METHOD = "exercise"
-SERVER_CODEC_BOUNDARY_PROXIES = {
-    "Avro": r"\Tests\Support\ServerCodecRegressionBoundary",
-    "Serializer": r"\Tests\Support\ServerCodecRegressionBoundary",
-    "CodecRegistry": r"\Tests\Support\ServerCodecRegressionBoundaryV2",
-    "PayloadCodecContract": r"\Tests\Support\ServerCodecRegressionBoundaryV2",
-    "PayloadEnvelopeResolver": r"\Tests\Support\ServerCodecRegressionBoundaryV2",
-    "AvroPayloadEnvelopeResolver": r"\Tests\Support\ServerCodecRegressionBoundaryV2",
-}
-SERVER_JSON_CODEC_BOUNDARY_PROXIES = {
-    **SERVER_CODEC_BOUNDARY_PROXIES,
-    "Avro": r"\Tests\Support\ServerCodecRegressionBoundaryV2",
-    "Serializer": r"\Tests\Support\ServerCodecRegressionBoundaryV2",
-}
-SERVER_CODEC_BOUNDARY_EVIDENCE_PREFIX = "durable-workflow-codec-boundary/v1:"
-SERVER_CODEC_BOUNDARY_METHODS = {
-    "Avro": {
-        "serialize": "serialize",
-        "unserialize": "unserialize",
-    },
-    "Serializer": {
-        "serializeWithCodec": "serializeWithCodec",
-        "unserializeWithCodec": "unserializeWithCodec",
-    },
-    "CodecRegistry": {
-        "canonicalize": "legacyCanonicalize",
-        "defaultCodec": "defaultCodec",
-        "universal": "legacyUniversal",
-    },
-    "PayloadCodecContract": {
-        "canonicalize": "canonicalize",
-        "universal": "universal",
-    },
-    "PayloadEnvelopeResolver": {
-        "resolve": "legacyResolve",
-        "resolveToArray": "legacyResolveToArray",
-        "resolveCommandPayloadWithCodec": "legacyResolveCommandPayloadWithCodec",
-    },
-    "AvroPayloadEnvelopeResolver": {
-        "resolve": "avroResolve",
-        "resolveToArray": "avroResolveToArray",
-        "resolveCommandPayloadWithCodec": "avroResolveCommandPayloadWithCodec",
-    },
-}
-SERVER_DIRECT_CODEC_CLASSES = ("Avro", "Json", "Base64", "Y")
-SERVER_DIRECT_CODEC_CLASS_PATTERN = "|".join(
-    re.escape(class_name) for class_name in SERVER_DIRECT_CODEC_CLASSES
-)
-SERVER_CODEC_DEPENDENCY = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:Avro|CodecRegistry|Serializer|SerializerInterface|"
-    r"PayloadCodecContract|PayloadEnvelopeResolver|ExternalPayloads|"
-    r"ExternalPayloadEnvelopeService)\b"
-)
-SERVER_CODEC_OPERATION = re.compile(
-    r"(?ix)(?:"
-    r"\b(?:serializeWithCodec|unserializeWithCodec|canonicalize|defaultCodec|"
-    r"workerEnvelope|historyPayload|historyValue|resolveCommandPayloadWithCodec|"
-    r"resolveToArray|externalizeForNamespace|wireEnvelope|storedEnvelope)\s*\("
-    rf"|\b(?:{SERVER_DIRECT_CODEC_CLASS_PATTERN})\s*::\s*"
-    r"(?:serialize|unserialize)\s*\("
-    r"|\bSerializer\s*::\s*(?:serialize|unserialize)\s*\("
-    r"|\bCodecRegistry\s*::\s*[A-Za-z_][A-Za-z0-9_]*\s*\("
-    r"|\b[A-Za-z_][A-Za-z0-9_]*Codec[A-Za-z0-9_]*\s*\("
-    r")"
-)
-SERVER_CODEC_VARIABLE_MARKER = re.compile(
-    r"(?i)(?:\$[A-Za-z_][A-Za-z0-9_]*codec\b|\$(?:blob|wire)\b)"
-)
-PROOF_BRANCH_TOKENS = {
-    "&&",
-    "and",
-    "case",
-    "catch",
-    "default",
-    "die",
-    "do",
-    "else",
-    "elseif",
-    "exit",
-    "finally",
-    "for",
-    "foreach",
-    "goto",
-    "if",
-    "include",
-    "include_once",
-    "match",
-    "or",
-    "require",
-    "require_once",
-    "return",
-    "switch",
-    "throw",
-    "try",
-    "while",
-    "xor",
-    "yield",
-    "yield from",
-    "||",
-    "?",
-    "??",
-    "??=",
-    "?->",
-}
-PROOF_UNTRUSTED_CAPABILITIES = {
-    "apache_getenv",
-    "call_user_func",
-    "call_user_func_array",
-    "class_alias",
-    "curl_exec",
-    "directoryiterator",
-    "eval",
-    "exec",
-    "file",
-    "file_get_contents",
-    "filesystemiterator",
-    "fopen",
-    "forward_static_call",
-    "forward_static_call_array",
-    "get_cfg_var",
-    "get_included_files",
-    "get_required_files",
-    "getenv",
-    "glob",
-    "highlight_file",
-    "include",
-    "include_once",
-    "ini_get",
-    "opendir",
-    "parse_ini_file",
-    "passthru",
-    "php_strip_whitespace",
-    "popen",
-    "proc_open",
-    "readfile",
-    "readdir",
-    "recursivedirectoryiterator",
-    "recursiveiteratoriterator",
-    "reflectionclass",
-    "reflectionfunction",
-    "reflectionmethod",
-    "reflectionobject",
-    "reflectionproperty",
-    "require",
-    "require_once",
-    "scandir",
-    "shell_exec",
-    "show_source",
-    "spl_autoload_register",
-    "spl_autoload_unregister",
-    "splfileobject",
-    "stream_get_contents",
-    "stream_socket_client",
-    "system",
-    "uopz_set_return",
-}
-PROOF_INDIRECT_CALLABLE_APIS = {
-    "array_filter",
-    "array_map",
-    "array_reduce",
-    "array_udiff",
-    "array_udiff_assoc",
-    "array_udiff_uassoc",
-    "array_uintersect",
-    "array_uintersect_assoc",
-    "array_uintersect_uassoc",
-    "array_walk",
-    "array_walk_recursive",
-    "fromcallable",
-    "header_register_callback",
-    "iterator_apply",
-    "ob_start",
-    "pcntl_signal",
-    "preg_replace_callback",
-    "preg_replace_callback_array",
-    "register_shutdown_function",
-    "register_tick_function",
-    "session_set_save_handler",
-    "set_error_handler",
-    "set_exception_handler",
-    "uasort",
-    "uksort",
-    "usort",
-}
-PROOF_UNTRUSTED_OBJECT_TYPES = {
-    "pendingprocess",
-    "process",
-}
-PROOF_UNTRUSTED_PROCESS_METHODS = {
-    "mustrun",
-    "restart",
-    "run",
-    "signal",
-    "start",
-    "stop",
-    "wait",
-    "waituntil",
-}
-PROOF_SHORT_CIRCUIT_METHODS = {
-    "marktestincomplete",
-    "marktestskipped",
-}
 ZERO_COMMIT = re.compile(r"^0+$")
 LEGACY_MALFORMED_WIRE_REPAIRS = {
     "%%%": "JSUl",
@@ -306,27 +102,6 @@ class CounterfactualProof:
     fixture: str
     test: str | None
     boundaries: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class PhpMethodUnit:
-    name: str
-    source: str
-    signature: str
-
-
-@dataclass(frozen=True)
-class PhpStructure:
-    methods: Mapping[tuple[str, int], PhpMethodUnit]
-    top_level_source: str
-    top_level_signature: str
-    valid: bool
-
-
-@dataclass(frozen=True)
-class PhpCodecChange:
-    related: bool
-    review_required: bool
 
 
 def _canonical_digest(value: Any) -> str:
@@ -986,7 +761,8 @@ def _require_owned_categories(policy: Mapping[str, Any], path: str) -> None:
         )
 
 
-def _php_fixture_glob_matches(path: str, pattern: str) -> bool:
+
+def _fixture_glob_matches(path: str, pattern: str) -> bool:
     path_parts = PurePosixPath(path).parts
     pattern_parts = PurePosixPath(pattern).parts
     if len(path_parts) != len(pattern_parts):
@@ -1004,12 +780,15 @@ def _require_executable_inventory(
     policy: Mapping[str, Any],
     path: str,
     files: Mapping[str, bytes],
+    *,
+    allow_retired_php_binding: bool = False,
 ) -> None:
     repository = _string(policy["repository"], f"{path}.repository")
     if repository != "server":
         return
-    if policy.get("binding") != "php":
-        raise CorpusError(f"{path}.binding must be php for the server codec runner")
+    allowed_bindings = {"rust", "php"} if allow_retired_php_binding else {"rust"}
+    if policy.get("binding") not in allowed_bindings:
+        raise CorpusError(f"{path}.binding must be rust for the server codec runner")
 
     categories = _object(policy["categories"], f"{path}.categories")
     codec = _object(categories["codec"], f"{path}.categories.codec")
@@ -1026,40 +805,54 @@ def _require_executable_inventory(
         if fixture_format not in SERVER_CODEC_RUNNER_FORMATS:
             raise CorpusError(
                 f"{path}.categories.codec.fixtures[{index}].format is not executed "
-                "by the official PHP codec runner"
+                "by the server codec runner"
             )
         fixture_glob = _string(
             fixture["glob"],
             f"{path}.categories.codec.fixtures[{index}].glob",
         )
-        if PORTABLE_PHP_FIXTURE_GLOB.fullmatch(fixture_glob) is None:
+        if PORTABLE_FIXTURE_GLOB.fullmatch(fixture_glob) is None:
             raise CorpusError(
-                f"{path}.categories.codec.fixtures[{index}].glob is not portable "
-                "to the official PHP codec runner"
+                f"{path}.categories.codec.fixtures[{index}].glob is not supported "
+                "by the server codec runner"
             )
         unexecuted_paths = sorted(
             candidate
             for candidate in files
             if _matches(candidate, fixture_glob)
-            and not _php_fixture_glob_matches(candidate, fixture_glob)
+            and not _fixture_glob_matches(candidate, fixture_glob)
         )
         if unexecuted_paths:
             raise CorpusError(
                 f"{path}.categories.codec.fixtures[{index}].glob selects fixture "
-                "paths that PHP glob() does not execute: "
+                "paths that the server codec runner does not execute: "
                 f"{unexecuted_paths}"
             )
+
+
+def _guard_selects_any(raw_guard: Any, files: Mapping[str, bytes]) -> bool:
+    guard = _object(raw_guard, "guard")
+    pattern = _string(guard["glob"], "guard.glob")
+    return any(_matches(candidate, pattern) for candidate in files)
 
 
 def _require_policy_extension(
     base_policy: Mapping[str, Any],
     current_policy: Mapping[str, Any],
     base_files: Mapping[str, bytes],
+    current_files: Mapping[str, bytes],
     path: str,
 ) -> None:
-    for field in ("repository", "binding"):
-        if current_policy.get(field) != base_policy.get(field):
-            raise CorpusError(f"{path}.{field} cannot change from the base policy")
+    if current_policy.get("repository") != base_policy.get("repository"):
+        raise CorpusError(f"{path}.repository cannot change from the base policy")
+    retired_php_migration = (
+        current_policy.get("repository") == "server"
+        and base_policy.get("binding") == "php"
+        and current_policy.get("binding") == "rust"
+        and PHP_SOURCE_ARCHIVE in current_files
+    )
+    if current_policy.get("binding") != base_policy.get("binding") and not retired_php_migration:
+        raise CorpusError(f"{path}.binding cannot change from the base policy")
 
     base_categories = _object(base_policy["categories"], "base categories")
     current_categories = _object(current_policy["categories"], "current categories")
@@ -1098,11 +891,18 @@ def _require_policy_extension(
                 f"current categories.{category_name}.{selector_type}",
             )
             for base_selector in base_selectors:
-                if base_selector not in current_selectors:
-                    raise CorpusError(
-                        f"{path}.categories.{category_name}.{selector_type} cannot remove "
-                        "or change a base selector"
-                    )
+                if base_selector in current_selectors:
+                    continue
+                if (
+                    selector_type == "guards"
+                    and not _guard_selects_any(base_selector, base_files)
+                    and not _guard_selects_any(base_selector, current_files)
+                ):
+                    continue
+                raise CorpusError(
+                    f"{path}.categories.{category_name}.{selector_type} cannot remove "
+                    "or change a base selector"
+                )
 
 
 def _tracked_worktree_files(root: Path) -> dict[str, bytes]:
@@ -1118,7 +918,7 @@ def _tracked_worktree_files(root: Path) -> dict[str, bytes]:
 
 
 def _ref_files(root: Path, ref: str) -> dict[str, bytes]:
-    paths = _run(["git", "ls-tree", "-r", "--name-only", "-z", ref], root).split("\0")
+    paths = _run(["git", "ls-tree", "-r", "-z", "--name-only", ref], root).split("\0")
     return {
         path: _run_bytes(["git", "show", f"{ref}:{path}"], root)
         for path in paths
@@ -1136,7 +936,13 @@ def _inventory(
     *,
     new_paths: set[str] | None = None,
 ) -> list[Evidence]:
+    repository = policy.get("repository")
     binding = policy.get("binding")
+    allow_archived_php_fixtures = (
+        repository == "server"
+        and binding == "rust"
+        and PHP_SOURCE_ARCHIVE in files
+    )
     evidence: list[Evidence] = []
     selected_paths: set[str] = set()
     for category_name, raw_category in _object(policy["categories"], "categories").items():
@@ -1150,10 +956,16 @@ def _inventory(
                     raise CorpusError(f"fixture path {path} is selected more than once")
                 selected_paths.add(path)
                 document = _json(files[path], path)
+                required_binding = binding if isinstance(binding, str) else None
+                if (
+                    allow_archived_php_fixtures
+                    and (new_paths is None or path not in new_paths)
+                ):
+                    required_binding = None
                 if fixture_format == "codec-regression-v1":
-                    parsed = _codec_fixture(document, path, binding if isinstance(binding, str) else None)
+                    parsed = _codec_fixture(document, path, required_binding)
                 elif fixture_format == "replay-regression-v1":
-                    parsed = _replay_fixture(document, path, binding if isinstance(binding, str) else None)
+                    parsed = _replay_fixture(document, path, required_binding)
                 elif fixture_format == "avro-value-golden-v1":
                     parsed = _avro_golden_fixture(document, path)
                 else:
@@ -1216,552 +1028,6 @@ def _changed_paths(root: Path, base_ref: str) -> tuple[set[str], set[str]]:
         if path
     }
     return changed | untracked, added | untracked
-
-
-def _php_lexical_views(
-    source: str,
-) -> tuple[str, str, tuple[tuple[int, int], ...], bool]:
-    """Mask PHP comments and literals without changing source offsets."""
-
-    structural = list(source)
-    uncommented = list(source)
-    literals: list[tuple[int, int]] = []
-    index = 0
-    while index < len(source):
-        if source.startswith("//", index) or (
-            source[index] == "#" and not source.startswith("#[", index)
-        ):
-            end = source.find("\n", index + 1)
-            end = len(source) if end == -1 else end
-            for position in range(index, end):
-                structural[position] = " "
-                uncommented[position] = " "
-            index = end
-            continue
-        if source.startswith("/*", index):
-            end = source.find("*/", index + 2)
-            if end == -1:
-                return source, source, (), False
-            end += 2
-            for position in range(index, end):
-                if source[position] not in "\r\n":
-                    structural[position] = " "
-                    uncommented[position] = " "
-            index = end
-            continue
-        if source.startswith("<<<", index):
-            opener = re.match(
-                r"<<<[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"
-                r'"([A-Za-z_][A-Za-z0-9_]*)"|'
-                r"([A-Za-z_][A-Za-z0-9_]*))[ \t]*\r?\n",
-                source[index:],
-            )
-            if opener is None:
-                return source, source, (), False
-            label = next(group for group in opener.groups() if group is not None)
-            content_start = index + opener.end()
-            terminator = re.search(
-                rf"(?m)^[ \t]*{re.escape(label)}(?=;|,|\)|\]|\r?$)",
-                source[content_start:],
-            )
-            if terminator is None:
-                return source, source, (), False
-            end = content_start + terminator.end()
-            literals.append((index, end))
-            for position in range(index, end):
-                if source[position] not in "\r\n":
-                    structural[position] = " "
-            index = end
-            continue
-        if source[index] in {"'", '"', "`"}:
-            quote = source[index]
-            start = index
-            index += 1
-            while index < len(source):
-                if source[index] == "\\":
-                    index += 2
-                    continue
-                if source[index] == quote:
-                    index += 1
-                    break
-                index += 1
-            else:
-                return source, source, (), False
-            literals.append((start, min(index, len(source))))
-            for position in range(start, min(index, len(source))):
-                if source[position] not in "\r\n":
-                    structural[position] = " "
-            continue
-        index += 1
-
-    return "".join(structural), "".join(uncommented), tuple(literals), True
-
-
-def _php_signature(source: str) -> tuple[str, bool]:
-    """Return a comment/format-insensitive signature that preserves literals."""
-
-    _, uncommented, literals, valid = _php_lexical_views(source)
-    if not valid:
-        return source, False
-    literal_ends = {start: end for start, end in literals}
-    signature: list[str] = []
-    index = 0
-    while index < len(uncommented):
-        literal_end = literal_ends.get(index)
-        if literal_end is not None:
-            literal = source[index:literal_end].encode()
-            signature.append(f"<literal:{hashlib.sha256(literal).hexdigest()}>")
-            index = literal_end
-            continue
-        if not uncommented[index].isspace():
-            signature.append(uncommented[index])
-        index += 1
-    return "".join(signature), True
-
-
-def _php_structural_signature(source: str) -> tuple[str, bool]:
-    """Return executable PHP structure while ignoring comments and literals."""
-
-    structural, _, _, valid = _php_lexical_views(source)
-    if not valid:
-        return source, False
-
-    return "".join(character for character in structural if not character.isspace()), True
-
-
-def _php_balanced_end(
-    masked: str, start: int, opening: str, closing: str
-) -> int | None:
-    depth = 0
-    for index in range(start, len(masked)):
-        if masked[index] == opening:
-            depth += 1
-        elif masked[index] == closing:
-            depth -= 1
-            if depth == 0:
-                return index + 1
-    return None
-
-
-def _php_balanced(masked: str) -> bool:
-    pairs = {")": "(", "]": "[", "}": "{"}
-    stack: list[str] = []
-    for character in masked:
-        if character in "([{":
-            stack.append(character)
-        elif character in pairs:
-            if not stack or stack.pop() != pairs[character]:
-                return False
-    return not stack
-
-
-def _php_method_units(source: str) -> PhpStructure:
-    """Parse bounded named function units and the state outside those units."""
-
-    if source and not source.lstrip().startswith(("<?php", "<?=")):
-        return PhpStructure({}, source, source, False)
-    masked, _, _, valid = _php_lexical_views(source)
-    if not valid or not _php_balanced(masked):
-        return PhpStructure({}, source, source, False)
-
-    methods: dict[tuple[str, int], PhpMethodUnit] = {}
-    occurrences: Counter[str] = Counter()
-    spans: list[tuple[int, int]] = []
-    for function_match in re.finditer(r"\bfunction\b", masked):
-        if re.search(r"\buse\s+$", masked[: function_match.start()]) is not None:
-            continue
-        cursor = function_match.end()
-        while cursor < len(masked) and masked[cursor].isspace():
-            cursor += 1
-        if cursor < len(masked) and masked[cursor] == "&":
-            cursor += 1
-            while cursor < len(masked) and masked[cursor].isspace():
-                cursor += 1
-        if cursor < len(masked) and masked[cursor] == "(":
-            continue
-        name_match = re.match(
-            r"[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*",
-            masked[cursor:],
-        )
-        if name_match is None:
-            return PhpStructure(methods, source, source, False)
-        name = name_match.group(0)
-        cursor += name_match.end()
-        while cursor < len(masked) and masked[cursor].isspace():
-            cursor += 1
-        if cursor >= len(masked) or masked[cursor] != "(":
-            return PhpStructure(methods, source, source, False)
-        parameters_end = _php_balanced_end(masked, cursor, "(", ")")
-        if parameters_end is None:
-            return PhpStructure(methods, source, source, False)
-        body_start = None
-        position = parameters_end
-        while position < len(masked):
-            if masked[position] in {"{", ";"}:
-                body_start = position
-                break
-            if masked[position] == "}" or re.match(
-                r"function\b", masked[position:]
-            ):
-                return PhpStructure(methods, source, source, False)
-            position += 1
-        if body_start is None:
-            return PhpStructure(methods, source, source, False)
-        body_end = (
-            body_start + 1
-            if masked[body_start] == ";"
-            else _php_balanced_end(masked, body_start, "{", "}")
-        )
-        if body_end is None:
-            return PhpStructure(methods, source, source, False)
-        unit_start = function_match.start()
-        line_start = source.rfind("\n", 0, unit_start) + 1
-        modifiers = masked[line_start:unit_start]
-        if (
-            re.fullmatch(
-                r"[ \t]*(?:(?:public|protected|private|static|final|abstract|readonly)[ \t]+)*",
-                modifiers,
-            )
-            is not None
-        ):
-            unit_start = line_start
-        method_source = source[unit_start:body_end]
-        signature, method_valid = _php_signature(method_source)
-        if not method_valid:
-            return PhpStructure(methods, source, source, False)
-        occurrence = occurrences[name]
-        occurrences[name] += 1
-        methods[(name, occurrence)] = PhpMethodUnit(name, method_source, signature)
-        spans.append((unit_start, body_end))
-
-    merged_spans: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if merged_spans and start <= merged_spans[-1][1]:
-            merged_spans[-1] = (merged_spans[-1][0], max(end, merged_spans[-1][1]))
-        else:
-            merged_spans.append((start, end))
-    top_level_parts: list[str] = []
-    cursor = 0
-    for start, end in merged_spans:
-        top_level_parts.append(source[cursor:start])
-        cursor = end
-    top_level_parts.append(source[cursor:])
-    top_level_source = "".join(top_level_parts)
-    top_level_signature, top_level_valid = _php_signature(top_level_source)
-    return PhpStructure(
-        methods,
-        top_level_source,
-        top_level_signature,
-        top_level_valid,
-    )
-
-
-def _php_has_direct_codec_operation(source: str) -> bool:
-    structural, _, literals, valid = _php_lexical_views(source)
-    if not valid:
-        return True
-    if (
-        SERVER_CODEC_OPERATION.search(structural) is not None
-        or SERVER_CODEC_VARIABLE_MARKER.search(structural) is not None
-    ):
-        return True
-    for start, end in literals:
-        literal = source[start:end]
-        if len(literal) < 2 or literal[0] not in {"'", '"'}:
-            continue
-        if literal[1:-1].lower() not in {"codec", "blob", "wire_base64"}:
-            continue
-        prefix = structural[max(0, start - 64) : start]
-        if re.search(r"(?:\[|array_key_exists\s*\()\s*$", prefix, re.IGNORECASE):
-            return True
-    return False
-
-
-def _php_method_owns_codec(method: PhpMethodUnit) -> bool:
-    structural, _, _, valid = _php_lexical_views(method.source)
-    return (
-        not valid
-        or SERVER_CODEC_DEPENDENCY.search(structural) is not None
-        or _php_has_direct_codec_operation(method.source)
-    )
-
-
-def _php_statement_spans(masked: str) -> list[tuple[int, int]]:
-    """Return semicolon-terminated PHP statements outside parenthesized headers."""
-
-    spans: list[tuple[int, int]] = []
-    start = 0
-    parentheses = 0
-    brackets = 0
-    for index, character in enumerate(masked):
-        if character == "(":
-            parentheses += 1
-        elif character == ")":
-            parentheses = max(0, parentheses - 1)
-        elif character == "[":
-            brackets += 1
-        elif character == "]":
-            brackets = max(0, brackets - 1)
-        elif character == ";" and parentheses == 0 and brackets == 0:
-            spans.append((start, index + 1))
-            start = index + 1
-        elif character in "{}":
-            start = index + 1
-
-    return spans
-
-
-def _php_codec_projection(source: str) -> tuple[str, ...] | None:
-    """Project the statements and control flow that can affect codec operations."""
-
-    masked, _, _, valid = _php_lexical_views(source)
-    if not valid or not _php_balanced(masked):
-        return None
-
-    statements = _php_statement_spans(masked)
-    direct: set[tuple[int, int]] = {
-        span
-        for span in statements
-        if _php_has_direct_codec_operation(source[span[0] : span[1]])
-    }
-    if not direct:
-        return ()
-
-    variable_pattern = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
-    assignment_pattern = re.compile(
-        r"(?P<variable>\$[A-Za-z_][A-Za-z0-9_]*)"
-        r"(?:\s*\[[^\]]*\])*\s*(?:\?\?=|\.=|\+=|-=|\*=|/=|=)(?!=|>)"
-    )
-    relevant_variables = {
-        variable
-        for start, end in direct
-        for variable in variable_pattern.findall(masked[start:end])
-        if variable != "$this"
-    }
-    selected = set(direct)
-
-    changed = True
-    while changed:
-        changed = False
-        for span in statements:
-            statement = masked[span[0] : span[1]]
-            assigned = {
-                match.group("variable")
-                for match in assignment_pattern.finditer(statement)
-            }
-            if not (assigned & relevant_variables):
-                continue
-            if span not in selected:
-                selected.add(span)
-                changed = True
-            variables = set(variable_pattern.findall(statement)) - {"$this"}
-            if not variables.issubset(relevant_variables):
-                relevant_variables.update(variables)
-                changed = True
-
-    control_spans: set[tuple[int, int]] = set()
-    for brace in (index for index, character in enumerate(masked) if character == "{"):
-        header_start = max(
-            masked.rfind(";", 0, brace),
-            masked.rfind("{", 0, brace),
-            masked.rfind("}", 0, brace),
-        ) + 1
-        header = masked[header_start:brace]
-        if re.match(
-            r"\s*(?:if|elseif|else|for|foreach|while|do|switch|case|catch)\b",
-            header,
-        ) is None:
-            continue
-        block_end = _php_balanced_end(masked, brace, "{", "}")
-        if block_end is None:
-            return None
-        header_variables = set(variable_pattern.findall(header)) - {"$this"}
-        encloses_selected = any(
-            brace < statement_start < block_end
-            for statement_start, _ in selected
-        )
-        if encloses_selected or header_variables & relevant_variables:
-            control_spans.add((header_start, brace))
-
-    signatures: list[str] = []
-    for start, end in sorted(selected | control_spans):
-        signature, segment_valid = _php_signature(source[start:end])
-        if not segment_valid:
-            return None
-        signatures.append(signature)
-
-    return tuple(signatures)
-
-
-def _php_codec_change_classification(
-    base_content: bytes | None,
-    current_content: bytes | None,
-    *,
-    broad_path_guard: bool,
-) -> PhpCodecChange:
-    """Classify a guarded PHP edit without attempting PHP dataflow analysis."""
-
-    try:
-        base_source = base_content.decode("utf-8") if base_content is not None else ""
-        current_source = (
-            current_content.decode("utf-8") if current_content is not None else ""
-        )
-    except UnicodeDecodeError:
-        return PhpCodecChange(related=True, review_required=False)
-
-    base = _php_method_units(base_source)
-    current = _php_method_units(current_source)
-    if not base.valid or not current.valid:
-        return PhpCodecChange(related=True, review_required=False)
-
-    related = False
-    review_required = False
-    for key in set(base.methods) | set(current.methods):
-        base_method = base.methods.get(key)
-        current_method = current.methods.get(key)
-        if (
-            base_method is not None
-            and current_method is not None
-            and base_method.signature == current_method.signature
-        ):
-            continue
-        if base_method is not None and current_method is not None:
-            base_structure, base_structure_valid = _php_structural_signature(
-                base_method.source
-            )
-            current_structure, current_structure_valid = _php_structural_signature(
-                current_method.source
-            )
-            if (
-                base_structure_valid
-                and current_structure_valid
-                and base_structure == current_structure
-                and not _php_has_direct_codec_operation(base_method.source)
-                and not _php_has_direct_codec_operation(current_method.source)
-            ):
-                continue
-            if base_method.name == "__construct":
-                if _php_has_direct_codec_operation(base_method.source) or (
-                    _php_has_direct_codec_operation(current_method.source)
-                ):
-                    related = True
-                elif broad_path_guard:
-                    review_required = True
-            else:
-                base_direct = _php_has_direct_codec_operation(base_method.source)
-                current_direct = _php_has_direct_codec_operation(current_method.source)
-                if base_direct or current_direct:
-                    base_projection = _php_codec_projection(base_method.source)
-                    current_projection = _php_codec_projection(current_method.source)
-                    if (
-                        base_projection is not None
-                        and current_projection is not None
-                        and base_projection == current_projection
-                    ):
-                        review_required = True
-                    else:
-                        related = True
-                elif _php_method_owns_codec(base_method) or _php_method_owns_codec(
-                    current_method
-                ):
-                    review_required = True
-        elif base_method is not None:
-            if _php_method_owns_codec(base_method):
-                related = True
-        elif current_method is not None and _php_has_direct_codec_operation(
-            current_method.source
-        ):
-            related = True
-
-    top_level_changed = base.top_level_signature != current.top_level_signature
-    if top_level_changed:
-        if broad_path_guard:
-            review_required = True
-        elif _php_has_direct_codec_operation(base.top_level_source) or (
-            _php_has_direct_codec_operation(current.top_level_source)
-        ):
-            related = True
-        elif SERVER_CODEC_DEPENDENCY.search(base.top_level_source) or (
-            SERVER_CODEC_DEPENDENCY.search(current.top_level_source)
-        ):
-            review_required = True
-
-    if base_content is None and _php_has_direct_codec_operation(current_source):
-        related = True
-        review_required = True
-
-    return PhpCodecChange(related=related, review_required=review_required)
-
-
-def _php_codec_relevant_change(
-    base_content: bytes | None,
-    current_content: bytes | None,
-    *,
-    broad_path_guard: bool,
-) -> bool:
-    return _php_codec_change_classification(
-        base_content,
-        current_content,
-        broad_path_guard=broad_path_guard,
-    ).related
-
-
-def _php_lint(root: Path, path: str) -> bool:
-    """Validate a changed PHP file with the official parser exactly once."""
-
-    result = subprocess.run(
-        ["php", "-l", path],
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return result.returncode == 0
-
-
-def _classified_server_codec_paths(
-    root: Path,
-    base_ref: str,
-    changed: set[str],
-    guards: Sequence[Any],
-    base_files: Mapping[str, bytes],
-    current_files: Mapping[str, bytes],
-) -> tuple[set[str], set[str]]:
-    related: set[str] = set()
-    review_required: set[str] = set()
-    for path in changed:
-        matching_guards = [
-            _object(raw_guard, "guard")
-            for raw_guard in guards
-            if _matches(
-                path,
-                _string(_object(raw_guard, "guard")["glob"], "guard.glob"),
-            )
-        ]
-        if not matching_guards:
-            continue
-        if not path.endswith(".php"):
-            if any(
-                _guard_matches(root, base_ref, {path}, guard)
-                for guard in matching_guards
-            ):
-                related.add(path)
-            continue
-        current_content = current_files.get(path)
-        if current_content is not None and not _php_lint(root, path):
-            raise CorpusError(f"changed guarded PHP does not parse: {path}")
-        classification = _php_codec_change_classification(
-            base_files.get(path),
-            current_content,
-            broad_path_guard=any(
-                guard.get("content_patterns") is None for guard in matching_guards
-            ),
-        )
-        if classification.related:
-            related.add(path)
-        if classification.review_required:
-            review_required.add(path)
-    return related, review_required
 
 
 def _guard_matches(
@@ -1834,195 +1100,7 @@ def _proof_paths(files: Mapping[str, bytes]) -> set[str]:
     }
 
 
-def _php_code_tokens(
-    content: bytes, path: str
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return proof-test code tokens and quoted values without comments."""
-
-    try:
-        source = content.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise CorpusError(f"{path} must be valid UTF-8 PHP source") from error
-
-    tokens: list[str] = []
-    string_literals: list[str] = []
-    index = 0
-    while index < len(source):
-        if source.startswith("<?php", index):
-            index += len("<?php")
-            continue
-        if source.startswith("?>", index):
-            index += 2
-            continue
-        character = source[index]
-        if character.isspace():
-            index += 1
-            continue
-        if source.startswith("//", index) or character == "#":
-            newline = source.find("\n", index + 1)
-            index = len(source) if newline == -1 else newline + 1
-            continue
-        if source.startswith("/*", index):
-            end = source.find("*/", index + 2)
-            if end == -1:
-                raise CorpusError(f"{path} contains an unterminated block comment")
-            index = end + 2
-            continue
-        if character == "`":
-            raise CorpusError(
-                f"{path} cannot use executable backticks in a counterfactual proof"
-            )
-        if character in {"'", '"'}:
-            quote = character
-            index += 1
-            literal: list[str] = []
-            while index < len(source):
-                if source[index] == "\\":
-                    if index + 1 >= len(source):
-                        raise CorpusError(
-                            f"{path} contains an unterminated string literal"
-                        )
-                    escaped = source[index + 1]
-                    if quote == "'" and escaped not in {"'", "\\"}:
-                        literal.append("\\")
-                    literal.append(escaped)
-                    index += 2
-                    continue
-                if source[index] == quote:
-                    index += 1
-                    string_literals.append("".join(literal))
-                    break
-                literal.append(source[index])
-                index += 1
-            else:
-                raise CorpusError(f"{path} contains an unterminated string literal")
-            continue
-        if source.startswith("<<<", index):
-            raise CorpusError(
-                f"{path} cannot use heredoc or nowdoc syntax in a counterfactual proof"
-            )
-        identifier = re.match(r"[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*", source[index:])
-        if identifier is not None:
-            token = identifier.group(0)
-            tokens.append(token)
-            index += len(token)
-            continue
-        operator = next(
-            (
-                candidate
-                for candidate in ("?->", "??=", "??", "&&", "||", "::", "=>", "->")
-                if source.startswith(candidate, index)
-            ),
-            None,
-        )
-        if operator is not None:
-            tokens.append(operator)
-            index += len(operator)
-            continue
-        tokens.append(character)
-        index += 1
-
-    return tuple(tokens), tuple(string_literals)
-
-
-def _require_official_proof_adapter(content: bytes, path: str) -> None:
-    tokens, string_literals = _php_code_tokens(content, path)
-    normalized = tuple(token.lower() for token in tokens)
-    normalized_callables = {literal.lower().lstrip("\\") for literal in string_literals}
-    forbidden = sorted(
-        {
-            token
-            for token in normalized
-            if token in PROOF_BRANCH_TOKENS
-            or token in PROOF_SHORT_CIRCUIT_METHODS
-            or token in PROOF_UNTRUSTED_CAPABILITIES
-            or token in PROOF_INDIRECT_CALLABLE_APIS
-            or token in {"_env", "_server"}
-        }
-        | (normalized_callables & PROOF_UNTRUSTED_CAPABILITIES)
-    )
-    dynamic_variable_dispatch = any(
-        (
-            tokens[index] == "$"
-            and (
-                tokens[index + 2] in {"(", "::"}
-                or (index > 0 and tokens[index - 1] == "new")
-            )
-        )
-        for index in range(max(0, len(tokens) - 2))
-    )
-    dynamic_expression_dispatch = any(
-        (tokens[index] in {")", "]", "}"} and tokens[index + 1] == "(")
-        or (tokens[index], tokens[index + 1]) in {("->", "{"), ("::", "{")}
-        for index in range(max(0, len(tokens) - 1))
-    )
-    dynamic_dispatch = dynamic_variable_dispatch or dynamic_expression_dispatch
-    if forbidden or dynamic_dispatch:
-        details = f": {forbidden}" if forbidden else ""
-        raise CorpusError(
-            f"{path} cannot access fixture data, mutate verifier state, or use "
-            f"candidate-controlled branching or dynamic dispatch{details}"
-        )
-
-    object_grammar_violations = {
-        token
-        for token in normalized
-        if token in {"clone", "new"} or token in PROOF_UNTRUSTED_OBJECT_TYPES
-    }
-    object_grammar_violations.update(
-        normalized[index + 1]
-        for index in range(max(0, len(normalized) - 1))
-        if normalized[index] == "->"
-        and normalized[index + 1] in PROOF_UNTRUSTED_PROCESS_METHODS
-    )
-    object_grammar_violations.update(
-        object_type
-        for literal in normalized_callables
-        for object_type in PROOF_UNTRUSTED_OBJECT_TYPES
-        if re.search(rf"(?:^|\\\\){object_type}(?:$|\\\\)", literal)
-    )
-    if object_grammar_violations:
-        raise CorpusError(
-            f"{path} counterfactual proof grammar forbids object construction "
-            "and process method dispatch: "
-            f"{sorted(object_grammar_violations)}"
-        )
-
-    calls = [
-        index
-        for index in range(max(0, len(tokens) - 3))
-        if tokens[index] == SERVER_CODEC_EXECUTOR_CLASS
-        and tokens[index + 1] == "::"
-        and tokens[index + 2] == SERVER_CODEC_EXECUTOR_METHOD
-        and tokens[index + 3] == "("
-    ]
-    if len(calls) != 1:
-        raise CorpusError(
-            f"{path} must call {SERVER_CODEC_EXECUTOR_CLASS}::"
-            f"{SERVER_CODEC_EXECUTOR_METHOD} exactly once"
-        )
-
-    argument = calls[0] + 4
-    if argument < len(tokens) and tokens[argument] == "static":
-        argument += 1
-    if argument >= len(tokens) or tokens[argument] not in {"fn", "function"}:
-        raise CorpusError(
-            f"{path} must give {SERVER_CODEC_EXECUTOR_CLASS}::"
-            f"{SERVER_CODEC_EXECUTOR_METHOD} an inline callback"
-        )
-    if tokens[argument + 1 : argument + 3] != ("(", ")"):
-        raise CorpusError(
-            f"{path} counterfactual callback cannot receive fixture data; "
-            f"{SERVER_CODEC_EXECUTOR_CLASS} owns fixture-to-boundary substitution"
-        )
-    if b"SERVER_CODEC_" in content:
-        raise CorpusError(
-            f"{path} cannot inspect server codec verifier configuration; "
-            f"{SERVER_CODEC_EXECUTOR_CLASS} owns fixture selection"
-        )
-
-
-def _require_server_codec_executor(
+def _require_retired_php_archive(
     policy: Mapping[str, Any],
     *,
     root: Path,
@@ -2035,40 +1113,34 @@ def _require_server_codec_executor(
     archive = current_files.get(PHP_SOURCE_ARCHIVE)
     if PHP_SOURCE_ARCHIVE in base_files and archive != base_files[PHP_SOURCE_ARCHIVE]:
         raise CorpusError("the historical PHP source reference is immutable")
-    if archive is not None:
-        if any(path.startswith("app/") or path in {"artisan", "composer.json", "composer.lock",
-                                                   ".github/workflows/phpunit-feature.yml"}
-               for path in current_files):
-            raise CorpusError("the retired PHP application and source workflow belong in the archive")
-        record = _json(archive, PHP_SOURCE_ARCHIVE)
-        revision = _string(record.get("revision"), f"{PHP_SOURCE_ARCHIVE}.revision")
-        if (set(record) != {"schema", "revision"}
-                or record["schema"] != "durable-workflow.server.retired-php-source/v1"
-                or re.fullmatch(r"[a-f0-9]{40}", revision) is None):
-            raise CorpusError("the PHP source archive requires one exact historical commit")
-        _run(["git", "merge-base", "--is-ancestor", revision, base_ref or "HEAD"], root)
-        paths = set(SERVER_CODEC_EXECUTOR_FILES)
-        for manifest in _proof_paths(current_files):
-            if not _matches(manifest, SERVER_CODEC_PROOF_GLOB):
-                continue
-            proof = _counterfactual_proof(_json(current_files[manifest], manifest), manifest)
-            if proof.test is not None:
-                paths.add(proof.test)
-        for path in sorted(paths):
-            retained = _run_bytes(["git", "show", f"{revision}:{path}"], root)
-            if path in base_files and base_files[path] != retained:
-                raise CorpusError(f"{path} must be preserved exactly at the PHP source archive revision")
+    if archive is None:
         return
-    for path in SERVER_CODEC_EXECUTOR_FILES:
-        if path not in current_files:
-            raise CorpusError(
-                f"the server codec policy requires official executor file {path}"
-            )
-        if path in base_files and current_files[path] != base_files[path]:
-            raise CorpusError(
-                f"official server codec executor file {path} is immutable; "
-                "add a versioned executor instead"
-            )
+    if any(
+        path.startswith("app/")
+        or path in {"artisan", "composer.json", "composer.lock", ".github/workflows/phpunit-feature.yml"}
+        for path in current_files
+    ):
+        raise CorpusError("the retired PHP application and source workflow belong in the archive")
+    record = _json(archive, PHP_SOURCE_ARCHIVE)
+    revision = _string(record.get("revision"), f"{PHP_SOURCE_ARCHIVE}.revision")
+    if (
+        set(record) != {"schema", "revision"}
+        or record["schema"] != "durable-workflow.server.retired-php-source/v1"
+        or re.fullmatch(r"[a-f0-9]{40}", revision) is None
+    ):
+        raise CorpusError("the PHP source archive requires one exact historical commit")
+    _run(["git", "merge-base", "--is-ancestor", revision, base_ref or "HEAD"], root)
+    paths = set(RETIRED_PHP_EXECUTOR_FILES)
+    for manifest in _proof_paths(current_files):
+        if not _matches(manifest, SERVER_CODEC_PROOF_GLOB):
+            continue
+        proof = _counterfactual_proof(_json(current_files[manifest], manifest), manifest)
+        if proof.test is not None:
+            paths.add(proof.test)
+    for path in sorted(paths):
+        retained = _run_bytes(["git", "show", f"{revision}:{path}"], root)
+        if path in base_files and base_files[path] != retained:
+            raise CorpusError(f"{path} must be preserved exactly at the PHP source archive revision")
 
 
 def _counterfactual_proof(
@@ -2098,8 +1170,11 @@ def _counterfactual_proof(
     )
     if len(boundaries) != len(set(boundaries)):
         raise CorpusError(f"{path}.boundaries contains duplicates")
-    if native and any(not NATIVE_CODEC_BOUNDARY_PATH.fullmatch(boundary)
-                      or boundary.endswith("_tests.rs") for boundary in boundaries):
+    if native and any(
+        not NATIVE_CODEC_BOUNDARY_PATH.fullmatch(boundary)
+        or boundary.endswith("_tests.rs")
+        for boundary in boundaries
+    ):
         raise CorpusError(f"{path}.boundaries must name production Rust source")
     return CounterfactualProof(
         path=path,
@@ -2109,28 +1184,16 @@ def _counterfactual_proof(
     )
 
 
-def _verify_proof_adapter(
-    proof: CounterfactualProof, current_files: Mapping[str, bytes], changed_paths: set[str]
-) -> None:
-    if proof.test is None:
-        if "rust" not in _json(current_files[proof.fixture], proof.fixture).get("bindings", []):
-            raise CorpusError(f"{proof.fixture} must name the rust binding for a Native proof")
-        return
-    if proof.test not in changed_paths or proof.test not in current_files:
-        raise CorpusError(f"{proof.path}.test must be added or changed with its guarded codec defect")
-    _require_official_proof_adapter(current_files[proof.test], proof.test)
-
-
 def _counterfactual_proofs(
     *,
     current_files: Mapping[str, bytes],
     added_paths: set[str],
-    changed_paths: set[str],
     new_fixture_paths: set[str],
     guarded_paths: set[str],
-    proof_glob: str = SERVER_CODEC_PROOF_GLOB,
 ) -> list[CounterfactualProof]:
-    added_proof_paths = {path for path in added_paths if _matches(path, proof_glob)}
+    if any(_matches(path, SERVER_CODEC_PROOF_GLOB) for path in added_paths):
+        raise CorpusError("new server codec proofs must use NativeCodecRegressionProofs")
+    added_proof_paths = {path for path in added_paths if _matches(path, NATIVE_CODEC_PROOF_GLOB)}
     proofs = [
         _counterfactual_proof(_json(current_files[path], path), path)
         for path in sorted(added_proof_paths)
@@ -2151,7 +1214,8 @@ def _counterfactual_proofs(
     claimed_boundaries: list[str] = []
     revertible_guarded_paths = guarded_paths - added_paths
     for proof in proofs:
-        _verify_proof_adapter(proof, current_files, changed_paths)
+        if "rust" not in _json(current_files[proof.fixture], proof.fixture).get("bindings", []):
+            raise CorpusError(f"{proof.fixture} must name the rust binding for a Native proof")
         added_boundary_claims = set(proof.boundaries) & guarded_paths & added_paths
         if added_boundary_claims:
             raise CorpusError(
@@ -2180,41 +1244,6 @@ def _counterfactual_proofs(
     return proofs
 
 
-def _server_proofs(
-    *,
-    current_files: Mapping[str, bytes],
-    added_paths: set[str],
-    changed: set[str],
-    new_fixtures: set[str],
-    related_paths: set[str],
-) -> tuple[list[CounterfactualProof], list[CounterfactualProof]]:
-    native_paths = {path for path in related_paths if path.startswith("src/")}
-    php_paths = related_paths - native_paths
-    runtime_boundaries = {SERVER_CODEC_PROOF_GLOB: php_paths, NATIVE_CODEC_PROOF_GLOB: native_paths}
-    fixture_sets = {}
-    for proof_glob, boundaries in runtime_boundaries.items():
-        if boundaries:
-            fixture_sets[proof_glob] = {
-                _counterfactual_proof(_json(current_files[path], path), path).fixture
-                for path in added_paths if _matches(path, proof_glob)
-            }
-        elif any(_matches(path, proof_glob) for path in added_paths):
-            raise CorpusError("a counterfactual proof must reproduce a guarded defect in its runtime")
-    if len(fixture_sets) == 1:
-        fixture_sets = {next(iter(fixture_sets)): new_fixtures}
-    elif set().union(*fixture_sets.values()) != new_fixtures:
-        raise CorpusError("new codec fixtures and counterfactual proofs must have the same inventory")
-    proofs = {}
-    for proof_glob, boundaries in runtime_boundaries.items():
-        if boundaries:
-            proofs[proof_glob] = _counterfactual_proofs(
-                current_files=current_files, added_paths=added_paths, changed_paths=changed,
-                new_fixture_paths=fixture_sets[proof_glob], guarded_paths=boundaries,
-                proof_glob=proof_glob,
-            )
-    return proofs.get(SERVER_CODEC_PROOF_GLOB, []), proofs.get(NATIVE_CODEC_PROOF_GLOB, [])
-
-
 def _verify_native_proofs(
     root: Path, base: str, proofs: Sequence[CounterfactualProof], *, fetch_dependencies: bool
 ) -> int:
@@ -2227,12 +1256,17 @@ def _verify_native_proofs(
     if _run_bytes(["git", "show", f"{base}:{runner}"], root) != (root / runner).read_bytes():
         raise CorpusError("qualify changes to the Native proof runner before using it as evidence")
     cargo_target = os.environ.get("CARGO_TARGET_DIR")
-    target_directory = (nullcontext(str(Path(cargo_target).resolve())) if cargo_target
-                        else tempfile.TemporaryDirectory(prefix="native-codec-proof-target-"))
+    target_directory = (
+        nullcontext(str(Path(cargo_target).resolve()))
+        if cargo_target
+        else tempfile.TemporaryDirectory(prefix="native-codec-proof-target-")
+    )
     with target_directory as target:
         for proof in proofs:
-            arguments = [sys.executable, runner, "--base", base, "--candidate", candidate,
-                         "--fixture", proof.fixture, "--target-dir", target]
+            arguments = [
+                sys.executable, runner, "--base", base, "--candidate", candidate,
+                "--fixture", proof.fixture, "--target-dir", target,
+            ]
             if fetch_dependencies:
                 arguments.append("--fetch")
             for boundary in proof.boundaries:
@@ -2252,406 +1286,15 @@ def _process_detail(result: subprocess.CompletedProcess[str]) -> str:
     )
 
 
-def _run_phpunit_proof(
-    *,
-    root: Path,
-    phpunit: Path,
-    proof: CounterfactualProof,
-    bootstrap: Path,
-    boundary_evidence: str,
-    boundary: str,
-    input_codec: str,
-) -> subprocess.CompletedProcess[str]:
-    command = [
-        str(phpunit),
-        "--no-progress",
-        "--colors=never",
-        "--bootstrap",
-        str(bootstrap),
-        str(root / proof.test),
-    ]
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith("SERVER_CODEC_")
-    }
-    environment["SERVER_CODEC_CLAIMED_BOUNDARY"] = boundary
-    environment["SERVER_CODEC_PROOF_INPUT_CODEC"] = input_codec
-    result = subprocess.run(
-        command,
-        cwd=root,
-        env=environment,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    evidence_count = 0
-
-    def without_evidence(output: str) -> str:
-        nonlocal evidence_count
-        retained: list[str] = []
-        for line in output.splitlines(keepends=True):
-            if line.strip() == boundary_evidence:
-                evidence_count += 1
-            else:
-                retained.append(line)
-        return "".join(retained)
-
-    stdout = without_evidence(result.stdout)
-    stderr = without_evidence(result.stderr)
-    returncode = result.returncode
-    if evidence_count == 0:
-        detail = (
-            "the official PHP executor did not attest that the counted fixture "
-            "drove the claimed codec boundary"
-        )
-        stderr = f"{stderr.rstrip()}\n{detail}\n".lstrip()
-        if returncode in {0, 1}:
-            returncode = 2
-
-    return subprocess.CompletedProcess(
-        args=result.args,
-        returncode=returncode,
-        stdout=stdout,
-        stderr=stderr,
-    )
-
-
-def _instrument_server_codec_boundary(
-    content: bytes,
-    path: str,
-    *,
-    fixture_content: bytes,
-    boundary_path: Path,
-    boundary_evidence: str,
-) -> bytes:
-    """Embed the fixture in the claimed boundary outside proof-test control flow."""
-
-    try:
-        source = content.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise CorpusError(f"guarded codec boundary {path} must be valid UTF-8 PHP") from error
-
-    aliases: dict[str, str] = {}
-    for match in re.finditer(
-        r"\buse\s+\\?Workflow\\Serializers\\(Avro|Serializer|CodecRegistry)"
-        r"(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;",
-        source,
-    ):
-        class_name = match.group(1)
-        aliases[match.group(2) or class_name] = class_name
-
-    for match in re.finditer(
-        r"\buse\s+\\?(Workflow\\V2\\Support\\PayloadEnvelopeResolver|"
-        r"App\\Support\\AvroPayloadEnvelopeResolver)"
-        r"(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;",
-        source,
-    ):
-        class_name = match.group(1).rsplit("\\", 1)[-1]
-        aliases[match.group(2) or class_name] = class_name
-
-    for class_name in SERVER_CODEC_BOUNDARY_METHODS:
-        aliases.setdefault(class_name, class_name)
-        aliases[rf"\Workflow\Serializers\{class_name}"] = class_name
-        aliases[rf"Workflow\Serializers\{class_name}"] = class_name
-    aliases.setdefault("PayloadCodecContract", "PayloadCodecContract")
-
-    def php_literal(value: str) -> str:
-        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
-
-    encoded_fixture = base64.b64encode(fixture_content).decode()
-    fixture_document = _json(fixture_content, path)
-    boundary_proxies = (
-        SERVER_JSON_CODEC_BOUNDARY_PROXIES
-        if fixture_document.get("protocol", {}).get("codec") == "json"
-        else SERVER_CODEC_BOUNDARY_PROXIES
-    )
-    proxy_arguments = (
-        f"{php_literal(encoded_fixture)}, "
-        f"{php_literal(str(boundary_path))}, "
-        f"{php_literal(boundary_evidence)}, "
-    )
-    substitutions = 0
-    for alias, class_name in sorted(aliases.items(), key=lambda item: -len(item[0])):
-        for method, proxy_method in SERVER_CODEC_BOUNDARY_METHODS[class_name].items():
-            pattern = re.compile(
-                rf"(?<![A-Za-z0-9_\\]){re.escape(alias)}\s*::\s*{method}\s*\("
-            )
-            source, count = pattern.subn(
-                lambda _: (
-                    f"{boundary_proxies[class_name]}::{proxy_method}("
-                    f"{proxy_arguments}"
-                ),
-                source,
-            )
-            substitutions += count
-
-    method_pattern = re.compile(
-        r"(\bpublic\s+(?:static\s+)?function\s+[A-Za-z_][A-Za-z0-9_]*"
-        r"\s*\([^{}]*\)\s*(?::\s*[^\{]+)?\{)",
-        re.DOTALL,
-    )
-    attestation = (
-        "\n        \\Tests\\Support\\ServerCodecRegressionBoundaryV2::attestBoundary("
-        f"{proxy_arguments[:-2]});"
-    )
-    source, entry_count = method_pattern.subn(
-        lambda match: match.group(1) + attestation,
-        source,
-    )
-    substitutions += entry_count
-
-    if substitutions == 0:
-        raise CorpusError(
-            f"claimed codec boundary {path} has no supported public entry point "
-            "or official PHP codec call to instrument"
-        )
-
-    return source.encode()
-
-
-def _write_app_snapshot(
-    destination: Path,
-    files: Mapping[str, bytes],
-    *,
-    fixture_content: bytes,
-    boundary: str | None = None,
-    boundary_content: bytes | None = None,
-    instrument_boundary: str | None = None,
-    boundary_evidence: str | None = None,
-) -> tuple[Path, str]:
-    evidence = boundary_evidence or (
-        SERVER_CODEC_BOUNDARY_EVIDENCE_PREFIX + secrets.token_hex(32)
-    )
-    for path, content in files.items():
-        if not path.startswith("app/"):
-            continue
-        if path == boundary:
-            if boundary_content is None:
-                continue
-            content = boundary_content
-        if path == instrument_boundary:
-            content = _instrument_server_codec_boundary(
-                content,
-                path,
-                fixture_content=fixture_content,
-                boundary_path=(destination / path).resolve(),
-                boundary_evidence=evidence,
-            )
-        target = destination / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
-
-    if instrument_boundary is not None and not (destination / instrument_boundary).is_file():
-        raise CorpusError(
-            f"claimed codec boundary {instrument_boundary} is absent from the source revision"
-        )
-
-    if not (destination / "app").is_dir():
-        raise CorpusError("the source revision has no server source tree to exercise")
-
-    bootstrap = destination / "counterfactual-bootstrap.php"
-    bootstrap.write_text(
-        """<?php
-
-declare(strict_types=1);
-
-$sourceRoot = __DIR__;
-
-spl_autoload_register(
-    static function (string $class) use ($sourceRoot): void {
-        $prefix = 'App\\\\';
-        if (! str_starts_with($class, $prefix)) {
-            return;
-        }
-
-        $relative = str_replace('\\\\', '/', substr($class, strlen($prefix)));
-        $path = $sourceRoot.'/app/'.$relative.'.php';
-        if (is_file($path)) {
-            require $path;
-        }
-    },
-    true,
-    true,
-);
-
-if (!class_exists(\\Workflow\\Serializers\\CodecRegistry::class, false)) {
-    class_alias(
-        \\Tests\\Support\\ServerCodecRegressionLegacyRegistry::class,
-        \\Workflow\\Serializers\\CodecRegistry::class,
-    );
-}
-
-foreach ([
-    \\Tests\\Support\\ServerCodecRegressionBoundary::class,
-    \\Tests\\Support\\ServerCodecRegressionBoundaryV2::class,
-    \\Tests\\Support\\ServerCodecRegressionFixtureExecutor::class,
-] as $trustedClass) {
-    if (! class_exists($trustedClass)) {
-        throw new RuntimeException("Unable to preload trusted codec executor {$trustedClass}.");
-    }
-}
-""",
-        encoding="utf-8",
-    )
-    return bootstrap, evidence
-
-
-def _review_compatible_base_files(
-    base_files: Mapping[str, bytes],
-    current_files: Mapping[str, bytes],
-    compatibility_paths: set[str],
-) -> dict[str, bytes]:
-    """Carry review-only edits into payload counterfactual base snapshots."""
-
-    compatible = dict(base_files)
-    for path in compatibility_paths:
-        content = current_files.get(path)
-        if content is None:
-            compatible.pop(path, None)
-        else:
-            compatible[path] = content
-
-    return compatible
-
-
-def _verify_counterfactual_proofs(
-    *,
-    root: Path,
-    base_files: Mapping[str, bytes],
-    current_files: Mapping[str, bytes],
-    proofs: Sequence[CounterfactualProof],
-    phpunit: Path,
-    compatibility_paths: set[str],
-) -> int:
-    if not phpunit.is_file():
-        raise CorpusError(
-            f"PHPUnit is missing: {phpunit}; install dependencies before counterfactual validation"
-        )
-
-    with tempfile.TemporaryDirectory(prefix="server-codec-base-") as temporary:
-        snapshot_root = Path(temporary)
-        compatible_base_files = _review_compatible_base_files(
-            base_files,
-            current_files,
-            compatibility_paths,
-        )
-        execution_count = 0
-        executions = [
-            (proof_index, boundary_index, proof, boundary)
-            for proof_index, proof in enumerate(proofs)
-            for boundary_index, boundary in enumerate(proof.boundaries)
-        ]
-        for proof_index, boundary_index, proof, boundary in executions:
-            index = f"{proof_index}-{boundary_index}"
-            execution_count += 1
-            candidate_root = snapshot_root / f"candidate-{index}"
-            candidate_bootstrap, candidate_evidence = _write_app_snapshot(
-                candidate_root,
-                current_files,
-                fixture_content=current_files[proof.fixture],
-                instrument_boundary=boundary,
-            )
-            candidate = _run_phpunit_proof(
-                root=root,
-                phpunit=phpunit,
-                proof=proof,
-                bootstrap=candidate_bootstrap,
-                boundary_evidence=candidate_evidence,
-                boundary=boundary,
-                input_codec="json",
-            )
-            if candidate.returncode != 0:
-                raise CorpusError(
-                    f"counterfactual test {proof.test} does not pass on the candidate "
-                    f"for {boundary} "
-                    f"through PHPUnit: {_process_detail(candidate)}"
-                )
-
-            base_root = snapshot_root / f"base-{index}"
-            bootstrap, base_evidence = _write_app_snapshot(
-                base_root,
-                compatible_base_files,
-                fixture_content=current_files[proof.fixture],
-                instrument_boundary=boundary,
-            )
-            defective = _run_phpunit_proof(
-                root=root,
-                phpunit=phpunit,
-                proof=proof,
-                bootstrap=bootstrap,
-                boundary_evidence=base_evidence,
-                boundary=boundary,
-                input_codec="json",
-            )
-            if defective.returncode == 0:
-                raise CorpusError(
-                    f"counterfactual test {proof.test} also passes on the defective base "
-                    f"for {boundary}; "
-                    f"fixture {proof.fixture} is not defect-specific"
-                )
-            if defective.returncode != 1:
-                raise CorpusError(
-                    f"counterfactual test {proof.test} did not produce a base assertion "
-                    f"failure for {boundary} "
-                    f"through PHPUnit: {_process_detail(defective)}"
-                )
-
-            isolated_root = snapshot_root / f"isolated-{index}"
-            isolated_bootstrap, isolated_evidence = _write_app_snapshot(
-                isolated_root,
-                current_files,
-                fixture_content=current_files[proof.fixture],
-                boundary=boundary,
-                boundary_content=base_files[boundary],
-                instrument_boundary=boundary,
-            )
-            isolated = _run_phpunit_proof(
-                root=root,
-                phpunit=phpunit,
-                proof=proof,
-                bootstrap=isolated_bootstrap,
-                boundary_evidence=isolated_evidence,
-                boundary=boundary,
-                input_codec="json",
-            )
-            if isolated.returncode == 0:
-                raise CorpusError(
-                    f"counterfactual test {proof.test} also passes when claimed boundary "
-                    f"{boundary} is reverted to the defective base; proof attribution "
-                    "is not boundary-specific"
-                )
-            if isolated.returncode != 1:
-                raise CorpusError(
-                    f"counterfactual test {proof.test} did not produce an assertion failure "
-                    f"when claimed boundary {boundary} was reverted: "
-                    f"{_process_detail(isolated)}"
-                )
-
-    return execution_count
-
-
 def validate(
     root: Path,
     policy_path: Path,
     base_ref: str | None,
     *,
-    verify_counterfactual: bool = False,
     verify_native_counterfactual: bool = False,
     fetch_native_dependencies: bool = False,
-    phpunit_path: Path = Path("vendor/bin/phpunit"),
 ) -> dict[str, Any]:
     policy_file = (policy_path if policy_path.is_absolute() else root / policy_path).resolve()
-    phpunit = (
-        phpunit_path
-        if phpunit_path.is_absolute()
-        else root / phpunit_path
-    ).resolve()
-    if verify_counterfactual and not phpunit.is_file():
-        raise CorpusError(
-            f"PHPUnit is missing: {phpunit}; install dependencies before counterfactual validation"
-        )
     try:
         policy_relative_path = policy_file.relative_to(root).as_posix()
     except ValueError as error:
@@ -2674,8 +1317,13 @@ def validate(
             else policy
         )
         if raw_base_policy is not None:
-            _require_policy_extension(base_policy, policy, base_files, str(policy_path))
-        _require_executable_inventory(base_policy, policy_relative_path, base_files)
+            _require_policy_extension(base_policy, policy, base_files, current_files, str(policy_path))
+        _require_executable_inventory(
+            base_policy,
+            policy_relative_path,
+            base_files,
+            allow_retired_php_binding=PHP_SOURCE_ARCHIVE in current_files,
+        )
         for path in _fixture_paths(base_policy, base_files):
             current_content = current_files.get(path)
             if (
@@ -2696,7 +1344,7 @@ def validate(
                     f"immutable counterfactual proof file {path} was changed, moved, or removed"
                 )
         base_evidence = _inventory(base_policy, base_files)
-    _require_server_codec_executor(
+    _require_retired_php_archive(
         policy,
         root=root,
         base_ref=base_ref,
@@ -2722,9 +1370,9 @@ def validate(
             if previous is None:
                 raise CorpusError(f"{item.identity} supersedes unknown fixture {superseded}")
             if previous.category != item.category or (
-                    previous.protocol_version == item.protocol_version
-                    and item.fixture_revision <= previous.fixture_revision
-                ):
+                previous.protocol_version == item.protocol_version
+                and item.fixture_revision <= previous.fixture_revision
+            ):
                 raise CorpusError(
                     f"{item.identity} must supersede evidence in the same category at another protocol "
                     "version or at a lower fixture_revision of the same protocol version"
@@ -2739,27 +1387,14 @@ def validate(
         proof_count = 0
         native_proof_count = 0
         revision_verified = 0
+        category_review_required: set[str] = set()
         if base_ref and not ZERO_COMMIT.fullmatch(base_ref):
             category = _object(raw_category, f"categories.{category_name}")
             guards = _list(
                 category["guards"],
                 f"categories.{category_name}.guards",
             )
-            if category_name == "codec" and policy["repository"] == "server":
-                related_paths, category_review_required = (
-                    _classified_server_codec_paths(
-                        root,
-                        base_ref,
-                        changed,
-                        guards,
-                        base_files,
-                        current_files,
-                    )
-                )
-                review_required_paths.update(category_review_required)
-            else:
-                related_paths = _guarded_paths(root, base_ref, changed, guards)
-                category_review_required = set()
+            related_paths = _guarded_paths(root, base_ref, changed, guards)
             related = bool(related_paths)
             new_fixture_paths = {
                 item.path
@@ -2789,29 +1424,22 @@ def validate(
                     "provides corpus evidence"
                 )
             if category_name == "codec" and requires_growth:
-                php_proofs, native_proofs = _server_proofs(
+                native_proofs = _counterfactual_proofs(
                     current_files=current_files,
                     added_paths=added_paths,
-                    changed=changed,
-                    new_fixtures=new_fixture_paths,
-                    related_paths=related_paths,
+                    new_fixture_paths=new_fixture_paths,
+                    guarded_paths=related_paths,
                 )
-                proof_count = len(php_proofs) + len(native_proofs)
+                proof_count = len(native_proofs)
                 native_proof_count = len(native_proofs)
-                if verify_counterfactual:
-                    revision_verified = _verify_counterfactual_proofs(
-                        root=root,
-                        base_files=base_files,
-                        current_files=current_files,
-                        proofs=php_proofs,
-                        phpunit=phpunit,
-                        compatibility_paths=category_review_required - related_paths,
-                    )
                 if verify_native_counterfactual:
-                    revision_verified += _verify_native_proofs(
+                    revision_verified = _verify_native_proofs(
                         root, base_ref, native_proofs, fetch_dependencies=fetch_native_dependencies,
                     )
-            elif category_name == "codec" and any(_matches(path, NATIVE_CODEC_PROOF_GLOB) for path in added_paths):
+            elif category_name == "codec" and any(
+                _matches(path, NATIVE_CODEC_PROOF_GLOB) or _matches(path, SERVER_CODEC_PROOF_GLOB)
+                for path in added_paths
+            ):
                 raise CorpusError("a Native counterfactual proof needs a new fixture and guarded change")
         counts[category_name] = {
             "base": base_count,
@@ -2838,20 +1466,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--policy", type=Path, default=Path("regression-corpus-policy.json"))
     parser.add_argument("--base-ref")
-    parser.add_argument("--verify-counterfactual", action="store_true")
     parser.add_argument("--verify-native-counterfactual", action="store_true")
     parser.add_argument("--fetch-native-dependencies", action="store_true")
-    parser.add_argument("--phpunit", type=Path, default=Path("vendor/bin/phpunit"))
     args = parser.parse_args(argv)
     try:
         result = validate(
             args.root.resolve(),
             args.policy,
             args.base_ref,
-            verify_counterfactual=args.verify_counterfactual,
             verify_native_counterfactual=args.verify_native_counterfactual,
             fetch_native_dependencies=args.fetch_native_dependencies,
-            phpunit_path=args.phpunit,
         )
     except (CorpusError, OSError) as error:
         print(f"regression corpus validation failed: {error}", file=sys.stderr)
