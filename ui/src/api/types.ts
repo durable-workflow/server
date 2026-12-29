@@ -415,6 +415,41 @@ export interface CommandResponse {
   [key: string]: unknown;
 }
 
+export interface BulkRepairRequest {
+  workflow_type?: string;
+  task_queue?: string;
+  blocked_after?: string;
+  blocked_before?: string;
+  wake?: boolean;
+  dry_run?: boolean;
+  limit?: number;
+}
+
+export interface BulkRepairRun {
+  workflow_id: string;
+  run_id: string;
+  workflow_type: string;
+  queue: string;
+  blocked_since: string | null;
+  outcome: string;
+  command_id: string | null;
+  reason: string | null;
+  message: string | null;
+}
+
+export interface BulkRepairResponse {
+  dry_run: boolean;
+  wake: boolean;
+  limit: number;
+  matched: number;
+  processed: number;
+  repaired: number;
+  not_needed: number;
+  refused: number;
+  remaining: number;
+  runs: BulkRepairRun[];
+}
+
 export interface Namespace {
   name: string;
   description?: string | null;

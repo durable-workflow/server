@@ -1906,6 +1906,19 @@ impl Runtime {
         }
     }
 
+    pub(crate) async fn bulk_repair_workflows(
+        &self,
+        body: Value,
+        context: Value,
+    ) -> Result<(StatusCode, Value)> {
+        let codec = self.transition_codec.clone();
+        match &*self.storage {
+            Storage::Sqlite(store) => store.bulk_repair_workflows(body, context, codec).await,
+            Storage::Postgres(store) => store.bulk_repair_workflows(body, context, codec).await,
+            Storage::MySql(store) => store.bulk_repair_workflows(body, context, codec).await,
+        }
+    }
+
     delegate!(run_in_namespace(workflow_id: &str, run_id: &str) -> Result<bool>);
     delegate!(stream_run(workflow_id: &str, run_id: &str) -> Result<Option<bool>>);
     delegate!(list_workflow_streams(run_id: &str) -> Result<Vec<Value>>);

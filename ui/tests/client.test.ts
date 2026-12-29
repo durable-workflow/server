@@ -237,4 +237,28 @@ describe('createApi', () => {
     await api.redrive('wf', 'run', 'req-1');
     expect(requests.map((request) => (request.body as { request_id: string }).request_id)).toEqual(['req-1', 'req-1']);
   });
+
+  it('posts repair with optional wake and bulkRepair with filters', async () => {
+    const { fetch, requests } = mockFetch(() =>
+      json(200, {
+        dry_run: true,
+        wake: false,
+        limit: 50,
+        matched: 1,
+        processed: 0,
+        repaired: 0,
+        not_needed: 0,
+        refused: 0,
+        remaining: 0,
+        runs: [],
+      }),
+    );
+    const api = createApi(new ApiClient({ basePath: '/waterline/', fetch }));
+    await api.repair('wf-1', 'run-1', { wake: true });
+    await api.bulkRepair({ workflow_type: 'orders', task_queue: 'default', dry_run: true, limit: 50 });
+    expect(new URL(requests[0]!.url, 'https://ui.test').pathname).toBe('/waterline/api/workflows/wf-1/runs/run-1/repair');
+    expect(requests[0]!.body).toEqual({ wake: true });
+    expect(new URL(requests[1]!.url, 'https://ui.test').pathname).toBe('/waterline/api/workflows/repair');
+    expect(requests[1]!.body).toEqual({ workflow_type: 'orders', task_queue: 'default', dry_run: true, limit: 50 });
+  });
 });

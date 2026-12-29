@@ -1284,6 +1284,15 @@
       "lease_proof": "none"
     },
     {
+      "method": "POST",
+      "path": "/api/workflows/repair",
+      "roles": [
+        "operator",
+        "admin"
+      ],
+      "lease_proof": "none"
+    },
+    {
       "method": "GET",
       "path": "/api/workflows/{workflow_id}",
       "roles": [

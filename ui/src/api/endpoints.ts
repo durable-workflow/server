@@ -2,6 +2,8 @@ import { type ApiClient, type RequestOptions, newRequestId, seg } from './client
 import type {
   ActivityDispatchState,
   ActivityResult,
+  BulkRepairRequest,
+  BulkRepairResponse,
   ClusterInfo,
   CommandResponse,
   DashboardResponse,
@@ -189,8 +191,11 @@ export function createApi(client: ApiClient) {
     terminate: (workflowId: string, runId: string | null, reason: string | null) =>
       client.post<CommandResponse>(`${runPath(workflowId, runId)}/terminate`, withoutEmpty({ reason })),
 
-    repair: (workflowId: string, runId: string | null) =>
-      client.post<CommandResponse>(`${runPath(workflowId, runId)}/repair`, {}),
+    repair: (workflowId: string, runId: string | null, options?: { wake?: boolean }) =>
+      client.post<CommandResponse>(`${runPath(workflowId, runId)}/repair`, options?.wake ? { wake: true } : {}),
+
+    bulkRepair: (body: BulkRepairRequest) =>
+      client.post<BulkRepairResponse>('/workflows/repair', body),
 
     archive: (workflowId: string, runId: string | null, reason: string | null) =>
       client.post<CommandResponse>(`${runPath(workflowId, runId)}/archive`, withoutEmpty({ reason })),

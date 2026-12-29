@@ -485,6 +485,8 @@ mod inputs_in_time;
 mod task_retry;
 #[path = "execution/blocked_runs.rs"]
 mod blocked_runs;
+#[path = "execution/bulk_repair.rs"]
+mod bulk_repair;
 
 #[path = "execution/selections.rs"]
 mod selections;

@@ -30,6 +30,7 @@ const show = computed(() => ({
   signal: canWrite.value && actions.value.can_signal === true,
   update: canWrite.value && actions.value.can_update === true,
   repair: canWrite.value && actions.value.can_repair === true,
+  wake: canWrite.value && actions.value.can_repair === true && props.describe.status === 'waiting',
   cancel: canWrite.value && actions.value.can_cancel === true && !props.describe.cancellation_request,
   terminate: canWrite.value && actions.value.can_terminate === true,
   archive: canWrite.value && actions.value.can_archive === true,
@@ -152,7 +153,7 @@ async function submitInteractive(): Promise<void> {
 }
 
 // Commands that only need a confirmation, and an optional reason.
-type Confirmed = 'repair' | 'cancel' | 'terminate' | 'archive' | 'redrive';
+type Confirmed = 'repair' | 'wake' | 'cancel' | 'terminate' | 'archive' | 'redrive';
 const confirmed = ref<Confirmed | null>(null);
 let redriveRequestId = '';
 
@@ -161,6 +162,13 @@ const copy: Record<Confirmed, { title: string; message: string; label: string; t
     title: 'Repair run?',
     message: 'The Server offers the run\'s next task to a worker now, and creates it again if it\'s missing. It does not restart an activity that is already running.',
     label: 'Repair run',
+    tone: 'primary',
+    reason: false,
+  },
+  wake: {
+    title: 'Wake waiting run?',
+    message: 'The Server schedules one new workflow task for this waiting run so a worker can re-evaluate its waits. Use this when a worker fix should unblock a waiting run.',
+    label: 'Wake run',
     tone: 'primary',
     reason: false,
   },
@@ -208,6 +216,9 @@ async function runConfirmed(reason: string | null): Promise<void> {
     case 'repair':
       lastResponse.value = await api.repair(workflowId.value, runId.value);
       break;
+    case 'wake':
+      lastResponse.value = await api.repair(workflowId.value, runId.value, { wake: true });
+      break;
     case 'cancel':
       lastResponse.value = await api.cancel(workflowId.value, runId.value, reason);
       break;
@@ -229,6 +240,7 @@ async function confirmedDone(): Promise<void> {
   const response = lastResponse.value;
   const messages: Record<Confirmed, string> = {
     repair: response?.outcome === 'repair_dispatched' ? 'The run\'s next task is offered now.' : 'Repair recorded. No new task was needed.',
+    wake: response?.outcome === 'repair_dispatched' ? 'A new workflow task was scheduled for the waiting run.' : 'No new workflow task was needed.',
     // The Server says why no cleanup ran.
     cancel: response?.outcome === 'cancelled' ? ['Run cancelled.', response.message].filter(Boolean).join(' ') : 'Cancellation requested.',
     terminate: 'Terminate recorded.',
@@ -253,6 +265,7 @@ const anyControl = computed(() => Object.values(show.value).some(Boolean));
     <button v-if="show.update" type="button" class="button button--small" @click="openInteractive('update')">Update</button>
     <a v-if="show.export" class="button button--small" :href="exportUrl" download>Export history</a>
     <button v-if="show.repair" type="button" class="button button--small" @click="openConfirmed('repair')">Repair</button>
+    <button v-if="show.wake" type="button" class="button button--small" @click="openConfirmed('wake')">Wake</button>
     <button v-if="show.redrive" type="button" class="button button--small" @click="openConfirmed('redrive')">Redrive</button>
     <button v-if="show.archive" type="button" class="button button--small" @click="openConfirmed('archive')">Archive</button>
     <button v-if="show.cancel" type="button" class="button button--small button--warning" @click="openConfirmed('cancel')">Cancel</button>

@@ -7,9 +7,9 @@ import LoadState from '@/components/LoadState.vue';
 import StatusBadge from '@/components/StatusBadge.vue';
 import TableRegion from '@/components/TableRegion.vue';
 import TimeText from '@/components/TimeText.vue';
-import type { SearchAttributes, WorkflowList } from '@/api/types';
+import type { BulkRepairRequest, BulkRepairResponse, SearchAttributes, WorkflowList } from '@/api/types';
 import { useApp } from '@/lib/context';
-import { usePolling, useResource } from '@/lib/composables';
+import { errorText, usePolling, useResource } from '@/lib/composables';
 import { durationBetween, formatNumber, humanize } from '@/lib/format';
 import {
   type SavedView,
@@ -234,6 +234,60 @@ async function copyLink(): Promise<void> {
     announce('The browser did not allow copying. Copy the address bar instead.');
   }
 }
+
+const canWrite = computed(() => session.can('write_workflows'));
+const bulkOpen = ref(false);
+const bulkBusy = ref(false);
+const bulkError = ref('');
+const bulkResult = ref<BulkRepairResponse | null>(null);
+const bulkForm = reactive({
+  workflowType: '',
+  taskQueue: '',
+  blockedAfter: '',
+  blockedBefore: '',
+  wake: false,
+  limit: 100,
+});
+
+function openBulkRepair(): void {
+  bulkForm.workflowType = applied.value.workflowType;
+  bulkForm.taskQueue = applied.value.taskQueue;
+  bulkForm.blockedAfter = '';
+  bulkForm.blockedBefore = '';
+  bulkForm.wake = false;
+  bulkForm.limit = 100;
+  bulkError.value = '';
+  bulkResult.value = null;
+  bulkOpen.value = true;
+}
+
+async function runBulkRepair(dryRun: boolean): Promise<void> {
+  bulkError.value = '';
+  bulkBusy.value = true;
+  try {
+    const body: BulkRepairRequest = {
+      dry_run: dryRun,
+      wake: bulkForm.wake,
+      limit: Math.min(500, Math.max(1, Math.trunc(Number(bulkForm.limit) || 100))),
+    };
+    if (bulkForm.workflowType.trim() !== '') body.workflow_type = bulkForm.workflowType.trim();
+    if (bulkForm.taskQueue.trim() !== '') body.task_queue = bulkForm.taskQueue.trim();
+    if (!bulkForm.wake && bulkForm.blockedAfter.trim() !== '') body.blocked_after = bulkForm.blockedAfter.trim();
+    if (!bulkForm.wake && bulkForm.blockedBefore.trim() !== '') body.blocked_before = bulkForm.blockedBefore.trim();
+    const response = await api.bulkRepair(body);
+    bulkResult.value = response;
+    if (dryRun) {
+      announce(`Dry run matched ${response.matched} run${response.matched === 1 ? '' : 's'}.`);
+    } else {
+      announce(`Repaired ${response.repaired} of ${response.matched} matching runs (${response.remaining} remaining).`);
+      void list.load({ quiet: true });
+    }
+  } catch (error) {
+    bulkError.value = errorText(error);
+  } finally {
+    bulkBusy.value = false;
+  }
+}
 </script>
 
 <template>
@@ -242,6 +296,7 @@ async function copyLink(): Promise<void> {
       <h1>{{ heading }}</h1>
       <div class="page__actions">
         <span v-if="list.loadedAt.value" class="muted">Updated <TimeText :value="list.loadedAt.value.toISOString()" /></span>
+        <button v-if="canWrite" type="button" class="button button--small" @click="openBulkRepair">Bulk repair</button>
         <button type="button" class="button button--small" :disabled="list.loading.value" @click="load">Refresh</button>
       </div>
     </header>
@@ -435,6 +490,77 @@ async function copyLink(): Promise<void> {
       <template #actions>
         <button type="button" class="button" @click="saveOpen = false">Cancel</button>
         <button type="submit" form="save-view-form" class="button button--primary" :disabled="saveName.trim() === ''">Save view</button>
+      </template>
+    </AppDialog>
+
+    <AppDialog :open="bulkOpen" title="Bulk repair runs" :busy="bulkBusy" size="wide" @close="bulkOpen = false">
+      <form id="bulk-repair-form" class="stack" @submit.prevent="runBulkRepair(true)">
+        <p class="muted small">
+          Preview or repair replay-blocked runs in this namespace (up to 500 per request). Each run follows single-run repair rules.
+        </p>
+        <div class="grid grid--filters">
+          <div class="field">
+            <label for="br-type">Workflow type</label>
+            <input id="br-type" v-model="bulkForm.workflowType" type="text" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="br-queue">Task queue</label>
+            <input id="br-queue" v-model="bulkForm.taskQueue" type="text" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="br-limit">Limit (1–500)</label>
+            <input id="br-limit" v-model.number="bulkForm.limit" type="number" min="1" max="500" />
+          </div>
+          <div class="field">
+            <label for="br-after">Blocked after (RFC 3339)</label>
+            <input id="br-after" v-model="bulkForm.blockedAfter" type="text" :disabled="bulkForm.wake" placeholder="2026-12-29T00:00:00Z" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="br-before">Blocked before (RFC 3339)</label>
+            <input id="br-before" v-model="bulkForm.blockedBefore" type="text" :disabled="bulkForm.wake" placeholder="2026-12-29T23:59:59Z" autocomplete="off" />
+          </div>
+        </div>
+        <label class="choice">
+          <input v-model="bulkForm.wake" type="checkbox" />
+          Also wake waiting runs that have no open workflow task
+        </label>
+        <p v-if="bulkError" class="notice notice--bad" role="alert">{{ bulkError }}</p>
+        <div v-if="bulkResult" class="stack">
+          <p class="small">
+            <strong>{{ bulkResult.dry_run ? 'Dry run:' : 'Completed:' }}</strong>
+            {{ formatNumber(bulkResult.matched) }} matched,
+            {{ formatNumber(bulkResult.repaired) }} repaired,
+            {{ formatNumber(bulkResult.refused) }} refused,
+            {{ formatNumber(bulkResult.remaining) }} remaining.
+          </p>
+          <TableRegion v-if="bulkResult.runs.length > 0" label="Bulk repair runs">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th scope="col">Workflow ID</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Queue</th>
+                  <th scope="col">Outcome</th>
+                  <th scope="col">Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="entry in bulkResult.runs" :key="entry.run_id">
+                  <th scope="row" class="mono">{{ entry.workflow_id }}</th>
+                  <td>{{ entry.workflow_type }}</td>
+                  <td class="mono">{{ entry.queue }}</td>
+                  <td>{{ entry.outcome }}</td>
+                  <td>{{ entry.reason ?? '–' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </TableRegion>
+        </div>
+      </form>
+      <template #actions>
+        <button type="button" class="button" :disabled="bulkBusy" @click="bulkOpen = false">Close</button>
+        <button type="submit" form="bulk-repair-form" class="button" :disabled="bulkBusy">Preview (dry run)</button>
+        <button type="button" class="button button--primary" :disabled="bulkBusy" @click="runBulkRepair(false)">Repair matching runs</button>
       </template>
     </AppDialog>
   </div>

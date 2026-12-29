@@ -1141,7 +1141,8 @@ typed failure outcomes.
 - `GET /api/workflows/{id}/runs/{runId}/updates/{updateId}` — Read an update of a specific run
 - `POST /api/workflows/{id}/cancel` — Request cancellation
 - `POST /api/workflows/{id}/terminate` — Terminate immediately
-- `POST /api/workflows/{id}/repair` — Request repair for retryable stuck state
+- `POST /api/workflows/{id}/repair` — Request repair for retryable stuck state (accepts optional `{"wake": true}` to schedule a workflow task for a waiting run)
+- `POST /api/workflows/repair` — Bulk-repair replay-blocked runs (or wake waiting runs) in the namespace with filters, dry run, and bounded batch size
 - `POST /api/workflows/{id}/archive` — Archive a closed workflow run
 
 Instance-targeted signal, query, update, cancel, terminate, repair, and archive
@@ -1376,6 +1377,35 @@ and its close says that the cleanup couldn't run.
 
 If the storage itself fails, for example because the connection is lost, no task is
 set aside. The poll answers `503 storage_unavailable`, and the worker asks again.
+
+#### Bulk repair and waking waiting runs
+
+After a bad deploy leaves many runs replay-blocked at once, `POST /api/workflows/repair`
+repairs a namespace's matching runs in one bounded request (requires the `operator` or
+`admin` role).
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `workflow_type` | string (optional) | Limit to runs of this workflow type |
+| `queue` / `task_queue` | string (optional) | Limit to runs on this task queue |
+| `blocked_after` | RFC 3339 timestamp (optional) | Limit to runs whose `blocked_since >= blocked_after` |
+| `blocked_before` | RFC 3339 timestamp (optional) | Limit to runs whose `blocked_since <= blocked_before` |
+| `wake` | boolean (optional, default `false`) | Also wake waiting runs that have no open workflow task (cannot be combined with `blocked_after`/`blocked_before`) |
+| `dry_run` | boolean (optional, default `false`) | List matching runs and counts without modifying any run |
+| `limit` | integer `1..=500` (optional, default `100`) | Maximum number of runs returned or repaired in this request |
+
+Each selected run is repaired under the exact same rules as `POST /api/workflows/{id}/runs/{runId}/repair`,
+and per-run refusals (such as `cancellation_deadline_expired` or `run_not_active`) are
+reported in `runs[]` with `outcome: "refused"`, `reason`, and `message` without aborting
+the rest of the batch. The response includes `matched`, `processed`, `repaired`,
+`not_needed`, `refused`, and `remaining` so operators can repeat the call until `remaining`
+reaches `0`.
+
+Single-run repair (`POST /api/workflows/{id}/repair` and
+`POST /api/workflows/{id}/runs/{runId}/repair`) also accepts `{"wake": true}` to explicitly
+schedule one new workflow task for an active `waiting` run that has no open workflow task
+(for example, after fixing a worker bug where an already-true condition wait was left open).
+`wake` is opt-in and cannot be combined with `retry_task_id`.
 
 #### Signal-with-start
 

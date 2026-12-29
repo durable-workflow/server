@@ -79,6 +79,7 @@ pub fn router(runtime: Runtime) -> Router {
             delete(delete_search_attribute),
         )
         .route("/api/workflows", get(list_workflows).post(start))
+        .route("/api/workflows/repair", post(bulk_repair))
         .route("/api/workflow-version-usage", get(version_usage))
         .route("/api/bridge-adapters/webhook/{adapter}", post(bridge_webhook))
         .route("/api/workflows/import/embedded-v2", post(import_embedded_v2))
@@ -1780,6 +1781,15 @@ async fn repair_current(
             super::control_plane::Operation::Repair.refusal(error, &workflow_id, None)
         })?;
     Ok((status, Json(super::control_plane::Operation::Repair.response(response))))
+}
+
+async fn bulk_repair(
+    Extension(runtime): Extension<Runtime>,
+    request: Request,
+) -> Result<(StatusCode, Json<Value>)> {
+    let (body, context) = super::task_repair_http::request(request, "bulk").await?;
+    let (status, response) = runtime.bulk_repair_workflows(body, context).await?;
+    Ok((status, Json(response)))
 }
 
 /// Laravel's `$request->boolean('include_last_event_payload')`.

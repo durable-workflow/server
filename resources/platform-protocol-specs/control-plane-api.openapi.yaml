@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "29"
+  version: "30"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -667,6 +667,85 @@ paths:
       requestBody: { $ref: "#/components/requestBodies/ReasonObject" }
       responses:
         "200": { $ref: "#/components/responses/ControlPlaneEnvelope" }
+        default: { $ref: "#/components/responses/ControlPlaneError" }
+  /workflows/repair:
+    post:
+      tags: [workflows]
+      operationId: bulkRepairWorkflows
+      description: >-
+        Repair many replay-blocked runs in the namespace in one bounded request,
+        filtered by workflow type, task queue, and blocked time, or wake waiting
+        runs without an open workflow task when wake is true.
+      parameters:
+        - $ref: "#/components/parameters/ControlPlaneVersionHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                workflow_type: { type: ["string", "null"], maxLength: 255 }
+                queue: { type: ["string", "null"], maxLength: 128 }
+                task_queue: { type: ["string", "null"], maxLength: 128 }
+                blocked_after: { type: ["string", "null"] }
+                blocked_before: { type: ["string", "null"] }
+                wake: { type: ["boolean", "null"] }
+                dry_run: { type: ["boolean", "null"] }
+                limit: { type: ["integer", "null"], minimum: 1, maximum: 500 }
+      responses:
+        "200":
+          description: Bounded bulk repair or dry-run report.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - dry_run
+                  - wake
+                  - limit
+                  - matched
+                  - processed
+                  - repaired
+                  - not_needed
+                  - refused
+                  - remaining
+                  - runs
+                properties:
+                  dry_run: { type: boolean }
+                  wake: { type: boolean }
+                  limit: { type: integer }
+                  matched: { type: integer }
+                  processed: { type: integer }
+                  repaired: { type: integer }
+                  not_needed: { type: integer }
+                  refused: { type: integer }
+                  remaining: { type: integer }
+                  runs:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - workflow_id
+                        - run_id
+                        - workflow_type
+                        - queue
+                        - blocked_since
+                        - outcome
+                        - command_id
+                        - reason
+                        - message
+                      properties:
+                        workflow_id: { type: string }
+                        run_id: { type: string }
+                        workflow_type: { type: string }
+                        queue: { type: string }
+                        blocked_since: { type: ["string", "null"] }
+                        outcome: { type: string }
+                        command_id: { type: ["string", "null"] }
+                        reason: { type: ["string", "null"] }
+                        message: { type: ["string", "null"] }
         default: { $ref: "#/components/responses/ControlPlaneError" }
   /workflows/{workflowId}/repair:
     post:
