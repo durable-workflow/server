@@ -1,8 +1,8 @@
 [
-  {"name":"default-ok","env":{},"counters":[7999,4194303,159],"pressure":"ok","dimensions":[]},
-  {"name":"default-warning","env":{},"counters":[8000,4194304,160],"pressure":"approaching","dimensions":["event_count","size_bytes","fan_out"]},
-  {"name":"default-hard","env":{},"counters":[10000,5242880,200],"pressure":"continue_as_new_recommended","dimensions":["event_count","size_bytes","fan_out"]},
-  {"name":"hard-dimensions-suppress-warning-dimensions","env":{},"counters":[10000,4194304,160],"pressure":"continue_as_new_recommended","dimensions":["event_count"]},
+  {"name":"default-ok","env":{},"counters":[3999,4194303,159],"pressure":"ok","dimensions":[]},
+  {"name":"default-warning","env":{},"counters":[4000,4194304,160],"pressure":"approaching","dimensions":["event_count","size_bytes","fan_out"]},
+  {"name":"default-hard","env":{},"counters":[5000,5242880,200],"pressure":"continue_as_new_recommended","dimensions":["event_count","size_bytes","fan_out"]},
+  {"name":"hard-dimensions-suppress-warning-dimensions","env":{},"counters":[5000,4194304,160],"pressure":"continue_as_new_recommended","dimensions":["event_count"]},
   {"name":"event-warning","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"5","DW_V2_HISTORY_EVENT_WARNING_THRESHOLD":"3"},"counters":[3,0,0],"pressure":"approaching","dimensions":["event_count"]},
   {"name":"event-hard","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"5","DW_V2_HISTORY_EVENT_WARNING_THRESHOLD":"3"},"counters":[5,0,0],"pressure":"continue_as_new_recommended","dimensions":["event_count"]},
   {"name":"disabled-hard-disables-warning","env":{"DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD":"0","DW_V2_HISTORY_EVENT_WARNING_THRESHOLD":"1"},"counters":[99999,0,0],"pressure":"ok","dimensions":[]},
