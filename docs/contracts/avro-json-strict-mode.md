@@ -20,12 +20,13 @@ for a registration only when all three gates hold, as for every other Avro
 JSON projection:
 
 1. **Server switch.** `DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED` (phase 1)
-   is a Native startup setting and defaults off. Phase 2 has its own switch,
+   is a Native startup setting and defaults on when its prerequisites are on
+   (following them when unset). Phase 2 has its own switch,
    described [below](#phase-2-workflow-workers). It accepts `true`, `false`, `1` or
    `0`. Other values refuse startup. Turning it on also requires
    `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` and
    `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED`. Native refuses to start with
-   the strict switch on and either of them off.
+   the strict switch explicitly `true` and either of them off.
 2. **Authenticated worker route.** The worker authenticates with a worker,
    operator or admin credential. The `none` auth driver cannot register a
    strict worker.
@@ -216,7 +217,8 @@ lists only them with `missing_capability`, so the worker never polls it.
 
 ## Rollout and rollback
 
-- Default off. With the switch off, a registration that asks for strict mode
+- Default on (follows its prerequisites when unset; set to `false` to disable).
+  With the switch off, a registration that asks for strict mode
   is refused with `avro_json_strict_unavailable` (`strict_switch_off`), and a
   poll from a stored strict registration is refused with `409` and the same
   reason before any claim. A strict worker therefore receives nothing, never
@@ -234,8 +236,9 @@ lists only them with `missing_capability`, so the worker never polls it.
 ## Phase 2: workflow workers
 
 `DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED` serves a strict registration
-that lists workflow types. It defaults off and accepts `true`, `false`, `1` or
-`0`. Native refuses to start with it on unless
+that lists workflow types. It defaults on when its prerequisites are on
+(following them when unset) and accepts `true`, `false`, `1` or `0`. Native
+refuses to start with it explicitly `true` unless
 `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` admits Avro JSON on every
 workflow-worker write and `DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED`
 projects every workflow-task response. The

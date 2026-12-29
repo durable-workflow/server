@@ -222,10 +222,15 @@ pub fn text(name: &str) -> Option<String> {
     env::var(name).ok().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
 }
 
+/// A flag, or `None` when it is unset.
+pub fn optional_flag(name: &str) -> Option<bool> {
+    debug_assert_eq!(kind(name), Some(Flag), "{name}");
+    text(name).and_then(|value| parse_flag(&value))
+}
+
 /// A flag, or `default` when it is unset.
 pub fn flag(name: &str, default: bool) -> bool {
-    debug_assert_eq!(kind(name), Some(Flag), "{name}");
-    text(name).and_then(|value| parse_flag(&value)).unwrap_or(default)
+    optional_flag(name).unwrap_or(default)
 }
 
 /// A whole number, or `None` when it is unset.
