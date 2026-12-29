@@ -89,6 +89,101 @@ async fn round_trip(
         "reference_identity_sha256":hex(Sha256::digest(uri.as_bytes()))}))
 }
 
+const STORAGE_MARKER_TTL_SECONDS: i64 = 120;
+
+async fn verify_shared_volume(
+    runtime: &Runtime,
+    local: &crate::external_payload::LocalStorage,
+    namespace: &str,
+) -> Result<Value> {
+    let ns_hash = &hex(Sha256::digest(namespace.as_bytes()))[..16];
+    let node_id = runtime.node_id.as_ref();
+    let token = id();
+    let marker_path = local
+        .write_node_marker(node_id, &token)
+        .await
+        .map_err(super::external_transport::snapshot_error)?;
+    let cache_key = format!("dw-native-storage-node:{ns_hash}:{node_id}");
+    runtime
+        .storage_markers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(cache_key, marker_path);
+    let active = runtime
+        .sync_storage_volume_markers(ns_hash, node_id, &token, STORAGE_MARKER_TTL_SECONDS)
+        .await?;
+    let active_ids: std::collections::HashSet<String> =
+        active.iter().map(|entry| entry.node_id.clone()).collect();
+    let mut missing_nodes = 0_i64;
+    for peer in &active {
+        if peer.node_id == node_id {
+            continue;
+        }
+        let observed = local
+            .read_node_marker(&peer.node_id)
+            .await
+            .map_err(super::external_transport::snapshot_error)?;
+        if observed.as_deref() != Some(peer.token.as_str()) {
+            missing_nodes += 1;
+        }
+    }
+    local.prune_node_markers(&active_ids).await;
+    let checked_nodes = active.len().max(1) as i64;
+    if missing_nodes > 0 {
+        return Err(diagnostic(
+            "external_storage_volume_not_shared",
+            "Multiple Server nodes on this database do not see the same local external payload volume. Mount one shared volume at the configured path on every node.",
+            namespace,
+            Some("local"),
+            json!({
+                "shared_volume": {
+                    "status": "failed",
+                    "checked_nodes": checked_nodes,
+                    "missing_nodes": missing_nodes,
+                }
+            }),
+        ));
+    }
+    // Also spot-check the latest live ready object registered under this root
+    // so a split volume is still detected when a peer uploaded without running
+    // POST /api/storage/test itself.
+    let probe_reference = Reference {
+        schema: REFERENCE_SCHEMA,
+        reference_id: format!("ep_{}", id()),
+        codec: "avro",
+        size_bytes: 1,
+        sha256: "0".repeat(64),
+    };
+    if let Ok(sample_uri) = local.uri_for(&probe_reference)
+        && let Some(root_prefix) = sample_uri.split("/avro/").next()
+        && let Some(latest) = runtime
+            .latest_ready_payload_for_root(&format!("{root_prefix}/avro/"))
+            .await?
+        && !local
+            .object_exists(&latest)
+            .await
+            .map_err(super::external_transport::snapshot_error)?
+    {
+        return Err(diagnostic(
+            "external_storage_volume_not_shared",
+            "A registered external payload object for this namespace is missing from this node's local volume. Mount one shared volume at the configured path on every node.",
+            namespace,
+            Some("local"),
+            json!({
+                "shared_volume": {
+                    "status": "failed",
+                    "checked_nodes": checked_nodes,
+                    "missing_nodes": 1,
+                }
+            }),
+        ));
+    }
+    Ok(json!({
+        "status": "passed",
+        "checked_nodes": checked_nodes,
+    }))
+}
+
 pub(super) async fn storage_test(runtime: &Runtime, body: Value) -> Result<Value> {
     let body = request_fields(body);
     validate(&body, RULES)?;
@@ -146,8 +241,9 @@ pub(super) async fn storage_test(runtime: &Runtime, body: Value) -> Result<Value
     let size = |field: &str| body[field].as_i64().unwrap_or_default();
     let small = round_trip(runtime, &local, b's', size("small_payload_bytes"), "small_payload").await?;
     let large = round_trip(runtime, &local, b'l', size("large_payload_bytes"), "large_payload").await?;
+    let shared_volume = verify_shared_volume(runtime, &local, &namespace).await?;
     Ok(
         json!({"status":"passed","namespace":namespace,"driver":driver,
-        "small_payload":small,"large_payload":large}),
+        "small_payload":small,"large_payload":large,"shared_volume":shared_volume}),
     )
 }

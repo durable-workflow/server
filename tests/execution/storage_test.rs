@@ -14,6 +14,9 @@ fn files(root: &std::path::Path) -> usize {
             entries
                 .flatten()
                 .map(|entry| {
+                    if entry.file_name() == ".dw-node-markers" {
+                        return 0;
+                    }
                     let path = entry.path();
                     if path.is_dir() { files(&path) } else { 1 }
                 })
@@ -210,5 +213,119 @@ async fn storage_diagnostic_failures_name_the_step_and_classify_access() {
     assert_eq!(request(&app, "POST", "/api/storage/test", sizes).await.0, StatusCode::OK);
     assert!(!prefix.join(&sha).exists());
     runtime.close().await;
+    database.remove().await;
+}
+
+/// Server #2038: two Servers on one database pass POST /api/storage/test when
+/// they share a local payload directory and fail with
+/// `external_storage_volume_not_shared` when they point at separate directories.
+/// Leftover markers from expired or cleanly stopped nodes do not fail the test.
+#[tokio::test]
+async fn storage_diagnostic_verifies_shared_payload_volume_across_nodes() {
+    use durable_workflow_server::runtime::ExternalPayloadConfig;
+    let database = TestDatabase::new().await;
+    let shared = tempfile::tempdir().unwrap();
+    let separate = tempfile::tempdir().unwrap();
+    let policy = json!({
+        "driver": "local",
+        "enabled": true,
+        "config": { "uri": format!("file://{}", shared.path().display()) }
+    });
+    let sizes = json!({"small_payload_bytes": 64, "large_payload_bytes": 1024});
+
+    // 1. Two nodes sharing the same directory both pass and report 2 checked nodes.
+    let node_a = database.open().await.unwrap();
+    let app_a = router(node_a.clone());
+    assert_eq!(
+        request(&app_a, "PUT", "/api/namespaces/default/external-storage", policy.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let node_b = database.open().await.unwrap();
+    let app_b = router(node_b.clone());
+
+    let (status, first) = request(&app_a, "POST", "/api/storage/test", sizes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["shared_volume"], json!({"status": "passed", "checked_nodes": 1}));
+
+    let (status, second) = request(&app_b, "POST", "/api/storage/test", sizes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["shared_volume"], json!({"status": "passed", "checked_nodes": 2}));
+
+    let (status, recheck) = request(&app_a, "POST", "/api/storage/test", sizes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{recheck}");
+    assert_eq!(recheck["shared_volume"], json!({"status": "passed", "checked_nodes": 2}));
+
+    // 2. A third node pointing at a separate local directory fails loudly.
+    let mut split_config = ExternalPayloadConfig::default();
+    split_config.local_root_override = Some(separate.path().to_path_buf());
+    let node_split = database
+        .open()
+        .await
+        .unwrap()
+        .with_external_payload_config(split_config);
+    let app_split = router(node_split.clone());
+
+    let (status, failed) = request(&app_split, "POST", "/api/storage/test", sizes.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{failed}");
+    assert_eq!(failed["reason"], "external_storage_volume_not_shared", "{failed}");
+    assert!(
+        failed["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Mount one shared volume")),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["shared_volume"],
+        json!({"status": "failed", "checked_nodes": 3, "missing_nodes": 2}),
+        "{failed}"
+    );
+
+    // Graceful shutdown of the split node removes its marker so shared nodes pass again.
+    node_split.close().await;
+    let (status, recovered) = request(&app_a, "POST", "/api/storage/test", sizes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["shared_volume"], json!({"status": "passed", "checked_nodes": 2}));
+
+    // 3. Expired markers from crashed/gone nodes are pruned and do not fail the test.
+    let ns_hash = &digest(b"default")[..16];
+    let stale_key = format!("dw-native-storage-node:{ns_hash}:01GONE00000000000000000000");
+    let stale_value = json!({"node_id":"01GONE00000000000000000000","token":"stale","namespace":"default"}).to_string();
+    let key_column = match &database {
+        TestDatabase::MySql { .. } => "`key`",
+        _ => "\"key\"",
+    };
+    database
+        .execute(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO dw_query_cache({key_column},value,expiration) VALUES ('{stale_key}','{stale_value}',1)"
+        )))
+        .await;
+    let leftover_file = shared
+        .path()
+        .join(".dw-node-markers")
+        .join("01GONE00000000000000000000");
+    std::fs::write(&leftover_file, "stale").unwrap();
+
+    node_b.close().await;
+    let (status, after_gone) = request(&app_a, "POST", "/api/storage/test", sizes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{after_gone}");
+    assert_eq!(after_gone["shared_volume"], json!({"status": "passed", "checked_nodes": 1}));
+    assert!(!leftover_file.exists(), "leftover marker file should be pruned");
+
+    // 4. A live ready payload missing from this node's directory also fails the check.
+    let payload = b"uploaded on another unshared node";
+    assert_eq!(upload(&app_a, payload).await, StatusCode::CREATED);
+    let sha = digest(payload);
+    std::fs::remove_file(shared.path().join("avro").join(&sha[..2]).join(&sha)).unwrap();
+    let (status, missing_live) = request(&app_a, "POST", "/api/storage/test", sizes).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{missing_live}");
+    assert_eq!(
+        missing_live["reason"],
+        "external_storage_volume_not_shared",
+        "{missing_live}"
+    );
+
+    node_a.close().await;
     database.remove().await;
 }

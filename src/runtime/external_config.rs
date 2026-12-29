@@ -15,6 +15,9 @@ pub struct ExternalPayloadConfig {
     pub hard_max_bytes_per_namespace: Value,
     pub hard_max_objects_per_namespace: Value,
     pub namespace_overrides: Value,
+    /// Optional local storage root override used by multi-node tests to mount
+    /// separate directories against one shared database policy (Server #2038).
+    pub local_root_override: Option<std::path::PathBuf>,
     pub(super) workers: Arc<Semaphore>,
 }
 
@@ -36,6 +39,7 @@ impl Default for ExternalPayloadConfig {
             hard_max_bytes_per_namespace: Value::Null,
             hard_max_objects_per_namespace: Value::Null,
             namespace_overrides: serde_json::json!({}),
+            local_root_override: None,
             workers: Arc::new(Semaphore::new(1)),
         }
     }
@@ -102,6 +106,7 @@ impl ExternalPayloadConfig {
             hard_max_bytes_per_namespace: quota("DW_EXTERNAL_PAYLOAD_HARD_MAX_BYTES_PER_NAMESPACE"),
             hard_max_objects_per_namespace: quota("DW_EXTERNAL_PAYLOAD_HARD_MAX_OBJECTS_PER_NAMESPACE"),
             namespace_overrides: namespace_overrides(crate::settings::text(OVERRIDES).as_deref())?,
+            local_root_override: None,
             workers: default.workers,
         })
     }

@@ -63,6 +63,14 @@ fn mismatch() -> super::RuntimeError {
     )
 }
 
+/// An active node's shared-volume marker entry stored in `dw_query_cache`
+/// (Server #2038).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StorageVolumeMarker {
+    pub(crate) node_id: String,
+    pub(crate) token: String,
+}
+
 /// The storage diagnostic step that failed, its classified failure, and
 /// the outcome of deleting the written object afterwards, if attempted.
 pub(crate) struct StorageStepFailure {
@@ -527,6 +535,125 @@ where
             .bind(&expected.reference_id).bind(self.namespace.as_ref()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Registers this node's shared-volume marker in `dw_query_cache`, prunes
+    /// expired markers from nodes that are gone, and returns all currently
+    /// active markers for this namespace (Server #2038).
+    pub(super) async fn sync_storage_volume_markers(
+        &self,
+        namespace_hash: &str,
+        node_id: &str,
+        token: &str,
+        ttl_seconds: i64,
+    ) -> Result<Vec<StorageVolumeMarker>> {
+        let prefix = format!("dw-native-storage-node:{namespace_hash}:");
+        let own_key = format!("{prefix}{node_id}");
+        let now_secs = now().timestamp();
+        let expiration = now_secs + ttl_seconds.max(1);
+        let payload = serde_json::json!({
+            "node_id": node_id,
+            "token": token,
+            "namespace": self.namespace.as_ref(),
+        })
+        .to_string();
+        let mut tx = self.begin().await?;
+        Self::query(DB::QUERY_CACHE_PUT)
+            .bind(&own_key)
+            .bind(&payload)
+            .bind(expiration)
+            .execute(&mut *tx)
+            .await?;
+        let mut after = prefix.clone();
+        let mut active = Vec::new();
+        let mut expired_keys = Vec::new();
+        loop {
+            let rows = Self::query(DB::QUERY_CACHE_PAGE)
+                .bind(&after)
+                .fetch_all(&mut *tx)
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut reached_end = false;
+            for row in &rows {
+                let key = DB::string(row, "key")?;
+                if !key.starts_with(&prefix) {
+                    reached_end = true;
+                    break;
+                }
+                after = key.clone();
+                let exp = DB::number(row, "expiration")?;
+                if exp <= now_secs {
+                    expired_keys.push(key);
+                    continue;
+                }
+                let raw = DB::string(row, "value")?;
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let (Some(peer_id), Some(peer_token)) = (
+                        parsed["node_id"].as_str(),
+                        parsed["token"].as_str(),
+                    )
+                {
+                    active.push(StorageVolumeMarker {
+                        node_id: peer_id.to_owned(),
+                        token: peer_token.to_owned(),
+                    });
+                }
+            }
+            if reached_end || rows.len() < 64 {
+                break;
+            }
+        }
+        for key in expired_keys {
+            Self::query(DB::QUERY_CACHE_DELETE)
+                .bind(&key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(active)
+    }
+
+    /// Removes this node's shared-volume markers from `dw_query_cache` on clean
+    /// shutdown (Server #2038).
+    pub(super) async fn clear_storage_volume_markers(&self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin().await?;
+        for key in keys {
+            Self::query(DB::QUERY_CACHE_DELETE)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Returns the most recently updated live `ready` payload in this namespace
+    /// whose `storage_uri` falls under `root_uri_prefix`, if any (Server #2038).
+    pub(super) async fn latest_ready_payload_for_root(
+        &self,
+        root_uri_prefix: &str,
+    ) -> Result<Option<Reference>> {
+        let rows = Self::query(
+            "SELECT id,codec,sha256,size_bytes,storage_uri FROM runtime_external_payloads \
+             WHERE namespace=$1 AND upload_status='ready' AND (retained_at IS NOT NULL OR expires_at IS NULL OR expires_at>$2) \
+             ORDER BY updated_at DESC,id DESC LIMIT 16",
+        )
+        .bind(self.namespace.as_ref())
+        .bind(DB::bind_time(now()))
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let uri = DB::string(&row, "storage_uri")?;
+            if uri.starts_with(root_uri_prefix) {
+                return Ok(Some(Self::payload_row(&row)?.reference));
+            }
+        }
+        Ok(None)
     }
 }
 
