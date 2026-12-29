@@ -3208,14 +3208,16 @@ async fn poll_activity(
     let wait = runtime.worker_poll_wait();
     let trace_registration = registration.as_deref().filter(|_| projection.trace);
     let strict = runtime.strict_limits();
-    // Server #1598: a strict registration's poll is answered with Avro JSON
-    // arguments or nothing. The registration is read before the poll.
-    let strict_poller = match (strict, body["worker_id"].as_str()) {
-        (Some(_), Some(worker_id)) => runtime.strict_registration(worker_id).await?,
-        _ => false,
+    // Server #1598 / #2046: a strict registration's poll is answered with Avro
+    // JSON arguments or nothing, determined from the registration already read
+    // during poll admission without a separate pre-poll query.
+    let strict_poller = std::sync::atomic::AtomicBool::new(false);
+    let grants = super::avro_json_strict::PollGrants {
+        trace_registration,
+        strict,
+        strict_poller: strict.is_some().then_some(&strict_poller),
     };
-    let grants = super::avro_json_strict::PollGrants { trace_registration, strict };
-    let strict_poll = strict.filter(|_| strict_poller).map(|limits| {
+    let strict_poll = strict.map(|limits| {
         // The poll's own wait, as the store reads it; an invalid value is
         // refused by the poll itself.
         let wait = match body.get("timeout_seconds") {
@@ -3226,6 +3228,7 @@ async fn poll_activity(
     });
     let mut answer = runtime.poll_with_trace_registration(body, "activity", protocol, Default::default(), wait, grants).await?;
     if let Some((limits, body, deadline)) = strict_poll
+        && strict_poller.load(std::sync::atomic::Ordering::Relaxed)
         && answer["task"].is_object()
     {
         return strict_activity_poll(&runtime, &headers, body, answer, protocol, grants, deadline, projection.trace, limits).await;
