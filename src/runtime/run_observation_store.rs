@@ -221,7 +221,11 @@ where
         result["continue_as_new_build_transitions"] = self.observed_build_transitions(
             run_id, started.as_ref(), result["closed_reason"] == "continued",
         ).await?;
-        result["command_contract"] = command_contract(started.as_ref());
+        let contract = match &started {
+            Some(started) => Some(Self::run_contract(&mut *self.pool.acquire().await?, run_id, started).await?),
+            None => None,
+        };
+        result["command_contract"] = command_contract(contract.as_ref());
         // Server #1201: an opted-in run's recorded cleanup, in the portable
         // shape embedded RunObservation returns; absent until recorded.
         if let Some(observed) = self.observed_timeout_cleanup(run_id, &status, started.as_ref()).await? {

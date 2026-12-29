@@ -787,12 +787,11 @@ where
         // The worker receives a declared query's normalized arguments, encoded
         // again (`Serializer::serializeWithCodec`).
         let started = DB::document_row(&contract, "payload")?;
-        // A run that started before its worker had registered checks the
-        // arguments by the contract that it bound since (`update_contracts`).
-        // A name that isn't in there still goes to the worker.
-        let bound = Self::later_contract(&mut *self.pool.acquire().await?, &run_id, &started).await?
-            .filter(|bound| super::argument_contract::handler(bound, "declared_query_contracts", name).is_some());
-        let normalized = check_query_contract(bound.as_ref().unwrap_or(&started), workflow_id, &run_id, name, values)?;
+        let contract = Self::run_contract(&mut *self.pool.acquire().await?, &run_id, &started).await?;
+        // A run that started without a declaration passes on a name that no
+        // worker has declared since.
+        let known = super::update_contracts::captured(&started) || super::argument_contract::handler(&contract, "declared_query_contracts", name).is_some();
+        let normalized = check_query_contract(if known { &contract } else { &started }, workflow_id, &run_id, name, values)?;
         let arguments = routed_arguments(normalized, arguments)?;
         let protected = matches!(values, QueryArguments::Protected);
         let route = self.query_route(&run, config.worker_stale_after_seconds, protected).await?;
@@ -855,13 +854,13 @@ where
             "query_admitted_at":authority::wire(admitted),"query_deadline_at":authority::wire(deadline),
             "receipt_expires_at":authority::wire(retained_until)});
         if protected {
-            let parameters = started["declared_query_contracts"].as_array()
+            let parameters = contract["declared_query_contracts"].as_array()
                 .and_then(|contracts| contracts.iter().find(|entry| entry["name"] == name));
             let build = DB::optional_string(&run, "compatibility")?;
             let build = super::query_route::trimmed(build.as_deref());
             task["protected_query"] = json!({
                 "contract": parameters,
-                "require_build_match": build.is_some() || super::query_route::declares_queries(&started),
+                "require_build_match": build.is_some() || super::query_route::declares_queries(&contract),
                 "build": build,
             });
         }

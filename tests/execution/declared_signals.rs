@@ -99,6 +99,112 @@ async fn a_signal_the_bound_contract_declares_gets_its_own_task() {
     assert!(poll(&app, "declaring", "workflow").await.is_null(), "no task for a signal nothing can take");
 }
 
+/// Declares `names` as signals, updates and queries of `echo`.
+async fn declares(app: &Router, worker: &str, names: Option<&[&str]>) {
+    let mut body = json!({"worker_id":worker,"task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
+        "supported_activity_types":[],"capabilities":["workflow_updates","query_tasks"]});
+    if let Some(names) = names {
+        let contracts: Vec<_> = names.iter().map(|name| json!({"name":name,"parameters":[]})).collect();
+        body["workflow_command_contracts"] = json!({"echo":{"signals":names,"signal_contracts":contracts,
+            "queries":names,"query_contracts":contracts,"updates":names,"update_contracts":contracts,"update_validators":[]}});
+    }
+    let (status, body) = request(app, "POST", "/api/worker/register", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// The run's next task, completed by `worker` with a timer.
+async fn goes_on(app: &Router, worker: &str) {
+    let task = poll(app, worker, "workflow").await;
+    assert!(task.is_object(), "{worker}: {task}");
+    let (status, body) = finish_task(app, &task, answering(&task, json!([{"type":"start_timer","delay_seconds":3600}]))).await;
+    assert_eq!(status, StatusCode::OK, "{worker}: {body}");
+}
+
+/// Whether the run takes `name` as a signal, an update and a query, and its
+/// details name it.
+async fn takes(app: &Router, run: &Value, name: &str) -> [bool; 4] {
+    let mut taken = [false; 4];
+    let input = json!({"input":envelope(Payload::Array(vec![]))});
+    for (index, route) in ["signal", "update", "query"].into_iter().enumerate() {
+        // Nobody answers the query, so it's enough that it isn't refused.
+        let path = format!("/api/workflows/declares/{route}/{name}");
+        let answer = tokio::time::timeout(std::time::Duration::from_millis(500), request(app, "POST", &path, input.clone())).await;
+        taken[index] = answer.as_ref().is_err() || answer.as_ref().is_ok_and(|(status, _)| *status != StatusCode::NOT_FOUND);
+        assert!(taken[index] || answer.as_ref().is_ok_and(|(_, body)| body.to_string().contains("unknown")), "{route}: {answer:?}");
+    }
+    let (status, seen) = request(app, "GET", &format!("/api/workflows/declares/runs/{}/observation", run["run_id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    taken[3] = seen["command_contract"]["signals"].as_array().unwrap().iter().any(|signal| signal == name);
+    taken
+}
+
+/// Server #2301: a run takes what the worker that completed its last task
+/// declares. One that started without a declaration also takes a signal or a
+/// query that nobody has declared.
+#[tokio::test]
+async fn the_declaration_of_the_last_worker_counts() {
+    for early in [false, true] {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        if !early {
+            declares(&app, "first", Some(&["go"])).await;
+        }
+        let run = start(&app, "declares").await;
+        if early {
+            declares(&app, "first", Some(&["go"])).await;
+        }
+        goes_on(&app, "first").await;
+        assert_eq!(takes(&app, &run, "approve").await, [early, false, early, false], "{early}");
+
+        // Its registration alone changes nothing.
+        declares(&app, "second", Some(&["go", "approve"])).await;
+        assert_eq!(takes(&app, &run, "approve").await, [early, false, early, false], "{early}");
+        signal(&app, "declares", "go").await;
+        goes_on(&app, "second").await;
+        assert_eq!(takes(&app, &run, "approve").await, [true; 4], "{early}");
+
+        // One that declares nothing leaves it as it is.
+        declares(&app, "silent", None).await;
+        goes_on(&app, "silent").await;
+        assert_eq!(takes(&app, &run, "approve").await, [true; 4], "{early}");
+
+        declares(&app, "third", Some(&["approve"])).await;
+        goes_on(&app, "third").await;
+        assert_eq!(takes(&app, &run, "go").await, [early, false, early, false], "{early}");
+        assert_eq!(takes(&app, &run, "approve").await, [true; 4], "{early}");
+        runtime.close().await;
+        database.remove().await;
+    }
+}
+
+/// A signal that only the later declaration names is delivered before the run
+/// continues as new, like any declared one.
+#[tokio::test]
+async fn a_signal_of_the_later_declaration_survives_continue_as_new() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    declares(&app, "first", Some(&["go"])).await;
+    let run = start(&app, "declares").await;
+    goes_on(&app, "first").await;
+    declares(&app, "second", Some(&["go", "approve"])).await;
+    signal(&app, "declares", "go").await;
+    goes_on(&app, "second").await;
+    signal(&app, "declares", "go").await;
+    let task = poll(&app, "second", "workflow").await;
+    signal(&app, "declares", "approve").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type":"continue_as_new","arguments":envelope(Payload::Array(vec![]))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = poll(&app, "second", "workflow").await;
+    assert_eq!(task["run_id"], run["run_id"], "{task}");
+    let history = run_history(&app, &json!("declares"), &run["run_id"]).await;
+    assert_eq!(events(&history, "SignalApplied").last().unwrap()["payload"]["signal_name"], "approve", "{history}");
+    let (status, body) = finish_task(&app, &task, json!([{"type":"continue_as_new","arguments":envelope(Payload::Array(vec![]))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, next) = request(&app, "GET", "/api/workflows/declares", Value::Null).await;
+    assert_ne!(next["run_id"], run["run_id"], "{next}");
+}
+
 /// Server #1969: a worker that names a query or update without its handler
 /// contract leaves the run without a durable contract, but its declared
 /// signals still wake the run. Before the fix the signal stayed received and

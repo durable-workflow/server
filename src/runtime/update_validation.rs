@@ -1028,9 +1028,7 @@ where
         let arguments = DB::string(&task, "arguments")?;
         if super::updates::protected_update_arguments(&arguments) {
             let started = Self::started_payload(connection, &run_id).await?;
-            let bound = if super::update_contracts::captured(&started) { None }
-                else { Self::bound_contract(connection, &run_id).await? };
-            let contract = super::update_contracts::effective(&started, bound.as_ref());
+            let contract = Self::run_contract(connection, &run_id, &started).await?;
             let name = DB::string(&task, "update_name")?;
             let parameters = contract["declared_update_contracts"].as_array()
                 .and_then(|contracts| contracts.iter().find(|entry| entry["name"] == name));

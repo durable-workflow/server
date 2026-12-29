@@ -2165,7 +2165,8 @@ where
         }
         let started = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
             .bind(current_run).fetch_one(&mut **tx).await?;
-        let contract = DB::document_row(&started, "payload")?;
+        let started = DB::document_row(&started, "payload")?;
+        let contract = Self::run_contract(&mut **tx, current_run, &started).await?;
         let declared = contract["declared_signals"]
             .as_array()
             .is_some_and(|names| names.iter().any(|value| value == name));
@@ -2174,7 +2175,10 @@ where
         // contract admits every signal (external_contract_unavailable), and a
         // declared signal without a parameter contract takes its arguments
         // as given.
-        let durable = super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
+        // That goes on after its first task, because an SDK may not tell its
+        // author that a signal isn't declared (.github#986).
+        let durable = super::update_contracts::captured(&started)
+            && super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
         let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
         if verified.is_some_and(|target| target.run_id != current_run || parameters != Some(&target.contract)) {
             return Err(super::signal_payloads::stale_validation());
@@ -2193,11 +2197,6 @@ where
                 Some("rejected_unknown_signal"),
             ))
         } else if let PreparedSignal::Plain(prepared) = prepared {
-            // A run that started before its worker had registered checks them
-            // by the contract that it bound since (`update_contracts`).
-            let bound = Self::later_contract(&mut **tx, current_run, &contract).await?;
-            let parameters = parameters.or_else(|| bound.as_ref()
-                .and_then(|bound| super::argument_contract::handler(bound, "declared_signal_contracts", name)));
             super::argument_contract::violations("signal", parameters, name, &prepared.values).map(|errors| {
                 validation_errors = errors;
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments", Some("rejected_invalid_arguments"))
@@ -2567,6 +2566,11 @@ where
             DB::optional_string(&run, "cancellation_runtime")?.as_deref()))
     }
 
+    /// The run's start payload with the declaration that counts now.
+    pub(super) async fn run_contract(connection: &mut DB::Connection, run_id: &str, started: &Value) -> Result<Value> {
+        Ok(super::update_contracts::effective(started, Self::bound_contract(connection, run_id).await?.as_ref()))
+    }
+
     #[cfg(test)]
     pub(super) async fn authored_sequence_reference(
         tx: &mut Transaction<'_, DB>,
@@ -2687,11 +2691,6 @@ where
         Ok(None)
     }
 
-    /// The contract that a run bound because its start captured none.
-    pub(super) async fn later_contract(connection: &mut DB::Connection, run_id: &str, started: &Value) -> Result<Option<Value>> {
-        if super::update_contracts::captured(started) { Ok(None) } else { Self::bound_contract(connection, run_id).await }
-    }
-
     /// `UnprojectedSignalDelivery::allows`: the server cannot load an
     /// external worker's workflow class, so a run delivers a received signal
     /// its worker declared even without an open wait. A run without a worker
@@ -2709,18 +2708,8 @@ where
         else {
             return Ok(None);
         };
-        let started = DB::document_row(&started, "payload")?;
-        if let Some(names) = super::run_observation::declared_signal_names(&started) {
-            return Ok(Some(names));
-        }
-        // A run started before its worker registered, and a continuation,
-        // start without a captured contract. The run's first accepted task
-        // completion binds the completing worker's declaration (Server #962),
-        // a successor's including when it changes type or queue. Signal
-        // delivery uses that bound declaration as the start's (Server #1947).
-        // A run that has not bound yet has none, as before.
-        let bound = Self::bound_contract(&mut **tx, run_id).await?;
-        Ok(super::run_observation::declared_signal_names(&super::update_contracts::effective(&started, bound.as_ref())))
+        let contract = Self::run_contract(&mut **tx, run_id, &DB::document_row(&started, "payload")?).await?;
+        Ok(super::run_observation::declared_signal_names(&contract))
     }
 
     async fn read_run_status(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<String> {
@@ -4993,7 +4982,7 @@ where
         // A worker that waits for history has accepted the run like one that
         // completes a task. A run that started before its worker registered
         // learns here which signals it takes, and gets the next one's task.
-        Self::bind_update_contract(&mut tx, &task).await?;
+        Self::bind_worker_contract(&mut tx, &task).await?;
         let queue = DB::string(&run, "queue")?;
         // A worker that saw the request and waits is inside a shielded scope.
         // One that was handed its task before the request gets another task.
@@ -5696,9 +5685,8 @@ where
             Some(command) if continues => Some(self.continued_build(&mut tx, &run, command, protocol).await?),
             _ => None,
         };
-        // Server #962: a run that captured no update contract at start binds
-        // the completing worker's, once, with this accepted completion.
-        Self::bind_update_contract(&mut tx, &task).await?;
+        // The declaration of the worker that completes the task counts from here.
+        Self::bind_worker_contract(&mut tx, &task).await?;
         // The tasks this batch's commands create, in order, as PHP reports them.
         let mut created = Vec::new();
         let codec = transition_codec.clone();

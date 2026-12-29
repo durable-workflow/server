@@ -22,8 +22,22 @@ missing or non-list parameter value produces an empty list. A parameter position
 is an integer. Without one, it is the parameter's position among the retained
 entries.
 
-The declaration must match the run's namespace, task queue, workflow type and
-selected build cohort. A later registration applies to new admissions and
-preserves the original run's durable snapshot. Existing runs with missing
-metadata remain unavailable until an explicit supported recovery can establish
-their original contract.
+**The declaration of the worker that completed the run's last workflow task
+counts.** A run starts with the declaration of a worker on its queue that matches
+its namespace, workflow type and build cohort, and `WorkflowStarted` keeps that one.
+From the first completed task on, the worker's own declaration replaces it as a
+whole:
+
+- If a signal was missing in the first worker's declaration, the run takes it as
+  soon as a worker that declares it has completed a task of the run.
+- If the new worker declares fewer signals, queries or updates, the run refuses the
+  others from then on, such as with `404 unknown_signal`.
+- A worker that declares nothing for the type changes nothing.
+- A run that started before any worker had registered takes every signal and passes
+  on every query, also later on. Only the arguments of a declared name are checked.
+  Its updates wait for the first completed task (`409 contract_pending`), and then
+  an undeclared one is unknown.
+- A task that is claimed and not completed changes nothing.
+
+The refusal's message and `command_contract` in the run's details show the
+declaration that counts. It isn't part of the history.

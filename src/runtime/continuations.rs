@@ -724,8 +724,10 @@ where
         let started = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
             .bind(old).fetch_optional(&mut **tx).await?
             .map(|row| DB::document_row(&row, "payload"))
-            .transpose()?;
-        let contract = super::run_observation::command_contract(started.as_ref());
+            .transpose()?
+            .unwrap_or_default();
+        let started = Self::run_contract(&mut **tx, old, &started).await?;
+        let contract = super::run_observation::command_contract(Some(&started));
         let declared: Vec<&str> = contract["signals"]
             .as_array()
             .map(|names| names.iter().filter_map(Value::as_str).collect())
