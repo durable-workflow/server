@@ -1319,10 +1319,15 @@ To see blocked runs, list the workflows with `task_attention=true` or look at
 `next_try_at`. It changes nothing else, so a run that is repaired without a worker
 that can replay it is blocked again after the next try.
 
-Signals and updates that arrive meanwhile are kept. Timers, activities and child
-workflows go on, and when one of them ends, the run gets another try at once. A
-cancelled run can go on until its cleanup time is over; after that a repair answers
-`409 cancellation_deadline_expired`.
+Signals and updates that arrive meanwhile are kept without shortening the
+blocked task's pause or creating a second workflow task, and are delivered on
+the next try (at `next_try_at`, after a new worker process registers, or on
+`POST /api/workflows/{id}/repair`). If the worker still cannot replay on that
+try, the run stays blocked with `consecutive` incremented and the messages are
+retained for the next try once a fixed worker is running. Timers, activities
+and child workflows go on, and when one of them ends, the run gets another try
+at once. A cancelled run can go on until its cleanup time is over; after that a
+repair answers `409 cancellation_deadline_expired`.
 
 A run is blocked in the same way, with the same fields and pauses, in three more
 cases:

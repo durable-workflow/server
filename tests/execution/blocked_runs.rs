@@ -173,3 +173,86 @@ async fn an_old_worker_beside_a_new_one_goes_on_with_a_blocked_run() {
     runtime.close().await;
     database.remove().await;
 }
+
+// Server #2044: signals and updates arriving while a run is replay-blocked are
+// kept without shortening the blocked pause or creating a second workflow task.
+// A still-broken worker leaves the run blocked; once a fixed worker takes the
+// next try, both the signal and update are delivered and the run completes.
+#[tokio::test]
+async fn signals_and_updates_on_a_blocked_run_wait_for_the_next_try_and_deliver_once_fixed() {
+    let (database, runtime, app) = setup().await;
+    let started = start(&app, "blocked-messages").await;
+    let first = unsafe_poll(&app, "workflow").await;
+    block(&app, &first).await;
+    hold(&database).await;
+    let held_try = attention(&app, "blocked-messages").await["next_try_at"].clone();
+
+    let (sig_status, sig_body) = request(
+        &app,
+        "POST",
+        "/api/workflows/blocked-messages/signal/finish",
+        json!({"input": envelope(Payload::Array(vec![Payload::Long(7)]))}),
+    )
+    .await;
+    assert_eq!(sig_status, StatusCode::ACCEPTED, "{sig_body}");
+
+    let (upd_status, upd_body) = request(
+        &app,
+        "POST",
+        "/api/workflows/blocked-messages/update/set",
+        json!({"input": envelope(Payload::Array(vec![Payload::Long(9)])), "wait_for": "accepted"}),
+    )
+    .await;
+    assert_eq!(upd_status, StatusCode::ACCEPTED, "{upd_body}");
+    let update_id = upd_body["update_id"].as_str().unwrap().to_owned();
+
+    // Neither message shortens the blocked pause or creates a second workflow task.
+    assert_eq!(attention(&app, "blocked-messages").await["next_try_at"], held_try);
+    assert_eq!(unsafe_poll(&app, "workflow").await, Value::Null);
+    assert_eq!(
+        rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow'").await,
+        1
+    );
+
+    // If the worker is still broken on the next try, the run stays blocked.
+    end_pauses(&database).await;
+    let second = unsafe_poll(&app, "workflow").await;
+    assert_eq!(second["task_id"], first["task_id"], "{second}");
+    block(&app, &second).await;
+    let still_blocked = attention(&app, "blocked-messages").await;
+    assert_eq!(
+        (&still_blocked["reason"], &still_blocked["consecutive"]),
+        (&json!("workflow_replay_blocked"), &json!(2)),
+        "{still_blocked}"
+    );
+
+    // Once a fixed worker runs on the next try, the signal and update are both
+    // present in history, the update completes, and task_attention clears.
+    end_pauses(&database).await;
+    let fixed = unsafe_poll(&app, "workflow").await;
+    let finished = finish_task(
+        &app,
+        &fixed,
+        json!([
+            {"type": "complete_update", "update_id": update_id, "result": envelope(Payload::Long(9))},
+            {"type": "complete_workflow", "result": envelope(Payload::Long(16))},
+        ]),
+    )
+    .await;
+    assert_eq!((finished.0, &finished.1["run_status"]), (StatusCode::OK, &json!("completed")), "{}", finished.1);
+    assert_eq!(attention(&app, "blocked-messages").await, Value::Null);
+
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    let types: Vec<_> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event_type"].as_str().unwrap())
+        .collect();
+    assert!(types.contains(&"SignalApplied"), "history should apply queued signal: {types:?}");
+    assert!(types.contains(&"UpdateApplied"), "history should apply queued update: {types:?}");
+    assert!(types.contains(&"UpdateCompleted"), "history should complete queued update: {types:?}");
+
+    runtime.close().await;
+    database.remove().await;
+}
