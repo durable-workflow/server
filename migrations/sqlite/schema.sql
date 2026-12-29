@@ -509,11 +509,12 @@ CREATE INDEX "workflow_failures_source_kind_source_id_index" on "workflow_failur
 
 CREATE INDEX "workflow_failures_workflow_run_id_index" on "workflow_failures" ("workflow_run_id");
 
-CREATE INDEX "workflow_history_events_workflow_command_id_index" on "workflow_history_events" ("workflow_command_id");
+CREATE INDEX "workflow_history_events_run_id_event_type_sequence_index" on "workflow_history_events" ("workflow_run_id", "event_type", "sequence");
 
 CREATE UNIQUE INDEX "workflow_history_events_workflow_run_id_sequence_unique" on "workflow_history_events" ("workflow_run_id", "sequence");
 
 CREATE INDEX "workflow_history_events_workflow_task_id_index" on "workflow_history_events" ("workflow_task_id");
+
 
 CREATE INDEX "workflow_inbound_stream_items_consumed_run_id_index" on "workflow_inbound_stream_items" ("consumed_run_id");
 
@@ -891,4 +892,4 @@ CREATE INDEX dw_waterline_sessions_idle_expiry ON dw_waterline_sessions (idle_ex
 
 CREATE INDEX dw_run_summary_outbox_run ON dw_run_summary_outbox (run_id, id);
 
-INSERT INTO dw_server_schema VALUES ('rust-development', 35);
+INSERT INTO dw_server_schema VALUES ('rust-development', 36);

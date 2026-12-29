@@ -354,7 +354,7 @@ CREATE TABLE IF NOT EXISTS `workflow_history_events` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_history_events_workflow_run_id_sequence_unique` (`workflow_run_id`,`sequence`),
   KEY `workflow_history_events_workflow_task_id_index` (`workflow_task_id`),
-  KEY `workflow_history_events_workflow_command_id_index` (`workflow_command_id`)
+  KEY `workflow_history_events_run_id_event_type_sequence_index` (`workflow_run_id`,`event_type`,`sequence`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `dw_sdk_behavior_flag_activations` (

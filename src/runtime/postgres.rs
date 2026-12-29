@@ -12,12 +12,12 @@ use sqlx::{
 
 use super::{Result, refuse, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
 
-/// The schema of Server 3.76.0.
+/// The schema of Server 3.77.0 to 3.81.0.
 const PREVIOUS: Previous = Previous {
-    version: 34,
-    checksum: "2cbff65bdc9d898b46d128679b5378f3cc477c66bc88871c3c6d27d7f2c7e0994428b66ac45a00afb1c187e14593b694",
+    version: 35,
+    checksum: "300b5ab063a878fc43dc0ce3433601e6247dce444ce86a350581be2f0bf81e62314e293c2336c3fa56db2453b729ac9a",
 };
-const STEP: &str = include_str!("../../migrations/postgres/0035_from_3.76.sql");
+const STEP: &str = include_str!("../../migrations/postgres/0036_from_3.77.sql");
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Rows = Vec<(String, String, Json<Value>)>;
 
@@ -1484,16 +1484,14 @@ mod tests {
         }
     }
 
-    /// A database that says it's of the previous schema, with one of its
-    /// indexes. `scripts/ci/schema_upgrade.py` upgrades one of a released image.
+    /// A database of the previous schema. `scripts/ci/schema_upgrade.py` upgrades one of a released image.
     async fn previous_database(db: &Database) -> PgConnection {
         PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("
-            CREATE TABLE public.jobs (id bigserial PRIMARY KEY);
-            CREATE INDEX workflow_history_events_workflow_run_id_index ON public.workflow_history_events (workflow_run_id);
+            DROP INDEX public.workflow_history_events_run_id_event_type_sequence_index;
+            CREATE INDEX workflow_history_events_workflow_command_id_index ON public.workflow_history_events (workflow_command_id);
             INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
-            INSERT INTO dw_query_cache(key,value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999);
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')",
             PREVIOUS.checksum, version=PREVIOUS.version)))
@@ -1516,8 +1514,6 @@ mod tests {
         PostgresStorage::check(db.options.clone()).await.unwrap();
         let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut connection).await.unwrap();
         assert_eq!(kept, ["from before"]);
-        let cached: Vec<String> = sqlx::query_scalar("SELECT key FROM dw_query_cache").fetch_all(&mut connection).await.unwrap();
-        assert_eq!(cached, ["kept"]);
         assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), VERSION, "a second run only checks");
         connection.close().await.unwrap();
         db.remove().await;
