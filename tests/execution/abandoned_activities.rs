@@ -280,6 +280,53 @@ async fn an_abandoned_activity_times_out_at_its_original_deadline_after_the_clos
     database.remove().await;
 }
 
+// Case 5: a cleanup starts an abandoned activity that is still running when
+// the cleanup time ends. Its worker is alive, so nobody else gets it.
+#[tokio::test]
+async fn an_abandoned_activity_of_the_cleanup_runs_once_when_the_cleanup_time_ends() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register_cooperative(&app).await;
+    let started = start(&app, "abandon-in-cleanup").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    let requested = request(&app, "POST", "/api/workflows/abandon-in-cleanup/cancel",
+        json!({"reason":"stop","cleanup_timeout_seconds":3})).await;
+    assert_eq!(requested.0, StatusCode::ACCEPTED, "{}", requested.1);
+    let request_id = requested.1["cancellation_request"]["request_id"].clone();
+    let delivered = request_protocol(&app, "POST",
+        &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],
+            "request_id":request_id,"sequence":1,"call_kind":"timer"}), "1.20").await;
+    assert_eq!(delivered.1["delivered"], true, "{}", delivered.1);
+    let scheduled = finish_task(&app, &task, json!([{"type":"schedule_activity","activity_type":"stop-activity",
+        "arguments":envelope(Payload::Array(vec![])),"start_to_close_timeout":300,"schedule_to_close_timeout":600,"cancellation_policy":"abandon"}])).await;
+    assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
+    let activity = cooperative_poll(&app, "activity").await;
+    let outlives = format!("SELECT COUNT(*) FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id \
+        WHERE t.id='{}' AND t.lease_expires_at>r.cancellation_deadline_at", activity["task_id"].as_str().unwrap());
+    assert_eq!(count(&database, outlives.clone()).await, 1, "the claim's lease outlives the cleanup");
+    let heartbeat = activity_call(&app, &activity, "heartbeat", json!({})).await;
+    assert_eq!((heartbeat.0, &heartbeat.1["can_continue"]), (StatusCode::OK, &json!(true)), "{}", heartbeat.1);
+    assert_eq!(count(&database, outlives).await, 1, "and so does a renewed one");
+    let waited_until = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while run_status(&database, &started["run_id"]).await == 0 {
+        assert!(tokio::time::Instant::now() < waited_until, "the cleanup time never ended the run");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for _ in 0..10 {
+        assert!(cooperative_poll(&app, "activity").await.is_null(), "its worker still has it");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let completed = activity_call(&app, &activity, "complete", json!({"result":envelope(Payload::Null)})).await;
+    assert_eq!((completed.0, &completed.1["recorded"]), (StatusCode::OK, &json!(true)), "{}", completed.1);
+    let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+    assert_eq!(event_types(&history).iter().filter(|event| *event == "ActivityStarted").count(), 1, "{history}");
+    assert!(position(&history, "ActivityCompleted") > position(&history, "WorkflowCancelled"), "{history}");
+    runtime.close().await;
+    database.remove().await;
+}
+
 // An expired open row of a cancelled run without abandon authority is
 // cancelled before its attempt state is read. Skipped instead, fifty such
 // rows would fill the deadline sweep's page every tick and no other run's

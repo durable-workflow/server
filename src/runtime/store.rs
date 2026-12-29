@@ -4151,7 +4151,7 @@ where
                 .checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
             let expires = if kind == "activity" {
-                self.activity_lease(&run, cancellation.is_none(), now())?
+                self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), now())?
             } else {
                 self.cancellation_lease_expiry(&run)?
             };
@@ -5095,7 +5095,7 @@ where
                 && let Some(reason) = refused_under_request(commands, Self::request_movable(tx, run).await?, Self::authored_sequence(tx, &run_id).await?)
             {
                 refused(reason)?;
-                let kept = self.record_finished_local_activities(tx, run, task, attempt, commands, recorded, true).await?;
+                let kept = self.record_finished_local_activities(tx, run, task, attempt, commands, recorded).await?;
                 return Self::release_behind_request(tx, &run_id, kept.as_ref().unwrap_or(task), attempt, reason).await.map(Some);
             }
             if let Some(ended) = Self::condition_ended_since_claim(tx, &run_id, task, commands).await? {
@@ -5517,7 +5517,7 @@ where
             None
         };
         if let Some(checkpoint) = checkpoint.filter(|checkpoint| checkpoint.kind == super::scope_checkpoint::Kind::Finished) {
-            let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits };
+            let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref() };
             return Box::pin(self.keep_finished(tx, &task, &body, commands, checkpoint, &recorded)).await.map(|answer| (None, answer));
         }
         if let Some(checkpoint) = checkpoint {
@@ -5567,7 +5567,7 @@ where
             Box::pin(self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"])).await?
         };
         if let Some(response) = Box::pin(self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred,
-            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits })).await? {
+            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref() })).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
@@ -8161,6 +8161,7 @@ pub(super) struct RecordedCommands<'a> {
     pub(super) local: &'a std::collections::BTreeMap<usize, super::local_activities::Record>,
     pub(super) exceptions: &'a std::collections::BTreeMap<usize, String>,
     pub(super) limits: &'a super::memo_limits::StructuralLimits,
+    pub(super) worker: Option<&'a super::runtime_credentials::Principal>,
 }
 
 /// What a workflow task's non-terminal commands are applied with: the run
@@ -8232,11 +8233,16 @@ fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
 /// an input ended a wait before the request reached it. A condition that is
 /// already true is opened and ended at once, so it is accepted too.
 ///
+/// Whatever comes before a finished local activity is accepted: the workflow
+/// had passed it, so the cancellation can't reach it first. Otherwise a step
+/// that has run would be missing from the history.
+///
 /// `movable`: the request wasn't delivered yet, so the run may still continue
 /// as new and take the request along (Server #2088).
 ///
 /// `authored`: the run's last sequence before these commands.
 pub(super) fn refused_under_request(commands: &[Value], movable: bool, authored: i64) -> Option<&'static str> {
+    let passed = super::scope_checkpoint::finished_local_activities(commands);
     let accepted = |(index, command): (usize, &Value)| {
         super::condition_waits::opens_already_true(commands, index, authored) || movable && command["type"] == "continue_as_new" || matches!(
             command["type"].as_str(),
@@ -8248,7 +8254,8 @@ pub(super) fn refused_under_request(commands: &[Value], movable: bool, authored:
             )
         )
     };
-    (!commands.iter().enumerate().all(accepted) || commands.iter().any(|command| command.get("parallel_group_path").is_some()))
+    let mut open = commands.iter().enumerate().skip(passed);
+    open.any(|(index, command)| command.get("parallel_group_path").is_some() || !accepted((index, command)))
         .then_some("cancellation_requested")
 }
 
