@@ -4282,10 +4282,7 @@ where
                 && let Some(activity) = activity.as_ref()
                 && DB::string(activity, "status")? == "pending"
             {
-                super::activity_deliveries::Delivery::for_registration::<DB>(
-                    &worker,
-                    body.get("registration_token").and_then(Value::as_str),
-                )?
+                super::activity_deliveries::Delivery::for_registration::<DB>(&worker)?
             } else {
                 None
             };
