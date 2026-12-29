@@ -2717,7 +2717,7 @@ where
         Self::transition_run_status(tx, run_id, false).await
     }
 
-    fn open_run_status(status: &str) -> bool {
+    pub(super) fn open_run_status(status: &str) -> bool {
         matches!(status, "pending" | "running" | "waiting")
     }
 

@@ -303,6 +303,8 @@ where
             return Ok(Skipped("no_deadline_expired"));
         };
         let run = match Self::activity_run(&mut tx, &run_id, &activity).await {
+            // The run closes in a moment. The sweep comes back to it then.
+            Ok((run, true)) if Self::open_run_status(&DB::string(&run, "status")?) => return Ok(Skipped("run_already_terminal")),
             Ok((run, _)) => run,
             Err(super::RuntimeError::Refused { reason: "run_closed", .. }) => {
                 return Ok(Skipped("run_already_terminal"));
@@ -446,6 +448,7 @@ where
             return Ok(Skipped(reason));
         }
         let run = match Self::activity_run(tx, &DB::string(&activity, "workflow_run_id")?, &activity).await {
+            Ok((run, true)) if Self::open_run_status(&DB::string(&run, "status")?) => return Ok(Skipped("run_already_terminal")),
             Ok((run, _)) => run,
             Err(super::RuntimeError::Refused {
                 reason: "run_closed" | "cancellation_deadline_expired",
