@@ -630,7 +630,7 @@ where
             Some(list) => list.clone(),
             None => (range_start..range_start + range_span).collect(),
         };
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_with_history(super::cancellation_scopes::TASK_RUN, task_id).await?;
         let task = self.task_row(&mut tx, task_id).await?;
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
@@ -1250,17 +1250,20 @@ where
     }
 
     async fn root_operation_membership(tx: &mut Transaction<'_, DB>, run_id: &str, steps: &[i64]) -> Result<Option<&'static str>> {
-        for event in Self::query("SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ServiceCallStarted','ConditionWaitOpened','SignalWaitOpened') ORDER BY sequence")
-            .bind(run_id).fetch_all(&mut **tx).await?
-        {
-            let payload = DB::document_row(&event, "payload")?;
+        for event in Self::scope_events(tx, run_id).await?.iter() {
+            let payload = &event.payload;
+            if !matches!(event.kind.as_str(), "ActivityScheduled" | "TimerScheduled" | "ChildWorkflowScheduled" | "ServiceCallStarted"
+                | "ConditionWaitOpened" | "SignalWaitOpened")
+            {
+                continue;
+            }
             let Some(sequence) = payload["sequence"].as_i64() else {
                 continue;
             };
             if steps.binary_search(&sequence).is_err() {
                 continue;
             }
-            let descriptor = match DB::string(&event, "event_type")?.as_str() {
+            let descriptor = match event.kind.as_str() {
                 "ActivityScheduled" => payload.get("activity"),
                 "TimerScheduled" => payload.get("timer"),
                 "ChildWorkflowScheduled" => payload.get("child_workflow"),
@@ -1655,7 +1658,7 @@ where
         context: Option<Value>,
         trace_parent: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_with_history(super::cancellation_scopes::SCOPED_RUN, workflow_id).await?;
         let answer = self.request_cancellation_in(&mut tx, workflow_id, selected_run, reason, budget, codec, context, trace_parent).await?;
         tx.commit().await?;
         self.wake.notify_waiters();
