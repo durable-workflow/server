@@ -292,6 +292,15 @@ const SCOPE_MARKERS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_
 const SCOPE_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence";
 const SCOPE_PAGE: i64 = 2000;
 
+/// The run whose history [`begin_with_history`](super::store::Store::begin_with_history)
+/// reads: that of a task.
+pub(super) const TASK_RUN: &str = "SELECT workflow_run_id AS id FROM workflow_tasks WHERE id=$1";
+/// The run of a task, if it's cancelled. No other end needs the history.
+pub(super) const CANCELLED_TASK_RUN: &str = "SELECT r.id FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.cancellation_request_command_id IS NOT NULL";
+/// The current run of a workflow, if it has a scope. No other cancellation needs
+/// the history.
+pub(super) const SCOPED_RUN: &str = "SELECT i.current_run_id AS id FROM workflow_instances i WHERE i.id=$1 AND EXISTS (SELECT 1 FROM workflow_history_events e WHERE e.workflow_run_id=i.current_run_id AND e.event_type='CancellationScopeOpened')";
+
 /// What a workflow or an activity passed on. No check reads it, and it can be
 /// large, so a history in memory goes without.
 const USER_DATA: [&str; 13] = ["arguments", "result", "input", "output", "entries", "attributes", "exception", "failure", "details",
@@ -2234,7 +2243,7 @@ store_methods! {
             renew_hosting: true,
             cleanup_ends: cleanup_time::accepted_by(&body),
         };
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_with_history(TASK_RUN, task_id).await?;
         let run = match self.scope_route_gate(&mut tx, task_id, &owner, attempt, &body).await? {
             Ok((_, run)) => run,
             Err((status, reason)) => return refused(status, reason),
@@ -3961,9 +3970,35 @@ mod history_cache {
         tx.rollback().await.unwrap();
     }
 
+    // The lock is held only while the events written since are read.
+    #[tokio::test]
+    async fn a_history_read_before_the_lock_is_only_completed_under_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("before-the-lock.sqlite");
+        let runtime = super::super::Runtime::open(path.to_str().unwrap(), "test-token".into()).await.unwrap();
+        let store = runtime.sqlite_store();
+        let mut tx = store.begin().await.unwrap();
+        for sequence in 1..=300 {
+            append(&mut tx, "run-a", sequence).await;
+        }
+        tx.commit().await.unwrap();
+        let start = read();
+        let mut tx = store.begin_with_history("SELECT $1 AS id", "run-a").await.unwrap();
+        assert_eq!(read() - start, 300);
+        append(&mut tx, "run-a", 301).await;
+        assert_eq!((Store::scope_events(&mut tx, "run-a").await.unwrap().len(), read() - start), (301, 301));
+        tx.rollback().await.unwrap();
+        let mut tx = store.begin_with_history(super::TASK_RUN, "no-such-task").await.unwrap();
+        assert_eq!((Store::scope_events(&mut tx, "run-a").await.unwrap().len(), read() - start), (300, 601));
+        tx.rollback().await.unwrap();
+    }
+
     #[test]
     fn mysql_converts_the_scope_statements() {
         use super::super::backend::Backend;
+        for sql in [super::TASK_RUN, super::CANCELLED_TASK_RUN, super::SCOPED_RUN] {
+            assert_eq!(sqlx::MySql::statement(sql).matches('?').count(), 1);
+        }
         assert_eq!(sqlx::MySql::statement(super::SCOPE_EVENTS_SQL).matches('?').count(), 3);
         assert_eq!(sqlx::MySql::statement(super::SCOPE_MARKERS_SQL).matches('?').count(), 1);
         assert!(super::SCOPE_MARKERS.iter().all(|kind| super::SCOPE_MARKERS_SQL.contains(&format!("'{kind}'"))));
