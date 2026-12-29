@@ -4150,7 +4150,7 @@ where
                 .checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
             let expires = if kind == "activity" {
-                self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), now())?
+                self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), now(), now())?
             } else {
                 self.cancellation_lease_expiry(&run)?
             };

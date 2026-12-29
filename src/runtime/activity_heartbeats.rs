@@ -324,7 +324,7 @@ where
             }
         }
         let at = now();
-        let expires = self.renewed_activity_lease(&run, run_closed, Some(&activity), &task)?;
+        let expires = self.renewed_activity_lease(&run, run_closed, Some(&activity), &task, at)?;
         let policy = DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
         super::activity_deadlines::validate_policy(&policy)?;
         let heartbeat_deadline =
