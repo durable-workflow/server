@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-pub(crate) mod local;
+mod local;
 mod storage_binding;
 mod snapshot;
 pub use local::LocalStorage;

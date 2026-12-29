@@ -171,17 +171,10 @@ macro_rules! task_candidates_sql {
         concat!("SELECT t.*,r.workflow_type ", $tables, " ON r.id=t.workflow_run_id WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type=$3 AND t.status IN ('ready','leased') AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) AND (t.status='ready' OR (t.status='leased' AND t.task_type='workflow' AND t.lease_expires_at<=$4)) AND (t.available_at IS NULL OR t.available_at<=$5) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6) AND (t.task_type<>'workflow' OR NOT EXISTS (SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' AND o.id<>t.id AND o.lease_expires_at>$7)) ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit)
     };
 }
-macro_rules! activity_task_candidates_sql {
-    ($tables:literal, $limit:literal) => {
-        concat!("SELECT t.*,r.workflow_type ", $tables, " ON r.id=t.workflow_run_id WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type='activity' AND t.status='ready' AND r.status IN ('pending','running','waiting','cancelled') AND (t.available_at IS NULL OR t.available_at<=$3) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$4) ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit)
-    };
-}
 #[cfg(test)]
 pub(super) use task_candidates_sql;
 pub(super) const TASK_CANDIDATES_SQL: &str = task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "100");
 pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "10");
-pub(super) const ACTIVITY_TASK_CANDIDATES_SQL: &str = activity_task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "100");
-pub(super) const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = activity_task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "10");
 pub(super) const POLL_RECEIPT_CLEANUP_SQL: &str = "DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (SELECT namespace,worker_id,kind,request_id FROM (SELECT p.namespace,p.worker_id,p.kind,p.request_id FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.expires_at<=$1 AND (t.status!='leased' OR t.lease_expires_at<=$2) ORDER BY p.expires_at LIMIT $3) AS expired)";
 pub(super) const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(worker_id,namespace) DO UPDATE SET task_queue=excluded.task_queue,runtime=excluded.runtime,sdk_version=excluded.sdk_version,build_id=excluded.build_id,supported_workflow_types=excluded.supported_workflow_types,supported_activity_types=excluded.supported_activity_types,capabilities=excluded.capabilities,capability_manifest=excluded.capability_manifest,last_heartbeat_at=excluded.last_heartbeat_at,updated_at=excluded.updated_at";
 /// A registration's build id as the pollers compare it: trimmed, and none
@@ -387,6 +380,8 @@ pub(super) struct Store<DB: Backend> {
     pub(super) search_attribute_limit: i64,
     /// When a silent registration stops counting (`server.workers.stale_after_seconds`).
     pub(super) worker_stale_after_seconds: i64,
+    /// When this Server last couldn't hear its workers (Server #2264).
+    pub(super) deaf: super::worker_silence::Deaf,
     /// How long a silent registration is kept before it is deleted
     /// (DW_WORKER_REGISTRATION_RETENTION_SECONDS, Server #553).
     pub(super) worker_registration_retention_seconds: i64,
@@ -402,7 +397,6 @@ pub(super) struct Store<DB: Backend> {
     pub(super) repair_loop_throttle_seconds: u64,
     pub(super) poll_sweep_config: super::poll_sweeps::Config,
     pub(super) poll_sweeps: Arc<super::poll_sweeps::Sweeps>,
-    pub(super) cross_kind_wakes: Arc<super::cross_kind_wakes::CrossKindWakes>,
     /// The storage pressure observation (Server #951), shared by every
     /// namespace's store, the request guard and the maintenance loop.
     pub(super) storage_admission: Arc<super::storage_admission::StorageAdmission>,
@@ -763,6 +757,7 @@ where
             update_wait_seconds: 10,
             search_attribute_limit: 100,
             worker_stale_after_seconds: 30,
+            deaf: Default::default(),
             worker_registration_retention_seconds: super::query_authority::DEFAULT_WORKER_REGISTRATION_RETENTION_SECONDS,
             workflow_task_recovery_scan_limit: 5,
             repair_codec: Arc::new(Semaphore::new(1)),
@@ -771,7 +766,6 @@ where
             repair_loop_throttle_seconds: super::repair_pass::DEFAULT_LOOP_THROTTLE_SECONDS,
             poll_sweep_config: super::poll_sweeps::Config::default(),
             poll_sweeps: Arc::default(),
-            cross_kind_wakes: Arc::default(),
             storage_admission: Arc::default(),
             poll_capacity: Arc::default(),
             probe_slots,
@@ -825,6 +819,7 @@ where
             update_wait_seconds: self.update_wait_seconds,
             search_attribute_limit: self.search_attribute_limit,
             worker_stale_after_seconds: self.worker_stale_after_seconds,
+            deaf: self.deaf.clone(),
             worker_registration_retention_seconds: self.worker_registration_retention_seconds,
             workflow_task_recovery_scan_limit: self.workflow_task_recovery_scan_limit,
             repair_codec: self.repair_codec.clone(),
@@ -833,7 +828,6 @@ where
             repair_loop_throttle_seconds: self.repair_loop_throttle_seconds,
             poll_sweep_config: self.poll_sweep_config,
             poll_sweeps: self.poll_sweeps.clone(),
-            cross_kind_wakes: self.cross_kind_wakes.clone(),
             storage_admission: self.storage_admission.clone(),
             poll_capacity: self.poll_capacity.clone(),
             probe_slots: self.probe_slots.clone(),
@@ -1030,8 +1024,13 @@ where
     }
 
     pub(super) async fn begin_with_permit(&self, queued: TransitionPermit) -> Result<Transaction<'static, DB>> {
-        DB::begin(&self.pool)
-            .await
+        let asked = std::time::Instant::now();
+        let inner = DB::begin(&self.pool).await;
+        // No heartbeat gets through either while the database is away.
+        if inner.is_err() || asked.elapsed() >= super::worker_silence::STALLED {
+            self.deaf.note();
+        }
+        inner
             .map(|inner| {
                 Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
                     Some(queued.begun()), Some(self.history_wakes.clone()))
@@ -2166,9 +2165,7 @@ where
         // declared signal without a parameter contract takes its arguments
         // as given.
         let durable = super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
-        let parameters = contract["declared_signal_contracts"]
-            .as_array()
-            .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name));
+        let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
         if verified.is_some_and(|target| target.run_id != current_run || parameters != Some(&target.contract)) {
             return Err(super::signal_payloads::stale_validation());
         }
@@ -2185,24 +2182,16 @@ where
                 "unknown_signal",
                 Some("rejected_unknown_signal"),
             ))
-        } else if parameters.is_none() {
-            None
         } else if let PreparedSignal::Plain(prepared) = prepared {
-            match validate_signal_arguments(&contract, name, &prepared.values) {
-                Ok(()) => None,
-                Err(super::RuntimeError::Refused {
-                    reason: "invalid_signal_arguments",
-                    ..
-                }) => {
-                    validation_errors = signal_argument_errors(&contract, name, &prepared.values);
-                    Some((
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid_signal_arguments",
-                        Some("rejected_invalid_arguments"),
-                    ))
-                }
-                Err(error) => return Err(error),
-            }
+            // A run that started before its worker had registered checks them
+            // by the contract that it bound since (`update_contracts`).
+            let bound = Self::later_contract(&mut **tx, current_run, &contract).await?;
+            let parameters = parameters.or_else(|| bound.as_ref()
+                .and_then(|bound| super::argument_contract::handler(bound, "declared_signal_contracts", name)));
+            super::argument_contract::violations("signal", parameters, name, &prepared.values).map(|errors| {
+                validation_errors = errors;
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments", Some("rejected_invalid_arguments"))
+            })
         } else {
             None
         };
@@ -2686,6 +2675,11 @@ where
             }
         }
         Ok(None)
+    }
+
+    /// The contract that a run bound because its start captured none.
+    pub(super) async fn later_contract(connection: &mut DB::Connection, run_id: &str, started: &Value) -> Result<Option<Value>> {
+        if super::update_contracts::captured(started) { Ok(None) } else { Self::bound_contract(connection, run_id).await }
     }
 
     /// `UnprojectedSignalDelivery::allows`: the server cannot load an
@@ -3222,9 +3216,6 @@ where
                 other => other?,
             };
             if let Some(mut task) = claimed {
-                if let (Some(task_id), Ok(queue)) = (task["task_id"].as_str(), text(&body, "task_queue")) {
-                    self.cross_kind_wakes.forget_claimed(&self.namespace, worker_id, queue, &format!("task:{task_id}"));
-                }
                 // Compressed after the claim commits; a replayed receipt keeps
                 // the plain events and takes this request's encoding.
                 super::history_pages::compress(&mut task, encoding)?;
@@ -3388,17 +3379,6 @@ where
     pub(super) fn task_candidate_query(
         &self, queue: &str, kind: &str, build: Option<&str>, lease_at: DateTime<Utc>, ready_at: DateTime<Utc>, first: bool,
     ) -> sqlx::query::Query<'static, DB, DB::Arguments> {
-        if kind == "activity" {
-            return Self::query(if first {
-                DB::FIRST_ACTIVITY_TASK_CANDIDATES_SQL
-            } else {
-                DB::ACTIVITY_TASK_CANDIDATES_SQL
-            })
-            .bind(self.namespace.as_ref())
-            .bind(queue)
-            .bind(DB::bind_time(ready_at))
-            .bind(build);
-        }
         let mut query = Self::query(if first { DB::FIRST_TASK_CANDIDATES_SQL } else { DB::TASK_CANDIDATES_SQL });
         // MySQL's positional protocol needs the same values for both ranges.
         for _ in 0..DB::TASK_CANDIDATE_BIND_SETS {
@@ -4295,21 +4275,12 @@ where
             if kind == "activity" && let Some(grant) = &tx.trace_grant {
                 task_payload[super::cooperative::CLAIM_KEY][super::observability_context::ACTIVITY_GRANT] = json!(grant);
             }
-            let cancelled_run = cancellation.is_some()
-                || !matches!(DB::string(&run, "status")?.as_str(), "pending" | "running" | "waiting");
-            // In a cancelled run a claim starts the activity at once. Only a
-            // strict worker confirms there too, because its arguments may
-            // turn out not to fit in Avro JSON.
             let delivery = if tx.activity_delivery_admission
                 && session.is_none()
-                && (!cancelled_run || strict.is_some())
                 && let Some(activity) = activity.as_ref()
                 && DB::string(activity, "status")? == "pending"
             {
-                super::activity_deliveries::Delivery::for_registration::<DB>(
-                    &worker,
-                    body.get("registration_token").and_then(Value::as_str),
-                )?
+                super::activity_deliveries::Delivery::for_registration::<DB>(&worker)?
             } else {
                 None
             };
@@ -4321,8 +4292,10 @@ where
                 payload.remove(super::activity_deliveries::DELIVERY_KEY);
             }
             let count = if delivery.is_some() { attempt - 1 } else { attempt };
+            // Confirming it gives the activity its ordinary lease.
             let expires = if delivery.is_some() {
-                expires.min(super::activity_deliveries::reservation_expiry(leased_at))
+                let cleanup = if cancellation.is_some() { DB::optional_instant(&run, "cancellation_deadline_at")? } else { None };
+                expires.min(super::activity_deliveries::reservation_expiry(now(), cleanup))
             } else {
                 expires
             };
@@ -4707,7 +4680,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         let run = Self::active_run(&mut tx, &DB::string(&task, "workflow_run_id")?).await?;
         let expires = self.renewed_workflow_lease(&run, &task)?;
         tx.summary_changed(&DB::string(&run, "id")?);
@@ -4741,7 +4714,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         let run_id = DB::string(&task, "workflow_run_id")?;
         let namespace = DB::string(&task, "namespace")?;
         let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_default();
@@ -4874,7 +4847,7 @@ where
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
+        self.workflow_task_guard(&mut tx, &task, &body)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
         if promoted_refusal {
@@ -5451,7 +5424,7 @@ where
             }
             return Ok((deferred.then_some(tx), response));
         }
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds)
+        self.workflow_task_guard(&mut tx, &task, &body)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
         // An exact recorded completion can be replayed above after flag authoring
@@ -6926,7 +6899,7 @@ where
             }
         };
         let refusal = if DB::string(&task, "task_type")? == "workflow" {
-            Self::workflow_task_guard(&mut tx, &task, claim, self.worker_stale_after_seconds)
+            self.workflow_task_guard(&mut tx, &task, claim)
                 .await
                 .err()
                 .filter(|error| !matches!(error, super::RuntimeError::Database(_) | super::RuntimeError::TransitionQueueTimeout))
@@ -6941,14 +6914,15 @@ where
     /// PHP's workflow task ownership guard, in PHP's order: a task that is
     /// no longer leased first (run_closed when its run has closed), then the
     /// lease's expiry, owner and attempt, and finally the owner's
-    /// registration: a claim whose owner is no longer fresh
-    /// (`WorkerPollFence::isFresh`) is refused `stale_worker_registration`, and
-    /// one whose owner has no record `worker_not_registered`.
+    /// registration: a claim whose owner was superseded is refused
+    /// `stale_worker_registration`, and one whose owner has no record
+    /// `worker_not_registered`. PHP also refused an owner with an old
+    /// heartbeat; here the lease decides (Server #2264).
     pub(super) async fn workflow_task_guard(
+        &self,
         tx: &mut Transaction<'_, DB>,
         task: &DB::Row,
         body: &Value,
-        stale_after_seconds: i64,
     ) -> Result<()> {
         use super::query_authority::wire;
         let lease_owner = text(body, "lease_owner")?;
@@ -7023,19 +6997,50 @@ where
         // Server #1181: a v2 continuation's carried claim fenced this owner's
         // registration moments ago under the same transition lock.
         if tx.fresh_lease_owner.as_deref() != Some(lease_owner)
-            && let Some(reason) = Self::lease_owner_refusal(
-                tx,
-                &DB::string(task, "namespace")?,
-                lease_owner,
-                stale_after_seconds,
-                body,
-            ).await?
+            && let Some(reason) = self.lease_owner_refusal(tx, &DB::string(task, "namespace")?, lease_owner).await?
         {
             return Err(refused(
                 "Workflow task lease owner is no longer an active worker.",
                 reason,
                 json!({"task_status":"leased","lease_owner":lease_owner,"lease_expires_at":wire(expires)}),
             ));
+        }
+        Ok(())
+    }
+
+    /// Notes a worker that is back at `at` after a silence: others may be on
+    /// their way back, too.
+    pub(super) fn heard_from(&self, last: Option<DateTime<Utc>>, at: DateTime<Utc>) {
+        if last.is_some_and(|last| last < at - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1))) {
+            self.deaf.note();
+        }
+    }
+
+    /// Counts a request that carried `worker_id`'s current registration token
+    /// as a heartbeat. The caller has checked the token in this transaction.
+    pub(super) async fn hear(&self, tx: &mut Transaction<'_, DB>, namespace: &str, worker_id: &str,
+        last: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<()>
+    {
+        self.heard_from(last, at);
+        Self::query("UPDATE workflow_worker_registrations SET last_heartbeat_at=$1,updated_at=$2 WHERE namespace=$3 AND worker_id=$4")
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(namespace).bind(worker_id).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Whether an old heartbeat says that its worker is gone (`worker_silence`).
+    pub(super) fn silence_counts(&self) -> bool {
+        !self.deaf.within(Duration::from_secs(self.worker_stale_after_seconds.max(1).unsigned_abs()))
+    }
+
+    /// At start: if no active worker was heard for half a stale window, the
+    /// Servers were away, not the workers.
+    pub(super) async fn note_an_outage_before_the_start(&self) -> Result<()> {
+        let newest = Self::query("SELECT last_heartbeat_at FROM workflow_worker_registrations WHERE status='active' AND last_heartbeat_at IS NOT NULL ORDER BY last_heartbeat_at DESC LIMIT 1")
+            .fetch_optional(&self.pool).await?;
+        let Some(newest) = newest else { return Ok(()); };
+        let heard = DB::optional_instant(&newest, "last_heartbeat_at")?;
+        if heard.is_some_and(|heard| heard < now() - chrono::Duration::seconds(self.worker_stale_after_seconds.max(1) / 2)) {
+            self.deaf.note();
         }
         Ok(())
     }
@@ -7051,6 +7056,9 @@ where
     /// superseded and the task repaired (`expired_workflow_task_lease`), ready
     /// for the next claim. Whether anything was recovered.
     async fn recover_abandoned_workflow_leases(&self, queue: &str) -> Result<bool> {
+        if !self.silence_counts() {
+            return Ok(false);
+        }
         // The reads outside the transition lock share one budgeted probe
         // connection, back in the pool before the first recovery
         // transaction, so a held workflow poll's recovery check never
@@ -8133,155 +8141,6 @@ pub(super) async fn prepare_rejected_command(
     })
     .await
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, unavailable))?
-}
-
-pub(super) fn parameter_allows_null(parameter: &Value) -> bool {
-    match parameter["allows_null"].as_bool() {
-        Some(allows) => allows,
-        None => parameter["type"]
-            .as_str()
-            .map(str::trim)
-            .is_none_or(|kind| {
-                kind.is_empty()
-                    || kind == "mixed"
-                    || kind.starts_with('?')
-                    || super::query_contract::split(kind, '|').iter().any(|part| *part == "null")
-            }),
-    }
-}
-
-pub(super) fn value_matches_parameter_type(value: &crate::codec::Value, kind: &str) -> bool {
-    super::query_contract::matches_declared_type(
-        super::query_contract::ValueKind::of_value(value),
-        kind,
-        true,
-    )
-}
-
-fn parameter_required(parameter: &Value) -> bool {
-    parameter["required"]
-        .as_bool()
-        .unwrap_or(parameter["default_available"] != true && parameter["variadic"] != true)
-}
-
-fn signal_argument_errors(contract: &Value, name: &str, values: &[crate::codec::Value]) -> Value {
-    let parameters = contract["declared_signal_contracts"]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name))
-        .and_then(|contract| contract["parameters"].as_array())
-        .expect("validated signal contract");
-    let mut errors = serde_json::Map::new();
-    let check = |parameter: &Value, value: &crate::codec::Value| -> bool {
-        if matches!(value, crate::codec::Value::Null) {
-            parameter_allows_null(parameter)
-        } else {
-            parameter["type"]
-                .as_str()
-                .is_none_or(|kind| value_matches_parameter_type(value, kind))
-        }
-    };
-    let mut consumed = 0;
-    for parameter in parameters {
-        let label = parameter["name"].as_str().unwrap_or("arguments");
-        if parameter["variadic"] == true {
-            while let Some(value) = values.get(consumed) {
-                if !check(parameter, value) {
-                    let kind = parameter["type"].as_str().unwrap_or("mixed");
-                    errors.insert(
-                        label.into(),
-                        json!([format!("The {label} argument must be of type {kind}.")]),
-                    );
-                    break;
-                }
-                consumed += 1;
-            }
-            continue;
-        }
-        let Some(value) = values.get(consumed) else {
-            if parameter_required(parameter) {
-                errors.insert(
-                    label.into(),
-                    json!([format!("The {label} argument is required.")]),
-                );
-            }
-            continue;
-        };
-        consumed += 1;
-        if !check(parameter, value) {
-            let kind = parameter["type"].as_str().unwrap_or("mixed");
-            errors.insert(
-                label.into(),
-                json!([format!("The {label} argument must be of type {kind}.")]),
-            );
-        }
-    }
-    if errors.is_empty() {
-        errors.insert("arguments".into(), json!(["Unexpected signal arguments."]));
-    }
-    Value::Object(errors)
-}
-
-fn validate_signal_arguments(
-    contract: &Value,
-    name: &str,
-    values: &[crate::codec::Value],
-) -> Result<()> {
-    validate_arguments(
-        contract,
-        "declared_signal_contracts",
-        name,
-        values,
-        "unsupported_signal_contract",
-        "invalid_signal_arguments",
-    )
-}
-
-pub(super) fn validate_arguments(
-    contract: &Value,
-    field: &str,
-    name: &str,
-    values: &[crate::codec::Value],
-    unsupported: &'static str,
-    invalid: &'static str,
-) -> Result<()> {
-    let parameters = contract[field]
-        .as_array()
-        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == name))
-        .and_then(|contract| contract["parameters"].as_array())
-        .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported))?;
-    let variadic = parameters
-        .last()
-        .is_some_and(|parameter| parameter["variadic"] == true);
-    let fixed_count = parameters.len() - usize::from(variadic);
-    if parameters.iter().enumerate().any(|(index, parameter)| {
-        parameter["variadic"] == true && index + 1 != parameters.len()
-    }) {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, unsupported));
-    }
-    if (!variadic && values.len() > parameters.len())
-        || parameters
-            .iter()
-            .take(fixed_count)
-            .enumerate()
-            .any(|(index, parameter)| index >= values.len() && parameter_required(parameter))
-    {
-        return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-    }
-    for (index, value) in values.iter().enumerate() {
-        let parameter = &parameters[index.min(fixed_count)];
-        if matches!(value, crate::codec::Value::Null) {
-            if parameter_allows_null(parameter) {
-                continue;
-            }
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-        }
-        if let Some(kind) = parameter["type"].as_str()
-            && !value_matches_parameter_type(value, kind)
-        {
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, invalid));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]

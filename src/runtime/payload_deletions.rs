@@ -26,12 +26,11 @@
 //! registration that is gone. A registration of the object is therefore the
 //! only way a retained reference can reach it again.
 use super::Result;
-use super::external_registry::{DELETING_LEASE_SECONDS, DELETING_STATUS, uri_hash};
+use super::external_registry::uri_hash;
 use super::external_storage_binding::deletion_storage;
 use super::store::now;
 use super::transaction::Transaction;
 use axum::http::StatusCode;
-use chrono::Duration;
 use serde_json::{Value, json};
 
 /// `retryPending` reads at most 1000 deletions per pass.
@@ -102,12 +101,10 @@ store_methods! {
         }
     }
 
-    /// `attempt`: claim the pending deletion in a short transaction under its
-    /// object lock, resolve storage and delete the object outside the
-    /// cluster-wide write lock, then settle or record failure in a second
-    /// short transaction (Server #2039). A registration fences the deletion;
-    /// an absent object is already deleted, so a lost acknowledgement settles
-    /// on the next attempt.
+    /// `attempt`: under the object's lock, a registration fences the
+    /// deletion; otherwise the saved policy's storage deletes the object and
+    /// the deletion goes with it. An absent object is already deleted, so a
+    /// lost acknowledgement settles on the next attempt.
     async fn settle_payload_deletion(&self, id: &str) -> Result<()> {
         let Some(first) = Self::query("SELECT storage_uri FROM dw_external_payload_deletions WHERE id=$1")
             .bind(id)
@@ -117,106 +114,44 @@ store_methods! {
             return Ok(());
         };
         let uri = DB::string(&first, "storage_uri")?;
-        let (namespace, policy, claim_attempt) = {
-            let mut tx = self.begin().await?;
-            Self::payload_object_lock(&mut tx, &uri).await?;
-            let Some(row) = Self::query(
-                "SELECT namespace,storage_uri,storage_policy,attempts,failure_code,updated_at FROM dw_external_payload_deletions WHERE id=$1",
-            )
+        let mut tx = self.begin().await?;
+        Self::payload_object_lock(&mut tx, &uri).await?;
+        let Some(row) = Self::query("SELECT namespace,storage_uri,storage_policy FROM dw_external_payload_deletions WHERE id=$1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
-            else {
-                tx.commit().await?;
-                return Ok(());
-            };
-            let registered = Self::scalar(
-                "SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2",
-            )
+        else {
+            tx.commit().await?;
+            return Ok(());
+        };
+        let registered = Self::scalar("SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2")
             .bind(uri_hash(&uri))
             .bind(&uri)
             .fetch_one(&mut *tx)
             .await?;
-            if registered > 0 {
-                Self::query("DELETE FROM dw_external_payload_deletions WHERE id=$1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                return Ok(());
-            }
-            let current_code = DB::optional_string(&row, "failure_code")?;
-            let updated_at = DB::instant(&row, "updated_at")?;
-            let at = now();
-            if current_code.as_deref() == Some(DELETING_STATUS)
-                && at - updated_at < Duration::seconds(DELETING_LEASE_SECONDS)
-            {
-                tx.commit().await?;
-                return Ok(());
-            }
-            if Self::backup_hold_active(&mut tx).await? {
-                Self::query(
-                    "UPDATE dw_external_payload_deletions SET attempts=attempts+1,failure_code=$1,updated_at=$2 WHERE id=$3",
-                )
-                .bind(BACKUP_HOLD)
-                .bind(DB::bind_time(at))
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                return Ok(());
-            }
-            let next_attempts = DB::number(&row, "attempts")? + 1;
-            Self::query(
-                "UPDATE dw_external_payload_deletions SET attempts=$1,failure_code=$2,updated_at=$3 WHERE id=$4",
-            )
-            .bind(next_attempts)
-            .bind(DELETING_STATUS)
-            .bind(DB::bind_time(at))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        if registered == 0 {
             let namespace = DB::string(&row, "namespace")?;
             let policy = DB::string(&row, "storage_policy")?;
-            tx.commit().await?;
-            (namespace, policy, next_attempts)
-        };
-        let failure = match deletion_storage(&policy, &namespace, &uri).await {
-            Ok(Some(local)) => {
-                if local.delete_uri(&uri).await.is_err() {
-                    Some(STORAGE_UNAVAILABLE)
-                } else {
-                    None
+            let failure = match deletion_storage(&policy, &namespace, &uri).await {
+                Ok(Some(local)) => {
+                    // Locked through the delete, as PHP's `deleting()` holds it.
+                    if Self::locked_backup_hold(&mut tx).await?.active() {
+                        Some(BACKUP_HOLD)
+                    } else if local.delete_uri(&uri).await.is_err() {
+                        Some(STORAGE_UNAVAILABLE)
+                    } else {
+                        None
+                    }
                 }
-            }
-            Ok(None) | Err(_) => Some(STORAGE_UNAVAILABLE),
-        };
-        let mut tx = self.begin().await?;
-        Self::payload_object_lock(&mut tx, &uri).await?;
-        match failure {
-            None => {
-                Self::query(
-                    "DELETE FROM dw_external_payload_deletions WHERE id=$1 AND failure_code=$2 AND attempts=$3",
-                )
-                .bind(id)
-                .bind(DELETING_STATUS)
-                .bind(claim_attempt)
-                .execute(&mut *tx)
-                .await?;
-            }
-            Some(code) => {
-                Self::query(
-                    "UPDATE dw_external_payload_deletions SET failure_code=$1,updated_at=$2 WHERE id=$3 AND failure_code=$4 AND attempts=$5",
-                )
-                .bind(code)
-                .bind(DB::bind_time(now()))
-                .bind(id)
-                .bind(DELETING_STATUS)
-                .bind(claim_attempt)
-                .execute(&mut *tx)
-                .await?;
+                Ok(None) | Err(_) => Some(STORAGE_UNAVAILABLE),
+            };
+            if let Some(failure) = failure {
+                drop(tx);
+                self.record_deletion_failure(id, failure).await;
+                return Ok(());
             }
         }
+        Self::query("DELETE FROM dw_external_payload_deletions WHERE id=$1").bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -275,10 +210,9 @@ store_methods! {
             .bind(namespace)
             .fetch_one(&self.pool)
             .await?;
-        let failed = Self::scalar("SELECT COUNT(*) FROM dw_external_payload_deletions WHERE namespace=$1 AND failure_code IS NOT NULL AND failure_code<>$2 AND failure_code<>$3")
+        let failed = Self::scalar("SELECT COUNT(*) FROM dw_external_payload_deletions WHERE namespace=$1 AND failure_code IS NOT NULL AND failure_code<>$2")
             .bind(namespace)
             .bind(BACKUP_HOLD)
-            .bind(DELETING_STATUS)
             .fetch_one(&self.pool)
             .await?;
         let blocked = Self::scalar("SELECT COUNT(*) FROM dw_external_payload_deletions WHERE namespace=$1 AND failure_code=$2")

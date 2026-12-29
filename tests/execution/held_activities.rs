@@ -103,6 +103,7 @@ async fn every_answer_to_a_cancellation_puts_the_held_activity_back() {
         }
         assert_eq!(held(&database).await, 0, "{way}");
         let taken = takes_at_once(&app, &first, way).await;
+        does(&app, &taken, &first, "admit", json!({})).await;
         does(&app, &taken, &first, "complete", json!({"result":envelope(Payload::Null)})).await;
         assert_eq!(count(&app, "holds", &run, "ActivityCompleted").await, 1, "{way}");
         let (_, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
@@ -254,6 +255,7 @@ async fn a_request_holds_every_activity_that_it_may_end() {
     cancel(&app, &database, "many").await;
     assert_eq!(held(&database).await, 119);
     let task = takes_at_once(&app, &first, "the one that goes on").await;
+    does(&app, &task, &first, "admit", json!({})).await;
     does(&app, &task, &first, "heartbeat", json!({})).await;
     takes_nothing(&app, "first", &first, "the others wait").await;
     waits(&app, &claim(&app, &run).await).await;
@@ -440,6 +442,7 @@ async fn a_portable_import_does_not_redeliver_a_cancellation() {
     turn_reader(&target).await;
     let first = registers(&target, "first", false).await;
     let cleanup = takes_at_once(&target, &first, "cleanup activity on target").await;
+    does(&target, &cleanup, &first, "admit", json!({})).await;
     does(&target, &cleanup, &first, "complete", json!({"result":envelope(Payload::Null)})).await;
 
     let task = turn_claim(&target).await;

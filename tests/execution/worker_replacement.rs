@@ -442,11 +442,11 @@ async fn an_unadmitted_delivery_returns_to_the_queue_at_once() {
         let new = Process::start(&app).await;
         let second = new.poll("activity", "second").await;
         assert_eq!((second["admission_required"].clone(), second["attempt_number"].clone()), (json!(true), json!(1)), "{second}");
-        let (status, refused) = old.send("activity", &first, "admit", json!({})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        for task in [&first, &second] {
+            let (status, refused) = old.send("activity", task, "admit", json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        }
         new.admit(&second).await;
-        let (status, refused) = old.send("activity", &second, "admit", json!({})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert!(!old.completes(&second).await);
         assert!(new.completes(&second).await);
         let events = history(&app, &started).await;
@@ -473,9 +473,8 @@ async fn a_workflow_task_returns_to_the_queue_beside_a_running_activity() {
 }
 
 // The old process goes on polling without a token, so it can still be handed
-// a delivery. When the Server refuses its admission or release because the
-// reservation belongs to the new registration, the activity returns to the
-// queue in the same request with no attempt used (Server #2201).
+// a delivery. It can't admit it, and the activity is offered again with no
+// attempt used once that delivery's lease ends.
 #[tokio::test]
 async fn a_delivery_handed_to_the_replaced_process_is_offered_again() {
     let database = TestDatabase::new().await;
@@ -485,16 +484,21 @@ async fn a_delivery_handed_to_the_replaced_process_is_offered_again() {
     let (started, stray) = new.schedule("stray", json!({})).await;
     let (status, refused) = old.send("activity", &stray, "admit", json!({})).await;
     assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("stale_activity_delivery")), "{refused}");
-    let again = new.poll("activity", "again-after-admit").await;
-    assert!(again.is_object(), "the activity should be offered immediately without waiting for lease expiry: {again}");
+    database.execute(EXPIRE).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut polls = 0;
+    let again = loop {
+        polls += 1;
+        let task = new.poll("activity", &format!("again-{polls}")).await;
+        if !task.is_null() {
+            break task;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the activity wasn't offered again");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
     assert_eq!(again["attempt_number"], 1, "{again}");
-    let (status, refused) = old.send("activity", &again, "release", json!({})).await;
-    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("stale_activity_delivery")), "{refused}");
-    let taken = new.poll("activity", "again-after-release").await;
-    assert!(taken.is_object(), "the activity should be offered immediately after release refusal: {taken}");
-    assert_eq!(taken["attempt_number"], 1, "{taken}");
-    new.admit(&taken).await;
-    assert!(new.completes(&taken).await);
+    new.admit(&again).await;
+    assert!(new.completes(&again).await);
     let events = history(&app, &started).await;
     assert_eq!((kinds(&events, "ActivityStarted"), kinds(&events, "ActivityCompleted")), (1, 1));
 }

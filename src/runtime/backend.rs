@@ -63,26 +63,6 @@ ORDER BY t.priority,t._dw_available_order,t.id LIMIT "#, $limit, "\n")
     };
 }
 
-macro_rules! sqlite_activity_task_candidates_sql {
-    ($limit:literal) => {
-        concat!(r#"
-WITH utc_tasks AS (
-    SELECT t.*,
-        replace(replace(replace(t.available_at,'T',' '),'Z',''),'+00:00','') AS _dw_available_utc
-    FROM workflow_tasks t WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type='activity' AND t.status='ready'
-), ordered_tasks AS (
-    SELECT *,
-        rtrim(rtrim(CASE WHEN length(_dw_available_utc)=19 THEN _dw_available_utc||'.0' ELSE _dw_available_utc END,'0'),'.') AS _dw_available_order
-    FROM utc_tasks
-)
-SELECT t.*,r.workflow_type FROM ordered_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id
-WHERE r.status IN ('pending','running','waiting','cancelled')
-    AND (t.available_at IS NULL OR t._dw_available_order<=rtrim(rtrim($3,'0'),'.'))
-    AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$4)
-ORDER BY t.priority,t._dw_available_order,t.id LIMIT "#, $limit, "\n")
-    };
-}
-
 /// How long a pre-checkout ping waits for the database (Server #1355).
 pub(super) const CHECKOUT_PING_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -454,8 +434,6 @@ pub(super) trait Backend: Database {
     const TASK_CANDIDATES_SQL: &str = super::store::TASK_CANDIDATES_SQL;
     const TASK_CANDIDATE_BIND_SETS: usize = 1;
     const FIRST_TASK_CANDIDATES_SQL: &str = super::store::FIRST_TASK_CANDIDATES_SQL;
-    const ACTIVITY_TASK_CANDIDATES_SQL: &str = super::store::ACTIVITY_TASK_CANDIDATES_SQL;
-    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = super::store::FIRST_ACTIVITY_TASK_CANDIDATES_SQL;
     const POLL_WAKE_TASKS_SQL: &str = super::cross_kind_poll::TASKS_SQL;
     const POLL_RECEIPT_CLEANUP_SQL: &str = super::store::POLL_RECEIPT_CLEANUP_SQL;
     const TIMER_TASK_SQL: &str;
@@ -512,6 +490,7 @@ pub(super) trait Backend: Database {
     const QUERY_CACHE_DELETE: &str = "DELETE FROM dw_query_cache WHERE \"key\"=$1";
     const QUERY_CACHE_DELETE_EXPIRED: &str = "DELETE FROM dw_query_cache WHERE \"key\"=$1 AND expiration<=$2";
     // One primary-key page of the whole cache table.
+    #[cfg(test)]
     const QUERY_CACHE_PAGE: &str = "SELECT \"key\",value,expiration FROM dw_query_cache WHERE \"key\">$1 ORDER BY \"key\" LIMIT 64";
     // A bounded batch of expired per-request query poll rows.
     const ACTIVITY_RELEASE_EXPIRED: &str = "SELECT \"key\" FROM dw_query_cache WHERE \"key\" LIKE 'dw-native-activity-release:%' AND expiration<=$1 ORDER BY expiration,\"key\" LIMIT $2";
@@ -611,18 +590,6 @@ pub(super) trait Backend: Database {
     fn begin_repeatable_read_on(connection: &mut Self::Connection) -> impl Future<Output = Result<Transaction<'_, Self>>> + Send {
         Self::begin_read_on(connection)
     }
-    /// Non-blocking cluster-wide pass lock for due schedules (Server #2040).
-    /// Held on the single connection that executes the pass so a 1-connection
-    /// maintenance pool never deadlocks, and released automatically by the
-    /// database if the node stops mid-pass.
-    type SchedulePassGuard: Send;
-    fn try_acquire_schedule_pass(
-        connection: &mut Self::Connection,
-    ) -> impl Future<Output = Result<Option<Self::SchedulePassGuard>>> + Send;
-    fn release_schedule_pass(
-        connection: &mut Self::Connection,
-        guard: Self::SchedulePassGuard,
-    ) -> impl Future<Output = Result<()>> + Send;
     fn history_ready(pool: &Pool<Self>) -> impl Future<Output = bool> + Send;
 }
 
@@ -769,8 +736,6 @@ ORDER BY t.available_order,t.id LIMIT 100
     // native precision; SQLite's floating-point date functions are avoided.
     const TASK_CANDIDATES_SQL: &str = sqlite_task_candidates_sql!("100");
     const FIRST_TASK_CANDIDATES_SQL: &str = sqlite_task_candidates_sql!("10");
-    const ACTIVITY_TASK_CANDIDATES_SQL: &str = sqlite_activity_task_candidates_sql!("100");
-    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = sqlite_activity_task_candidates_sql!("10");
     const POLL_RECEIPT_CLEANUP_SQL: &str = r#"
 DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (
     SELECT p.namespace,p.worker_id,p.kind,p.request_id
@@ -836,35 +801,6 @@ DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (
     async fn begin_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::READ_SNAPSHOT_BEGIN).await?)
     }
-    type SchedulePassGuard = Option<tokio::sync::OwnedMutexGuard<()>>;
-    async fn try_acquire_schedule_pass(connection: &mut Self::Connection) -> Result<Option<Self::SchedulePassGuard>> {
-        static FILE_LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
-            std::sync::OnceLock::new();
-        let rows = sqlx::query("PRAGMA database_list").fetch_all(&mut *connection).await?;
-        let file = rows
-            .into_iter()
-            .find(|row| row.try_get::<String, _>("name").is_ok_and(|name| name == "main"))
-            .and_then(|row| row.try_get::<String, _>("file").ok())
-            .unwrap_or_default();
-        if file.is_empty() {
-            return Ok(Some(None));
-        }
-        let mutex = {
-            let mut locks = FILE_LOCKS
-                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            locks
-                .entry(file)
-                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        Ok(mutex.try_lock_owned().ok().map(Some))
-    }
-    async fn release_schedule_pass(_connection: &mut Self::Connection, guard: Self::SchedulePassGuard) -> Result<()> {
-        drop(guard);
-        Ok(())
-    }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
             return false;
@@ -913,8 +849,6 @@ impl Backend for Postgres {
     const HISTORY_SEQUENCE_MAX: i64 = i32::MAX as i64;
     const TASK_CANDIDATES_SQL: &str = super::postgres::TASK_CANDIDATES_SQL;
     const FIRST_TASK_CANDIDATES_SQL: &str = super::postgres::FIRST_TASK_CANDIDATES_SQL;
-    const ACTIVITY_TASK_CANDIDATES_SQL: &str = super::postgres::ACTIVITY_TASK_CANDIDATES_SQL;
-    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = super::postgres::FIRST_ACTIVITY_TASK_CANDIDATES_SQL;
     type EncodedInteger = Option<i64>;
     type EncodedFloat = Option<f64>;
     type EncodedFlag = Option<bool>;
@@ -1006,19 +940,6 @@ impl Backend for Postgres {
     async fn begin_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::READ_SNAPSHOT_BEGIN).await?)
     }
-    type SchedulePassGuard = ();
-    async fn try_acquire_schedule_pass(connection: &mut Self::Connection) -> Result<Option<Self::SchedulePassGuard>> {
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(4924501473315676164)")
-            .fetch_one(connection)
-            .await?;
-        Ok(locked.then_some(()))
-    }
-    async fn release_schedule_pass(connection: &mut Self::Connection, _guard: Self::SchedulePassGuard) -> Result<()> {
-        let _: bool = sqlx::query_scalar("SELECT pg_advisory_unlock(4924501473315676164)")
-            .fetch_one(connection)
-            .await?;
-        Ok(())
-    }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
             return false;
@@ -1052,20 +973,6 @@ macro_rules! mysql_task_candidates_sql {
         concat!("SELECT * FROM (", mysql_status_candidates!("ready", "$1", "$2", "$3", "$4", "$5", "$6", "$7", $limit),
             " UNION ALL ", mysql_status_candidates!("leased", "$8", "$9", "$10", "$11", "$12", "$13", "$14", $limit),
             ") AS candidates ORDER BY priority,available_at,id LIMIT ", $limit)
-    };
-}
-
-macro_rules! mysql_activity_task_candidates_sql {
-    ($limit:literal) => {
-        concat!(
-            "SELECT t.*,r.workflow_type FROM workflow_tasks t FORCE INDEX (dw_workflow_tasks_scoped_dispatch) STRAIGHT_JOIN workflow_runs r FORCE INDEX (PRIMARY) ON r.id=t.workflow_run_id ",
-            "WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type='activity' AND t.status='ready' ",
-            "AND r.status IN ('pending','running','waiting','cancelled') ",
-            "AND (t.available_at IS NULL OR t.available_at<=$3) ",
-            "AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$4) ",
-            "ORDER BY t.priority,t.available_at,t.id LIMIT ",
-            $limit
-        )
     };
 }
 
@@ -1109,8 +1016,6 @@ impl Backend for MySql {
     }
     const TASK_CANDIDATES_SQL: &str = mysql_task_candidates_sql!("100");
     const FIRST_TASK_CANDIDATES_SQL: &str = mysql_task_candidates_sql!("10");
-    const ACTIVITY_TASK_CANDIDATES_SQL: &str = mysql_activity_task_candidates_sql!("100");
-    const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = mysql_activity_task_candidates_sql!("10");
     const TASK_CANDIDATE_BIND_SETS: usize = 2;
     // The wake query can otherwise start from a run and range-check every
     // task in its queue, even with the explicit live-status predicate. Keep
@@ -1224,6 +1129,7 @@ impl Backend for MySql {
     const QUERY_CACHE_PUT_PAIR: &str = "INSERT INTO dw_query_cache(`key`,value,expiration) VALUES ($1,$2,$3),($4,$5,$6) ON DUPLICATE KEY UPDATE value=VALUES(value),expiration=VALUES(expiration)";
     const QUERY_CACHE_DELETE: &str = "DELETE FROM dw_query_cache WHERE `key`=$1";
     const QUERY_CACHE_DELETE_EXPIRED: &str = "DELETE FROM dw_query_cache WHERE `key`=$1 AND expiration<=$2";
+    #[cfg(test)]
     const QUERY_CACHE_PAGE: &str = "SELECT `key`,value,expiration FROM dw_query_cache WHERE `key`>$1 ORDER BY `key` LIMIT 64";
     const ACTIVITY_RELEASE_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE `key` LIKE 'dw-native-activity-release:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
     const QUERY_POLL_EXPIRED: &str = "SELECT `key` FROM dw_query_cache WHERE `key` LIKE 'dw-native-query-poll:%' AND expiration<=$1 ORDER BY expiration,`key` LIMIT $2";
@@ -1387,21 +1293,6 @@ impl Backend for MySql {
     async fn begin_repeatable_read_on(connection: &mut Self::Connection) -> Result<Transaction<'_, Self>> {
         Ok(sqlx::Connection::begin_with(connection, Self::REPEATABLE_READ_SNAPSHOT_BEGIN).await?)
     }
-    type SchedulePassGuard = ();
-    async fn try_acquire_schedule_pass(connection: &mut Self::Connection) -> Result<Option<Self::SchedulePassGuard>> {
-        let locked: Option<i64> =
-            sqlx::query_scalar("SELECT GET_LOCK(CONCAT('dw-native-schedules:',SHA1(DATABASE())),0)")
-                .fetch_one(connection)
-                .await?;
-        Ok((locked == Some(1)).then_some(()))
-    }
-    async fn release_schedule_pass(connection: &mut Self::Connection, _guard: Self::SchedulePassGuard) -> Result<()> {
-        let _: Option<i64> =
-            sqlx::query_scalar("SELECT RELEASE_LOCK(CONCAT('dw-native-schedules:',SHA1(DATABASE())))")
-                .fetch_one(connection)
-                .await?;
-        Ok(())
-    }
     async fn history_ready(pool: &Pool<Self>) -> bool {
         let Ok(mut connection) = pool.acquire().await else {
             return false;
@@ -1461,93 +1352,7 @@ mod timestamp_tests {
             let statement = MySql::statement(sql);
             assert_eq!(statement.matches('?').count(), 14);
         }
-        for sql in [MySql::ACTIVITY_TASK_CANDIDATES_SQL, MySql::FIRST_ACTIVITY_TASK_CANDIDATES_SQL] {
-            let statement = MySql::statement(sql);
-            assert_eq!(statement.matches('?').count(), 4);
-        }
         assert_eq!(MySql::TASK_CANDIDATE_BIND_SETS, 2);
-    }
-
-    #[tokio::test]
-    async fn sqlite_activity_candidates_match_general_query_and_skip_leased_tasks() {
-        let directory = tempfile::tempdir().unwrap();
-        let runtime = super::super::Runtime::open(
-            directory.path().join("activity-candidates.sqlite").to_str().unwrap(),
-            "test-token".into(),
-        )
-        .await
-        .unwrap();
-        let started = runtime
-            .start(
-                json!({"workflow_id":"activity-candidates","workflow_type":"echo","task_queue":"test","input":{"codec":"avro","blob":"wwHioz3/VYAiNwA="}}),
-                None,
-            )
-            .await
-            .unwrap();
-        let run_id = started["run_id"].as_str().unwrap().to_owned();
-        let pool = runtime.sqlite_pool();
-        let clock = DateTime::parse_from_rfc3339("2026-01-02T03:04:05.123456Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let past = Sqlite::bind_time(clock - chrono::Duration::seconds(10));
-        let future = Sqlite::bind_time(clock + chrono::Duration::seconds(10));
-        for (task_id, status, available_at, compat, priority) in [
-            ("act-ready-0", "ready", Some(past.as_str()), None, 0_i64),
-            ("act-ready-build", "ready", Some(past.as_str()), Some("v2"), 1_i64),
-            ("act-future", "ready", Some(future.as_str()), None, 0_i64),
-            ("act-leased", "leased", Some(past.as_str()), None, 0_i64),
-        ] {
-            sqlx::query(
-                "INSERT INTO workflow_tasks(id,workflow_run_id,namespace,queue,task_type,status,priority,available_at,lease_expires_at,compatibility) VALUES ($1,$2,'default','test','activity',$3,$4,$5,$6,$7)",
-            )
-            .bind(task_id)
-            .bind(&run_id)
-            .bind(status)
-            .bind(priority)
-            .bind(available_at)
-            .bind(if status == "leased" { Some(past.as_str()) } else { None })
-            .bind(compat)
-            .execute(pool)
-            .await
-            .unwrap();
-        }
-        for run_status in ["running", "cancelled", "completed"] {
-            sqlx::query("UPDATE workflow_runs SET status=$1 WHERE id=$2")
-                .bind(run_status)
-                .bind(&run_id)
-                .execute(pool)
-                .await
-                .unwrap();
-            for build in [None, Some("v2"), Some("other")] {
-                let general: Vec<String> = sqlx::query(Sqlite::TASK_CANDIDATES_SQL)
-                    .bind("default")
-                    .bind("test")
-                    .bind("activity")
-                    .bind(Sqlite::bind_time(clock))
-                    .bind(Sqlite::bind_time(clock))
-                    .bind(build)
-                    .bind(Sqlite::bind_time(clock))
-                    .fetch_all(pool)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .map(|row| row.get::<String, _>("id"))
-                    .collect();
-                let specialized: Vec<String> = sqlx::query(Sqlite::ACTIVITY_TASK_CANDIDATES_SQL)
-                    .bind("default")
-                    .bind("test")
-                    .bind(Sqlite::bind_time(clock))
-                    .bind(build)
-                    .fetch_all(pool)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .map(|row| row.get::<String, _>("id"))
-                    .collect();
-                assert_eq!(specialized, general, "status={run_status} build={build:?}");
-            }
-        }
-        runtime.close().await;
     }
 
     #[tokio::test]
@@ -1752,41 +1557,4 @@ mod json_with_nul_tests {
         }
         assert!(guarded > 25, "{guarded}");
     }
-}
-
-#[cfg(test)]
-pub(super) async fn assert_schedule_pass_lock_serializes<DB: Backend>(pool_a: Pool<DB>, pool_b: Pool<DB>) {
-    let mut conn_a = pool_a.acquire().await.unwrap();
-    let mut conn_b = pool_b.acquire().await.unwrap();
-    let guard = DB::try_acquire_schedule_pass(&mut conn_a)
-        .await
-        .unwrap()
-        .expect("node A acquires schedule pass lock");
-    assert!(
-        DB::try_acquire_schedule_pass(&mut conn_b)
-            .await
-            .unwrap()
-            .is_none(),
-        "node B skips immediately while node A holds the lock"
-    );
-    // Closing conn_a without explicit release simulates a node stopping mid-pass.
-    // The client returns once COM_QUIT/Terminate is flushed, so poll briefly
-    // while the database server finishes tearing down the session and releases
-    // its session-scoped lock.
-    let _ = guard;
-    conn_a.close().await.unwrap();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    let guard_b = loop {
-        if let Some(guard_b) = DB::try_acquire_schedule_pass(&mut conn_b).await.unwrap() {
-            break guard_b;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "node B takes over once node A disconnects"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    };
-    DB::release_schedule_pass(&mut conn_b, guard_b)
-        .await
-        .unwrap();
 }

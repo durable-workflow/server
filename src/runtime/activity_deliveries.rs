@@ -14,13 +14,18 @@ use subtle::ConstantTimeEq;
 
 pub(super) const CAPABILITY: &str = "activity_delivery_release_v1";
 pub(super) const DELIVERY_KEY: &str = "_native_activity_delivery";
-/// How long an unadmitted activity reservation lasts before returning to the
-/// queue without consuming an attempt (Server #2238). Confirmation (`admit`)
-/// grants the activity's ordinary lease.
-pub(super) const RESERVATION_LEASE_SECONDS: i64 = 30;
+/// How long a worker may take to confirm an activity.
+const RESERVATION_SECONDS: i64 = 10;
 
-pub(super) fn reservation_expiry(at: DateTime<Utc>) -> DateTime<Utc> {
-    at + chrono::Duration::seconds(RESERVATION_LEASE_SECONDS)
+/// When a reservation ends that a worker takes at `at` and doesn't confirm. A
+/// worker confirms as soon as it has the answer to its poll. If it's gone,
+/// another one gets the activity with no attempt used. In a cancelled run, a
+/// reservation takes at most a third of the time until `cleanup_ends`, so that a
+/// second and a third worker still have time. One that confirms too late starts
+/// nothing, so no step runs twice.
+pub(super) fn reservation_expiry(at: DateTime<Utc>, cleanup_ends: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    let longest = chrono::Duration::seconds(RESERVATION_SECONDS);
+    at + cleanup_ends.map_or(longest, |ends| longest.min((ends - at).max(chrono::Duration::zero()) / 3))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,14 +33,6 @@ pub(super) struct Delivery {
     pub(super) attempt_id: String,
     registration_digest: [u8; 32],
     pub(super) admitted: bool,
-    /// Whether the poll that created this reservation proved the active
-    /// registration's token. A verified reservation belongs to that active
-    /// process and is never cancelled by an old token's refusal; an unverified
-    /// poll (no token or a replaced token) may have gone to a replaced process,
-    /// so an unadmitted mismatch returns the activity to the queue at once
-    /// (Server #2201).
-    #[serde(default)]
-    poll_verified: bool,
 }
 
 pub(super) struct Start<'a> {
@@ -52,10 +49,7 @@ fn registration_digest(token: &str) -> [u8; 32] {
 }
 
 impl Delivery {
-    pub(super) fn for_registration<DB: Backend>(
-        worker: &DB::Row,
-        polled_token: Option<&str>,
-    ) -> Result<Option<Self>> {
+    pub(super) fn for_registration<DB: Backend>(worker: &DB::Row) -> Result<Option<Self>> {
         let supported = DB::optional_document_row(worker, "capabilities")?
             .as_ref()
             .and_then(Value::as_array)
@@ -68,8 +62,6 @@ impl Delivery {
                 attempt_id: store::id(),
                 registration_digest: registration_digest(&token),
                 admitted: false,
-                poll_verified: polled_token
-                    .is_some_and(|supplied| super::constant_time::eq_str(&token, supplied)),
             }),
         )
     }
@@ -101,14 +93,6 @@ enum Admission<R> {
     Open { activity: R, run: std::sync::Arc<R>, closed: bool },
     /// Not any more, and the reservation goes back to the queue.
     Refused(&'static str),
-}
-
-/// Whether an activity delivery request passed its registration fence.
-enum Fenced<R> {
-    Ready(R, Value, Delivery),
-    /// Server #2201: the reservation is still unadmitted, and the process that
-    /// received it can neither admit nor release it under another registration.
-    ReturnToQueue { task: R, payload: Value, delivery: Delivery, reason: &'static str },
 }
 
 struct Request<'a> {
@@ -174,59 +158,25 @@ pub(super) fn capability() -> Value {
 store_methods! {
     async fn fenced_activity_delivery(
         &self, tx: &mut Transaction<'_, DB>, task_id: &str, body: &Value, request: &Request<'_>,
-    ) -> Result<Fenced<DB::Row>> {
+    ) -> Result<(DB::Row, Value, Delivery)> {
         let task = self.task_row(tx, task_id).await?;
         if DB::string(&task, "task_type")? != "activity" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
         let payload = DB::document_row(&task, "payload")?;
         let delivery = Delivery::read(&payload)?.ok_or_else(stale_delivery)?;
-        if delivery.attempt_id != request.attempt_id {
+        if delivery.attempt_id != request.attempt_id || !delivery.matches_registration(request.registration_token) {
             return Err(stale_delivery());
         }
-        let matches_registration = delivery.matches_registration(request.registration_token);
-        if let Err(error) = Self::fence(&task, body) {
-            return Err(if matches_registration { error } else { stale_delivery() });
-        }
-        if !matches_registration {
-            return if delivery.admitted || delivery.poll_verified {
-                Err(stale_delivery())
-            } else {
-                Ok(Fenced::ReturnToQueue {
-                    task,
-                    payload,
-                    delivery,
-                    reason: "stale_activity_delivery",
-                })
-            };
-        }
+        Self::fence(&task, body)?;
         let registration = Self::query("SELECT token FROM dw_worker_registration_incarnations WHERE namespace=$1 AND worker_id=$2 AND token=$3 AND status='active'")
             .bind(self.namespace.as_ref()).bind(request.owner).bind(request.registration_token)
             .fetch_optional(&mut **tx).await?;
         if registration.is_none() {
             let reason = Self::registration_refusal(&mut **tx, self.namespace.as_ref(), request.owner, super::worker_refusals::STALE).await?;
-            return if delivery.admitted {
-                Err(refuse(StatusCode::CONFLICT, reason))
-            } else {
-                Ok(Fenced::ReturnToQueue {
-                    task,
-                    payload,
-                    delivery,
-                    reason,
-                })
-            };
+            return Err(refuse(StatusCode::CONFLICT, reason));
         }
-        Ok(Fenced::Ready(task, payload, delivery))
-    }
-
-    async fn return_refused_delivery<T>(
-        &self, mut tx: Transaction<'_, DB>, task: &DB::Row, payload: Value, delivery: &Delivery,
-        at: DateTime<Utc>, reason: &'static str,
-    ) -> Result<T> {
-        Self::return_activity_delivery(&mut tx, task, payload, delivery, "released", at).await?;
-        tx.commit().await?;
-        self.wake.notify_waiters();
-        Err(refuse(StatusCode::CONFLICT, reason))
+        Ok((task, payload, delivery))
     }
 
     async fn delivery_activity(
@@ -253,19 +203,16 @@ store_methods! {
     pub(crate) async fn admit_activity_delivery(&self, task_id: &str, body: Value) -> Result<Value> {
         let request = Request::parse(&body)?;
         let mut tx = self.begin().await?;
+        let (task, mut payload, mut delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
         let at = store::now();
-        let (task, mut payload, mut delivery) = match self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await? {
-            Fenced::Ready(task, payload, delivery) => (task, payload, delivery),
-            Fenced::ReturnToQueue { task, payload, delivery, reason } => {
-                return self.return_refused_delivery(tx, &task, payload, &delivery, at, reason).await;
-            }
-        };
         let (activity, run, closed) = match Self::delivery_activity(&mut tx, &task, &payload, at, &delivery).await? {
             Admission::Open { activity, run, closed } => (activity, run, closed),
             // The worker won't start it, so it keeps nothing.
             Admission::Refused(reason) => {
                 if !delivery.admitted {
-                    return self.return_refused_delivery(tx, &task, payload, &delivery, at, reason).await;
+                    Self::return_activity_delivery(&mut tx, &task, payload, &delivery, "released", at).await?;
+                    tx.commit().await?;
+                    self.wake.notify_waiters();
                 }
                 return Err(refuse(StatusCode::CONFLICT, reason));
             }
@@ -322,12 +269,7 @@ store_methods! {
             tx.commit().await?;
             return Ok(response);
         }
-        let (task, payload, delivery) = match self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await? {
-            Fenced::Ready(task, payload, delivery) => (task, payload, delivery),
-            Fenced::ReturnToQueue { task, payload, delivery, reason } => {
-                return self.return_refused_delivery(tx, &task, payload, &delivery, store::now(), reason).await;
-            }
-        };
+        let (task, payload, delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
         if delivery.admitted {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
@@ -350,12 +292,7 @@ store_methods! {
             "registration_token": token});
         let request = Request::parse(&body)?;
         let mut tx = self.begin().await?;
-        let (row, mut payload, delivery) = match self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await? {
-            Fenced::Ready(row, payload, delivery) => (row, payload, delivery),
-            Fenced::ReturnToQueue { task, payload, delivery, reason } => {
-                return self.return_refused_delivery(tx, &task, payload, &delivery, store::now(), reason).await;
-            }
-        };
+        let (row, mut payload, delivery) = self.fenced_activity_delivery(&mut tx, task_id, &body, &request).await?;
         if delivery.admitted {
             return Err(refuse(StatusCode::CONFLICT, "activity_delivery_admitted"));
         }
@@ -396,5 +333,17 @@ store_methods! {
             .bind(at.timestamp() + RECEIPT_RETENTION_SECONDS).execute(&mut **tx).await?;
         tx.summary_changed(&DB::string(task, "workflow_run_id")?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_is_short_and_shorter_in_a_short_cleanup() {
+        let at = Utc::now();
+        let lasts = |left: Option<i64>| (reservation_expiry(at, left.map(|left| at + chrono::Duration::seconds(left))) - at).num_seconds();
+        assert_eq!([None, Some(600), Some(30), Some(18), Some(6), Some(-5)].map(lasts), [10, 10, 10, 6, 2, 0]);
     }
 }

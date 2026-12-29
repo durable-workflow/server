@@ -114,13 +114,8 @@ curl -X PUT http://localhost:8080/api/namespaces/default/external-storage \
 ```
 
 Before serving workload traffic, call `POST /api/storage/test` for the
-namespace (on each Server node in a multi-node deployment). It writes, reads,
-verifies and deletes a small and a large payload through the policy, and checks
-via short-lived per-node marker files in the local directory that all active
-Server nodes on the database see the same volume. If nodes point at separate
-directories, the diagnostic fails with `422 external_storage_volume_not_shared`;
-expired or stopped nodes' markers are pruned automatically and do not fail the
-test. `GET /api/cluster/info` reports the policy's `status`. A
+namespace. It writes, reads, verifies and deletes a small and a large payload
+through the policy. `GET /api/cluster/info` reports the policy's `status`. A
 policy carried over from another runtime that names a driver other than
 `local` reports `driver_unavailable` with the `configuration_error`
 `external_payload_storage_driver_unsupported`, and the storage diagnostic

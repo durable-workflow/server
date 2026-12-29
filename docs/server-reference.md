@@ -520,9 +520,15 @@ curl -X POST $SERVER/api/worker/heartbeat \
 Without heartbeats the registration goes stale after a few missed intervals.
 Polls then return `"task": null` with `"poll_status": "stale_worker_registration"`
 until the worker sends a heartbeat or registers again. A poll that carries the
-current `registration_token` counts as a heartbeat, so a worker that polls with
-its token goes on after an outage. A registration that was superseded stays
-over: its worker has to register again.
+current `registration_token` counts as a heartbeat, and so does a workflow
+task's result, failure or heartbeat, so a worker goes on after an outage. **The
+lease decides whether a result is accepted, not the age of the last heartbeat.**
+A registration that was superseded stays over: its worker has to register again.
+
+If a worker is silent for `DW_WORKER_STALE_AFTER_SECONDS`, an idle worker on its
+queue takes over its workflow tasks before their leases end. After an outage of
+the Server or its database, that starts only when the workers have had the same
+time to come back.
 
 If the Server has no record of the worker, every worker route except the
 activity task routes answers `worker_not_registered`. That happens after a
@@ -1503,6 +1509,25 @@ update route, `GET /api/workflows/{id}/updates/{updateId}` and
 is always returned unchanged and remains the authoritative value. Before
 3.52.0, these query answers and every update response had `result: null`.
 
+**How the arguments of a signal, an update and a query are checked.** A worker declares the
+parameters of its handlers when it registers. The same rule holds for all three:
+
+- A parameter with a default value, or one that isn't `required`, may be left out. A query's
+  worker gets the default filled in. A signal and an update keep the arguments as they were
+  sent, and the handler uses its own default.
+- A value is refused if it certainly doesn't fit: a missing required argument, one too many,
+  `null` where `allows_null` is false, or a value of another type. Nullable types (`?int`)
+  and unions (`int|string`) count as declared.
+- The Server knows `int`, `float`, `string`, `bool`, `array`, `iterable`, `scalar`, `object`,
+  `true`, `false`, `null` and `mixed`. Any other type, such as a class, takes any value, and
+  the worker decides.
+
+A refusal is `422` with `invalid_signal_arguments`, `invalid_update_arguments` or
+`invalid_query_arguments`, and `validation_errors` names each argument. A run that started
+before its worker had registered has nothing to check against until its first workflow task
+is completed. Until then it takes every signal, and an update gets the retryable
+`contract_pending`.
+
 Every query failure has the query response shape (`workflow_id`, `run_id`,
 `target_scope`, `query_name`, `result: null`, `reason`, `message`, and the
 `control_plane` envelope). The reasons:
@@ -1748,14 +1773,7 @@ payloads through the namespace's configured policy. The Server stores
 external payloads only with the `local` driver. The diagnostic answers
 `storage_driver_unavailable` when the request names a driver other than the
 namespace's, or when the namespace's policy names a driver other than `local`.
-After the round-trip succeeds, the diagnostic also writes a short-lived node
-marker file in the local directory, registers it in the database, and checks
-that every other active Server node's marker (as well as the latest live
-registered object under that root) is visible in the same directory. If another
-active node's marker or a live object is missing, the diagnostic fails with
-`422 external_storage_volume_not_shared` ("Mount one shared volume at the
-configured path on every node."). Leftover markers from nodes that have stopped
-or expired are pruned automatically and do not fail the test. See the
+See the
 [external-payload backing-storage setup](contracts/external-payload-storage.md#self-hosted-backing-storage)
 for the directory a multi-node deployment shares.
 

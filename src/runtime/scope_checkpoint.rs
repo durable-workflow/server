@@ -265,7 +265,7 @@ store_methods! {
     pub(crate) async fn block_refused_completion(&self, task_id: &str, body: Value, text: &str) -> Result<()> {
         let mut tx = self.begin().await?;
         let task = self.task_row(&mut tx, task_id).await?;
-        Self::workflow_task_guard(&mut tx, &task, &body, self.worker_stale_after_seconds).await?;
+        self.workflow_task_guard(&mut tx, &task, &body).await?;
         Self::mark_refused(&mut tx, &task, &body["workflow_task_attempt"], text).await?;
         tx.commit().await
     }
