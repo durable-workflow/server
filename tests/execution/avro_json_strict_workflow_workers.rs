@@ -797,6 +797,7 @@ async fn avro_json_strict_workflow_workers_are_never_sent_binary() {
     let (status, body) = poll(&app, &strict, "workflow", 0).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["detail"], "strict_switch_off", "{body}");
+    assert!(body["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED")), "{body}");
     let (status, answer) = poll(&app, &binary, "workflow", 2).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["task"]["workflow_id"], "w3-after", "{answer}");

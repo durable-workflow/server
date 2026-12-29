@@ -11,6 +11,12 @@ pub(super) fn codec_refusal(codec: &Value) -> Option<String> {
     let rendered = match codec {
         Value::Null => return None,
         Value::String(codec) if codec.is_empty() || codec == "avro" => return None,
+        Value::String(codec) if codec == "avro-json" => {
+            return Some(
+                "unsupported_payload_codec: workflow payload codec \"avro-json\" is not accepted on this field; use codec=\"avro\" or plain JSON arguments."
+                    .into(),
+            );
+        }
         Value::String(codec) => codec.as_str(),
         Value::Bool(_) => "bool",
         Value::Number(number) if number.is_i64() || number.is_u64() => "int",
