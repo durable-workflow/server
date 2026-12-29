@@ -11,23 +11,10 @@ async fn candidates(tx: &mut Transaction<'_, Postgres>, sql: &str, at: DateTime<
         .fetch_all(&mut **tx).await.unwrap().into_iter().map(|row| row.get::<Json<Value>, _>("candidate").0).collect()
 }
 
-async fn activity_candidates(tx: &mut Transaction<'_, Postgres>, sql: &str, at: DateTime<Utc>, build: Option<&str>) -> Vec<Value> {
-    sqlx::query(AssertSqlSafe(format!("SELECT row_to_json(candidate) AS candidate FROM ({sql}) candidate")))
-        .bind("default").bind("ordered").bind(Postgres::bind_time(at)).bind(build)
-        .fetch_all(&mut **tx).await.unwrap().into_iter().map(|row| row.get::<Json<Value>, _>("candidate").0).collect()
-}
-
 async fn explain(tx: &mut Transaction<'_, Postgres>, sql: &str, at: DateTime<Utc>) -> Value {
     let row = sqlx::query(AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) {sql}")))
         .bind("default").bind("ordered").bind("workflow").bind(Postgres::bind_time(at))
         .bind(Postgres::bind_time(at)).bind(None::<&str>).bind(Postgres::bind_time(at)).fetch_one(&mut **tx).await.unwrap();
-    row.get::<Json<Value>, _>("QUERY PLAN").0
-}
-
-async fn explain_activity(tx: &mut Transaction<'_, Postgres>, sql: &str, at: DateTime<Utc>) -> Value {
-    let row = sqlx::query(AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) {sql}")))
-        .bind("default").bind("ordered").bind(Postgres::bind_time(at)).bind(None::<&str>)
-        .fetch_one(&mut **tx).await.unwrap();
     row.get::<Json<Value>, _>("QUERY PLAN").0
 }
 
@@ -141,12 +128,6 @@ impl Store<Postgres> {
                 assert_eq!(actual,expected,"analyzed={analyzed} / kind={kind} / build={build:?}");
                 let first = candidates(transaction,Postgres::FIRST_TASK_CANDIDATES_SQL,at,kind,build).await;
                 assert_eq!(first,expected[..expected.len().min(super::priority_fairness::FAIRNESS_BATCH)]);
-                if kind == "activity" {
-                    let specialized = activity_candidates(transaction, Postgres::ACTIVITY_TASK_CANDIDATES_SQL, at, build).await;
-                    assert_eq!(specialized, expected, "activity specialized analyzed={analyzed} / build={build:?}");
-                    let first_specialized = activity_candidates(transaction, Postgres::FIRST_ACTIVITY_TASK_CANDIDATES_SQL, at, build).await;
-                    assert_eq!(first_specialized, expected[..expected.len().min(super::priority_fairness::FAIRNESS_BATCH)]);
-                }
                 if kind=="workflow" && build.is_none() { assert_eq!(actual.len(),100); }
             }
         }
@@ -176,56 +157,6 @@ impl Store<Postgres> {
                 require_index_ranges(&after[0]["Plan"],&mut tasks,&mut run_lookups,false);
                 assert_eq!((tasks,run_lookups),(2,2),"{after}");
             }
-            for (first, sql) in [(false, Postgres::ACTIVITY_TASK_CANDIDATES_SQL), (true, Postgres::FIRST_ACTIVITY_TASK_CANDIDATES_SQL)] {
-                let after = explain_activity(&mut transaction, sql, at).await;
-                println!("postgres_activity_candidate_plan analyzed={analyzed} first={first} new={after}");
-                let (mut tasks, mut run_lookups) = (0, 0);
-                require_index_ranges(&after[0]["Plan"], &mut tasks, &mut run_lookups, true);
-                assert_eq!((tasks, run_lookups), (1, 1), "{after}");
-            }
-        }
-        // Server #2248: runtime connections set plan_cache_mode=force_generic_plan
-        // so hot prepared statements reuse generic plans after ANALYZE even with
-        // skewed queue backlogs rather than re-planning on every execution.
-        let mode: String = sqlx::query_scalar("SHOW plan_cache_mode")
-            .fetch_one(&mut *transaction)
-            .await
-            .unwrap();
-        assert_eq!(mode, "force_generic_plan");
-        let sample_run: String = sqlx::query_scalar("SELECT id FROM workflow_runs LIMIT 1")
-            .fetch_one(&mut *transaction)
-            .await
-            .unwrap();
-        for _ in 0..8 {
-            let _ = sqlx::query(Postgres::FIRST_TASK_CANDIDATES_SQL)
-                .bind("default").bind("ordered").bind("workflow")
-                .bind(Postgres::bind_time(at)).bind(Postgres::bind_time(at))
-                .bind(None::<&str>).bind(Postgres::bind_time(at))
-                .fetch_all(&mut *transaction).await.unwrap();
-            let _ = sqlx::query(Postgres::FIRST_ACTIVITY_TASK_CANDIDATES_SQL)
-                .bind("default").bind("ordered").bind(Postgres::bind_time(at)).bind(None::<&str>)
-                .fetch_all(&mut *transaction).await.unwrap();
-            let _ = sqlx::query(super::store::AUTHORED_RUN_SQL)
-                .bind(&sample_run).bind(&sample_run).bind(&sample_run)
-                .bind(&sample_run).bind(&sample_run).bind(&sample_run)
-                .fetch_optional(&mut *transaction).await.unwrap();
-        }
-        for sql in [
-            Postgres::FIRST_TASK_CANDIDATES_SQL,
-            Postgres::FIRST_ACTIVITY_TASK_CANDIDATES_SQL,
-            super::store::AUTHORED_RUN_SQL,
-        ] {
-            let (generic, custom): (i64, i64) = sqlx::query_as(
-                "SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE statement=$1",
-            )
-            .bind(sql)
-            .fetch_one(&mut *transaction)
-            .await
-            .unwrap();
-            assert!(
-                generic >= 8 && custom == 0,
-                "expected cached generic plans for `{sql}`, got generic={generic} custom={custom}"
-            );
         }
         transaction.rollback().await.unwrap();
     }

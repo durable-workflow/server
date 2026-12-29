@@ -92,7 +92,6 @@ mod cooperative;
 mod cleanup_lease;
 mod timeout_cleanup;
 mod cross_kind_poll;
-mod cross_kind_wakes;
 mod carried_polls;
 mod continuation;
 mod continuation_tail;

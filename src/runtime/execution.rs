@@ -75,12 +75,6 @@ pub struct Runtime {
     // codec capacity.
     pub(super) transition_codec: Arc<Semaphore>,
     pub(super) external: Arc<super::ExternalPayloadConfig>,
-    /// Unique identifier for this Server node instance, used to verify shared
-    /// external payload volumes across nodes on one database (Server #2038).
-    pub(super) node_id: Arc<str>,
-    /// Active shared-volume marker keys and local files written by this node,
-    /// cleaned up on graceful shutdown.
-    pub(super) storage_markers: Arc<Mutex<std::collections::HashMap<String, std::path::PathBuf>>>,
     pub(super) queries: Arc<super::QueryTaskConfig>,
     /// The package's signal, update and payload ceilings (DW_V2_LIMIT_*).
     pub(super) structural: super::StructuralLimits,
@@ -178,19 +172,10 @@ impl TimerScheduler {
         let task = tokio::spawn(async move {
             // Ended Waterline sessions (server#1691) are deleted once a minute.
             let mut last_session_sweep = std::time::Instant::now();
-            let mut next_wait = Duration::from_millis(250);
             loop {
                 tokio::select! {
-                    biased;
                     _ = stop.changed() => break,
-                    _ = async {
-                        if next_wait.is_zero() {
-                            tokio::task::yield_now().await;
-                        } else {
-                            tokio::time::sleep(next_wait).await;
-                        }
-                    } => {
-                        next_wait = Duration::from_millis(250);
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
                         if !admission.snapshot().accepts_new_work() {
                             continue;
                         }
@@ -203,11 +188,10 @@ impl TimerScheduler {
                         // repair, activity and service-call timeouts.
                         let pass = repair.load(Ordering::Relaxed)
                             .then(|| super::repair_pass::PassRequest { respect_throttle: true, ..Default::default() });
-                        let mut more_schedules = false;
                         let result: Result<()> = async { match &*storage {
-                            Storage::Sqlite(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; match store.fire_due_schedules_batch().await { Ok(more) => more_schedules = more, Err(error) => goes_on("schedules", Err(error))? } if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
-                            Storage::Postgres(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; match store.fire_due_schedules_batch().await { Ok(more) => more_schedules = more, Err(error) => goes_on("schedules", Err(error))? } if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
-                            Storage::MySql(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; match store.fire_due_schedules_batch().await { Ok(more) => more_schedules = more, Err(error) => goes_on("schedules", Err(error))? } if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::Sqlite(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::Postgres(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
+                            Storage::MySql(store) => { let store = store.for_maintenance(); goes_on("timers", store.fire_due_timers().await)?; goes_on("schedules", store.fire_due_schedules().await)?; if let Some(pass) = &pass { goes_on("repair", store.repair_pass(pass).await.map(|_| ()))?; } Ok(()) },
                         }}.await;
                         let result = match result {
                             Ok(()) if last_session_sweep.elapsed() >= Duration::from_secs(super::waterline::SESSION_SWEEP_INTERVAL_SECONDS) => {
@@ -226,9 +210,6 @@ impl TimerScheduler {
                         let success = !result.is_err_and(|error| super::storage_faults::transient_reason(&error) == Some("backend_unavailable"));
                         if healthy.swap(success,Ordering::Relaxed) && !success {
                             eprintln!("runtime_scheduler_storage_unavailable");
-                        }
-                        if more_schedules && success {
-                            next_wait = Duration::ZERO;
                         }
                         // Server #1683: run summaries that a crash or an upgrade
                         // left in the outbox, from the first tick after start
@@ -979,8 +960,6 @@ impl Runtime {
             signal_codec: Arc::new(Semaphore::new(1)),
             transition_codec: Arc::new(Semaphore::new(1)),
             external: Arc::new(external),
-            node_id: Arc::from(super::store::id()),
-            storage_markers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             queries: Arc::new(queries),
             structural,
             observability_context: false,
@@ -1034,19 +1013,6 @@ impl Runtime {
     }
 
     pub async fn close(&self) {
-        let markers: Vec<(String, std::path::PathBuf)> = self
-            .storage_markers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-            .collect();
-        if !markers.is_empty() {
-            let keys: Vec<String> = markers.iter().map(|(key, _)| key.clone()).collect();
-            let _ = self.clear_storage_volume_markers(&keys).await;
-            for (_, path) in markers {
-                let _ = tokio::fs::remove_file(path).await;
-            }
-        }
         self.scheduler.close().await;
         match &*self.storage {
             Storage::Sqlite(store) => store.close().await,
@@ -1110,8 +1076,6 @@ impl Runtime {
             signal_codec: self.signal_codec.clone(),
             transition_codec: self.transition_codec.clone(),
             external: self.external.clone(),
-            node_id: self.node_id.clone(),
-            storage_markers: self.storage_markers.clone(),
             queries: self.queries.clone(),
             structural: self.structural,
             observability_context: self.observability_context,
@@ -1242,16 +1206,6 @@ impl Runtime {
             workers: Arc<Semaphore>,
         ) -> Result<std::result::Result<(), super::external_registry::StorageStepFailure>>
     );
-    delegate!(
-        sync_storage_volume_markers(
-            namespace_hash: &str,
-            node_id: &str,
-            token: &str,
-            ttl_seconds: i64,
-        ) -> Result<Vec<super::external_registry::StorageVolumeMarker>>
-    );
-    delegate!(clear_storage_volume_markers(keys: &[String]) -> Result<()>);
-    delegate!(latest_ready_payload_for_root(root_uri_prefix: &str) -> Result<Option<crate::external_payload::Reference>>);
     delegate!(create_search_attribute(body: Value) -> Result<Value>);
     delegate!(delete_search_attribute(name: &str) -> Result<Value>);
     delegate!(set_external_policy(name: &str, body: Value) -> Result<Value>);

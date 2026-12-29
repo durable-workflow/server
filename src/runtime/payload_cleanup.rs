@@ -17,10 +17,9 @@
 //! for it.
 use super::Result;
 use super::activity_completion_uploads::Context;
-use super::external_registry::{DELETING_LEASE_SECONDS, DELETING_STATUS};
+use super::validation::{self, Rule, Rules};
 use super::operator_metrics::whole_second;
 use super::store::now;
-use super::validation::{self, Rule, Rules};
 use crate::external_payload::{REFERENCE_SCHEMA, Reference};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -179,10 +178,7 @@ store_methods! {
         Ok(())
     }
 
-    /// `cleanupReference`: claims the expired reference in a short transaction
-    /// under its object lock, deletes the backing object outside the
-    /// cluster-wide write lock, then removes or restores the row in a second
-    /// short transaction (Server #2039).
+    /// `cleanupReference`, under the reference's object lock.
     async fn cleanup_reference(&self, id: &str, cutoff: DateTime<Utc>) -> Result<Outcome> {
         let Some(first) = Self::query("SELECT storage_uri FROM runtime_external_payloads WHERE id=$1")
             .bind(id)
@@ -192,137 +188,67 @@ store_methods! {
             return Ok(Outcome::Skipped);
         };
         let uri = DB::string(&first, "storage_uri")?;
-        let (uri, reference, binding, prior_status, claimed_at) = {
-            let mut tx = self.begin().await?;
-            Self::payload_object_lock(&mut tx, &uri).await?;
-            let Some(row) = Self::query("SELECT * FROM runtime_external_payloads WHERE id=$1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?
-            else {
-                tx.commit().await?;
-                return Ok(Outcome::Skipped);
-            };
-            if DB::optional_instant(&row, "retained_at")?.is_some()
-                || DB::optional_instant(&row, "expires_at")?.is_none_or(|expires| expires > cutoff)
-            {
-                tx.commit().await?;
-                return Ok(Outcome::Skipped);
-            }
-            let uri = DB::string(&row, "storage_uri")?;
-            let owners = Self::scalar(
-                "SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2",
-            )
-            .bind(DB::string(&row, "storage_uri_sha256")?)
-            .bind(&uri)
-            .fetch_one(&mut *tx)
-            .await?;
-            if owners > 1 {
-                Self::query("DELETE FROM runtime_external_payloads WHERE id=$1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                return Ok(Outcome::DeletedShared);
-            }
-            let prior_status = DB::string(&row, "upload_status")?;
-            let claimed_at = whole_second(now());
-            if prior_status == DELETING_STATUS
-                && DB::optional_instant(&row, "updated_at")?
-                    .is_some_and(|updated| claimed_at - updated < Duration::seconds(DELETING_LEASE_SECONDS))
-            {
-                tx.commit().await?;
-                return Ok(Outcome::Skipped);
-            }
-            let reference = Reference {
-                schema: REFERENCE_SCHEMA,
-                reference_id: id.to_owned(),
-                codec: "avro",
-                size_bytes: DB::number(&row, "size_bytes")?,
-                sha256: DB::string(&row, "sha256")?,
-            };
-            let stored = DB::optional_string(&row, "storage_binding")?;
-            let binding = match Self::retained_storage_binding(
-                &mut tx,
-                self.namespace.as_ref(),
-                &reference,
-                &uri,
-                stored.as_deref(),
-            )
-            .await
-            {
-                Ok(binding) => binding,
-                Err(super::RuntimeError::Refused {
-                    reason: "external_payload_storage_binding_unavailable",
-                    ..
-                }) => {
-                    tx.commit().await?;
-                    return Ok(Outcome::Blocked);
-                }
-                Err(error) => return Err(error),
-            };
-            if Self::backup_hold_active(&mut tx).await? {
-                tx.commit().await?;
-                return Ok(Outcome::Blocked);
-            }
-            Self::query(
-                "UPDATE runtime_external_payloads SET upload_status=$1,updated_at=$2 WHERE id=$3",
-            )
-            .bind(DELETING_STATUS)
-            .bind(DB::bind_time(claimed_at))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            (uri, reference, binding, prior_status, claimed_at)
-        };
-        let deleted = match binding.storage().await {
-            Ok(local) => local.delete(&reference).await.is_ok(),
-            Err(_) => false,
-        };
         let mut tx = self.begin().await?;
         Self::payload_object_lock(&mut tx, &uri).await?;
-        let Some(row) = Self::query(
-            "SELECT upload_status,updated_at FROM runtime_external_payloads WHERE id=$1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
+        let Some(row) = Self::query("SELECT * FROM runtime_external_payloads WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
         else {
             tx.commit().await?;
             return Ok(Outcome::Skipped);
         };
-        let still_ours = DB::string(&row, "upload_status")? == DELETING_STATUS
-            && DB::optional_instant(&row, "updated_at")? == Some(claimed_at);
-        if !still_ours {
+        if DB::optional_instant(&row, "retained_at")?.is_some()
+            || DB::optional_instant(&row, "expires_at")?.is_none_or(|expires| expires > cutoff)
+        {
             tx.commit().await?;
             return Ok(Outcome::Skipped);
         }
-        if deleted {
-            let _ = Self::locked_backup_hold(&mut tx).await?;
-            Self::query("DELETE FROM runtime_external_payloads WHERE id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            Ok(Outcome::DeletedObject)
-        } else {
-            let restore = if prior_status == DELETING_STATUS {
-                "writing"
-            } else {
-                prior_status.as_str()
-            };
-            Self::query(
-                "UPDATE runtime_external_payloads SET upload_status=$1,updated_at=$2 WHERE id=$3",
-            )
-            .bind(restore)
-            .bind(DB::bind_time(whole_second(now())))
-            .bind(id)
-            .execute(&mut *tx)
+        let uri = DB::string(&row, "storage_uri")?;
+        let owners = Self::scalar("SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2")
+            .bind(DB::string(&row, "storage_uri_sha256")?)
+            .bind(&uri)
+            .fetch_one(&mut *tx)
             .await?;
+        if owners > 1 {
+            Self::query("DELETE FROM runtime_external_payloads WHERE id=$1").bind(id).execute(&mut *tx).await?;
             tx.commit().await?;
-            Ok(Outcome::StorageFailure)
+            return Ok(Outcome::DeletedShared);
         }
+        let reference = Reference {
+            schema: REFERENCE_SCHEMA,
+            reference_id: id.to_owned(),
+            codec: "avro",
+            size_bytes: DB::number(&row, "size_bytes")?,
+            sha256: DB::string(&row, "sha256")?,
+        };
+        let stored = DB::optional_string(&row, "storage_binding")?;
+        let binding = match Self::retained_storage_binding(&mut tx, self.namespace.as_ref(), &reference, &uri, stored.as_deref()).await {
+            Ok(binding) => binding,
+            Err(super::RuntimeError::Refused { reason: "external_payload_storage_binding_unavailable", .. }) => {
+                tx.commit().await?;
+                return Ok(Outcome::Blocked);
+            }
+            Err(error) => return Err(error),
+        };
+        let local = match binding.storage().await {
+            Ok(local) => local,
+            Err(_) => {
+                tx.commit().await?;
+                return Ok(Outcome::StorageFailure);
+            }
+        };
+        if Self::locked_backup_hold(&mut tx).await?.active() {
+            tx.commit().await?;
+            return Ok(Outcome::Blocked);
+        }
+        if local.delete(&reference).await.is_err() {
+            tx.commit().await?;
+            return Ok(Outcome::StorageFailure);
+        }
+        Self::query("DELETE FROM runtime_external_payloads WHERE id=$1").bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Outcome::DeletedObject)
     }
 
     /// `assertReclamationAllowed`: an owner whose hold has not expired, by

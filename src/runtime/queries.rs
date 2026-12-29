@@ -1112,21 +1112,7 @@ where
             };
             if ready {
                 match self.claim_query(body, config, reader, fence, keys).await? {
-                    QueryClaim::Task(task) => {
-                        if let (Some(query_id), Ok(worker_id), Ok(queue)) = (
-                            task["query_task_id"].as_str(),
-                            text(body, "worker_id"),
-                            text(body, "task_queue"),
-                        ) {
-                            self.cross_kind_wakes.forget_claimed(
-                                &self.namespace,
-                                worker_id,
-                                queue,
-                                &format!("query:{query_id}"),
-                            );
-                        }
-                        return Ok(poll_result(Some(task), "leased"));
-                    }
+                    QueryClaim::Task(task) => return Ok(poll_result(Some(task), "leased")),
                     QueryClaim::StaleWorker => return Ok(poll_result(None, "empty")),
                     QueryClaim::Superseded => return Ok(poll_result(None, "empty")),
                     // `performPoll`: a query held by a ready resume task ends

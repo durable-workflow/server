@@ -171,17 +171,10 @@ macro_rules! task_candidates_sql {
         concat!("SELECT t.*,r.workflow_type ", $tables, " ON r.id=t.workflow_run_id WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type=$3 AND t.status IN ('ready','leased') AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) AND (t.status='ready' OR (t.status='leased' AND t.task_type='workflow' AND t.lease_expires_at<=$4)) AND (t.available_at IS NULL OR t.available_at<=$5) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6) AND (t.task_type<>'workflow' OR NOT EXISTS (SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' AND o.id<>t.id AND o.lease_expires_at>$7)) ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit)
     };
 }
-macro_rules! activity_task_candidates_sql {
-    ($tables:literal, $limit:literal) => {
-        concat!("SELECT t.*,r.workflow_type ", $tables, " ON r.id=t.workflow_run_id WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type='activity' AND t.status='ready' AND r.status IN ('pending','running','waiting','cancelled') AND (t.available_at IS NULL OR t.available_at<=$3) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$4) ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit)
-    };
-}
 #[cfg(test)]
 pub(super) use task_candidates_sql;
 pub(super) const TASK_CANDIDATES_SQL: &str = task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "100");
 pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "10");
-pub(super) const ACTIVITY_TASK_CANDIDATES_SQL: &str = activity_task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "100");
-pub(super) const FIRST_ACTIVITY_TASK_CANDIDATES_SQL: &str = activity_task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "10");
 pub(super) const POLL_RECEIPT_CLEANUP_SQL: &str = "DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (SELECT namespace,worker_id,kind,request_id FROM (SELECT p.namespace,p.worker_id,p.kind,p.request_id FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.expires_at<=$1 AND (t.status!='leased' OR t.lease_expires_at<=$2) ORDER BY p.expires_at LIMIT $3) AS expired)";
 pub(super) const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(worker_id,namespace) DO UPDATE SET task_queue=excluded.task_queue,runtime=excluded.runtime,sdk_version=excluded.sdk_version,build_id=excluded.build_id,supported_workflow_types=excluded.supported_workflow_types,supported_activity_types=excluded.supported_activity_types,capabilities=excluded.capabilities,capability_manifest=excluded.capability_manifest,last_heartbeat_at=excluded.last_heartbeat_at,updated_at=excluded.updated_at";
 /// A registration's build id as the pollers compare it: trimmed, and none
@@ -402,7 +395,6 @@ pub(super) struct Store<DB: Backend> {
     pub(super) repair_loop_throttle_seconds: u64,
     pub(super) poll_sweep_config: super::poll_sweeps::Config,
     pub(super) poll_sweeps: Arc<super::poll_sweeps::Sweeps>,
-    pub(super) cross_kind_wakes: Arc<super::cross_kind_wakes::CrossKindWakes>,
     /// The storage pressure observation (Server #951), shared by every
     /// namespace's store, the request guard and the maintenance loop.
     pub(super) storage_admission: Arc<super::storage_admission::StorageAdmission>,
@@ -771,7 +763,6 @@ where
             repair_loop_throttle_seconds: super::repair_pass::DEFAULT_LOOP_THROTTLE_SECONDS,
             poll_sweep_config: super::poll_sweeps::Config::default(),
             poll_sweeps: Arc::default(),
-            cross_kind_wakes: Arc::default(),
             storage_admission: Arc::default(),
             poll_capacity: Arc::default(),
             probe_slots,
@@ -833,7 +824,6 @@ where
             repair_loop_throttle_seconds: self.repair_loop_throttle_seconds,
             poll_sweep_config: self.poll_sweep_config,
             poll_sweeps: self.poll_sweeps.clone(),
-            cross_kind_wakes: self.cross_kind_wakes.clone(),
             storage_admission: self.storage_admission.clone(),
             poll_capacity: self.poll_capacity.clone(),
             probe_slots: self.probe_slots.clone(),
@@ -3222,9 +3212,6 @@ where
                 other => other?,
             };
             if let Some(mut task) = claimed {
-                if let (Some(task_id), Ok(queue)) = (task["task_id"].as_str(), text(&body, "task_queue")) {
-                    self.cross_kind_wakes.forget_claimed(&self.namespace, worker_id, queue, &format!("task:{task_id}"));
-                }
                 // Compressed after the claim commits; a replayed receipt keeps
                 // the plain events and takes this request's encoding.
                 super::history_pages::compress(&mut task, encoding)?;
@@ -3388,17 +3375,6 @@ where
     pub(super) fn task_candidate_query(
         &self, queue: &str, kind: &str, build: Option<&str>, lease_at: DateTime<Utc>, ready_at: DateTime<Utc>, first: bool,
     ) -> sqlx::query::Query<'static, DB, DB::Arguments> {
-        if kind == "activity" {
-            return Self::query(if first {
-                DB::FIRST_ACTIVITY_TASK_CANDIDATES_SQL
-            } else {
-                DB::ACTIVITY_TASK_CANDIDATES_SQL
-            })
-            .bind(self.namespace.as_ref())
-            .bind(queue)
-            .bind(DB::bind_time(ready_at))
-            .bind(build);
-        }
         let mut query = Self::query(if first { DB::FIRST_TASK_CANDIDATES_SQL } else { DB::TASK_CANDIDATES_SQL });
         // MySQL's positional protocol needs the same values for both ranges.
         for _ in 0..DB::TASK_CANDIDATE_BIND_SETS {
