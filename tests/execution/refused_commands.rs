@@ -134,9 +134,24 @@ async fn finished_local_activities_before_a_refused_step_are_kept() {
             assert_eq!(attention(&app, id).await["reason"], "workflow_replay_blocked", "{id}");
             end_pauses(&database).await;
         }
-        let turn = poll(&app, "worker", "workflow").await;
+        let mut turn = poll(&app, "worker", "workflow").await;
         assert_eq!(turn["workflow_id"], id, "{turn}");
         assert_eq!(count(&turn["history_events"], "ActivityCompleted"), kept, "{id}: {}", turn["history_events"]);
+        // The code hasn't changed, so the step is refused again, now with
+        // nothing to keep. From here on the pauses grow.
+        for tries in 1..=2 {
+            let (status, body) = finish_task(&app, &turn, json!([notify("")])).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+            fails(&app, &turn, report()).await;
+            let shown = attention(&app, id).await;
+            assert_eq!(shown["reason"], "workflow_replay_blocked", "{id}: {shown}");
+            assert_eq!(shown["consecutive"], tries + i64::from(kept == 0), "{id}: {shown}");
+            assert!(shown["next_try_at"].is_string(), "{id}: {shown}");
+            assert_eq!(poll(&app, "worker", "workflow").await, Value::Null, "{id}: the next try waits");
+            end_pauses(&database).await;
+            turn = poll(&app, "worker", "workflow").await;
+            assert_eq!(turn["workflow_id"], id, "{turn}");
+        }
         let (status, body) = finish_task(&app, &turn, done()).await;
         assert_eq!(status, StatusCode::OK, "{id}: {body}");
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;

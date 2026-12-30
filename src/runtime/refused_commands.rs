@@ -123,10 +123,13 @@ pub(super) fn permanent(error: &RuntimeError) -> Option<Refusal> {
 /// ends: it may have them already.
 pub(super) const OTHER_START: &str = "local_activity_checkpoint_sequence_mismatch";
 
+/// The refusals that say that the claim or the run is over.
+const OVER: &[&str] = &["task_not_leased", "lease_expired", "lease_owner_mismatch", "workflow_task_attempt_mismatch", "stale_worker_registration",
+    "workflow_claim_mismatch", "workflow_claim_expired", "run_closed", "run_deadline_expired", "cancellation_deadline_expired"];
+
 /// The reason for which the finished local activities of a refused completion
-/// or checkpoint are recorded, or `None`. A lost claim or a closed run is
-/// refused again when they are. A fault of the storage isn't a refusal: the
-/// worker sends the same request again.
+/// or checkpoint are recorded, or `None`. A fault of the storage isn't a
+/// refusal: the worker sends the same request again.
 pub(super) fn answered(error: &RuntimeError) -> Option<&str> {
     let (status, reason) = match error {
         RuntimeError::Refused { status, reason } => (*status, *reason),
@@ -134,7 +137,7 @@ pub(super) fn answered(error: &RuntimeError) -> Option<&str> {
         _ => return None,
     };
     (matches!(status, StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY)
-        && !reason.ends_with("_checkpoint_sequence_mismatch") && !reason.ends_with("_checkpoint_mismatch")).then_some(reason)
+        && !OVER.contains(&reason) && !reason.ends_with("_checkpoint_sequence_mismatch") && !reason.ends_with("_checkpoint_mismatch")).then_some(reason)
 }
 
 /// What a refusal needs of its completion or checkpoint: the claim, and the
