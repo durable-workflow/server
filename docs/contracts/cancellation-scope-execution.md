@@ -92,6 +92,9 @@ needs worker protocol 1.20 and a claim from a worker that registered
   `request_scope_cancellation` asks for comes when this task ends, with a
   completion or while it waits for history. If the worker has gone on already,
   that task brings nothing new.
+- A checkpoint's `next_sequence` is the sequence of the workflow's next step.
+  `complete_update`, `fail_update`, `resolve_condition_wait` and
+  `cancel_selection_operation` take no sequence. Every other command takes one.
 - `schedule_activity`, `start_timer`, `start_child_workflow`,
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the

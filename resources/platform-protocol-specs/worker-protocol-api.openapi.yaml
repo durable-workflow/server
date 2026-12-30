@@ -3941,11 +3941,11 @@ components:
           required: [checkpoint_id, start_sequence, commands]
           properties:
             checkpoint_id: { type: string, minLength: 1, maxLength: 255 }
-            start_sequence: { type: integer, minimum: 1 }
+            start_sequence: { type: integer, minimum: 1, description: "The sequence of the run's next step, also if no command here takes one." }
             commands:
               type: array
               maxItems: 100
-              description: Nonterminal prefix commands. Turn-closing waits, local outcome reports and selection cancellation are excluded. Nonempty completion-only message cursor, wait and sticky cache metadata are rejected.
+              description: Every command that does not close the run. Only the scope checkpoint takes record_local_activity. Nonempty completion-only message cursor, wait and sticky cache metadata are rejected.
               items: { $ref: "#/components/schemas/WorkflowCommand" }
     PreparedLocalGroupCheckpointRequest:
       allOf:
@@ -4093,7 +4093,7 @@ components:
         workflow_run_id: { type: string, minLength: 1 }
         workflow_task_attempt: { type: integer, minimum: 1 }
         start_sequence: { type: integer, minimum: 1 }
-        next_sequence: { type: integer, minimum: 1 }
+        next_sequence: { type: integer, minimum: 1, description: "The sequence of the workflow's next step. complete_update, fail_update, resolve_condition_wait and cancel_selection_operation take no sequence; every other command takes one." }
         fingerprint: { type: string, pattern: "^[0-9a-f]{64}$" }
         created_task_ids: { type: array, items: { type: string } }
         recorded_at: { type: string, format: date-time }
