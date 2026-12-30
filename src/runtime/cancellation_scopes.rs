@@ -2038,6 +2038,18 @@ store_methods! {
         Self::query(SCOPE_MARKERS_SQL).bind(run_id).fetch_all(&mut **tx).await?.iter().map(Self::scope_event).collect()
     }
 
+    /// Whether a scope's cancellation is prepared and not delivered yet.
+    pub(super) async fn scope_delivery_open(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<bool> {
+        let events = Self::scope_markers(tx, run_id).await?;
+        let scopes = scopes(&events, run_id)?;
+        for preparation in events.iter().filter(|event| event.kind == "CancellationScopeDeliveryPrepared") {
+            if recorded(&events, &scopes, preparation.payload["scope_id"].as_str().unwrap_or_default())?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `membership_refusal` for a batch that starts at `start`. A recorded
     /// operation can only lift a refusal, for a command that repeats it. So the
     /// markers admit a batch, and only a refusal is checked against the history.

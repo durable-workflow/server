@@ -4768,6 +4768,21 @@ where
         Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response })
     }
 
+    /// A task answers every update that it has applied. Without that, a caller
+    /// would wait for an answer that nobody gives. While a scope's prepared
+    /// cancellation isn't delivered, a task that does nothing else may leave
+    /// one open: an answer that cancels another scope can't be recorded before
+    /// the delivery, and the task that delivers finds the update again
+    /// (Server #2306).
+    async fn every_update_answered(tx: &mut Transaction<'_, DB>, run_id: &str, commands: &[Value]) -> Result<()> {
+        if Self::leaves_an_update_open(tx, run_id, commands).await?
+            && !(commands.iter().all(super::updates::answers_update) && Self::scope_delivery_open(tx, run_id).await?)
+        {
+            return Err(refuse(StatusCode::CONFLICT, "update_not_answered"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn fail_workflow_task(
         &self,
         task_id: &str,

@@ -108,14 +108,15 @@ store_methods! {
         Ok(Takes { waits: Self::waits(tx, run_id).await?, declared })
     }
 
-    /// The first message that the run's next task applies or answers.
+    /// The first message that needs a task. An applied update has one already,
+    /// or it waits for a scope's delivery, which wakes the run (Server #2306).
     async fn next_message(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<Message>> {
         let messages = Self::waiting_messages(tx, run_id).await?;
         let (mut takes, mut held) = (None, None);
         for message in messages {
             let due = match &message.kind {
-                Kind::Update { applied: true, .. } => true,
-                Kind::Update { .. } => {
+                Kind::Update { applied: true } => false,
+                Kind::Update { applied: false } => {
                     if held.is_none() {
                         held = Some(Self::updates_held(tx, run_id).await?);
                     }
@@ -331,8 +332,9 @@ store_methods! {
     }
 
     /// Closes the ready tasks that were made for a message which another task
-    /// of the run applied and answered, and returns how many. Nothing is left
-    /// for them to do.
+    /// of the run applied, and returns how many. Nothing is left for them to
+    /// do: the update that one was made for is answered, or it waits for a
+    /// scope's delivery.
     async fn close_message_tasks(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<i64> {
         let messages = Self::waiting_messages(tx, run_id).await?;
         let mut closed = 0;
@@ -341,7 +343,7 @@ store_methods! {
         {
             let payload = DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null);
             let made_for = payload["workflow_signal_id"].as_str().or_else(|| payload["workflow_update_id"].as_str());
-            if made_for.is_some_and(|id| messages.iter().all(|message| message.id != id)) {
+            if made_for.is_some_and(|id| messages.iter().all(|message| message.id != id || matches!(message.kind, Kind::Update { applied: true }))) {
                 Self::query("UPDATE workflow_tasks SET status='cancelled',updated_at=$1 WHERE id=$2")
                     .bind(DB::bind_time(now())).bind(DB::string(&row, "id")?).execute(&mut **tx).await?;
                 closed += 1;
