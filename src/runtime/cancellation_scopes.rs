@@ -628,6 +628,14 @@ fn membership(event: &Event) -> Option<String> {
     Some(address)
 }
 
+/// The proof that a scheduled local activity is a scope's cleanup. One on its
+/// own has it with its preparation, a group's member with the group's admission.
+fn scoped_cleanup_proof(scheduled: &Value) -> Option<&Value> {
+    ["local_preparation", "local_group_admission"].into_iter()
+        .map(|admitted| &scheduled[admitted]["cancellation_cleanup"])
+        .find(|proof| proof.get("scope_id").is_some())
+}
+
 /// `CancellationScopeDelivery::activityMembers`: each scheduled activity of
 /// the scope itself, with its cancellation descriptor hash.
 fn activity_members(events: &[Event], scope_id: &str) -> Result<Vec<Value>> {
@@ -653,8 +661,7 @@ fn activity_members(events: &[Event], scope_id: &str) -> Result<Vec<Value>> {
         }
         // `PortableLocalActivityCleanup::isScopedScheduled`: cleanup run
         // inside a delivered scope is not one of its members.
-        let stored = &payload["local_preparation"]["cancellation_cleanup"];
-        if stored.get("scope_id").is_some() {
+        if let Some(stored) = scoped_cleanup_proof(payload) {
             let delivered = events.iter().find(|delivery| delivery.kind == "CancellationScopeDelivered"
                 && stored["delivery_history_event_id"] == delivery.id.as_str());
             if payload["local_activity"] != true || delivered.is_none_or(|delivery| delivery.sequence >= event.sequence) {
@@ -4090,6 +4097,39 @@ mod group_tests {
 
     fn event(sequence: i64, kind: &str, payload: Value) -> Event {
         Event { id: sequence.to_string(), sequence, kind: kind.into(), payload: Arc::new(payload), command_id: None, recorded_at: None }
+    }
+
+    /// A cleanup's activity isn't a member of its scope, whether it started
+    /// alone or in a group. Both need a delivery of the scope before them.
+    #[test]
+    fn a_cleanup_activity_needs_an_earlier_delivery() {
+        let scheduled = |sequence: i64, admitted: &str, delivery: &str, local: bool| {
+            let id = format!("activity-{sequence}");
+            let mut payload = json!({"sequence": sequence, "activity_execution_id": id, "cancellation_scope_id": "a", "local_activity": local,
+                "activity": {"id": id, "cancellation_scope_id": "a"}});
+            payload[admitted] = json!({"version": 1, "cancellation_cleanup": {"scope_id": "a", "delivery_history_event_id": delivery}});
+            event(sequence, "ActivityScheduled", payload)
+        };
+        let delivered = || event(5, "CancellationScopeDelivered", json!({"scope_id": "a"}));
+        for admitted in ["local_preparation", "local_group_admission"] {
+            assert_eq!(activity_members(&[delivered(), scheduled(6, admitted, "5", true)], "a").unwrap(), Vec::<Value>::new(), "{admitted}");
+            for (events, why) in [
+                (vec![delivered(), scheduled(6, admitted, "4", true)], "no such delivery"),
+                (vec![scheduled(4, admitted, "5", true), delivered()], "a later delivery"),
+                (vec![delivered(), scheduled(6, admitted, "5", false)], "not a local activity"),
+            ] {
+                assert!(matches!(activity_members(&events, "a"), Err(RuntimeError::Refused { reason: "cancellation_scope_cleanup_history_invalid", .. })),
+                    "{admitted}, {why}");
+            }
+        }
+        // Without a proof it's a member, in a group too.
+        let mut member = scheduled(6, "local_group_admission", "5", true);
+        member.payload = Arc::new({
+            let mut payload = (*member.payload).clone();
+            payload["local_group_admission"] = json!({"version": 1});
+            payload
+        });
+        assert_eq!(activity_members(&[delivered(), member], "a").unwrap().len(), 1);
     }
 
     fn frame(base: i64, size: i64, index: i64, how: &str) -> Value {

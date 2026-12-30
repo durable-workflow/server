@@ -106,12 +106,12 @@ async fn the_meter_counts_a_local_activity_s_rows() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["reason"], "completion_budget_exceeded", "{body}");
 
-    let roomy = budgeted(&database, StructuralLimits { history_rows: Some(10), ..StructuralLimits::default() }).await;
-    // The meter charges the same ten rows the early check counted.
-    let (status, body) = complete(&roomy, &task, json!([local(0), wait()])).await;
+    // The local activity alone fits, so the next claim begins behind it.
+    let task = poll(&app, "local", "workflow").await;
+    let (status, body) = complete(&app, &task, json!([wait()])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM activity_attempts").await, 1);
-    let events = run_history(&roomy, &run["workflow_id"], &run["run_id"]).await;
+    let events = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     assert!(events.as_array().unwrap().iter().any(|event| event["event_type"] == "SignalWaitOpened"), "{events}");
 }
 
@@ -182,7 +182,8 @@ fn charged_bytes(events: &[(String, String)]) -> usize {
 }
 
 /// The exact limit admits `commands`; one less refuses them with `reason`
-/// before anything is written, and the same lease then completes a wait.
+/// before it is written. Its finished local activity is kept, and the next
+/// claim begins behind it.
 async fn admits_exactly(database: &TestDatabase, tag: &str, exact: StructuralLimits, short: StructuralLimits,
     commands: Value, reason: &str) {
     let app = budgeted(database, exact).await;
@@ -195,13 +196,18 @@ async fn admits_exactly(database: &TestDatabase, tag: &str, exact: StructuralLim
     let app = budgeted(database, short).await;
     start(&app, &format!("{tag}-short")).await;
     let task = poll(&app, "local", "workflow").await;
-    let before = durable_state(database).await;
-    let (status, body) = complete(&app, &task, commands).await;
+    let (status, body) = complete(&app, &task, commands.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{tag} one over: {body}");
     assert_eq!(body["reason"], reason, "{tag}: {body}");
-    assert_eq!(durable_state(database).await, before, "{tag}: a refusal changed durable state");
+    let before = durable_state(database).await;
+    let (status, body) = complete(&app, &task, commands).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("task_not_leased")), "{tag}, once more: {body}");
+    assert_eq!(durable_state(database).await, before, "{tag}: the same completion again changed durable state");
+    let task = poll(&app, "local", "workflow").await;
+    let kept = task["history_events"].as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityCompleted").count();
+    assert_eq!(kept, 1, "{tag}: {}", task["history_events"]);
     let (status, body) = complete(&app, &task, json!([wait()])).await;
-    assert_eq!(status, StatusCode::OK, "{tag}: the lease after a refusal: {body}");
+    assert_eq!(status, StatusCode::OK, "{tag}: the claim after a refusal: {body}");
 }
 
 fn only(events: Option<usize>, bytes: Option<usize>, rows: Option<usize>) -> StructuralLimits {

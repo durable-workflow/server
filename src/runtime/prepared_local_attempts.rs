@@ -791,13 +791,20 @@ store_methods! {
         if !Self::scope_recorded_before(tx, &run_id, scope, at).await? {
             return Ok(Err("local_activity_scope_not_recorded"));
         }
-        let cleanup = match &Self::cleanup_proof(tx, run, &descriptor, at).await? {
+        let proof = Self::cleanup_proof(tx, run, &descriptor, at).await?;
+        let cleanup = match &proof {
             None => None,
             Some(proof) => match Self::member_cleanup(tx, run, proof, at, scope).await? {
                 Some(snapshot) => Some(snapshot),
                 None => return Ok(Err("local_activity_cleanup_authority_mismatch")),
             },
         };
+        // Its prepare would be refused, and the recorded member never start.
+        if scope != super::cancellation_scopes::ROOT
+            && let Some(refusal) = Self::operation_admission_refusal(tx, &run_id, scope, at, proof.as_ref()).await?
+        {
+            return Ok(Err(refusal));
+        }
         let mut admission = json!({
             "version": 1,
             "descriptor_fingerprint": descriptor.fingerprint,
@@ -2455,8 +2462,8 @@ store_methods! {
         })))
     }
 
-    /// `PortableLocalActivityCleanup::belongsToRunRequest`: a validated
-    /// snapshot continues under the run request it inherited from.
+    /// Whether a validated cleanup snapshot still counts under the run's
+    /// request: the run's own cleanup, or that of a cancelled scope.
     async fn cleanup_belongs(tx: &mut Transaction<'_, DB>, run: &DB::Row, snapshot: &Value) -> Result<bool> {
         let Some(request_id) = DB::optional_string(run, "cancellation_request_command_id")? else {
             return Ok(false);
@@ -2470,12 +2477,10 @@ store_methods! {
         if context["request_id"] != json!(request_id) || deadline.is_none() || deadline != DB::optional_instant(run, "cancellation_deadline_at")? {
             return Ok(false);
         }
-        // Scoped cleanup belongs when its scope's root is the run request's.
-        Ok(if snapshot.get("scope_id").is_some() {
-            snapshot["root_request_id"] == context["root_request_id"]
-        } else {
-            snapshot["request_id"] == context["request_id"] && snapshot["root_request_id"] == context["root_request_id"]
-        })
+        // A scope's cleanup belongs to its scope, whoever cancels the run
+        // meanwhile. The snapshot stands for the scope's recorded delivery.
+        Ok(snapshot.get("scope_id").is_some()
+            || snapshot["request_id"] == context["request_id"] && snapshot["root_request_id"] == context["root_request_id"])
     }
 
     /// The cleanup deadline of a cancelled run for a local activity that a
