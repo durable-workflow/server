@@ -241,7 +241,7 @@ pub(super) struct HeldTurn {
 }
 
 impl HeldTurn {
-    const LONG: Duration = Duration::from_secs(1);
+    const LONG: Duration = Duration::from_millis(50);
 
     fn new(at: &'static std::panic::Location<'static>) -> Self {
         Self { since: std::time::Instant::now(), at, begin: None, commit: None }
