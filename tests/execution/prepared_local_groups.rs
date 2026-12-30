@@ -500,36 +500,43 @@ async fn a_shield_runs_its_local_activities_in_a_cancelled_run() {
     }
 }
 
-/// How the members of a cleanup's group end before the scope around it is
-/// cancelled.
+/// When a client cancels the run whose inner scope the workflow has cancelled.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum GroupEnds {
-    Completed,
-    /// The second member fails.
-    Failed,
-    /// The second member still runs when the cancellation comes.
-    Halfway,
+enum RunCancelled {
+    /// Never: the workflow cancels the outer scope too.
+    Never,
+    /// Before the cleanup starts its activities.
+    Before,
+    /// The first activity is done, the second one starts after it.
+    Between,
+    /// While the second one runs.
+    During,
     /// The same, and its worker is lost, so another one takes the run over.
     Lost,
+    /// After the cleanup.
+    After,
 }
 
 /// The cleanup of a cancelled scope starts local activities, and then the
-/// scope around it is cancelled. The activities aren't members of their scope,
-/// so its delivery stays as it was, whether each one started alone or all of
-/// them as a group. Before, a group let the run stand still at the outer
-/// scope's delivery.
+/// scope around it or the run is cancelled. The cleanup belongs to its own
+/// scope, so it runs to its end. Its activities aren't members of the scope
+/// either, whether each one started alone or all of them as a group.
 #[tokio::test]
-async fn the_scope_around_a_cleanup_with_a_group_can_be_cancelled() {
-    use GroupEnds::*;
+async fn the_cleanup_of_a_scope_outlives_a_later_cancellation_around_it() {
+    use RunCancelled::*;
     use steps_before_cancellation::{call, cancel, closes_cancelled, completes, opens, payloads};
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     for worker in ["lost-worker", "next-worker"] {
-        register(&app, worker, json!(["cooperative_cancellation", "cancellation_scopes", PREPARED, GROUPS])).await;
+        let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":worker,"task_queue":"test","runtime":"php",
+            "build_id":"build-1","supported_workflow_types":["echo"],"supported_activity_types":[],
+            "capabilities":["cooperative_cancellation", "cancellation_scopes", "sticky_execution", PREPARED, GROUPS]}), "1.20").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
     }
-    for (by_client, ends) in [(false, Completed), (false, Failed), (true, Completed), (true, Failed), (true, Halfway), (true, Lost)] {
-        for (depth, grouped) in [(2, true), (3, true), (2, false)] {
-            let workflow = format!("around-{by_client}-{ends:?}-{depth}-{grouped}").to_lowercase();
+    for (when, fails) in [(Never, false), (Never, true), (Before, false), (Between, false), (Between, true), (During, false), (Lost, false), (After, false)] {
+        let by_client = when != Never;
+        for (depth, grouped, cached) in [(2, true, false), (2, true, true), (3, true, true), (2, false, false)] {
+            let workflow = format!("around-{when:?}-{fails}-{depth}-{grouped}-{cached}").to_lowercase();
             let run = start(&app, &workflow).await["run_id"].clone();
             let mut task = claim(&app, "lost-worker").await;
             let mut scopes = vec!["root".to_owned()];
@@ -546,8 +553,14 @@ async fn the_scope_around_a_cleanup_with_a_group_can_be_cancelled() {
                 let timer = scoped(json!({"type":"start_timer","delay_seconds":3600}), Some(&scope));
                 let request = json!({"type":"request_scope_cancellation","scope_id":scope});
                 if !(outermost && by_client) {
-                    completes(&app, &task, json!([timer, request])).await;
+                    let mut turn = json!({"commands":[timer, request]});
+                    if cached {
+                        turn["sticky_cache"] = json!({"worker_id":"lost-worker","workflow_id":workflow,"run_id":run,"build_id":"build-1","ttl_seconds":300});
+                    }
+                    let (status, body) = call(&app, &task, "complete", turn).await;
+                    assert_eq!(status, StatusCode::OK, "{workflow}, level {level}: {body}");
                     task = claim(&app, "lost-worker").await;
+                    assert_eq!(task["sticky_replay_mode"], if cached { "sticky_hit_expected" } else { "cold_replay" }, "{workflow}: {task}");
                 }
                 let at = next;
                 next += if outermost && by_client { 1 } else { 2 };
@@ -571,18 +584,26 @@ async fn the_scope_around_a_cleanup_with_a_group_can_be_cancelled() {
                     command["retry_policy"] = json!({"max_attempts":3,"backoff_seconds":[0]});
                     command
                 };
+                if when == Before && level == 2 {
+                    cancel(&app, &database, &workflow).await;
+                }
                 if grouped {
                     let (status, receipt) = checkpoint_group(&app, &task, &format!("group-{level}"), first,
                         json!([local("prepare_local_activity", 0), local("prepare_local_activity", 1)])).await;
                     assert_eq!(status, StatusCode::OK, "{workflow}, level {level}: {receipt}");
                 }
                 for index in 0..2 {
+                    if when == Between && level == 2 && index == 1 {
+                        cancel(&app, &database, &workflow).await;
+                    }
                     let (status, mut prepared) = prepare(&app, &task, first + index, &format!("first-{level}-{index}"), local("record_local_activity", index)).await;
                     assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{workflow}, level {level}, {index}: {prepared}");
-                    // The run is cancelled just before the outermost scope would be.
-                    if by_client && level == 2 && index == 1 && matches!(ends, Halfway | Lost) {
+                    if matches!(when, During | Lost) && level == 2 && index == 1 {
                         cancel(&app, &database, &workflow).await;
-                        if ends == Lost {
+                        let (_, control) = call(&app, &task, &format!("local-activities/{}/control", prepared["activity_attempt_id"].as_str().unwrap()),
+                            json!({"renew_lease":true})).await;
+                        assert_eq!(control["active"], true, "{workflow}: {control}");
+                        if when == Lost {
                             for (table, id) in [("workflow_tasks", &task["task_id"]), ("activity_attempts", &prepared["activity_attempt_id"])] {
                                 database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
                                     id.as_str().unwrap()))).await;
@@ -595,17 +616,17 @@ async fn the_scope_around_a_cleanup_with_a_group_can_be_cancelled() {
                             assert_eq!(prepared["attempt_number"], 2, "{workflow}: {prepared}");
                         }
                     }
-                    let recorded = if ends == Failed && index == 1 {
+                    let recorded = if fails && index == 1 {
                         call(&app, &task, &format!("local-activities/{}/outcome", prepared["activity_attempt_id"].as_str().unwrap()),
                             json!({"report":{"outcome":"failed","message":"no","non_retryable":true}})).await
                     } else {
                         outcome(&app, &task, &prepared["activity_attempt_id"], index).await
                     };
-                    let expected = if ends == Failed && index == 1 { "ActivityFailed" } else { "ActivityCompleted" };
+                    let expected = if fails && index == 1 { "ActivityFailed" } else { "ActivityCompleted" };
                     assert_eq!((recorded.0, &recorded.1["event_type"]), (StatusCode::OK, &json!(expected)), "{workflow}, level {level}, {index}: {}", recorded.1);
                 }
                 next += 2;
-                if by_client && level == 2 && matches!(ends, Completed | Failed) {
+                if when == After && level == 2 {
                     cancel(&app, &database, &workflow).await;
                 }
             }
@@ -620,11 +641,70 @@ async fn the_scope_around_a_cleanup_with_a_group_can_be_cancelled() {
             assert!(events(&history, "ActivityCancelled").is_empty(), "{workflow}: {history}");
             let ended = events(&history, "ActivityCompleted").len() + events(&history, "ActivityFailed").len();
             assert_eq!((events(&history, "ActivityScheduled").len(), ended), (2 * depth as usize, 2 * depth as usize), "{workflow}: {history}");
-            for kind in ["CancellationScopeDeliveryPrepared", "CancellationScopeDelivered"] {
-                for payload in payloads(&history, kind) {
-                    assert_eq!(payload["activity_members"], json!([]), "{workflow}, {kind}: {payload}");
-                }
+            for prepared in payloads(&history, "CancellationScopeDeliveryPrepared") {
+                assert_eq!(prepared["activity_members"], json!([]), "{workflow}: {prepared}");
             }
         }
     }
+}
+
+/// The same for the other steps that such a cleanup takes: an activity that
+/// runs, one that waits for its worker, a child and a timer. The run's
+/// cancellation stops none of them, and reaches the workflow after them.
+#[tokio::test]
+async fn the_ordinary_steps_of_a_scopes_cleanup_outlive_the_runs_cancellation() {
+    use steps_before_cancellation::{call, cancel, clean, closes_cancelled, completes, delivers, opens, payloads};
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    steps_before_cancellation::worker(&app).await;
+    let run = start(&app, "ordinary-cleanup").await["run_id"].clone();
+    let task = steps_before_cancellation::claim(&app, &run).await;
+    let scope = opens(&app, &task, 1, "root", false).await;
+    completes(&app, &task, json!([scoped(json!({"type":"start_timer","delay_seconds":3600}), Some(&scope)),
+        {"type":"request_scope_cancellation","scope_id":scope}])).await;
+    let task = steps_before_cancellation::claim(&app, &run).await;
+    let history = run_history(&app, &json!("ordinary-cleanup"), &run).await;
+    let request = payloads(&history, "CancellationScopeRequested")[0]["request_id"].clone();
+    let mut delivered = Value::Null;
+    for route in ["prepare", "deliver"] {
+        let (status, body) = call(&app, &task, &format!("cancellation-scopes/{route}"),
+            json!({"scope_id":scope,"request_id":request,"sequence":2,"call_kind":"timer"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        delivered = body;
+    }
+    let mut timer = scoped(json!({"type":"start_timer","delay_seconds":1}), Some(&scope));
+    timer["cancellation_cleanup"] = json!({"scope_id":scope,"request_id":request,"delivery_history_event_id":delivered["history_event_id"]});
+    completes(&app, &task, json!([clean(), clean(), {"type":"start_child_workflow","workflow_type":"echo","arguments":envelope(Payload::Array(vec![]))}, timer])).await;
+    let running = cooperative_poll(&app, "activity").await;
+    let child = cooperative_poll(&app, "workflow").await;
+    assert_ne!(child["run_id"], run, "{child}");
+    let cancelled = cancel(&app, &database, "ordinary-cleanup").await;
+    redrive::complete_activity(&app, &running).await;
+    completes(&app, &child, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+    // Until every step has ended, the workflow is in its cleanup and takes no
+    // cancellation yet.
+    let mut ended = Value::Null;
+    for _ in 0..100 {
+        let activity = cooperative_poll(&app, "activity").await;
+        if activity.is_object() {
+            redrive::complete_activity(&app, &activity).await;
+        }
+        let task = cooperative_poll(&app, "workflow").await;
+        if task.is_null() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+        ended = run_history(&app, &json!("ordinary-cleanup"), &run).await;
+        if [("ActivityCompleted", 2), ("ChildRunCompleted", 1), ("TimerFired", 1)].iter().all(|(kind, times)| events(&ended, kind).len() == *times) {
+            delivers(&app, &task, &cancelled, 8).await;
+            closes_cancelled(&app, &task).await;
+            break;
+        }
+        still_waiting(&app, &task).await;
+    }
+    for kind in ["ActivityCancelled", "ChildRunCancelled"] {
+        assert!(events(&ended, kind).is_empty(), "{kind}: {ended}");
+    }
+    let closed = run_history(&app, &json!("ordinary-cleanup"), &run).await;
+    assert_eq!(events(&closed, "WorkflowCancelled").len(), 1, "{closed}");
 }

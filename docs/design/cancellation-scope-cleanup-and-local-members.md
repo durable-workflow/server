@@ -54,9 +54,9 @@ it ships in version 1.
   `local_preparation.cancellation_cleanup`. Its deadlines are bounded by the
   earlier of `cleanup_deadline_at` and `authority_deadline_at`, and by the
   operation scope's current authority (`currentDeadline`). A pending run
-  cancellation admits a scoped cleanup only when the preparation's root
-  context and lineage prefix match the run request
-  (`belongsToRunRequest`). The refusals are
+  cancellation admits a scoped cleanup whoever cancelled its scope: the
+  cleanup belongs to the scope and ends with the run's cleanup time at the
+  latest. The refusals are
   `local_activity_cleanup_deadline_expired` and
   `local_activity_cleanup_authority_expired`.
 
