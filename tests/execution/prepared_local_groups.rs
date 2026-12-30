@@ -499,3 +499,132 @@ async fn a_shield_runs_its_local_activities_in_a_cancelled_run() {
         assert!(events(&history, "ActivityCancelled").is_empty(), "{workflow}: {history}");
     }
 }
+
+/// How the members of a cleanup's group end before the scope around it is
+/// cancelled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GroupEnds {
+    Completed,
+    /// The second member fails.
+    Failed,
+    /// The second member still runs when the cancellation comes.
+    Halfway,
+    /// The same, and its worker is lost, so another one takes the run over.
+    Lost,
+}
+
+/// The cleanup of a cancelled scope starts local activities, and then the
+/// scope around it is cancelled. The activities aren't members of their scope,
+/// so its delivery stays as it was, whether each one started alone or all of
+/// them as a group. Before, a group let the run stand still at the outer
+/// scope's delivery.
+#[tokio::test]
+async fn the_scope_around_a_cleanup_with_a_group_can_be_cancelled() {
+    use GroupEnds::*;
+    use steps_before_cancellation::{call, cancel, closes_cancelled, completes, opens, payloads};
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for worker in ["lost-worker", "next-worker"] {
+        register(&app, worker, json!(["cooperative_cancellation", "cancellation_scopes", PREPARED, GROUPS])).await;
+    }
+    for (by_client, ends) in [(false, Completed), (false, Failed), (true, Completed), (true, Failed), (true, Halfway), (true, Lost)] {
+        for (depth, grouped) in [(2, true), (3, true), (2, false)] {
+            let workflow = format!("around-{by_client}-{ends:?}-{depth}-{grouped}").to_lowercase();
+            let run = start(&app, &workflow).await["run_id"].clone();
+            let mut task = claim(&app, "lost-worker").await;
+            let mut scopes = vec!["root".to_owned()];
+            for sequence in 1..=depth {
+                let scope = opens(&app, &task, sequence, scopes.last().unwrap(), false).await;
+                scopes.push(scope);
+            }
+            let mut next = depth + 1;
+            // From the inside out, each scope is cancelled while it waits, and
+            // its cleanup runs the local activities.
+            for level in (1..=depth).rev() {
+                let scope = scopes[level as usize].clone();
+                let outermost = level == 1;
+                let timer = scoped(json!({"type":"start_timer","delay_seconds":3600}), Some(&scope));
+                let request = json!({"type":"request_scope_cancellation","scope_id":scope});
+                if !(outermost && by_client) {
+                    completes(&app, &task, json!([timer, request])).await;
+                    task = claim(&app, "lost-worker").await;
+                }
+                let at = next;
+                next += if outermost && by_client { 1 } else { 2 };
+                let history = run_history(&app, &json!(workflow), &run).await;
+                let requested = payloads(&history, "CancellationScopeRequested").into_iter()
+                    .find(|payload| payload["scope_id"] == json!(scope)).unwrap_or_else(|| panic!("{workflow}: {history}"));
+                let mut delivered = Value::Null;
+                for route in ["prepare", "deliver"] {
+                    let (status, body) = call(&app, &task, &format!("cancellation-scopes/{route}"),
+                        json!({"scope_id":scope,"request_id":requested["request_id"],"sequence":at,"call_kind":"timer"})).await;
+                    assert_eq!(status, StatusCode::OK, "{workflow}, {route} at level {level}: {body}");
+                    delivered = body;
+                }
+                assert_eq!(delivered["delivered"], true, "{workflow}, level {level}: {delivered}");
+
+                let proof = json!({"scope_id":scope,"request_id":requested["request_id"],"delivery_history_event_id":delivered["history_event_id"]});
+                let first = next;
+                let local = |kind: &str, index: i64| {
+                    let mut command = scoped(if grouped { member(kind, first, 2, index) } else { plain(kind, None) }, Some(&scope));
+                    command["cancellation_cleanup"] = proof.clone();
+                    command["retry_policy"] = json!({"max_attempts":3,"backoff_seconds":[0]});
+                    command
+                };
+                if grouped {
+                    let (status, receipt) = checkpoint_group(&app, &task, &format!("group-{level}"), first,
+                        json!([local("prepare_local_activity", 0), local("prepare_local_activity", 1)])).await;
+                    assert_eq!(status, StatusCode::OK, "{workflow}, level {level}: {receipt}");
+                }
+                for index in 0..2 {
+                    let (status, mut prepared) = prepare(&app, &task, first + index, &format!("first-{level}-{index}"), local("record_local_activity", index)).await;
+                    assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{workflow}, level {level}, {index}: {prepared}");
+                    // The run is cancelled just before the outermost scope would be.
+                    if by_client && level == 2 && index == 1 && matches!(ends, Halfway | Lost) {
+                        cancel(&app, &database, &workflow).await;
+                        if ends == Lost {
+                            for (table, id) in [("workflow_tasks", &task["task_id"]), ("activity_attempts", &prepared["activity_attempt_id"])] {
+                                database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+                                    id.as_str().unwrap()))).await;
+                            }
+                            let taken = claim(&app, "next-worker").await;
+                            let (status, recovered) = recover(&app, &taken, first + index, local("record_local_activity", index)).await;
+                            assert_eq!((status, &recovered["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{workflow}: {recovered}");
+                            task = claim(&app, "next-worker").await;
+                            (_, prepared) = prepare(&app, &task, first + index, "second", local("record_local_activity", index)).await;
+                            assert_eq!(prepared["attempt_number"], 2, "{workflow}: {prepared}");
+                        }
+                    }
+                    let recorded = if ends == Failed && index == 1 {
+                        call(&app, &task, &format!("local-activities/{}/outcome", prepared["activity_attempt_id"].as_str().unwrap()),
+                            json!({"report":{"outcome":"failed","message":"no","non_retryable":true}})).await
+                    } else {
+                        outcome(&app, &task, &prepared["activity_attempt_id"], index).await
+                    };
+                    let expected = if ends == Failed && index == 1 { "ActivityFailed" } else { "ActivityCompleted" };
+                    assert_eq!((recorded.0, &recorded.1["event_type"]), (StatusCode::OK, &json!(expected)), "{workflow}, level {level}, {index}: {}", recorded.1);
+                }
+                next += 2;
+                if by_client && level == 2 && matches!(ends, Completed | Failed) {
+                    cancel(&app, &database, &workflow).await;
+                }
+            }
+            if by_client {
+                closes_cancelled(&app, &task).await;
+            } else {
+                let ended = completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+                assert_eq!(ended["run_status"], "completed", "{workflow}: {ended}");
+            }
+            // Every step ran to its end once, and none was taken for a member.
+            let history = run_history(&app, &json!(workflow), &run).await;
+            assert!(events(&history, "ActivityCancelled").is_empty(), "{workflow}: {history}");
+            let ended = events(&history, "ActivityCompleted").len() + events(&history, "ActivityFailed").len();
+            assert_eq!((events(&history, "ActivityScheduled").len(), ended), (2 * depth as usize, 2 * depth as usize), "{workflow}: {history}");
+            for kind in ["CancellationScopeDeliveryPrepared", "CancellationScopeDelivered"] {
+                for payload in payloads(&history, kind) {
+                    assert_eq!(payload["activity_members"], json!([]), "{workflow}, {kind}: {payload}");
+                }
+            }
+        }
+    }
+}
