@@ -39,5 +39,11 @@ whole:
   an undeclared one is unknown.
 - A task that is claimed and not completed changes nothing.
 
+**An encrypted signal to a workflow that declares the signal's parameters needs a
+running worker.** The Server can't read the arguments, so it asks a worker to check
+them before it accepts the signal. Without one it answers `409
+protected_signal_validation_unavailable`. Send the signal again when a worker is
+back.
+
 The refusal's message and `command_contract` in the run's details show the
 declaration that counts. It isn't part of the history.
