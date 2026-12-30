@@ -22,6 +22,20 @@ describe('history derivations', () => {
     ]);
   });
 
+  it('says that a signal was rejected and leaves out what the rejection takes back', () => {
+    const event = (sequence: number, event_type: string, payload: HistoryEvent['payload']): HistoryEvent =>
+      ({ sequence, event_type, timestamp: '2026-12-11T10:00:00Z', payload });
+    const timer = { timer_id: 't1', timer_kind: 'signal_timeout' };
+    const rejected = event(5, 'SignalRejected', { signal_name: 'approve', rejection_reason: 'invalid_signal_arguments', withdrawn_history_sequences: [2, 3, 4] });
+    const history = [event(1, 'TimerScheduled', timer), event(2, 'SignalReceived', { signal_name: 'approve' }),
+      event(3, 'SignalApplied', { signal_name: 'approve' }), event(4, 'TimerCancelled', timer), rejected];
+    expect(signalsFromHistory(history).map((signal) => [signal.eventType, signal.rejection])).toEqual([
+      ['SignalReceived', null], ['SignalRejected', 'invalid_signal_arguments'],
+    ]);
+    expect(timersFromHistory(history)).toMatchObject([{ id: 't1', status: 'scheduled' }]);
+    expect(eventSummary(rejected)).toBe('approve · invalid signal arguments');
+  });
+
   it('lists received signals with their input', () => {
     expect(signalsFromHistory(events)).toEqual([expect.objectContaining({ name: 'approve', input: ['yes'], sequence: 3 })]);
   });
