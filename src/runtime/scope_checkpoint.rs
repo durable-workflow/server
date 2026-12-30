@@ -46,8 +46,8 @@ pub(crate) enum Kind {
     /// `…/local-activities/checkpoint-group`: a group of prepared local
     /// activities admitted together (`checkpointLocalActivityGroup`).
     Group,
-    /// Of a refused completion, the commands up to its last finished local
-    /// activity (.github#989). No worker asks for it.
+    /// Of a refused completion or checkpoint, the commands up to its last
+    /// finished local activity (.github#989). No worker asks for it.
     Finished,
 }
 
@@ -81,9 +81,9 @@ pub(crate) struct Checkpoint {
 }
 
 impl Checkpoint {
-    /// The finished part of a completion that was refused with this text.
-    pub(super) fn finished(refusal: &str) -> Self {
-        Self { id: refusal.to_owned(), start_sequence: 0, kind: Kind::Finished, members: std::collections::BTreeMap::new() }
+    /// The finished part of a request that was refused with this text.
+    pub(super) fn finished(refusal: &str, sent: &Value) -> Self {
+        Self { id: refusal.to_owned(), start_sequence: sent["start_sequence"].as_i64().unwrap_or(0), kind: Kind::Finished, members: std::collections::BTreeMap::new() }
     }
 
     /// The validated fields of a normalized body that passed [`RULES`].
@@ -199,10 +199,10 @@ store_methods! {
             }))
     }
 
-    /// A completion that can't follow the run's cancellation is refused, but
-    /// its local activities have run: the commands up to the last outcome are
-    /// recorded, so the next worker's history has it. Returns the task as they
-    /// left it, or `None` when there is nothing to keep.
+    /// The local activities of a refused completion or checkpoint have run:
+    /// the commands up to the last outcome are recorded, so the next worker's
+    /// history has it. Returns the task as they left it, or `None` when there
+    /// is nothing to keep.
     pub(super) async fn record_finished_local_activities(
         &self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, attempt: &Value, commands: &[Value],
         recorded: &super::store::RecordedCommands<'_>,
@@ -211,7 +211,7 @@ store_methods! {
         let task_id = DB::string(task, "id")?;
         let mut sequence = Self::authored_sequence(tx, &run_id).await?;
         let commands = &commands[..finished_local_activities(commands)];
-        if commands.is_empty() {
+        if commands.is_empty() || recorded.flagged {
             return Ok(None);
         }
         if Self::condition_ended_since_claim(tx, &run_id, task, commands).await?.is_some()
@@ -238,9 +238,10 @@ store_methods! {
         Ok(Some(self.task_row(tx, &task_id).await?))
     }
 
-    /// Marks the run as blocked by its refused completion and keeps the task
-    /// leased for the worker's report. Before that, the commands up to the last
-    /// finished local activity are recorded, so that none runs again.
+    /// Records the commands of a refused request up to the last finished local
+    /// activity, so that none runs again. The claim ends with that: the worker
+    /// still has these commands and could send them once more. The next one
+    /// goes on behind them at once.
     pub(super) async fn keep_finished(&self, mut tx: Transaction<'_, DB>, task: &DB::Row, body: &Value, commands: &[Value],
         checkpoint: &Checkpoint, recorded: &super::store::RecordedCommands<'_>) -> Result<Value> {
         let run = Self::active_run(&mut tx, &DB::string(task, "workflow_run_id")?).await?;
@@ -249,15 +250,24 @@ store_methods! {
         {
             return Err(super::refuse(StatusCode::CONFLICT, "run_deadline_expired"));
         }
+        let run_id = DB::string(&run, "id")?;
+        // A checkpoint says where its commands begin.
+        if checkpoint.start_sequence > 0 && Self::authored_sequence(&mut tx, &run_id).await? + 1 != checkpoint.start_sequence {
+            return Err(super::refuse(StatusCode::CONFLICT, super::refused_commands::OTHER_START));
+        }
         // These steps wake the run through the completion alone.
         let apart = |command: &Value| matches!(command["type"].as_str(), Some(super::service_calls::authored::COMMAND | super::external_signals::COMMAND))
             || command["type"] == "start_child_workflow" && command["await"] == super::children::AWAIT_STARTED;
+        let attempt = &body["workflow_task_attempt"];
         let kept = if commands[..finished_local_activities(commands)].iter().any(apart) { None } else {
-            self.record_finished_local_activities(&mut tx, &run, task, &body["workflow_task_attempt"], commands, recorded).await?
+            self.record_finished_local_activities(&mut tx, &run, task, attempt, commands, recorded).await?
         };
-        Self::mark_refused(&mut tx, kept.as_ref().unwrap_or(task), &body["workflow_task_attempt"], &checkpoint.id).await?;
-        tx.commit().await?;
-        self.wake.notify_waiters();
+        if let Some(task) = &kept {
+            let text = super::report_columns::text(&checkpoint.id);
+            Self::release_behind_resolution(&mut tx, &run_id, task, attempt, 0, &text, &text).await?;
+            tx.commit().await?;
+            self.wake.notify_waiters();
+        }
         Ok(json!({"checkpointed": kept.is_some()}))
     }
 
@@ -267,20 +277,15 @@ store_methods! {
         let mut tx = self.begin().await?;
         let task = self.task_row(&mut tx, task_id).await?;
         self.workflow_task_guard(&mut tx, &task, &body).await?;
-        Self::mark_refused(&mut tx, &task, &body["workflow_task_attempt"], text).await?;
-        tx.commit().await
-    }
-
-    async fn mark_refused(tx: &mut Transaction<'_, DB>, task: &DB::Row, attempt: &Value, text: &str) -> Result<()> {
         let text = super::report_columns::text(text);
-        let mut payload = DB::document_row(task, "payload")?;
-        payload[super::refused_commands::MARK] = json!({"workflow_task_attempt": attempt, "message": text});
-        let since = DB::optional_instant(task, "blocked_since")?.unwrap_or_else(now);
-        tx.summary_changed(&DB::string(task, "workflow_run_id")?);
+        let mut payload = DB::document_row(&task, "payload")?;
+        payload[super::refused_commands::MARK] = json!({"workflow_task_attempt": body["workflow_task_attempt"], "message": text});
+        let since = DB::optional_instant(&task, "blocked_since")?.unwrap_or_else(now);
+        tx.summary_changed(&DB::string(&task, "workflow_run_id")?);
         Self::query("UPDATE workflow_tasks SET last_error=$1,payload=$2,blocked_since=$3 WHERE id=$4")
-            .bind(text.as_ref()).bind(DB::document(&payload)).bind(DB::bind_time(since)).bind(DB::string(task, "id")?)
-            .execute(&mut **tx).await?;
-        Ok(())
+            .bind(text.as_ref()).bind(DB::document(&payload)).bind(DB::bind_time(since)).bind(task_id)
+            .execute(&mut *tx).await?;
+        tx.commit().await
     }
 
     /// Core's `checkpointCommands` for a cancellation scope prefix, after

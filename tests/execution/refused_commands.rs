@@ -127,9 +127,13 @@ async fn finished_local_activities_before_a_refused_step_are_kept() {
         assert_eq!(turn["workflow_id"], id, "{turn}");
         let (status, body) = finish_task(&app, &turn, commands).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
-        fails(&app, &turn, report()).await;
-        assert_eq!(attention(&app, id).await["reason"], "workflow_replay_blocked", "{id}");
-        end_pauses(&database).await;
+        // With something kept, the next try comes at once and shows whether
+        // the step is still refused. Otherwise the worker reports it.
+        if kept == 0 {
+            fails(&app, &turn, report()).await;
+            assert_eq!(attention(&app, id).await["reason"], "workflow_replay_blocked", "{id}");
+            end_pauses(&database).await;
+        }
         let turn = poll(&app, "worker", "workflow").await;
         assert_eq!(turn["workflow_id"], id, "{turn}");
         assert_eq!(count(&turn["history_events"], "ActivityCompleted"), kept, "{id}: {}", turn["history_events"]);
@@ -160,12 +164,125 @@ async fn a_refused_step_of_a_cleanup_keeps_what_is_finished() {
     cooperative::delivers(&app, &task, &request_id, 1).await;
     let (status, body) = cooperative::call(&app, &task, "complete", json!({"commands":[cooperative::clean(), charged("cleanup-a"), notify("")]})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let (status, body) = cooperative::call(&app, &task, "fail", json!({"failure":report()})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(attention(&app, "cleanup").await["message"], "The activity type must not be empty.");
-    end_pauses(&database).await;
     let task = cooperative::claim(&app, &run).await;
     assert_eq!(count(&task["history_events"], "ActivityCompleted"), 1, "{}", task["history_events"]);
+    runtime.close().await;
+    database.remove().await;
+}
+
+// Every other refusal keeps them too, of a completion and of a checkpoint,
+// whatever its reason is. The refused request ends its claim, so that sending
+// it again records nothing twice. The next claim begins behind what is kept,
+// whether its worker has the run in its cache or not.
+#[tokio::test]
+async fn whatever_a_refusal_says_the_finished_local_activities_are_kept() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"php",
+        "build_id":"build-1","supported_workflow_types":["echo"],"supported_activity_types":[],
+        "capabilities":["cooperative_cancellation","cancellation_scopes","local_activities","sticky_execution","memo_upserts"]}), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let timer = json!({"type":"start_timer","delay_seconds":3600});
+    let with = |mut command: Value, fields: Value| {
+        command.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        command
+    };
+    let child = json!({"type":"start_child_workflow","workflow_type":"x","arguments":envelope(Payload::Array(vec![]))});
+    let large = json!({"type":"upsert_memo","entries":envelope(Payload::Map(std::collections::BTreeMap::from([
+        ("large".to_owned(), Payload::String("x".repeat(500_000)))])))});
+    let frame = json!({"parallel_group_id":"parallel-calls:9:2","parallel_group_kind":"mixed","parallel_group_base_sequence":9,
+        "parallel_group_size":2,"parallel_group_index":0});
+    let grouped = with(with(timer.clone(), frame.clone()), json!({"parallel_group_path":[frame]}));
+    // The route, whether the run is cancelled meanwhile, the commands, the
+    // reason or status of the refusal, and how many outcomes are kept.
+    let cases = [
+        ("complete", false, json!([charged("a"), with(timer.clone(), json!({"cancellation_scope_id":"missing"}))]), "operation_scope_not_recorded", 1),
+        ("complete", false, json!([charged("a"), {"type":"resolve_condition_wait","sequence":7}]), "condition_wait_not_open", 1),
+        ("complete", false, json!([charged("a"), grouped]), "", 1),
+        ("complete", false, json!([charged("a"), {"type":"complete_update","update_id":"missing","result":envelope(Payload::Null)}]), "invalid_commands", 1),
+        ("complete", false, json!([charged("a"), timer, charged("b"), large.clone()]), "", 2),
+        ("complete", true, json!([charged("a"), child.clone()]), "task_not_leased", 1),
+        // The workflow got past the refused step only in this worker.
+        ("complete", false, json!([charged("a"), {"type":"resolve_condition_wait","sequence":7}, charged("b")]), "condition_wait_not_open", 1),
+        ("complete", false, json!([{"type":"resolve_condition_wait","sequence":7}, charged("b")]), "condition_wait_not_open", 0),
+        ("checkpoint", false, json!([charged("a"), large]), "", 1),
+        ("checkpoint", false, json!([charged("a"), with(timer.clone(), json!({"cancellation_scope_id":"missing"}))]), "operation_scope_not_recorded", 1),
+        ("checkpoint", false, json!([charged("a"), with(child.clone(), json!({"await":"started"}))]), "child_start_turn_not_at_checkpoint", 1),
+        ("checkpoint", true, json!([charged("a"), child]), "cancellation_requested", 1),
+    ];
+    for (index, (route, cancelled, commands, reason, kept)) in cases.into_iter().enumerate() {
+        for cached in [false, true] {
+            let id = format!("refused-{index}-{cached}");
+            let run = start(&app, &id).await["run_id"].clone();
+            let mut task = cooperative::claim(&app, &run).await;
+            if cached {
+                let opened = json!({"commands":[{"type":"start_timer","delay_seconds":0}],
+                    "sticky_cache":{"worker_id":"cleanup-worker","workflow_id":id,"run_id":run,"build_id":"build-1","ttl_seconds":300}});
+                let (status, body) = cooperative::call(&app, &task, "complete", opened).await;
+                assert_eq!(status, StatusCode::OK, "{id}: {body}");
+                task = cooperative::claim(&app, &run).await;
+                assert_eq!(task["sticky_replay_mode"], "sticky_hit_expected", "{id}: {task}");
+            }
+            if cancelled {
+                cooperative::cancel(&app, &database, &id).await;
+            }
+            let (route, request) = match route {
+                "complete" => (route, json!({"commands":commands})),
+                _ => ("cancellation-scopes/checkpoint", json!({"commands":commands,"checkpoint_id":id,"start_sequence":1 + i64::from(cached)})),
+            };
+            let (status, refused) = cooperative::call(&app, &task, route, request.clone()).await;
+            assert!(matches!(status, StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY), "{id}: {status} {refused}");
+            assert!(reason.is_empty() || refused["reason"] == reason, "{id}: {refused}");
+            let outcomes = async || count(&run_history(&app, &json!(id), &run).await, "ActivityCompleted");
+            assert_eq!(outcomes().await, kept, "{id}: {refused}");
+            let (status, again) = cooperative::call(&app, &task, route, request).await;
+            assert!(status.is_client_error(), "{id}: {again}");
+            assert_eq!(outcomes().await, kept, "{id}, sent again: {again}");
+            if kept == 0 {
+                let (status, body) = cooperative::call(&app, &task, "fail", json!({"failure":report()})).await;
+                assert_eq!(status, StatusCode::OK, "{id}: {body}");
+                end_pauses(&database).await;
+            }
+            let task = cooperative::claim(&app, &run).await;
+            assert_eq!(count(&task["history_events"], "ActivityCompleted"), kept, "{id}: {task}");
+            assert!(matches!(task["history_events"][0]["event_type"].as_str(), Some("StartAccepted" | "WorkflowStarted")), "{id}: {task}");
+            if cancelled {
+                assert!(task["cancellation_request"].is_object(), "{id}: {task}");
+            }
+            let (status, body) = cooperative::call(&app, &task, "complete", json!({"commands":done()})).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {body}");
+        }
+    }
+    summaries_settled(&database).await;
+    runtime.close().await;
+    database.remove().await;
+}
+
+// A checkpoint that begins elsewhere may be in the history already, and a
+// closed run takes nothing.
+#[tokio::test]
+async fn a_refusal_of_a_recorded_checkpoint_or_a_closed_run_keeps_nothing() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"php",
+        "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["cooperative_cancellation","local_activities"]}), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let run = start(&app, "recorded").await["run_id"].clone();
+    let task = cooperative::claim(&app, &run).await;
+    let checkpoint = |id: &str| json!({"commands":[charged("a")],"checkpoint_id":id,"start_sequence":1});
+    let outcomes = async || count(&run_history(&app, &json!("recorded"), &run).await, "ActivityCompleted");
+    let (status, body) = cooperative::call(&app, &task, "cancellation-scopes/checkpoint", checkpoint("one")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = cooperative::call(&app, &task, "cancellation-scopes/checkpoint", checkpoint("other")).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_checkpoint_sequence_mismatch")), "{body}");
+    assert_eq!(outcomes().await, 1);
+    let (status, body) = request(&app, "POST", "/api/workflows/recorded/terminate", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = cooperative::call(&app, &task, "complete", json!({"commands":[charged("b"), notify("")]})).await;
+    assert!(status.is_client_error(), "{body}");
+    assert_eq!(outcomes().await, 1);
     runtime.close().await;
     database.remove().await;
 }

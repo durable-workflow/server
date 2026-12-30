@@ -168,7 +168,7 @@ async fn workers(app: &Router) {
     for (worker, queue, workflow) in [("w", "test", "echo"), ("c", "children", "child")] {
         let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({"worker_id": worker, "task_queue": queue,
             "runtime": "typescript", "supported_workflow_types": [workflow], "supported_activity_types": ["act"],
-            "capabilities": ["cooperative_cancellation", "workflow_updates"],
+            "capabilities": ["cooperative_cancellation", "workflow_updates", "local_activities"],
             "workflow_command_contracts": {workflow: {"signals": ["go"], "signal_contracts": [{"name": "go", "parameters": []}],
                 "updates": ["set"], "update_validators": [], "update_contracts": [{"name": "set", "parameters": []}]}}}), PROTOCOL).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -659,7 +659,9 @@ rows! {
 /// A race that is decided while a worker holds the task of the input that made
 /// its condition true. The first outcome in history stays the winner. The
 /// Server takes the task back, and the next try goes on with the child. An
-/// answer in the refused completion isn't recorded; the next try gives it.
+/// answer in the refused completion isn't recorded; the next try gives it. A
+/// local activity that finished before the condition is recorded, one behind
+/// it isn't: there the workflow went the other way.
 #[tokio::test]
 async fn a_race_decided_meanwhile_keeps_its_winner() {
     let database = TestDatabase::new().await;
@@ -673,9 +675,17 @@ async fn a_race_decided_meanwhile_keeps_its_winner() {
         case.input(input).await;
         let held = case.claim().await.unwrap();
         case.step_ends().await;
-        let refused = case.answer(&held).await.unwrap_err();
+        let mut charge = local_activity_errors::local("charge", "x");
+        charge["message"] = json!("no");
+        let mut behind = local_activity_errors::local("behind", "x");
+        behind["activity_type"] = json!("behind");
+        let opened = condition(&held["history_events"], "a").0.unwrap()["payload"]["sequence"].clone();
+        let refused = case.complete(&held, vec![charge, resolve(&opened), behind]).await.unwrap_err();
         assert!(refused.contains("409 \"condition_wait_ended\""), "{input:?}: {refused}");
         assert!(of(&case.history().await, "UpdateCompleted").is_empty());
+        let kept = case.history().await;
+        assert_eq!(of(&kept, "ActivityFailed").len(), 1, "{input:?}: {kept}");
+        assert_ne!(of(&kept, "ActivityFailed")[0]["payload"]["activity_type"], "behind", "{input:?}: {kept}");
         assert_eq!(case.goes_on().await, Ok(()), "{input:?}: {}\n{}", case.log.join("; "), names(&case.history().await));
         assert_eq!(of(&case.history().await, "UpdateCompleted").len(), usize::from(input == Arrives::Update));
     }

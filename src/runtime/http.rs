@@ -3456,11 +3456,26 @@ async fn checkpoint_cancellation_scope(
     let normalized = super::validation::request_fields(body.clone());
     super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Scope);
-    let body = completion_checks(&headers, body)?;
     let attempt = body["workflow_task_attempt"].clone();
-    let mut response = runtime
-        .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
-        .await
+    let sent = super::refused_commands::claim_and_finished(&body);
+    let answer = match completion_checks(&headers, body) {
+        Ok(body) => runtime.checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint).await,
+        Err(error) => Err(error),
+    };
+    // An answer can be a refusal, too.
+    let told;
+    let refusal = match &answer {
+        Ok(answer) if answer["checkpointed"] == true => None,
+        Ok(answer) => {
+            told = super::RuntimeError::Protocol { status: super::scope_checkpoint::status(answer), response: answer.clone() };
+            Some(&told)
+        }
+        Err(error) => Some(error),
+    };
+    if let Some(refusal) = refusal {
+        runtime.completion_refused(&task_id, sent, Some(request.principal().clone()), Some(protocol), refusal).await;
+    }
+    let mut response = answer
         .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
     let status = super::scope_checkpoint::status(&response);
     // Server's claim check answers before Core, without the token.
