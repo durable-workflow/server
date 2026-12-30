@@ -708,3 +708,66 @@ async fn the_ordinary_steps_of_a_scopes_cleanup_outlive_the_runs_cancellation() 
     let closed = run_history(&app, &json!("ordinary-cleanup"), &run).await;
     assert_eq!(events(&closed, "WorkflowCancelled").len(), 1, "{closed}");
 }
+
+/// The run's cancellation is delivered first. Its cleanup opens a scope and
+/// cancels that itself, and the scope's cleanup starts local activities with
+/// the scope's proof. With the run's proof or none they are refused before
+/// anything is recorded, a group as well as a single one.
+#[tokio::test]
+async fn a_scope_cancelled_in_the_runs_cleanup_has_a_cleanup_of_its_own() {
+    use steps_before_cancellation::{call, cancel, closes_cancelled, completes, delivers, opens, payloads};
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "scope-worker", json!(["cooperative_cancellation", "cancellation_scopes", PREPARED, GROUPS])).await;
+    for grouped in [true, false] {
+        let workflow = format!("scope-in-cleanup-{grouped}");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let request = cancel(&app, &database, &workflow).await;
+        let task = claim(&app, "scope-worker").await;
+        delivers(&app, &task, &request, 1).await;
+        let scope = opens(&app, &task, 2, "root", false).await;
+        completes(&app, &task, json!([scoped(json!({"type":"start_timer","delay_seconds":3600}), Some(&scope)),
+            {"type":"request_scope_cancellation","scope_id":scope}])).await;
+        let task = claim(&app, "scope-worker").await;
+        let history = run_history(&app, &json!(workflow), &run).await;
+        let requested = payloads(&history, "CancellationScopeRequested")[0]["request_id"].clone();
+        let mut delivered = Value::Null;
+        for route in ["prepare", "deliver"] {
+            let (status, body) = call(&app, &task, &format!("cancellation-scopes/{route}"),
+                json!({"scope_id":scope,"request_id":requested,"sequence":3,"call_kind":"timer"})).await;
+            assert_eq!(status, StatusCode::OK, "{workflow}, {route}: {body}");
+            delivered = body;
+        }
+        let own = json!({"scope_id":scope,"request_id":requested,"delivery_history_event_id":delivered["history_event_id"]});
+        let runs = json!({"request_id":request,"delivery_history_event_id":events(&history, "CooperativeCancellationDelivered")[0]["id"]});
+        for (id, proof, admitted) in [("none", Value::Null, false), ("run", runs, false), ("own", own, true)] {
+            let local = |kind: &str, index: i64| {
+                let mut command = scoped(if grouped { member(kind, 5, 2, index) } else { plain(kind, None) }, Some(&scope));
+                if !proof.is_null() {
+                    command["cancellation_cleanup"] = proof.clone();
+                }
+                command
+            };
+            let expected = if admitted { (StatusCode::OK, Value::Null) } else { (StatusCode::CONFLICT, json!("operation_scope_cancellation_prepared")) };
+            if grouped {
+                let (status, body) = checkpoint_group(&app, &task, id, 5,
+                    json!([local("prepare_local_activity", 0), local("prepare_local_activity", 1)])).await;
+                assert_eq!((status, body["reason"].clone()), expected, "{workflow}, {id}: {body}");
+            }
+            if admitted || !grouped {
+                for index in 0..2 {
+                    let (status, body) = prepare(&app, &task, 5 + index, &format!("{id}-{index}"), local("record_local_activity", index)).await;
+                    assert_eq!((status, body["reason"].clone()), expected, "{workflow}, {id}, {index}: {body}");
+                    if !admitted {
+                        break;
+                    }
+                    let (status, body) = outcome(&app, &task, &body["activity_attempt_id"], index).await;
+                    assert_eq!(status, StatusCode::OK, "{workflow}, {id}, {index}: {body}");
+                }
+            }
+            let history = run_history(&app, &json!(workflow), &run).await;
+            assert_eq!(events(&history, "ActivityScheduled").len(), if admitted { 2 } else { 0 }, "{workflow}, {id}: {history}");
+        }
+        closes_cancelled(&app, &task).await;
+    }
+}

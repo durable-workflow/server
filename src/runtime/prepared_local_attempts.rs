@@ -791,13 +791,20 @@ store_methods! {
         if !Self::scope_recorded_before(tx, &run_id, scope, at).await? {
             return Ok(Err("local_activity_scope_not_recorded"));
         }
-        let cleanup = match &Self::cleanup_proof(tx, run, &descriptor, at).await? {
+        let proof = Self::cleanup_proof(tx, run, &descriptor, at).await?;
+        let cleanup = match &proof {
             None => None,
             Some(proof) => match Self::member_cleanup(tx, run, proof, at, scope).await? {
                 Some(snapshot) => Some(snapshot),
                 None => return Ok(Err("local_activity_cleanup_authority_mismatch")),
             },
         };
+        // Its prepare would be refused, and the recorded member never start.
+        if scope != super::cancellation_scopes::ROOT
+            && let Some(refusal) = Self::operation_admission_refusal(tx, &run_id, scope, at, proof.as_ref()).await?
+        {
+            return Ok(Err(refusal));
+        }
         let mut admission = json!({
             "version": 1,
             "descriptor_fingerprint": descriptor.fingerprint,
