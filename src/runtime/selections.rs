@@ -521,18 +521,7 @@ where
         identity: &str,
         event_type: &str,
     ) -> Result<bool> {
-        let Some(entry) = selection(metadata) else {
-            return Ok(false);
-        };
-        let group_id = entry["parallel_group_id"].as_str().unwrap();
-        let operation_kind = if entry["selection_member_kind"] == "group" { "group" } else { kind };
-        if Self::query(DB::SELECTION_RESOLUTION_SQL)
-            .bind(run_id)
-            .bind(group_id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .is_some()
-        {
+        if !is_selection(metadata) {
             return Ok(false);
         }
         // Called immediately after the member's actual terminal event under
@@ -545,6 +534,65 @@ where
                 "selection_resolution_mismatch",
             ));
         }
+        Self::resolve_selection_by(tx, run_id, metadata, kind, identity, event_type, &DB::string(&event, "id")?).await
+    }
+
+    /// The race's `SelectionResolved`, unless its signal was withdrawn.
+    pub(super) async fn selection_winner(tx: &mut Transaction<'_, DB>, run_id: &str, group_id: &str) -> Result<Option<Value>> {
+        let Some(row) = Self::query(DB::SELECTION_RESOLUTION_SQL).bind(run_id).bind(group_id).fetch_optional(&mut **tx).await? else {
+            return Ok(None);
+        };
+        let winner = DB::document_row(&row, "payload")?;
+        if winner["resolution_event_type"] == "SignalApplied" {
+            let rejections = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SignalRejected'")
+                .bind(run_id).fetch_all(&mut **tx).await?.iter().map(|row| DB::document_row(row, "payload")).collect::<Result<Vec<_>>>()?;
+            if super::withdrawn_events::withdrawn(rejections.iter().map(|payload| ("SignalRejected", payload))).contains(&DB::number(&row, "sequence")?) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(winner))
+    }
+
+    /// A race whose winner was a withdrawn signal. A child or a time limit that
+    /// ended in the meantime wins now. Another signal does when it's applied.
+    /// `events`: the kind, ID and payload of each event since the race ended.
+    pub(super) async fn settle_race_again<'e>(
+        tx: &mut Transaction<'_, DB>, run_id: &str, race: &Value, events: impl Iterator<Item = (&'e str, &'e str, &'e Value)>,
+    ) -> Result<()> {
+        let ends: Vec<_> = events.filter(|(kind, _, payload)| (kind.starts_with("ChildRun") && *kind != "ChildRunStarted" || *kind == "TimerFired")
+            && selection(payload).is_some_and(|entry| entry["parallel_group_id"] == *race)).collect();
+        for (index, (kind, id, payload)) in ends.iter().enumerate() {
+            if *kind == "TimerFired" {
+                let group = metadata(payload, "signal")?;
+                return Self::resolve_selection_by(tx, run_id, &group, "signal", super::text(payload, "signal_wait_id")?, kind, id).await.map(|_| ());
+            }
+            let group = metadata(payload, "child")?;
+            // The last child of a group ends it.
+            if (*kind == "ChildRunCompleted" || super::all_groups::settles(&group))
+                && (ends[index + 1..].iter().any(|(later, ..)| *later != "TimerFired") || !Self::all_groups_closed(tx, run_id, &group).await?)
+            {
+                continue;
+            }
+            let first = Self::query("SELECT child_workflow_run_id FROM workflow_links WHERE id=$1 AND parent_workflow_run_id=$2 AND link_type='child_workflow'")
+                .bind(super::text(payload, "child_call_id")?).bind(run_id).fetch_one(&mut **tx).await?;
+            let first = DB::string(&first, "child_workflow_run_id")?;
+            return Self::resolve_selection_by(tx, run_id, &group, "child", &first, kind, id).await.map(|_| ());
+        }
+        Ok(())
+    }
+
+    /// The member whose end this event records wins the race, if none has won.
+    pub(super) async fn resolve_selection_by(
+        tx: &mut Transaction<'_, DB>, run_id: &str, metadata: &Value, kind: &str, identity: &str, event_type: &str, event_id: &str,
+    ) -> Result<bool> {
+        let Some(entry) = selection(metadata) else {
+            return Ok(false);
+        };
+        let group_id = entry["parallel_group_id"].as_str().unwrap();
+        let operation_kind = if entry["selection_member_kind"] == "group" { "group" } else { kind };
+        if Self::selection_winner(tx, run_id, group_id).await?.is_some() {
+            return Ok(false);
+        }
         let identity = if kind == "condition" {
             Self::selection_condition_identity(tx, run_id, entry, identity).await?
         } else {
@@ -556,7 +604,7 @@ where
             "member_index":entry["selection_member_index"],"member_base_sequence":entry["selection_member_base_sequence"],
             "member_size":entry["selection_member_size"],"operation_kind":operation_kind,
             "operation_identity":identity,"outcome":outcome(event_type),
-            "resolution_event_id":DB::string(&event,"id")?,"resolution_event_type":event_type,
+            "resolution_event_id":event_id,"resolution_event_type":event_type,
         });
         Self::append(tx, run_id, "SelectionResolved", resolution, None, None).await?;
         Ok(true)

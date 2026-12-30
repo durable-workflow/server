@@ -13,7 +13,7 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionResolved','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationRequested','CooperativeCancellationDelivered','CancellationScopeRequested','CancellationScopeDelivered') ORDER BY sequence";
+const WAIT_EVENTS_SQL: &str = "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND event_type IN ('SignalWaitOpened','SignalReceived','SignalApplied','SignalRejected','SignalWaitCancelled','ConditionWaitOpened','ConditionWaitSatisfied','ConditionWaitTimedOut','ConditionWaitCancelled','SelectionResolved','SelectionOperationCancelled','TimerScheduled','TimerFired','TimerCancelled','CooperativeCancellationRequested','CooperativeCancellationDelivered','CancellationScopeRequested','CancellationScopeDelivered') ORDER BY sequence";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SignalStatus {
@@ -199,12 +199,16 @@ fn opening(payload: &Value) -> Opening {
 
 impl Waits {
     /// Folds a run's further wait-related history, in recorded order.
-    fn read(&mut self, events: impl IntoIterator<Item = (i64, String, Value)>) {
+    fn read(&mut self, events: Vec<(i64, String, Value)>) {
+        // One that takes back events read before makes the transaction forget them.
+        let withdrawn = super::withdrawn_events::withdrawn(events.iter().map(|(_, event, payload)| (event.as_str(), payload)));
         let mut open = std::mem::take(&mut self.open);
         for (at, event, payload) in events {
-            self.signal_event(&mut open, at, &event, &payload);
-            self.condition_event(at, &event, &payload);
             self.read_to = at;
+            if !withdrawn.contains(&at) {
+                self.signal_event(&mut open, at, &event, &payload);
+                self.condition_event(at, &event, &payload);
+            }
         }
         self.open = open;
     }
@@ -603,6 +607,13 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
+    /// How much of the history the last finished workflow task was handed out with.
+    pub(super) async fn finished_claim(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<i64>> {
+        let last = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1")
+            .bind(run_id).fetch_optional(&mut **tx).await?.map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten();
+        Ok(last.map(|payload| payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX)))
+    }
+
     /// The run's waits, derived from its history. The transaction keeps them
     /// for each run and forgets them when it rolls back to a savepoint, with the
     /// rows that it then discards, and when a recorded payload is updated.
@@ -617,12 +628,10 @@ where
             Arc::make_mut(&mut waits).read(events);
         }
         if waits.signals.iter().any(|wait| wait.waits() && wait.leaving.is_some()) {
-            let last = Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' ORDER BY leased_at DESC,id DESC LIMIT 1")
-                .bind(run_id).fetch_optional(&mut **tx).await?.map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten();
-            if let Some(payload) = last {
+            if let Some(claim) = Self::finished_claim(tx, run_id).await? {
                 // It may change what is kept: a later task of the run only
                 // knows more of the history, so what one task has shown holds.
-                Arc::make_mut(&mut waits).after_claim(payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX));
+                Arc::make_mut(&mut waits).after_claim(claim);
             }
         }
         #[cfg(debug_assertions)]
@@ -679,7 +688,7 @@ mod tests {
 
     fn fold(events: &[(&str, Value)]) -> Waits {
         let mut waits = Waits::default();
-        waits.read(events.iter().enumerate().map(|(index, (event, payload))| (index as i64 + 1, (*event).to_owned(), payload.clone())));
+        waits.read(events.iter().enumerate().map(|(index, (event, payload))| (index as i64 + 1, (*event).to_owned(), payload.clone())).collect());
         waits
     }
 

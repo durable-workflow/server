@@ -211,6 +211,7 @@ impl HistoryEvent {
             | HistoryEvent::ConditionWaitCancelled
             | HistoryEvent::SignalReceived
             | HistoryEvent::SignalApplied
+            | HistoryEvent::SignalRejected
             | HistoryEvent::SignalWaitCancelled
             | HistoryEvent::UpdateAccepted
             | HistoryEvent::UpdateApplied
@@ -251,7 +252,6 @@ impl HistoryEvent {
             | HistoryEvent::ActivityHeartbeatRecorded
             | HistoryEvent::ActivityOutcomeRejected
             | HistoryEvent::UpdateRejected
-            | HistoryEvent::SignalRejected
             | HistoryEvent::ParentClosePolicyApplied
             | HistoryEvent::ParentClosePolicyFailed
             | HistoryEvent::ParentCloseCancellationRequested

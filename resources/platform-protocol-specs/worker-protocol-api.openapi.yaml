@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "138"
+  version: "139"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -21,7 +21,7 @@ x-durable-workflow-worker-protocol-negotiation:
   fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 24
+x-durable-workflow-catalog-version: 25
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
   server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
@@ -4228,75 +4228,6 @@ components:
             Required on newly recorded events. Absence identifies legacy history
             whose type identity is unknown; it does not prove a typed match.
     UpdateValidationTask:
-      description: >-
-        An update's validation, or a protected signal's validation for a
-        worker that registered protected_signal_validation_v1.
-      oneOf:
-        - $ref: "#/components/schemas/UpdateValidationUpdateTask"
-        - $ref: "#/components/schemas/ProtectedSignalValidationTask"
-    ProtectedSignalValidationTask:
-      type: object
-      additionalProperties: true
-      description: >-
-        The worker checks the signal's arguments against its registered handler
-        and the server's contract before the signal is admitted, then approves
-        or rejects the task. It names no update.
-      required:
-        - task_kind
-        - update_validation_task_id
-        - update_validation_attempt
-        - workflow_id
-        - run_id
-        - workflow_type
-        - signal_name
-        - protected_signal
-        - signal_arguments
-        - payload_codec
-        - task_queue
-        - lease_owner
-        - lease_expires_at
-      not:
-        anyOf:
-          - required: [update_id]
-          - required: [update_name]
-      properties:
-        task_kind: { type: string, const: update_validation }
-        update_validation_task_id: { type: string, minLength: 1 }
-        update_validation_attempt: { type: integer, minimum: 1 }
-        workflow_id: { type: string, minLength: 1 }
-        run_id: { type: string, minLength: 1 }
-        namespace: { type: string, minLength: 1 }
-        workflow_type: { type: string, minLength: 1 }
-        signal_name: { type: string, minLength: 1 }
-        protected_signal:
-          type: object
-          required: [contract]
-          properties:
-            contract:
-              type: object
-              required: [name, parameters]
-              properties:
-                name: { type: string, minLength: 1 }
-                parameters:
-                  type: array
-                  items:
-                    type: object
-                    required: [name, position, required, variadic, default_available, type, allows_null]
-                    properties:
-                      name: { type: string }
-                      position: { type: integer, minimum: 0 }
-                      required: { type: boolean }
-                      variadic: { type: boolean }
-                      default_available: { type: boolean }
-                      default: {}
-                      type: { type: [string, "null"] }
-                      allows_null: { type: boolean }
-        signal_arguments: { type: object, additionalProperties: true }
-        payload_codec: { type: string, enum: [avro] }
-        task_queue: { type: string, minLength: 1 }
-        lease_owner: { type: string, minLength: 1 }
-        lease_expires_at: { type: string, format: date-time }
-    UpdateValidationUpdateTask:
       type: object
       additionalProperties: true
       required:
@@ -5445,6 +5376,24 @@ components:
                     accepted update cannot end this way (422
                     development_workflow_task_waiting_messages_unqualified).
                     Any other type fails the attempt and retries the task.
+                reason:
+                  type: [string, "null"]
+                  description: >-
+                    invalid_signal_arguments, with sequence, says that the
+                    arguments of the signal don't fit the workflow, or that
+                    they can't be opened although the worker has its keys. The
+                    Server then rejects the signal: SignalRejected lists the
+                    events that no longer count, the task fails, and the task
+                    in next_task_id replays the history without them. Report
+                    it at the first read of the signal, if the workflow has
+                    recorded nothing since; then nothing that it did depends
+                    on the signal. Otherwise, or if a key is missing, report
+                    payload_type_mismatch. A signal that can no longer be
+                    withdrawn blocks the run like that reason.
+                sequence:
+                  type: [integer, "null"]
+                  minimum: 1
+                  description: "For invalid_signal_arguments, the history sequence of the signal's SignalReceived event."
     ActivityFailureCauseChainCapability:
       type: object
       additionalProperties: false

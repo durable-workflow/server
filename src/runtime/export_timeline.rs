@@ -501,7 +501,7 @@ fn summary(
     let delay = timer["delay_seconds"].as_i64();
     let message = string(&failure["message"]);
     let outcome = string(&command["outcome"]);
-    let rejection = string(&command["rejection_reason"]);
+    let rejection = string(&command["rejection_reason"]).or_else(|| string(&payload["rejection_reason"]));
     let signal_name = string(&command["target_name"]).or_else(|| string(&payload["signal_name"]));
     let update_name = string(&command["target_name"]).or_else(|| string(&payload["update_name"]));
     let change_id = string(&payload["change_id"]);

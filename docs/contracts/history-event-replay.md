@@ -10,7 +10,7 @@ has a replay kind declaring what a worker's replay engine must do with it
 | Kind | Replay rule | Examples |
 | --- | --- | --- |
 | `step` | A step the workflow authored; replay must match it against workflow code | `ActivityScheduled`, `TimerScheduled`, `CancellationScopeOpened` |
-| `outcome` | An outcome, input, or cancellation the workflow observes; replay must apply it | `TimerFired`, `ActivityCompleted`, `SignalApplied`, `CooperativeCancellationRequested` |
+| `outcome` | An outcome, input, or cancellation the workflow observes; replay must apply it | `TimerFired`, `ActivityCompleted`, `SignalApplied`, `SignalRejected`, `CooperativeCancellationRequested` |
 | `information` | Operational, audit, or schedule metadata; replay may safely ignore it | `StartRejected`, `RepairRequested`, `WorkflowTimeoutCleanupStarted` |
 | `run_end` | The terminal event of a run; nothing after it is for this workflow run | `WorkflowCompleted`, `WorkflowFailed`, `WorkflowTerminated`, `WorkflowContinuedAsNew` |
 

@@ -138,9 +138,8 @@ store_methods! {
         tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, command: &Value,
     ) -> Result<()> {
         let member = Member::parse(command)?;
-        let winner = Self::query(DB::SELECTION_RESOLUTION_SQL).bind(run_id).bind(member.group)
-            .fetch_optional(&mut **tx).await?.ok_or_else(mismatch)?;
-        if !member.lost_to(&DB::document_row(&winner, "payload")?) {
+        let winner = Self::selection_winner(tx, run_id, member.group).await?.ok_or_else(mismatch)?;
+        if !member.lost_to(&winner) {
             return Err(mismatch());
         }
         let at = now();
