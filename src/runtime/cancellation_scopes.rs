@@ -292,8 +292,9 @@ const SCOPE_MARKERS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_
 
 /// One page of `scope_events`. With only a lower end and a limit, PostgreSQL
 /// may sort the whole rest of the history for each page.
-const SCOPE_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3";
+const SCOPE_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence";
 const SCOPE_PAGE: i64 = 2000;
+const NEXT_EVENT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 1";
 
 /// The run whose history [`begin_with_history`](super::store::Store::begin_with_history)
 /// reads: that of a task.
@@ -1987,9 +1988,10 @@ store_methods! {
             Some(cache) if cache.run_id == run_id => cache.events,
             _ => Arc::new(Vec::new()),
         };
+        let mut after = events.last().map_or(0, |event| event.sequence);
         loop {
-            let after = events.last().map_or(0, |event| event.sequence);
-            let rows = Self::query(SCOPE_EVENTS_SQL).bind(run_id).bind(after).bind(SCOPE_PAGE).fetch_all(&mut **tx).await?;
+            let end = after + SCOPE_PAGE;
+            let rows = Self::query(SCOPE_EVENTS_SQL).bind(run_id).bind(after).bind(end).fetch_all(&mut **tx).await?;
             #[cfg(test)]
             history_cache::ROWS_READ.with(|read| read.set(read.get() + rows.len()));
             if !rows.is_empty() {
@@ -1997,9 +1999,18 @@ store_methods! {
                 fetched.iter_mut().for_each(drop_user_data);
                 Arc::make_mut(&mut events).extend(fetched);
             }
+            after = end;
+            // A short page is the last, unless an imported history lacks an event.
             if (rows.len() as i64) < SCOPE_PAGE {
-                tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
-                return Ok(events);
+                let written = tx.history_sequences.get(run_id).is_some_and(|last| *last <= end);
+                let next = if written { None } else {
+                    Self::query(NEXT_EVENT_SQL).bind(run_id).bind(end).fetch_optional(&mut **tx).await?
+                };
+                let Some(next) = next else {
+                    tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
+                    return Ok(events);
+                };
+                after = DB::number(&next, "sequence")? - 1;
             }
         }
     }
@@ -4061,6 +4072,7 @@ mod history_cache {
             assert_eq!(sqlx::MySql::statement(sql).matches('?').count(), 1);
         }
         assert_eq!(sqlx::MySql::statement(super::SCOPE_EVENTS_SQL).matches('?').count(), 3);
+        assert_eq!(sqlx::MySql::statement(super::NEXT_EVENT_SQL).matches('?').count(), 2);
         assert_eq!(sqlx::MySql::statement(super::SCOPE_MARKERS_SQL).matches('?').count(), 1);
         assert!(super::SCOPE_MARKERS.iter().all(|kind| super::SCOPE_MARKERS_SQL.contains(&format!("'{kind}'"))));
         assert_eq!(super::SCOPE_MARKERS_SQL.matches("'C").count(), super::SCOPE_MARKERS.len());
@@ -4092,11 +4104,12 @@ mod history_cache {
         let start = read();
         assert_eq!(Store::scope_events(&mut tx, "run-a").await.unwrap().len(), 12001);
         assert_eq!((Store::scope_markers(&mut tx, "run-a").await.unwrap().len(), read() - start), (1, 1));
-        // An imported history can lack an event. All others are still read.
-        sqlx::query("DELETE FROM workflow_history_events WHERE sequence=500").execute(&mut *tx).await.unwrap();
+        // An imported history can lack an event, or several pages of them. All
+        // others are still read.
+        sqlx::query("DELETE FROM workflow_history_events WHERE sequence=500 OR sequence BETWEEN 3000 AND 9000").execute(&mut *tx).await.unwrap();
         tx.forget_history();
         let events = Store::scope_events(&mut tx, "run-a").await.unwrap();
-        assert!(events.iter().map(|event| event.sequence).eq((1..500).chain(501..=12001)));
+        assert!(events.iter().map(|event| event.sequence).eq((1..500).chain(501..3000).chain(9001..=12001)));
         tx.rollback().await.unwrap();
     }
 
