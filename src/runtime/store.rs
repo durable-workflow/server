@@ -1281,7 +1281,7 @@ where
             }
             return Self::start_existing(tx, &existing, &request, workflow_id, namespace, &arguments, context).await;
         }
-        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, None, stale_after, None, labels)
+        Self::seed_run_in(tx, body, &request, workflow_id, namespace, memo, search_attributes, &arguments, context, stale_after, None, labels)
             .await
     }
 
@@ -1303,7 +1303,6 @@ where
         search_attributes: Option<&super::search_attribute_upserts::StartSearchAttributes>,
         arguments: &str,
         context: Option<&Value>,
-        proposed_run_id: Option<&str>,
         stale_after: i64,
         successor: Option<i64>,
         labels: Option<&Value>,
@@ -1328,7 +1327,7 @@ where
         if timeout_cleanup.is_some() {
             Self::assert_timeout_cleanup_worker(tx, namespace, queue, stale_after).await?;
         }
-        let run_id = proposed_run_id.map(str::to_owned).unwrap_or_else(id);
+        let run_id = id();
         let command_id = id();
         let started_at = now();
         // `WorkflowStartVersionPin::resolveForStart`: the run is pinned to its
@@ -2011,25 +2010,6 @@ where
                 "invalid_request_id",
             ));
         }
-        let attempt = self.signal_attempt(workflow_id, run_id, name, &body, &prepared, transition_codec.clone(),
-            &context, limits, external, bridge, None, trace_parent).await;
-        let Err(super::RuntimeError::ProtectedSignalValidation(target)) = attempt else {
-            return attempt;
-        };
-        self.validate_protected_signal(workflow_id, name, prepared.arguments(), &target).await?;
-        self.signal_attempt(workflow_id, run_id, name, &body, &prepared, transition_codec,
-            &context, limits, external, bridge, Some(&target), trace_parent).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn signal_attempt(
-        &self, workflow_id: &str, run_id: Option<&str>, name: &str, body: &Value, prepared: &PreparedSignal,
-        transition_codec: Arc<Semaphore>, context: &Value, limits: super::memo_limits::StructuralLimits,
-        external: Option<&super::external_resolution::PreparedExternal>,
-        bridge: Option<&super::bridge_adapters::BridgeKey<'_>>,
-        verified: Option<&super::signal_payloads::ProtectedSignalValidation>,
-        trace_parent: Option<&str>,
-    ) -> Result<Value> {
         let mut tx = self.begin().await?;
         // The referenced object now belongs to the signal; a refusal rolls
         // the claim back with everything else.
@@ -2049,7 +2029,7 @@ where
         // Server #934: an accepted signal reserves its caller key on this
         // instance. A retry, before or after the run closes or continues as
         // new, is answered from that receipt before any run gate.
-        let key = if bridge.is_none() { super::command_intent::caller_key(body) } else { None };
+        let key = if bridge.is_none() { super::command_intent::caller_key(&body) } else { None };
         let digest = key.map(|_| prepared.digest("signal", name, run_id));
         if let (Some(key), Some(digest)) = (key, digest.as_deref())
             && let Some((command, retained)) = Self::retained_command(&mut tx, workflow_id, "signal", key).await?
@@ -2078,12 +2058,8 @@ where
         let token = key.map(|key| super::command_intent::key_token("signal", key));
         let request_id = bridge.map(|key| key.identity.as_str()).or(token.as_deref());
         let admitted = self
-            .admit_signal_in(&mut tx, workflow_id, &current_run, last_message_sequence, name, prepared,
-                transition_codec, context, limits, request_id, digest.as_deref(), true, verified).await;
-        if let Err(error @ super::RuntimeError::ProtectedSignalValidation(_)) = admitted {
-            tx.rollback().await?;
-            return Err(error);
-        }
+            .admit_signal_in(&mut tx, workflow_id, &current_run, last_message_sequence, name, &prepared,
+                transition_codec, &context, limits, request_id, digest.as_deref(), true).await;
         let admitted = admitted?;
         if let (Ok(receipt), Some(parent)) = (&admitted, trace_parent)
             && let Some(command) = receipt["command_id"].as_str()
@@ -2123,10 +2099,9 @@ where
         request_id: Option<&str>,
         digest: Option<&str>,
         record_rejection: bool,
-        verified: Option<&super::signal_payloads::ProtectedSignalValidation>,
     ) -> Result<std::result::Result<Value, super::RuntimeError>> {
         self.admit_signal_from(tx, workflow_id, current_run, last_message_sequence, name, prepared, transition_codec,
-            context, "control_plane", limits, request_id, digest, record_rejection, verified).await
+            context, "control_plane", limits, request_id, digest, record_rejection).await
     }
 
     /// `admit_signal_in` under a stated command source: `control_plane` for
@@ -2148,7 +2123,6 @@ where
         request_id: Option<&str>,
         digest: Option<&str>,
         record_rejection: bool,
-        verified: Option<&super::signal_payloads::ProtectedSignalValidation>,
     ) -> Result<std::result::Result<Value, super::RuntimeError>> {
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1")
             .bind(current_run)
@@ -2180,9 +2154,6 @@ where
         let durable = super::update_contracts::captured(&started)
             && super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
         let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
-        if verified.is_some_and(|target| target.run_id != current_run || parameters != Some(&target.contract)) {
-            return Err(super::signal_payloads::stale_validation());
-        }
         let mut validation_errors = json!({});
         let mut rejection = if !active {
             Some((
@@ -2219,25 +2190,6 @@ where
             }
             if exceeded.is_some() {
                 rejection = Some((StatusCode::CONFLICT, "structural_limit_exceeded", None));
-            }
-        }
-        if rejection.is_none() && matches!(prepared, PreparedSignal::Protected { .. })
-            && let Some(parameters) = parameters
-        {
-            if source != "control_plane" {
-                return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "protected_signal_contract_validation_unavailable"));
-            }
-            let target = super::signal_payloads::ProtectedSignalValidation {
-                run_id: current_run.to_owned(),
-                workflow_type: DB::string(&run, "workflow_type")?,
-                task_queue: DB::string(&run, "queue")?,
-                compatibility: DB::optional_string(&run, "compatibility")?.filter(|id| !id.is_empty()),
-                contract: parameters.clone(),
-            };
-            match verified {
-                Some(approved) if approved == &target => {},
-                Some(_) => return Err(super::signal_payloads::stale_validation()),
-                None => return Err(super::RuntimeError::ProtectedSignalValidation(Box::new(target))),
             }
         }
         let command_id = id();
@@ -4883,6 +4835,24 @@ where
         // wait outside the scope.
         if waiting {
             Self::every_update_answered(&mut tx, &run_id, &[]).await?;
+        }
+        if failure.get("reason").and_then(Value::as_str).map(str::trim) == Some(super::withdrawn_events::UNFIT)
+            && let Some(received) = failure.get("sequence").and_then(Value::as_i64)
+            && turn.is_none()
+            && Self::withdraw_signal(&mut tx, &run_id, task_id, received).await?
+        {
+            // This task ends, and another one replays the history without the signal.
+            Self::query("UPDATE workflow_tasks SET status='failed',lease_expires_at=NULL,last_error=$1,updated_at=$2 WHERE id=$3")
+                .bind(message.as_ref()).bind(DB::bind_time(now())).bind(task_id).execute(&mut *tx).await?;
+            let next = match Self::ready_turn(&mut tx, &run_id).await? {
+                Some(next) => next,
+                None => Self::create_task(&mut tx, &run_id, &DB::string(&run, "queue")?, "workflow", json!({})).await?,
+            };
+            tx.summary_changed(&run_id);
+            tx.commit().await?;
+            self.wake.notify_waiters();
+            return Ok(json!({"task_id":task_id,"workflow_task_attempt":body["workflow_task_attempt"],
+                "outcome":"failed","recorded":true,"reason":null,"next_task_id":next}));
         }
         if !waiting {
             tx.summary_changed(&run_id);
@@ -7618,21 +7588,29 @@ where
         let signals = Self::query("SELECT id,workflow_command_id,signal_name,signal_wait_id,command_sequence FROM workflow_signal_records WHERE workflow_run_id=$1 AND status='received' ORDER BY CASE WHEN command_sequence IS NULL THEN 1 ELSE 0 END,command_sequence,received_at,id")
             .bind(run_id).fetch_all(&mut **tx).await?;
         for signal in signals {
-            let (signal_id, command_id) = (DB::string(&signal, "id")?, DB::string(&signal, "workflow_command_id")?);
-            let closed_at = now();
-            Self::query("UPDATE workflow_signal_records SET status='rejected',outcome='rejected_not_active',rejection_reason='run_closed_before_signal_applied',rejected_at=$1,closed_at=$2 WHERE id=$3")
-                .bind(DB::bind_time(closed_at)).bind(DB::bind_time(closed_at)).bind(&signal_id).execute(&mut **tx).await?;
-            let mut payload = json!({"workflow_command_id": command_id, "signal_id": signal_id,
-                "signal_name": DB::string(&signal, "signal_name")?,
-                "signal_wait_id": DB::optional_string(&signal, "signal_wait_id")?,
-                "command_sequence": DB::optional_number(&signal, "command_sequence")?,
-                "rejection_reason": "run_closed_before_signal_applied", "terminal_reason": terminal_reason});
+            let mut details = json!({"terminal_reason": terminal_reason});
             if let Some(task) = &task {
-                payload["task"] = task.clone();
+                details["task"] = task.clone();
             }
-            Self::append_by_command_id(tx, run_id, "SignalRejected", payload, task_id, &command_id).await?;
+            Self::reject_signal(tx, run_id, &signal, "rejected_not_active", "run_closed_before_signal_applied", details, task_id).await?;
         }
         Ok(())
+    }
+
+    /// Rejects a signal that the Server had accepted.
+    pub(super) async fn reject_signal(
+        tx: &mut Transaction<'_, DB>, run_id: &str, signal: &DB::Row, outcome: &str, reason: &str, details: Value, task_id: Option<&str>,
+    ) -> Result<()> {
+        let (signal_id, command_id, at) = (DB::string(signal, "id")?, DB::string(signal, "workflow_command_id")?, now());
+        Self::query("UPDATE workflow_signal_records SET status='rejected',outcome=$1,rejection_reason=$2,applied_at=NULL,rejected_at=$3,closed_at=$4 WHERE id=$5")
+            .bind(outcome).bind(reason).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&signal_id).execute(&mut **tx).await?;
+        Self::query("UPDATE workflow_commands SET applied_at=NULL WHERE id=$1").bind(&command_id).execute(&mut **tx).await?;
+        let mut payload = json!({"workflow_command_id": command_id, "signal_id": signal_id,
+            "signal_name": DB::string(signal, "signal_name")?,
+            "signal_wait_id": DB::optional_string(signal, "signal_wait_id")?,
+            "command_sequence": DB::optional_number(signal, "command_sequence")?, "rejection_reason": reason});
+        payload.as_object_mut().expect("an object").extend(details.as_object().cloned().unwrap_or_default());
+        Self::append_by_command_id(tx, run_id, "SignalRejected", payload, task_id, &command_id).await
     }
 
     /// `WorkerTerminalEventAttribution::record`: the completion or failure a
@@ -8458,7 +8436,7 @@ fn capabilities_template() -> Value {
         "worker_sessions": super::worker_sessions::capability(), "worker_session_verbs": ["create", "heartbeat", "close"],
         "sticky_execution": super::sticky_execution::describe(), "sticky_history_suffix": super::sticky_execution::suffix_capability(), "activity_heartbeat_resume": {"supported": true, "version": 1}, "local_activities": super::local_activities::manifest(), "message_streams": super::message_streams::worker_capability(),
         "update_validation_tasks": true, "synchronous_update_validation": super::update_validation::capability(),
-        "workflow_updates": true, "protected_update_tasks_v1": true, "protected_signal_validation_v1": true,
+        "workflow_updates": true, "protected_update_tasks_v1": true,
         "query_tasks": true, "query_task_authority":true, "query_task_poll_request_idempotency": true,
         // `workflow_poll_requests`: a workflow poll's request ID replays its answer, as in PHP.
         "workflow_task_poll_request_idempotency": true,

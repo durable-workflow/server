@@ -2007,6 +2007,10 @@ store_methods! {
                     Self::query(NEXT_EVENT_SQL).bind(run_id).bind(end).fetch_optional(&mut **tx).await?
                 };
                 let Some(next) = next else {
+                    let withdrawn = super::withdrawn_events::withdrawn(events.iter().map(|event| (event.kind.as_str(), &*event.payload)));
+                    if !withdrawn.is_empty() {
+                        Arc::make_mut(&mut events).retain(|event| !withdrawn.contains(&event.sequence));
+                    }
                     tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
                     return Ok(events);
                 };

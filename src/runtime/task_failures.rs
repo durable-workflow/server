@@ -67,6 +67,8 @@ const REPLAY_REASONS: &[&str] = &[
     "durable_command_sequence_invalid",
     "durable_command_sequence_mismatch",
     "durable_command_sequence_missing",
+    // A signal that doesn't fit, but that the workflow has already acted on.
+    super::withdrawn_events::UNFIT,
     "memo_entries_invalid",
     "memo_entries_missing",
     "memo_merged_projection_invalid",

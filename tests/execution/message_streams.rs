@@ -12,29 +12,29 @@ fn stream_worker() -> Value {
 }
 
 /// An SDK receive: a condition wait keyed by the stream cursor.
-fn receive(cursor: i64) -> Value {
+pub(super) fn receive(cursor: i64) -> Value {
     json!([{"type":"open_condition_wait","condition_key":format!("message-stream:orders:{cursor}"),
         "condition_definition_fingerprint":format!("sha256:{}", "a".repeat(64))}])
 }
 
-async fn append(app: &Router, workflow: &str, stream: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn append(app: &Router, workflow: &str, stream: &str, body: Value) -> (StatusCode, Value) {
     request(app, "POST", &format!("/api/workflows/{workflow}/message-streams/{stream}/messages"), body).await
 }
 
-async fn complete(app: &Router, task: &Value, commands: Value, extra: Value, protocol: &str) -> (StatusCode, Value) {
+pub(super) async fn complete(app: &Router, task: &Value, commands: Value, extra: Value, protocol: &str) -> (StatusCode, Value) {
     let mut body = completion(task, commands);
     body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()), body, protocol).await
 }
 
-async fn streams(app: &Router, workflow: &str) -> Value {
+pub(super) async fn streams(app: &Router, workflow: &str) -> Value {
     let (status, body) = request(app, "GET", &format!("/api/workflows/{workflow}/message-streams"), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
 
 /// The stream deliveries a history holds: (schema tail, stream, message id or cursor).
-fn deliveries(history: &Value) -> Vec<(String, String, String)> {
+pub(super) fn deliveries(history: &Value) -> Vec<(String, String, String)> {
     history.as_array().unwrap().iter()
         .filter(|event| event["event_type"] == "SignalReceived" && event["payload"]["signal_name"] == STREAM_SIGNAL)
         .map(|event| {

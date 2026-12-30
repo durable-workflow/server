@@ -483,7 +483,6 @@ where
                     request_id,
                     arguments: prepared.frame(),
                     protected,
-                    signal_contract: None,
                     context: context.as_ref(),
                 };
                 let run_id = needed.run_id.clone();

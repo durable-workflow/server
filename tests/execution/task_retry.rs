@@ -5,7 +5,7 @@ fn failure(task: &Value) -> Value {
         "failure":{"type":"RuntimeException","message":"temporary processor unavailable λ"}})
 }
 
-async fn report(app: &Router, task: &Value, body: Value) -> (StatusCode, Value) {
+pub(super) async fn report(app: &Router, task: &Value, body: Value) -> (StatusCode, Value) {
     request(
         app,
         "POST",
