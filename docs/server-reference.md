@@ -3482,6 +3482,9 @@ how many request workers are busy.
   in the Server's source that asked for the turn. On SQLite, `commit_ms` is the
   part spent in the commit, which waits for the disk. MySQL, MariaDB and
   PostgreSQL pass the turn on before the commit, so it isn't counted there.
+  A commit that takes a second or longer on them is logged as
+  `{"event":"runtime_commit_slow",...}`, with `commit_ms` and the same
+  `operation`. It's `null` for a group of changes with one commit.
 - With SQLite, the running Server keeps SQLite's temporary data in memory and
   creates no files for it in `/var/tmp` or `/tmp`. Schema upgrades sort more
   data and may still use such files

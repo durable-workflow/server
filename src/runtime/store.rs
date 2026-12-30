@@ -253,7 +253,11 @@ impl HeldTurn {
         let held = end.saturating_duration_since(self.since);
         (held >= Self::LONG).then(|| json!({"event":"runtime_transition_held","held_ms":millis(held),"begin_ms":self.begin.map(millis),
             "commit_ms":self.commit.map(|commit| millis(end.saturating_duration_since(commit))),
-            "operation":format!("{}:{}", Self::source(self.at.file()), self.at.line())}))
+            "operation":Self::operation(self.at)}))
+    }
+
+    fn operation(at: &'static std::panic::Location<'static>) -> String {
+        format!("{}:{}", Self::source(at.file()), at.line())
     }
 
     /// The path inside this crate. A program that embeds the Server compiles
@@ -271,7 +275,40 @@ impl Drop for HeldTurn {
     }
 }
 
+/// Logs a commit that takes long on a database that passes the turn on before
+/// it. The next writer waits for it in the database.
+pub(super) struct PassedCommit {
+    since: std::time::Instant,
+    /// The code that asked for the turn. A group's commit has no such place.
+    at: Option<&'static std::panic::Location<'static>>,
+}
+
+impl PassedCommit {
+    fn report(&self, took: Duration) -> Option<Value> {
+        (took >= HeldTurn::LONG).then(|| json!({"event":"runtime_commit_slow","commit_ms":u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            "operation":self.at.map(HeldTurn::operation)}))
+    }
+}
+
+impl Drop for PassedCommit {
+    fn drop(&mut self) {
+        if let Some(report) = self.report(self.since.elapsed()) {
+            eprintln!("{report}");
+        }
+    }
+}
+
 impl TransitionPermit {
+    /// Passes the turn on. The commit follows at once, and ends with the drop
+    /// of what this returns.
+    pub(super) fn pass_on(self) -> PassedCommit {
+        let at = match &self {
+            Self::Exclusive { _held: held, .. } => Some(held.at),
+            Self::Grouping { .. } => None,
+        };
+        PassedCommit { since: std::time::Instant::now(), at }
+    }
+
     fn begun(mut self) -> Self {
         if let Self::Exclusive { _held: held, .. } = &mut self {
             held.begin = Some(held.since.elapsed());
@@ -299,6 +336,10 @@ mod held_turn_tests {
         turn.commit = Some(turn.since + Duration::from_millis(500));
         let report = turn.report(turn.since + Duration::from_millis(5300)).unwrap();
         assert_eq!(report, json!({"event":"runtime_transition_held","held_ms":5300,"begin_ms":7,"commit_ms":4800,
+            "operation":format!("src/runtime/store.rs:{}", at.line())}));
+        let commit = PassedCommit { since: turn.since, at: Some(at) };
+        assert_eq!(commit.report(Duration::from_millis(999)), None);
+        assert_eq!(commit.report(Duration::from_millis(3516)).unwrap(), json!({"event":"runtime_commit_slow","commit_ms":3516,
             "operation":format!("src/runtime/store.rs:{}", at.line())}));
         assert_eq!(HeldTurn::source("/build/git/checkouts/server-1/abc/src/runtime/repair_pass.rs"), "src/runtime/repair_pass.rs");
     }
