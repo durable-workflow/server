@@ -1086,8 +1086,6 @@ where
         payload["cancelled_at"] = json!(DB::optional_instant(&cancelled, "closed_at")?);
         payload["activity_attempt"] = attempt_snapshot;
         if local {
-            payload["execution_mode"] = json!("local");
-            payload["local_activity"] = json!(true);
             payload["workflow_task_id"] = Value::Null;
         }
         if let Some(task_id) = &task_id {

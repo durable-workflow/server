@@ -3218,8 +3218,6 @@ store_methods! {
             payload["cancellation_scope"] = metadata;
         }
         if local {
-            payload["execution_mode"] = json!("local");
-            payload["local_activity"] = json!(true);
             payload["workflow_task_id"] = json!(activity_task);
         }
         let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(&activity_task).fetch_one(&mut **tx).await?;

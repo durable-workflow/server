@@ -7770,6 +7770,13 @@ where
                     payload["activity"][field] = json!(value);
                 }
             }
+            // A prepared local activity, also when no worker reports its end.
+            if options["execution_mode"] == "local" {
+                payload["execution_mode"] = json!("local");
+                payload["local_activity"] = json!(true);
+                payload["activity"]["execution_mode"] = json!("local");
+                payload["activity"]["local_activity"] = json!(true);
+            }
             // `ActivitySnapshot::fromExecution` records a session activity's
             // routing, which SDK replay compares with the authored call.
             if options["worker_session"].is_object() {

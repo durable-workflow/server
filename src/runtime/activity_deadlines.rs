@@ -620,12 +620,6 @@ where
             }
             payload
         };
-        let local_event = |payload: &mut Value| {
-            if local {
-                payload["execution_mode"] = json!("local");
-                payload["local_activity"] = json!(true);
-            }
-        };
         let task = Self::query(DB::ACTIVITY_OPEN_TASK_SQL)
             .bind(&run_id)
             .bind(activity_id)
@@ -710,7 +704,6 @@ where
             if local {
                 payload["retry_reason"] = json!("timeout");
             }
-            local_event(&mut payload);
             Self::append(
                 tx,
                 &run_id,
@@ -761,7 +754,6 @@ where
                     );
                 }
             }
-            local_event(&mut payload);
             let resume = super::activity_results::resolution(&payload, event);
             Self::append(
                 tx,

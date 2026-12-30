@@ -495,8 +495,6 @@ store_methods! {
     /// `ActivitySnapshot::fromExecution` gives a local execution.
     fn local_snapshot(row: &DB::Row) -> Result<Value> {
         let mut snapshot = Self::activity_payload(row)?["activity"].take();
-        snapshot["execution_mode"] = json!("local");
-        snapshot["local_activity"] = json!(true);
         snapshot["payload_codec"] = json!(DB::optional_string(row, "payload_codec")?.unwrap_or_else(|| "avro".to_owned()));
         Ok(snapshot)
     }

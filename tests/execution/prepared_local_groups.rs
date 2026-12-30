@@ -774,3 +774,36 @@ async fn a_scope_cancelled_in_the_runs_cleanup_has_a_cleanup_of_its_own() {
         closes_cancelled(&app, &task).await;
     }
 }
+
+/// A run closes while a member runs and another hasn't started. Their
+/// cancellations say that they were local activities, as their start does.
+#[tokio::test]
+async fn a_closing_run_records_its_open_members_as_local() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "group-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    for terminated in [true, false] {
+        let workflow = format!("closing-{terminated}");
+        let run = start(&app, &workflow).await;
+        let task = claim(&app, "group-worker").await;
+        let (status, body) = checkpoint_group(&app, &task, "group", 1,
+            json!([member("prepare_local_activity", 1, 2, 0), member("prepare_local_activity", 1, 2, 1)])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = prepare(&app, &task, 1, "attempt", member("record_local_activity", 1, 2, 0)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = if terminated {
+            request(&app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({"reason":"stop"})).await
+        } else {
+            finish_task(&app, &task, json!([{"type":"fail_workflow","message":"no","exception_class":"Broken"}])).await
+        };
+        assert!(status.is_success(), "{workflow}: {body}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let cancelled = events(&history, "ActivityCancelled");
+        assert_eq!(cancelled.len(), 2, "{workflow}: {history}");
+        for event in cancelled.into_iter().chain(events(&history, "ActivityScheduled")) {
+            for part in [&event["payload"], &event["payload"]["activity"]] {
+                assert_eq!((&part["local_activity"], &part["execution_mode"]), (&json!(true), &json!("local")), "{workflow}: {event}");
+            }
+        }
+    }
+}
