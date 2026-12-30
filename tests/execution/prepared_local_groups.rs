@@ -819,8 +819,8 @@ async fn a_closing_run_records_its_open_members_as_local() {
 }
 
 /// A scope is cancelled while a group in it runs local activities. The control
-/// of each prepares the scope's delivery where the workflow waits, at the
-/// outermost group. Then the run closes as cancelled, after its cleanup.
+/// of each only stops it. The worker prepares the delivery where the workflow
+/// waits. Then the run closes as cancelled, after its cleanup.
 #[tokio::test]
 async fn a_scopes_cancellation_comes_where_the_workflow_waits_for_a_local_group() {
     use steps_before_cancellation::{call, cancel, checkpoints, clean, closes_cancelled, completes, finish_clean, opens};
