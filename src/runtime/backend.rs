@@ -1079,7 +1079,7 @@ impl Backend for MySql {
     // WorkflowStarted payload before eliminating runs without deadlines.
     const TIMEOUT_CLEANUP_DUE: &str =
         "SELECT r.id FROM workflow_runs r FORCE INDEX (dw_workflow_runs_status_deadline) \
-         STRAIGHT_JOIN workflow_history_events e FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) \
+         STRAIGHT_JOIN workflow_history_events e FORCE INDEX (workflow_history_events_run_id_event_type_sequence_index) \
          ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' \
          WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL \
          AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) \
@@ -1091,7 +1091,7 @@ impl Backend for MySql {
         Ok(row.try_get(field)?)
     }
     const ACTIVITY_HEARTBEAT_CHECKPOINT_SQL: &str = "SELECT payload FROM workflow_history_events \
-        FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) \
+        FORCE INDEX (workflow_history_events_run_id_event_type_sequence_index) \
         WHERE workflow_run_id=$1 AND event_type='ActivityHeartbeatRecorded' \
         AND JSON_TYPE(JSON_EXTRACT(payload,'$.activity_execution_id'))='STRING' \
         AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.activity_execution_id')) AS BINARY)=CAST($2 AS BINARY) \

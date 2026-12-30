@@ -1907,7 +1907,7 @@ CREATE INDEX workflow_failures_source_kind_source_id_index ON public.workflow_fa
 
 CREATE INDEX workflow_failures_workflow_run_id_index ON public.workflow_failures USING btree (workflow_run_id);
 
-CREATE INDEX workflow_history_events_workflow_command_id_index ON public.workflow_history_events USING btree (workflow_command_id);
+CREATE INDEX workflow_history_events_run_id_event_type_sequence_index ON public.workflow_history_events USING btree (workflow_run_id, event_type, sequence);
 
 CREATE INDEX workflow_history_events_workflow_task_id_index ON public.workflow_history_events USING btree (workflow_task_id);
 
@@ -2314,4 +2314,4 @@ ALTER TABLE ONLY public.workflow_messages
 ALTER TABLE ONLY public.workflow_search_attributes
     ADD CONSTRAINT workflow_search_attributes_workflow_run_id_foreign FOREIGN KEY (workflow_run_id) REFERENCES public.workflow_runs(id) ON DELETE CASCADE;
 
-INSERT INTO public.dw_server_schema VALUES ('rust-development', 35);
+INSERT INTO public.dw_server_schema VALUES ('rust-development', 36);

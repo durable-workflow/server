@@ -26,7 +26,7 @@ const TEXTS: [(&str, &str); 15] = [
      "This database has no tables of the Server yet. Start the Server once, or run the command schema-bootstrap. \
       Also check that DB_CONNECTION and DB_DATABASE name the right database."),
     ("native_schema_too_old",
-     "This database is older than Server 3.76.0. Stop every Server, make a backup, and start the image durableworkflow/server:3.76.0 once. \
+     "This database is older than Server 3.77.0. Stop every Server, make a backup, and start the image durableworkflow/server:3.81.0 once. \
       It upgrades the database, or says what has to come first. Then start this version."),
     ("native_schema_upgrade_incomplete",
      "An upgrade of this database was interrupted. Start the Server again. It goes on where it stopped."),

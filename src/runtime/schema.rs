@@ -10,12 +10,12 @@ use tokio::sync::OnceCell;
 
 use super::{Result, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
 
-/// The schema of Server 3.76.0.
+/// The schema of Server 3.77.0 to 3.81.0.
 pub(super) const PREVIOUS: Previous = Previous {
-    version: 34,
-    checksum: "6073232dbe2ff831c53ddccc287c05d916baf792c5ec68988ef3cb11c7d13d7d68e7e83414bc35aadd54329aeb8eaa90",
+    version: 35,
+    checksum: "1a1399ac7aedc1f0a03636a3a884f93ac58676dbf079d84cb0b59d62ce8adc14d4280e3e286f9acab9da3ef9d056bfdb",
 };
-const STEP: &str = include_str!("../../migrations/sqlite/0035_from_3.76.sql");
+const STEP: &str = include_str!("../../migrations/sqlite/0036_from_3.77.sql");
 
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
@@ -462,7 +462,7 @@ mod tests {
     }
 
     /// A database that is marked and recorded as the schema before this one.
-    /// It lacks what the step removes. `scripts/ci/schema_upgrade.py` upgrades
+    /// `scripts/ci/schema_upgrade.py` upgrades
     /// the database of a released image.
     async fn previous_database(path: &Path, mode: SqliteJournalMode) {
         let mut connection = SqliteConnection::connect_with(
@@ -470,8 +470,8 @@ mod tests {
         ).await.unwrap();
         bootstrap(&mut connection).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
-            INSERT INTO dw_query_cache(\"key\",value,expiration) VALUES ('kept','',9999999999),('dw-native-offer-key:a','',9999999999),('dw-native-offer-receipt:a','',9999999999);
-            CREATE TABLE jobs (id INTEGER PRIMARY KEY);
+            DROP INDEX workflow_history_events_run_id_event_type_sequence_index;
+            CREATE INDEX \"workflow_history_events_workflow_command_id_index\" on \"workflow_history_events\" (\"workflow_command_id\");
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=X'{}';",
             PREVIOUS.checksum, version=PREVIOUS.version)))
@@ -479,8 +479,7 @@ mod tests {
         connection.close().await.unwrap();
     }
 
-    /// What the step keeps: a namespace and, in the cache, all but the records of offered tasks.
-    const KEPT: &str = "SELECT description FROM workflow_namespaces WHERE name='kept' UNION ALL SELECT \"key\" FROM dw_query_cache";
+    const KEPT: &str = "SELECT description FROM workflow_namespaces WHERE name='kept'";
 
     async fn reason<T>(result: Result<T>) -> &'static str {
         match result {
@@ -541,7 +540,7 @@ mod tests {
             let (one, two, three) = tokio::join!(open(), open(), open());
             for runtime in [one, two, three] {
                 let runtime = runtime.unwrap();
-                assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(runtime.sqlite_pool()).await.unwrap(), ["from before", "kept"]);
+                assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(runtime.sqlite_pool()).await.unwrap(), ["from before"]);
                 runtime.close().await;
             }
         }
@@ -639,7 +638,7 @@ mod tests {
         assert_eq!(report["status"], "upgraded");
         assert_eq!(journal_and_bytes(&upgraded).await.0, "delete");
         let mut connection = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&upgraded)).await.unwrap();
-        assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(&mut connection).await.unwrap(), ["from before", "kept"]);
+        assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(&mut connection).await.unwrap(), ["from before"]);
         connection.close().await.unwrap();
     }
 }

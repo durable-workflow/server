@@ -4685,8 +4685,9 @@ where
         if !link_matches {
             return Ok(None);
         }
-        // The command started exactly one run.
-        let starts = Self::scalar("SELECT COUNT(*) FROM workflow_history_events WHERE workflow_command_id=$1 AND event_type='WorkflowStarted'")
+        // The command started the run.
+        let starts = Self::scalar("SELECT COUNT(*) FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' AND workflow_command_id=$2")
+            .bind(run_id)
             .bind(command_id)
             .fetch_one(&mut *connection)
             .await?;
