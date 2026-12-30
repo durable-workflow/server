@@ -66,11 +66,11 @@ runs its handler and answers it:
 
 A completion answers every open update and goes on with the workflow in the same
 command list. The answers come first, in the order of the updates, and take no
-`sequence`. If a handler cancels a scope, `request_scope_cancellation` stands
-directly before that update's answer, and the completion ends with the answers:
-the workflow goes on in the next task, which brings the cancellation. An update that
-its handler refuses, or whose handler throws, is answered with `fail_update`, and
-the workflow goes on. When replay reaches an answered update whose handler throws
+`sequence`. If a handler cancels a scope, `request_scope_cancellation` has the
+update's `update_id` and stands directly before that update's answer, and the
+completion ends with the answers: the workflow goes on in the next task, which brings
+the cancellation. An update that its handler refuses, or whose handler throws, is
+answered with `fail_update`, and the workflow goes on. When replay reaches an answered update whose handler throws
 again, it ignores the exception.
 
 A worker that dies, or that reports its task as failed, has answered nothing. The

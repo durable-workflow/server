@@ -825,8 +825,9 @@ HTTP signals that use it are refused with `422 request_id_reserved`. See the
 `server_capabilities.cancellation_scopes` version 1 and
 `capabilities.cancellation_scopes`) cancels a cancellation scope that the
 worker opened earlier in the run through `…/cancellation-scopes/open`. It
-takes a `scope_id`, an optional `reason` and an optional
-`cleanup_timeout_seconds` (1 to 3600, default 30). Activities, timers,
+takes a `scope_id`, an optional `reason`, an optional
+`cleanup_timeout_seconds` (1 to 3600, default 30) and, if an update's handler asks,
+that update's `update_id`. Activities, timers,
 child workflows, prepared local activities and signal and condition waits
 join a scope with `cancellation_scope_id`. The completion records the
 scope's request and `ScopeCancellationRequested` at the command's sequence,

@@ -1455,17 +1455,25 @@ where
     }
 
     /// Each update command answers another update that a task of this run has
-    /// applied and that has no answer yet.
+    /// applied and that has no answer yet. A handler asks for a scope's
+    /// cancellation only while its update is open like that, too.
     pub(super) async fn validate_update_commands(tx: &mut Transaction<'_, DB>, run_id: &str, commands: &[Value]) -> Result<()> {
         let invalid = || refuse(StatusCode::CONFLICT, "invalid_commands");
         let mut seen = std::collections::BTreeSet::new();
-        for command in commands.iter().filter(|command| answers_update(command)) {
+        for command in commands {
+            let answers = answers_update(command);
+            let asks = command["type"] == "request_scope_cancellation" && !command["update_id"].is_null();
+            if !answers && !asks {
+                continue;
+            }
             let update_id = command["update_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?;
-            if !seen.insert(update_id)
-                || Self::query("SELECT id FROM workflow_updates WHERE id=$1 AND workflow_run_id=$2 AND status='accepted' AND applied_at IS NOT NULL")
-                    .bind(update_id).bind(run_id).fetch_optional(&mut **tx).await?.is_none()
-            {
+            if answers && !seen.insert(update_id) {
                 return Err(invalid());
+            }
+            if Self::query("SELECT id FROM workflow_updates WHERE id=$1 AND workflow_run_id=$2 AND status='accepted' AND applied_at IS NOT NULL")
+                .bind(update_id).bind(run_id).fetch_optional(&mut **tx).await?.is_none()
+            {
+                return Err(if asks { refuse(StatusCode::CONFLICT, "scope_cancellation_update_not_open") } else { invalid() });
             }
         }
         Ok(())

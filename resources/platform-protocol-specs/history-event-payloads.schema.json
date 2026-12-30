@@ -6,7 +6,7 @@
   "type": "object",
   "x-durable-workflow-catalog-entry": "history_event_payloads",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 25,
+  "x-durable-workflow-catalog-version": 26,
   "x-durable-workflow-evolution-rule": "parallel_primitive_only",
   "x-durable-workflow-object-families": [
     {
@@ -2547,7 +2547,7 @@
       "ScopeCancellationRequested": {
         "type": "object",
         "x-durable-workflow-replay-kind": "step",
-        "description": "The workflow asked to cancel one of its cancellation scopes.",
+        "description": "The workflow, or the handler of one of its updates, asked to cancel one of its cancellation scopes.",
         "additionalProperties": true,
         "required": [
           "schema",
@@ -2588,6 +2588,10 @@
           },
           "cleanup_timeout_seconds": {
             "type": "integer"
+          },
+          "update_id": {
+            "type": "string",
+            "description": "The update whose handler asked. Absent if the workflow itself did."
           },
           "task": {
             "type": "object"

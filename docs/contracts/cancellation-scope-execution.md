@@ -210,6 +210,7 @@ Such a function only says when the cancellation arrives:
 | `scope_id` | Required. A scope of this run opened before the batch. Not `root`. |
 | `reason` | Optional string of at most 1000 characters, or null. |
 | `cleanup_timeout_seconds` | Optional integer from 1 to 3600. Default 30. |
+| `update_id` | Set if an update's handler asks, and only then: the update's ID, as in `UpdateAccepted`. The update has to be applied and unanswered before the commands of the request. They may answer it. |
 
 Refusals record nothing:
 
@@ -221,6 +222,7 @@ Refusals record nothing:
 | `scope_id` is `root` | 409 `root_scope_requires_run_cancellation` |
 | The scope is unknown or not yet opened | 409 `operation_scope_not_recorded` |
 | The scope's or the run's authority has expired | 409 `cancellation_scope_authority_expired` |
+| `update_id` names no applied and unanswered update of this run | 409 `scope_cancellation_update_not_open` |
 
 The command takes the next authored sequence. The completion appends:
 
@@ -236,7 +238,8 @@ The command takes the next authored sequence. The completion appends:
    `sequence`. It carries `workflow_run_id`, `scope_id`, `request_outcome`
    (`accepted`, or `existing` when the scope already held a request),
    `request_id`, `request_history_event_id`, `reason`,
-   `cleanup_timeout_seconds` and the completing `task` snapshot.
+   `cleanup_timeout_seconds`, the command's `update_id` if it has one, and the
+   completing `task` snapshot.
 
 An accepted request raises the run's scope recovery horizon. After an accepted
 or an `existing` request, if the run stays open with no ready or leased workflow
@@ -247,7 +250,10 @@ lists it in `created_task_ids`. A batch that also closes the run or continues
 it as new creates no task.
 
 Replay matches the command to `ScopeCancellationRequested` at its sequence. A
-different scope at that sequence is a nondeterminism error.
+different scope at that sequence is a nondeterminism error. `update_id` says whose
+request it is: with it, the handler of that update asked, and without it the
+workflow's own code. The place in history doesn't say so, because one task can
+answer an update and also cancel a scope itself.
 
 ## Delivery
 
