@@ -823,18 +823,21 @@ async fn a_closing_run_records_its_open_members_as_local() {
 /// outermost group. Then the run closes as cancelled, after its cleanup.
 #[tokio::test]
 async fn a_scopes_cancellation_comes_where_the_workflow_waits_for_a_local_group() {
-    use steps_before_cancellation::{call, cancel, clean, closes_cancelled, completes, finish_clean, opens};
+    use steps_before_cancellation::{call, cancel, checkpoints, clean, closes_cancelled, completes, finish_clean, opens};
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let registered = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"php",
-        "supported_workflow_types":["echo"],"supported_activity_types":["clean","greet-1"],
+        "supported_workflow_types":["echo"],"supported_activity_types":["clean","greet-0"],
         "capabilities":["cooperative_cancellation","cancellation_scopes",PREPARED,GROUPS]}), "1.20").await;
     assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
     // The members of each group, which starts at the second step, and the
-    // local activity that hears of the cancellation first.
+    // local activity that hears of the cancellation first. A remote activity
+    // that fails before the request decides its group: the workflow caught that
+    // in the scope, and waits for its next step there.
     for (shape, members, asked) in [("all", ["local", "local"].as_slice(), 0), ("all", &["local", "local"], 1), ("beside-a-timer", &["local", "timer"], 0),
         ("beside-an-activity", &["local", "activity"], 0), ("group-in-a-group", &["local", "local", "timer"], 0),
-        ("group-in-a-group", &["local", "local", "timer"], 1)]
+        ("group-in-a-group", &["local", "local", "timer"], 1), ("failed", &["fails", "local"], 0),
+        ("failed-group-in-a-group", &["local", "fails", "timer"], 0)]
     {
         let workflow = format!("{shape}-{asked}");
         let run = start(&app, &workflow).await["run_id"].clone();
@@ -849,10 +852,10 @@ async fn a_scopes_cancellation_comes_where_the_workflow_waits_for_a_local_group(
             }
             let mut command = match members[index as usize] {
                 "timer" => json!({"type":"start_timer","delay_seconds":3600}),
-                "activity" => plain("schedule_activity", None),
+                "activity" | "fails" => plain("schedule_activity", None),
                 _ => plain(if preparing { "prepare_local_activity" } else { "record_local_activity" }, None),
             };
-            let path = if shape == "group-in-a-group" && index < 2 { json!([outer, entry(2, 2, index)]) } else { json!([outer]) };
+            let path = if shape.ends_with("group-in-a-group") && index < 2 { json!([outer, entry(2, 2, index)]) } else { json!([outer]) };
             let nearest = path.as_array().unwrap().last().unwrap().as_object().unwrap().clone();
             command.as_object_mut().unwrap().extend(nearest);
             command["parallel_group_path"] = path;
@@ -867,6 +870,14 @@ async fn a_scopes_cancellation_comes_where_the_workflow_waits_for_a_local_group(
             assert_eq!(status, StatusCode::OK, "{workflow}: {prepared}");
             attempts.push(prepared["activity_attempt_id"].as_str().unwrap().to_owned());
         }
+        let failed = members.contains(&"fails");
+        if failed {
+            let activity = cooperative_poll(&app, "activity").await;
+            let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
+                json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":activity["lease_owner"],
+                    "failure":{"message":"no","type":"No","non_retryable":true}}), "1.20").await;
+            assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{workflow}: {body}");
+        }
         let run_request = cancel(&app, &database, &workflow).await;
         attempts.rotate_left(asked);
         for attempt in &attempts {
@@ -875,17 +886,21 @@ async fn a_scopes_cancellation_comes_where_the_workflow_waits_for_a_local_group(
                 (StatusCode::OK, &json!("cancellation_scope_requested"), &json!(true)), "{workflow}: {fenced}");
         }
         let history = run_history(&app, &json!(workflow), &run).await;
-        let prepared = events(&history, "CancellationScopeDeliveryPrepared");
-        assert_eq!(prepared.len(), 1, "{workflow}: {history}");
-        let place = &prepared[0]["payload"];
-        assert_eq!((&place["call_kind"], &place["sequence"], &place["sequence_span"]), (&json!("parallel"), &json!(2), &json!(size)), "{workflow}: {place}");
-        let request_id = &events(&history, "CancellationScopeRequested")[0]["payload"]["request_id"];
-        let (status, delivered) = call(&app, &task, "cancellation-scopes/deliver",
-            json!({"scope_id":scope,"request_id":request_id,"sequence":2,"call_kind":"parallel","sequence_span":size})).await;
-        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {delivered}");
+        assert!(events(&history, "CancellationScopeDeliveryPrepared").is_empty(), "{workflow}: {history}");
+        // Only the worker knows where its workflow waits.
+        let (kind, sequence, span) = if failed { ("activity", 2 + size, 1) } else { ("parallel", 2, size) };
+        if failed {
+            checkpoints(&app, &task, "after", sequence, &json!([scoped(plain("schedule_activity", None), Some(&scope))])).await;
+        }
+        let place = json!({"scope_id":scope,"request_id":events(&history, "CancellationScopeRequested")[0]["payload"]["request_id"],
+            "sequence":sequence,"call_kind":kind,"sequence_span":span});
+        for (route, done) in [("prepare", "prepared"), ("deliver", "delivered")] {
+            let (status, answer) = call(&app, &task, &format!("cancellation-scopes/{route}"), place.clone()).await;
+            assert_eq!((status, &answer[done]), (StatusCode::OK, &json!(true)), "{workflow}: {answer}");
+        }
         // The cancellation leaves the scope, and the workflow cleans up.
         let (status, delivered) = call(&app, &task, "deliver-cancellation",
-            json!({"request_id":run_request,"sequence":2 + size,"call_kind":"cancellation_scope"})).await;
+            json!({"request_id":run_request,"sequence":sequence + span,"call_kind":"cancellation_scope"})).await;
         assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {delivered}");
         completes(&app, &task, json!([clean()])).await;
         finish_clean(&app).await;
