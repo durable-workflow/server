@@ -294,6 +294,7 @@ const SCOPE_MARKERS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_
 /// may sort the whole rest of the history for each page.
 const SCOPE_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence";
 const SCOPE_PAGE: i64 = 2000;
+const NEXT_EVENT_SQL: &str = "SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 1";
 
 /// The run whose history [`begin_with_history`](super::store::Store::begin_with_history)
 /// reads: that of a task.
@@ -604,23 +605,25 @@ fn run_ends(events: &[Event], run: &RunFacts) -> Option<DateTime<Utc>> {
 }
 
 /// When the cleanup time of a prepared scope ends. It started with the
-/// preparation; without a time of its own it counts as over, so the run goes on.
-fn cleanup_end(events: &[Event], run: &RunFacts, preparation: &Event) -> DateTime<Utc> {
-    instant(&preparation.payload[cleanup_time::ENDS]).unwrap_or_else(|| {
-        let request = preparation.payload["scope_id"].as_str().and_then(|scope| accepted(events, scope).ok().flatten());
-        cleanup_time::end(request.map_or(&Value::Null, |request| &request.payload), preparation.recorded_at.unwrap_or_default(), run_ends(events, run))
+/// preparation, or for a local activity that stopped before it, with that stop.
+/// Without a time of its own it counts as over, so the run goes on.
+fn cleanup_end(events: &[Event], run: &RunFacts, began: &Event) -> DateTime<Utc> {
+    instant(&began.payload[cleanup_time::ENDS]).unwrap_or_else(|| {
+        let scope = began.payload["scope_id"].as_str().or_else(|| began.payload["cancellation_scope"]["scope_id"].as_str());
+        let request = scope.and_then(|scope| accepted(events, scope).ok().flatten());
+        cleanup_time::end(request.map_or(&Value::Null, |request| &request.payload), began.recorded_at.unwrap_or_default(), run_ends(events, run))
     })
 }
 
 /// Until when a prepared scope waits for its steps to stop, at the latest: as
 /// long as its cleanup time lasts, and in a cancelled run no longer than the
 /// run itself waits, so that the run still gets its cleanup (Server #2095).
-fn wait_end(events: &[Event], run: &RunFacts, preparation: &Event) -> DateTime<Utc> {
-    let own = cleanup_end(events, run, preparation);
+fn wait_end(events: &[Event], run: &RunFacts, began: &Event) -> DateTime<Utc> {
+    let own = cleanup_end(events, run, began);
     let Some(request) = run_request(events, run) else {
         return own;
     };
-    let begun = preparation.recorded_at.max(request.recorded_at).unwrap_or_default();
+    let begun = began.recorded_at.max(request.recorded_at).unwrap_or_default();
     instant(&request.payload["cancellation"]["cleanup_deadline_at"])
         .map_or(own, |ends| own.min(super::cleanup_lease::wait_limit(begun, ends)))
 }
@@ -1216,8 +1219,6 @@ pub(super) struct Boundary {
     span: i64,
     operation_sequence: Option<i64>,
     operation_span: i64,
-    /// A local member's control prepares without renewing its claim.
-    renew_hosting: bool,
     /// Whether the worker reads the end of the cleanup time from the event.
     cleanup_ends: bool,
 }
@@ -1225,7 +1226,7 @@ pub(super) struct Boundary {
 impl Boundary {
     /// The boundary of a run's own cancellation.
     pub(super) fn new(sequence: i64, kind: &str, span: i64, operation_sequence: Option<i64>, operation_span: i64) -> Self {
-        Self { sequence, kind: kind.to_owned(), span, operation_sequence, operation_span, renew_hosting: true, cleanup_ends: false }
+        Self { sequence, kind: kind.to_owned(), span, operation_sequence, operation_span, cleanup_ends: false }
     }
 }
 
@@ -1987,9 +1988,10 @@ store_methods! {
             Some(cache) if cache.run_id == run_id => cache.events,
             _ => Arc::new(Vec::new()),
         };
+        let mut after = events.last().map_or(0, |event| event.sequence);
         loop {
-            let after = events.last().map_or(0, |event| event.sequence);
-            let rows = Self::query(SCOPE_EVENTS_SQL).bind(run_id).bind(after).bind(after + SCOPE_PAGE).fetch_all(&mut **tx).await?;
+            let end = after + SCOPE_PAGE;
+            let rows = Self::query(SCOPE_EVENTS_SQL).bind(run_id).bind(after).bind(end).fetch_all(&mut **tx).await?;
             #[cfg(test)]
             history_cache::ROWS_READ.with(|read| read.set(read.get() + rows.len()));
             if !rows.is_empty() {
@@ -1997,10 +1999,18 @@ store_methods! {
                 fetched.iter_mut().for_each(drop_user_data);
                 Arc::make_mut(&mut events).extend(fetched);
             }
-            // A run numbers its events without a gap, so a short page is the last.
+            after = end;
+            // A short page is the last, unless an imported history lacks an event.
             if (rows.len() as i64) < SCOPE_PAGE {
-                tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
-                return Ok(events);
+                let written = tx.history_sequences.get(run_id).is_some_and(|last| *last <= end);
+                let next = if written { None } else {
+                    Self::query(NEXT_EVENT_SQL).bind(run_id).bind(end).fetch_optional(&mut **tx).await?
+                };
+                let Some(next) = next else {
+                    tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
+                    return Ok(events);
+                };
+                after = DB::number(&next, "sequence")? - 1;
             }
         }
     }
@@ -2251,7 +2261,6 @@ store_methods! {
             span: body["sequence_span"].as_i64().unwrap_or(1),
             operation_sequence: body["operation_sequence"].as_i64(),
             operation_span: body["operation_sequence_span"].as_i64().unwrap_or(1),
-            renew_hosting: true,
             cleanup_ends: cleanup_time::accepted_by(&body),
         };
         let mut tx = self.begin_with_history(TASK_RUN, task_id).await?;
@@ -2399,7 +2408,7 @@ store_methods! {
             }
             for member in &reference.activity_members {
                 let execution = member["activity_execution_id"].as_str().unwrap_or_default();
-                match Self::scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution, reference).await {
+                match Self::scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution, &reference.scope_id, &reference.request_id, Some(&reference.event_id)).await {
                     Ok(mut receipt) => {
                         receipt["sequence"] = member["sequence"].clone();
                         receipt["activity_execution_id"] = member["activity_execution_id"].clone();
@@ -2453,15 +2462,12 @@ store_methods! {
         Self::query("UPDATE workflow_tasks SET status='leased',leased_at=$1,lease_owner=$2,lease_expires_at=$3,attempt_count=$4,payload=$5 WHERE id=$6")
             .bind(DB::bind_time(at)).bind(task_id).bind(DB::bind_time(at + chrono::Duration::seconds(tx.workflow_task_lease_seconds)))
             .bind(attempt).bind(DB::document(&leased)).bind(task_id).execute(&mut **tx).await?;
-        let mut answer = Ok(Value::Null);
         for preparing in [true, false] {
-            if answer.is_ok() {
-                answer = Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, task_id, attempt, scope_id, &request, boundary, preparing)).await;
-            }
+            Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, task_id, attempt, scope_id, &request, boundary, preparing)).await?;
         }
         Self::query("UPDATE workflow_tasks SET status='ready',leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,attempt_count=$1,payload=$2 WHERE id=$3")
             .bind(attempt - 1).bind(DB::document(&payload)).bind(task_id).execute(&mut **tx).await?;
-        answer.map(|_| ())
+        Ok(())
     }
 
     /// A run waits for a cancelled scope only until its cancellation has been
@@ -2520,10 +2526,8 @@ store_methods! {
                     return Err(no(invalid));
                 }
             }
-            if boundary.renew_hosting {
-                let until = cleanup_end_of(&events, &facts, existing.payload["preparation_history_event_id"].as_str().unwrap_or(&existing.id));
-                Self::renew_hosting(tx, run_id, task_id, until).await?;
-            }
+            let until = cleanup_end_of(&events, &facts, existing.payload["preparation_history_event_id"].as_str().unwrap_or(&existing.id));
+            Self::renew_hosting(tx, run_id, task_id, until).await?;
             return Ok(existing);
         }
         if preparing && position_reserved(&events, &scopes, boundary.sequence, None)? {
@@ -2579,6 +2583,7 @@ store_methods! {
             if events.iter().any(|event| {
                 matches!(event.kind.as_str(), "ActivityCancelled" | "TimerCancelled" | "SignalWaitCancelled" | "ConditionWaitCancelled")
                     && event.payload["cancellation_scope"]["scope_id"] == scope_id
+                    && event.payload["local_activity"] != true
             }) {
                 return Err(no("cancellation_scope_preparation_after_effect"));
             }
@@ -2599,9 +2604,7 @@ store_methods! {
         let kind = if preparing { "CancellationScopeDeliveryPrepared" } else { "CancellationScopeDelivered" };
         let event_id = Self::append_returning(tx, run_id, kind, payload.clone(), Some(task_id), None).await?;
         Self::scope_progress(tx, run_id).await?;
-        if boundary.renew_hosting {
-            Self::renew_hosting(tx, run_id, task_id, Some(until)).await?;
-        }
+        Self::renew_hosting(tx, run_id, task_id, Some(until)).await?;
         if !preparing {
             let (run, _) = Self::scope_run(tx, run_id).await?;
             Self::release_held_activities(tx, &run).await?;
@@ -3067,7 +3070,7 @@ store_methods! {
     /// `ScopedActivityCancellation::fence`.
     #[allow(clippy::too_many_arguments)]
     async fn scoped_activity_fence(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
-        execution_id: &str, reference: &Reference) -> Result<Value>
+        execution_id: &str, scope_id: &str, request_id: &str, preparation_id: Option<&str>) -> Result<Value>
     {
         let execution = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(execution_id).fetch_optional(&mut **tx).await?
             .filter(|execution| DB::string(execution, "workflow_run_id").is_ok_and(|run| run == run_id))
@@ -3090,11 +3093,10 @@ store_methods! {
         let (_, facts) = Self::scope_run(tx, run_id).await?;
         let events = Self::scope_events(tx, run_id).await?;
         let scopes = scopes(&events, run_id)?;
-        let scope_id = reference.scope_id.as_str();
         let context = context(&events, &scopes, run_id, scope_id)?
-            .filter(|context| context_request(context) == Some(reference.request_id.as_str()))
+            .filter(|context| context_request(context) == Some(request_id))
             .ok_or_else(|| no("cancellation_scope_request_mismatch"))?;
-        authority(&facts, &events, &scopes, scope_id)?.usable()?;
+        let deadline = authority(&facts, &events, &scopes, scope_id)?.usable()?;
         let request = accepted(&events, scope_id)?.ok_or_else(|| no("cancellation_scope_request_history_invalid"))?;
         if find(&scopes, scope_id).is_some_and(|scope| scope.shield) && !request.payload["parent_scope_id"].is_null() {
             return Err(no("cancellation_scope_parent_shielded"));
@@ -3105,7 +3107,10 @@ store_methods! {
         {
             return Err(no("cancellation_scope_activity_membership_mismatch"));
         }
-        let preparation = self::reference(&events, &scopes, &facts, scope_id, Some(&reference.event_id))?;
+        let preparation = match preparation_id {
+            Some(id) => Some(self::reference(&events, &scopes, &facts, scope_id, Some(id))?.ok_or_else(|| no("cancellation_scope_delivery_not_prepared"))?),
+            None => None,
+        };
         if let Some(preparation) = &preparation
             && pending(&events, &scopes, &facts, preparation, None)?
         {
@@ -3129,26 +3134,27 @@ store_methods! {
         if events.iter().any(|event| settled_by_the_run(event) && event.payload["activity_execution_id"] == execution_id) {
             return Ok(unfenced);
         }
-        let preparation = preparation.ok_or_else(|| no("cancellation_scope_delivery_not_prepared"))?;
         let sequence = DB::number(&execution, "sequence")?;
-        if !preparation.activity_members.iter().any(|member| member["activity_execution_id"] == execution_id && member["sequence"] == sequence) {
+        if preparation.as_ref().is_some_and(|preparation| !preparation.activity_members.iter()
+            .any(|member| member["activity_execution_id"] == execution_id && member["sequence"] == sequence))
+        {
             return Err(no("cancellation_scope_activity_not_prepared"));
         }
         let metadata = json!({"schema": ACTIVITY_SCOPE_SCHEMA, "workflow_run_id": run_id, "scope_id": scope_id,
-            "request_id": reference.request_id, "request_history_event_id": request.id, "cancellation": context,
-            "authority_deadline_at": preparation.authority_deadline_at});
+            "request_id": request_id, "request_history_event_id": request.id, "cancellation": context,
+            "authority_deadline_at": preparation.map_or(deadline, |preparation| preparation.authority_deadline_at)});
         let existing = events.iter().find(|event| event.kind == "ActivityCancelled" && event.payload["activity_execution_id"] == execution_id).cloned();
         let event = match existing {
             Some(existing) => {
                 let original = existing.payload["cancellation_scope"]["request_id"].as_str()
                     .or_else(|| existing.payload.get("cancellation_scope").is_none().then_some(existing.command_id.as_deref()).flatten());
-                if original != Some(reference.request_id.as_str()) {
+                if original != Some(request_id) {
                     return Err(no("activity_cancellation_owned_by_another_request"));
                 }
                 existing
             }
             None if matches!(status.as_str(), "pending" | "running") => {
-                Self::record_scoped_activity_cancellation(tx, run_id, &execution, attempt_row.as_ref(), &reference.request_id, metadata, task_id).await?
+                Self::record_scoped_activity_cancellation(tx, run_id, &execution, attempt_row.as_ref(), request_id, metadata, task_id).await?
             }
             None => return Err(no("cancellation_scope_activity_terminal_history_not_recorded")),
         };
@@ -3618,65 +3624,22 @@ store_methods! {
         Ok(scoped_cleanup(&events, &scopes, &facts, proof, sequence, operation_scope))
     }
 
-    /// `PortableLocalActivityControl::observe` for a prepared local member
-    /// of a requested scope: the scope's delivery, or that of the outermost
-    /// unshielded ancestor whose request is not yet delivered, is prepared at
-    /// the member's sequence on the hosting claim, without renewing it, and
-    /// the member is fenced under its scope's request. None when the scope
-    /// holds no request.
+    /// Stops a prepared local member of a requested scope, under its scope's
+    /// request and on the hosting claim, without renewing it. It prepares no
+    /// delivery: only the worker knows where its workflow waits, or will wait
+    /// next. None when the scope holds no request.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn local_scope_control(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
-        execution_id: &str, sequence: i64, scope_id: &str) -> Result<Option<std::result::Result<(), &'static str>>>
+    pub(super) async fn stop_scoped_local(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
+        execution_id: &str, scope_id: &str) -> Result<Option<std::result::Result<(), &'static str>>>
     {
-        let events = Self::scope_events(tx, run_id).await?;
-        let tree = scopes(&events, run_id)?;
-        let Some(scope) = context(&events, &tree, run_id, scope_id)? else {
+        let request = {
+            let events = Self::scope_events(tx, run_id).await?;
+            context(&events, &scopes(&events, run_id)?, run_id, scope_id)?.as_ref().and_then(context_request).map(str::to_owned)
+        };
+        let Some(request) = request else {
             return Ok(None);
         };
-        let Some(request_id) = context_request(&scope).map(str::to_owned) else {
-            return Ok(Some(Err("cancellation_scope_request_history_invalid")));
-        };
-        let lineage = |context: &Value| context["lineage"].as_array().cloned().unwrap_or_default();
-        let mut delivery = (scope_id.to_owned(), request_id.clone());
-        let mut address = scope_id.to_owned();
-        while let Some(current) = find(&tree, &address).filter(|current| !current.shield) {
-            address = current.parent.clone();
-            if address == ROOT {
-                continue;
-            }
-            let Some(ancestor) = context(&events, &tree, run_id, &address)? else {
-                continue;
-            };
-            if recorded(&events, &tree, &address)?.is_some() {
-                continue;
-            }
-            let (outer, inner) = (lineage(&ancestor), lineage(&scope));
-            if ancestor["root_context"] != scope["root_context"] || inner.len() < outer.len() || inner[..outer.len()] != outer[..] {
-                return Ok(Some(Err("cancellation_scope_control_lineage_mismatch")));
-            }
-            let Some(ancestor_request) = context_request(&ancestor) else {
-                return Ok(Some(Err("cancellation_scope_request_history_invalid")));
-            };
-            delivery = (address.clone(), ancestor_request.to_owned());
-        }
-        let boundary = Boundary { sequence, kind: "local_activity".to_owned(), span: 1, operation_sequence: None, operation_span: 1, renew_hosting: false, cleanup_ends: false };
-        let preparation = match Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, owner, attempt, &delivery.0, &delivery.1, &boundary, true)).await {
-            Ok(response) if response["prepared"] == true => response["preparation_history_event_id"].as_str().map(str::to_owned)
-                .or_else(|| response["history_event_id"].as_str().map(str::to_owned)),
-            Ok(_) => None,
-            Err(RuntimeError::Refused { reason, .. }) => return Ok(Some(Err(reason))),
-            Err(error) => return Err(error),
-        };
-        let Some(preparation) = preparation else {
-            return Ok(Some(Err("cancellation_scope_control_preparation_refused")));
-        };
-        let events = Self::scope_events(tx, run_id).await?;
-        let tree = scopes(&events, run_id)?;
-        let (_, facts) = Self::scope_run(tx, run_id).await?;
-        let Some(reference) = reference(&events, &tree, &facts, scope_id, Some(&preparation))? else {
-            return Ok(Some(Err("cancellation_scope_delivery_not_prepared")));
-        };
-        match Self::scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution_id, &reference).await {
+        match Self::scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution_id, scope_id, &request, None).await {
             Ok(_) => Ok(Some(Ok(()))),
             Err(RuntimeError::Refused { reason, .. }) => Ok(Some(Err(reason))),
             Err(error) => Err(error),
@@ -3860,8 +3823,8 @@ fn stop_receipt<'a>(events: &'a [Event], facts: &RunFacts, cancelled: &Event) ->
 /// with the run's cancellation. Its worker repeats an unanswered confirmation
 /// of the stop until then.
 pub(super) fn stop_deadline(events: &[Event], facts: &RunFacts, cancelled: &Event) -> Option<DateTime<Utc>> {
-    match stopping_preparation(events, cancelled) {
-        Some(preparation) => preparation.map(|preparation| cleanup_end(events, facts, preparation)),
+    match scope_stop(events, cancelled) {
+        Some(began) => Some(cleanup_end(events, facts, began)),
         None => instant(&run_context(events, facts)?["cleanup_deadline_at"]),
     }
 }
@@ -3869,20 +3832,22 @@ pub(super) fn stop_deadline(events: &[Event], facts: &RunFacts, cancelled: &Even
 /// Until when the delivery waits for a cancelled activity to stop, at the
 /// latest.
 pub(super) fn stop_limit(events: &[Event], facts: &RunFacts, cancelled: &Event) -> Option<DateTime<Utc>> {
-    match stopping_preparation(events, cancelled) {
-        Some(preparation) => preparation.map(|preparation| wait_end(events, facts, preparation)),
+    match scope_stop(events, cancelled) {
+        Some(began) => Some(wait_end(events, facts, began)),
         None => Some(super::cleanup_lease::wait_limit(cancelled.recorded_at?, stop_deadline(events, facts, cancelled)?)),
     }
 }
 
-/// The preparation that cancelled an activity of a scope; `None` if the run's
-/// own cancellation did.
-fn stopping_preparation<'a>(events: &'a [Event], cancelled: &Event) -> Option<Option<&'a Event>> {
+/// With which event the wait for a scope's cancelled activity began: with the
+/// preparation, or for a local activity that stopped before it, with its own
+/// cancellation. `None` if the run's cancellation stopped it.
+fn scope_stop<'a>(events: &'a [Event], cancelled: &'a Event) -> Option<&'a Event> {
     let scope_id = &cancelled.payload.get("cancellation_scope")?["scope_id"];
     Some(events.iter().rev()
         .find(|event| event.kind == "CancellationScopeDeliveryPrepared" && event.sequence < cancelled.sequence
             && (event.payload["scope_id"] == *scope_id
-                || event.payload["descendant_members"].as_array().into_iter().flatten().any(|member| member["scope_id"] == *scope_id))))
+                || event.payload["descendant_members"].as_array().into_iter().flatten().any(|member| member["scope_id"] == *scope_id)))
+        .unwrap_or(cancelled))
 }
 
 /// An activity fence's request, root request and cleanup deadline: the
@@ -4065,6 +4030,7 @@ mod history_cache {
             assert_eq!(sqlx::MySql::statement(sql).matches('?').count(), 1);
         }
         assert_eq!(sqlx::MySql::statement(super::SCOPE_EVENTS_SQL).matches('?').count(), 3);
+        assert_eq!(sqlx::MySql::statement(super::NEXT_EVENT_SQL).matches('?').count(), 2);
         assert_eq!(sqlx::MySql::statement(super::SCOPE_MARKERS_SQL).matches('?').count(), 1);
         assert!(super::SCOPE_MARKERS.iter().all(|kind| super::SCOPE_MARKERS_SQL.contains(&format!("'{kind}'"))));
         assert_eq!(super::SCOPE_MARKERS_SQL.matches("'C").count(), super::SCOPE_MARKERS.len());
@@ -4096,6 +4062,12 @@ mod history_cache {
         let start = read();
         assert_eq!(Store::scope_events(&mut tx, "run-a").await.unwrap().len(), 12001);
         assert_eq!((Store::scope_markers(&mut tx, "run-a").await.unwrap().len(), read() - start), (1, 1));
+        // An imported history can lack an event, or several pages of them. All
+        // others are still read.
+        sqlx::query("DELETE FROM workflow_history_events WHERE sequence=500 OR sequence BETWEEN 3000 AND 9000").execute(&mut *tx).await.unwrap();
+        tx.forget_history();
+        let events = Store::scope_events(&mut tx, "run-a").await.unwrap();
+        assert!(events.iter().map(|event| event.sequence).eq((1..500).chain(501..3000).chain(9001..=12001)));
         tx.rollback().await.unwrap();
     }
 

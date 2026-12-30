@@ -1496,7 +1496,7 @@ store_methods! {
         // Accepted cancellation fences the attempt at once, without waiting
         // for its lease to lapse; the new claim stays intact.
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && run_cleanup.is_none() {
-            let event = match self.cancelled_attempt_fence(tx, &run, task, &execution_row, &attempt_id, owner, task_attempt).await? {
+            let event = match Self::cancelled_attempt_fence(tx, &run, task, &execution_row, &attempt_id, owner, task_attempt).await? {
                 Ok(event) => event,
                 Err(reason) => return refusal(reason),
             };
@@ -2061,7 +2061,7 @@ store_methods! {
                     if !live {
                         return Ok(reply("workflow_claim_expired", &rows));
                     }
-                    return match self.local_scope_control(tx, &task_id, &run_id, owner, task_attempt, &execution_id, sequence, &scope_id).await? {
+                    return match Self::stop_scoped_local(tx, &task_id, &run_id, owner, task_attempt, &execution_id, &scope_id).await? {
                         Some(Ok(())) => Box::pin(self.observe(tx, attempt_id, owner, task_attempt, renew, heartbeat)).await,
                         Some(Err(reason)) => Ok(reply(reason, &rows)),
                         None => Ok(reply("cancellation_scope_request_history_invalid", &rows)),
@@ -2239,7 +2239,7 @@ store_methods! {
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some()
             && (run_cleanup.is_none() || DB::optional_instant(&run, "cancellation_deadline_at")?.is_none_or(|deadline| at >= deadline))
         {
-            let event = match self.cancelled_attempt_fence(tx, &run, &task, &execution_row, attempt_id, owner, task_attempt).await? {
+            let event = match Self::cancelled_attempt_fence(tx, &run, &task, &execution_row, attempt_id, owner, task_attempt).await? {
                 Ok(event) => event,
                 Err(reason) => return refusal(reason),
             };
@@ -2562,7 +2562,7 @@ store_methods! {
     /// request, as its control route does: the scope's delivery doesn't accept
     /// a fence under the run's. Returns the fence's event.
     #[allow(clippy::too_many_arguments)]
-    async fn cancelled_attempt_fence(&self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, execution_row: &DB::Row,
+    async fn cancelled_attempt_fence(tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, execution_row: &DB::Row,
         attempt_id: &str, owner: &str, task_attempt: i64) -> Result<std::result::Result<Option<String>, &'static str>>
     {
         let run_id = DB::string(run, "id")?;
@@ -2582,7 +2582,7 @@ store_methods! {
             return Ok(Err("workflow_claim_expired"));
         }
         let (task_id, execution_id) = (DB::string(task, "id")?, DB::string(execution_row, "id")?);
-        match self.local_scope_control(tx, &task_id, &run_id, owner, task_attempt, &execution_id, DB::number(execution_row, "sequence")?, scope_id).await? {
+        match Self::stop_scoped_local(tx, &task_id, &run_id, owner, task_attempt, &execution_id, scope_id).await? {
             Some(Ok(())) => {}
             Some(Err(reason)) => return Ok(Err(reason)),
             None => return Ok(Err("cancellation_scope_request_history_invalid")),

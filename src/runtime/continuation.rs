@@ -34,6 +34,8 @@ pub(super) struct Request {
     pub(super) through: i64,
     pub(super) last_event_id: String,
     pub(super) commands: Vec<Value>,
+    /// Where the workflow waits after the commands.
+    pub(super) cancellation_point: Option<Value>,
 }
 
 /// What an activity completion proves about the worker's history under the
@@ -48,8 +50,9 @@ pub(super) enum Prefix<'a> {
 /// Malformed continuations are refused before anything is written.
 pub(super) fn parse(value: Option<Value>) -> Result<Request> {
     let invalid = |reason: &'static str| refuse(StatusCode::UNPROCESSABLE_ENTITY, reason);
+    let cancellation_point = value.as_ref().map(super::cooperative::point_of).transpose()?.flatten().cloned();
     let Some(Value::Object(fields)) = value else { return Err(invalid("invalid_continuation")) };
-    if !fields.keys().all(|key| matches!(key.as_str(), "version" | "history_through_sequence" | "history_last_event_id" | "commands")) {
+    if !fields.keys().all(|key| matches!(key.as_str(), "version" | "history_through_sequence" | "history_last_event_id" | "commands" | super::cooperative::POINT_KEY)) {
         return Err(invalid("invalid_continuation"));
     }
     if fields.get("version").and_then(Value::as_i64) != Some(VERSION) || fields.get("version").is_some_and(Value::is_f64) {
@@ -70,7 +73,7 @@ pub(super) fn parse(value: Option<Value>) -> Result<Request> {
             return Err(invalid("unsupported_continuation_command"));
         }
     }
-    Ok(Request { through, last_event_id, commands: commands.clone() })
+    Ok(Request { through, last_event_id, commands: commands.clone(), cancellation_point })
 }
 
 pub(super) fn declined(reason: &'static str) -> Value {

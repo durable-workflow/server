@@ -103,41 +103,23 @@ store_methods! {
         {
             return Ok(());
         }
-        let run = Self::query("SELECT namespace,workflow_type FROM workflow_runs WHERE id=$1")
-            .bind(&run_id)
-            .fetch_one(&mut **tx)
-            .await?;
+        let run = Self::query("SELECT r.namespace,r.workflow_type,c.contract,w.workflow_command_contracts FROM workflow_runs r \
+            LEFT JOIN dw_run_command_contracts c ON c.workflow_run_id=r.id \
+            LEFT JOIN workflow_worker_registrations w ON w.namespace=r.namespace AND w.worker_id=$1 WHERE r.id=$2")
+            .bind(worker_id.as_deref()).bind(&run_id).fetch_one(&mut **tx).await?;
         let namespace = DB::optional_string(&run, "namespace")?.unwrap_or_default();
         let workflow_type = DB::string(&run, "workflow_type")?;
-        let declared = match worker_id.as_deref() {
-            Some(worker) => Self::query("SELECT workflow_command_contracts FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
-                .bind(namespace.as_str())
-                .bind(worker)
-                .fetch_optional(&mut **tx)
-                .await?
-                .map(|row| DB::optional_document_row(&row, "workflow_command_contracts"))
-                .transpose()?
-                .flatten()
-                .and_then(|contracts| started_fields(&workflow_type, contracts.get(&workflow_type))),
-            None => None,
-        };
-        let last = Self::query("SELECT worker_id FROM dw_run_command_contracts WHERE workflow_run_id=$1")
-            .bind(&run_id).fetch_optional(&mut **tx).await?;
-        let started = Self::started_payload(&mut **tx, &run_id).await?;
-        let counts = Self::run_contract(&mut **tx, &run_id, &started).await?;
-        let changed = declared.map(Value::Object).filter(|declared| effective(&started, Some(declared)) != counts);
-        let contract = match changed {
-            Some(declared) => declared,
-            None if !captured(&counts) => json!({"declared_updates": []}),
-            // The start's declaration goes on counting.
-            None if last.is_none() => Value::Null,
-            None => {
-                // Only the worker's own new registration is worth a write: it
-                // saves the next look.
-                Self::query("UPDATE dw_run_command_contracts SET bound_at=$1 WHERE workflow_run_id=$2 AND worker_id=$3")
-                    .bind(DB::bind_time(now())).bind(&run_id).bind(worker_id.as_deref()).execute(&mut **tx).await?;
-                return Ok(());
-            }
+        let last = DB::optional_string(&run, "contract")?;
+        let declared = DB::optional_document_row(&run, "workflow_command_contracts")?
+            .and_then(|contracts| started_fields(&workflow_type, contracts.get(&workflow_type)));
+        let contract = match (declared.map(Value::Object), &last) {
+            // Another worker with the same declaration, as in every fleet.
+            (Some(declared), Some(last)) if serde_json::from_str::<Value>(last).is_ok_and(|last| last == declared) => return Ok(()),
+            (Some(declared), _) => declared,
+            (None, Some(_)) => return Ok(()),
+            // The start's declaration goes on counting, if it has one.
+            (None, None) if captured(&Self::started_payload(&mut **tx, &run_id).await?) => Value::Null,
+            (None, None) => json!({"declared_updates": []}),
         };
         let sql = if last.is_some() {
             "UPDATE dw_run_command_contracts SET contract=$1,worker_id=$2,workflow_task_id=$3,bound_at=$4 WHERE workflow_run_id=$5"

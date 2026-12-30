@@ -1,10 +1,10 @@
 use super::*;
 
 // Server #1808 part 2: a prepared local activity as a cancellation scope
-// member. Its control prepares the scope's delivery at the member's
-// sequence and fences it under the scope's request
-// (`PortableLocalActivityControl::observe`); a waiting member holds the
-// delivery until its hosting worker's stop receipt.
+// member. Its control stops it under the scope's request, and the worker
+// says where the workflow gets the cancellation. A waiting member holds the
+// delivery until its hosting worker's stop receipt, which can also come
+// before the preparation. Without one it waits as long as for any other step.
 
 const PROTOCOL: &str = "1.20";
 
@@ -20,21 +20,37 @@ fn events_of<'a>(history: &'a Value, kind: &str) -> Vec<&'a Value> {
     history.as_array().unwrap().iter().filter(|event| event["event_type"] == kind).collect()
 }
 
+/// How the wait for the member's stop ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stop {
+    BeforeThePreparation,
+    AfterIt,
+    /// The worker never says so.
+    Never,
+    /// The worker is lost once the member was asked to stop, and the next one
+    /// finds only history.
+    WorkerLost,
+}
+
 #[tokio::test]
 async fn a_requested_scope_fences_its_prepared_local_member_and_waits_for_its_stop() {
+    for stop in [Stop::BeforeThePreparation, Stop::AfterIt, Stop::Never, Stop::WorkerLost] {
+        fences_its_local_member(stop).await;
+    }
+}
+
+async fn fences_its_local_member(stop: Stop) {
+    use steps_before_cancellation::{clean, closes_cancelled, completes, finish_clean};
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
-    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "scope-worker", "task_queue": "test",
-        "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "cleanup-worker", "task_queue": "test",
+        "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act", "clean"],
         "capabilities": ["cooperative_cancellation", "prepared_local_activities", "prepared_local_activity_cancellation_policies"]}), PROTOCOL).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, run) = request(&app, "POST", "/api/workflows", json!({"workflow_id": "scope-local", "workflow_type": "echo",
         "task_queue": "test", "input": [], "business_key": "scope-local"})).await;
     assert_eq!(status, StatusCode::CREATED, "{run}");
-    let (status, polled) = request_protocol(&app, "POST", "/api/worker/workflow-tasks/poll",
-        json!({"worker_id": "scope-worker", "task_queue": "test", "timeout_seconds": 0}), PROTOCOL).await;
-    assert_eq!(status, StatusCode::OK, "{polled}");
-    let task = polled["task"].clone();
+    let mut task = cooperative_poll(&app, "workflow").await;
     let (status, opened) = call(&app, &task, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
     assert_eq!(status, StatusCode::OK, "{opened}");
     let scope = opened["scope_id"].clone();
@@ -54,12 +70,12 @@ async fn a_requested_scope_fences_its_prepared_local_member_and_waits_for_its_st
     let (status, live) = control(json!({})).await;
     assert_eq!((status, live["active"].clone()), (StatusCode::OK, json!(true)), "{live}");
 
-    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-local/cancel", json!({"cleanup_timeout_seconds": 60})).await;
+    let (status, accepted) = request(&app, "POST", "/api/workflows/scope-local/cancel", json!({"cleanup_timeout_seconds": if stop == Stop::Never { 6 } else { 60 }})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let scope_request = events_of(&history, "CancellationScopeRequested")[0]["payload"]["request_id"].clone();
 
-    // The member's control prepares the scope at its sequence and fences it
+    // The member's control fences it
     // under the scope's request, not the run's; asking again reads that fence.
     let (status, fenced) = control(json!({})).await;
     assert_eq!((status, fenced["reason"].clone(), fenced["fenced"].clone(), fenced["cancellation_scope"]["request_id"].clone()),
@@ -67,9 +83,7 @@ async fn a_requested_scope_fences_its_prepared_local_member_and_waits_for_its_st
     let (status, again) = control(json!({})).await;
     assert_eq!((status, again["cancellation_history_event_id"].clone()), (StatusCode::OK, fenced["cancellation_history_event_id"].clone()), "{again}");
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let preparation = events_of(&history, "CancellationScopeDeliveryPrepared");
-    assert_eq!((preparation.len(), preparation[0]["payload"]["sequence"].clone(), preparation[0]["payload"]["call_kind"].clone()),
-        (1, json!(2), json!("local_activity")), "{history}");
+    assert!(events_of(&history, "CancellationScopeDeliveryPrepared").is_empty(), "{history}");
     let cancelled = events_of(&history, "ActivityCancelled");
     assert_eq!((cancelled.len(), cancelled[0]["payload"]["cancellation_scope"]["request_id"].clone(), cancelled[0]["payload"]["local_activity"].clone()),
         (1, scope_request.clone(), json!(true)), "{history}");
@@ -77,12 +91,52 @@ async fn a_requested_scope_fences_its_prepared_local_member_and_waits_for_its_st
     // The waiting member holds the scope's delivery until its stop receipt,
     // which names the scope's request.
     let at = json!({"scope_id": scope, "request_id": scope_request, "sequence": 2, "call_kind": "local_activity"});
-    let (status, held) = call(&app, &task, "cancellation-scopes/deliver", at.clone()).await;
-    assert_eq!((status, held["delivered"].clone(), held["reason"].clone()),
-        (StatusCode::OK, json!(false), json!("cancellation_scope_activity_stop_not_acknowledged")), "{held}");
-    let (status, stopped) = call(&app, &task, &format!("local-activities/{attempt}/acknowledge-cancellation"), json!({"request_id": scope_request})).await;
-    assert_eq!((status, stopped["acknowledged"].clone()), (StatusCode::OK, json!(true)), "{stopped}");
-    let (status, delivered) = call(&app, &task, "cancellation-scopes/deliver", at).await;
-    assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
+    let stop_route = format!("local-activities/{attempt}/acknowledge-cancellation");
+    let stopped = json!({"request_id": scope_request});
+    if stop == Stop::BeforeThePreparation {
+        let (status, body) = call(&app, &task, &stop_route, stopped.clone()).await;
+        assert_eq!((status, body["acknowledged"].clone()), (StatusCode::OK, json!(true)), "{body}");
+    }
+    if stop == Stop::WorkerLost {
+        for (table, id) in [("workflow_tasks", task["task_id"].as_str().unwrap()), ("activity_attempts", attempt.as_str())] {
+            database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{id}'"))).await;
+        }
+        task = cooperative_poll(&app, "workflow").await;
+        assert_eq!(task["run_id"], run["run_id"], "{task}");
+    }
+    let (status, prepared) = call(&app, &task, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!((status, prepared["prepared"].clone()), (StatusCode::OK, json!(true)), "{stop:?}: {prepared}");
+    let deliver = || call(&app, &task, "cancellation-scopes/deliver", at.clone());
+    if matches!(stop, Stop::AfterIt | Stop::Never) {
+        let (status, held) = deliver().await;
+        assert_eq!((status, held["delivered"].clone(), held["reason"].clone()),
+            (StatusCode::OK, json!(false), json!("cancellation_scope_activity_stop_not_acknowledged")), "{stop:?}: {held}");
+        if stop == Stop::AfterIt {
+            let (status, body) = call(&app, &task, &stop_route, stopped).await;
+            assert_eq!((status, body["acknowledged"].clone()), (StatusCode::OK, json!(true)), "{body}");
+        } else {
+            // Half of the cleanup time of a cancelled run.
+            tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+        }
+    }
+    let (status, delivered) = deliver().await;
+    assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{stop:?}: {delivered}");
     assert_eq!(delivered["activity_cancellations"][0]["history_event_id"], fenced["cancellation_history_event_id"], "{delivered}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let ends = events_of(&history, "ActivityCancellationAcknowledged");
+    let evidence = match stop {
+        Stop::BeforeThePreparation | Stop::AfterIt => "workflow_worker",
+        Stop::Never => "wait_limit",
+        Stop::WorkerLost => "lease_expired",
+    };
+    assert_eq!((ends.len(), ends[0]["payload"]["evidence_source"].as_str()), (1, Some(evidence)), "{stop:?}: {history}");
+
+    // The cancellation leaves the scope, and the workflow cleans up.
+    let run_request = events_of(&history, "CooperativeCancellationRequested")[0]["payload"]["cancellation"]["request_id"].clone();
+    let (status, delivered) = call(&app, &task, "deliver-cancellation",
+        json!({"request_id": run_request, "sequence": 3, "call_kind": "cancellation_scope"})).await;
+    assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{stop:?}: {delivered}");
+    completes(&app, &task, json!([clean()])).await;
+    finish_clean(&app).await;
+    closes_cancelled(&app, &cooperative_poll(&app, "workflow").await).await;
 }

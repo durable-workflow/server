@@ -122,15 +122,21 @@ needs worker protocol 1.20 and a claim from a worker that registered
   delivery is prepared admits no new member
   (`operation_scope_cancellation_prepared`).
 - Once the member's scope holds a request, the member's `control` and
-  `heartbeat` routes prepare the delivery of that scope, or of
-  its outermost unshielded ancestor still undelivered, at the member's
-  sequence with `call_kind: local_activity`. They prepare on the hosting
-  claim, without renewing it, and fence the member under the scope's
-  request. The answer is 200 with `reason: cancellation_scope_requested`
+  `heartbeat` routes stop the member under the scope's request, on the
+  hosting claim and without renewing it. The answer is 200 with
+  `reason: cancellation_scope_requested`
   (`cancellation_scope_deadline_expired` after `authority_deadline_at`),
   `fenced: true`, the `cancellation_scope` snapshot and the
-  `cancellation_history_event_id`. A `wait_cancellation_completed` member
-  holds the scope's delivery
+  `cancellation_history_event_id`. An outcome or a recovery that meets the
+  request stops the member in the same way.
+- Stopping a member prepares no delivery. Only the worker knows where its
+  workflow waits: at the member, at a group with the member,
+  or at a later step if a failure had already ended the group and the workflow
+  caught it. The worker calls `prepare` there. Until then the scope takes new
+  steps, as before any other delivery. So the `ActivityCancelled` of a local
+  activity can stand before `CancellationScopeDeliveryPrepared`. If the worker
+  is lost in between, the next one finds the request in history and delivers.
+- A `wait_cancellation_completed` member holds the scope's delivery
   (`cancellation_scope_activity_stop_not_acknowledged`) until
   `acknowledge-cancellation` names the scope's request, or until
   [the wait ends](worker-cancellation.md#how-long-a-cancellation-waits)
@@ -358,7 +364,8 @@ than the scope's cleanup time and still deliver the cancellation.
 - **It starts with `prepare`** and lasts for the `cleanup_timeout_seconds` of
   the scope's request, which `CancellationScopeRequested` records. The run's own
   deadlines and its own cancellation can end it earlier. A scope inside the
-  cancelled one has the same cleanup time.
+  cancelled one has the same cleanup time. For a local activity that was
+  stopped before `prepare`, the wait counts from its `ActivityCancelled`.
 - **Only the Server applies it,** in two places: as the cleanup deadline of the
   child workflows that the scope cancels, and as the limit of the wait for a
   `wait_cancellation_completed` activity to stop. It limits neither the delivery
@@ -367,8 +374,7 @@ than the scope's cleanup time and still deliver the cancellation.
   `deliver`, in `CancellationScopeDeliveryPrepared` and in
   `CancellationScopeDelivered`, but only if the request says
   `accepts_cleanup_ends_at: true`. An SDK reads it from
-  `CancellationScopeDelivered`: the control route of a prepared local activity
-  can record the preparation without it.
+  `CancellationScopeDelivered`.
 - **`cleanup_deadline_at` in the scope's request and `authority_deadline_at` in
   its other events are not its end.** They are the run's own deadline, or one
   year if it has none. Released SDKs send no delivery after that date. A request

@@ -151,6 +151,137 @@ async fn an_activity_that_has_to_stop_first_holds_the_servers_delivery() {
     database.remove().await;
 }
 
+/// The worker sends the commands that follow an activity with its result, so
+/// the workflow moves on without a worker that fetches its task.
+#[tokio::test]
+async fn an_activity_after_another_hears_of_the_cancellation() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let entry = json!({"supported": true, "minimum_protocol_version": "1.18"});
+    let (status, body) = request(&app, "POST", "/api/worker/register", json!({"worker_id": "cleanup-worker", "task_queue": "test",
+        "runtime": "php", "build_id": "build-1", "supported_workflow_types": ["echo"], "supported_activity_types": ["stop-activity"],
+        "capabilities": ["cooperative_cancellation", "sticky_execution", "sticky_history_suffix"],
+        "capability_manifest": {"local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
+            "worker_sessions": {"supported": false, "minimum_protocol_version": "1.18"}, "sticky_execution": entry,
+            "sticky_history_suffix": {"supported": true, "minimum_protocol_version": "1.18", "version": 1}}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // The run is cancelled during its last activity.
+    for (version, activities, last) in [(1, 2, "named"), (1, 3, "named"), (2, 2, "named"), (2, 3, "named"),
+        (1, 2, "unnamed"), (2, 2, "unnamed"), (1, 2, "declined"), (2, 2, "declined")]
+    {
+        let workflow = format!("v{version}-{activities}-{last}");
+        let run = start(&app, &workflow).await;
+        let task = cooperative_poll(&app, "workflow").await;
+        let (status, body) = waits(&app, &task, json!([activity("try_cancel")]), at(1, "activity")).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+        let mut busy = cooperative_poll(&app, "activity").await;
+        for step in 2..=activities {
+            let path = format!("/api/worker/activity-tasks/{}/continuation", busy["task_id"].as_str().unwrap());
+            let (status, read) = request(&app, "POST", &format!("{path}/history"),
+                json!({"lease_owner": busy["lease_owner"], "activity_attempt_id": busy["activity_attempt_id"]})).await;
+            assert_eq!(status, StatusCode::OK, "{workflow}: {read}");
+            let mut body = json!({"lease_owner": busy["lease_owner"], "activity_attempt_id": busy["activity_attempt_id"],
+                "result": envelope(Payload::Long(1)), "workflow_poll": {"worker_id": "cleanup-worker", "task_queue": "test",
+                    "poll_request_id": format!("{workflow}-{step}"), "timeout_seconds": 0},
+                "continuation": {"version": version, "history_through_sequence": read["history_through_sequence"],
+                    "history_last_event_id": read["history_last_event_id"], "commands": [activity("try_cancel")]}});
+            if version == 2 {
+                body["continuation"]["sticky_cache"] = json!({"worker_id": busy["lease_owner"], "workflow_id": workflow, "run_id": run["run_id"],
+                    "build_id": "build-1", "ttl_seconds": 300, "history_last_sequence": read["history_through_sequence"]});
+            }
+            let complete = format!("{path}/complete");
+            body["continuation"]["cancellation_point"] = at(0, "activity");
+            let (status, answer) = published_schemas::in_own_task({
+                let (app, complete, body) = (app.clone(), complete.clone(), body.clone());
+                async move { request_protocol_with(&app, "POST", &complete, body, "1.20", Some("an invalid cancellation point")).await }
+            }).await;
+            assert_eq!((status, &answer["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_cancellation_delivery")), "{workflow}: {answer}");
+            body["continuation"]["cancellation_point"] = if last == "unnamed" { Value::Null } else { at(step, "activity") };
+            if last == "declined" {
+                body["continuation"]["history_last_event_id"] = json!("another-event");
+            }
+            let (status, answer) = published_schemas::in_own_task({
+                let app = app.clone();
+                async move { request(&app, "POST", &complete, body).await }
+            }).await;
+            assert_eq!((status, &answer["continuation"]["outcome"]), (StatusCode::OK, &json!(if last == "declined" { "declined" } else { "accepted" })),
+                "{workflow}: {answer}");
+            if last != "declined" {
+                busy = cooperative_poll(&app, "activity").await;
+            }
+        }
+        cancel(&app, &workflow).await;
+        if last != "declined" {
+            assert_eq!(told_to_stop(&app, &busy).await, last == "named", "{workflow}");
+        }
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let delivered: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "CooperativeCancellationDelivered")
+            .map(|event| event["payload"]["sequence"].clone()).collect();
+        assert_eq!(delivered, if last == "named" { vec![json!(activities)] } else { vec![] }, "{workflow}: {history}");
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({"reason": "done"})).await;
+        assert!(status.is_success(), "{body}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// A step whose stored record is incomplete refuses the delivery. The steps
+/// before it, and the child, then hear nothing of it, as with a worker's
+/// delivery.
+#[tokio::test]
+async fn a_refused_delivery_of_the_server_leaves_nothing_behind() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    cooperative(&app).await;
+    let run = start(&app, "refused-delivery").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    let child = json!({"type": "start_child_workflow", "workflow_type": "child", "queue": "test", "workflow_id": "refused-child",
+        "cancellation_policy": "try_cancel", "arguments": envelope(Payload::Array(vec![]))});
+    let mut abandoned = activity("abandon");
+    abandoned["schedule_to_close_timeout"] = json!(600);
+    let steps: Vec<_> = [activity("try_cancel"), child, abandoned].into_iter().enumerate().map(|(index, mut step)| {
+        let group = json!({"parallel_group_id": "parallel-calls:1:3", "parallel_group_kind": "mixed", "parallel_group_base_sequence": 1,
+            "parallel_group_size": 3, "parallel_group_index": index});
+        step.as_object_mut().unwrap().extend(group.as_object().unwrap().clone());
+        step["parallel_group_path"] = json!([group]);
+        step
+    }).collect();
+    let point = json!({"sequence": 1, "call_kind": "parallel", "sequence_span": 3});
+    let (status, body) = waits(&app, &task, json!(steps), point.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let busy = cooperative_poll(&app, "activity").await;
+    let task = cooperative_poll(&app, "workflow").await;
+    assert_eq!(task["workflow_id"], "refused-child", "{task}");
+    let (status, body) = waits(&app, &task, json!([{"type": "start_timer", "delay_seconds": 60}]), at(1, "timer")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Without its deadline, an activity can't be abandoned.
+    database.execute("UPDATE activity_executions SET schedule_to_close_deadline_at=NULL WHERE sequence=3").await;
+    let request_id = cancel(&app, "refused-delivery").await;
+    for by_the_worker in [false, true] {
+        if by_the_worker {
+            let task = cooperative_poll(&app, "workflow").await;
+            assert_eq!(task["workflow_id"], "refused-delivery", "{task}");
+            let mut body = point.clone();
+            for (field, value) in [("lease_owner", &task["lease_owner"]), ("workflow_task_attempt", &task["workflow_task_attempt"]), ("request_id", &request_id)] {
+                body[field] = value.clone();
+            }
+            let (status, answer) = request(&app, "POST",
+                &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap()), body).await;
+            assert_eq!((status, &answer["reason"]), (StatusCode::CONFLICT, &json!("cancellation_activity_abandon_not_supported")), "{answer}");
+        }
+        assert!(!told_to_stop(&app, &busy).await, "by the worker: {by_the_worker}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        assert_eq!(kinds(&history), ["CooperativeCancellationRequested"], "{history}");
+        let (_, child) = request(&app, "GET", "/api/workflows/refused-child", Value::Null).await;
+        let history = run_history(&app, &child["workflow_id"], &child["run_id"]).await;
+        assert!(kinds(&history).is_empty(), "{history}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// Only the place of the run's last task counts, and only while the run has no
 /// other task. A worker that answers that the workflow waits says it again.
 #[tokio::test]

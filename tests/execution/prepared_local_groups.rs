@@ -148,8 +148,18 @@ async fn a_group_refuses_what_it_cannot_admit() {
     ungrouped.as_object_mut().unwrap().retain(|key, _| !key.starts_with("parallel_group"));
     let mut selection = member("prepare_local_activity", 1, 1, 0);
     selection["parallel_group_path"][0]["parallel_group_mode"] = json!("first");
+    // Nor can a local activity be in a race, also not as a group in it.
+    let mut race = member("prepare_local_activity", 1, 1, 0);
+    let mut around = entry(1, 1, 0);
+    for (field, value) in [("parallel_group_id", json!("select-activities:1:1")), ("parallel_group_mode", json!("select")),
+        ("selection_member_key", json!("local")), ("selection_member_index", json!(0)), ("selection_member_base_sequence", json!(1)),
+        ("selection_member_size", json!(1)), ("selection_member_kind", json!("activity"))]
+    {
+        around[field] = value;
+    }
+    race["parallel_group_path"] = json!([around, entry(1, 1, 0)]);
     let marker = json!({"type":"record_version_marker","change_id":"c","version":1,"min_supported":1,"max_supported":1});
-    for commands in [json!([ungrouped]), json!([selection]), json!([marker])] {
+    for commands in [json!([ungrouped]), json!([selection]), json!([race]), json!([marker])] {
         let (status, refused) = checkpoint_group(&app, &task, "refused", 1, commands.clone()).await;
         assert_eq!((status, refused["checkpointed"].clone(), refused["reason"].clone()),
             (StatusCode::CONFLICT, json!(false), json!("invalid_local_activity_checkpoint_commands")), "{commands}: {refused}");
@@ -805,5 +815,98 @@ async fn a_closing_run_records_its_open_members_as_local() {
                 assert_eq!((&part["local_activity"], &part["execution_mode"]), (&json!(true), &json!("local")), "{workflow}: {event}");
             }
         }
+    }
+}
+
+/// A scope is cancelled while a group in it runs local activities. The control
+/// of each prepares the scope's delivery where the workflow waits, at the
+/// outermost group. Then the run closes as cancelled, after its cleanup.
+#[tokio::test]
+async fn a_scopes_cancellation_comes_where_the_workflow_waits_for_a_local_group() {
+    use steps_before_cancellation::{call, cancel, checkpoints, clean, closes_cancelled, completes, finish_clean, opens};
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let registered = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"php",
+        "supported_workflow_types":["echo"],"supported_activity_types":["clean","greet-0"],
+        "capabilities":["cooperative_cancellation","cancellation_scopes",PREPARED,GROUPS]}), "1.20").await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    // The members of each group, which starts at the second step, and the
+    // local activity that hears of the cancellation first. A remote activity
+    // that fails before the request decides its group: the workflow caught that
+    // in the scope, and waits for its next step there.
+    for (shape, members, asked) in [("all", ["local", "local"].as_slice(), 0), ("all", &["local", "local"], 1), ("beside-a-timer", &["local", "timer"], 0),
+        ("beside-an-activity", &["local", "activity"], 0), ("group-in-a-group", &["local", "local", "timer"], 0),
+        ("group-in-a-group", &["local", "local", "timer"], 1), ("failed", &["fails", "local"], 0),
+        ("failed-group-in-a-group", &["local", "fails", "timer"], 0)]
+    {
+        let workflow = format!("{shape}-{asked}");
+        let run = start(&app, &workflow).await["run_id"].clone();
+        let task = claim(&app, "cleanup-worker").await;
+        let scope = opens(&app, &task, 1, "root", false).await;
+        let size = members.len() as i64;
+        let step = |index: i64, preparing: bool| {
+            let mut outer = entry(2, size, index);
+            if shape != "all" {
+                outer["parallel_group_id"] = json!(format!("parallel-calls:2:{size}"));
+                outer["parallel_group_kind"] = json!("mixed");
+            }
+            let mut command = match members[index as usize] {
+                "timer" => json!({"type":"start_timer","delay_seconds":3600}),
+                "activity" | "fails" => plain("schedule_activity", None),
+                _ => plain(if preparing { "prepare_local_activity" } else { "record_local_activity" }, None),
+            };
+            let path = if shape.ends_with("group-in-a-group") && index < 2 { json!([outer, entry(2, 2, index)]) } else { json!([outer]) };
+            let nearest = path.as_array().unwrap().last().unwrap().as_object().unwrap().clone();
+            command.as_object_mut().unwrap().extend(nearest);
+            command["parallel_group_path"] = path;
+            scoped(command, Some(&scope))
+        };
+        let commands: Vec<_> = (0..size).map(|index| step(index, true)).collect();
+        let (status, receipt) = checkpoint_group(&app, &task, "group-1", 2, json!(commands)).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {receipt}");
+        let mut attempts = Vec::new();
+        for index in (0..size).filter(|index| members[*index as usize] == "local") {
+            let (status, prepared) = prepare(&app, &task, 2 + index, &format!("callback-{index}"), step(index, false)).await;
+            assert_eq!(status, StatusCode::OK, "{workflow}: {prepared}");
+            attempts.push(prepared["activity_attempt_id"].as_str().unwrap().to_owned());
+        }
+        let failed = members.contains(&"fails");
+        if failed {
+            let activity = cooperative_poll(&app, "activity").await;
+            let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/activity-tasks/{}/fail", activity["task_id"].as_str().unwrap()),
+                json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":activity["lease_owner"],
+                    "failure":{"message":"no","type":"No","non_retryable":true}}), "1.20").await;
+            assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{workflow}: {body}");
+        }
+        let run_request = cancel(&app, &database, &workflow).await;
+        attempts.rotate_left(asked);
+        for attempt in &attempts {
+            let (status, fenced) = call(&app, &task, &format!("local-activities/{attempt}/control"), json!({})).await;
+            assert_eq!((status, &fenced["reason"], &fenced["fenced"]),
+                (StatusCode::OK, &json!("cancellation_scope_requested"), &json!(true)), "{workflow}: {fenced}");
+        }
+        let history = run_history(&app, &json!(workflow), &run).await;
+        assert!(events(&history, "CancellationScopeDeliveryPrepared").is_empty(), "{workflow}: {history}");
+        // Only the worker knows where its workflow waits.
+        let (kind, sequence, span) = if failed { ("activity", 2 + size, 1) } else { ("parallel", 2, size) };
+        if failed {
+            checkpoints(&app, &task, "after", sequence, &json!([scoped(plain("schedule_activity", None), Some(&scope))])).await;
+        }
+        let place = json!({"scope_id":scope,"request_id":events(&history, "CancellationScopeRequested")[0]["payload"]["request_id"],
+            "sequence":sequence,"call_kind":kind,"sequence_span":span});
+        for (route, done) in [("prepare", "prepared"), ("deliver", "delivered")] {
+            let (status, answer) = call(&app, &task, &format!("cancellation-scopes/{route}"), place.clone()).await;
+            assert_eq!((status, &answer[done]), (StatusCode::OK, &json!(true)), "{workflow}: {answer}");
+        }
+        // The cancellation leaves the scope, and the workflow cleans up.
+        let (status, delivered) = call(&app, &task, "deliver-cancellation",
+            json!({"request_id":run_request,"sequence":sequence + span,"call_kind":"cancellation_scope"})).await;
+        assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {delivered}");
+        completes(&app, &task, json!([clean()])).await;
+        finish_clean(&app).await;
+        closes_cancelled(&app, &claim(&app, "cleanup-worker").await).await;
+        let history = run_history(&app, &json!(workflow), &run).await;
+        let ended = events(&history, "ActivityCancelled").len() + events(&history, "TimerCancelled").len();
+        assert_eq!(ended as i64, size, "{workflow}: {history}");
     }
 }

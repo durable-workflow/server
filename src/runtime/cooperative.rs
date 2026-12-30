@@ -956,20 +956,13 @@ where
                 return Ok(());
             }
             tx.cancellations_to_deliver = Some([first].into());
-            let mut delivered = Ok(());
             for _ in 0..DELIVERIES_AT_ONCE {
                 let next = tx.cancellations_to_deliver.as_mut().and_then(std::collections::VecDeque::pop_front);
-                let Some([run_id, request_id, task_id]) = next.filter(|_| delivered.is_ok()) else { break };
-                delivered = match Self::deliver_where_it_waits(tx, &run_id, &request_id, &task_id).await {
-                    // The worker gets the refusal itself, with its own delivery.
-                    // A step that was asked to stop stays asked, as in a
-                    // delivery that waits for it.
-                    Err(RuntimeError::Refused { .. } | RuntimeError::Protocol { .. }) => Ok(()),
-                    other => other,
-                };
+                let Some([run_id, request_id, task_id]) = next else { break };
+                Self::deliver_where_it_waits(tx, &run_id, &request_id, &task_id).await?;
             }
             tx.cancellations_to_deliver = None;
-            delivered
+            Ok(())
         })
     }
 
@@ -978,6 +971,8 @@ where
     /// with the very activity that the cancellation should stop. `task_id` is
     /// the new task, with which the worker takes the delivery from history.
     /// Without a point, or where nothing can be delivered, its worker asks.
+    /// Records that don't fit together can refuse a step after others have
+    /// ended. That takes back all that this delivery did, as for a worker.
     async fn deliver_where_it_waits(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str, task_id: &str) -> Result<()> {
         let Some(last) = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND leased_at IS NOT NULL ORDER BY leased_at DESC,id DESC LIMIT 1")
             .bind(run_id).fetch_optional(&mut **tx).await? else { return Ok(()) };
@@ -996,12 +991,20 @@ where
         }
         let run = Self::query("SELECT * FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
         let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_one(&mut **tx).await?;
-        if let Some(scope) = payload[POINT_KEY]["scope_id"].as_str() {
+        let saved = tx.delivery_savepoint().await?;
+        let delivered = if let Some(scope) = payload[POINT_KEY]["scope_id"].as_str() {
             let boundary = super::cancellation_scopes::Boundary::new(point.sequence, &point.call_kind, point.span, point.operation_sequence, point.operation_span);
-            return Box::pin(Self::deliver_to_waiting_scope(tx, run_id, &task, &payload[CLAIM_KEY], scope, boundary)).await;
+            Box::pin(Self::deliver_to_waiting_scope(tx, run_id, &task, &payload[CLAIM_KEY], scope, boundary)).await
+        } else {
+            let known = super::claims::known_history(&payload);
+            Box::pin(Self::deliver_at(tx, &run, &task, request_id, &point, known, None, Arc::new(Semaphore::new(1)))).await.map(|_| ())
+        };
+        match delivered {
+            // The worker gets the refusal itself, with its own delivery.
+            Err(RuntimeError::Refused { .. } | RuntimeError::Protocol { .. }) => tx.rollback_delivery(saved).await,
+            Err(error) => Err(error),
+            Ok(()) => tx.release_delivery().await,
         }
-        let known = super::claims::known_history(&payload);
-        Box::pin(Self::deliver_at(tx, &run, &task, request_id, &point, known, None, Arc::new(Semaphore::new(1)))).await.map(|_| ())
     }
 
     /// `cancelOpenWaitAtSequence` for an activity under its own

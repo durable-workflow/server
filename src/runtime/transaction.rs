@@ -89,9 +89,10 @@ pub(super) struct ClaimTarget {
     pub(super) kind: &'static str,
 }
 
-/// Every mutable transaction cache, taken before continuation speculation.
+/// Every mutable transaction cache, taken before a continuation's speculation
+/// or the delivery of a cancellation.
 /// The database rollback and this restoration are one fallible operation.
-pub(super) struct ContinuationSavepoint<DB: Backend> {
+pub(super) struct Saved<DB: Backend> {
     run_tags: BTreeMap<String, RunTags>,
     summaries: std::collections::BTreeSet<String>,
     workflow_poll_replayed: Option<String>,
@@ -102,6 +103,7 @@ pub(super) struct ContinuationSavepoint<DB: Backend> {
     claim_only: Option<ClaimTarget>,
     history_sequences: BTreeMap<String, i64>,
     remembered_events: Option<Vec<(String, serde_json::Value)>>,
+    cancellations_to_deliver: Option<std::collections::VecDeque<[String; 3]>>,
     snapshot: super::run_snapshot::Snapshot<DB>,
 }
 
@@ -354,18 +356,48 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
-    pub(super) async fn continuation_savepoint(&mut self) -> Result<ContinuationSavepoint<DB>> {
+    pub(super) async fn continuation_savepoint(&mut self) -> Result<Saved<DB>> {
         Self::control(self, "SAVEPOINT dw_activity_continuation").await?;
-        Ok(ContinuationSavepoint { run_tags: self.run_tags.clone(), summaries: self.summaries.clone(),
+        Ok(self.saved())
+    }
+
+    pub(super) async fn rollback_continuation(&mut self, saved: Saved<DB>) -> Result<()> {
+        Self::control(self, "ROLLBACK TO SAVEPOINT dw_activity_continuation").await?;
+        self.restore(saved);
+        self.release_continuation().await
+    }
+
+    /// One run's delivery of a cancellation. It has a name of its own, because
+    /// a continuation can cancel children.
+    pub(super) async fn delivery_savepoint(&mut self) -> Result<Saved<DB>> {
+        Self::control(self, "SAVEPOINT dw_delivery").await?;
+        Ok(self.saved())
+    }
+
+    pub(super) async fn rollback_delivery(&mut self, saved: Saved<DB>) -> Result<()> {
+        Self::control(self, "ROLLBACK TO SAVEPOINT dw_delivery").await?;
+        self.restore(saved);
+        self.release_delivery().await
+    }
+
+    /// Keeps the delivery, as [`release_continuation`](Self::release_continuation).
+    pub(super) async fn release_delivery(&mut self) -> Result<()> {
+        if DB::RELEASES_SAVEPOINTS {
+            Self::control(self, "RELEASE SAVEPOINT dw_delivery").await?;
+        }
+        Ok(())
+    }
+
+    fn saved(&self) -> Saved<DB> {
+        Saved { run_tags: self.run_tags.clone(), summaries: self.summaries.clone(),
             workflow_poll_replayed: self.workflow_poll_replayed.clone(), history_budget: self.history_budget,
             meter: self.meter.clone(), scope_history: self.scope_history.clone(),
             local_writes: self.local_writes.clone(), claim_only: self.claim_only.clone(),
             history_sequences: self.history_sequences.clone(), remembered_events: self.remembered_events.clone(),
-            snapshot: self.snapshot.clone() })
+            cancellations_to_deliver: self.cancellations_to_deliver.clone(), snapshot: self.snapshot.clone() }
     }
 
-    pub(super) async fn rollback_continuation(&mut self, saved: ContinuationSavepoint<DB>) -> Result<()> {
-        Self::control(self, "ROLLBACK TO SAVEPOINT dw_activity_continuation").await?;
+    fn restore(&mut self, saved: Saved<DB>) {
         self.run_tags = saved.run_tags;
         self.summaries = saved.summaries;
         self.workflow_poll_replayed = saved.workflow_poll_replayed;
@@ -377,8 +409,8 @@ where
         self.claim_only = saved.claim_only;
         self.history_sequences = saved.history_sequences;
         self.remembered_events = saved.remembered_events;
+        self.cancellations_to_deliver = saved.cancellations_to_deliver;
         self.snapshot = saved.snapshot;
-        self.release_continuation().await
     }
 
     /// Keeps the continuation's work. MySQL and MariaDB keep the savepoint

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "136"
+  version: "138"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -320,6 +320,7 @@ x-durable-workflow-cancellation-scope-execution:
     issue: https://github.com/durable-workflow/server/issues/2054
     server_capability: cancellation_scopes.late_delivery
     starts: when_the_delivery_is_prepared
+    wait_for_a_local_activity_stopped_before_it: from_its_ActivityCancelled
     length: cleanup_timeout_seconds_of_CancellationScopeRequested
     ends_at_the_latest: with_the_runs_own_deadlines_and_cancellation
     applied_by: server
@@ -1150,7 +1151,7 @@ paths:
       x-durable-workflow-minimum-protocol-version: "1.20"
       x-durable-workflow-worker-capability: prepared_local_activities
       description: >-
-        Observe the original local attempt and optionally renew both workflow and attempt leases atomically. No application heartbeat is recorded. Accepted cancellation returns its original identity and deadline even after workflow claim takeover.
+        Observe the original local attempt and optionally renew both workflow and attempt leases atomically. No application heartbeat is recorded. Accepted cancellation returns its original identity and deadline even after workflow claim takeover. An attempt in a cancelled scope is stopped under the scope's request. That prepares no delivery: the worker calls cancellation-scopes/prepare where its workflow waits.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/TaskIdPath"
@@ -3559,8 +3560,9 @@ components:
         deliver-cancellation, in the same fields. If the run is cancelled before it gets another task, the Server
         delivers the cancellation there itself, with the request. The next task then has
         CooperativeCancellationDelivered in its history, or CancellationScopeDelivered for a scope. Leave the
-        field out while the workflow waits in a shield. The Server reads it only after a completion and after
-        WorkflowTaskWaitingForHistory. 422 as for deliver-cancellation if a field is invalid.
+        field out while the workflow waits in a shield. The Server reads it only after a completion, also that
+        of an activity with a continuation, and after WorkflowTaskWaitingForHistory. The point of a declined
+        continuation doesn't count. 422 as for deliver-cancellation if a field is invalid.
       properties:
         scope_id: { type: [string, "null"], minLength: 1, maxLength: 255, description: "The scope that gets the cancellation first, if the workflow waits in one. Not with awaited, nor with call_kind cancellation_scope." }
         sequence: { type: integer, minimum: 1 }
@@ -4167,6 +4169,20 @@ components:
             request_id: { type: string, minLength: 1 }
             root_request_id: { type: string, minLength: 1 }
             cleanup_deadline_at: { type: string, format: date-time }
+        fenced: { type: boolean, description: "Whether the cancellation has stopped the attempt." }
+        cancellation_history_event_id: { type: [string, "null"], description: "The attempt's ActivityCancelled." }
+        cancellation_scope:
+          type: object
+          description: The scope's request that stopped the attempt, with reason cancellation_scope_requested or cancellation_scope_deadline_expired.
+          required: [schema, workflow_run_id, scope_id, request_id, request_history_event_id, cancellation, authority_deadline_at]
+          properties:
+            schema: { const: durable-workflow.activity-scope-cancellation/v1 }
+            workflow_run_id: { type: string, minLength: 1 }
+            scope_id: { type: string, minLength: 1 }
+            request_id: { type: string, minLength: 1 }
+            request_history_event_id: { type: string, minLength: 1 }
+            cancellation: { type: object }
+            authority_deadline_at: { type: string, format: date-time }
     PreparedLocalStopResult:
       type: object
       required: [acknowledged, duplicate, reason, history_event_id]
@@ -5304,6 +5320,7 @@ components:
                 history_through_sequence: { type: integer, minimum: 1 }
                 history_last_event_id: { type: string, minLength: 1, maxLength: 64 }
                 commands: { $ref: "#/components/schemas/ActivityContinuationCommands" }
+                cancellation_point: { $ref: "#/components/schemas/CancellationPoint" }
             - type: object
               additionalProperties: false
               description: >
@@ -5318,6 +5335,7 @@ components:
                 history_last_event_id: { type: string, minLength: 1, maxLength: 64 }
                 sticky_cache: { type: object }
                 commands: { $ref: "#/components/schemas/ActivityContinuationCommands" }
+                cancellation_point: { $ref: "#/components/schemas/CancellationPoint" }
     ActivityContinuationCommands:
       type: array
       minItems: 1

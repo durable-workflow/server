@@ -55,6 +55,8 @@ pub(crate) struct Request {
     pub(super) last_event_id: String,
     pub(super) sticky_cache: Value,
     pub(super) commands: Vec<Value>,
+    /// Where the workflow waits after the commands.
+    pub(super) cancellation_point: Option<Value>,
 }
 
 /// A v2 continuation after its preflight, as MySQL group commit queues it
@@ -112,7 +114,7 @@ pub(super) fn parse(value: Option<&Value>) -> Result<Request> {
     let invalid = |reason: &'static str| refuse(StatusCode::UNPROCESSABLE_ENTITY, reason);
     let Some(Value::Object(fields)) = value else { return Err(invalid("invalid_continuation")) };
     if !fields.keys().all(|key| matches!(key.as_str(),
-        "version" | "history_through_sequence" | "history_last_event_id" | "sticky_cache" | "commands"))
+        "version" | "history_through_sequence" | "history_last_event_id" | "sticky_cache" | "commands" | super::cooperative::POINT_KEY))
     {
         return Err(invalid("invalid_continuation"));
     }
@@ -135,7 +137,8 @@ pub(super) fn parse(value: Option<&Value>) -> Result<Request> {
             return Err(invalid("unsupported_continuation_command"));
         }
     }
-    Ok(Request { through, last_event_id, sticky_cache, commands: commands.clone() })
+    let cancellation_point = value.map(super::cooperative::point_of).transpose()?.flatten().cloned();
+    Ok(Request { through, last_event_id, sticky_cache, commands: commands.clone(), cancellation_point })
 }
 
 fn declined(reason: &'static str) -> Value {
