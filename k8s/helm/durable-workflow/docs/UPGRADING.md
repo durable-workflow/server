@@ -66,6 +66,13 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.29.0 / Server 3.81.0 (native)
+
+Chart 6.29.0 selects [native Server 3.81.0](../../../../docs/releases/3.81.0.md). The
+database schema and the chart's values stay as they are, so an upgrade needs no schema
+step. **Update the Server and the workers together:** stop the workers, upgrade the chart,
+and start the workers with the SDK versions that the release notes name.
+
 ### Chart 6.28.0 / Server 3.80.0 (native)
 
 Chart 6.28.0 selects [native Server 3.80.0](../../../../docs/releases/3.80.0.md). The
