@@ -3627,8 +3627,10 @@ store_methods! {
 
     /// `PortableLocalActivityControl::observe` for a prepared local member
     /// of a requested scope: the scope's delivery, or that of the outermost
-    /// unshielded ancestor whose request is not yet delivered, is prepared at
-    /// the member's sequence on the hosting claim, without renewing it, and
+    /// unshielded ancestor whose request is not yet delivered, is prepared
+    /// where the workflow waits for the member: at its outermost open group in
+    /// that scope, or else at its own sequence. A local activity is never in a
+    /// race. That uses the hosting claim, without renewing it, and
     /// the member is fenced under its scope's request. None when the scope
     /// holds no request.
     #[allow(clippy::too_many_arguments)]
@@ -3666,7 +3668,13 @@ store_methods! {
             };
             delivery = (address.clone(), ancestor_request.to_owned());
         }
-        let boundary = Boundary { sequence, kind: "local_activity".to_owned(), span: 1, operation_sequence: None, operation_span: 1, renew_hosting: false, cleanup_ends: false };
+        let requested_at = accepted(&events, &delivery.0)?.map_or(i64::MAX, |request| request.sequence);
+        let group = group_path(&events, sequence).iter().find_map(|group| {
+            let (base, size) = (group["parallel_group_base_sequence"].as_i64()?, group["parallel_group_size"].as_i64()?);
+            (recorded_before(&tree, &delivery.0, base) && parallel_eligibility(&events, base, size, requested_at, 0).is_none()).then_some((base, size))
+        });
+        let (kind, sequence, span) = group.map_or(("local_activity", sequence, 1), |(base, size)| ("parallel", base, size));
+        let boundary = Boundary { sequence, kind: kind.to_owned(), span, operation_sequence: None, operation_span: 1, renew_hosting: false, cleanup_ends: false };
         let preparation = match Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, owner, attempt, &delivery.0, &delivery.1, &boundary, true)).await {
             Ok(response) if response["prepared"] == true => response["preparation_history_event_id"].as_str().map(str::to_owned)
                 .or_else(|| response["history_event_id"].as_str().map(str::to_owned)),

@@ -124,8 +124,10 @@ needs worker protocol 1.20 and a claim from a worker that registered
 - Once the member's scope holds a request, the member's `control` and
   `heartbeat` routes prepare the delivery of that scope, or of
   its outermost unshielded ancestor still undelivered, at the member's
-  sequence with `call_kind: local_activity`. They prepare on the hosting
-  claim, without renewing it, and fence the member under the scope's
+  sequence with `call_kind: local_activity`. If the workflow waits for a group
+  with the member, they prepare it at the outermost such group in that scope,
+  with `call_kind: parallel`, its first sequence and its size. They prepare on
+  the hosting claim, without renewing it, and fence the member under the scope's
   request. The answer is 200 with `reason: cancellation_scope_requested`
   (`cancellation_scope_deadline_expired` after `authority_deadline_at`),
   `fenced: true`, the `cancellation_scope` snapshot and the
