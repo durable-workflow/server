@@ -59,7 +59,7 @@ store_methods! {
         let Some(rows) = Self::attempt_rows(&mut tx, attempt_id).await? else {
             return Err(refusal(StatusCode::NOT_FOUND, "Activity attempt not found.", "attempt_not_found"));
         };
-        let observed = Self::attempt_status(attempt_id, &rows, None)?;
+        let observed = self.attempt_status(attempt_id, &rows, None)?;
         if observed["workflow_task_id"].as_str() != Some(DB::string(&task, "id")?.as_str()) {
             return Err(refusal(StatusCode::CONFLICT, "Activity attempt is not leased for this task.", "task_mismatch"));
         }

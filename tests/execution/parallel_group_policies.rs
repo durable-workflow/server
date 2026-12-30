@@ -723,6 +723,25 @@ async fn a_legacy_worker_keeps_legacy_runs_but_not_explicit_ones() {
     database.remove().await;
 }
 
+/// A poll looks for policies in the history only if the run's summary leaves
+/// room for one: it shows a group, or it doesn't cover the whole history.
+#[tokio::test]
+async fn a_current_summary_without_a_group_spares_the_poll_the_history() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let run = retained_run(&database, &app, "summarized", &["propagate"]).await;
+    register_policies(&app, "legacy", None).await;
+    assert!(poll(&app, "legacy", "workflow").await.is_null(), "the summary shows the group");
+    database.execute("UPDATE workflow_run_summaries SET history_fan_out=0,history_event_count=history_event_count-1").await;
+    assert!(poll(&app, "legacy", "workflow").await.is_null(), "an old summary decides nothing");
+    // Only a summary that is wrong can show that the history isn't read.
+    database.execute("UPDATE workflow_run_summaries SET history_event_count=history_event_count+1").await;
+    assert_eq!(poll(&app, "legacy", "workflow").await["run_id"], run["run_id"]);
+    runtime.close().await;
+    database.remove().await;
+}
+
 async fn fail_retryable(app: &Router, task: &Value) -> (StatusCode, Value) {
     request(app, "POST", &format!("/api/worker/activity-tasks/{}/fail", task["task_id"].as_str().unwrap()),
         json!({"lease_owner": task["lease_owner"], "activity_attempt_id": task["activity_attempt_id"],

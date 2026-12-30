@@ -6,7 +6,6 @@ use super::{
 };
 use serde_json::Value;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::collections::BTreeSet;
 
 // MySQL's summary table has only the id primary key as a unique key.
 // Every projected column is supplied; replacing/updating a row clears stale
@@ -72,39 +71,22 @@ where
             return Ok(());
         }
         let last = DB::number(&run, "last_history_sequence")?;
-        let Some(history) = Self::summary_history(tx, run_id, closed, last).await? else {
+        let Some(history) = Self::summary_history(tx, run_id, last).await? else {
             return Self::delete_run_summary(tx, run_id).await;
         };
-        let SummaryHistory {
-            count,
-            bytes,
-            fan_out,
-            mut failures,
-            started,
-            ..
-        } = history;
         let census = if closed { None } else { Some(Self::summary_census(tx, run_id).await?) };
         let active = match &census {
             Some(census) => Some(Self::open_run_summary(tx, &run, census).await?),
             None => None,
         };
-        // Large pages: PostgreSQL has no index on a run's failures in ID order,
-        // so each page can sort all the IDs after the last one.
-        const FAILURE_PAGE: usize = 10_000;
-        let mut after = String::new();
-        while census.as_ref().is_none_or(|census| census.failures > 0) {
-            let page = Self::query("SELECT id FROM workflow_failures WHERE workflow_run_id=$1 AND id>$2 ORDER BY id LIMIT 10000").bind(run_id).bind(&after).fetch_all(&mut **tx).await?;
-            if page.is_empty() {
-                break;
-            }
-            let short = page.len() < FAILURE_PAGE;
-            for row in page {
-                after = DB::string(&row, "id")?;
-                failures.insert(after.clone());
-            }
-            if short { break; }
+        let mut exceptions = match &census {
+            Some(census) => census.failures,
+            None => Self::scalar("SELECT COUNT(*) FROM workflow_failures WHERE workflow_run_id=$1").bind(run_id).fetch_one(&mut **tx).await?,
+        };
+        if history.unstored_failures {
+            let [failed, timed_out] = if DB::number(&run, "run_number")? > 1 { COPIED_FAILURES } else { [""; 2] };
+            exceptions += Self::scalar(DB::UNSTORED_FAILURES_SQL).bind(run_id).bind(failed).bind(timed_out).fetch_one(&mut **tx).await?;
         }
-        let contract = command_contract(started.as_ref());
         let duration = match (
             DB::optional_instant(&run, "started_at")?,
             DB::optional_instant(&run, "closed_at")?,
@@ -124,7 +106,7 @@ where
                 DB::optional_string(&run, "closed_reason")?.as_deref().unwrap_or(&status)
             ),
         };
-        let pressure = tx.history_budget.summarize(count, bytes, fan_out).pressure;
+        let pressure = tx.history_budget.summarize(history.count, history.bytes, history.fan_out).pressure;
         let state = active
             .as_ref()
             .map_or("closed", |summary| summary.state.as_str());
@@ -140,10 +122,10 @@ where
         }
         let wait = active.as_ref().and_then(|summary| summary.wait.as_ref());
         let written = Self::query(DB::SUMMARY_UPSERT_SQL)
-            .bind(contract["entry_mode"].as_str()).bind(contract["source"].as_str()).bind(DB::optional_time(sort_time)).bind(sort_key.as_deref()).bind(duration).bind(state).bind(reason).bind(repair_blocked)
+            .bind(history.entry_mode.as_deref()).bind(history.contract_source.as_deref().unwrap_or("unavailable")).bind(DB::optional_time(sort_time)).bind(sort_key.as_deref()).bind(duration).bind(state).bind(reason).bind(repair_blocked)
             .bind(i64::from(active.as_ref().is_some_and(|summary| summary.repair_blocked == Some("unsupported_history"))))
             .bind(i64::from(active.as_ref().is_some_and(|summary| summary.problem)))
-            .bind(failures.len() as i64).bind(count).bind(bytes).bind(fan_out).bind(pressure).bind(pressure)
+            .bind(exceptions).bind(history.count).bind(history.bytes).bind(history.fan_out).bind(pressure).bind(pressure)
             .bind(wait.map(|w| w.kind)).bind(wait.map(|w| w.reason.as_str()))
             .bind(DB::optional_time(wait.and_then(|w| w.started_at))).bind(DB::optional_time(wait.and_then(|w| w.deadline_at)))
             .bind(wait.map(|w| w.id.as_str())).bind(wait.map(|w| w.source_kind)).bind(wait.and_then(|w| w.source_id.as_deref()))
@@ -266,12 +248,14 @@ where
         let run = self.start(serde_json::json!({"workflow_id":"projection-pages","workflow_type":"projection",
             "task_queue":"projection","input":{"codec":"avro","blob":input}}), std::collections::BTreeMap::new(), None, None).await.unwrap();
         let run_id = run["run_id"].as_str().unwrap();
+        // Reading 32 events continues from the stored summary, which can be deferred.
+        self.run_summary_settled(run_id).await;
         let mut tx = self.begin().await.unwrap();
         // A normal native start writes StartAccepted and WorkflowStarted.
         // Isolate a one-event paging fixture, then restore the real prefix.
         let saved = tx.poll_savepoint().await.unwrap();
         Self::query("DELETE FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>1").bind(run_id).execute(&mut *tx).await.unwrap();
-        let (one, counts) = super::sql_counts::measure(Self::summary_history(&mut tx, run_id, true, 1)).await;
+        let (one, counts) = super::sql_counts::measure(Self::summary_history(&mut tx, run_id, 1)).await;
         assert_eq!(one.unwrap().unwrap().count, 1);
         assert_eq!(counts.count(DB::SUMMARY_HISTORY_SQL), 1);
         tx.rollback_poll_claim(saved).await.unwrap();
@@ -279,90 +263,82 @@ where
             .bind(run_id).fetch_one(&mut *tx).await.unwrap();
         let mut last = DB::number(&original,"last_history_sequence").unwrap();
         assert_eq!(last, 2, "the native acceptance/start prefix is retained");
-        for (total, pages) in [(15,1),(16,2),(17,2),(32,3)] {
+        // The stored summary holds the first two of the 32.
+        for (total, pages) in [(15,1),(16,2),(17,2),(32,2)] {
             while last < total {
                 Self::append(&mut tx, run_id, "SideEffectRecorded", serde_json::json!({"sequence":last,"result":null}), None, None).await.unwrap();
                 last += 1;
             }
-            let (result, counts) = super::sql_counts::measure(Self::summary_history(&mut tx, run_id, true, last)).await;
+            VERIFY_RESUMED.with(|verify| verify.set(false));
+            let (result, counts) = super::sql_counts::measure(Self::summary_history(&mut tx, run_id, last)).await;
+            VERIFY_RESUMED.with(|verify| verify.set(true));
             assert_eq!(result.unwrap().unwrap().count, total);
             assert_eq!(counts.count(DB::SUMMARY_HISTORY_SQL), pages, "{total} events");
         }
         Self::query("DELETE FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=17")
             .bind(run_id).execute(&mut *tx).await.unwrap();
-        assert!(Self::summary_history(&mut tx, run_id, true, last).await.unwrap().is_none(), "a missing event cannot become a complete short page");
+        assert!(Self::summary_history(&mut tx, run_id, last).await.unwrap().is_none(), "a missing event cannot become a complete short page");
         tx.rollback().await.unwrap();
     }
 
-    /// Server #1683 (D): an open run's projection resumes from the cached
-    /// fold, reading only the rows written since, and never resumes from a
-    /// prefix the committed history no longer holds.
+    /// A long run's summary, also the one at its close, continues from the
+    /// stored one: whichever node wrote that and whenever, only the events
+    /// after it are read, and the row equals that of the whole history.
     #[cfg(test)]
-    pub(super) async fn qualify_summary_fold_cache(&self) {
-        async fn measured<F: std::future::Future>(future: F) -> (F::Output, super::sql_counts::Counts) {
-            VERIFY_FOLDS.with(|verify| verify.set(false));
-            let measured = super::sql_counts::measure(future).await;
-            VERIFY_FOLDS.with(|verify| verify.set(true));
-            measured
-        }
+    pub(super) async fn qualify_resumed_summaries(&self) {
         let input = crate::codec::ValueCodec::new().unwrap().encode(&crate::codec::Value::Array(vec![])).unwrap();
-        let run = self.start(serde_json::json!({"workflow_id":"projection-folds","workflow_type":"projection",
+        let run = self.start(serde_json::json!({"workflow_id":"projection-resumed","workflow_type":"projection",
             "task_queue":"projection","input":{"codec":"avro","blob":input}}), std::collections::BTreeMap::new(), None, None).await.unwrap();
         let run_id = run["run_id"].as_str().unwrap();
-        let grow = async |tx: &mut Transaction<'_, DB>, last: &mut i64, total: i64| {
-            while *last < total {
-                Self::append(tx, run_id, "SideEffectRecorded", serde_json::json!({"sequence":*last,"result":null}), None, None).await.unwrap();
-                *last += 1;
-            }
+        // The projector of a deferred summary must not write beside this test.
+        self.run_summary_settled(run_id).await;
+        let mut tx = self.begin().await.unwrap();
+        let project = async |tx: &mut Transaction<'_, DB>| {
+            VERIFY_RESUMED.with(|verify| verify.set(false));
+            let (result, counts) = super::sql_counts::measure(Self::project_run_summary(tx, run_id)).await;
+            VERIFY_RESUMED.with(|verify| verify.set(true));
+            result.unwrap();
+            let reads = [STORED_HISTORY_SQL, DB::SUMMARY_HISTORY_SQL, DB::UNSTORED_FAILURES_SQL].map(|sql| counts.count(sql));
+            (reads, Self::projection_snapshot(tx, run_id).await.unwrap().unwrap())
         };
-        let full = async |tx: &mut Transaction<'_, DB>| Self::fold_history(tx, run_id, SummaryHistory::empty()).await.unwrap();
-        let mut tx = self.begin().await.unwrap();
-        let mut last = DB::number(&Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
-            .bind(run_id).fetch_one(&mut *tx).await.unwrap(), "last_history_sequence").unwrap();
-        // Below the threshold nothing is cached: the full read is as cheap.
-        grow(&mut tx, &mut last, 31).await;
-        let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
-        assert_eq!(result.unwrap().unwrap().count, 31);
-        assert_eq!((counts.count(FOLD_PREFIX_SQL), counts.count(DB::SUMMARY_HISTORY_SQL)), (0, 2));
-        assert_eq!(tx.summary_folds.as_ref().unwrap().cached_count(run_id), None);
-        // At 40 events the full read (three pages) caches the fold.
-        grow(&mut tx, &mut last, 40).await;
-        let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
-        assert_eq!(result.unwrap().unwrap().count, 40);
-        assert_eq!((counts.count(FOLD_PREFIX_SQL), counts.count(DB::SUMMARY_HISTORY_SQL)), (0, 3));
-        assert_eq!(tx.summary_folds.as_ref().unwrap().cached_count(run_id), Some(40));
-        // Three more events: one prefix check and one short page, and the
-        // resumed fold equals the full one.
-        grow(&mut tx, &mut last, 43).await;
-        let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
-        let resumed = result.unwrap().unwrap();
-        assert_eq!((counts.count(FOLD_PREFIX_SQL), counts.count(DB::SUMMARY_HISTORY_SQL)), (1, 1));
-        let expected = full(&mut tx).await.unwrap();
-        assert_eq!(resumed, expected);
-        // A closed projection never resumes.
-        let (_, counts) = measured(Self::summary_history(&mut tx, run_id, true, last)).await;
-        assert_eq!((counts.count(FOLD_PREFIX_SQL), counts.count(DB::SUMMARY_HISTORY_SQL)), (0, 3));
-        tx.commit().await.unwrap();
-        // A fold cached by a transaction that rolled back never validates:
-        // its events' ids were never committed.
-        let mut rolled = self.begin().await.unwrap();
-        let mut rolled_last = last;
-        grow(&mut rolled, &mut rolled_last, 48).await;
-        Self::summary_history(&mut rolled, run_id, false, rolled_last).await.unwrap().unwrap();
-        assert_eq!(rolled.summary_folds.as_ref().unwrap().cached_count(run_id), Some(48));
-        rolled.rollback().await.unwrap();
-        let mut tx = self.begin().await.unwrap();
-        grow(&mut tx, &mut last, 49).await;
-        let (result, counts) = measured(Self::summary_history(&mut tx, run_id, false, last)).await;
-        let reread = result.unwrap().unwrap();
-        assert_eq!((counts.count(FOLD_PREFIX_SQL), counts.count(DB::SUMMARY_HISTORY_SQL)), (1, 4));
-        let expected = full(&mut tx).await.unwrap();
-        assert_eq!(reread, expected);
-        assert_eq!(tx.summary_folds.as_ref().unwrap().cached_count(run_id), Some(49));
-        // A closed projection reads everything, so it notices a missing row.
-        Self::query("DELETE FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=5")
-            .bind(run_id).execute(&mut *tx).await.unwrap();
-        assert!(Self::summary_history(&mut tx, run_id, true, last).await.unwrap().is_none());
+        let whole = async |tx: &mut Transaction<'_, DB>| {
+            Self::query("DELETE FROM workflow_run_summaries WHERE id=$1").bind(run_id).execute(&mut **tx).await.unwrap();
+            project(tx).await
+        };
+        Self::query("UPDATE workflow_runs SET run_number=2 WHERE id=$1").bind(run_id).execute(&mut *tx).await.unwrap();
+        let mut last = 2;
+        // The events to append, the run's status, and the statements that read
+        // the stored summary, the history's pages and the failures without a row.
+        for (total, failure, status, reads) in [
+            (31, None, "running", [0, 2, 0]),
+            (40, None, "running", [1, 1, 0]),
+            (43, Some(("ActivityFailed", "copied", Some("run-before"))), "running", [1, 1, 1]),
+            (44, Some(("ActivityFailed", "has a row", None)), "running", [1, 1, 1]),
+            (46, None, "waiting", [1, 1, 1]),
+            (47, Some(("ChildRunFailed", "child", None)), "waiting", [1, 1, 1]),
+            (49, Some(("ChildRunFailed", "child", None)), "completed", [1, 1, 1]),
+        ] {
+            while last < total {
+                Self::append(&mut tx, run_id, "SideEffectRecorded", serde_json::json!({"sequence":last,"result":null,"parallel_group_id":"group","parallel_group_size":3}), None, None).await.unwrap();
+                last += 1;
+            }
+            if let Some((kind, id, source)) = failure {
+                let mut payload = serde_json::json!({"sequence":last,"failure_id":id});
+                if let Some(source) = source {
+                    payload["reused_from_run_id"] = serde_json::json!(source);
+                }
+                Self::append(&mut tx, run_id, "SideEffectRecorded", payload, None, None).await.unwrap();
+                last += 1;
+                Self::query("UPDATE workflow_history_events SET event_type=$1 WHERE workflow_run_id=$2 AND sequence=$3")
+                    .bind(kind).bind(run_id).bind(last).execute(&mut *tx).await.unwrap();
+            }
+            Self::query("UPDATE workflow_runs SET status=$1 WHERE id=$2").bind(status).bind(run_id).execute(&mut *tx).await.unwrap();
+            let (read, resumed) = project(&mut tx).await;
+            assert_eq!(read, reads, "{total} events");
+            assert_eq!(whole(&mut tx).await.1, resumed, "{total} events");
+        }
+        let row = Self::query(STORED_HISTORY_SQL).bind(run_id).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(["history_event_count", "history_fan_out", "exception_count"].map(|field| DB::number(&row, field).unwrap()), [last, 3, 2]);
         tx.rollback().await.unwrap();
     }
 
@@ -371,74 +347,52 @@ where
         run_id: &str,
         last: i64,
     ) -> Result<history_budget::Budget> {
-        let summary = Self::query("SELECT history_event_count,history_size_bytes,history_fan_out FROM workflow_run_summaries WHERE id=$1")
-            .bind(run_id).fetch_optional(&mut **tx).await?;
-        if let Some(summary) = summary {
-            let count = DB::number(&summary, "history_event_count")?;
-            let bytes = DB::number(&summary, "history_size_bytes")?;
-            let fan_out = DB::number(&summary, "history_fan_out")?;
-            if count == last
-                && count >= 0
-                && bytes >= 0
-                && fan_out >= 0
-                && ((count == 0 && bytes == 0 && fan_out == 0) || (count > 0 && bytes > 0))
-            {
-                return Ok(tx.history_budget.summarize(count, bytes, fan_out));
-            }
-        }
-        // Missing/incomplete summaries use the same bounded canonical scan.
-        // This calculation does not persist or repair any projection.
-        let history = Self::summary_history(tx, run_id, true, last)
-            .await?
-            .ok_or_else(|| {
-                super::refuse(
-                    axum::http::StatusCode::CONFLICT,
-                    "history_budget_unavailable",
-                )
-            })?;
-        Ok(tx
-            .history_budget
-            .summarize(history.count, history.bytes, history.fan_out))
+        let history = match Self::stored_history(tx, run_id, last).await? {
+            Some(stored) if stored.count == last => stored,
+            // This calculation does not persist or repair any projection.
+            _ => Self::summary_history(tx, run_id, last).await?
+                .ok_or_else(|| super::refuse(axum::http::StatusCode::CONFLICT, "history_budget_unavailable"))?,
+        };
+        Ok(tx.history_budget.summarize(history.count, history.bytes, history.fan_out))
     }
 
-    async fn summary_history(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        closed: bool,
-        last: i64,
-    ) -> Result<Option<SummaryHistory>> {
-        // Server #1683 (D): an open run's fold continues from the store's
-        // cached prefix when that prefix is still the committed one. Closed
-        // runs (terminal attribution, retention, imports) always read in full.
-        let folds = if closed { None } else { tx.summary_folds.clone() };
-        let cached = folds.as_ref().and_then(|folds| folds.get(run_id))
-            .filter(|cached| cached.count >= FOLD_CACHE_MIN_EVENTS && cached.count <= last);
-        let start = match cached {
-            Some(cached) if Self::fold_prefix_intact(tx, run_id, cached.count, &cached.last_id).await? => {
-                Some(SummaryHistory::clone(&cached))
-            }
-            _ => None,
-        };
-        let resumed = start.is_some();
-        let folded = Self::fold_history(tx, run_id, start.unwrap_or_else(SummaryHistory::empty)).await?;
+    /// The totals of the run's `last` events, or `None` when some are missing.
+    /// The run's stored summary holds those of the events before it, and a
+    /// committed event never changes, so a long history isn't read again.
+    async fn summary_history(tx: &mut Transaction<'_, DB>, run_id: &str, last: i64) -> Result<Option<SummaryHistory>> {
+        let stored = if last < RESUME_MIN_EVENTS { None } else { Self::stored_history(tx, run_id, last).await? };
         #[cfg(debug_assertions)]
-        if resumed && VERIFY_FOLDS.with(std::cell::Cell::get) {
-            // Debug builds (every test binary) check each resumed fold against a full read.
-            let full = Self::fold_history(tx, run_id, SummaryHistory::empty()).await?;
-            assert_eq!(folded, full, "a resumed summary fold must equal the full fold");
+        let resumed = stored.is_some() && VERIFY_RESUMED.with(std::cell::Cell::get);
+        let history = Self::fold_history(tx, run_id, stored.unwrap_or_default()).await?;
+        #[cfg(debug_assertions)]
+        if resumed {
+            // Debug builds (every test binary) check each one against a full read.
+            let mut full = Self::fold_history(tx, run_id, SummaryHistory::default()).await?;
+            // A deferred summary is read outside the lock. If events came in
+            // meanwhile, it isn't kept (`project_outbox_run`).
+            if full.as_ref().is_none_or(|full| full.count <= last) {
+                if let (Some(full), Some(history)) = (&mut full, &history) {
+                    assert!(history.unstored_failures || !full.unstored_failures, "a resumed summary must know of failures without a row");
+                    full.unstored_failures = history.unstored_failures;
+                }
+                assert_eq!(history, full, "a resumed summary must equal that of the whole history");
+            }
         }
-        #[cfg(not(debug_assertions))]
-        let _ = resumed;
-        let Some(history) = folded else { return Ok(None) };
-        if history.count != last || history.count == 0 {
-            return Ok(None);
-        }
-        if let Some(folds) = folds
-            && history.count >= FOLD_CACHE_MIN_EVENTS
-        {
-            folds.put(run_id, history.clone());
-        }
-        Ok(Some(history))
+        Ok(history.filter(|history| history.count == last && last > 0))
+    }
+
+    /// What the run's stored summary says about its first events.
+    async fn stored_history(tx: &mut Transaction<'_, DB>, run_id: &str, last: i64) -> Result<Option<SummaryHistory>> {
+        let Some(row) = Self::query(STORED_HISTORY_SQL).bind(run_id).fetch_optional(&mut **tx).await? else { return Ok(None) };
+        let stored = SummaryHistory {
+            count: DB::number(&row, "history_event_count")?,
+            bytes: DB::number(&row, "history_size_bytes")?,
+            fan_out: DB::number(&row, "history_fan_out")?,
+            entry_mode: DB::optional_string(&row, "declared_entry_mode")?,
+            contract_source: DB::optional_string(&row, "declared_contract_source")?,
+            unstored_failures: DB::number(&row, "exception_count")? > 0,
+        };
+        Ok((stored.count > 0 && stored.count <= last && stored.bytes > 0).then_some(stored))
     }
 
     /// Folds the run's history rows after `history.count` onto `history`.
@@ -468,120 +422,63 @@ where
                 let kind = DB::string(&event, "event_type")?;
                 let raw =
                     DB::optional_string(&event, "payload_json")?.unwrap_or_else(|| "null".into());
-                let id = DB::string(&event, "id")?;
                 history.record(&kind, &raw)?;
                 history.count = sequence;
-                history.last_id = id;
             }
             if short { break; }
         }
         Ok(Some(history))
     }
-
-    /// Whether the run's committed history still has `last_id` at sequence
-    /// `count`, and so everything before it.
-    /// Event ids are never reused, so a prefix folded by a transaction that
-    /// rolled back, or replaced by another writer, cannot match.
-    async fn fold_prefix_intact(tx: &mut Transaction<'_, DB>, run_id: &str, count: i64, last_id: &str) -> Result<bool> {
-        let row = Self::query(FOLD_PREFIX_SQL).bind(count).bind(run_id).fetch_optional(&mut **tx).await?;
-        Ok(row.map(|row| DB::string(&row, "id")).transpose()?.as_deref() == Some(last_id))
-    }
 }
 
 #[cfg(debug_assertions)]
 thread_local! {
-    /// Whether a resumed fold is checked against a full read. A test that
-    /// counts statements turns it off and compares the folds itself.
-    static VERIFY_FOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether a resumed summary is checked against a full read. A test that
+    /// counts statements turns it off and compares them itself.
+    static VERIFY_RESUMED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// `fold_prefix_intact`'s single indexed read of the last cached event.
-pub(super) const FOLD_PREFIX_SQL: &str = "SELECT id FROM workflow_history_events WHERE sequence=$1 AND workflow_run_id=$2";
-/// A run's fold is cached once its history reaches this many events. Below
-/// it the full read is at most two statements, as cheap as the cached path.
-const FOLD_CACHE_MIN_EVENTS: i64 = 32;
-/// The most runs a store keeps a cached fold for.
-const FOLD_CACHE_RUNS: usize = 256;
+pub(super) const STORED_HISTORY_SQL: &str = "SELECT history_event_count,history_size_bytes,history_fan_out,exception_count,declared_entry_mode,declared_contract_source FROM workflow_run_summaries WHERE id=$1";
+/// A shorter history is read in at most two statements, as cheap as resuming.
+const RESUME_MIN_EVENTS: i64 = 32;
 
-/// Server #1683 (D): each store's cache of open runs' summary folds, so a
-/// projection reads only the history appended since the previous one
-/// instead of the whole history under the writer lock.
+/// The failures that a redrive copies into the history of its new run.
+const COPIED_FAILURES: [&str; 2] = ["ActivityFailed", "ActivityTimedOut"];
+
+/// What a run's summary takes from its history.
 #[derive(Default)]
-pub(super) struct SummaryFolds {
-    entries: std::sync::Mutex<FoldEntries>,
-}
-
-#[derive(Default)]
-struct FoldEntries {
-    tick: u64,
-    by_run: std::collections::HashMap<String, (u64, std::sync::Arc<SummaryHistory>)>,
-}
-
-impl SummaryFolds {
-    fn get(&self, run_id: &str) -> Option<std::sync::Arc<SummaryHistory>> {
-        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.tick += 1;
-        let tick = entries.tick;
-        entries.by_run.get_mut(run_id).map(|(used, history)| {
-            *used = tick;
-            history.clone()
-        })
-    }
-
-    fn put(&self, run_id: &str, history: SummaryHistory) {
-        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.tick += 1;
-        let tick = entries.tick;
-        entries.by_run.insert(run_id.to_owned(), (tick, std::sync::Arc::new(history)));
-        if entries.by_run.len() > FOLD_CACHE_RUNS
-            && let Some(oldest) = entries.by_run.iter().min_by_key(|(_, (used, _))| *used).map(|(run, _)| run.clone())
-        {
-            entries.by_run.remove(&oldest);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn cached_count(&self, run_id: &str) -> Option<i64> {
-        self.entries.lock().unwrap().by_run.get(run_id).map(|(_, history)| history.count)
-    }
-}
-
-#[derive(Clone, Default)]
 #[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct SummaryHistory {
     count: i64,
-    /// The id of the event at `count`.
-    last_id: String,
     bytes: i64,
     fan_out: i64,
-    groups: BTreeSet<String>,
-    failures: BTreeSet<String>,
-    started: Option<Value>,
+    entry_mode: Option<String>,
+    contract_source: Option<String>,
+    /// Whether a failure may be in the history alone. The run's own failures
+    /// have rows. A child's belongs to the child's run, and one that a redrive
+    /// copied to the run before.
+    unstored_failures: bool,
 }
 
 impl SummaryHistory {
-    fn empty() -> Self {
-        Self::default()
-    }
-
     fn record(&mut self, kind: &str, raw: &str) -> Result<()> {
         let payload: Value = serde_json::from_str(raw)?;
         self.bytes += (kind.len() + super::history_meter::json_len(&payload)) as i64;
-        if kind == "WorkflowStarted" && self.started.is_none() {
-            self.started = Some(payload.clone());
+        if kind == "WorkflowStarted" && self.contract_source.is_none() {
+            let contract = command_contract(Some(&payload));
+            self.entry_mode = contract["entry_mode"].as_str().map(str::to_owned);
+            self.contract_source = contract["source"].as_str().map(str::to_owned);
         }
+        self.unstored_failures |= matches!(kind, "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated")
+            || COPIED_FAILURES.contains(&kind) && payload["reused_from_run_id"].is_string();
         self.record_fan_out(&payload);
-        self.record_failure(kind, &payload);
         Ok(())
     }
 
     fn record_fan_out(&mut self, payload: &Value) {
-        let Some(group) = payload["parallel_group_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        else {
+        if payload["parallel_group_id"].as_str().is_none_or(str::is_empty) {
             return;
-        };
+        }
         let size = payload["parallel_group_size"]
             .as_i64()
             .or_else(|| payload["parallel_group_size"].as_f64().map(|v| v as i64))
@@ -593,29 +490,7 @@ impl SummaryHistory {
                     .map(|v| v as i64)
             });
         if let Some(size) = size {
-            if self.groups.insert(group.to_owned()) {
-                self.fan_out = self.fan_out.max(size);
-            }
-        }
-    }
-
-    fn record_failure(&mut self, kind: &str, payload: &Value) {
-        if matches!(
-            kind,
-            "ActivityFailed"
-                | "ActivityTimedOut"
-                | "ChildRunFailed"
-                | "ChildRunCancelled"
-                | "ChildRunTerminated"
-                | "WorkflowFailed"
-                | "WorkflowTimedOut"
-                | "WorkflowCancelled"
-                | "WorkflowTerminated"
-                | "UpdateCompleted"
-        ) {
-            if let Some(id) = payload["failure_id"].as_str().filter(|s| !s.is_empty()) {
-                self.failures.insert(id.to_owned());
-            }
+            self.fan_out = self.fan_out.max(size);
         }
     }
 }

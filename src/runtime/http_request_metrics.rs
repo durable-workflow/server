@@ -159,7 +159,7 @@ pub(super) async fn observe(
         "OPTIONS" => "OPTIONS",
         _ => "OTHER",
     };
-    let response = next.run(request).await;
+    let response = super::worker_silence::for_arrival(super::clock::now(), next.run(request)).await;
     let seconds = started.elapsed().as_secs_f64();
     let status = response.status().as_u16();
     metrics.record(route, status, kind, seconds);

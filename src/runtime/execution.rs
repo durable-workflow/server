@@ -169,7 +169,12 @@ impl TimerScheduler {
         use super::background_rows::goes_on;
         let healthy = self.healthy.clone();
         let repair = self.repair.clone();
-        let task = tokio::spawn(async move {
+        let deaf = match &*storage {
+            Storage::Sqlite(store) => store.deaf.clone(),
+            Storage::Postgres(store) => store.deaf.clone(),
+            Storage::MySql(store) => store.deaf.clone(),
+        };
+        let passes = async move {
             // Ended Waterline sessions (server#1691) are deleted once a minute.
             let mut last_session_sweep = std::time::Instant::now();
             loop {
@@ -226,6 +231,9 @@ impl TimerScheduler {
                     }
                 }
             }
+        };
+        let task = tokio::spawn(async move {
+            tokio::select! { () = passes => {}, () = deaf.watch() => {} }
         });
         *self.task.lock().unwrap() = Some(task);
     }
@@ -831,6 +839,7 @@ impl Runtime {
 
     /// Runs one synchronous maintenance pass (due timers, due schedules, and an
     /// unthrottled repair pass) for deterministic simulation tests (Server #1960).
+    /// Deadlines are judged by its own start, as if a pass had come before it.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn simulation_maintenance_tick(&self) -> Result<()> {
@@ -841,6 +850,7 @@ impl Runtime {
         match &*self.storage {
             Storage::Sqlite(store) => {
                 let store = store.for_maintenance();
+                store.deaf.pass(super::store::now());
                 store.fire_due_timers().await?;
                 store.fire_due_schedules().await?;
                 store.repair_pass(&pass).await?;
@@ -848,6 +858,7 @@ impl Runtime {
             }
             Storage::Postgres(store) => {
                 let store = store.for_maintenance();
+                store.deaf.pass(super::store::now());
                 store.fire_due_timers().await?;
                 store.fire_due_schedules().await?;
                 store.repair_pass(&pass).await?;
@@ -855,6 +866,7 @@ impl Runtime {
             }
             Storage::MySql(store) => {
                 let store = store.for_maintenance();
+                store.deaf.pass(super::store::now());
                 store.fire_due_timers().await?;
                 store.fire_due_schedules().await?;
                 store.repair_pass(&pass).await?;

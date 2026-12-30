@@ -172,6 +172,7 @@ impl Turn {
 pub(super) struct Queued {
     namespace: Arc<str>,
     turn: Turn,
+    arrived: chrono::DateTime<chrono::Utc>,
     polling: Polling,
     reply: oneshot::Sender<Result<Value>>,
 }
@@ -209,7 +210,7 @@ store_methods! {
         Box::pin(async move {
             let group = self.grouped_transitions.clone().expect("group commit is on");
             let (reply, answered) = oneshot::channel();
-            let queued = Queued { namespace: self.namespace.clone(), turn, polling, reply };
+            let queued = Queued { namespace: self.namespace.clone(), turn, arrived: super::worker_silence::arrived(), polling, reply };
             let admitted = group.queue.enqueue(Some(queued), self.transition_deadline(None))
                 .enter(MAX_MEMBERS, |first, next| first.namespace == next.namespace && !next.reply.is_closed())
                 .await.ok_or(RuntimeError::TransitionQueueTimeout)?;
@@ -232,11 +233,11 @@ store_methods! {
     /// One turn on the turn it won: the ordinary transition, unchanged.
     fn lone(&self, ticket: Ticket<Queued>, queued: Queued) -> BoxedTurn<'_, ()> {
         Box::pin(async move {
-            let Queued { namespace, turn, polling, reply } = queued;
+            let Queued { namespace, turn, arrived, polling, reply } = queued;
             let slot = Arc::new(Mutex::new(Some(TransitionPermit::Grouping { _ticket: Box::new(ticket) })));
             let mut store = self.in_namespace(&namespace);
             store.reserved_permit = Some(slot.clone());
-            let result = store.run_alone(turn, &polling).await;
+            let result = super::worker_silence::for_arrival(arrived, store.run_alone(turn, &polling)).await;
             // A turn refused before it began never used its place; release it
             // even if a clone of the store outlives this call.
             drop(slot.lock().expect("reserved permit").take());
@@ -384,7 +385,7 @@ store_methods! {
                 if matches!(fault, Some(super::group_commit_tests::GroupFault::Boundary(_))) {
                     drop(member_store.begin().await?);
                 }
-                let (member, staged) = member_store.stage_member(member, queued.turn.clone(), &queued.polling).await?;
+                let (member, staged) = super::worker_silence::for_arrival(queued.arrived, member_store.stage_member(member, queued.turn.clone(), &queued.polling)).await?;
                 if let Some(member) = member {
                     member.commit().await?;
                 }

@@ -1419,7 +1419,7 @@ where
     /// `ActivityTimeoutScanner::expiredExecutionIds`: open activity
     /// executions past a deadline. Like PHP's scan, it spans every namespace.
     async fn expired_activity_ids(&self, limit: i64) -> Result<Vec<String>> {
-        let at = now();
+        let at = self.deaf.judged();
         Self::query("SELECT id FROM activity_executions WHERE status IN ('pending','running') AND ((status='pending' AND schedule_deadline_at IS NOT NULL AND schedule_deadline_at<=$1) OR (status='running' AND close_deadline_at IS NOT NULL AND close_deadline_at<=$2) OR (schedule_to_close_deadline_at IS NOT NULL AND schedule_to_close_deadline_at<=$3) OR (status='running' AND heartbeat_deadline_at IS NOT NULL AND heartbeat_deadline_at<=$4)) ORDER BY id LIMIT $5")
             .bind(DB::bind_time(at))
             .bind(DB::bind_time(at))

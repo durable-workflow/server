@@ -71,10 +71,12 @@ pub(super) fn validate_policy(policy: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn expired_kind<DB: Backend>(
-    activity: &DB::Row,
-    at: DateTime<Utc>,
-) -> Result<Option<&'static str>> {
+pub(super) fn expired_kind<DB: Backend>(activity: &DB::Row, at: DateTime<Utc>) -> Result<Option<&'static str>> {
+    expired_kind_of::<DB>(activity, at, true)
+}
+
+/// `silence_counts`: whether a missing heartbeat ends the attempt.
+fn expired_kind_of<DB: Backend>(activity: &DB::Row, at: DateTime<Utc>, silence_counts: bool) -> Result<Option<&'static str>> {
     let status = DB::string(activity, "status")?;
     if !matches!(status.as_str(), "pending" | "running") {
         return Ok(None);
@@ -86,7 +88,7 @@ pub(super) fn expired_kind<DB: Backend>(
             "schedule_deadline_at",
             status == "pending",
         ),
-        ("heartbeat", "heartbeat_deadline_at", status == "running"),
+        ("heartbeat", "heartbeat_deadline_at", status == "running" && silence_counts),
         ("start_to_close", "close_deadline_at", status == "running"),
     ] {
         if applies && DB::optional_instant(activity, field)?.is_some_and(|deadline| deadline <= at)
@@ -222,13 +224,6 @@ pub(super) fn pass_report(outcomes: Vec<(String, Result<Enforcement>)>) -> (Valu
 const SWEEP: usize = 50;
 pub(super) const ACTIVITY_DEADLINES_DUE: &str = "SELECT a.id,a.workflow_run_id FROM activity_executions a JOIN workflow_runs r ON r.id=a.workflow_run_id WHERE r.status IN ('pending','running','waiting','cancelled') AND a.status IN ('pending','running') AND (a.schedule_to_close_deadline_at<=$1 OR (a.status='pending' AND a.schedule_deadline_at<=$2) OR (a.status='running' AND (a.close_deadline_at<=$3 OR a.heartbeat_deadline_at<=$4))) ORDER BY a.id LIMIT $5";
 
-pub(super) fn fence<DB: Backend>(activity: &DB::Row) -> Result<()> {
-    if let Some(kind) = expired_kind::<DB>(activity, now())? {
-        return Err(refuse(StatusCode::CONFLICT, timeout_reason(kind)));
-    }
-    Ok(())
-}
-
 pub(super) fn timeout_reason(kind: &str) -> &'static str {
     match kind {
         "schedule_to_close" => "schedule_to_close_timeout",
@@ -250,9 +245,26 @@ where
     for<'r> i64: Decode<'r, DB>,
     usize: ColumnIndex<DB::Row>,
 {
+    /// The deadline that had passed at `at` or, if that is earlier, when the
+    /// Server last gave reports their turn. A pause of the Server isn't the
+    /// worker's silence (`worker_silence`).
+    pub(super) fn expired_deadline(&self, activity: &DB::Row, at: DateTime<Utc>) -> Result<Option<&'static str>> {
+        let heartbeat = DB::optional_document_row(activity, "retry_policy")?.and_then(|policy| policy["heartbeat_timeout"].as_u64());
+        let silence_counts = heartbeat.is_none_or(|seconds| !self.deaf.paused_within(std::time::Duration::from_secs(seconds)));
+        expired_kind_of::<DB>(activity, at.min(self.deaf.judged()), silence_counts)
+    }
+
+    /// Refuses a worker's report that arrived after one of the deadlines.
+    pub(super) fn fence_deadlines(&self, activity: &DB::Row) -> Result<()> {
+        match self.expired_deadline(activity, super::worker_silence::arrived())? {
+            Some(kind) => Err(refuse(StatusCode::CONFLICT, timeout_reason(kind))),
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn expire_activity_deadlines(&self) -> Result<()> {
         const PASS: &str = "activity_deadlines";
-        let boundary = now();
+        let boundary = self.deaf.judged();
         let candidates = Self::query(ACTIVITY_DEADLINES_DUE)
             .bind(DB::bind_time(boundary))
             .bind(DB::bind_time(boundary))
@@ -289,7 +301,7 @@ where
         // authority is cancelled without history even when its attempt is no
         // longer running. Skipped instead, it would be selected again every
         // tick and enough such rows would fill the sweep's page.
-        if expired_kind::<DB>(&activity, now())?.is_some()
+        if self.expired_deadline(&activity, now())?.is_some()
             && let Err(super::RuntimeError::Refused { reason: "run_closed", .. }) = Self::activity_run(&mut tx, &run_id, &activity).await
             && Self::cancel_closed_run_activity(&mut tx, &run_id, &activity).await?
         {
@@ -299,7 +311,7 @@ where
         if let Some(reason) = Self::attempt_state_reason(&mut tx, &activity).await? {
             return Ok(Skipped(reason));
         }
-        let Some(kind) = expired_kind::<DB>(&activity, now())? else {
+        let Some(kind) = self.expired_deadline(&activity, now())? else {
             return Ok(Skipped("no_deadline_expired"));
         };
         let run = match Self::activity_run(&mut tx, &run_id, &activity).await {
@@ -360,7 +372,7 @@ where
     pub(super) async fn expire_activity_leases(&self) -> Result<()> {
         const DUE: &str = "SELECT id,workflow_run_id FROM workflow_tasks WHERE status='leased' AND task_type='activity' AND lease_expires_at IS NOT NULL AND lease_expires_at<=$1 ORDER BY lease_expires_at,id LIMIT $2";
         const PASS: &str = "activity_leases";
-        let candidates = Self::query(DUE).bind(DB::bind_time(now())).bind(self.failed_rows.limit(PASS, SWEEP)).fetch_all(&self.pool).await?
+        let candidates = Self::query(DUE).bind(DB::bind_time(self.deaf.judged())).bind(self.failed_rows.limit(PASS, SWEEP)).fetch_all(&self.pool).await?
             .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect::<Result<Vec<_>>>()?;
         for task in self.failed_rows.select(PASS, candidates, SWEEP) {
             self.failed_rows.settle(PASS, &task, self.enforce_lease_expiry(&task.id).await)?;
@@ -620,12 +632,6 @@ where
             }
             payload
         };
-        let local_event = |payload: &mut Value| {
-            if local {
-                payload["execution_mode"] = json!("local");
-                payload["local_activity"] = json!(true);
-            }
-        };
         let task = Self::query(DB::ACTIVITY_OPEN_TASK_SQL)
             .bind(&run_id)
             .bind(activity_id)
@@ -710,7 +716,6 @@ where
             if local {
                 payload["retry_reason"] = json!("timeout");
             }
-            local_event(&mut payload);
             Self::append(
                 tx,
                 &run_id,
@@ -761,7 +766,6 @@ where
                     );
                 }
             }
-            local_event(&mut payload);
             let resume = super::activity_results::resolution(&payload, event);
             Self::append(
                 tx,
