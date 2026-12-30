@@ -204,6 +204,10 @@ Fields:
 - `continuation.commands` holds 1 to 16 commands of the v1 command set, with
   no `cancellation_scope_id` or `parallel_group_path`. Widening the set is out
   of scope.
+- `continuation.cancellation_point` is optional: where the workflow waits after
+  these commands, as in a workflow task completion
+  ([When every worker is busy](worker-cancellation.md#when-every-worker-is-busy)).
+  It doesn't count if the continuation is declined.
 
 Unknown `continuation` members, a non-integer version or a malformed field are
 refused before any write, as in v1.

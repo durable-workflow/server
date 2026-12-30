@@ -3559,8 +3559,9 @@ components:
         deliver-cancellation, in the same fields. If the run is cancelled before it gets another task, the Server
         delivers the cancellation there itself, with the request. The next task then has
         CooperativeCancellationDelivered in its history, or CancellationScopeDelivered for a scope. Leave the
-        field out while the workflow waits in a shield. The Server reads it only after a completion and after
-        WorkflowTaskWaitingForHistory. 422 as for deliver-cancellation if a field is invalid.
+        field out while the workflow waits in a shield. The Server reads it only after a completion, also that
+        of an activity with a continuation, and after WorkflowTaskWaitingForHistory. The point of a declined
+        continuation doesn't count. 422 as for deliver-cancellation if a field is invalid.
       properties:
         scope_id: { type: [string, "null"], minLength: 1, maxLength: 255, description: "The scope that gets the cancellation first, if the workflow waits in one. Not with awaited, nor with call_kind cancellation_scope." }
         sequence: { type: integer, minimum: 1 }
@@ -5304,6 +5305,7 @@ components:
                 history_through_sequence: { type: integer, minimum: 1 }
                 history_last_event_id: { type: string, minLength: 1, maxLength: 64 }
                 commands: { $ref: "#/components/schemas/ActivityContinuationCommands" }
+                cancellation_point: { $ref: "#/components/schemas/CancellationPoint" }
             - type: object
               additionalProperties: false
               description: >
@@ -5318,6 +5320,7 @@ components:
                 history_last_event_id: { type: string, minLength: 1, maxLength: 64 }
                 sticky_cache: { type: object }
                 commands: { $ref: "#/components/schemas/ActivityContinuationCommands" }
+                cancellation_point: { $ref: "#/components/schemas/CancellationPoint" }
     ActivityContinuationCommands:
       type: array
       minItems: 1

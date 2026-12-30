@@ -292,7 +292,7 @@ const SCOPE_MARKERS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_
 
 /// One page of `scope_events`. With only a lower end and a limit, PostgreSQL
 /// may sort the whole rest of the history for each page.
-const SCOPE_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence";
+const SCOPE_EVENTS_SQL: &str = "SELECT id,sequence,event_type,payload,workflow_command_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3";
 const SCOPE_PAGE: i64 = 2000;
 
 /// The run whose history [`begin_with_history`](super::store::Store::begin_with_history)
@@ -1989,7 +1989,7 @@ store_methods! {
         };
         loop {
             let after = events.last().map_or(0, |event| event.sequence);
-            let rows = Self::query(SCOPE_EVENTS_SQL).bind(run_id).bind(after).bind(after + SCOPE_PAGE).fetch_all(&mut **tx).await?;
+            let rows = Self::query(SCOPE_EVENTS_SQL).bind(run_id).bind(after).bind(SCOPE_PAGE).fetch_all(&mut **tx).await?;
             #[cfg(test)]
             history_cache::ROWS_READ.with(|read| read.set(read.get() + rows.len()));
             if !rows.is_empty() {
@@ -1997,7 +1997,6 @@ store_methods! {
                 fetched.iter_mut().for_each(drop_user_data);
                 Arc::make_mut(&mut events).extend(fetched);
             }
-            // A run numbers its events without a gap, so a short page is the last.
             if (rows.len() as i64) < SCOPE_PAGE {
                 tx.scope_history = Some(HistoryCache { run_id: run_id.to_owned(), events: events.clone() });
                 return Ok(events);
@@ -2453,15 +2452,12 @@ store_methods! {
         Self::query("UPDATE workflow_tasks SET status='leased',leased_at=$1,lease_owner=$2,lease_expires_at=$3,attempt_count=$4,payload=$5 WHERE id=$6")
             .bind(DB::bind_time(at)).bind(task_id).bind(DB::bind_time(at + chrono::Duration::seconds(tx.workflow_task_lease_seconds)))
             .bind(attempt).bind(DB::document(&leased)).bind(task_id).execute(&mut **tx).await?;
-        let mut answer = Ok(Value::Null);
         for preparing in [true, false] {
-            if answer.is_ok() {
-                answer = Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, task_id, attempt, scope_id, &request, boundary, preparing)).await;
-            }
+            Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, task_id, attempt, scope_id, &request, boundary, preparing)).await?;
         }
         Self::query("UPDATE workflow_tasks SET status='ready',leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,attempt_count=$1,payload=$2 WHERE id=$3")
             .bind(attempt - 1).bind(DB::document(&payload)).bind(task_id).execute(&mut **tx).await?;
-        answer.map(|_| ())
+        Ok(())
     }
 
     /// A run waits for a cancelled scope only until its cancellation has been
@@ -4096,6 +4092,11 @@ mod history_cache {
         let start = read();
         assert_eq!(Store::scope_events(&mut tx, "run-a").await.unwrap().len(), 12001);
         assert_eq!((Store::scope_markers(&mut tx, "run-a").await.unwrap().len(), read() - start), (1, 1));
+        // An imported history can lack an event. All others are still read.
+        sqlx::query("DELETE FROM workflow_history_events WHERE sequence=500").execute(&mut *tx).await.unwrap();
+        tx.forget_history();
+        let events = Store::scope_events(&mut tx, "run-a").await.unwrap();
+        assert!(events.iter().map(|event| event.sequence).eq((1..500).chain(501..=12001)));
         tx.rollback().await.unwrap();
     }
 

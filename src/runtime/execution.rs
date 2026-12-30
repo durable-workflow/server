@@ -3075,7 +3075,8 @@ impl Runtime {
         if super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &result).is_some() {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "continuation_result_exceeds_budget"));
         }
-        let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1, "commands": continuation.commands});
+        let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1, "commands": continuation.commands,
+            "cancellation_point": continuation.cancellation_point});
         self.check_command_payloads(&commands).await?;
         let service_requests = self.prepare_service_requests(&commands, worker.as_ref()).await?;
         let mut command_external = self.prepare_command_payloads(&commands).await?;
@@ -3113,7 +3114,8 @@ impl Runtime {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "continuation_result_exceeds_budget"));
         }
         let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1,
-            "commands": continuation.commands, "sticky_cache": continuation.sticky_cache});
+            "commands": continuation.commands, "sticky_cache": continuation.sticky_cache,
+            "cancellation_point": continuation.cancellation_point});
         self.check_command_payloads(&commands).await?;
         let service_requests = self.prepare_service_requests(&commands, worker.as_ref()).await?;
         let mut command_external = self.prepare_command_payloads(&commands).await?;

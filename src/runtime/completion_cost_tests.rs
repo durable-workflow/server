@@ -125,3 +125,33 @@ async fn handing_out_signals_does_not_copy_the_waits() {
     assert_eq!((applied, copied() - before), (count, 0));
     runtime.close().await;
 }
+
+/// A run's tasks go to all workers of a fleet in turn. That they declare the
+/// same is seen without the run's input, and writes nothing.
+#[tokio::test]
+async fn a_fleet_doesnt_read_the_input_with_every_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = runtime(&directory).await;
+    let echo = json!({"signals": ["go"], "signal_contracts": [{"name": "go", "parameters": []}]});
+    let input = envelope(Payload::Array(vec![Payload::String("x".repeat(1_000_000))]));
+    runtime.start(json!({"workflow_id": "fleet", "workflow_type": "echo", "task_queue": "fleet", "input": input}), None).await.unwrap();
+    for worker in 0..10 {
+        runtime.register(json!({"worker_id": format!("w{worker}"), "task_queue": "fleet", "runtime": "php", "supported_workflow_types": ["echo"],
+            "supported_activity_types": [], "workflow_command_contracts": {"echo": echo}})).await.unwrap();
+    }
+    for turn in 0..20 {
+        if turn > 0 {
+            runtime.signal("fleet", None, "go", json!({"input": envelope(Payload::Array(vec![]))}), None).await.unwrap();
+        }
+        let task = runtime.poll(json!({"worker_id": format!("w{}", turn % 10), "task_queue": "fleet", "timeout_seconds": 0}), "workflow", "1.20")
+            .await.unwrap()["task"].clone();
+        let ((), statements) = super::sql_counts::measure(complete(&runtime, &task, commands("side effect", 1))).await;
+        let contract: Vec<_> = statements.entries().into_iter().filter(|(sql, _)| sql.contains("command_contracts")).collect();
+        assert_eq!(statements.count(super::run_describe::STARTED_PAYLOAD_SQL), 0, "turn {turn}: {contract:?}");
+        let written = contract.iter().filter(|(sql, _)| !sql.starts_with("SELECT")).count();
+        // The worker whose declaration is stored needs one read, the others two.
+        let expected = if turn == 10 { (1, 0) } else { (2, usize::from(turn == 0)) };
+        assert_eq!((contract.len() - written, written), expected, "turn {turn}: {contract:?}");
+    }
+    runtime.close().await;
+}

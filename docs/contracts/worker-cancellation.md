@@ -48,7 +48,8 @@ A worker that runs one task at a time can't fetch the cancellation while it runs
 activity, and often that is the activity that the cancellation should stop. So a worker says
 in advance where its workflow waits. When it completes a workflow task, or answers that the
 workflow waits for history, it sends `cancellation_point`: the place that it would name in
-`deliver-cancellation` now, in the same fields. If a cancellation scope would get the
+`deliver-cancellation` now, in the same fields. An activity's completion with a `continuation`
+has the field in the continuation. If a cancellation scope would get the
 cancellation first, `scope_id` names that scope.
 
 - **If the run is cancelled there, the Server delivers at once,** in the same step in which it
