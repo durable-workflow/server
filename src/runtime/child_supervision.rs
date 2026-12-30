@@ -174,7 +174,7 @@ where
     /// The children an earlier run of the chain handed to `run`, in transfer
     /// order, whose policy is not `abandon` (`ChildSupervision::transferredTo`).
     pub(super) async fn handed_over_children(tx: &mut Transaction<'_, DB>, run: &str) -> Result<Vec<HandedOverChild>> {
-        let rows = Self::query("SELECT workflow_link_id,parent_workflow_run_id,sequence,child_workflow_instance_id,child_workflow_run_id,parent_close_policy FROM dw_child_supervisions WHERE supervising_workflow_run_id=$1 AND parent_close_policy IN ('request_cancel','terminate','request_cancellation') ORDER BY created_at,id LIMIT 1001")
+        let rows = Self::query("SELECT workflow_link_id,parent_workflow_run_id,sequence,child_workflow_instance_id,child_workflow_run_id,parent_close_policy FROM dw_child_supervisions WHERE supervising_workflow_run_id=$1 AND parent_close_policy IN ('request_cancel','terminate','request_cancellation') ORDER BY created_at,id")
             .bind(run).fetch_all(&mut **tx).await?;
         let mut children = Vec::with_capacity(rows.len());
         for row in rows {

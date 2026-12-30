@@ -1023,6 +1023,28 @@ where
         }
     }
 
+    /// [`begin`](Self::begin) for a change that needs the whole history of the
+    /// run that `run_sql` finds. A long history takes a while to read, and all
+    /// other runs wait for the transition lock. So it's read before the lock,
+    /// and only the events written since are left to read under it. A
+    /// committed event never changes.
+    #[track_caller]
+    pub(super) fn begin_with_history<'a>(&'a self, run_sql: &'static str, id: &'a str) -> impl Future<Output = Result<Transaction<'static, DB>>> + 'a {
+        let at = std::panic::Location::caller();
+        async move {
+            let mut before = self.begin_read().await?;
+            if let Some(run) = Self::query(run_sql).bind(id).fetch_optional(&mut *before).await? {
+                Self::scope_events(&mut before, &DB::string(&run, "id")?).await?;
+            }
+            let history = before.scope_history.take();
+            before.rollback().await?;
+            let queued = self.queue_transition_at(None, at).await?;
+            let mut tx = self.begin_with_permit(queued).await?;
+            tx.scope_history = history;
+            Ok(tx)
+        }
+    }
+
     pub(super) async fn begin_with_permit(&self, queued: TransitionPermit) -> Result<Transaction<'static, DB>> {
         let asked = std::time::Instant::now();
         let inner = DB::begin(&self.pool).await;
@@ -5393,7 +5415,13 @@ where
         let (activity_poll, workflow_poll) = carriers;
         debug_assert!(!grouped || transaction.is_some(), "a grouped completion stages on its member");
         let deferred = transaction.is_some() && !grouped;
-        let mut tx = match transaction { Some(tx) => tx, None => self.begin().await? };
+        let mut tx = match transaction {
+            Some(tx) => tx,
+            None if commands.iter().any(is_terminal) => {
+                Box::pin(self.begin_with_history(super::cancellation_scopes::CANCELLED_TASK_RUN, task_id)).await?
+            }
+            None => self.begin().await?,
+        };
         let task = self.task_row(&mut tx, task_id).await?;
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));

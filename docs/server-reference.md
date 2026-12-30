@@ -2791,7 +2791,7 @@ Run detail exposes `history_event_count`, `history_size_bytes`,
 pressure. The default warning is 4,000 events, 4 MiB of serialized history,
 or fan-out of 160. Continue-as-new is recommended at 5,000 events, 5 MiB,
 or fan-out of 200. Reaching any one dimension changes the pressure state.
-A run stops at 10,000 events: it can then take no further step. Continue-as-new from workflow code is what bounds a long-lived history.
+A longer history stops no run, but each further step takes longer. Continue-as-new from workflow code is what bounds a long-lived history.
 
 Plan a continuation when a run reaches `approaching`. Carry the state needed
 by the next run explicitly through the SDK's continue-as-new command, and
@@ -3868,7 +3868,7 @@ These workflow-engine settings use the `DW_V2_*` prefix.
 
 | `DW_*` name | Default | Description |
 | --- | --- | --- |
-| `DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD` | `5000` | History event count at which continue-as-new is recommended. A run stops at 10,000 events, so keep it well below that. |
+| `DW_V2_CONTINUE_AS_NEW_EVENT_THRESHOLD` | `5000` | History event count at which continue-as-new is recommended. |
 | `DW_V2_CONTINUE_AS_NEW_SIZE_BYTES_THRESHOLD` | `5242880` | Serialized-history byte count at which continue-as-new is recommended. |
 | `DW_V2_HISTORY_EVENT_WARNING_THRESHOLD` | `4000` | Event count at which history pressure becomes `approaching`. |
 | `DW_V2_HISTORY_SIZE_BYTES_WARNING_THRESHOLD` | `4194304` | Serialized-history byte count at which history pressure becomes `approaching`. |
