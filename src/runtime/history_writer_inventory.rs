@@ -103,6 +103,13 @@ const NAMES: &[Name] = &[
     },
     Name {
         file: "runtime/backend.rs",
+        literal: "->>'failure_id') FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN \
+            ('ChildRunFailed','ChildRunCancelled','ChildRunTerminated') AND",
+        count: 1,
+        use_: "A `concat!` fragment of `CHILD_FAILURES_SQL`, a SELECT that reads each event through `json_with_nul!`.",
+    },
+    Name {
+        file: "runtime/backend.rs",
         literal: "->>'parallel_group_policy' AS policy FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN \
             ('ActivityScheduled','TimerScheduled','ChildWorkflowScheduled','ConditionWaitOpened') AND",
         count: 1,

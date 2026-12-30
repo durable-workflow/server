@@ -339,9 +339,6 @@ pub(super) struct Store<DB: Backend> {
     /// `DW_ASYNC_RUN_SUMMARY` (Server #1683): the projector's queue and the
     /// repair sweep, shared by every namespace store of this node.
     pub(super) run_summaries: Arc<super::async_run_summary::RunSummaries<DB>>,
-    /// Server #1683 (D): open runs' cached summary folds, shared by the
-    /// store's namespaces because they share its database.
-    pub(super) summary_folds: Arc<super::terminal_summary::SummaryFolds>,
     /// Timers this process found waiting (Server #2109). The maintenance loop
     /// skips them for a while, so that they neither take the transition lock
     /// on each tick nor crowd out other due timers. The completion that
@@ -733,7 +730,6 @@ where
             wake: Arc::new(Notify::new()),
             stopping: Arc::default(),
             history_wakes: Arc::default(),
-            summary_folds: Arc::default(),
             waiting_timers: Arc::default(),
             failed_rows: Arc::default(),
             run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
@@ -799,7 +795,6 @@ where
             stopping: self.stopping.clone(),
             history_wakes: self.history_wakes.clone(),
             run_summaries: self.run_summaries.clone(),
-            summary_folds: self.summary_folds.clone(),
             waiting_timers: self.waiting_timers.clone(),
             failed_rows: self.failed_rows.clone(),
             namespace: namespace.into(),
@@ -1035,7 +1030,6 @@ where
                 Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
                     Some(queued.begun()), Some(self.history_wakes.clone()))
                     .deferring_summaries(self.deferred_summaries())
-                    .folding_summaries(self.summary_folds.clone())
                     .leasing_workflow_tasks_for(self.workflow_task_lease_seconds)
             })
     }
@@ -1082,7 +1076,6 @@ where
         Ok(Transaction::new(inner, self.history_budget, self.workflow_turn_mode.enrollment(self.worker_stale_after_seconds),
             Some(queued.begun()), Some(self.history_wakes.clone()))
             .deferring_summaries(self.deferred_summaries())
-                    .folding_summaries(self.summary_folds.clone())
                     .leasing_workflow_tasks_for(self.workflow_task_lease_seconds))
     }
 
