@@ -129,8 +129,6 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// `forget_history`. The summary savepoint covers no history, and a group
     /// member is a transaction of its own.
     pub(super) waits: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>,
-    /// Server #1683 (D): the store's cache of open runs' summary folds.
-    pub(super) summary_folds: Option<std::sync::Arc<super::terminal_summary::SummaryFolds>>,
     pub(super) local_writes: super::local_activities::Writes,
     /// A scoped claim can acquire only its selected task.
     pub(super) claim_only: Option<ClaimTarget>,
@@ -206,7 +204,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             meter: None,
             scope_history: None,
             waits: BTreeMap::new(),
-            summary_folds: None,
             local_writes: Default::default(),
             claim_only: None,
             handing_out: None,
@@ -247,13 +244,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
     /// Defer this writer's run summaries to `projector` (Server #1683).
     pub(super) fn deferring_summaries(mut self, projector: Option<Arc<super::async_run_summary::RunSummaries<DB>>>) -> Self {
         self.summary_projector = projector;
-        self
-    }
-
-    /// Server #1683 (D): lets this transition's summary projections resume
-    /// from the store's cached folds.
-    pub(super) fn folding_summaries(mut self, folds: Arc<super::terminal_summary::SummaryFolds>) -> Self {
-        self.summary_folds = Some(folds);
         self
     }
 
@@ -331,7 +321,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
         member.snapshot = super::run_snapshot::Snapshot::new(super::run_snapshot::configured());
         member.group = Some(effects);
         member.summary_projector = self.summary_projector.clone();
-        member.summary_folds = self.summary_folds.clone();
         Ok(member)
     }
 }
