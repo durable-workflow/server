@@ -72,7 +72,9 @@ async fn renewal_extends_only_the_live_lease() {
         chrono::DateTime::parse_from_rfc3339(text).unwrap()
     };
     let time = micros(&server_time);
-    assert_eq!(micros(&lease), time + chrono::Duration::seconds(300), "the lease runs the configured 300 s from now");
+    // The Server reads its clock for each of the two.
+    let runs = (micros(&lease) - time).num_milliseconds();
+    assert!((300_000..301_000).contains(&runs), "the lease runs the configured 300 s from now: {runs} ms");
     assert!(lease.as_str().unwrap() > status_before.1["lease_expires_at"].as_str().unwrap());
     assert_eq!(heartbeat_deadline, status_before.1["deadlines"]["heartbeat"], "progress deadlines never move");
 
