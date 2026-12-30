@@ -74,7 +74,6 @@ const OTHERS: &[&str] = &[
     "parallel_group_wait_cancellation_unqualified",
     "payload_envelope_unsupported",
     "promoted_build_unavailable",
-    "protected_signal_contract_validation_unavailable",
     "protected_update_result_required",
     "sticky_history_suffix_not_supported",
     "timeout_cleanup_not_supported",

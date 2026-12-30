@@ -66,11 +66,11 @@ runs its handler and answers it:
 
 A completion answers every open update and goes on with the workflow in the same
 command list. The answers come first, in the order of the updates, and take no
-`sequence`. If a handler cancels a scope, `request_scope_cancellation` stands
-directly before that update's answer, and the completion ends with the answers:
-the workflow goes on in the next task, which brings the cancellation. An update that
-its handler refuses, or whose handler throws, is answered with `fail_update`, and
-the workflow goes on. When replay reaches an answered update whose handler throws
+`sequence`. If a handler cancels a scope, `request_scope_cancellation` has the
+update's `update_id` and stands directly before that update's answer, and the
+completion ends with the answers: the workflow goes on in the next task, which brings
+the cancellation. An update that its handler refuses, or whose handler throws, is
+answered with `fail_update`, and the workflow goes on. When replay reaches an answered update whose handler throws
 again, it ignores the exception.
 
 A worker that dies, or that reports its task as failed, has answered nothing. The
@@ -83,6 +83,70 @@ for all of them gets the task.
 | `409 invalid_commands` | The completion answers an update that isn't applied and open, or answers one twice. |
 
 Neither records anything, and the worker keeps its task.
+
+## A signal that doesn't fit
+
+The Server checks a signal's arguments against the workflow's declaration only if
+it can read them. It can't read encrypted ones, and it accepts what a worker of
+another build declares. So a worker can be the first to see that a signal doesn't
+fit: its arguments have the wrong number or type, or they can't be opened although
+the worker has its keys. That mustn't stop the run
+([Server #2331](https://github.com/durable-workflow/server/issues/2331)).
+
+The worker reports its task as failed, with the reason and the place of the signal:
+
+```json
+{"failure": {"message": "Signal approve: the first argument isn't a boolean.",
+  "type": "InvalidSignalArguments", "reason": "invalid_signal_arguments", "sequence": 7}}
+```
+
+`sequence` is the history sequence of the `SignalReceived`. `message` never
+contains the value. The Server rejects the signal, records `SignalRejected` and
+answers with `next_task_id`. The run isn't blocked, and the next task replays its
+history as if the signal hadn't come.
+
+**`withdrawn_history_sequences` in `SignalRejected` lists the events that no longer
+count.** Replay reads these lists first and leaves out every event that they name.
+That is the whole rule. A worker that keeps the run in memory starts it over from its
+history. The events are:
+
+- the signal's `SignalReceived` and `SignalApplied`;
+- if the signal ended a wait: the `TimerCancelled` of that wait's time limit, the
+  `SelectionResolved` of the race that it won, and the same three for the messages
+  applied after it. Those messages wait again, and the next task applies them in
+  their old order.
+
+`MessageCursorAdvanced` for the run's inbox isn't in the list. It only says how far
+the Server has read the inbox, no worker replays it, and it isn't recorded again.
+
+The wait is then open again. Its time limit keeps its end, and fires at once if
+that has passed. In a race, what ended after the signal and before the report
+wins; otherwise the race goes on.
+
+**What the workflow has done since stays.** So a worker checks a signal when it
+applies it: before it ends the wait, decides the race or runs the handler. It
+sends this reason only if no step that the workflow recorded follows the signal.
+Otherwise it reports `payload_type_mismatch`, and the run waits for a worker that
+can read the signal. The Server does the same if it can't withdraw the signal any
+more.
+
+**The declaration decides, as far as it goes.** A signal that fits it and that the code
+reads as another type stays: the code is wrong and not the signal. The worker reports
+`payload_type_mismatch`, and the run waits for a corrected worker. What the
+declaration leaves open, such as the fields of a record or every type if it names
+none, the type at the first read decides.
+
+A worker that lacks the key for a signal can't say whether it fits, so it reports
+nothing when it applies the signal. Only when the workflow reads the signal does the
+task fail as before, and the run waits for a worker that has the key. A run that
+never reads it goes on. This is for a key that can still be added: an SDK without
+payload protection never has one, so it rejects an encrypted signal with
+`invalid_signal_arguments`.
+
+The same holds for a signal whose stored object is missing or damaged. The Server
+checked the object when it accepted the signal, so the signal is good. The Server
+tries a waiting run again by itself, at least every five minutes, so the run goes on
+once the object is restored.
 
 ## When the workflow ends
 

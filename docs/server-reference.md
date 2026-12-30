@@ -825,8 +825,9 @@ HTTP signals that use it are refused with `422 request_id_reserved`. See the
 `server_capabilities.cancellation_scopes` version 1 and
 `capabilities.cancellation_scopes`) cancels a cancellation scope that the
 worker opened earlier in the run through `…/cancellation-scopes/open`. It
-takes a `scope_id`, an optional `reason` and an optional
-`cleanup_timeout_seconds` (1 to 3600, default 30). Activities, timers,
+takes a `scope_id`, an optional `reason`, an optional
+`cleanup_timeout_seconds` (1 to 3600, default 30) and, if an update's handler asks,
+that update's `update_id`. Activities, timers,
 child workflows, prepared local activities and signal and condition waits
 join a scope with `cancellation_scope_id`. The completion records the
 scope's request and `ScopeCancellationRequested` at the command's sequence,
@@ -1344,8 +1345,10 @@ cases:
   short names; of anything else it says only the type. **Local activities that
   finished before the refused step don't run again:** the Server records their
   results before it blocks the run.
-- **A worker can't read a recorded value,** for example a signal whose type has
-  changed (`payload_type_mismatch`).
+- **A worker can't read a recorded value** that the workflow has already used, for
+  example a signal whose type has changed (`payload_type_mismatch`). A new signal
+  that doesn't fit [is rejected](contracts/workflow-messages.md#a-signal-that-doesnt-fit)
+  and doesn't block the run.
 - **The same task fails five times in a row with the same text.** The SDK may have
   refused a mistake itself, or a service that the workflow needs is away.
 

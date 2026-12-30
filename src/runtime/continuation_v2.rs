@@ -24,7 +24,7 @@ const RECEIPT_BYTES: usize = 16 * 1024;
 pub(super) const CONTINUATION_PROOF_SQL: &str = "SELECT
     CASE WHEN EXISTS (SELECT 1 FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status IN ('ready','leased')) THEN 1 ELSE 0 END AS workflow_pending,
     CASE WHEN EXISTS (SELECT 1 FROM workflow_updates WHERE workflow_run_id=$2 AND status='accepted')
-           OR EXISTS (SELECT 1 FROM workflow_update_validation_tasks WHERE workflow_run_id=$3 AND update_name<>'' AND status IN ('pending','leased'))
+           OR EXISTS (SELECT 1 FROM workflow_update_validation_tasks WHERE workflow_run_id=$3 AND status IN ('pending','leased'))
          THEN 1 ELSE 0 END AS update_pending,
     CASE WHEN $4=1 THEN (SELECT id FROM workflow_history_events WHERE workflow_run_id=$5 AND sequence=$6)
          END AS boundary_event_id";

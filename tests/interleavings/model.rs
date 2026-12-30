@@ -174,6 +174,15 @@ pub(crate) enum Step {
     CompleteTaking(Vec<Value>, i64),
     /// The same, and the workflow then waits at this `cancellation_point`.
     CompleteAt(Vec<Value>, Value),
+    /// The workflow can't read the signal that was received at this place.
+    Unfit(i64),
+}
+
+/// The history without the events that a `SignalRejected` withdraws, as a worker replays it.
+fn counting(history: &[Value]) -> Vec<Value> {
+    let withdrawn: Vec<&Value> = history.iter().filter(|event| event["event_type"] == "SignalRejected")
+        .flat_map(|event| event["payload"]["withdrawn_history_sequences"].as_array().into_iter().flatten()).collect();
+    history.iter().filter(|event| !withdrawn.contains(&&event["sequence"])).cloned().collect()
 }
 
 /// A leased workflow task as the script sees it.
@@ -983,9 +992,10 @@ impl World {
 
     fn undelivered_signals(&self) -> Vec<String> {
         let declared = self.declared_signals();
+        let history = counting(&self.history);
         let applied: BTreeSet<&str> =
-            self.history.iter().filter(|e| e["event_type"] == "SignalApplied").filter_map(|e| e["payload"]["signal_id"].as_str()).collect();
-        self.history
+            history.iter().filter(|e| e["event_type"] == "SignalApplied").filter_map(|e| e["payload"]["signal_id"].as_str()).collect();
+        history
             .iter()
             .filter(|e| e["event_type"] == "SignalReceived")
             .filter(|e| e["payload"]["signal_name"].as_str().is_some_and(|name| declared.iter().any(|d| d == name)))
@@ -1403,6 +1413,7 @@ impl World {
         if let Some(page) = task["next_history_page_token"].as_str() {
             history.extend(self.history_pages(&task, page.to_owned()).await?);
         }
+        let history = counting(&history);
         if self.checking {
             self.check_arrivals(&history)?;
         }
@@ -1484,7 +1495,8 @@ impl World {
 
     /// Each message is applied once, and each caller gets one answer, its own.
     fn check_messages(&self) -> Check {
-        let of = |kind: &'static str| self.history.iter().filter(move |event| event["event_type"] == kind);
+        let history = counting(&self.history);
+        let of = |kind: &'static str| history.iter().filter(move |event| event["event_type"] == kind);
         for (kind, id) in [("SignalApplied", "signal_id"), ("UpdateApplied", "update_id"), ("UpdateCompleted", "update_id")] {
             let mut seen = BTreeSet::new();
             for event in of(kind) {
@@ -1620,6 +1632,21 @@ impl World {
         let turn_task = turn.task.clone();
         let snapshot = turn.history.last().and_then(|event| event["sequence"].as_i64()).unwrap_or(0);
         match step {
+            Step::Unfit(sequence) => {
+                self.turn = None;
+                let mut body = fence;
+                body["failure"] = json!({"type": "InvalidSignalArguments", "message": "the signal doesn't fit",
+                    "reason": "invalid_signal_arguments", "sequence": sequence});
+                let (status, answer) = self.server.call("POST", &format!("/api/worker/workflow-tasks/{id}/fail"), body).await;
+                if status == StatusCode::CONFLICT || status == StatusCode::GONE {
+                    return Ok(());
+                }
+                let open = self.open_workflow_tasks().await;
+                if status != StatusCode::OK || !open.iter().any(|task| answer["next_task_id"] == *task.id && !task.blocked) {
+                    return Err(fail("unfit-signal", format!("fail -> {status}: {}; then {open:?}", short(&answer, 400))));
+                }
+                Ok(())
+            }
             Step::Call(route, fields) => {
                 let mut body = fence;
                 for (key, value) in fields.as_object().into_iter().flatten() {
@@ -1657,7 +1684,7 @@ impl World {
                     Step::CompleteTaking(steps, through) => (steps, Some(through), None),
                     Step::CompleteAt(steps, point) => (steps, None, Some(point)),
                     Step::Complete(steps) => (steps, None, None),
-                    Step::Call(..) => unreachable!(),
+                    Step::Call(..) | Step::Unfit(_) => unreachable!(),
                 };
                 // The worker answers the updates that this task applied, and
                 // the workflow goes on in the same turn.

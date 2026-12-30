@@ -12,6 +12,8 @@
 //! - what arrived after a time limit, while an earlier message can still end
 //!   that wait in time (Server #2109);
 //! - an update that this worker has no handler for, and what arrived after it.
+mod withdrawal;
+
 use super::follow_up_census::{MessageCensus, OPEN_WORKFLOW_TASKS_SQL};
 use super::store::now;
 use super::transaction::Transaction;

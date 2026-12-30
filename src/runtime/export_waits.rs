@@ -47,7 +47,8 @@ struct External {
 /// signal of each wait, by wait id.
 fn externals(events: &[Value]) -> HashMap<String, External> {
     let mut waits: HashMap<String, External> = HashMap::new();
-    for event in events {
+    let withdrawn = super::withdrawn_events::withdrawn(events.iter().map(|event| (event["event_type"].as_str().unwrap_or_default(), &event["payload"])));
+    for event in events.iter().filter(|event| event["sequence"].as_i64().is_none_or(|sequence| !withdrawn.contains(&sequence))) {
         let kind = event["event_type"].as_str().unwrap_or_default();
         let payload = &event["payload"];
         let wait_id = string(&payload["signal_wait_id"]).or_else(|| string(&payload["condition_wait_id"]));

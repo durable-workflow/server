@@ -354,7 +354,7 @@ pub(super) fn child_and_signal_selection() -> Value {
     selection_pair(1, "mixed", [(child, "child", "child"), (signal, "first", "signal")])
 }
 
-fn nested_child_selection(children_first: bool) -> Value {
+pub(super) fn nested_child_selection(children_first: bool) -> Value {
     let (child_base, signal_index) = if children_first { (1, 2) } else { (2, 0) };
     let selection = |offset, key, logical_index, base, size, kind| json!({
         "parallel_group_id": "select-calls:1:3",

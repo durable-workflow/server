@@ -1,5 +1,6 @@
 import type { HistoryEvent, Json, JsonObject, WaitRecord } from '@/api/types';
-import { asText, durationBetween } from '@/lib/format';
+import { asText, durationBetween, humanize } from '@/lib/format';
+import { standingEvents } from './derive';
 
 /**
  * What a run did, one entry per step, from its history: activities, waits,
@@ -15,6 +16,7 @@ export type StepState =
   | 'queued'
   | 'retrying'
   | 'received'
+  | 'rejected'
   | 'unfinished';
 
 export interface Step {
@@ -43,6 +45,7 @@ export const STEP_LABELS: Record<StepState, string> = {
   queued: 'Waiting for a worker',
   retrying: 'Retrying',
   received: 'Received',
+  rejected: 'Rejected',
   unfinished: 'Not finished',
 };
 
@@ -96,7 +99,7 @@ export function stepsFromHistory(events: HistoryEvent[], closed: boolean): Step[
     target.detail = detail;
   }
 
-  for (const event of events) {
+  for (const event of standingEvents(events)) {
     const data = payloadOf(event);
     const at = event.timestamp;
     const type = event.event_type;
@@ -166,6 +169,10 @@ export function stepsFromHistory(events: HistoryEvent[], closed: boolean): Step[
     if (type === 'SignalReceived') {
       const received = step(`signal-${asText(data.signal_id) ?? event.sequence}`, signal ?? 'Signal', 'signal', 'received', at);
       received.end = at;
+    }
+    if (type === 'SignalRejected') {
+      const rejected = steps.get(`signal-${asText(data.signal_id)}`);
+      if (rejected) finish(rejected, 'rejected', at, humanize(asText(data.rejection_reason)));
     }
 
     if (type === 'UpdateAccepted' || type === 'UpdateApplied' || type === 'UpdateCompleted') {
@@ -262,7 +269,7 @@ export function stepBars(steps: Step[], now: string | null): Map<string, StepBar
 
 /** How long a step took, or has taken so far; nothing for a moment in time. */
 export function stepDuration(item: Step, closed: boolean): string {
-  if (item.state === 'received' || !item.start) return '';
+  if (item.state === 'received' || item.state === 'rejected' || !item.start) return '';
   if (item.state === 'unfinished' || (closed && !item.end)) return '';
   const text = durationBetween(item.start, item.end);
   return text === '0s' ? '<1s' : text;

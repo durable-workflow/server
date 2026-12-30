@@ -364,14 +364,7 @@ where
             let name = super::text(payload, "signal_name")?;
             let sequence = wait_sequence(payload)?;
             let projection_id = projection_id(run_id, wait_id);
-            let summary = if let Some(seconds) = payload["timeout_seconds"].as_i64() {
-                format!(
-                    "Waiting for signal {name} or timeout after {}.",
-                    signal_duration(seconds)
-                )
-            } else {
-                format!("Waiting for signal {name}.")
-            };
+            let summary = signal_wait_summary(payload)?;
             tx.waits_moved(run_id);
             Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,sequence,status,source_status,summary,opened_at,target_name,task_backed,external_only,resume_source_kind,history_authority,created_at,updated_at) SELECT $1,id,workflow_instance_id,$2,$3,'signal',$4,'open','waiting',$5,$6,$7,FALSE,TRUE,'signal','typed_history',$8,$9 FROM workflow_runs WHERE id=$10")
                 .bind(projection_id).bind(wait_id).bind(sequence - 1).bind(sequence)
@@ -390,6 +383,8 @@ where
             )
         {
             Self::project_signal_timeout_event(tx, run_id, event_type, payload, at).await?;
+        } else if event_type == "SignalRejected" {
+            Self::reopen_signal_waits(tx, run_id, payload).await?;
         } else if matches!(event_type, "SignalReceived" | "SignalApplied") {
             // A signal stored without a wait id (an imported one) names no
             // wait to resolve.
@@ -416,6 +411,28 @@ where
         } else {
             Self::close_external_wait(tx, run_id, event_type, "signal", "Signal", at).await?;
         }
+        Ok(())
+    }
+
+    /// A withdrawn signal gives back the waits that it, and the signals after it, had ended.
+    async fn reopen_signal_waits(tx: &mut Transaction<'_, DB>, run_id: &str, rejection: &Value) -> Result<()> {
+        let withdrawn = super::withdrawn_events::withdrawn([("SignalRejected", rejection)]);
+        if withdrawn.is_empty() {
+            return Ok(());
+        }
+        let mut events = Vec::new();
+        for row in Self::query("SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('SignalWaitOpened','SignalApplied') ORDER BY sequence DESC")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            events.push((DB::number(&row, "sequence")?, DB::string(&row, "event_type")?, DB::document_row(&row, "payload")?));
+        }
+        for (_, _, applied) in events.iter().filter(|(sequence, kind, _)| kind == "SignalApplied" && withdrawn.contains(sequence)) {
+            let Some((_, _, opened)) = events.iter().find(|(_, kind, opened)| kind == "SignalWaitOpened"
+                && applied["signal_wait_id"].is_string() && opened["signal_wait_id"] == applied["signal_wait_id"]) else { continue };
+            Self::query("UPDATE workflow_run_waits SET status='open',source_status='waiting',summary=$1,resolved_at=NULL,command_id=NULL,command_sequence=NULL,command_status=NULL,command_outcome=NULL,task_backed=CASE WHEN resume_source_kind='timer' THEN TRUE ELSE FALSE END,task_status=CASE WHEN resume_source_kind='timer' THEN 'ready' ELSE NULL END,resume_source_id=CASE WHEN resume_source_kind='timer' THEN resume_source_id ELSE NULL END WHERE workflow_run_id=$2 AND wait_id=$3 AND kind='signal'")
+                .bind(signal_wait_summary(opened)?).bind(run_id).bind(super::text(opened, "signal_wait_id")?).execute(&mut **tx).await?;
+        }
+        tx.waits_moved(run_id);
         Ok(())
     }
 
@@ -501,6 +518,13 @@ where
             .bind(run_id).bind(kind).execute(&mut **tx).await?;
         Ok(())
     }
+}
+fn signal_wait_summary(opened: &Value) -> Result<String> {
+    let name = super::text(opened, "signal_name")?;
+    Ok(match opened["timeout_seconds"].as_i64() {
+        Some(seconds) => format!("Waiting for signal {name} or timeout after {}.", signal_duration(seconds)),
+        None => format!("Waiting for signal {name}."),
+    })
 }
 fn signal_duration(seconds: i64) -> String {
     format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })

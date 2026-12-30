@@ -52,7 +52,23 @@ export function eventSummary(event: HistoryEvent): string {
   if (message) parts.push(message);
   const reason = str(payload.reason);
   if (reason) parts.push(reason);
+  const rejection = str(payload.rejection_reason);
+  if (rejection) parts.push(rejection.replaceAll('_', ' '));
   return parts.join(' · ');
+}
+
+/**
+ * The events that still count. A `SignalRejected` names those that it takes
+ * back: the workflow couldn't read the signal, so its wait goes on.
+ */
+export function standingEvents(events: HistoryEvent[]): HistoryEvent[] {
+  const withdrawn = new Set(
+    events.flatMap((event) => {
+      const listed = event.event_type === 'SignalRejected' ? obj(event.payload)?.withdrawn_history_sequences : null;
+      return Array.isArray(listed) ? listed : [];
+    }),
+  );
+  return events.filter((event) => event.event_type === 'SignalReceived' || !withdrawn.has(event.sequence));
 }
 
 export interface TimerView {
@@ -69,7 +85,7 @@ export interface TimerView {
 /** Timers from the loaded history events (row 29). */
 export function timersFromHistory(events: HistoryEvent[]): TimerView[] {
   const timers = new Map<string, TimerView>();
-  for (const event of events) {
+  for (const event of standingEvents(events)) {
     const payload = obj(event.payload);
     if (!payload) continue;
     const id = str(payload.timer_id);
@@ -103,14 +119,16 @@ export interface SignalView {
   name: string;
   at: string | null;
   eventType: string;
+  /** Why the Server rejected the signal. */
+  rejection: string | null;
   principal: string | null;
   input: Json | undefined;
 }
 
 /** Received signals from the loaded history events (row 30). */
 export function signalsFromHistory(events: HistoryEvent[]): SignalView[] {
-  return events
-    .filter((event) => /^Signal(Received|Applied|Recorded)/.test(event.event_type))
+  return standingEvents(events)
+    .filter((event) => /^Signal(Received|Applied|Recorded|Rejected)/.test(event.event_type))
     .map((event) => {
       const payload = obj(event.payload) ?? {};
       return {
@@ -118,6 +136,7 @@ export function signalsFromHistory(events: HistoryEvent[]): SignalView[] {
         name: str(payload.signal_name) ?? str(payload.name) ?? 'Signal',
         at: event.timestamp,
         eventType: event.event_type,
+        rejection: str(payload.rejection_reason),
         principal: event.principal?.label ?? null,
         input: payload.arguments ?? payload.input ?? payload.signal_input,
       };

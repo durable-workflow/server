@@ -460,7 +460,10 @@ async function openUpdate(updateId: string): Promise<void> {
                     <tr v-for="signal in signals" :key="signal.sequence">
                       <td class="numeric">{{ signal.sequence }}</td>
                       <th scope="row">{{ signal.name }}</th>
-                      <td>{{ signal.eventType }}</td>
+                      <td>
+                        {{ signal.eventType }}
+                        <span v-if="signal.rejection" class="muted">{{ humanize(signal.rejection) }}</span>
+                      </td>
                       <td><TimeText :value="signal.at" /></td>
                       <td>{{ signal.principal ?? '–' }}</td>
                       <td><PayloadView :value="signal.input" empty-text="–" :expand-depth="0" /></td>

@@ -6,7 +6,7 @@
   "type": "object",
   "x-durable-workflow-catalog-entry": "history_event_payloads",
   "x-durable-workflow-catalog-schema": "durable-workflow.v2.platform-protocol-specs.catalog",
-  "x-durable-workflow-catalog-version": 24,
+  "x-durable-workflow-catalog-version": 26,
   "x-durable-workflow-evolution-rule": "parallel_primitive_only",
   "x-durable-workflow-object-families": [
     {
@@ -1396,7 +1396,7 @@
         "ServiceCallCancelled": "outcome",
         "ConditionWaitCancelled": "outcome",
         "SignalWaitCancelled": "outcome",
-        "SignalRejected": "information",
+        "SignalRejected": "outcome",
         "CooperativeCancellationRequested": "outcome",
         "CooperativeCancellationDelivered": "step",
         "CancellationScopeOpened": "step",
@@ -2381,8 +2381,11 @@
       },
       "SignalRejected": {
         "type": "object",
-        "x-durable-workflow-replay-kind": "information",
-        "description": "A received signal was never applied because the run closed first.",
+        "x-durable-workflow-replay-kind": "outcome",
+        "description": "A received signal that the workflow doesn't get. Either the run closed first (terminal_reason), or a worker reported that the signal doesn't fit the workflow (rejection_reason invalid_signal_arguments). In the second case withdrawn_history_sequences lists the earlier events that no longer count: replay leaves out every event with one of these sequences, as if it weren't in the history.",
+        "if": { "properties": { "rejection_reason": { "const": "invalid_signal_arguments" } } },
+        "then": { "required": ["withdrawn_history_sequences"] },
+        "else": { "required": ["terminal_reason"] },
         "additionalProperties": true,
         "required": [
           "workflow_command_id",
@@ -2390,8 +2393,7 @@
           "signal_name",
           "signal_wait_id",
           "command_sequence",
-          "rejection_reason",
-          "terminal_reason"
+          "rejection_reason"
         ],
         "properties": {
           "workflow_command_id": {
@@ -2411,6 +2413,12 @@
           },
           "rejection_reason": {
             "type": "string"
+          },
+          "withdrawn_history_sequences": {
+            "type": "array",
+            "minItems": 2,
+            "uniqueItems": true,
+            "items": { "type": "integer", "minimum": 1 }
           },
           "terminal_reason": {
             "type": "string"
@@ -2539,7 +2547,7 @@
       "ScopeCancellationRequested": {
         "type": "object",
         "x-durable-workflow-replay-kind": "step",
-        "description": "The workflow asked to cancel one of its cancellation scopes.",
+        "description": "The workflow, or the handler of one of its updates, asked to cancel one of its cancellation scopes.",
         "additionalProperties": true,
         "required": [
           "schema",
@@ -2580,6 +2588,10 @@
           },
           "cleanup_timeout_seconds": {
             "type": "integer"
+          },
+          "update_id": {
+            "type": "string",
+            "description": "The update whose handler asked. Absent if the workflow itself did."
           },
           "task": {
             "type": "object"

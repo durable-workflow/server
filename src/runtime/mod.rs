@@ -110,6 +110,7 @@ mod arrivals;
 mod arrivals_tests;
 mod external_signals;
 mod signal_payloads;
+mod withdrawn_events;
 mod signal_with_start;
 mod external_transport;
 /// Server #1746 (slice 4): the invocable carrier HTTP client.
@@ -385,9 +386,6 @@ pub enum RuntimeError {
     },
     #[error("protocol operation refused")]
     Protocol { status: StatusCode, response: Value },
-    /// Internal handoff from a rolled-back signal attempt to worker validation.
-    #[error("protected signal requires argument validation")]
-    ProtectedSignalValidation(Box<signal_payloads::ProtectedSignalValidation>),
     /// A transition waited longer than the transition queue deadline for its
     /// turn (Server #1355). Answered like any unavailable storage.
     #[error("transition queue deadline exceeded")]
@@ -436,7 +434,7 @@ impl RuntimeError {
             Self::Migration(_) => "migration",
             Self::TransitionQueueTimeout => "transition_queue_timeout",
             Self::TaskFault(fault) => return fault.cause.storage_diagnostic(),
-            Self::Refused { .. } | Self::Protocol { .. } | Self::ProtectedSignalValidation(_) => return None,
+            Self::Refused { .. } | Self::Protocol { .. } => return None,
         };
         let (code, number) = match self {
             Self::Database(sqlx::Error::Database(error)) => (
@@ -468,9 +466,6 @@ impl RuntimeError {
         match self {
             Self::Refused { reason, .. } => (*reason).to_owned(),
             Self::Protocol { .. } => "protocol operation refused".to_owned(),
-            Self::ProtectedSignalValidation(_) => {
-                "protected signal requires argument validation".to_owned()
-            }
             Self::Database(_)
             | Self::Io(_)
             | Self::Json(_)
@@ -527,7 +522,6 @@ impl IntoResponse for RuntimeError {
                 return external_transport::typed_refusal(status, reason);
             }
             Self::Refused { status, reason } => (status, reason),
-            Self::ProtectedSignalValidation(_) => (StatusCode::CONFLICT, "protected_signal_validation_unavailable"),
             _ => {
                 // Database errors can contain stored payloads. Keep responses
                 // and logs bounded; never emit SQL bindings or auth values.

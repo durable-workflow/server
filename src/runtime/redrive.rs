@@ -109,6 +109,8 @@ where
                 payload: DB::document_row(&row, "payload")?, recorded_at: DB::instant(&row, "recorded_at")?,
                 task_id: DB::optional_string(&row, "workflow_task_id")?, command_id: DB::optional_string(&row, "workflow_command_id")? });
         }
+        let withdrawn = super::withdrawn_events::withdrawn(events.iter().map(|event| (event.kind.as_str(), &event.payload)));
+        events.retain(|event| !withdrawn.contains(&event.sequence));
         let instance_id = DB::string(source, "workflow_instance_id")?;
         // A redrive successor's reused messages may name an earlier run of
         // the instance (`FailedRunRedrivePlan::provenance`).

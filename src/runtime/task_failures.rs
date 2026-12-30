@@ -2,7 +2,7 @@
 //! that grows with each try. A run that no worker can replay is never given up:
 //! its pauses grow further, and a new worker process on its queue shortens them
 //! (Server #2109).
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 pub(super) const CONSECUTIVE_FAULTS: &str = "workflow_task_consecutive_faults";
@@ -18,6 +18,22 @@ pub(super) fn next_fault_count(payload: &Value) -> i64 {
 /// A number below 256 that is the run's own.
 pub(super) fn spread(run_id: &str) -> i64 {
     i64::from(Sha256::digest(run_id.as_bytes())[0])
+}
+
+/// Keeps what the worker reported with its task, for the run's diagnostics.
+pub(super) fn note_report(task: &mut Map<String, Value>, failure: &Map<String, Value>) {
+    for (field, target) in [("type", "failure_type"), ("reason", "failure_reason"), ("sequence", "failure_sequence")] {
+        let value = match failure.get(field) {
+            // The task's payload is no history, so this is a column, too.
+            Some(Value::String(value)) => Some(value.trim()).filter(|value| !value.is_empty())
+                .map(|value| super::report_columns::name(value).into()),
+            value => value.filter(|value| value.is_i64()).cloned(),
+        };
+        match value {
+            Some(value) => task.insert(target.into(), value),
+            None => task.remove(target),
+        };
+    }
 }
 
 /// The pause before a failed task is offered again: a second, doubling up to a
@@ -67,6 +83,8 @@ const REPLAY_REASONS: &[&str] = &[
     "durable_command_sequence_invalid",
     "durable_command_sequence_mismatch",
     "durable_command_sequence_missing",
+    // A signal that doesn't fit, but that the workflow has already acted on.
+    super::withdrawn_events::UNFIT,
     "memo_entries_invalid",
     "memo_entries_missing",
     "memo_merged_projection_invalid",

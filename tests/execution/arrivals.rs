@@ -15,7 +15,7 @@ async fn worker(app: &Router, name: &str, updates: Value) {
     };
     let (status, body) = request_protocol(app, "POST", "/api/worker/register", json!({"worker_id": name, "task_queue": "test",
         "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
-        "capabilities": ["cooperative_cancellation", "workflow_updates"], "workflow_command_contracts": contracts}), PROTOCOL).await;
+        "capabilities": ["cooperative_cancellation", "workflow_updates", "prepared_local_activities"], "workflow_command_contracts": contracts}), PROTOCOL).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
@@ -949,4 +949,51 @@ async fn a_shielded_wait_beside_a_cancelled_scope_gets_its_signal() {
     let of = |kind: &str| history.iter().find(|event| event["event_type"] == kind).map(|event| event["payload"]["signal_wait_id"].clone());
     assert_eq!(of("SignalApplied"), of("SignalWaitOpened"), "{history:?}");
     lab.close().await;
+}
+
+/// An update's handler cancels two scopes, and the workflow cancels another one itself. History says whose request is
+/// whose, wherever the worker sends it.
+#[tokio::test]
+async fn a_scopes_request_names_the_update_whose_handler_asked() {
+    for place in ["completion", "cancellation-scopes/checkpoint", "local-activities/checkpoint"] {
+        let (lab, first) = Lab::first(json!(["set"])).await;
+        let mut scopes = Vec::new();
+        for sequence in [1, 2, 3] {
+            let (status, body) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": sequence, "parent_scope_id": "root"})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            scopes.push(body["scope_id"].clone());
+        }
+        lab.completes(&first, condition(None)).await;
+        let update = lab.update("set").await;
+        let task = lab.claim("w").await;
+        let asks = |scope: usize, update: Value| json!({"type": "request_scope_cancellation", "scope_id": scopes[scope], "reason": "enough", "update_id": update});
+        let answer = json!({"type": "complete_update", "update_id": update, "result": envelope(Payload::Null)});
+        let own = json!({"type": "request_scope_cancellation", "scope_id": scopes[2], "reason": "enough"});
+        let send = |commands: Value, id: &'static str| {
+            let (lab, task) = (&lab, &task);
+            async move {
+                match place {
+                    "completion" => lab.call(task, "complete", json!({"commands": commands})).await,
+                    _ => lab.call(task, place, json!({"checkpoint_id": id, "start_sequence": 5, "commands": commands})).await,
+                }
+            }
+        };
+        let before = lab.history().await;
+        let (status, refused) = send(json!([asks(0, json!("01MB00000000000000000000XX")), answer]), "wrong").await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("scope_cancellation_update_not_open")), "{place}: {refused}");
+        assert_eq!(lab.history().await, before, "{place}: a refusal records nothing");
+
+        let (status, body) = send(json!([asks(0, update.clone()), asks(1, update.clone()), answer, own]), "right").await;
+        assert_eq!(status, StatusCode::OK, "{place}: {body}");
+        let history = lab.history().await;
+        let asked: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ScopeCancellationRequested")
+            .map(|event| (event["payload"]["scope_id"].clone(), event["payload"].get("update_id").cloned())).collect();
+        assert_eq!(asked, [(scopes[0].clone(), Some(update.clone())), (scopes[1].clone(), Some(update.clone())), (scopes[2].clone(), None)], "{place}: {history}");
+
+        // The update has its answer now, so nobody asks in its name any more.
+        let next = if place == "completion" { lab.claim("w").await } else { task.clone() };
+        let (status, refused) = lab.call(&next, "complete", json!({"commands": [asks(0, update.clone())]})).await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("scope_cancellation_update_not_open")), "{place}: {refused}");
+        lab.close().await;
+    }
 }

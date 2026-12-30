@@ -209,6 +209,8 @@ mod start_definition;
 mod payload_discovery;
 #[path = "execution/signal_rejection.rs"]
 mod signal_rejection;
+#[path = "execution/unfit_signals.rs"]
+mod unfit_signals;
 #[path = "execution/cooperative_waits.rs"]
 mod cooperative_waits;
 #[path = "execution/cooperative_local_cleanup.rs"]

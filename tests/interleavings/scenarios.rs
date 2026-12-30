@@ -371,6 +371,22 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "unfit-signal",
+            summary: "a wait with a time limit gets a signal that doesn't fit, one that does, and an update beside them",
+            workflow_type: "explore.unfit",
+            activity_types: &[],
+            declarations: limit_declaration(),
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "unfit" }, Event::Signal { name: "stop", value: "now" }, Event::Update { name: "bump", value: 2 }],
+            script: unfit_signal,
+            activity: |_| ActivityRules::default(),
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (120, 2000),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "time-limit-update",
             summary: "an update and a wait's time limit come due in either order, with and without a worker",
             workflow_type: "explore.limit",
@@ -1345,6 +1361,18 @@ fn condition_race(turn: &Turn) -> Step {
 /// first (Server #2109).
 fn time_limit(turn: &Turn) -> Step {
     limited_conditions(turn, &[Condition { key: super::model::ANY_INPUT, needs: 1, extra: json!({"timeout_seconds": 600}) }])
+}
+
+/// A signal or a time limit. The workflow can't read one of the signals.
+fn unfit_signal(turn: &Turn) -> Step {
+    let values = turn.delivered("stop");
+    if values.iter().any(|value| value == "unfit") {
+        let applied: Vec<&Value> = turn.of("SignalApplied").map(|event| &event["payload"]["signal_id"]).collect();
+        let place = turn.of("SignalReceived").filter(|event| applied.contains(&&event["payload"]["signal_id"])).zip(&values).find(|(_, value)| *value == "unfit");
+        return Step::Unfit(place.and_then(|(event, _)| event["sequence"].as_i64()).unwrap_or(0));
+    }
+    let wait = json!({"type": "open_signal_wait", "signal_name": "stop", "timeout_seconds": 600});
+    pass(!values.is_empty() || turn.has("TimerFired"), if turn.has("SignalWaitOpened") { vec![] } else { vec![wait] })
 }
 
 /// The same, while a later condition of another branch is open too.
