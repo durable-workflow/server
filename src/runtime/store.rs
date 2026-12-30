@@ -2165,7 +2165,8 @@ where
         }
         let started = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
             .bind(current_run).fetch_one(&mut **tx).await?;
-        let contract = DB::document_row(&started, "payload")?;
+        let started = DB::document_row(&started, "payload")?;
+        let contract = Self::run_contract(&mut **tx, current_run, &started).await?;
         let declared = contract["declared_signals"]
             .as_array()
             .is_some_and(|names| names.iter().any(|value| value == name));
@@ -2174,7 +2175,10 @@ where
         // contract admits every signal (external_contract_unavailable), and a
         // declared signal without a parameter contract takes its arguments
         // as given.
-        let durable = super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
+        // That goes on after its first task, because an SDK may not tell its
+        // author that a signal isn't declared (.github#986).
+        let durable = super::update_contracts::captured(&started)
+            && super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
         let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
         if verified.is_some_and(|target| target.run_id != current_run || parameters != Some(&target.contract)) {
             return Err(super::signal_payloads::stale_validation());
@@ -2193,11 +2197,6 @@ where
                 Some("rejected_unknown_signal"),
             ))
         } else if let PreparedSignal::Plain(prepared) = prepared {
-            // A run that started before its worker had registered checks them
-            // by the contract that it bound since (`update_contracts`).
-            let bound = Self::later_contract(&mut **tx, current_run, &contract).await?;
-            let parameters = parameters.or_else(|| bound.as_ref()
-                .and_then(|bound| super::argument_contract::handler(bound, "declared_signal_contracts", name)));
             super::argument_contract::violations("signal", parameters, name, &prepared.values).map(|errors| {
                 validation_errors = errors;
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments", Some("rejected_invalid_arguments"))
@@ -2567,6 +2566,11 @@ where
             DB::optional_string(&run, "cancellation_runtime")?.as_deref()))
     }
 
+    /// The run's start payload with the declaration that counts now.
+    pub(super) async fn run_contract(connection: &mut DB::Connection, run_id: &str, started: &Value) -> Result<Value> {
+        Ok(super::update_contracts::effective(started, Self::bound_contract(connection, run_id).await?.as_ref()))
+    }
+
     #[cfg(test)]
     pub(super) async fn authored_sequence_reference(
         tx: &mut Transaction<'_, DB>,
@@ -2687,11 +2691,6 @@ where
         Ok(None)
     }
 
-    /// The contract that a run bound because its start captured none.
-    pub(super) async fn later_contract(connection: &mut DB::Connection, run_id: &str, started: &Value) -> Result<Option<Value>> {
-        if super::update_contracts::captured(started) { Ok(None) } else { Self::bound_contract(connection, run_id).await }
-    }
-
     /// `UnprojectedSignalDelivery::allows`: the server cannot load an
     /// external worker's workflow class, so a run delivers a received signal
     /// its worker declared even without an open wait. A run without a worker
@@ -2709,18 +2708,8 @@ where
         else {
             return Ok(None);
         };
-        let started = DB::document_row(&started, "payload")?;
-        if let Some(names) = super::run_observation::declared_signal_names(&started) {
-            return Ok(Some(names));
-        }
-        // A run started before its worker registered, and a continuation,
-        // start without a captured contract. The run's first accepted task
-        // completion binds the completing worker's declaration (Server #962),
-        // a successor's including when it changes type or queue. Signal
-        // delivery uses that bound declaration as the start's (Server #1947).
-        // A run that has not bound yet has none, as before.
-        let bound = Self::bound_contract(&mut **tx, run_id).await?;
-        Ok(super::run_observation::declared_signal_names(&super::update_contracts::effective(&started, bound.as_ref())))
+        let contract = Self::run_contract(&mut **tx, run_id, &DB::document_row(&started, "payload")?).await?;
+        Ok(super::run_observation::declared_signal_names(&contract))
     }
 
     async fn read_run_status(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<String> {
@@ -3065,8 +3054,15 @@ where
         };
         // Server #1598: a strict registration is refused here, before any
         // replay, unless this poll may serve it without binary Avro.
+        // Server #2046: report strict capability from the already-loaded fence
+        // instead of issuing a separate pre-poll registration query.
         if kind == "activity" && let Some(fence) = fence.as_ref() {
             super::avro_json_strict::admit_poll(fence, &body, grants.strict)?;
+            if fence.has_capability(super::avro_json_strict::CAPABILITY)
+                && let Some(strict_poller) = grants.strict_poller
+            {
+                strict_poller.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if kind == "activity" && body["poll_request_id"].is_string()
             && let Some(fence) = fence.as_ref()
@@ -4161,7 +4157,7 @@ where
                 .checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
             let expires = if kind == "activity" {
-                self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), now())?
+                self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), now(), now())?
             } else {
                 self.cancellation_lease_expiry(&run)?
             };
@@ -4838,6 +4834,7 @@ where
             .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\0' | '\x0b'));
         let waiting = !promoted_refusal && waiting_acknowledgement(&body["failure"]);
         let selection_handle = failure.get("selection_handle");
+        let cancellation_point = super::cooperative::point_of(&body)?.filter(|_| waiting);
         if selection_handle.is_some() && !waiting {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_child_selection_await"));
         }
@@ -4980,6 +4977,9 @@ where
         payload["waiting_for_history_acknowledged"] = json!(true);
         tx.summary_changed(&run_id);
         payload["waiting_for_history_message"] = json!(message);
+        if let Some(point) = cancellation_point {
+            payload[super::cooperative::POINT_KEY] = point.clone();
+        }
         if !kind.is_empty() {
             payload["waiting_for_history_failure_type"] = json!(kind);
         }
@@ -4993,18 +4993,24 @@ where
         // A worker that waits for history has accepted the run like one that
         // completes a task. A run that started before its worker registered
         // learns here which signals it takes, and gets the next one's task.
-        Self::bind_update_contract(&mut tx, &task).await?;
+        Self::bind_worker_contract(&mut tx, &task).await?;
         let queue = DB::string(&run, "queue")?;
         // A worker that saw the request and waits is inside a shielded scope.
         // One that was handed its task before the request gets another task.
         if Self::unseen_cancellation_or_own_event(&mut tx, &run, &payload, None).await? {
             Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await?;
         }
+        // What this task recorded in a checkpoint asks for the next one here,
+        // too.
+        Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await?;
         // PHP releases the run and schedules its next message together.
         Self::enqueue_next_message(&mut tx, &run_id, &queue, None, true).await?;
         // A stop receipt that arrived during this claim wakes the scope
         // delivery the claim held.
         Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?;
+        if let Some(turn) = super::scope_checkpoint::start_turn(&payload, &body["workflow_task_attempt"]) {
+            Self::child_start_turn(&mut tx, &run_id, task_id, &queue, turn).await?;
+        }
         Self::release_held_activities(&mut tx, &run).await?;
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
@@ -5487,6 +5493,7 @@ where
         Box::pin(self.guard_parallel_group_policies(&mut tx, &task, commands)).await?;
         // `MessageStreamService::validateCompletion`, before anything changes.
         let streams = super::message_streams::Completion::of(&body);
+        let cancellation_point = super::cooperative::point_of(&body)?.cloned();
         let stream_instance = Self::run_columns(&mut tx, &DB::string(&task, "workflow_run_id")?,
             "SELECT workflow_instance_id FROM workflow_runs WHERE id=$1").await?;
         let stream_instance = DB::string(&stream_instance, "workflow_instance_id")?;
@@ -5541,8 +5548,8 @@ where
         } else {
             None
         };
+        let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() };
         if let Some(checkpoint) = checkpoint.filter(|checkpoint| checkpoint.kind == super::scope_checkpoint::Kind::Finished) {
-            let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() };
             return Box::pin(self.keep_finished(tx, &task, &body, commands, checkpoint, &recorded)).await.map(|answer| (None, answer));
         }
         if let Some(checkpoint) = checkpoint {
@@ -5554,7 +5561,7 @@ where
             // Boxed: the checkpoint's own state stays off the completion's
             // stack frame.
             return Box::pin(self
-                .checkpoint_prefix(tx, task, &body, commands, checkpoint, &external, &local, &exceptions, limits))
+                .checkpoint_prefix(tx, task, &body, commands, checkpoint, &recorded))
                 .await
                 .map(|answer| {
                     super::workflow_task_guard::not_recorded_answer(answer, receipt_task, &attempt, receipt_run, receipt_status)
@@ -5591,8 +5598,7 @@ where
         } else {
             Box::pin(self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"])).await?
         };
-        if let Some(response) = Box::pin(self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred,
-            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() })).await? {
+        if let Some(response) = Box::pin(self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred, &recorded)).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
@@ -5696,9 +5702,8 @@ where
             Some(command) if continues => Some(self.continued_build(&mut tx, &run, command, protocol).await?),
             _ => None,
         };
-        // Server #962: a run that captured no update contract at start binds
-        // the completing worker's, once, with this accepted completion.
-        Self::bind_update_contract(&mut tx, &task).await?;
+        // The declaration of the worker that completes the task counts from here.
+        Self::bind_worker_contract(&mut tx, &task).await?;
         // The tasks this batch's commands create, in order, as PHP reports them.
         let mut created = Vec::new();
         let codec = transition_codec.clone();
@@ -5727,7 +5732,7 @@ where
         };
         // Published parseCommands applies every other command first, whatever
         // the terminal command's position in the batch.
-        let start_turn = std::sync::Mutex::new(None);
+        let start_turn = std::sync::Mutex::new(super::scope_checkpoint::start_turn(&task_payload, &body["workflow_task_attempt"]));
         let apply = Apply {
             codec: &codec,
             run: &*run,
@@ -5833,11 +5838,16 @@ where
             false
         };
         // PHP clears a completed task's lease expiry and keeps its owner.
-        Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL WHERE id=$2")
-            .bind(if failed { "failed" } else { "completed" })
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await?;
+        let ended = if failed { "failed" } else { "completed" };
+        if let Some(point) = cancellation_point {
+            let mut payload = task_payload.clone();
+            payload[super::cooperative::POINT_KEY] = point;
+            Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL,payload=$2 WHERE id=$3")
+                .bind(ended).bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
+        } else {
+            Self::query("UPDATE workflow_tasks SET status=$1,lease_expires_at=NULL WHERE id=$2")
+                .bind(ended).bind(task_id).execute(&mut *tx).await?;
+        }
         // Commands and failure handling have finished changing the run status.
         // The follow-up operations below only create tasks, under this same
         // transition, so they and the completion response can share the read.

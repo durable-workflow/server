@@ -679,3 +679,99 @@ async fn a_selection_handle_over_a_closed_call_is_delivered_at_once_and_a_call_i
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #2095: a target that doesn't end holds the caller's cancellation for
+/// half of a cleanup time of 10 seconds, and not until its own end.
+#[tokio::test]
+async fn a_silent_target_holds_the_callers_cancellation_only_for_a_while() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    billing_catalog(&app).await;
+    register_worker(&app, "default", "caller-worker", "test", "echo", nexus_capable()).await;
+    register_worker(&app, BILLING, "invoice-worker", "invoices", "invoice", nexus_capable()).await;
+    for (workflow, at_handle) in [("silent-call", false), ("silent-handle", true)] {
+        let call = authored(&app, workflow, "invoice", "caller-worker").await;
+        let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
+        let (status, body) = complete(&app, BILLING, &target, json!([{"type": "open_signal_wait", "signal_name": "approve"}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, requested) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"),
+            json!({"reason": "stop", "cleanup_timeout_seconds": 10})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+        let root = requested["cancellation_request"]["request_id"].clone();
+        let begun = std::time::Instant::now();
+        let mut answers = Vec::new();
+        let mut described = String::new();
+        for _ in 0..2 {
+            let task = claim(&app, "default", "caller-worker", "test").await;
+            let (status, answer) = if at_handle {
+                deliver_handle(&app, &task, &root, 2, 1, 1).await
+            } else {
+                deliver(&app, "default", &task, &root, 1, "service_operation").await
+            };
+            assert_eq!(status, StatusCode::OK, "{workflow}: {answer}");
+            answers.push((answer["delivered"].clone(), answer["reason"].clone(), task));
+            if answers.len() == 1 {
+                let (_, run) = request(&app, "GET", &format!("/api/workflows/{workflow}/runs/{}/debug", call.caller["run_id"].as_str().unwrap()), Value::Null).await;
+                described = run["execution"]["liveness_reason"].to_string();
+            }
+        }
+        assert!(begun.elapsed() >= std::time::Duration::from_millis(4500), "{workflow}: {:?}", begun.elapsed());
+        assert_eq!((&answers[0].0, &answers[0].1), (&json!(false), &json!("cancellation_waiting_for_service_operation")), "{workflow}");
+        assert_eq!((&answers[1].0, &answers[1].1), (&json!(true), &Value::Null), "{workflow}");
+        assert!(described.contains("The Server waits until service call invoice has closed, at the latest until "), "{workflow}: {described}");
+
+        // The cleanup has its time, and the call is still open behind it.
+        let (status, body) = complete(&app, "default", &answers[1].2, json!([
+            {"type": "record_side_effect", "result": envelope(Payload::Long(1))},
+            {"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("cancelled")), "{workflow}: {body}");
+        assert_eq!(shown(&app, "invoice", &call.call).await["status"], "started", "{workflow}");
+        let history = scoped_history(&app, "default", &call.caller["workflow_id"], &call.caller["run_id"]).await;
+        assert_eq!(delivery_kinds(&history), ["WorkflowStarted", "ServiceCallStarted", "CooperativeCancellationRequested",
+            "CooperativeCancellationDelivered", "WorkflowCancelled"], "{workflow}");
+
+        // The target's late end changes nothing for the caller.
+        let target_history = scoped_history(&app, BILLING, &call.target_instance, &call.target_run).await;
+        let asked = events(&target_history, "CooperativeCancellationRequested")[0]["payload"]["cancellation"]["request_id"].clone();
+        let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
+        let (status, body) = deliver(&app, BILLING, &target, &asked, 1, "signal").await;
+        assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{workflow}: {body}");
+        let (status, body) = complete(&app, BILLING, &target, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+        assert_eq!(status, StatusCode::OK, "{workflow}: {body}");
+        assert_eq!(shown(&app, "invoice", &call.call).await["status"], "cancelled", "{workflow}");
+        assert_eq!(scoped_history(&app, "default", &call.caller["workflow_id"], &call.caller["run_id"]).await, history, "{workflow}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// A target that continues as a new run takes the request along, and its end
+/// is still the end of the caller's wait.
+#[tokio::test]
+async fn a_target_that_continues_as_new_ends_the_callers_wait() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    billing_catalog(&app).await;
+    register_worker(&app, "default", "caller-worker", "test", "echo", nexus_capable()).await;
+    register_worker(&app, BILLING, "invoice-worker", "invoices", "invoice", nexus_capable()).await;
+    let call = authored(&app, "continued-wait", "invoice", "caller-worker").await;
+    let target = claim(&app, BILLING, "invoice-worker", "invoices").await;
+    let (_, requested) = request(&app, "POST", "/api/workflows/continued-wait/cancel", json!({"reason": "stop", "cleanup_timeout_seconds": 300})).await;
+    let root = requested["cancellation_request"]["request_id"].clone();
+    let task = claim(&app, "default", "caller-worker", "test").await;
+    let (status, waiting) = deliver(&app, "default", &task, &root, 1, "service_operation").await;
+    assert_eq!((status, &waiting["delivered"]), (StatusCode::OK, &json!(false)), "{waiting}");
+    let (status, body) = complete(&app, BILLING, &target, json!([{"type": "continue_as_new"}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next = claim(&app, BILLING, "invoice-worker", "invoices").await;
+    assert_ne!(next["run_id"], call.target_run, "{next}");
+    let (status, body) = complete(&app, BILLING, &next, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resumed = claim(&app, "default", "caller-worker", "test").await;
+    let (status, delivered) = deliver(&app, "default", &resumed, &root, 1, "service_operation").await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    runtime.close().await;
+    database.remove().await;
+}

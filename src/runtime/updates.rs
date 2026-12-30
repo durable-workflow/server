@@ -642,16 +642,11 @@ where
                 .bind(&run_id).fetch_one(&mut **tx).await
                 .map_err(|error| at_update_lookup(error.into(), UpdateLookup::StartContract))?;
             let started = DB::document_row(&started, "payload")?;
-            // Server #962: a run whose start captured no update contract
-            // admits updates under the one it bound at its first accepted
-            // workflow task. Until then a live run's update waits, retryably,
+            // Server #962: until a run that started without a declaration has
+            // completed its first workflow task, its updates wait, retryably,
             // and nothing is recorded.
-            let bound = if super::update_contracts::captured(&started) {
-                None
-            } else {
-                Self::bound_contract(&mut **tx, &run_id).await?
-            };
-            if active && !super::update_contracts::captured(&started) && bound.is_none() {
+            let contract = Self::run_contract(&mut **tx, &run_id, &started).await?;
+            if active && !super::update_contracts::captured(&contract) {
                 return Err(super::RuntimeError::Protocol {
                     status: StatusCode::CONFLICT,
                     response: json!({"workflow_id":workflow_id,"run_id":run_id,"update_name":name,
@@ -659,7 +654,6 @@ where
                         "message":"The workflow run has not bound an update contract yet. Retry after a worker completes its first workflow task."}),
                 });
             }
-            let contract = super::update_contracts::effective(&started, bound.as_ref());
             let declared = contract["declared_updates"]
                 .as_array()
                 .is_some_and(|names| names.iter().any(|value| value == name));

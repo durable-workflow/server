@@ -171,6 +171,9 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// Test builds can hold a projection after its reads, before its write.
     #[cfg(test)]
     pub(super) summary_gate: Option<std::sync::Arc<super::commit_handoff_tests::CommitGate>>,
+    /// While the Server delivers cancellations: the run, the request and the
+    /// workflow task of those that are still to come.
+    pub(super) cancellations_to_deliver: Option<std::collections::VecDeque<[String; 3]>>,
     // An implicit failure drops the database transaction before this guard.
     _queue_guard: Option<TransitionPermit>,
     /// Test builds count the statements a transition runs while it holds
@@ -219,6 +222,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             history_wakes,
             group: None,
             summary_projector: None,
+            cancellations_to_deliver: None,
             #[cfg(test)]
             summary_guard_off: false,
             #[cfg(test)]

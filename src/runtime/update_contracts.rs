@@ -1,23 +1,22 @@
-//! Update contracts for runs started before their worker registered one
-//! (Server #962).
+//! Which signals, queries and updates a run takes.
 //!
 //! A start copies the current worker registration's command contract into
-//! `WorkflowStarted`. A run started before any worker on its queue
-//! registered has no captured update contract. Rather than reject its
-//! updates for the rest of the run, such a run binds one contract exactly
-//! once: the contract the completing worker registered for the run's type,
-//! committed in the transaction that accepts the run's first workflow task
-//! completion. A claimed task that is abandoned binds nothing.
+//! `WorkflowStarted`. From the run's first accepted workflow task completion,
+//! the declaration of the worker that completed the last task counts instead
+//! (Server #2301): that's the code the run runs on. So a run whose first worker
+//! forgot a signal takes it once a worker that declares it has completed a task,
+//! and a run that started before any worker had registered learns here what it
+//! takes (Server #962). A claimed task that is abandoned changes nothing.
 //!
 //! The binding is server-side admission state in `dw_run_command_contracts`,
-//! not history, so replay is unchanged. Describe keeps published PHP's
-//! shape, so the binding shows only through update admission. A captured start contract is never
-//! replaced, and a bound contract is never rebound. A worker with no valid
-//! contract for the type binds an empty one, so its updates are unknown, as
-//! before, instead of waiting for a contract that never comes.
+//! not history, so replay is unchanged. A worker that declares nothing for the
+//! type leaves the run's declaration as it is. If the run has none yet, its
+//! updates are unknown from then on instead of waiting for a contract that never
+//! comes. A run that started without a declaration goes on taking signals and
+//! queries that nobody has declared.
 //!
-//! Until a run binds, its updates are refused with the retryable
-//! `contract_pending` (HTTP 409), and nothing is recorded.
+//! Until a run without a captured contract binds one, its updates are refused
+//! with the retryable `contract_pending` (HTTP 409), and nothing is recorded.
 use super::{Result, refuse, store::now, transaction::Transaction};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
@@ -64,20 +63,15 @@ pub(super) fn started_fields(workflow_type: &str, declaration: Option<&Value>) -
     Some(fields)
 }
 
-/// The contract bound for a worker without a valid declaration: no
-/// signals, queries or updates are declared.
-fn empty_fields(workflow_type: &str) -> Map<String, Value> {
-    started_fields(workflow_type, Some(&json!({}))).expect("an empty declaration is valid")
-}
-
-/// The start payload with a bound contract's fields filled in where the
-/// start captured none. Captured fields always win.
+/// The start payload with the declaration that counts: the bound one as a
+/// whole, or else the start's.
 pub(super) fn effective(started: &Value, bound: Option<&Value>) -> Value {
     let mut contract = started.clone();
     if let (Some(fields), Some(bound)) = (contract.as_object_mut(), bound.and_then(Value::as_object)) {
-        for (key, value) in bound {
-            fields.entry(key.clone()).or_insert_with(|| value.clone());
+        for (_, field) in FIELDS {
+            fields.remove(field);
         }
+        fields.extend(bound.clone());
     }
     contract
 }
@@ -97,23 +91,16 @@ store_methods! {
             .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_bound_command_contract"))
     }
 
-    /// Record the run's contract inside the transaction that accepts its
-    /// first workflow task completion: the completing worker's when the
-    /// start captured none. The caller holds the run's transition, so no
-    /// concurrent completion of the run can bind first.
-    pub(super) async fn bind_update_contract(
-        tx: &mut Transaction<'_, DB>,
-        task: &DB::Row,
-    ) -> Result<()> {
+    /// Records the completing worker's declaration for the run, inside the
+    /// transaction that accepts the completion. The caller holds the run's
+    /// transition, so no concurrent completion of the run can bind first.
+    pub(super) async fn bind_worker_contract(tx: &mut Transaction<'_, DB>, task: &DB::Row) -> Result<()> {
         let run_id = DB::string(task, "workflow_run_id")?;
-        // Every later completion of the run stops at this primary-key read.
-        let bound: Option<String> = Self::query("SELECT workflow_run_id FROM dw_run_command_contracts WHERE workflow_run_id=$1")
-            .bind(&run_id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .map(|row| DB::string(&row, "workflow_run_id"))
-            .transpose()?;
-        if bound.is_some() {
+        let worker_id = DB::optional_string(task, "lease_owner")?;
+        // Most completions stop at this read: the same registration as before.
+        if Self::query("SELECT c.workflow_run_id FROM dw_run_command_contracts c JOIN dw_worker_registration_incarnations i ON i.namespace=c.namespace AND i.worker_id=c.worker_id AND i.status='active' WHERE c.workflow_run_id=$1 AND c.worker_id=$2 AND i.created_at<c.bound_at")
+            .bind(&run_id).bind(worker_id.as_deref()).fetch_optional(&mut **tx).await?.is_some()
+        {
             return Ok(());
         }
         let run = Self::query("SELECT namespace,workflow_type FROM workflow_runs WHERE id=$1")
@@ -122,8 +109,7 @@ store_methods! {
             .await?;
         let namespace = DB::optional_string(&run, "namespace")?.unwrap_or_default();
         let workflow_type = DB::string(&run, "workflow_type")?;
-        let worker_id = DB::optional_string(task, "lease_owner")?;
-        let declaration = match worker_id.as_deref() {
+        let declared = match worker_id.as_deref() {
             Some(worker) => Self::query("SELECT workflow_command_contracts FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
                 .bind(namespace.as_str())
                 .bind(worker)
@@ -132,26 +118,40 @@ store_methods! {
                 .map(|row| DB::optional_document_row(&row, "workflow_command_contracts"))
                 .transpose()?
                 .flatten()
-                .and_then(|contracts| contracts.get(&workflow_type).cloned()),
+                .and_then(|contracts| started_fields(&workflow_type, contracts.get(&workflow_type))),
             None => None,
         };
-        // A run whose start captured its contract records JSON null: its first
-        // completion is past and admission keeps reading the start contract.
-        let contract = if captured(&Self::started_payload(&mut **tx, &run_id).await?) {
-            Value::Null
-        } else {
-            Value::Object(started_fields(&workflow_type, declaration.as_ref()).unwrap_or_else(|| empty_fields(&workflow_type)))
+        let last = Self::query("SELECT worker_id FROM dw_run_command_contracts WHERE workflow_run_id=$1")
+            .bind(&run_id).fetch_optional(&mut **tx).await?;
+        let started = Self::started_payload(&mut **tx, &run_id).await?;
+        let counts = Self::run_contract(&mut **tx, &run_id, &started).await?;
+        let changed = declared.map(Value::Object).filter(|declared| effective(&started, Some(declared)) != counts);
+        let contract = match changed {
+            Some(declared) => declared,
+            None if !captured(&counts) => json!({"declared_updates": []}),
+            // The start's declaration goes on counting.
+            None if last.is_none() => Value::Null,
+            None => {
+                // Only the worker's own new registration is worth a write: it
+                // saves the next look.
+                Self::query("UPDATE dw_run_command_contracts SET bound_at=$1 WHERE workflow_run_id=$2 AND worker_id=$3")
+                    .bind(DB::bind_time(now())).bind(&run_id).bind(worker_id.as_deref()).execute(&mut **tx).await?;
+                return Ok(());
+            }
         };
-        Self::query("INSERT INTO dw_run_command_contracts(workflow_run_id,namespace,workflow_type,contract,worker_id,workflow_task_id,bound_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-            .bind(&run_id)
-            .bind(namespace.as_str())
-            .bind(workflow_type.as_str())
+        let sql = if last.is_some() {
+            "UPDATE dw_run_command_contracts SET contract=$1,worker_id=$2,workflow_task_id=$3,bound_at=$4 WHERE workflow_run_id=$5"
+        } else {
+            "INSERT INTO dw_run_command_contracts(contract,worker_id,workflow_task_id,bound_at,workflow_run_id,namespace,workflow_type) VALUES ($1,$2,$3,$4,$5,$6,$7)"
+        };
+        let query = Self::query(sql)
             .bind(contract.to_string())
             .bind(worker_id.as_deref())
             .bind(DB::string(task, "id")?)
             .bind(DB::bind_time(now()))
-            .execute(&mut **tx)
-            .await?;
+            .bind(&run_id);
+        let query = if last.is_some() { query } else { query.bind(namespace.as_str()).bind(workflow_type.as_str()) };
+        query.execute(&mut **tx).await?;
         Ok(())
     }
 }
@@ -170,25 +170,26 @@ mod tests {
     }
 
     #[test]
-    fn bound_fields_fill_only_what_the_start_did_not_capture() {
-        let bound = started_fields("noted", Some(&json!({"updates":["set_note"],"queries":["state"]}))).unwrap();
+    fn the_bound_declaration_replaces_the_starts_as_a_whole() {
+        let bound = Value::Object(started_fields("noted", Some(&json!({"updates":["set_note"],"queries":["state"]}))).unwrap());
         assert_eq!(bound["declared_updates"], json!(["set_note"]));
         assert_eq!(bound["declared_entry_declaring_class"], "external:noted");
-        let started = json!({"workflow_type":"noted","declared_entry_method":"run"});
-        let contract = effective(&started, Some(&Value::Object(bound)));
-        assert_eq!(contract["declared_updates"], json!(["set_note"]));
-        assert_eq!(contract["declared_queries"], json!(["state"]));
-        // A captured field is never replaced.
-        assert_eq!(contract["declared_entry_method"], "run");
+        let started = json!({"workflow_type":"noted","declared_updates":["old"],"declared_signals":["old"],"declared_update_validators":["old"]});
+        let contract = effective(&started, Some(&bound));
+        assert_eq!((&contract["declared_updates"], &contract["declared_queries"], &contract["declared_signals"], &contract["workflow_type"]),
+            (&json!(["set_note"]), &json!(["state"]), &json!([]), &json!("noted")));
+        // This worker doesn't say which updates have a validator.
+        assert!(contract.get("declared_update_validators").is_none());
         assert_eq!(effective(&started, None), started);
+        // Without the contracts of its handlers, it isn't a durable one.
+        assert!(!super::super::update_validation::durable_contract(&bound));
+        let whole = json!({"updates":["set_note"],"update_contracts":[{"name":"set_note","parameters":[]}]});
+        assert!(super::super::update_validation::durable_contract(&Value::Object(started_fields("noted", Some(&whole)).unwrap())));
     }
 
     #[test]
-    fn a_missing_or_malformed_declaration_binds_no_updates() {
+    fn a_missing_or_malformed_declaration_declares_nothing() {
         assert!(started_fields("noted", None).is_none());
         assert!(started_fields("noted", Some(&json!({"updates":"set"}))).is_none());
-        let empty = empty_fields("noted");
-        assert_eq!(empty["declared_updates"], json!([]));
-        assert!(super::super::update_validation::durable_contract(&Value::Object(empty)));
     }
 }

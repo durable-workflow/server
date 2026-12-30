@@ -54,9 +54,6 @@
 //! namespace's storage, or the bytes inline. What cannot be read or carried
 //! fails the call with a typed `external_request_payload_*` failure.
 //!
-//! A call made in a cancellation scope checkpoint is refused 409
-//! `service_operation_not_at_checkpoint` before anything is written.
-//!
 //! Differences from the engine:
 //! - Native records the engine's inline (protocol 1.20) history: the handler
 //!   runs in the caller's transaction, so admission records

@@ -54,10 +54,12 @@ const VALUES: &[&str] = &[
 /// them marks a run. `scripts/ci/claim_refusals.py` fails if a reason is on
 /// neither list.
 const OTHERS: &[&str] = &[
+    "cancellation_delivery_boundary_not_available",
     "development_parallel_group_unqualified",
     "development_selection_shape_unqualified",
     "external_payload_integrity_mismatch",
     "external_payload_unsupported",
+    "invalid_cancellation_delivery",
     "invalid_cancellation_reason",
     "invalid_child_payload_codec",
     "invalid_commands",

@@ -8,12 +8,12 @@ use super::{
     history_pages::HistoryPages,
     memo_limits::StructuralLimits,
     scope_checkpoint::Checkpoint,
-    store::Store,
+    store::{RecordedCommands, Store},
     transaction::Transaction,
 };
 use serde_json::{Value, json};
 use sqlx::{MySql, Postgres, Sqlite};
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{future::Future, sync::Arc};
 use tokio::sync::Semaphore;
 
 /// Boxed public entry points must only hold a pointer-sized future handle so
@@ -56,9 +56,7 @@ fn debug_future_sizes_stay_within_stack_budget() {
             <DB as sqlx::Database>::Row,
             &'static Value,
             &'static Checkpoint,
-            &'static PreparedCommands,
-            &'static BTreeMap<usize, super::local_activities::Record>,
-            &'static BTreeMap<usize, String>,
+            &'static RecordedCommands<'static>,
         );
         let name = DB::NAME;
         let (outer_query_poll, inner_query_poll) =
@@ -142,34 +140,28 @@ fn debug_future_sizes_stay_within_stack_budget() {
             ),
             (
                 "checkpoint_prefix (boxed)",
-                size_of_future(|(store, tx, row, body, cp, ext, local, exc): CheckpointArgs<DB>| {
+                size_of_future(|(store, tx, row, body, cp, recorded): CheckpointArgs<DB>| {
                     store.checkpoint_prefix(
                         tx,
                         row,
                         body,
                         &[],
                         cp,
-                        ext,
-                        local,
-                        exc,
-                        StructuralLimits::default(),
+                        recorded,
                     )
                 }),
                 MAX_BOXED_OUTER_BYTES,
             ),
             (
                 "checkpoint_prefix_inner",
-                size_of_future(|(store, tx, row, body, cp, ext, local, exc): CheckpointArgs<DB>| {
+                size_of_future(|(store, tx, row, body, cp, recorded): CheckpointArgs<DB>| {
                     store.checkpoint_prefix_inner(
                         tx,
                         row,
                         body,
                         &[],
                         cp,
-                        ext,
-                        local,
-                        exc,
-                        StructuralLimits::default(),
+                        recorded,
                     )
                 }),
                 MAX_INNER_FRAME_BYTES,

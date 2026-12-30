@@ -55,24 +55,20 @@ pub(super) fn actions(current: bool, terminal: bool, archived: bool, query_serva
 /// Whether the update route would admit an update on this run now (Server
 /// #1691), by the rules it applies before any one update's name or
 /// arguments: the run is live and its cancellation deadline, if any, has
-/// not passed (`active_run`); its update contract is captured at start or
-/// bound at its first workflow task (Server #962); and that contract
-/// declares at least one update. The caller checks the run is current.
+/// not passed (`active_run`); and the contract that counts for it
+/// (`update_contracts`) declares at least one update. The caller checks the run is current.
 pub(super) fn update_admissible(
     status: &str,
     cancellation_requested: bool,
     cancellation_deadline: Option<DateTime<Utc>>,
-    started: &Value,
-    bound: Option<&Value>,
+    contract: &Value,
 ) -> bool {
     let live = matches!(status, "pending" | "running" | "waiting");
     let fenced = cancellation_requested && cancellation_deadline.is_none_or(|deadline| deadline <= now());
-    let contracted = super::update_contracts::captured(started) || bound.is_some();
-    let contract = super::update_contracts::effective(started, bound);
     let declares = contract["declared_updates"]
         .as_array()
         .is_some_and(|names| names.iter().any(|name| name.as_str().is_some_and(|name| !name.is_empty())));
-    live && !fenced && contracted && declares
+    live && !fenced && declares
 }
 
 impl<DB: Backend> Store<DB>
@@ -91,8 +87,10 @@ where
     /// heartbeat is newer than `stale_after` seconds.
     pub(super) async fn query_route(&self, run: &DB::Row, stale_after: i64, protected: bool) -> Result<super::query_route::QueryRoute> {
         let mut connection = self.pool.acquire().await?;
-        let started = Self::started_payload(&mut connection, &DB::string(run, "id")?).await?;
-        self.query_route_in(&mut connection, run, &started, stale_after, protected).await
+        let run_id = DB::string(run, "id")?;
+        let started = Self::started_payload(&mut connection, &run_id).await?;
+        let contract = Self::run_contract(&mut connection, &run_id, &started).await?;
+        self.query_route_in(&mut connection, run, &contract, stale_after, protected).await
     }
 
     /// The run's `WorkflowStarted` payload, or null when it has none.
@@ -333,10 +331,11 @@ where
         // `canServeQuery`: a run of any status with retained history is
         // queried through a registered route (Server #587; published PHP
         // refused failed, cancelled and terminated runs).
+        let contract = Self::run_contract(&mut **tx, &run_id, &started).await?;
         let query_servable = current
             && !started.is_null()
             && DB::optional_instant(run, "details_pruned_at")?.is_none()
-            && self.query_route_in(&mut **tx, run, &started, stale_after, false).await?.servable;
+            && self.query_route_in(&mut **tx, run, &contract, stale_after, false).await?.servable;
         let archived = DB::optional_instant(run, "archived_at")?.is_some();
         let (input_omitted, output_omitted) = (oversized(input), oversized(output));
         let mut fields = Map::new();
@@ -392,13 +391,11 @@ where
         }
         fields.insert("search_attributes".into(), Self::typed_search_attributes(&mut **tx, &run_id).await?);
         let updatable = current && !terminal && {
-            let bound = Self::later_contract(&mut **tx, &run_id, &started).await?;
             update_admissible(
                 DB::string(run, "status")?.as_str(),
                 DB::optional_string(run, "cancellation_request_command_id")?.is_some(),
                 DB::optional_instant(run, "cancellation_deadline_at")?,
-                &started,
-                bound.as_ref(),
+                &contract,
             )
         };
         let mut actions = actions(current, terminal, archived, query_servable, updatable);
@@ -472,22 +469,18 @@ mod tests {
         let later = now() + chrono::Duration::seconds(60);
         let earlier = now() - chrono::Duration::seconds(1);
         for status in ["pending", "running", "waiting"] {
-            assert!(update_admissible(status, false, None, &declared, None), "{status}");
+            assert!(update_admissible(status, false, None, &declared), "{status}");
         }
         for status in ["completed", "failed", "cancelled", "terminated", "continued"] {
-            assert!(!update_admissible(status, false, None, &declared, None), "{status}");
+            assert!(!update_admissible(status, false, None, &declared), "{status}");
         }
         // A cancellation request fences updates once its deadline passes.
-        assert!(update_admissible("running", true, Some(later), &declared, None));
-        assert!(!update_admissible("running", true, Some(earlier), &declared, None));
-        assert!(!update_admissible("running", true, None, &declared, None));
+        assert!(update_admissible("running", true, Some(later), &declared));
+        assert!(!update_admissible("running", true, Some(earlier), &declared));
+        assert!(!update_admissible("running", true, None, &declared));
         // No contract yet, or one that declares no update.
-        assert!(!update_admissible("running", false, None, &uncaptured, None));
-        assert!(!update_admissible("running", false, None, &none, None));
-        assert!(update_admissible("running", false, None, &uncaptured, Some(&declared)));
-        assert!(!update_admissible("running", false, None, &uncaptured, Some(&none)));
-        // A start-captured contract is never widened by a bound one.
-        assert!(!update_admissible("running", false, None, &none, Some(&declared)));
+        assert!(!update_admissible("running", false, None, &uncaptured));
+        assert!(!update_admissible("running", false, None, &none));
     }
 
     #[test]

@@ -125,7 +125,7 @@ store_methods! {
         let mut status = if leased_by_owner {
             let task = rows.task.as_ref().expect("task checked above");
             let run = rows.run.as_ref().expect("an attempt that can continue has a run");
-            let expires = self.renewed_activity_lease(run, rows.abandoned, rows.activity.as_ref(), task)?;
+            let expires = self.renewed_activity_lease(run, rows.abandoned, rows.activity.as_ref(), task, at)?;
             Self::query("UPDATE activity_attempts SET lease_expires_at=$1 WHERE id=$2")
                 .bind(DB::bind_time(expires))
                 .bind(attempt_id)
@@ -155,13 +155,13 @@ store_methods! {
         Ok(status)
     }
 
-    /// When the lease of an activity ends that a worker took at `leased_at`. The
-    /// run's cancellation changes nothing about the lease of an activity that a
-    /// worker had before the request, so that no step runs twice. What a worker
-    /// takes after it gets the lease of a cleanup, which only an activity with
-    /// the policy `abandon` may outlive.
-    pub(super) fn activity_lease(&self, run: &DB::Row, run_closed: bool, activity: Option<&DB::Row>, leased_at: DateTime<Utc>) -> Result<DateTime<Utc>> {
-        let (at, ordinary) = (now(), self.activity_task_lease_seconds);
+    /// When the lease ends that an activity gets at `at`, if a worker took it at
+    /// `leased_at`. The run's cancellation changes nothing about the lease of an
+    /// activity that a worker had before the request, so that no step runs twice.
+    /// What a worker takes after it gets the lease of a cleanup, which only an
+    /// activity with the policy `abandon` may outlive.
+    pub(super) fn activity_lease(&self, run: &DB::Row, run_closed: bool, activity: Option<&DB::Row>, leased_at: DateTime<Utc>, at: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let ordinary = self.activity_task_lease_seconds;
         let after_request = !run_closed && DB::optional_instant(run, "cancellation_requested_at")?.is_some_and(|requested| leased_at >= requested);
         let cleanup = if after_request { DB::optional_instant(run, "cancellation_deadline_at")? } else { None };
         let Some(deadline) = cleanup else {
@@ -177,8 +177,8 @@ store_methods! {
 
     /// The lease after a heartbeat or a renewal, never less than the worker has
     /// already.
-    pub(super) fn renewed_activity_lease(&self, run: &DB::Row, run_closed: bool, activity: Option<&DB::Row>, task: &DB::Row) -> Result<DateTime<Utc>> {
-        let lease = self.activity_lease(run, run_closed, activity, DB::instant(task, "leased_at")?)?;
+    pub(super) fn renewed_activity_lease(&self, run: &DB::Row, run_closed: bool, activity: Option<&DB::Row>, task: &DB::Row, at: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let lease = self.activity_lease(run, run_closed, activity, DB::instant(task, "leased_at")?, at)?;
         Ok(DB::optional_instant(task, "lease_expires_at")?.map_or(lease, |current| current.max(lease)))
     }
 
@@ -399,7 +399,7 @@ store_methods! {
             return Ok(false);
         }
         let renewed = match DB::optional_instant(task, "leased_at")? {
-            Some(leased_at) => self.activity_lease(run, false, Some(activity), leased_at)?.max(lease),
+            Some(leased_at) => self.activity_lease(run, false, Some(activity), leased_at, now())?.max(lease),
             None => lease,
         };
         Self::query("UPDATE activity_attempts SET lease_expires_at=$1 WHERE id=$2")

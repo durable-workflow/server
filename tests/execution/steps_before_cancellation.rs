@@ -440,6 +440,7 @@ async fn a_finished_local_activity_is_recorded_with_every_step_before_it() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
+    authored_service_calls::billing_catalog(&app, &[("invoice", authored_service_calls::start_invoice())]).await;
     worker(&app).await;
     let target = request(&app, "POST", "/api/workflows",
         json!({"workflow_id":"target","workflow_type":"echo","task_queue":"unpolled","input":[]})).await;
@@ -459,6 +460,7 @@ async fn a_finished_local_activity_is_recorded_with_every_step_before_it() {
         ("signal", json!([{"type":"open_signal_wait","signal_name":"go"}]), "SignalWaitOpened", 1),
         ("external", json!([{"type":"signal_external_workflow","workflow_id":"target","signal_name":"go",
             "arguments":envelope(Payload::Array(vec![]))}]), "ExternalSignalRequested", 1),
+        ("service", json!([authored_service_calls::call_command("invoice", json!({}))]), "ServiceCallStarted", 1),
     ];
     for (name, before, event, steps) in started {
         for (end, after) in [("child", Some(child.clone())), ("activity", Some(clean())), ("nothing", None)] {
@@ -467,6 +469,9 @@ async fn a_finished_local_activity_is_recorded_with_every_step_before_it() {
             let task = claim(&app, &run).await;
             let request_id = cancel(&app, &database, &workflow).await;
             let mut commands = before.as_array().unwrap().clone();
+            if name == "service" {
+                commands[0]["idempotency_key"] = json!(workflow);
+            }
             commands.push(json!({"type":"record_local_activity","activity_type":"charge","arguments":envelope(Payload::Array(vec![])),
                 "result":envelope(Payload::Long(1)),"outcome":"completed",
                 "attempts":[{"attempt_id":workflow,"attempt_number":1,"outcome":"completed","duration_ms":5}]}));

@@ -42,6 +42,36 @@ workflow started before the activity and didn't await, such as a child, has
 started then and stays open. A worker that knows of the request can also
 end the task right behind the activity.
 
+## When every worker is busy
+
+A worker that runs one task at a time can't fetch the cancellation while it runs an
+activity, and often that is the activity that the cancellation should stop. So a worker says
+in advance where its workflow waits. When it completes a workflow task, or answers that the
+workflow waits for history, it sends `cancellation_point`: the place that it would name in
+`deliver-cancellation` now, in the same fields. If a cancellation scope would get the
+cancellation first, `scope_id` names that scope.
+
+- **If the run is cancelled there, the Server delivers at once,** in the same step in which it
+  accepts the request. The activity is asked to stop with its next heartbeat. The next
+  workflow task has `CooperativeCancellationDelivered` in its history, and the worker replays
+  it like a delivery of its own.
+- **The checks are the same as for a worker's delivery.** A step that holds the cancellation
+  until it has stopped holds this one, too. The worker then delivers with its next task.
+- **The children get theirs in the same step** if they wait at such a place, and their
+  children too. That goes for 32 runs per request. For the others the worker delivers.
+- **In a scope, the Server prepares and delivers the scope's cancellation.** History then has
+  `CancellationScopeDeliveryPrepared` and `CancellationScopeDelivered`, always with
+  `cleanup_ends_at`. The run's own cancellation follows [where the scope ends](#where-a-scope-ends),
+  from the worker.
+- **Leave the field out** while the workflow waits in a shield. The worker then delivers, as
+  described above. It also does so when the run was cancelled while a worker had a task of it.
+
+**What this doesn't change:** if something for the workflow has arrived already, such as a
+signal, the run has a workflow task that waits for a worker. The workflow may be at another
+place after it, so only a worker can say where the cancellation goes. While all workers are
+busy, that takes until one of them is free. An activity that should stop quickly in this case
+too needs a second worker, or one that runs workflow tasks beside its activities.
+
 ## How a cleanup ends
 
 - **With a result, or with the cancellation itself:** the run closes as
@@ -85,11 +115,12 @@ cancellation as its cause. Otherwise nobody sees that a refund is missing.
 ## How long a cancellation waits
 
 An activity or a child workflow with the policy `wait_cancellation_completed`
-holds the cancellation until it has stopped. Its worker can be gone, or never
-notice. So the wait always ends, and what comes first counts:
+holds the cancellation until it has stopped, and so does a service call that the
+workflow waits for. Its worker can be gone, or never notice. So the wait always
+ends, and what comes first counts:
 
 1. **It has stopped.** The worker confirms it, the activity's result or error
-   arrives late, or the child has closed.
+   arrives late, or the child or the service call has closed.
 2. **The activity's lease or one of its time limits ends:** the heartbeat timeout,
    the start-to-close or the schedule-to-close timeout. No new attempt follows.
 3. **The limit of the wait.** For the cancellation of a run, that is a third of the
@@ -107,7 +138,8 @@ The rule is the same for runs and scopes, and for local activities.
 - **In cases 2 and 3 the step may still be running** while the workflow cleans up.
   If the cleanup must not overlap with it, let the activity send heartbeats and
   give it a heartbeat timeout: then the wait ends only when its worker is silent,
-  or at the limit. A child goes on with its own cleanup.
+  or at the limit. A child, or the workflow behind a service call, goes on with
+  its own cleanup.
 - **History says why the wait for an activity ended.** The Server records
   `ActivityCancellationAcknowledged` before the workflow gets its cancellation.
   `evidence_source` is `activity_worker`, `workflow_worker` or `activity_result`
@@ -115,7 +147,8 @@ The rule is the same for runs and scopes, and for local activities.
   `schedule_to_close_timeout` in case 2, and `wait_limit` in case 3. For a child
   that is still open there is no event: `CooperativeCancellationDelivered` or
   `CancellationScopeDelivered` follows its `ChildCancellationRequested` without a
-  `ChildCancellationResolved`. A worker has to accept that in a replay.
+  `ChildCancellationResolved`, or the `ServiceCallStarted` without the call's
+  outcome. A worker has to accept that in a replay.
 - **What the worker says after the end of the wait changes nothing.** A
   confirmation gets `duplicate: true`, a result `409 stale_attempt`.
 
@@ -276,6 +309,7 @@ drops the activity's future (`drop_cancelled_activities`). It's off unless you
 turn it on. With it, an activity that doesn't look stops too.
 
 A worker that runs one task at a time, like PHP's, can't take the workflow's
-task while its own activity runs. The workflow then gets its cancellation from
-another worker, or when the activity ends. So such an activity should send
-heartbeats, or run in a worker of its own.
+task while its own activity runs. The answer to the activity's heartbeats still
+asks it to stop if the worker said where the workflow waits. See
+[When every worker is busy](#when-every-worker-is-busy), also for the case in
+which only another worker helps. So such an activity should send heartbeats.

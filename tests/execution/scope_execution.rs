@@ -28,7 +28,7 @@ pub(super) async fn claim(app: &Router, worker: &str, queue: &str) -> Value {
 }
 
 /// The next task, once the Server's timer pass has made it.
-async fn claim_soon(app: &Router) -> Value {
+pub(super) async fn claim_soon(app: &Router) -> Value {
     for _ in 0..50 {
         let task = claim(app, "scope-worker", "test").await;
         if task.is_object() {
@@ -248,10 +248,6 @@ async fn a_scope_request_is_refused_before_anything_is_written() {
         let (answered, body) = complete(&app, &task, json!([command])).await;
         assert_eq!((answered, body["reason"].as_str()), (status, Some(reason)), "{command} {body}");
     }
-    // A scope prefix checkpoint cannot carry one.
-    let (status, body) = task_call(&app, &task, "cancellation-scopes/checkpoint",
-        json!({"checkpoint_id": "with-request", "start_sequence": 2, "commands": [cancel(&scope)]})).await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("invalid_cancellation_scope_checkpoint_commands")), "{body}");
     assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await.as_array().unwrap().len(), before);
 }
 
@@ -1396,4 +1392,44 @@ async fn a_cancelled_wait_whose_signal_was_there_before_it_is_over() {
     // once (Server #2225).
     assert_eq!((&seen[0].1, seen[0].3), (&json!("workflow_task_ready"), true), "the cancelled wait is over: {seen:#?}");
     assert!(seen[1].3 && seen[1].4.contains("SignalWaitOpened SignalApplied"), "the next wait takes the signal: {seen:#?}");
+}
+
+/// sdk-rust#764: a cancelled scope stops all its open steps, whatever the
+/// worker's code had around them. Only a shielded scope of its own keeps a
+/// step running.
+#[tokio::test]
+async fn a_cancelled_scope_leaves_only_the_steps_of_a_shielded_scope_inside() {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let run = start(&app, "scope-with-shielded-scope").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let outer = open_scope(&app, &first, 1, "root").await;
+    let (status, opened) = task_call(&app, &first, "cancellation-scopes/open",
+        json!({"sequence": 2, "parent_scope_id": outer, "shield_parent": true})).await;
+    assert_eq!((status, &opened["opened"]), (StatusCode::OK, &json!(true)), "{opened}");
+    let shielded = opened["scope_id"].as_str().unwrap().to_owned();
+    let short = json!({"type": "start_timer", "delay_seconds": 1, "cancellation_scope_id": shielded});
+    let (status, body) = complete(&app, &first, json!([timer(&outer), short, timer(&outer), cancel(&outer)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let request = requested(&history)["request_id"].clone();
+    let resume = claim(&app, "scope-worker", "test").await;
+    let at = boundary(&outer, &request, 3, "timer");
+    let (status, body) = task_call(&app, &resume, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = task_call(&app, &resume, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &body["delivered"]), (StatusCode::OK, &json!(true)), "{body}");
+    acknowledge(&app, &resume).await;
+    let fired = claim_soon(&app).await;
+    assert!(fired.is_object(), "the step in the shielded scope wakes the run");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let sequences = |kind: &str| events_of(&history, kind).iter().map(|event| event["payload"]["sequence"].as_i64().unwrap()).collect::<Vec<_>>();
+    assert_eq!((sequences("TimerCancelled"), sequences("TimerFired")), (vec![3, 5], vec![4]), "{history}");
+}
+
+async fn acknowledge(app: &Router, task: &Value) {
+    let (status, body) = task_call(app, task, "fail",
+        json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting for the shielded scope"}})).await;
+    assert_eq!((status, &body["outcome"]), (StatusCode::OK, &json!("waiting_for_history")), "{body}");
 }

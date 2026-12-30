@@ -82,6 +82,19 @@ needs worker protocol 1.20 and a claim from a worker that registered
   completion. Without the member, a checkpoint refuses an open wait with
   `invalid_cancellation_scope_checkpoint_commands` or
   `invalid_local_activity_checkpoint_commands`.
+- Both checkpoints take every other step that a completion takes, except the
+  end of the run. Only `local-activities/checkpoint` refuses
+  `record_local_activity`. So a worker can record everything that stands before a local
+  activity, and then nothing can end differently while the activity runs. What
+  a step brings at once is in the history after the checkpoint: the outcome of
+  `signal_external_workflow`, the admission of a service call, the start of a
+  child with `await: "started"`. The next workflow task that such a step or
+  `request_scope_cancellation` asks for comes when this task ends, with a
+  completion or while it waits for history. If the worker has gone on already,
+  that task brings nothing new.
+- A checkpoint's `next_sequence` is the sequence of the workflow's next step.
+  `complete_update`, `fail_update`, `resolve_condition_wait` and
+  `cancel_selection_operation` take no sequence. Every other command takes one.
 - `schedule_activity`, `start_timer`, `start_child_workflow`,
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the
@@ -165,6 +178,21 @@ needs worker protocol 1.20 and a claim from a worker that registered
   a cancelled run without a proof, before the delivery and after it, until the
   cleanup time is over or the workflow cancels the scope itself (Server #2195).
 
+### Which steps a shield keeps
+
+**The Server knows a shield only as a scope.** A step keeps running when a scope around
+it is cancelled if it belongs to a scope with `shield_parent: true` inside that scope.
+There is no other mark, neither on a command nor in history. All other open steps of the
+cancelled scope stop with the delivery, also one that the workflow started while a
+function like `cancellation_shield()` ran.
+
+Such a function only says when the cancellation arrives:
+
+- While the workflow waits in it, the worker doesn't deliver, even if other steps of the
+  scope are open. The delivery comes with the first wait after it.
+- A step that history records in the scope stays a member of it in every replay, wherever
+  the workflow awaits it.
+
 ## The `request_scope_cancellation` command
 
 ```json
@@ -187,7 +215,6 @@ Refusals record nothing:
 | `scope_id` is `root` | 409 `root_scope_requires_run_cancellation` |
 | The scope is unknown or not yet opened | 409 `operation_scope_not_recorded` |
 | The scope's or the run's authority has expired | 409 `cancellation_scope_authority_expired` |
-| Inside a scope prefix checkpoint | 409 `invalid_cancellation_scope_checkpoint_commands` |
 
 The command takes the next authored sequence. The completion appends:
 

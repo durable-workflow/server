@@ -107,6 +107,8 @@ mod signal_claims;
 mod arrivals;
 #[path = "execution/awaited_cancellation.rs"]
 mod awaited_cancellation;
+#[path = "execution/cancellation_points.rs"]
+mod cancellation_points;
 #[path = "execution/parallel_cancellation.rs"]
 mod parallel_cancellation;
 #[path = "execution/unscheduled_group_cancellation.rs"]
@@ -218,6 +220,8 @@ mod stale_claim_refusal_order;
 mod cancellation_turn_repair;
 #[path = "execution/given_up_claims.rs"]
 mod given_up_claims;
+#[path = "execution/checkpointed_steps.rs"]
+mod checkpointed_steps;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
 #[path = "execution/checkpoint_waits.rs"]

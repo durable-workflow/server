@@ -1,6 +1,6 @@
-//! Server #962: a run started before its worker registered binds the
-//! completing worker's update contract once, at its first accepted
-//! workflow task completion.
+//! Server #962: a run started before its worker registered takes the
+//! completing worker's update contract at its first accepted workflow task
+//! completion. Server #2301: so does every run with each later one.
 use super::*;
 
 async fn update(app: &Router, workflow: &str, name: &str, value: i64) -> (StatusCode, Value) {
@@ -13,7 +13,7 @@ fn kinds(history: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn an_early_run_binds_its_first_completing_workers_contract_once() {
+async fn an_early_run_takes_the_contract_of_the_worker_that_completes_its_task() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let started = start(&app, "early-update").await;
@@ -44,21 +44,22 @@ async fn an_early_run_binds_its_first_completing_workers_contract_once() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
     assert_eq!(invalid["reason"], "invalid_update_arguments", "{invalid}");
 
-    // The same worker re-registering another contract, then completing the
-    // run's next task, cannot widen the run's updates.
+    // The same worker registers another contract. It counts once the worker has
+    // completed the run's next task.
     let (status, body) = request(&app, "POST", "/api/worker/register", json!({
         "worker_id":"update-a","task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
         "supported_activity_types":[],"capabilities":["workflow_updates"],
-        "workflow_command_contracts":{"echo":{"signals":["finish"],"updates":["set","other"],
+        "workflow_command_contracts":{"echo":{"signals":["finish"],"updates":["set","other"],"update_validators":[],
             "update_contracts":[{"name":"set","parameters":[]},{"name":"other","parameters":[]}]}}})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let task = poll(&app, "update-a", "workflow").await;
     assert!(task["task_id"].is_string(), "{task}");
+    let (status, unknown) = update(&app, "early-update", "other", 1).await;
+    assert_eq!((status, &unknown["outcome"]), (StatusCode::NOT_FOUND, &json!("rejected_unknown_update")), "{unknown}");
     let (status, body) = finish_task(&app, &task, answering(&task, json!([{"type":"open_signal_wait","signal_name":"finish"}]))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, unknown) = update(&app, "early-update", "other", 1).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
-    assert_eq!(unknown["outcome"], "rejected_unknown_update", "{unknown}");
+    let (status, body) = request(&app, "POST", "/api/workflows/early-update/update/other", json!({"input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
     // History records updates only; the binding is not an event.
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
@@ -68,7 +69,7 @@ async fn an_early_run_binds_its_first_completing_workers_contract_once() {
 }
 
 #[tokio::test]
-async fn a_start_captured_contract_is_never_rebound() {
+async fn a_run_keeps_the_contract_of_the_worker_that_was_there_before() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     update_worker(&app, "update-a").await;

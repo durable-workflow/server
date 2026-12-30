@@ -236,6 +236,25 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             walks: (3, 200),
         },
         Scenario {
+            name: "cancel-named-scope",
+            summary: "the Server gives a scope the run's cancellation where the worker said that it waits, and the worker delivers the run's own",
+            workflow_type: "explore.named-scope",
+            activity_types: &["long", "cleanup"],
+            declarations: vec![("none".into(), json!({}))],
+            events: vec![Event::Start, Event::Cancel],
+            script: named_in_scope,
+            activity: |kind| match kind {
+                "long" => ActivityRules { failures: 0, timeout: false, restart: false, cancellable: true, silent: false, unconfirmed: 0 },
+                _ => ActivityRules::default(),
+            },
+            admits: false,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (100, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
             name: "cancel-at-the-end",
             summary: "a run is cancelled at every moment of its last turn, which completes it without another step",
             workflow_type: "explore.end",
@@ -310,6 +329,25 @@ pub(crate) static SCENARIOS: LazyLock<Vec<Scenario>> = LazyLock::new(|| {
             script: held_steps,
             activity: |_| ActivityRules::default(),
             admits: true,
+            lease_expiry: true,
+            replay_blocks: 0,
+            opening: "",
+            states: (120, 1500),
+            walks: (3, 200),
+        },
+        Scenario {
+            name: "cancel-named",
+            summary: "a worker says where its workflow waits, in a shield it doesn't, and a cancellation, a signal and the end of a step meet there",
+            workflow_type: "explore.named",
+            activity_types: &["kept", "plain", "cleanup"],
+            declarations: vec![("s".into(), json!({"signals": ["stop"]}))],
+            events: vec![Event::Start, Event::Signal { name: "stop", value: "now" }, Event::Cancel],
+            script: named_waits,
+            activity: |kind| match kind {
+                "plain" => ActivityRules { failures: 0, timeout: true, restart: false, cancellable: true, silent: false, unconfirmed: 0 },
+                _ => ActivityRules::default(),
+            },
+            admits: false,
             lease_expiry: true,
             replay_blocks: 0,
             opening: "",
@@ -904,6 +942,17 @@ fn cancelled_in_scope(turn: &Turn) -> Step {
     })
 }
 
+/// The same, and the worker says that the workflow waits for the activity.
+fn named_in_scope(turn: &Turn) -> Step {
+    let scope = turn.of("CancellationScopeOpened").next().map(|event| event["payload"]["scope_id"].clone())
+        .or_else(|| turn.calls.iter().find(|call| call["opened"] == true).map(|call| call["scope_id"].clone()));
+    match (cancelled_in_scope(turn), scope) {
+        (Step::Complete(commands), Some(scope)) if !turn.has("CancellationScopeRequested") && !commands.iter().any(|command| command["type"] == "complete_workflow") =>
+            Step::CompleteAt(commands, json!({"scope_id": scope, "sequence": 2, "call_kind": "activity"})),
+        (step, _) => step,
+    }
+}
+
 /// A `settle` group of an activity and a condition that never comes true. The
 /// workflow waits for both, whatever becomes of the activity, so a cancellation
 /// always reaches it there (Server #2252). One cleanup activity follows it.
@@ -1128,6 +1177,37 @@ fn held_steps(turn: &Turn) -> Step {
         return Step::Call("deliver-cancellation", json!({"request_id": request_id, "sequence": 2, "call_kind": "activity"}));
     }
     Step::Complete(if scheduled("plain") { vec![] } else { vec![schedule("plain", json!({}))] })
+}
+
+/// An activity in a shield, one outside that has to stop first, and a signal
+/// wait. The worker names the last two as the places where it waits, so a
+/// cancellation is there before its next task, if nothing else has come.
+fn named_waits(turn: &Turn) -> Step {
+    if turn.has("CooperativeCancellationDelivered") || turn.calls.iter().any(|call| call["delivered"] == true) {
+        return cleanup_then_complete(turn);
+    }
+    let scheduled = |name: &str| turn.of("ActivityScheduled").any(|event| event["payload"]["activity_type"] == name);
+    if outcome(turn, "kept").is_none() {
+        return Step::Complete(if scheduled("kept") { vec![] } else { vec![schedule("kept", json!({}))] });
+    }
+    let running = outcome(turn, "plain").is_none_or(|event| event["event_type"] == "ActivityCancelled");
+    if !running && !turn.delivered("stop").is_empty() {
+        return Step::Complete(vec![complete_workflow("all")]);
+    }
+    let point = if running { json!({"sequence": 2, "call_kind": "activity"}) } else { json!({"sequence": 3, "call_kind": "signal"}) };
+    if let Some(request_id) = turn.task["cancellation_request"]["request_id"].as_str().filter(|_| turn.calls.is_empty()) {
+        let mut body = point;
+        body["request_id"] = json!(request_id);
+        return Step::Call("deliver-cancellation", body);
+    }
+    let commands = if running && !scheduled("plain") {
+        vec![schedule("plain", json!({"cancellation_policy": "wait_cancellation_completed", "start_to_close_timeout": 300, "retry_policy": {"max_attempts": 1}}))]
+    } else if !running && !turn.has("SignalWaitOpened") {
+        vec![json!({"type": "open_signal_wait", "signal_name": "stop"})]
+    } else {
+        vec![]
+    };
+    Step::CompleteAt(commands, point)
 }
 
 fn limit_declaration() -> Vec<(String, Value)> {

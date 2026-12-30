@@ -300,9 +300,9 @@ const SCOPE_PAGE: i64 = 2000;
 pub(super) const TASK_RUN: &str = "SELECT workflow_run_id AS id FROM workflow_tasks WHERE id=$1";
 /// The run of a task, if it's cancelled. No other end needs the history.
 pub(super) const CANCELLED_TASK_RUN: &str = "SELECT r.id FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND r.cancellation_request_command_id IS NOT NULL";
-/// The current run of a workflow, if it has a scope. No other cancellation needs
-/// the history.
-pub(super) const SCOPED_RUN: &str = "SELECT i.current_run_id AS id FROM workflow_instances i WHERE i.id=$1 AND EXISTS (SELECT 1 FROM workflow_history_events e WHERE e.workflow_run_id=i.current_run_id AND e.event_type='CancellationScopeOpened')";
+/// The current run of a workflow, if it's open: the Server can deliver a
+/// cancellation with the request.
+pub(super) const OPEN_RUN: &str = "SELECT r.id FROM workflow_instances i JOIN workflow_runs r ON r.id=i.current_run_id WHERE i.id=$1 AND r.status IN ('pending','running','waiting')";
 
 /// What a workflow or an activity passed on. No check reads it, and it can be
 /// large, so a history in memory goes without.
@@ -2260,7 +2260,7 @@ store_methods! {
             Err((status, reason)) => return refused(status, reason),
         };
         let run_id = DB::string(&run, "id")?;
-        let mut response = match self.scope_delivery_engine(&mut tx, task_id, &run_id, &owner, attempt, &scope_id, &request_id, &boundary, preparing).await {
+        let mut response = match Self::scope_delivery_engine(&mut tx, task_id, &run_id, &owner, attempt, &scope_id, &request_id, &boundary, preparing).await {
             Ok(response) => {
                 tx.commit().await?;
                 response
@@ -2295,7 +2295,7 @@ store_methods! {
     /// actor effects stay and a later refusal is answered with the receipts
     /// so far.
     #[allow(clippy::too_many_arguments)]
-    async fn scope_delivery_engine(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
+    async fn scope_delivery_engine(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
         scope_id: &str, request_id: &str, boundary: &Boundary, preparing: bool) -> Result<Value>
     {
         let mut response = json!({"prepared": false, "delivered": false, "claim_released": false, "task_id": task_id,
@@ -2308,7 +2308,7 @@ store_methods! {
                 return Err(no("cancellation_scope_delivery_not_prepared"));
             }
         }
-        let preparation = self.write_boundary(tx, task_id, run_id, owner, attempt, scope_id, request_id, boundary, true).await?;
+        let preparation = Self::write_boundary(tx, task_id, run_id, owner, attempt, scope_id, request_id, boundary, true).await?;
         frame(&mut response, run_id, &preparation.payload, &preparation.id);
         if preparing {
             response["delivered"] = json!(false);
@@ -2380,7 +2380,7 @@ store_methods! {
             // and its timeout's fence commit together (Server #1808).
             for member in &reference.wait_members {
                 let wait_id = member["wait_id"].as_str().unwrap_or_default();
-                match self.scoped_wait_fence(tx, task_id, run_id, owner, attempt, wait_id, reference).await {
+                match Self::scoped_wait_fence(tx, task_id, run_id, owner, attempt, wait_id, reference).await {
                     Ok(mut receipt) => {
                         if let Some(fields) = receipt.as_object_mut() {
                             fields.remove("timer_cancellation");
@@ -2392,14 +2392,14 @@ store_methods! {
             }
             for member in &reference.timer_members {
                 let timer_id = member["timer_id"].as_str().unwrap_or_default();
-                match self.scoped_timer_fence(tx, task_id, run_id, owner, attempt, timer_id, reference).await {
+                match Self::scoped_timer_fence(tx, task_id, run_id, owner, attempt, timer_id, reference).await {
                     Ok(receipt) => Self::scope_extend(&mut response, "timer_cancellations", vec![receipt]),
                     Err(error) => return Self::scope_partial(response, error),
                 }
             }
             for member in &reference.activity_members {
                 let execution = member["activity_execution_id"].as_str().unwrap_or_default();
-                match self.scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution, reference).await {
+                match Self::scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution, reference).await {
                     Ok(mut receipt) => {
                         receipt["sequence"] = member["sequence"].clone();
                         receipt["activity_execution_id"] = member["activity_execution_id"].clone();
@@ -2409,14 +2409,14 @@ store_methods! {
                 }
             }
             for member in &reference.child_members {
-                match Box::pin(self.scoped_child_delivery(tx, task_id, run_id, owner, attempt, reference, member)).await {
+                match Box::pin(Self::scoped_child_delivery(tx, task_id, run_id, owner, attempt, reference, member)).await {
                     Ok(receipt) => Self::scope_extend(&mut response, "child_cancellations", vec![receipt]),
                     Err(error) => return Self::scope_partial(response, error),
                 }
             }
         }
         Self::end_stop_waits(tx, run_id).await?;
-        match self.write_boundary(tx, task_id, run_id, owner, attempt, scope_id, request_id, boundary, false).await {
+        match Self::write_boundary(tx, task_id, run_id, owner, attempt, scope_id, request_id, boundary, false).await {
             Ok(delivery) => {
                 frame(&mut response, run_id, &delivery.payload, &preparation.id);
                 // The recorded event decides, also for a repeated request.
@@ -2429,6 +2429,39 @@ store_methods! {
             }
             Err(error) => Self::scope_partial(response, error),
         }
+    }
+
+    /// Gives a scope the run's cancellation where the workflow said that it
+    /// waits, without a worker (Server #2300). `claim` is the one of the
+    /// workflow's last task, and `task` the ready one that takes the delivery
+    /// from history. It's leased to itself meanwhile, like a timer's task.
+    pub(super) async fn deliver_to_waiting_scope(tx: &mut Transaction<'_, DB>, run_id: &str, task: &DB::Row, claim: &Value,
+        scope_id: &str, boundary: Boundary) -> Result<()>
+    {
+        let boundary = &Boundary { cleanup_ends: true, ..boundary };
+        let request = {
+            let events = Self::scope_events(tx, run_id).await?;
+            let scopes = scopes(&events, run_id)?;
+            context(&events, &scopes, run_id, scope_id)?.as_ref().and_then(context_request).map(str::to_owned)
+        };
+        let Some(request) = request else { return Ok(()) };
+        let task_id = &DB::string(task, "id")?;
+        let payload = DB::optional_document_row(task, "payload")?.unwrap_or_else(|| json!({}));
+        let mut leased = payload.clone();
+        leased[super::claims::CLAIM_KEY] = claim.clone();
+        let (attempt, at) = (DB::number(task, "attempt_count")? + 1, now());
+        Self::query("UPDATE workflow_tasks SET status='leased',leased_at=$1,lease_owner=$2,lease_expires_at=$3,attempt_count=$4,payload=$5 WHERE id=$6")
+            .bind(DB::bind_time(at)).bind(task_id).bind(DB::bind_time(at + chrono::Duration::seconds(tx.workflow_task_lease_seconds)))
+            .bind(attempt).bind(DB::document(&leased)).bind(task_id).execute(&mut **tx).await?;
+        let mut answer = Ok(Value::Null);
+        for preparing in [true, false] {
+            if answer.is_ok() {
+                answer = Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, task_id, attempt, scope_id, &request, boundary, preparing)).await;
+            }
+        }
+        Self::query("UPDATE workflow_tasks SET status='ready',leased_at=NULL,lease_owner=NULL,lease_expires_at=NULL,attempt_count=$1,payload=$2 WHERE id=$3")
+            .bind(attempt - 1).bind(DB::document(&payload)).bind(task_id).execute(&mut **tx).await?;
+        answer.map(|_| ())
     }
 
     /// A run waits for a cancelled scope only until its cancellation has been
@@ -2461,7 +2494,7 @@ store_methods! {
     /// `CancellationScopeDelivery::writeBoundary`: records a preparation or
     /// a delivery marker, or returns the recorded one for the same boundary.
     #[allow(clippy::too_many_arguments)]
-    async fn write_boundary(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, scope_id: &str,
+    async fn write_boundary(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, scope_id: &str,
         request_id: &str, boundary: &Boundary, preparing: bool) -> Result<Event>
     {
         if let Some(invalid) = boundary_syntax(boundary) {
@@ -2489,7 +2522,7 @@ store_methods! {
             }
             if boundary.renew_hosting {
                 let until = cleanup_end_of(&events, &facts, existing.payload["preparation_history_event_id"].as_str().unwrap_or(&existing.id));
-                self.renew_hosting(tx, run_id, task_id, until).await?;
+                Self::renew_hosting(tx, run_id, task_id, until).await?;
             }
             return Ok(existing);
         }
@@ -2524,7 +2557,8 @@ store_methods! {
         };
         if preparing {
             // Requests and preparation commit together.
-            Self::request_scope_descendants(tx, run_id, scope_id, self.workflow_task_lease_seconds).await?;
+            let lease = tx.workflow_task_lease_seconds;
+            Self::request_scope_descendants(tx, run_id, scope_id, lease).await?;
             Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
             events = Self::scope_events(tx, run_id).await?;
             scopes = self::scopes(&events, run_id)?;
@@ -2566,7 +2600,7 @@ store_methods! {
         let event_id = Self::append_returning(tx, run_id, kind, payload.clone(), Some(task_id), None).await?;
         Self::scope_progress(tx, run_id).await?;
         if boundary.renew_hosting {
-            self.renew_hosting(tx, run_id, task_id, Some(until)).await?;
+            Self::renew_hosting(tx, run_id, task_id, Some(until)).await?;
         }
         if !preparing {
             let (run, _) = Self::scope_run(tx, run_id).await?;
@@ -2578,12 +2612,13 @@ store_methods! {
 
     /// `renewHosting`: looks at the run again when the scope's cleanup time
     /// ends, and renews the claim's cleanup lease.
-    async fn renew_hosting(&self, tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, until: Option<DateTime<Utc>>) -> Result<()> {
+    async fn renew_hosting(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, until: Option<DateTime<Utc>>) -> Result<()> {
         let (run, _) = Self::scope_run(tx, run_id).await?;
         if let Some(until) = until {
             Self::look_again(tx, run_id, until).await?;
         }
-        let expires = self.renewed_workflow_lease(&run, &self.task_row(tx, task_id).await?)?;
+        let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_one(&mut **tx).await?;
+        let expires = Self::renewed_lease(&run, &task, tx.workflow_task_lease_seconds)?;
         Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2").bind(DB::bind_time(expires)).bind(task_id).execute(&mut **tx).await?;
         tx.summary_changed(run_id);
         Ok(())
@@ -2639,7 +2674,7 @@ store_methods! {
     /// an open child to cancel unless its policy abandons it, records the
     /// parent's receipt once, and its resolution once the child has closed.
     #[allow(clippy::too_many_arguments)]
-    async fn scoped_child_delivery(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
+    async fn scoped_child_delivery(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
         reference: &Reference, member: &Value) -> Result<Value>
     {
         let claim = Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
@@ -2833,13 +2868,13 @@ store_methods! {
 
     /// `ScopedTimerCancellation::fence`.
     #[allow(clippy::too_many_arguments)]
-    async fn scoped_timer_fence(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, timer_id: &str,
+    async fn scoped_timer_fence(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, timer_id: &str,
         reference: &Reference) -> Result<Value>
     {
         // Every entry point keeps a wait and its timeout's fence together.
         if let Some(wait) = reference.wait_members.iter().find(|member| member["timer_id"] == timer_id) {
             let wait_id = wait["wait_id"].as_str().unwrap_or_default();
-            let receipt = self.scoped_wait_fence(tx, task_id, run_id, owner, attempt, wait_id, reference).await?;
+            let receipt = Self::scoped_wait_fence(tx, task_id, run_id, owner, attempt, wait_id, reference).await?;
             return Ok(receipt["timer_cancellation"].clone());
         }
         let tasks = Self::timer_tasks(tx, run_id, timer_id).await?;
@@ -2906,7 +2941,7 @@ store_methods! {
     /// the same transaction. A wait that already has an outcome keeps it.
     /// The receipt carries the timeout's receipt as `timer_cancellation`.
     #[allow(clippy::too_many_arguments)]
-    async fn scoped_wait_fence(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, wait_id: &str,
+    async fn scoped_wait_fence(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64, wait_id: &str,
         reference: &Reference) -> Result<Value>
     {
         let claim = Self::scope_claim(tx, task_id, run_id, owner, attempt).await?;
@@ -3031,7 +3066,7 @@ store_methods! {
 
     /// `ScopedActivityCancellation::fence`.
     #[allow(clippy::too_many_arguments)]
-    async fn scoped_activity_fence(&self, tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
+    async fn scoped_activity_fence(tx: &mut Transaction<'_, DB>, task_id: &str, run_id: &str, owner: &str, attempt: i64,
         execution_id: &str, reference: &Reference) -> Result<Value>
     {
         let execution = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(execution_id).fetch_optional(&mut **tx).await?
@@ -3113,7 +3148,7 @@ store_methods! {
                 existing
             }
             None if matches!(status.as_str(), "pending" | "running") => {
-                self.record_scoped_activity_cancellation(tx, run_id, &execution, attempt_row.as_ref(), &reference.request_id, metadata, task_id).await?
+                Self::record_scoped_activity_cancellation(tx, run_id, &execution, attempt_row.as_ref(), &reference.request_id, metadata, task_id).await?
             }
             None => return Err(no("cancellation_scope_activity_terminal_history_not_recorded")),
         };
@@ -3130,7 +3165,7 @@ store_methods! {
     /// its live attempt and that attempt's task are cancelled, recorded on
     /// the activity task under the scope's request.
     #[allow(clippy::too_many_arguments)]
-    async fn record_scoped_activity_cancellation(&self, tx: &mut Transaction<'_, DB>, run_id: &str, execution: &DB::Row,
+    async fn record_scoped_activity_cancellation(tx: &mut Transaction<'_, DB>, run_id: &str, execution: &DB::Row,
         attempt: Option<&DB::Row>, request_id: &str, metadata: Value, claim: &str) -> Result<Event>
     {
         let (payload, activity_task) = Self::cancel_activity_execution(
@@ -3625,7 +3660,7 @@ store_methods! {
             delivery = (address.clone(), ancestor_request.to_owned());
         }
         let boundary = Boundary { sequence, kind: "local_activity".to_owned(), span: 1, operation_sequence: None, operation_span: 1, renew_hosting: false, cleanup_ends: false };
-        let preparation = match Box::pin(self.scope_delivery_engine(tx, task_id, run_id, owner, attempt, &delivery.0, &delivery.1, &boundary, true)).await {
+        let preparation = match Box::pin(Self::scope_delivery_engine(tx, task_id, run_id, owner, attempt, &delivery.0, &delivery.1, &boundary, true)).await {
             Ok(response) if response["prepared"] == true => response["preparation_history_event_id"].as_str().map(str::to_owned)
                 .or_else(|| response["history_event_id"].as_str().map(str::to_owned)),
             Ok(_) => None,
@@ -3641,7 +3676,7 @@ store_methods! {
         let Some(reference) = reference(&events, &tree, &facts, scope_id, Some(&preparation))? else {
             return Ok(Some(Err("cancellation_scope_delivery_not_prepared")));
         };
-        match self.scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution_id, &reference).await {
+        match Self::scoped_activity_fence(tx, task_id, run_id, owner, attempt, execution_id, &reference).await {
             Ok(_) => Ok(Some(Ok(()))),
             Err(RuntimeError::Refused { reason, .. }) => Ok(Some(Err(reason))),
             Err(error) => Err(error),
@@ -4002,10 +4037,31 @@ mod history_cache {
         tx.rollback().await.unwrap();
     }
 
+    // A request can deliver the run's cancellation itself, with or without a
+    // scope (Server #2300). A closed run gets none.
+    #[tokio::test]
+    async fn a_cancellation_reads_an_open_run_before_the_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("open-run.sqlite");
+        let runtime = super::super::Runtime::open(path.to_str().unwrap(), "test-token".into()).await.unwrap();
+        runtime.start(serde_json::json!({"workflow_id": "long", "workflow_type": "any", "task_queue": "test"}), None).await.unwrap();
+        let store = runtime.sqlite_store();
+        let start = read();
+        let mut tx = store.begin_with_history(super::OPEN_RUN, "long").await.unwrap();
+        let (before, run_id) = (read() - start, tx.scope_history.as_ref().unwrap().run_id.clone());
+        assert_eq!((Store::scope_events(&mut tx, &run_id).await.unwrap().len(), read() - start), (before, before));
+        assert!(before > 0);
+        Store::query("UPDATE workflow_runs SET status='completed'").execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let tx = store.begin_with_history(super::OPEN_RUN, "long").await.unwrap();
+        assert!(tx.scope_history.is_none());
+        tx.rollback().await.unwrap();
+    }
+
     #[test]
     fn mysql_converts_the_scope_statements() {
         use super::super::backend::Backend;
-        for sql in [super::TASK_RUN, super::CANCELLED_TASK_RUN, super::SCOPED_RUN] {
+        for sql in [super::TASK_RUN, super::CANCELLED_TASK_RUN, super::OPEN_RUN] {
             assert_eq!(sqlx::MySql::statement(sql).matches('?').count(), 1);
         }
         assert_eq!(sqlx::MySql::statement(super::SCOPE_EVENTS_SQL).matches('?').count(), 3);

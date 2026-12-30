@@ -53,6 +53,8 @@ const COOPERATIVE_CAPABILITY: &str = "cooperative_cancellation";
 const MINIMUM_PROTOCOL_VERSION: &str = "1.20";
 /// The task payload key that holds a delivery waiting on a call.
 pub(crate) const SERVICE_WAIT: &str = "cancellation_service_wait";
+/// In [`SERVICE_WAIT`]: when the wait ends, whatever the call does.
+pub(crate) const WAIT_ENDS: &str = "wait_ends_at";
 pub(crate) const NOT_SUPPORTED: &str = "nexus_cooperative_cancellation_not_supported";
 const OWNER_UNAVAILABLE: &str = "nexus_cancellation_owner_unavailable";
 
@@ -502,10 +504,30 @@ store_methods! {
             "available_workers": matching.iter().map(|worker| worker.view.clone()).collect::<Vec<_>>()})))
     }
 
+    /// The calls that hold the delivery of this request.
+    async fn held_service_waits(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str) -> Result<Vec<Value>> {
+        let mut waits = Vec::new();
+        for row in Self::query(HELD_TASKS_SQL).bind(run_id).fetch_all(&mut **tx).await? {
+            let mut payload = DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null);
+            if payload[SERVICE_WAIT]["request_id"] == request_id {
+                waits.push(payload[SERVICE_WAIT].take());
+            }
+        }
+        Ok(waits)
+    }
+
+    /// Until when the delivery of this request waits for a call at the latest.
+    /// A delivery that comes again before that doesn't start the time anew.
+    pub(crate) async fn service_wait_end(tx: &mut Transaction<'_, DB>, run_id: &str, request_id: &str) -> Result<Option<DateTime<Utc>>> {
+        Ok(Self::held_service_waits(tx, run_id, request_id).await?.iter()
+            .filter_map(|wait| DateTime::parse_from_rfc3339(wait[WAIT_ENDS].as_str()?).ok())
+            .map(|ends| ends.with_timezone(&Utc)).min())
+    }
+
     /// `ServiceOperationCancellation::validateBoundary`: a delivery held
     /// for a call resumes only at that call, or at the selection handle that
-    /// held it (`held_member`), under the same request, and while the call
-    /// still links the same target.
+    /// held it (`held_member`), and under the same request. The target can
+    /// have continued as a new run meanwhile, which takes the request along.
     pub(crate) async fn service_wait_boundary(
         tx: &mut Transaction<'_, DB>,
         run: &DB::Row,
@@ -516,13 +538,7 @@ store_methods! {
         operation_span: i64,
     ) -> Result<Option<&'static str>> {
         let run_id = DB::string(run, "id")?;
-        let mut waits = Vec::new();
-        for row in Self::query(HELD_TASKS_SQL).bind(&run_id).fetch_all(&mut **tx).await? {
-            let payload = DB::optional_document_row(&row, "payload")?.unwrap_or(Value::Null);
-            if payload[SERVICE_WAIT]["request_id"] == request_id {
-                waits.push(payload[SERVICE_WAIT].clone());
-            }
-        }
+        let waits = Self::held_service_waits(tx, &run_id, request_id).await?;
         if waits.is_empty() {
             return Ok(None);
         }
@@ -542,8 +558,7 @@ store_methods! {
                 None => None,
             };
             if !call.is_some_and(|call| wait["service_call_id"] == call.id.as_str()
-                && wait["target_workflow_instance_id"].as_str() == call.linked_instance.as_deref()
-                && wait["target_workflow_run_id"].as_str() == call.linked_run.as_deref())
+                && wait["target_workflow_instance_id"].as_str() == call.linked_instance.as_deref())
             {
                 return Ok(Some("cancellation_wait_target_mismatch"));
             }
@@ -618,7 +633,7 @@ store_methods! {
         }
         Ok(Ok(Some(json!({"request_id": request_id, "root_request_id": caller_context["root_request_id"],
             "cleanup_deadline_at": caller_context["cleanup_deadline_at"], "sequence": sequence, "service_call_id": call.id,
-            "target_workflow_instance_id": target_ids.1, "target_workflow_run_id": target_ids.2}))))
+            "target_workflow_instance_id": target_ids.1}))))
     }
 
     /// `LinkedServiceCallCloser::advanceForContinuation`, in the
