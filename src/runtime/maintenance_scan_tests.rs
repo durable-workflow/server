@@ -35,7 +35,7 @@ fn mysql_full_scan(plan: &serde_json::Value) -> bool {
 }
 
 store_methods! {
-    /// Closed runs, each with a summary and a completed activity, plus two
+    /// Closed runs, each with a start, a summary and a completed activity, plus two
     /// open runs and two open activities. One run in ten, including the first
     /// open one, has a cooperative cancellation request. One closed run in
     /// seven is cancelled, since the activity deadline scan also visits
@@ -54,6 +54,9 @@ store_methods! {
                 .bind(cancellation.as_deref())
                 .bind(DB::optional_time(open.then(|| now() + Duration::hours(1))))
                 .execute(&mut *tx).await.unwrap();
+            let empty = serde_json::json!({});
+            Self::query("INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload) VALUES ($1,$2,1,'StartAccepted',$3),($4,$5,2,'WorkflowStarted',$6)")
+                .bind(id()).bind(&run).bind(DB::document(&empty)).bind(id()).bind(&run).bind(DB::document(&empty)).execute(&mut *tx).await.unwrap();
             Self::query("INSERT INTO workflow_run_summaries(id,workflow_instance_id,run_number,class,workflow_type,namespace,status,status_bucket,closed_at) VALUES ($1,$2,1,'scan','scan',$3,$4,$5,$6)")
                 .bind(&run).bind(format!("scan-{index}")).bind(self.namespace.as_ref()).bind(status)
                 .bind(match status { "waiting" => "running", "cancelled" => "failed", _ => "completed" }).bind(DB::optional_time((!open).then_some(closed_at)))
@@ -64,7 +67,7 @@ store_methods! {
                 .execute(&mut *tx).await.unwrap();
         }
         tx.commit().await.unwrap();
-        for table in ["workflow_runs", "workflow_run_summaries", "activity_executions"] {
+        for table in ["workflow_runs", "workflow_run_summaries", "activity_executions", "workflow_history_events"] {
             let refresh = match DB::NAME { "MySQL" => format!("ANALYZE TABLE {table}"), _ => format!("ANALYZE {table}") };
             sqlx::query::<DB>(AssertSqlSafe(refresh)).fetch_all(&self.pool).await.unwrap();
         }
@@ -178,7 +181,7 @@ store_methods! {
         let plans = Self::plan_lines(sqlx::query::<DB>(explained)
             .bind(stamp.as_str()).bind(stamp.as_str()).bind(50_i64).fetch_all(&self.pool).await.unwrap());
         assert!(plans.iter().all(|line| !mysql_full_scan(&serde_json::from_str(line).unwrap())), "{plans:?}");
-        assert!(plans.iter().any(|line| line.contains("workflow_history_events_workflow_run_id_sequence_unique")), "{plans:?}");
+        assert!(plans.iter().any(|line| line.contains("workflow_history_events_run_id_event_type_sequence_index")), "{plans:?}");
         let selected = Self::query(DB::TIMEOUT_CLEANUP_DUE).bind(stamp.as_str()).bind(stamp.as_str()).bind(50_i64)
             .fetch_all(&self.pool).await.unwrap();
         let ids: Vec<_> = selected.iter().map(|row| DB::string(row, "id").unwrap()).collect();

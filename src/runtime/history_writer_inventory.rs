@@ -110,6 +110,13 @@ const NAMES: &[Name] = &[
             (Server #2210).",
     },
     Name {
+        file: "runtime/mysql.rs",
+        literal: "ALTER TABLE workflow_history_events ADD INDEX workflow_history_events_run_id_event_type_sequence_index (workflow_run_id,event_type,sequence),\
+            DROP INDEX workflow_history_events_workflow_command_id_index",
+        count: 1,
+        use_: "The upgrade to schema 36 changes the table's indexes, not its rows.",
+    },
+    Name {
         file: "runtime/namespace_cleanup.rs",
         literal: "workflow_history_events",
         count: 1,

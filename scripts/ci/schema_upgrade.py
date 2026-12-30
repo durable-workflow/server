@@ -9,8 +9,8 @@ The previous release starts on an empty database and starts six runs. One
 completes, the others stay open: before their first task, on an activity, on a
 timer, on a signal, and blocked because the worker couldn't replay it. Then
 
-- on MySQL and MariaDB, which keep each change of a table, the start of this
-  build is killed (SIGKILL) among the statements of the upgrade;
+- on MySQL and MariaDB, which upgrade in several transactions, the start of this
+  build is killed (SIGKILL) while it changes the table;
 - this build starts and upgrades the database. With a database server, the
   previous release still runs then, as in a rolling update;
 - the previous release refuses the upgraded database without changing it;
@@ -40,8 +40,8 @@ import urllib.error
 import urllib.request
 
 REGISTRY = "ghcr.io/durable-workflow/server"
-PREVIOUS = "3.76.0"
-PREVIOUS_IMAGE = f"{REGISTRY}@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3"
+PREVIOUS = "3.80.0"
+PREVIOUS_IMAGE = f"{REGISTRY}@sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37"
 DATABASES = {
     "mysql": "mirror.gcr.io/library/mysql:8.0",
     "mariadb": "mirror.gcr.io/library/mariadb:10.11",
@@ -56,7 +56,6 @@ KEY = "base64:" + base64.b64encode(secrets.token_bytes(32)).decode()
 EMPTY = {"codec": "avro", "blob": "wwHioz3/VYAiNwwA"}
 NULL = {"codec": "avro", "blob": "wwHioz3/VYAiNwA="}
 FILE = "/app/database/database.sqlite"
-INDEXES = "SELECT COUNT(DISTINCT TABLE_NAME,INDEX_NAME) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE()"
 
 
 def run(*command, check=True, **options):
@@ -301,8 +300,8 @@ def seed(api):
         else:
             api.block(task)
     api.ok("POST", "/api/workflows", {"workflow_id": "untouched", "workflow_type": "sample", "task_queue": "upgrade", "input": EMPTY})
-    # A worker that stops closes its session, and 3.76.0 never gave it to another
-    # one. The activity that waits for it has to run after the upgrade (#2196).
+    # A worker that stops leaves its session. The activity that waits for it has to
+    # run after the upgrade (#2196).
     session = {"worker_id": "worker", "session_id": "held", "registration_token": api.lease["registration_token"]}
     api.ok("POST", "/api/worker/sessions", session)
     api.ok("DELETE", "/api/worker/sessions/held", {**session, "reason": "worker_shutdown"})
@@ -337,23 +336,20 @@ def finish(api):
 
 def kill_upgrade(database, build):
     """Kills a start while its upgrade waits for a table that somebody reads."""
-    before = int(database.rows(INDEXES)[0][0])
     reader = subprocess.Popen(["docker", "exec", "-e", f"MYSQL_PWD={PASSWORD}", database.container, *database.client(database.name),
-                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_runs; DO SLEEP(4)"], stdout=subprocess.DEVNULL)
+                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_history_events; DO SLEEP(4)"], stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     name = f"{SCOPE}-killed"
     docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(), *build.flags, build.image)
-    waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE workflow_runs %'"
-    until("the upgrade waits among its statements", lambda: database.rows(waiting) == [["1"]], 4)
+    waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE workflow_history_events %'"
+    until("the upgrade waits for the table", lambda: database.rows(waiting) == [["1"]], 4)
     docker("kill", "--signal=KILL", name)
     code = docker("inspect", "--format={{.State.ExitCode}}", name).stdout.strip()
     docker("rm", "-f", name)
     reader.wait()
     marker = database.rows("SELECT engine FROM dw_server_schema")
-    left = int(database.rows(INDEXES)[0][0])
-    if code != b"137" or marker != [["rust-upgrading"]] or not 0 < before - left < 43:
-        sys.exit(f"the kill didn't interrupt the upgrade: exit {code}, marker {marker}, {before} indexes before, {left} left")
-    return left
+    if code != b"137" or marker != [["rust-upgrading"]]:
+        sys.exit(f"the kill didn't interrupt the upgrade: exit {code}, marker {marker}")
 
 
 def upgrade(database):
@@ -365,7 +361,7 @@ def upgrade(database):
     if database.kind == "sqlite":
         previous.stop()
     if database.kind in ("mysql", "mariadb"):
-        report["indexes_left_at_the_kill"] = kill_upgrade(database, build)
+        kill_upgrade(database, build)
     started = time.monotonic()
     api = build.start(database)
     report["ready_after_seconds"] = round(time.monotonic() - started, 1)
