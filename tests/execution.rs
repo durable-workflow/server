@@ -224,6 +224,8 @@ mod scope_checkpoints;
 mod checkpoint_waits;
 #[path = "execution/prepared_local_activities.rs"]
 mod prepared_local_activities;
+#[path = "execution/pauses.rs"]
+mod pauses;
 #[path = "execution/prepared_local_groups.rs"]
 mod prepared_local_groups;
 #[path = "execution/late_scope_deliveries.rs"]

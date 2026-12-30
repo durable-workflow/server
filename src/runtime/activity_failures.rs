@@ -439,7 +439,7 @@ where
         {
             return Err(refuse(StatusCode::CONFLICT, "stale_attempt"));
         }
-        super::activity_deadlines::fence::<DB>(&activity)?;
+        self.fence_deadlines(&activity)?;
         if causes.is_some() {
             self.admit_cause_readers(&mut tx, &run, task_id, attempt_id).await?;
         }

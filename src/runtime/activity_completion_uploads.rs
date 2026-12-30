@@ -209,7 +209,7 @@ where
         {
             return Err(rejected());
         }
-        super::activity_deadlines::fence::<DB>(&activity).map_err(lease_error)?;
+        self.fence_deadlines(&activity).map_err(lease_error)?;
         DB::optional_instant(&task, "lease_expires_at")?.ok_or_else(rejected)
     }
 

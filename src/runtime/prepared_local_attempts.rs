@@ -2013,6 +2013,7 @@ store_methods! {
             return Ok(reply("stale_activity_attempt", &rows));
         }
         let at = now();
+        let arrived = super::worker_silence::arrived();
         // An accepted scope fence stands, whatever request or claim came
         // later. Reading it renews nothing.
         if rows.execution["status"] == "cancelled" && rows.attempt["status"] == "cancelled" {
@@ -2024,7 +2025,7 @@ store_methods! {
             if let Some((event_id, payload)) = fence.filter(|(_, payload)| payload.get("cancellation_scope").is_some()) {
                 let metadata = payload["cancellation_scope"].clone();
                 let expired = metadata["authority_deadline_at"].as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-                    .is_none_or(|deadline| at >= deadline.with_timezone(&Utc));
+                    .is_none_or(|deadline| arrived >= deadline.with_timezone(&Utc));
                 let mut fenced = reply(if expired { "cancellation_scope_deadline_expired" } else { "cancellation_scope_requested" }, &rows);
                 fenced["cancellation_scope"] = metadata;
                 fenced["fenced"] = json!(true);
@@ -2047,8 +2048,8 @@ store_methods! {
             let task_id = DB::string(&task, "id")?;
             let held = DB::string(&task, "task_type")? == "workflow" && DB::string(&task, "status")? == "leased"
                 && DB::optional_string(&task, "lease_owner")?.as_deref() == Some(owner) && DB::number(&task, "attempt_count")? == task_attempt;
-            let live = DB::optional_instant(&task, "lease_expires_at")?.is_some_and(|expires| at < expires)
-                && DB::optional_instant(&attempt_row, "lease_expires_at")?.is_some_and(|expires| at < expires);
+            let live = DB::optional_instant(&task, "lease_expires_at")?.is_some_and(|expires| arrived < expires)
+                && DB::optional_instant(&attempt_row, "lease_expires_at")?.is_some_and(|expires| arrived < expires);
             let sequence = DB::number(&execution_row, "sequence")?;
             let execution_id = DB::string(&execution_row, "id")?;
             if Self::scope_recorded_before(tx, &run_id, &scope_id, sequence).await? {
@@ -2069,7 +2070,7 @@ store_methods! {
             }
         }
         if cancelling && (run_cleanup.is_none()
-            || DB::optional_instant(&run, "cancellation_deadline_at")?.is_none_or(|deadline| at >= deadline))
+            || DB::optional_instant(&run, "cancellation_deadline_at")?.is_none_or(|deadline| arrived >= deadline))
         {
             let requested = Self::query("SELECT sequence FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type='CooperativeCancellationRequested' ORDER BY sequence LIMIT 1")
                 .bind(&run_id).bind(DB::optional_string(&run, "cancellation_request_command_id")?.as_deref())
@@ -2088,7 +2089,7 @@ store_methods! {
                 return Ok(reply("cancellation_context_not_recorded", &rows));
             }
             let deadline = context["cleanup_deadline_at"].as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok());
-            let expired = deadline.is_some_and(|deadline| at >= deadline.with_timezone(&Utc));
+            let expired = deadline.is_some_and(|deadline| arrived >= deadline.with_timezone(&Utc));
             let mut fenced = reply(if expired { "cancellation_deadline_expired" } else { "cancellation_requested" }, &rows);
             fenced["cancellation_request"] = context;
             fenced["fenced"] = json!(event.is_some());
@@ -2099,7 +2100,7 @@ store_methods! {
             return Ok(reply("run_closed", &rows));
         }
         if [DB::optional_instant(&run, "execution_deadline_at")?, DB::optional_instant(&run, "run_deadline_at")?]
-            .into_iter().flatten().any(|deadline| at >= deadline)
+            .into_iter().flatten().any(|deadline| arrived >= deadline)
         {
             return Ok(reply("run_deadline_expired", &rows));
         }
@@ -2112,14 +2113,14 @@ store_methods! {
         {
             return Ok(reply("workflow_claim_mismatch", &rows));
         }
-        if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| at >= expires) {
+        if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| arrived >= expires) {
             return Ok(reply("workflow_claim_expired", &rows));
         }
-        if DB::optional_instant(&attempt_row, "lease_expires_at")?.is_none_or(|expires| at >= expires) {
+        if DB::optional_instant(&attempt_row, "lease_expires_at")?.is_none_or(|expires| arrived >= expires) {
             return Ok(reply("local_activity_lease_expired", &rows));
         }
         if [DB::optional_instant(&execution_row, "close_deadline_at")?, DB::optional_instant(&execution_row, "schedule_to_close_deadline_at")?,
-            DB::optional_instant(&execution_row, "heartbeat_deadline_at")?].into_iter().flatten().any(|deadline| at >= deadline)
+            DB::optional_instant(&execution_row, "heartbeat_deadline_at")?].into_iter().flatten().any(|deadline| arrived >= deadline)
         {
             return Ok(reply("local_activity_deadline_expired", &rows));
         }
@@ -2226,7 +2227,7 @@ store_methods! {
         if execution["current_attempt_id"] != json!(attempt_id) || execution["attempt_count"] != attempt["attempt_number"] {
             return refusal("stale_activity_attempt");
         }
-        let at = now();
+        let at = super::worker_silence::arrived();
         // The original owner may fence its own running attempt after a
         // takeover; that grants no result authority. Run cleanup reports
         // until its deadline.

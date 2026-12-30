@@ -74,6 +74,7 @@ mod child_supervision;
 mod children;
 mod claim_faults;
 mod claims;
+mod clock;
 mod cluster_info;
 mod command_context;
 mod command_intent;

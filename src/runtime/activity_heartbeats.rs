@@ -79,7 +79,7 @@ where
         // What a cancelled attempt has there is no lease (`end_stop_waits`).
         let expires = DB::optional_instant(&attempt, "lease_expires_at")?.filter(|_| attempt_status != "cancelled")
             .or(DB::optional_instant(&task, "lease_expires_at")?);
-        let activity_expiry = super::activity_deadlines::expired_kind::<DB>(&activity, now())?;
+        let activity_expiry = self.expired_deadline(&activity, super::worker_silence::arrived())?;
         // An activity abandoned at its run's cooperative close keeps working
         // after that close (Server #971).
         let abandoned = run_status == "cancelled" && Self::abandoned_activity_allowed(&mut **tx, &run, &activity).await?;
@@ -109,9 +109,9 @@ where
             (false, false, Some("stale_task"))
         } else if task_status != "leased" {
             (false, false, Some("task_not_leased"))
-        } else if expires.is_none_or(|expires| expires <= now())
+        } else if expires.is_none_or(|expires| expires <= super::worker_silence::arrived())
             || DB::optional_instant(&task, "lease_expires_at")?
-                .is_none_or(|expires| expires <= now())
+                .is_none_or(|expires| expires <= super::worker_silence::arrived())
         {
             (false, false, Some("lease_expired"))
         } else if let Some(kind) = activity_expiry {
@@ -303,7 +303,7 @@ where
         {
             return Err(refuse(StatusCode::CONFLICT, "stale_attempt"));
         }
-        super::activity_deadlines::fence::<DB>(&activity)?;
+        self.fence_deadlines(&activity)?;
         // `heartbeatForAttempt`: a session-bound attempt renews its session
         // by the command's lease first. A refused renewal records nothing.
         let mut worker_session = Value::Null;

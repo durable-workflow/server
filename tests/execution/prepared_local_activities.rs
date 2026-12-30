@@ -272,13 +272,21 @@ async fn preparation_refuses_what_it_cannot_admit() {
     assert_eq!((status, prepared["attempt_number"].clone()), (StatusCode::OK, json!(1)), "{prepared}");
 }
 
-/// Runs the timeout pass for `execution` once its one-second deadline is
-/// due. The server's own sweep may enforce it first; history tells.
-async fn expire(app: &Router, execution: &Value, step: &Value) {
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let (status, pass) = request(app, "POST", "/api/system/activity-timeouts/pass", json!({"execution_ids":[execution]})).await;
-    assert_eq!(status, StatusCode::OK, "{pass} {step}");
-    assert_eq!(pass["failed"], 0, "{pass} {step}");
+/// Runs the timeout pass for `execution` until its one-second deadline is
+/// enforced, which records a `kind`. The server's own sweep may do that first.
+async fn expire(app: &Router, run: &Value, execution: &Value, kind: &str) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let (status, pass) = request(app, "POST", "/api/system/activity-timeouts/pass", json!({"execution_ids":[execution]})).await;
+            assert_eq!(status, StatusCode::OK, "{pass}");
+            assert_eq!(pass["failed"], 0, "{pass}");
+            let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;
+            if let Some(event) = history.as_array().unwrap().iter().find(|event| event["event_type"] == kind) {
+                return event.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("no {kind}"))
 }
 
 /// The deadline sweep retries an expired prepared attempt on a workflow task
@@ -296,11 +304,9 @@ async fn an_expired_prepared_attempt_retries_and_times_out_on_workflow_tasks() {
     let (status, first) = prepare(&app, &task, 1, "first", shape.clone()).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     let execution = first["activity_execution_id"].clone();
-    expire(&app, &execution, &first).await;
+    let retry = expire(&app, &run, &execution, "ActivityRetryScheduled").await;
     let (status, late) = operate(&app, &task, &first["activity_attempt_id"], "outcome", json!({"report":{"outcome":"completed","result":envelope(Payload::Long(4))}})).await;
     assert_eq!((status, late["reason"].clone()), (StatusCode::CONFLICT, json!("stale_activity_attempt")), "{late}");
-    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let retry = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityRetryScheduled").unwrap_or_else(|| panic!("{history}"));
     assert_eq!((retry["payload"]["execution_mode"].clone(), retry["payload"]["retry_reason"].clone(), retry["payload"]["timeout_kind"].clone()),
         (json!("local"), json!("timeout"), json!("start_to_close")), "{retry}");
 
@@ -313,9 +319,7 @@ async fn an_expired_prepared_attempt_retries_and_times_out_on_workflow_tasks() {
     let (status, second) = prepare(&app, &next, 1, "second", shape.clone()).await;
     assert_eq!((status, second["attempt_number"].clone()), (StatusCode::OK, json!(2)), "{second}");
 
-    expire(&app, &execution, &second).await;
-    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    let timed_out = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityTimedOut").unwrap_or_else(|| panic!("{history}"));
+    let timed_out = expire(&app, &run, &execution, "ActivityTimedOut").await;
     assert_eq!((timed_out["payload"]["execution_mode"].clone(), timed_out["payload"]["local_activity"].clone()), (json!("local"), json!(true)), "{timed_out}");
 }
 

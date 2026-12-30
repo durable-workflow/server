@@ -73,7 +73,7 @@ store_methods! {
         let Some(rows) = Self::attempt_rows(&mut tx, attempt_id).await? else {
             return Err(refusal(StatusCode::NOT_FOUND, "Activity attempt not found.", "attempt_not_found"));
         };
-        let observed = Self::attempt_status(attempt_id, &rows, None)?;
+        let observed = self.attempt_status(attempt_id, &rows, None)?;
         if observed["workflow_task_id"].as_str() != Some(DB::string(&task, "id")?.as_str()) {
             return Err(refusal(StatusCode::CONFLICT, "Activity attempt is not leased for this task.", "task_mismatch"));
         }
@@ -137,9 +137,9 @@ store_methods! {
                 .execute(&mut *tx)
                 .await?;
             let renewed = Self::attempt_rows(&mut tx, attempt_id).await?.expect("attempt read above");
-            Self::attempt_status(attempt_id, &renewed, None)?
+            self.attempt_status(attempt_id, &renewed, None)?
         } else {
-            Self::attempt_status(attempt_id, &rows, Some("lease_owner_mismatch"))?
+            self.attempt_status(attempt_id, &rows, Some("lease_owner_mismatch"))?
         };
         tx.commit().await?;
         status["lease_renewed"] = status["can_continue"].clone();
@@ -207,7 +207,7 @@ store_methods! {
         let Some(rows) = Self::attempt_rows(tx, attempt_id).await? else {
             return Ok(false);
         };
-        let status = Self::attempt_status(attempt_id, &rows, None)?;
+        let status = self.attempt_status(attempt_id, &rows, None)?;
         Ok(status["can_continue"] == true && status["workflow_task_id"] == task_id && status["lease_owner"] == owner)
     }
 
@@ -248,10 +248,10 @@ store_methods! {
 
     /// Workflow's `attemptStatus` over its continuation state. `refused`
     /// replaces the state with a refusal that cannot continue.
-    pub(super) fn attempt_status(attempt_id: &str, rows: &Rows<DB::Row>, refused: Option<&'static str>) -> Result<Value> {
+    pub(super) fn attempt_status(&self, attempt_id: &str, rows: &Rows<DB::Row>, refused: Option<&'static str>) -> Result<Value> {
         let (can_continue, cancel_requested, reason) = match refused {
             Some(reason) => (false, false, Some(reason)),
-            None => Self::continuation(rows, now())?,
+            None => self.continuation(rows)?,
         };
         let text = |row: Option<&DB::Row>, column: &str| -> Result<Option<String>> {
             Ok(match row {
@@ -299,7 +299,8 @@ store_methods! {
 
     /// Workflow's `attemptContinuationState`: whether the attempt may keep
     /// running, whether it was asked to stop, and why not.
-    fn continuation(rows: &Rows<DB::Row>, at: DateTime<Utc>) -> Result<(bool, bool, Option<&'static str>)> {
+    fn continuation(&self, rows: &Rows<DB::Row>) -> Result<(bool, bool, Option<&'static str>)> {
+        let at = super::worker_silence::arrived();
         let attempt_status = DB::string(&rows.attempt, "status")?;
         let run_status = match &rows.run {
             Some(run) => Some(DB::string(run, "status")?),
@@ -365,7 +366,7 @@ store_methods! {
         if DB::optional_instant(task, "lease_expires_at")?.is_none_or(|expires| at >= expires) {
             return Ok((false, false, Some("lease_expired")));
         }
-        if let Some(kind) = super::activity_deadlines::expired_kind::<DB>(activity, at)? {
+        if let Some(kind) = self.expired_deadline(activity, at)? {
             return Ok((false, false, Some(super::activity_deadlines::timeout_reason(kind))));
         }
         for (reason, column) in [("run_timeout", "run_deadline_at"), ("execution_timeout", "execution_deadline_at")] {

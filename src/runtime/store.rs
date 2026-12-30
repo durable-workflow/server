@@ -668,13 +668,7 @@ fn identifiers_keep_creation_order_within_a_millisecond() {
     let ids: Vec<String> = (0..10_000).map(|_| id()).collect();
     assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
 }
-pub(super) fn now() -> DateTime<Utc> {
-    #[cfg(not(debug_assertions))]
-    let millis = Utc::now().timestamp_millis();
-    #[cfg(debug_assertions)]
-    let millis = super::simulation::clock_us().div_euclid(1000);
-    DateTime::from_timestamp_millis(millis).expect("current timestamp")
-}
+pub(super) use super::clock::now;
 fn after(seconds: i64) -> DateTime<Utc> {
     now() + chrono::Duration::seconds(seconds)
 }
@@ -1044,8 +1038,9 @@ where
         let asked = std::time::Instant::now();
         let inner = DB::begin(&self.pool).await;
         // No heartbeat gets through either while the database is away.
-        if inner.is_err() || asked.elapsed() >= super::worker_silence::STALLED {
-            self.deaf.note();
+        match &inner {
+            Ok(_) => self.deaf.waited(asked.elapsed()),
+            Err(_) => self.deaf.note(),
         }
         inner
             .map(|inner| {
@@ -6546,7 +6541,7 @@ where
         {
             return Err(refuse(StatusCode::CONFLICT, "stale_attempt"));
         }
-        super::activity_deadlines::fence::<DB>(&activity)?;
+        self.fence_deadlines(&activity)?;
         let mut v2_decline = None;
         let prefix_holds = match prefix {
             Some(super::continuation::Prefix::V1(through, last_event_id)) => Some(super::selections::stored_path::<DB>(&activity)?.is_none()
@@ -6656,6 +6651,7 @@ where
         Ok(response)
     }
     pub(crate) async fn fire_due_timers(&self) -> Result<()> {
+        self.deaf.pass(now());
         // Expired root authority wins before any ordinary due timer fires.
         use super::background_rows::{Due, goes_on, one_by_one};
         goes_on("cancellation_deadlines", self.expire_cooperative_deadlines().await)?;
@@ -7006,7 +7002,7 @@ where
             ));
         };
         // An expired lease is claimed again by the next poll.
-        if expires <= now() {
+        if expires <= super::worker_silence::arrived() {
             return Err(refused(
                 "Workflow task lease has expired and is waiting for recovery.",
                 "lease_expired",
@@ -7201,7 +7197,7 @@ where
                 "workflow_task_attempt_mismatch",
             ));
         }
-        if DB::optional_instant(task, "lease_expires_at")?.is_none_or(|expires| expires <= now()) {
+        if DB::optional_instant(task, "lease_expires_at")?.is_none_or(|expires| expires <= super::worker_silence::arrived()) {
             return Err(refuse(StatusCode::CONFLICT, "lease_expired"));
         }
         Ok(())

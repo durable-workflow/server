@@ -539,7 +539,7 @@ store_methods! {
                 Err(error) => record_failure(&mut report, "service_call_timeout_failures", "call_id", call_id, error.safe_reason()),
             }
         }
-        let activities = self.scoped_expired_activity_ids(request, now()).await?;
+        let activities = self.scoped_expired_activity_ids(request, self.deaf.judged()).await?;
         report.insert("activity_timeout_candidates".into(), json!(activities.len()));
         for activity_id in &activities {
             match self.enforce_activity_deadline(activity_id).await {
