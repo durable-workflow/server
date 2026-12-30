@@ -488,6 +488,15 @@ pub(super) fn operation_name(name: &str, kind: &str) -> Result<()> {
     Err(invalid(format!("{kind}_name"), message))
 }
 
+/// The levels of an envelope that is stored without being decoded: an activity's
+/// result, the details of a heartbeat and a stream's item. `field` names it.
+pub(super) fn payload_levels(field: &str, envelope: &Value) -> Result<()> {
+    match envelope["blob"].as_str().filter(|_| envelope["codec"] == "avro") {
+        Some(blob) => crate::codec::check_levels(blob).map_err(|error| invalid(format!("{field}.blob"), error.to_string())),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

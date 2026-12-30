@@ -227,6 +227,9 @@ where
                         "invalid_heartbeat_progress",
                     ));
                 }
+                if field == "details" {
+                    super::validation::payload_levels(field, value)?;
+                }
                 progress[field] = value.clone();
             }
         }
