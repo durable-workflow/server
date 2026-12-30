@@ -82,6 +82,16 @@ needs worker protocol 1.20 and a claim from a worker that registered
   completion. Without the member, a checkpoint refuses an open wait with
   `invalid_cancellation_scope_checkpoint_commands` or
   `invalid_local_activity_checkpoint_commands`.
+- Both checkpoints take every other step that a completion takes, except the
+  end of the run. Only `local-activities/checkpoint` refuses
+  `record_local_activity`. So a worker can record everything that stands before a local
+  activity, and then nothing can end differently while the activity runs. What
+  a step brings at once is in the history after the checkpoint: the outcome of
+  `signal_external_workflow`, the admission of a service call, the start of a
+  child with `await: "started"`. The next workflow task that such a step or
+  `request_scope_cancellation` asks for comes when this task ends, with a
+  completion or while it waits for history. If the worker has gone on already,
+  that task brings nothing new.
 - `schedule_activity`, `start_timer`, `start_child_workflow`,
   `open_signal_wait` and `open_condition_wait` join a scope through
   `cancellation_scope_id`. The scope must be opened before the
@@ -202,7 +212,6 @@ Refusals record nothing:
 | `scope_id` is `root` | 409 `root_scope_requires_run_cancellation` |
 | The scope is unknown or not yet opened | 409 `operation_scope_not_recorded` |
 | The scope's or the run's authority has expired | 409 `cancellation_scope_authority_expired` |
-| Inside a scope prefix checkpoint | 409 `invalid_cancellation_scope_checkpoint_commands` |
 
 The command takes the next authored sequence. The completion appends:
 

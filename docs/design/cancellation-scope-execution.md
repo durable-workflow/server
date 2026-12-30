@@ -106,7 +106,6 @@ Admission happens before any write:
 | `scope_id` is `root` | 409 `root_scope_requires_run_cancellation` |
 | The scope is unknown, or opened at or after the command's sequence | 409 `operation_scope_not_recorded` |
 | The run's or an ancestor's authority has expired | 409 `cancellation_scope_authority_expired` |
-| Inside a scope prefix checkpoint | 409 `invalid_cancellation_scope_checkpoint_commands` |
 
 A refusal records nothing, as for every other completion refusal. The
 command is not a scope member and not a parallel-group leaf.

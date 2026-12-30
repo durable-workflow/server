@@ -223,7 +223,9 @@ async fn whatever_a_refusal_says_the_finished_local_activities_are_kept() {
         ("complete", false, json!([{"type":"resolve_condition_wait","sequence":7}, charged("b")]), "condition_wait_not_open", 0),
         ("checkpoint", false, json!([charged("a"), large]), "", 1),
         ("checkpoint", false, json!([charged("a"), with(timer.clone(), json!({"cancellation_scope_id":"missing"}))]), "operation_scope_not_recorded", 1),
-        ("checkpoint", false, json!([charged("a"), with(child.clone(), json!({"await":"started"}))]), "child_start_turn_not_at_checkpoint", 1),
+        // The next task reads the outcome of what else is kept.
+        ("complete", false, json!([{"type":"signal_external_workflow","workflow_id":"nobody","signal_name":"s","arguments":envelope(Payload::Array(vec![]))},
+            charged("a"), with(timer.clone(), json!({"cancellation_scope_id":"missing"}))]), "operation_scope_not_recorded", 1),
         ("checkpoint", true, json!([charged("a"), child]), "cancellation_requested", 1),
     ];
     for (index, (route, cancelled, commands, reason, kept)) in cases.into_iter().enumerate() {

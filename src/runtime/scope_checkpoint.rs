@@ -112,21 +112,31 @@ fn refused(task_id: &str, reason: &str) -> Value {
     json!({"checkpointed": false, "duplicate": false, "task_id": task_id, "reason": reason})
 }
 
-/// Commands that cannot be part of a retained-claim prefix: a terminal
-/// command. Selection cancellation and a scope cancellation request (Server
-/// #1800) also belong to completion. A local report is finished work, so a
-/// scope can open right after it (Server #2101); before a prepared local
-/// activity it stays with the completion. A workflow can start a wait and go
-/// on, so the prefix can open one (sdk-rust#728).
+/// Commands that cannot be part of a retained-claim prefix: one that closes
+/// the run. A local report is finished work, so a scope can open right after it
+/// (Server #2101); before a prepared local activity it stays with the
+/// completion. Every other step can stand before a local activity, and what it
+/// ends or starts is then recorded before the activity runs (sdk-typescript#272).
 fn excluded(command: &Value, kind: Kind) -> bool {
     if command["type"] == super::local_activities::COMMAND {
         return kind != Kind::Scope;
     }
     matches!(
         command["type"].as_str(),
-        Some("complete_workflow" | "fail_workflow"
-            | "continue_as_new" | super::selection_cancellation::COMMAND | super::cancellation_scopes::REQUEST_COMMAND)
+        Some("complete_workflow" | "fail_workflow" | "continue_as_new")
     )
+}
+
+/// The task that a checkpoint's steps ask for behind this one, in its payload:
+/// the outcome of a signal to another workflow, the admission of a service call
+/// or a child's start. The end of the same attempt creates it. A later attempt
+/// finds what they brought in its history.
+const START_TURN: &str = "checkpoint_start_turn";
+
+/// The task that an earlier checkpoint of this attempt asked for.
+pub(super) fn start_turn(task_payload: &Value, attempt: &Value) -> Option<Value> {
+    let kept = &task_payload[START_TURN];
+    (kept.is_object() && kept["workflow_task_attempt"] == *attempt).then(|| kept["task"].clone())
 }
 
 /// How many commands end with the last local activity that has finished. The
@@ -255,13 +265,8 @@ store_methods! {
         if checkpoint.start_sequence > 0 && Self::authored_sequence(&mut tx, &run_id).await? + 1 != checkpoint.start_sequence {
             return Err(super::refuse(StatusCode::CONFLICT, super::refused_commands::OTHER_START));
         }
-        // These steps wake the run through the completion alone.
-        let apart = |command: &Value| matches!(command["type"].as_str(), Some(super::service_calls::authored::COMMAND | super::external_signals::COMMAND))
-            || command["type"] == "start_child_workflow" && command["await"] == super::children::AWAIT_STARTED;
         let attempt = &body["workflow_task_attempt"];
-        let kept = if commands[..finished_local_activities(commands)].iter().any(apart) { None } else {
-            self.record_finished_local_activities(&mut tx, &run, task, attempt, commands, recorded).await?
-        };
+        let kept = self.record_finished_local_activities(&mut tx, &run, task, attempt, commands, recorded).await?;
         if let Some(task) = &kept {
             let text = super::report_columns::text(&checkpoint.id);
             Self::release_behind_resolution(&mut tx, &run_id, task, attempt, 0, &text, &text).await?;
@@ -294,7 +299,6 @@ store_methods! {
     ///
     /// Not an `async fn`: builds and boxes the checkpoint future so callers do
     /// not carry its state on debug test threads' 2 MiB stacks (Server #2075).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn checkpoint_prefix<'a, 'tx: 'a>(
         &'a self,
         tx: Transaction<'tx, DB>,
@@ -302,17 +306,11 @@ store_methods! {
         body: &'a Value,
         commands: &'a [Value],
         checkpoint: &'a Checkpoint,
-        external: &'a super::external_resolution::PreparedCommands,
-        local: &'a std::collections::BTreeMap<usize, super::local_activities::Record>,
-        exceptions: &'a std::collections::BTreeMap<usize, String>,
-        limits: super::memo_limits::StructuralLimits,
+        recorded: &'a super::store::RecordedCommands<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
-        Box::pin(self.checkpoint_prefix_inner(
-            tx, task, body, commands, checkpoint, external, local, exceptions, limits,
-        ))
+        Box::pin(self.checkpoint_prefix_inner(tx, task, body, commands, checkpoint, recorded))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn checkpoint_prefix_inner(
         &self,
         mut tx: Transaction<'_, DB>,
@@ -320,11 +318,9 @@ store_methods! {
         body: &Value,
         commands: &[Value],
         checkpoint: &Checkpoint,
-        external: &super::external_resolution::PreparedCommands,
-        local: &std::collections::BTreeMap<usize, super::local_activities::Record>,
-        exceptions: &std::collections::BTreeMap<usize, String>,
-        limits: super::memo_limits::StructuralLimits,
+        recorded: &super::store::RecordedCommands<'_>,
     ) -> Result<Value> {
+        let limits = recorded.limits;
         let task_id = DB::string(&task, "id")?;
         // Server: the claim must be the cooperative claim it issued, and for
         // a local prefix one issued to a prepared-local worker
@@ -457,47 +453,29 @@ store_methods! {
             other => other?,
         }
         // Metered like a completion (Workflow #930).
-        tx.meter = Some(super::history_meter::Meter::new(&limits, &task_id, &body["workflow_task_attempt"]));
+        tx.meter = Some(super::history_meter::Meter::new(limits, &task_id, &body["workflow_task_attempt"]));
         Self::record_task_inputs(&mut tx, &run_id, &task_id, &DB::document_row(&task, "payload")?).await?;
-        // A checkpoint keeps the parent's claim, so a child start turn has
-        // nothing to resume; it belongs to the task's completion (Server #966).
-        if commands.iter().any(|command| command["type"] == "start_child_workflow" && command["await"] == super::children::AWAIT_STARTED) {
-            tx.rollback().await?;
-            return refusal("child_start_turn_not_at_checkpoint");
-        }
-        // Likewise a signal-external command's outcome turn (Server #1134).
-        if commands.iter().any(|command| command["type"] == super::external_signals::COMMAND) {
-            tx.rollback().await?;
-            return refusal("signal_external_not_at_checkpoint");
-        }
-        // A service call's admission turn belongs to the completion too
-        // (Server #1746).
-        if commands.iter().any(|command| command["type"] == super::service_calls::authored::COMMAND) {
-            tx.rollback().await?;
-            return refusal("service_operation_not_at_checkpoint");
-        }
-        let start_turn = std::sync::Mutex::new(None);
-        let codec = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let next_task = std::sync::Mutex::new(start_turn(&payload, &body["workflow_task_attempt"]));
         let apply = super::store::Apply {
-            codec: &codec,
+            codec: recorded.codec,
             run: &run,
             task: &task,
             task_id: &task_id,
             run_id: &run_id,
             attempt: &body["workflow_task_attempt"],
-            limits: &limits,
-            external,
-            local,
-            exceptions,
-            start_turn: &start_turn,
+            limits,
+            external: recorded.external,
+            local: recorded.local,
+            exceptions: recorded.exceptions,
+            start_turn: &next_task,
             resolved_waits: &super::condition_waits::resolved_waits(commands),
-            worker: None,
+            worker: recorded.worker,
         };
         let mut created = Vec::new();
         let mut members = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             if let Some(raw) = checkpoint.members.get(&index) {
-                Self::guard_pending(&mut tx, &run_id, super::memo_limits::Pending::Activities, &limits, &task_id, &body["workflow_task_attempt"]).await?;
+                Self::guard_pending(&mut tx, &run_id, super::memo_limits::Pending::Activities, limits, &task_id, &body["workflow_task_attempt"]).await?;
                 match Box::pin(self.admit_group_member(&mut tx, &run, &task, &mut sequence, raw, command, &checkpoint.id, &fingerprint, attempt)).await? {
                     Ok(member) => members.push(member),
                     Err(reason) => {
@@ -566,6 +544,9 @@ store_methods! {
             payload[super::workflow_turns::CLAIM_SNAPSHOT] = json!(snapshot);
         }
         payload[checkpoint.kind.receipt()] = receipt.clone();
+        if let Some(next) = next_task.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            payload[START_TURN] = json!({"workflow_task_attempt": attempt, "task": next});
+        }
         Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")
             .bind(DB::document(&payload))
             .bind(&task_id)

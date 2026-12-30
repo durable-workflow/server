@@ -28,7 +28,7 @@ pub(super) async fn claim(app: &Router, worker: &str, queue: &str) -> Value {
 }
 
 /// The next task, once the Server's timer pass has made it.
-async fn claim_soon(app: &Router) -> Value {
+pub(super) async fn claim_soon(app: &Router) -> Value {
     for _ in 0..50 {
         let task = claim(app, "scope-worker", "test").await;
         if task.is_object() {
@@ -248,10 +248,6 @@ async fn a_scope_request_is_refused_before_anything_is_written() {
         let (answered, body) = complete(&app, &task, json!([command])).await;
         assert_eq!((answered, body["reason"].as_str()), (status, Some(reason)), "{command} {body}");
     }
-    // A scope prefix checkpoint cannot carry one.
-    let (status, body) = task_call(&app, &task, "cancellation-scopes/checkpoint",
-        json!({"checkpoint_id": "with-request", "start_sequence": 2, "commands": [cancel(&scope)]})).await;
-    assert_eq!((status, body["reason"].as_str()), (StatusCode::CONFLICT, Some("invalid_cancellation_scope_checkpoint_commands")), "{body}");
     assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await.as_array().unwrap().len(), before);
 }
 

@@ -38,9 +38,8 @@ message) before anything is written.
 - The completion stays under its immutable task receipt: a duplicate
   completion, redelivery or retry of the original task starts no second child
   and creates no second turn, and the original claim stays closed.
-- A cancellation-scope checkpoint keeps the parent's claim, so it refuses a
-  child start with `await: "started"` (`child_start_turn_not_at_checkpoint`)
-  before any child starts.
+- A checkpoint can start such a child. It keeps the parent's claim, so the turn
+  comes when that task ends.
 - Parent-close policy (Abandon included), cancellation propagation, deadlines,
   retries, child continue-as-new (`child_call_id` stays; the initial run id is
   frozen in `ChildRunStarted`) and namespace isolation are unchanged.
@@ -54,13 +53,13 @@ must check the capability and refuse `await: "started"` itself before
 submitting the child.
 
 Tests (`tests/execution/child_start_turn.rs`,
-`tests/execution/scope_checkpoints.rs`) cover:
+`tests/execution/checkpointed_steps.rs`) cover:
 
 - the flagged start, with its fresh claim and committed identity, the
   duplicate completion, and child continue-as-new resolving the original call;
 - the default and explicit `result` with an unchanged task count;
 - several children in one completion, and a closing completion;
-- refusal of an unknown value and of the checkpoint case;
+- refusal of an unknown value;
 - the advertisement.
 
 They run on SQLite, PostgreSQL and MySQL.

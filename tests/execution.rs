@@ -220,6 +220,8 @@ mod stale_claim_refusal_order;
 mod cancellation_turn_repair;
 #[path = "execution/given_up_claims.rs"]
 mod given_up_claims;
+#[path = "execution/checkpointed_steps.rs"]
+mod checkpointed_steps;
 #[path = "execution/scope_checkpoints.rs"]
 mod scope_checkpoints;
 #[path = "execution/checkpoint_waits.rs"]

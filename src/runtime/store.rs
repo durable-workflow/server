@@ -4993,11 +4993,17 @@ where
         if Self::unseen_cancellation_or_own_event(&mut tx, &run, &payload, None).await? {
             Self::resume_undelivered_cancellation(&mut tx, &run, &queue).await?;
         }
+        // What this task recorded in a checkpoint asks for the next one here,
+        // too.
+        Box::pin(Self::scope_request_resume(&mut tx, &run_id, task_id, &queue)).await?;
         // PHP releases the run and schedules its next message together.
         Self::enqueue_next_message(&mut tx, &run_id, &queue, None, true).await?;
         // A stop receipt that arrived during this claim wakes the scope
         // delivery the claim held.
         Self::resume_scope_activity_wait_after_claim(&mut tx, &run_id, DB::optional_instant(&task, "leased_at")?).await?;
+        if let Some(turn) = super::scope_checkpoint::start_turn(&payload, &body["workflow_task_attempt"]) {
+            Self::child_start_turn(&mut tx, &run_id, task_id, &queue, turn).await?;
+        }
         Self::release_held_activities(&mut tx, &run).await?;
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
@@ -5535,8 +5541,8 @@ where
         } else {
             None
         };
+        let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() };
         if let Some(checkpoint) = checkpoint.filter(|checkpoint| checkpoint.kind == super::scope_checkpoint::Kind::Finished) {
-            let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() };
             return Box::pin(self.keep_finished(tx, &task, &body, commands, checkpoint, &recorded)).await.map(|answer| (None, answer));
         }
         if let Some(checkpoint) = checkpoint {
@@ -5548,7 +5554,7 @@ where
             // Boxed: the checkpoint's own state stays off the completion's
             // stack frame.
             return Box::pin(self
-                .checkpoint_prefix(tx, task, &body, commands, checkpoint, &external, &local, &exceptions, limits))
+                .checkpoint_prefix(tx, task, &body, commands, checkpoint, &recorded))
                 .await
                 .map(|answer| {
                     super::workflow_task_guard::not_recorded_answer(answer, receipt_task, &attempt, receipt_run, receipt_status)
@@ -5585,8 +5591,7 @@ where
         } else {
             Box::pin(self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"])).await?
         };
-        if let Some(response) = Box::pin(self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred,
-            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() })).await? {
+        if let Some(response) = Box::pin(self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred, &recorded)).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
@@ -5720,7 +5725,7 @@ where
         };
         // Published parseCommands applies every other command first, whatever
         // the terminal command's position in the batch.
-        let start_turn = std::sync::Mutex::new(None);
+        let start_turn = std::sync::Mutex::new(super::scope_checkpoint::start_turn(&task_payload, &body["workflow_task_attempt"]));
         let apply = Apply {
             codec: &codec,
             run: &*run,
