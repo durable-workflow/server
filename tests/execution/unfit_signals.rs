@@ -83,6 +83,13 @@ async fn the_wait_takes_the_next_signal_in_place_of_one_that_does_not_fit() {
     let applied = events_of(&app, &run, "SignalApplied").await;
     assert_eq!(rejected[0]["payload"]["withdrawn_history_sequences"], json!([received(&task, 1), applied[0]["sequence"]]));
 
+    // The diagnostics say why the task failed.
+    let path = format!("/api/workflows/unfit/runs/{}/debug", run["run_id"].as_str().unwrap());
+    let (_, debug) = request(&app, "GET", &path, Value::Null).await;
+    let failure = &debug["latest_workflow_task_failure"];
+    assert_eq!((&failure["reason"], &failure["sequence"], &failure["replay_blocked"]),
+        (&json!("invalid_signal_arguments"), &json!(received(&task, 1)), &json!(false)), "{failure}");
+
     // The run isn't blocked, and it waits again.
     assert_eq!(attention(&app, "unfit").await, Value::Null);
     let again = poll(&app, "reader", "workflow").await;
