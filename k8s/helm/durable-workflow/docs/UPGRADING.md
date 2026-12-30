@@ -66,6 +66,21 @@ chart MINOR bump and an entry below.
 
 ## Per-version migration notes
 
+### Chart 6.30.0 / Server 3.82.0 (native)
+
+Chart 6.30.0 selects [native Server 3.82.0](../../../../docs/releases/3.82.0.md). The
+chart's values are unchanged, but **the database schema changes, and only a backup leads
+back to 3.81.0**.
+
+- **From chart 6.25.0 or another one with Server 3.77.0 or later:** stop the Server, make
+  a backup, and start the new version, as in
+  [Native schema upgrades](../README.md#native-schema-upgrades). If you upgrade the
+  release without that, the first new pod upgrades the database, and there is no backup.
+  The step takes longer the more events the database has.
+- **From an older chart:** see [Upgrading the Server](../../../../docs/upgrading.md) for the
+  versions to start in between. If you skip that, the new version refuses the database
+  without changing it, and its log says `native_schema_too_old`.
+
 ### Chart 6.29.0 / Server 3.81.0 (native)
 
 Chart 6.29.0 selects [native Server 3.81.0](../../../../docs/releases/3.81.0.md). The

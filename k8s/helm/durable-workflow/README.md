@@ -76,7 +76,7 @@ helm install durable-workflow ./k8s/helm/durable-workflow \
 
 ```yaml
 image:
-  tag: "3.81.0"
+  tag: "3.82.0"
   # Pin a digest in production:
   # digest: "sha256:abc123..."
 
@@ -338,10 +338,9 @@ start. You also need them if the Server's own database account may not change
 tables. Use the in-cluster hook with `helm upgrade`, or the manual path with
 GitOps or any other client that renders without the cluster.
 
-**From a Server older than 3.76.0,** first upgrade to chart 6.24.0 (Server
-3.76.0) with these steps, and then to the current chart with the same steps. From
-a Server older than 3.59.0, go to chart 6.23.0 (Server 3.75.1) before that.
-[Upgrading the Server](../../../docs/upgrading.md) has the way from the PHP Server.
+**You can upgrade directly from Server 3.77.0 or later.** For an older one,
+[Upgrading the Server](../../../docs/upgrading.md) names the versions to start in
+between.
 
 ### With helm upgrade
 
