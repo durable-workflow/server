@@ -105,6 +105,9 @@ const STEP_EVENTS: &[&str] = &[
     // Native's scope cancellation request owns its sequence (Server #1800).
     "ScopeCancellationRequested",
 ];
+/// The commands that are no step of the workflow and take no sequence.
+const NO_STEP: [&str; 4] =
+    ["complete_update", "fail_update", super::condition_waits::RESOLVE, super::selection_cancellation::COMMAND];
 const OPERATION_EVENTS: &[&str] =
     &["ActivityScheduled", "TimerScheduled", "ChildWorkflowScheduled", "SignalWaitOpened", "ConditionWaitOpened"];
 
@@ -1167,9 +1170,10 @@ pub(super) fn membership_refusal(events: &[Event], scopes: &[Scope], run: Option
             return Ok(Some("operation_scope_not_recorded"));
         }
     }
-    for (offset, command) in commands.iter().enumerate() {
+    let steps = commands.iter().filter(|command| !command["type"].as_str().is_some_and(|kind| NO_STEP.contains(&kind)));
+    for (sequence, command) in (start..).zip(steps) {
         let scope = command["cancellation_scope_id"].as_str().unwrap_or(ROOT);
-        if let Some(refusal) = admission_refusal(events, scopes, run, scope, start + offset as i64, command.get("cancellation_cleanup"))? {
+        if let Some(refusal) = admission_refusal(events, scopes, run, scope, sequence, command.get("cancellation_cleanup"))? {
             return Ok(Some(refusal));
         }
     }

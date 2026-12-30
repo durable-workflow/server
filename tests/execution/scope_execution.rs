@@ -1090,6 +1090,71 @@ async fn a_stop_wakes_a_held_scope_delivery_while_an_update_waits() {
     assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
 }
 
+/// A delivery that waits for a child keeps the number of a step that isn't
+/// recorded yet. The answer to an update takes no number, so it's accepted
+/// meanwhile. A step isn't. The update arrives before the delivery is prepared,
+/// and the same task answers it, or afterwards.
+#[tokio::test]
+async fn an_update_is_answered_while_a_scope_delivery_waits_for_a_child() {
+    for early in [true, false] {
+        answers_beside_a_waiting_delivery(early).await;
+    }
+}
+
+async fn answers_beside_a_waiting_delivery(early: bool) {
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "scope-worker", "task_queue": "test",
+        "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
+        "capabilities": ["cooperative_cancellation", "workflow_updates"],
+        "workflow_command_contracts": {"echo": {"signals": [], "updates": ["set"], "update_validators": [],
+            "update_contracts": [{"name": "set", "parameters": []}]}}}), PROTOCOL).await;
+    assert!(status.is_success(), "{body}");
+    let run = start(&app, "scope-update-beside-child").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let scope = open_scope(&app, &first, 1, "root").await;
+    let (status, body) = complete(&app, &first, json!([child(&scope, "wait_cancellation_completed"), cancel(&scope)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let at = boundary(&scope, &requested(&history)["request_id"], 4, "timer");
+    let update = async || {
+        let (status, update) = request(&app, "POST", "/api/workflows/scope-update-beside-child/update/set",
+            json!({"input": envelope(Payload::Array(vec![])), "wait_for": "accepted"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{update}");
+        update["update_id"].clone()
+    };
+    let mut update_id = if early { update().await } else { Value::Null };
+    let mut task = claim(&app, "scope-worker", "test").await;
+    let (status, prepared) = task_call(&app, &task, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{prepared}");
+    let (status, held) = task_call(&app, &task, "cancellation-scopes/deliver", at.clone()).await;
+    assert_eq!((status, &held["reason"]), (StatusCode::CONFLICT, &json!("cancellation_scope_child_completion_not_established")), "{held}");
+    if !early {
+        wait_for_history(&app, &task).await;
+        update_id = update().await;
+        task = claim(&app, "scope-worker", "test").await;
+    }
+    assert_eq!(applied_update(&task), update_id, "{task}");
+    let answer = json!({"type": "complete_update", "update_id": update_id, "result": envelope(Payload::Null)});
+    let (status, refused) = complete(&app, &task, json!([answer, timer("root")])).await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("operation_cancellation_delivery_reserved")), "{refused}");
+    let (status, body) = complete(&app, &task, json!([answer])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(claim(&app, "scope-worker", "test").await.is_null(), "the delivery still waits for the child");
+
+    let child_task = claim(&app, "child-worker", "kids").await;
+    let (status, body) = complete(&app, &child_task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let woken = claim_soon(&app).await;
+    let (status, delivered) = task_call(&app, &woken, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
+    let (status, body) = complete(&app, &woken, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!(events_of(&history, "UpdateCompleted").len(), 1, "{history}");
+}
+
 /// A timed-out activity is finished, whenever its deadline came, so its scope
 /// can still be cancelled (Server #2084).
 #[tokio::test]
