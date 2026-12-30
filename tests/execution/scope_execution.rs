@@ -1236,6 +1236,12 @@ async fn gives_back_beside_a_waiting_delivery(step: &str, end: &str, answers_ano
     assert_eq!(status, StatusCode::OK, "{case}: {body}");
     if end == "after" {
         assert!(claim(&app, "scope-worker", "test").await.is_null(), "{case}: the run waits for the step");
+        // That needs no repair.
+        let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+        assert_eq!((status, &report["selected_missing_task_candidates"]), (StatusCode::OK, &json!(0)), "{case}: {report}");
+        let (_, debug) = request(&app, "GET", "/api/workflows/gives-back/debug", Value::Null).await;
+        assert_eq!(debug["execution"]["liveness_state"], if step == "child" { "waiting_for_child" } else { "waiting_for_cancellation" }, "{case}: {debug}");
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "{case}: the run still waits");
         ends().await;
     }
     if end == "never" {

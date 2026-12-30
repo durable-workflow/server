@@ -155,13 +155,15 @@ store_methods! {
             });
             return Ok(summary);
         }
-        let held = census.updates > 0 && Self::updates_held(tx, run_id).await?;
+        // A cancelled scope, too, is delivered once its steps have stopped.
+        let scope_until = DB::optional_instant(run, "cancellation_scope_recovery_until")?.filter(|until| *until > at);
+        // An update that a task left open for that delivery is answered after it (Server #2306).
+        let held = census.updates > 0 && (Self::updates_held(tx, run_id).await?
+            || idle && scope_until.is_some() && Self::leaves_an_update_open(tx, run_id, &[]).await?);
         let wait = if census.waits == 0 { None } else {
             Self::query(FIRST_WAIT).bind(run_id).bind(first_turn).bind(DB::optional_time(census.last_turn))
                 .bind(i64::from(held)).fetch_optional(&mut **tx).await?
         };
-        // A cancelled scope, too, is delivered once its steps have stopped.
-        let scope_until = DB::optional_instant(run, "cancellation_scope_recovery_until")?.filter(|until| *until > at);
         if wait.is_none() && (stopping || idle && scope_until.is_some()) {
             let what = if stopping { "run" } else { "cancellation scope" };
             let deadline = if stopping && scope_until.is_none() { DB::optional_instant(run, "cancellation_deadline_at")? } else { scope_until };

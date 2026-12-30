@@ -108,14 +108,15 @@ store_methods! {
         Ok(Takes { waits: Self::waits(tx, run_id).await?, declared })
     }
 
-    /// The first message that needs a task. An applied update has one already,
-    /// or it waits for a scope's delivery, which wakes the run (Server #2306).
-    async fn next_message(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Option<Message>> {
+    /// The first message that the run's next task applies or answers. `after_turn`:
+    /// an applied update that the recorded task left open waits for a scope's
+    /// delivery, which wakes the run (Server #2306).
+    async fn next_message(tx: &mut Transaction<'_, DB>, run_id: &str, after_turn: bool) -> Result<Option<Message>> {
         let messages = Self::waiting_messages(tx, run_id).await?;
         let (mut takes, mut held) = (None, None);
         for message in messages {
             let due = match &message.kind {
-                Kind::Update { applied: true } => false,
+                Kind::Update { applied: true } => !after_turn,
                 Kind::Update { applied: false } => {
                     if held.is_none() {
                         held = Some(Self::updates_held(tx, run_id).await?);
@@ -186,7 +187,7 @@ store_methods! {
         if census.is_some_and(|census| !census.accepted_updates && !census.received_signals) {
             return Ok(None);
         }
-        let Some(message) = Self::next_message(tx, run_id).await? else { return Ok(None) };
+        let Some(message) = Self::next_message(tx, run_id, after_turn).await? else { return Ok(None) };
         match message.kind {
             Kind::Update { .. } => Self::create_update_task(tx, run_id, queue, &message.id, &message.command_id).await,
             Kind::Signal { .. } => Self::create_task(tx, run_id, queue, "workflow", json!({
