@@ -1015,7 +1015,7 @@ async fn an_applied_update_without_a_task_gets_one_from_a_repair() {
         let task = lab.claim("w").await;
         assert_ne!(task["task_id"], lost["task_id"], "{route}");
         lab.completes(&task, json!([{"type": "complete_update", "update_id": update, "result": envelope(Payload::Null)}])).await;
-        assert_eq!(lab.answer(&update).await["status"], "completed", "{route}");
+        assert_eq!(lab.answer(&update).await["update_status"], "completed", "{route}");
         lab.close().await;
     }
 }
