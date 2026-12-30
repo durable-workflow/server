@@ -1151,6 +1151,127 @@ async fn answers_beside_a_waiting_delivery(early: bool) {
     assert_eq!(events_of(&history, "UpdateCompleted").len(), 1, "{history}");
 }
 
+/// The handler of an update cancels another scope while a delivery waits for a
+/// child or for an activity. The Server can't record that before the delivery,
+/// so the worker gives its task back, and the update stays open. The task that
+/// delivers answers it, also one of another worker (Server #2306). The step
+/// ends after the task is back, or before, or never. A task that answers another
+/// update goes back with that answer.
+#[tokio::test]
+async fn a_task_goes_back_beside_a_waiting_delivery_and_an_open_update() {
+    for step in ["child", "activity"] {
+        for end in ["after", "before", "never"] {
+            for answers_another in [true, false] {
+                gives_back_beside_a_waiting_delivery(step, end, answers_another).await;
+            }
+        }
+    }
+}
+
+async fn gives_back_beside_a_waiting_delivery(step: &str, end: &str, answers_another: bool) {
+    let case = format!("{step}, ends {end}, answers another update: {answers_another}");
+    let database = TestDatabase::new().await;
+    let app = scoped_app(&database).await;
+    register_scope_workers(&app).await;
+    for worker in ["scope-worker", "next-worker"] {
+        let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": worker, "task_queue": "test",
+            "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
+            "capabilities": ["cooperative_cancellation", "workflow_updates"],
+            "workflow_command_contracts": {"echo": {"signals": [], "updates": ["set"], "update_validators": [],
+                "update_contracts": [{"name": "set", "parameters": []}]}}}), PROTOCOL).await;
+        assert!(status.is_success(), "{body}");
+    }
+    let run = start(&app, "gives-back").await;
+    let first = claim(&app, "scope-worker", "test").await;
+    let (scope, other) = (open_scope(&app, &first, 1, "root").await, open_scope(&app, &first, 2, "root").await);
+    let mut waited = if step == "child" { child(&scope, "wait_cancellation_completed") } else { activity(&scope) };
+    waited["cancellation_policy"] = json!("wait_cancellation_completed");
+    let mut cancels = cancel(&scope);
+    cancels["cleanup_timeout_seconds"] = json!(if end == "never" { 2 } else { 300 });
+    let (status, body) = complete(&app, &first, json!([waited])).await;
+    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    let leased = if step == "child" { claim(&app, "child-worker", "kids").await } else { activity_poll(&app).await };
+    assert!(leased.is_object(), "{case}");
+    let update = async || {
+        let (status, update) = request(&app, "POST", "/api/workflows/gives-back/update/set",
+            json!({"input": envelope(Payload::Array(vec![])), "wait_for": "accepted"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{update}");
+        update["update_id"].clone()
+    };
+    let answer = |update: &Value| json!({"type": "complete_update", "update_id": update, "result": envelope(Payload::Null)});
+    let asks = |update: &Value| json!({"type": "request_scope_cancellation", "scope_id": other, "reason": "enough", "update_id": update});
+    let waits = async |task: &Value|
+        task_call(&app, task, "fail", json!({"failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting"}})).await;
+
+    // The first update's handler cancels the scope with the step.
+    let opening = update().await;
+    let task = claim(&app, "scope-worker", "test").await;
+    let (status, body) = complete(&app, &task, json!([cancels, answer(&opening)])).await;
+    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    let (second, third) = (update().await, update().await);
+    let give_back = async |task: &Value| if answers_another { complete(&app, task, json!([answer(&third)])).await } else { waits(task).await };
+    let task = claim(&app, "scope-worker", "test").await;
+    let (status, refused) = give_back(&task).await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("update_not_answered")), "{case}: nothing is prepared: {refused}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let at = boundary(&scope, &requested(&history)["request_id"], 5, "timer");
+    let (status, prepared) = task_call(&app, &task, "cancellation-scopes/prepare", at.clone()).await;
+    assert_eq!((status, &prepared["prepared"]), (StatusCode::OK, &json!(true)), "{case}: {prepared}");
+    let (_, held) = task_call(&app, &task, "cancellation-scopes/deliver", at.clone()).await;
+    assert_eq!(held["delivered"], json!(false), "{case}: {held}");
+    let (status, refused) = complete(&app, &task, json!([asks(&second), answer(&second)])).await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("operation_cancellation_delivery_reserved")), "{case}: {refused}");
+    let (status, refused) = complete(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("update_not_answered")), "{case}: {refused}");
+
+    let ends = async || if step == "child" {
+        complete(&app, &leased, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await
+    } else {
+        report(&app, &leased, Outcome::Complete).await
+    };
+    if end == "before" {
+        ends().await;
+    }
+    let (status, body) = give_back(&task).await;
+    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    if end == "after" {
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "{case}: the run waits for the step");
+        // That needs no repair.
+        let (status, report) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+        assert_eq!((status, &report["selected_missing_task_candidates"]), (StatusCode::OK, &json!(0)), "{case}: {report}");
+        let (_, debug) = request(&app, "GET", "/api/workflows/gives-back/debug", Value::Null).await;
+        assert_eq!(debug["execution"]["liveness_state"], if step == "child" { "waiting_for_child" } else { "waiting_for_cancellation" }, "{case}: {debug}");
+        assert!(claim(&app, "scope-worker", "test").await.is_null(), "{case}: the run still waits");
+        ends().await;
+    }
+    if end == "never" {
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        let (status, body) = request(&app, "POST", "/api/system/repair/pass", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    }
+    let mut woken = Value::Null;
+    for _ in 0..50 {
+        woken = claim(&app, "next-worker", "test").await;
+        if woken.is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(woken.is_object(), "{case}: the run goes on");
+    let (status, delivered) = task_call(&app, &woken, "cancellation-scopes/deliver", at).await;
+    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{case}: {delivered}");
+    let (status, refused) = waits(&woken).await;
+    assert_eq!((status, &refused["reason"]), (StatusCode::CONFLICT, &json!("update_not_answered")), "{case}: after the delivery: {refused}");
+    let mut answers = vec![asks(&second), answer(&second)];
+    if !answers_another {
+        answers.push(answer(&third));
+    }
+    let (status, body) = complete(&app, &woken, json!(answers)).await;
+    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert_eq!((events_of(&history, "UpdateApplied").len(), events_of(&history, "UpdateCompleted").len()), (3, 3), "{case}: {history}");
+}
+
 /// A timed-out activity is finished, whenever its deadline came, so its scope
 /// can still be cancelled (Server #2084).
 #[tokio::test]

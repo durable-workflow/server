@@ -997,3 +997,25 @@ async fn a_scopes_request_names_the_update_whose_handler_asked() {
         lab.close().await;
     }
 }
+
+/// A run with an applied, unanswered update and no workflow task, as after an
+/// import. The repair pass and an operator's repair give it one.
+#[tokio::test]
+async fn an_applied_update_without_a_task_gets_one_from_a_repair() {
+    for route in ["/api/system/repair/pass", "/api/workflows/arrivals/repair"] {
+        let lab = Lab::new(condition(None)).await;
+        let update = lab.update("set").await;
+        let lost = lab.claim("w").await;
+        lab.database.execute("UPDATE workflow_tasks SET status='cancelled',lease_expires_at=NULL WHERE status='leased'").await;
+        // The pass picks its runs by their summaries, and then looks at the run itself.
+        lab.database.execute("UPDATE workflow_run_summaries SET liveness_state='repair_needed',next_task_id=NULL").await;
+        assert_eq!(lab.open_tasks().await, 0, "{route}");
+        let (status, body) = request(&lab.app, "POST", route, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        let task = lab.claim("w").await;
+        assert_ne!(task["task_id"], lost["task_id"], "{route}");
+        lab.completes(&task, json!([{"type": "complete_update", "update_id": update, "result": envelope(Payload::Null)}])).await;
+        assert_eq!(lab.answer(&update).await["update_status"], "completed", "{route}");
+        lab.close().await;
+    }
+}

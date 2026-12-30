@@ -410,6 +410,9 @@ already cancelled no longer fails a run cancellation.
 - Scopes belong to one run. A continued run starts with none.
 - An update handler may request a scope's cancellation in the completion
   that carries its `complete_update` or `fail_update`.
+- While a scope's delivery waits, a task with an open update can go back
+  ([Server #2306](https://github.com/durable-workflow/server/issues/2306)):
+  [An update while a scope's delivery waits](workflow-messages.md#an-update-while-a-scopes-delivery-waits).
 - Run cancellation keeps its authority over every scope. The run's
   execution and run deadlines cap every scope request.
 

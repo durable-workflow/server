@@ -513,7 +513,7 @@ where
         // The next writer can now wait on the database lock while this commit
         // finishes. SQLite keeps its process queue through the commit because
         // its busy handler polls rather than handing the lock to a waiter.
-        if DB::COMMIT_HANDOFF { drop(self._queue_guard.take()); }
+        let passed = if DB::COMMIT_HANDOFF { self._queue_guard.take().map(TransitionPermit::pass_on) } else { None };
         if let Some(turn) = self._queue_guard.as_mut() { turn.committing(); }
         #[cfg(test)]
         if let Some(gate) = self.commit_gate.as_ref() {
@@ -521,6 +521,7 @@ where
             gate.resume.notified().await;
         }
         self.inner.commit().await?;
+        drop(passed);
         // Server #1683: each changed run's newest allocated sequence lets a
         // held history poll answer without reading the run again. A run
         // whose history grew wakes its readers even if its summary did not

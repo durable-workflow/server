@@ -41,7 +41,7 @@ pub(super) fn carries_update(payload: &Value) -> bool {
     payload["resume_source_kind"] == "workflow_update"
 }
 
-fn answers_update(command: &Value) -> bool {
+pub(super) fn answers_update(command: &Value) -> bool {
     matches!(command["type"].as_str(), Some("complete_update" | "fail_update"))
 }
 
@@ -1479,21 +1479,21 @@ where
         Ok(())
     }
 
-    /// A completion answers every update that its task has applied. Without
-    /// that, a caller would wait for an answer that nobody gives. A workflow
-    /// that fails has none to give: its open updates close with the run.
-    pub(super) async fn every_update_answered(tx: &mut Transaction<'_, DB>, run_id: &str, commands: &[Value]) -> Result<()> {
+    /// Whether an update that a task of this run has applied has no answer yet
+    /// and gets none from these commands. A workflow that fails has none to
+    /// give: its open updates close with the run.
+    pub(super) async fn leaves_an_update_open(tx: &mut Transaction<'_, DB>, run_id: &str, commands: &[Value]) -> Result<bool> {
         if commands.iter().any(|command| command["type"] == "fail_workflow") {
-            return Ok(());
+            return Ok(false);
         }
         for update in Self::query("SELECT id FROM workflow_updates WHERE workflow_run_id=$1 AND status='accepted' AND applied_at IS NOT NULL")
             .bind(run_id).fetch_all(&mut **tx).await?
         {
             let id = DB::string(&update, "id")?;
             if !commands.iter().any(|command| answers_update(command) && command["update_id"] == id) {
-                return Err(refuse(StatusCode::CONFLICT, "update_not_answered"));
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }

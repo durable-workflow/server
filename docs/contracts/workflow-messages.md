@@ -79,10 +79,27 @@ for all of them gets the task.
 
 | Answer | Meaning |
 | --- | --- |
-| `409 update_not_answered` | The completion, or the acknowledgement that the workflow waits, leaves an applied update without an answer. Only a completion with `fail_workflow` may. |
+| `409 update_not_answered` | The completion, or the acknowledgement that the workflow waits, leaves an applied update without an answer. Only a completion with `fail_workflow` may, or a task that goes back [while a scope's delivery waits](#an-update-while-a-scopes-delivery-waits). |
 | `409 invalid_commands` | The completion answers an update that isn't applied and open, or answers one twice. |
 
 Neither records anything, and the worker keeps its task.
+
+## An update while a scope's delivery waits
+
+A scope's cancellation can be prepared and wait for a child or an activity to stop. An update
+can come in that time, or be open already. The worker runs its handler as usual:
+
+- **The handler cancels no scope.** The worker completes its task with the answer alone. The
+  workflow goes on when the delivery succeeds.
+- **The handler cancels another scope.** The Server can't record that before the delivery and
+  refuses it with `409 operation_cancellation_delivery_reserved`. So the worker leaves the
+  update open. It completes its task with the answers to the other updates. If there are none, it
+  acknowledges that the workflow waits. It doesn't keep the task, because the child may need the
+  same worker.
+
+When the step stops, or the time for it is over, the run gets its next task. That one has the
+update in its history, still open. Its worker delivers the cancellation first and then answers
+the update.
 
 ## A signal that doesn't fit
 
