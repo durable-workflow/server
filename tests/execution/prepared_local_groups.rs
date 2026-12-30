@@ -739,7 +739,10 @@ async fn a_scope_cancelled_in_the_runs_cleanup_has_a_cleanup_of_its_own() {
             delivered = body;
         }
         let own = json!({"scope_id":scope,"request_id":requested,"delivery_history_event_id":delivered["history_event_id"]});
-        let runs = json!({"request_id":request,"delivery_history_event_id":events(&history, "CooperativeCancellationDelivered")[0]["id"]});
+        let sql = "SELECT workflow_run_id, id FROM workflow_history_events WHERE event_type='CooperativeCancellationDelivered'";
+        let deliveries = text_rows(&database, sql, sql, sql).await;
+        let delivery = &deliveries.iter().find(|row| run == row.0.as_str()).expect("the run's delivery").1;
+        let runs = json!({"request_id":request,"delivery_history_event_id":delivery});
         for (id, proof, admitted) in [("none", Value::Null, false), ("run", runs, false), ("own", own, true)] {
             let local = |kind: &str, index: i64| {
                 let mut command = scoped(if grouped { member(kind, 5, 2, index) } else { plain(kind, None) }, Some(&scope));
