@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "139"
+  version: "140"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -21,7 +21,7 @@ x-durable-workflow-worker-protocol-negotiation:
   fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 25
+x-durable-workflow-catalog-version: 26
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
   server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
@@ -245,6 +245,7 @@ x-durable-workflow-cancellation-scope-execution:
       scope_id: { required: true, refuses: [root] }
       reason: { required: false, max_characters: 1000, nullable: true }
       cleanup_timeout_seconds: { required: false, minimum: 1, maximum: 3600, default: 30 }
+      update_id: { required: false, nullable: true, names: applied_update_of_this_run_without_an_answer }
     sequence: next_authored_sequence
     history: [CancellationScopeRequested_when_scope_has_no_request, ScopeCancellationRequested]
     step_event_schema: durable-workflow.scope-cancellation-request/v1
@@ -257,6 +258,7 @@ x-durable-workflow-cancellation-scope-execution:
       root_scope: { status: 409, reason: root_scope_requires_run_cancellation }
       unknown_scope: { status: 409, reason: operation_scope_not_recorded }
       expired_authority: { status: 409, reason: cancellation_scope_authority_expired }
+      update_not_open: { status: 409, reason: scope_cancellation_update_not_open }
   member_kinds: [activity, timer, child_workflow, local_activity, signal_wait, condition_wait]
   refused_member_kinds: []
   delivery_call_kinds: [activity, local_activity, timer, condition, signal, child, parallel, selection_handle]

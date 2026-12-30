@@ -513,15 +513,18 @@ pub(super) struct ScopeCancellationRequest {
     pub(super) scope_id: String,
     pub(super) reason: Option<String>,
     pub(super) cleanup_timeout_seconds: i64,
+    /// The update whose handler asked, or none if the workflow itself did.
+    pub(super) update_id: Option<String>,
 }
 
 /// The command's own fields, before anything is written: a scope id, an
-/// optional reason and an optional cleanup budget, and nothing else. A
-/// scope id that names no earlier scope is the membership guard's refusal.
+/// optional reason, cleanup budget and update id, and nothing else. A scope
+/// id that names no earlier scope is the membership guard's refusal, and an
+/// update that isn't open is `validate_update_commands`'.
 pub(super) fn request_command(command: &Value) -> Result<ScopeCancellationRequest> {
     let invalid = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_scope_cancellation_request");
     let fields = command.as_object().ok_or_else(invalid)?;
-    if fields.keys().any(|field| !matches!(field.as_str(), "type" | "scope_id" | "reason" | "cleanup_timeout_seconds")) {
+    if fields.keys().any(|field| !matches!(field.as_str(), "type" | "scope_id" | "reason" | "cleanup_timeout_seconds" | "update_id")) {
         return Err(invalid());
     }
     let scope_id = command["scope_id"].as_str().filter(|scope| !scope.trim().is_empty() && scope.chars().count() <= 255)
@@ -535,7 +538,12 @@ pub(super) fn request_command(command: &Value) -> Result<ScopeCancellationReques
         None | Some(Value::Null) => DEFAULT_CLEANUP_SECONDS,
         Some(seconds) => seconds.as_i64().filter(|seconds| (1..=MAX_CLEANUP_SECONDS).contains(seconds)).ok_or_else(invalid)?,
     };
-    Ok(ScopeCancellationRequest { scope_id, reason, cleanup_timeout_seconds })
+    let update_id = match command.get("update_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(update)) if !update.is_empty() => Some(update.clone()),
+        Some(_) => return Err(invalid()),
+    };
+    Ok(ScopeCancellationRequest { scope_id, reason, cleanup_timeout_seconds, update_id })
 }
 
 /// `CancellationScopeRequests::directContext` with the workflow as the
@@ -3297,10 +3305,13 @@ store_methods! {
         let request = request_command(command)?;
         let task_id = DB::string(task, "id")?;
         let accepted = Box::pin(Self::request_scope(tx, run_id, &request.scope_id, None, Some(&request), self.workflow_task_lease_seconds)).await?;
-        let payload = json!({"schema": REQUEST_STEP_SCHEMA, "workflow_run_id": run_id, "sequence": sequence, "scope_id": request.scope_id,
+        let mut payload = json!({"schema": REQUEST_STEP_SCHEMA, "workflow_run_id": run_id, "sequence": sequence, "scope_id": request.scope_id,
             "request_outcome": if accepted.created { "accepted" } else { "existing" }, "request_id": accepted.request_id,
             "request_history_event_id": accepted.event_id, "reason": request.reason,
             "cleanup_timeout_seconds": request.cleanup_timeout_seconds});
+        if let Some(update) = request.update_id {
+            payload["update_id"] = json!(update);
+        }
         Self::append(tx, run_id, REQUEST_STEP_EVENT, payload, Some(&task_id), None).await?;
         tx.summary_changed(run_id);
         Ok(())

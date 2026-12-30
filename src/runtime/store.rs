@@ -4842,8 +4842,11 @@ where
             && Self::withdraw_signal(&mut tx, &run_id, task_id, received).await?
         {
             // This task ends, and another one replays the history without the signal.
-            Self::query("UPDATE workflow_tasks SET status='failed',lease_expires_at=NULL,last_error=$1,updated_at=$2 WHERE id=$3")
-                .bind(message.as_ref()).bind(DB::bind_time(now())).bind(task_id).execute(&mut *tx).await?;
+            if let Some(fields) = payload.as_object_mut() {
+                super::task_failures::note_report(fields, failure);
+            }
+            Self::query("UPDATE workflow_tasks SET status='failed',lease_expires_at=NULL,last_error=$1,payload=$2,updated_at=$3 WHERE id=$4")
+                .bind(message.as_ref()).bind(DB::document(&payload)).bind(DB::bind_time(now())).bind(task_id).execute(&mut *tx).await?;
             let next = match Self::ready_turn(&mut tx, &run_id).await? {
                 Some(next) => next,
                 None => Self::create_task(&mut tx, &run_id, &DB::string(&run, "queue")?, "workflow", json!({})).await?,
@@ -4873,18 +4876,7 @@ where
                 .as_object_mut()
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_task_payload"))?;
             fields.insert(super::task_failures::CONSECUTIVE_FAULTS.into(), json!(faults));
-            for (field, target) in [("type", "failure_type"), ("reason", "failure_reason"), ("sequence", "failure_sequence")] {
-                let value = match failure.get(field) {
-                    // The task's payload is no history, so this is a column, too.
-                    Some(Value::String(value)) => Some(value.trim()).filter(|value| !value.is_empty())
-                        .map(|value| super::report_columns::name(value).into()),
-                    value => value.filter(|value| value.is_i64()).cloned(),
-                };
-                match value {
-                    Some(value) => fields.insert(target.into(), value),
-                    None => fields.remove(target),
-                };
-            }
+            super::task_failures::note_report(fields, failure);
             if promoted_refusal {
                 payload[super::continuations::REFUSAL_FIELD] = json!({
                     "reason": super::continuations::PROMOTED_BUILD_UNAVAILABLE,

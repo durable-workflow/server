@@ -44,6 +44,28 @@ describe('steps from history', () => {
     ]);
   });
 
+  it('shows a signal that the workflow could not read, and the wait that goes on', () => {
+    const timeout = { timer_id: 't1', timer_kind: 'signal_timeout', sequence: 1 };
+    const events: Array<[number, string, JsonObject]> = [
+      [0, 'SignalWaitOpened', { signal_name: 'approve', sequence: 1 }],
+      [0, 'TimerScheduled', { ...timeout, fire_at: '2026-12-22T10:10:00Z' }],
+      [1, 'SignalReceived', { signal_id: 's1', signal_name: 'approve' }],
+      [1, 'SignalApplied', { signal_id: 's1', signal_name: 'approve', sequence: 1 }],
+      [1, 'TimerCancelled', timeout],
+      [2, 'SignalRejected', { signal_id: 's1', signal_name: 'approve', rejection_reason: 'invalid_signal_arguments', withdrawn_history_sequences: [3, 4, 5] }],
+    ];
+    expect(stepsFromHistory(history(...events), false)).toMatchObject([
+      { name: 'Wait for signal approve', state: 'waiting', until: '2026-12-22T10:10:00Z' },
+      { name: 'approve', state: 'rejected', detail: 'Invalid signal arguments' },
+    ]);
+    events.push([3, 'SignalReceived', { signal_id: 's2', signal_name: 'approve' }], [3, 'SignalApplied', { signal_id: 's2', signal_name: 'approve', sequence: 1 }]);
+    expect(summary(history(...events))).toEqual([
+      ['Wait for signal approve', 'completed'],
+      ['approve', 'rejected'],
+      ['approve', 'received'],
+    ]);
+  });
+
   it('keeps one step for an activity that is retried, and its error until it succeeds', () => {
     const events: Array<[number, string, JsonObject]> = [
       [0, 'ActivityScheduled', charge],
