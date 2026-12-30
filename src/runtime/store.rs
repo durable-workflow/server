@@ -3054,8 +3054,15 @@ where
         };
         // Server #1598: a strict registration is refused here, before any
         // replay, unless this poll may serve it without binary Avro.
+        // Server #2046: report strict capability from the already-loaded fence
+        // instead of issuing a separate pre-poll registration query.
         if kind == "activity" && let Some(fence) = fence.as_ref() {
             super::avro_json_strict::admit_poll(fence, &body, grants.strict)?;
+            if fence.has_capability(super::avro_json_strict::CAPABILITY)
+                && let Some(strict_poller) = grants.strict_poller
+            {
+                strict_poller.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if kind == "activity" && body["poll_request_id"].is_string()
             && let Some(fence) = fence.as_ref()

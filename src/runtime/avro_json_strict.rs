@@ -46,11 +46,15 @@ impl Limits {
 pub(super) struct PollGrants<'a> {
     pub(super) trace_registration: Option<&'a str>,
     pub(super) strict: Option<Limits>,
+    /// Set by poll admission when the worker's already-loaded registration
+    /// advertises strict mode, avoiding a separate pre-poll registration read
+    /// (Server #2046).
+    pub(super) strict_poller: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl<'a> PollGrants<'a> {
     pub(super) fn trace(trace_registration: Option<&'a str>) -> Self {
-        Self { trace_registration, strict: None }
+        Self { trace_registration, strict: None, strict_poller: None }
     }
 }
 
@@ -299,19 +303,6 @@ impl Declines {
 }
 
 store_methods! {
-    /// Whether a worker's registration asks for strict mode. Read before
-    /// the poll: a registration replaced in between either fails poll
-    /// admission or fails the projection's authority read, so an answer is
-    /// never sent binary on the strength of a stale read.
-    pub(super) async fn strict_registration(&self, worker_id: &str) -> Result<bool> {
-        let row = Self::query("SELECT capabilities FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
-            .bind(self.namespace.as_ref()).bind(worker_id).fetch_optional(&self.pool).await?;
-        Ok(match row {
-            Some(row) => DB::optional_document_row(&row, "capabilities")?.as_ref().is_some_and(requested),
-            None => false,
-        })
-    }
-
     /// The marks on ready activity tasks of one run or one queue, as
     /// `(activity_execution_id, payload)`. Bounded, like other diagnostics.
     pub(super) async fn strict_marks(&self, run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>> {
