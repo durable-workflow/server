@@ -2,7 +2,8 @@
 //! The worker says so, the Server withdraws the signal, and the run goes on as
 //! if it hadn't come.
 use super::blocked_runs::attention;
-use super::selections::{child_and_signal_selection, nested_child_selection};
+use super::message_streams::{append, complete, deliveries, receive, streams};
+use super::selections::{child_and_signal_selection, nested_child_selection, selection_pair};
 use super::task_retry::{report, rows};
 use super::*;
 use std::time::Duration;
@@ -11,7 +12,7 @@ async fn setup(workflow: &str) -> (TestDatabase, Router, Value) {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let (status, body) = request(&app, "POST", "/api/worker/register", json!({
-        "worker_id":"reader","task_queue":"test","runtime":"php","capabilities":["workflow_updates"],
+        "worker_id":"reader","task_queue":"test","runtime":"php","capabilities":["workflow_updates","message_streams"],
         "supported_workflow_types":["echo"],"supported_activity_types":["activity-echo"],
         "workflow_command_contracts":{"echo":{"signals":["first","go"],"updates":["set"],"update_validators":[]}}})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -202,6 +203,86 @@ async fn later_messages_of_the_same_task_are_applied_again_in_order() {
         {"type":"complete_update","update_id":applied(&again)[0]["payload"]["update_id"],"result":envelope(Payload::Null)},
         {"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{body}");
+}
+
+/// The messages of a stream go back, too. The run's own position in its inbox only moves forward, and history says it
+/// once. The position in the stream comes from the worker's completion, so the next run gets what this one hasn't read.
+#[tokio::test]
+async fn a_stream_behind_the_signal_keeps_its_place_across_continue_as_new() {
+    let (_database, app, run) = setup("unfit-stream").await;
+    let mut waits = json!([{"type":"open_signal_wait","signal_name":"first"}]);
+    waits.as_array_mut().unwrap().extend(receive(0).as_array().unwrap().iter().cloned());
+    waits_for(&app, waits).await;
+    send(&app, &run, "first", 1).await;
+    for message in ["m1", "m2"] {
+        assert_eq!(append(&app, "unfit-stream", "orders", json!({"message_id":message,"input":[1]})).await.0, StatusCode::ACCEPTED);
+    }
+    let task = poll(&app, "reader", "workflow").await;
+    assert_eq!(applied(&task).len(), 3, "{task}");
+    let cursors = events_of(&app, &run, "MessageCursorAdvanced").await;
+    assert_eq!(cursors.len(), 1);
+    unfit(&app, &task, 1).await;
+
+    let again = poll(&app, "reader", "workflow").await;
+    assert_eq!(applied(&again).len(), 2, "{again}");
+    assert_eq!(events_of(&app, &run, "MessageCursorAdvanced").await, cursors, "the position is recorded once");
+    let read = json!({"message_stream_cursors":[{"stream_name":"orders","through_position":1}]});
+    let (status, body) = complete(&app, &again, json!([{"type":"resolve_condition_wait","sequence":2},
+        {"type":"continue_as_new","arguments":envelope(Payload::Array(vec![]))}]), read, "1.20").await;
+    assert_eq!((status, &body["recorded"]), (StatusCode::OK, &json!(true)), "{body}");
+
+    let next = poll(&app, "reader", "workflow").await;
+    assert_ne!(next["run_id"], run["run_id"], "{next}");
+    assert_eq!(deliveries(&next["history_events"]), [("cursor".into(), "orders".into(), "1".into()), ("message".into(), "orders".into(), "m2".into())]);
+    // The rejected signal stays with the run that rejected it.
+    let received: Vec<_> = next["history_events"].as_array().unwrap().iter()
+        .filter(|event| event["event_type"] == "SignalReceived" && event["payload"]["signal_name"] == "first").collect();
+    assert!(received.is_empty(), "{next}");
+    let read = json!({"message_stream_cursors":[{"stream_name":"orders","through_position":2}]});
+    let (status, body) = complete(&app, &next, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}]), read, "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let orders = &streams(&app, "unfit-stream").await["streams"][0];
+    assert_eq!((&orders["cursor_position"], &orders["pending_count"]), (&json!(2), &json!(0)), "{orders}");
+}
+
+/// Only another signal, a child or a group of children can race a signal. So a `TimerFired` in such a race is always
+/// the time limit of a signal wait, and `settle_race_again` relies on that.
+#[tokio::test]
+async fn a_signal_never_races_a_plain_timer() {
+    let (_database, app, run) = setup("unfit-timer").await;
+    let task = poll(&app, "reader", "workflow").await;
+    let signal = || json!({"type":"open_signal_wait","signal_name":"first"});
+    let timer = || json!({"type":"start_timer","delay_seconds":5});
+    for pair in [[(signal(), "signal", "signal"), (timer(), "timer", "timer")], [(timer(), "timer", "timer"), (signal(), "signal", "signal")]] {
+        let (status, body) = finish_task(&app, &task, selection_pair(1, "mixed", pair)).await;
+        assert_eq!((status, &body["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("development_selection_shape_unqualified")), "{body}");
+    }
+    assert!(events_of(&app, &run, "TimerScheduled").await.is_empty());
+}
+
+/// Two signals in a race, and the time limit of the other one has fired before the withdrawal.
+#[tokio::test]
+async fn the_time_limit_of_the_other_signal_wins_the_race() {
+    let (_database, app, run) = setup("unfit-limits").await;
+    let wait = |name: &str, seconds: Option<i64>| {
+        let mut command = json!({"type":"open_signal_wait","signal_name":name});
+        if let Some(seconds) = seconds {
+            command["timeout_seconds"] = json!(seconds);
+        }
+        command
+    };
+    waits_for(&app, selection_pair(1, "signal", [(wait("first", None), "first", "signal"), (wait("go", Some(1)), "go", "signal")])).await;
+    send(&app, &run, "first", 1).await;
+    let task = poll(&app, "reader", "workflow").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while events_of(&app, &run, "TimerFired").await.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the time limit never fired");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    unfit(&app, &task, 1).await;
+    let winners = events_of(&app, &run, "SelectionResolved").await;
+    assert_eq!(winners.len(), 2, "{winners:?}");
+    assert_eq!((&winners[1]["payload"]["resolution_event_type"], &winners[1]["payload"]["member_key"]), (&json!("TimerFired"), &json!("go")));
 }
 
 /// A signal that no wait took, for a handler or a condition, leaves the others as they are.

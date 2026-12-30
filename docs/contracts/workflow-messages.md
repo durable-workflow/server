@@ -107,13 +107,17 @@ history as if the signal hadn't come.
 
 **`withdrawn_history_sequences` in `SignalRejected` lists the events that no longer
 count.** Replay reads these lists first and leaves out every event that they name.
-That is the whole rule. The events are:
+That is the whole rule. A worker that keeps the run in memory starts it over from its
+history. The events are:
 
 - the signal's `SignalReceived` and `SignalApplied`;
 - if the signal ended a wait: the `TimerCancelled` of that wait's time limit, the
   `SelectionResolved` of the race that it won, and the same three for the messages
   applied after it. Those messages wait again, and the next task applies them in
   their old order.
+
+`MessageCursorAdvanced` for the run's inbox isn't in the list. It only says how far
+the Server has read the inbox, no worker replays it, and it isn't recorded again.
 
 The wait is then open again. Its time limit keeps its end, and fires at once if
 that has passed. In a race, what ended after the signal and before the report
