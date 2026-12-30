@@ -24,7 +24,7 @@ jobs:
           build-args: |
             CARGO_BUILD_JOBS=4
             DW_SERVER_VERSION=3.81.0
-          tags: general-srv374-longhist:3
+          tags: general-srv374-longhist:4
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
       - run: gzip -1 /tmp/image.tar
