@@ -153,6 +153,8 @@ async fn redrive_copies_every_completed_step_without_running_it_again() {
                 of(&original, "ActivityCompleted", sequence)["parallel_group_path"], "{history}");
         }
         assert_eq!(count(&database, format!("SELECT COUNT(*) FROM workflow_runs WHERE message_cursor_position=1 AND id='{}'", run.as_str().unwrap())).await, 1);
+        let failures = format!("SELECT COUNT(*) FROM workflow_run_summaries WHERE exception_count=1 AND id='{}'", run.as_str().unwrap());
+        assert_eq!(count(&database, failures).await, 1, "the copied failure counts in the new run too");
         assert!(poll(&app, "worker", "activity").await["task_id"].is_null(), "no completed activity runs again");
 
         let task = answer(&app, &run, json!([activity("b")])).await;

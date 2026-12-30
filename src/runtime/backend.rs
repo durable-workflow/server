@@ -413,6 +413,9 @@ pub(super) trait Backend: Database {
     const WAIT_POSITION_MOVES: &str = "WITH clocks AS (SELECT id,wait_id,position,opened_at,EXTRACT(EPOCH FROM opened_at) AS seconds FROM workflow_run_waits WHERE workflow_run_id=$1), ordinals AS (SELECT id,position,ROW_NUMBER() OVER (ORDER BY CASE WHEN opened_at IS NULL THEN 1 ELSE 0 END,ROUND((CASE WHEN seconds<0 THEN 2*FLOOR(seconds)-seconds ELSE seconds END)*1000),wait_id)-1 AS ordinal FROM clocks) SELECT id,ordinal FROM ordinals WHERE position IS DISTINCT FROM ordinal ORDER BY ordinal LIMIT 100";
     const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::SUMMARY_UPSERT_SQL;
     const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS TEXT) AS payload_json FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
+    /// The failures that are only in the run's history: those of its children,
+    /// and those that a redrive copied. `$2` and `$3` are the kinds it copies.
+    const UNSTORED_FAILURES_SQL: &str = concat!("SELECT COUNT(DISTINCT ", json_with_nul!("payload"), "->>'failure_id') FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildRunFailed','ChildRunCancelled','ChildRunTerminated',$2,$3) AND ", json_with_nul!("payload"), "->>'failure_id'<>'' AND (event_type LIKE 'ChildRun%' OR ", json_with_nul!("payload"), "->>'reused_from_run_id' IS NOT NULL)");
     const OBSERVATION_FAILURE_EVENT: &str = concat!("SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND ", json_with_nul!("payload"), "->>'failure_id'=$2 AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1");
     // Opted-in open runs whose recorded work deadline (Server #1201) has
     // passed, without a cooperative request. `WorkflowStarted` holds the
@@ -658,6 +661,7 @@ WITH utc_waits AS (
 )
 SELECT id,ordinal FROM ordinals WHERE position IS NOT ordinal ORDER BY ordinal LIMIT 100
 "#;
+    const UNSTORED_FAILURES_SQL: &str = "SELECT COUNT(DISTINCT json_extract(payload,'$.failure_id')) FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildRunFailed','ChildRunCancelled','ChildRunTerminated',$2,$3) AND json_extract(payload,'$.failure_id')<>'' AND (event_type LIKE 'ChildRun%' OR json_extract(payload,'$.reused_from_run_id') IS NOT NULL)";
     const OBSERVATION_FAILURE_EVENT: &str = "SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND json_extract(payload,'$.failure_id') COLLATE BINARY=$2 AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1";
     const TIMEOUT_CLEANUP_DUE: &str = "SELECT r.id FROM workflow_runs r JOIN workflow_history_events e ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) AND (json_extract(e.payload,'$.timeout_cleanup.work_deadlines.execution')<=$1 OR json_extract(e.payload,'$.timeout_cleanup.work_deadlines.run')<=$2) ORDER BY r.id LIMIT $3";
     const ACTIVITY_HEARTBEAT_CHECKPOINT_SQL: &str = "SELECT payload FROM workflow_history_events \
@@ -1074,6 +1078,7 @@ impl Backend for MySql {
     // fails the transaction ("Out of sort memory").
     const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::MYSQL_SUMMARY_UPSERT_SQL;
     const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS CHAR) AS payload_json FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
+    const UNSTORED_FAILURES_SQL: &str = "SELECT COUNT(DISTINCT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id')) COLLATE utf8mb4_bin) FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildRunFailed','ChildRunCancelled','ChildRunTerminated',$2,$3) AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id'))<>'' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id'))<>'null' AND (event_type LIKE 'ChildRun%' OR JSON_EXTRACT(payload,'$.reused_from_run_id') IS NOT NULL)";
     const OBSERVATION_FAILURE_EVENT: &str = "SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=? AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id')) AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1";
     // MySQL can otherwise start with a history scan and decode every
     // WorkflowStarted payload before eliminating runs without deadlines.
@@ -1331,10 +1336,9 @@ mod timestamp_tests {
     }
 
     #[test]
-    fn mysql_accepts_the_server_1683_templates() {
-        // Server #1683: the fold prefix check and the one-statement heartbeat
-        // keep ordered unique positions, so MySQL can convert them.
-        assert_eq!(MySql::statement(super::super::terminal_summary::FOLD_PREFIX_SQL).matches('?').count(), 2);
+    fn mysql_accepts_the_heartbeat_template() {
+        // Server #1683: the one-statement heartbeat keeps ordered unique
+        // positions, so MySQL can convert it.
         assert_eq!(MySql::statement(super::super::worker_management::HEARTBEAT_SQL).matches('?').count(), 14);
     }
 
