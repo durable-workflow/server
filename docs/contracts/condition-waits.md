@@ -75,7 +75,7 @@ limit is evaluated first, also when its task comes after the limit
 
 | Answer | Meaning |
 | --- | --- |
-| `409 condition_wait_ended` | The wait ended after the worker claimed the task. Nothing is recorded, and the task is offered again with the new history. The worker answers its updates then. |
+| `409 condition_wait_ended` | The wait ended after the worker claimed the task. Only the local activities that had finished before that command are recorded, with the commands before them, and the task is offered again with the new history. The worker answers its updates then. |
 | `409 condition_wait_not_open` | The wait wasn't open in the history that the worker had, or it is named twice. |
 | `422 invalid_condition_wait_sequence` | The command names no sequence. |
 

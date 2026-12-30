@@ -5100,7 +5100,15 @@ where
             }
             if let Some(ended) = Self::condition_ended_since_claim(tx, &run_id, task, commands).await? {
                 refused(super::condition_waits::ENDED)?;
-                return Self::release_behind_resolution(tx, &run_id, task, attempt, ended, super::condition_waits::ENDED,
+                // The workflow goes another way from that wait on.
+                let mut passed = commands;
+                while let Some(resolved) = passed.iter().rposition(|command| command["type"] == super::condition_waits::RESOLVE)
+                    && Self::condition_ended_since_claim(tx, &run_id, task, passed).await?.is_some()
+                {
+                    passed = &passed[..resolved];
+                }
+                let kept = self.record_finished_local_activities(tx, run, task, attempt, passed, recorded).await?;
+                return Self::release_behind_resolution(tx, &run_id, kept.as_ref().unwrap_or(task), attempt, ended, super::condition_waits::ENDED,
                     "A condition wait ended after the history this task was delivered. The task is delivered again with that end.").await.map(Some);
             }
             Ok(None)
@@ -5517,7 +5525,7 @@ where
             None
         };
         if let Some(checkpoint) = checkpoint.filter(|checkpoint| checkpoint.kind == super::scope_checkpoint::Kind::Finished) {
-            let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref() };
+            let recorded = RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() };
             return Box::pin(self.keep_finished(tx, &task, &body, commands, checkpoint, &recorded)).await.map(|answer| (None, answer));
         }
         if let Some(checkpoint) = checkpoint {
@@ -5567,7 +5575,7 @@ where
             Box::pin(self.close_expired_run(tx, &run, &task, &body["workflow_task_attempt"])).await?
         };
         if let Some(response) = Box::pin(self.release_behind_turn(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, deferred,
-            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref() })).await? {
+            &RecordedCommands { codec: &transition_codec, external: &external, local: &local, exceptions: &exceptions, limits: &limits, worker: worker.as_ref(), flagged: !sdk_flags.is_empty() })).await? {
             tx.commit().await?;
             self.wake.notify_waiters();
             return Err(super::RuntimeError::Protocol { status: StatusCode::CONFLICT, response });
@@ -8167,6 +8175,9 @@ pub(super) struct RecordedCommands<'a> {
     pub(super) exceptions: &'a std::collections::BTreeMap<usize, String>,
     pub(super) limits: &'a super::memo_limits::StructuralLimits,
     pub(super) worker: Option<&'a super::runtime_credentials::Principal>,
+    /// The completion brings a new behavior flag, which goes with all of its
+    /// commands or not at all.
+    pub(super) flagged: bool,
 }
 
 /// What a workflow task's non-terminal commands are applied with: the run

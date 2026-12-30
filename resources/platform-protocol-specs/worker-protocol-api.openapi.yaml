@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "134"
+  version: "135"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -991,7 +991,8 @@ paths:
         Unfrozen candidate admission. Commit the ordinary command prefix preceding a scope through the same
         validation, authorization and quota path as workflow completion, retaining the original claim.
         Replay the returned canonical history before opening the scope. An identical retry reuses the original
-        checkpoint receipt. This requires the optional installed CancellationScopeTaskBridge.
+        checkpoint receipt. This requires the optional installed CancellationScopeTaskBridge. A refused checkpoint keeps its finished
+        local activities as a refused completion does, and then its claim has ended.
         No local Activity capability, callback admission or scope execution advertisement is implied.
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
@@ -1279,10 +1280,12 @@ paths:
       operationId: completeWorkflowTask
       tags: [workflow-tasks]
       description: >-
-        A 422 whose validation_errors name only fields of commands says that no repeat can make these commands valid. The Server then
-        records the commands up to the last finished local activity before the refused command, and marks the run as blocked with the
-        text of the refusal. The claim stays with the worker, which reports the failed task through the fail route as after any other
-        refusal; the next try comes after a growing pause. A worker needs nothing else for it (durable-workflow/.github#989).
+        When a 409 or 422 refuses a command, the Server records the commands up to the last finished local activity before it, so that
+        none runs again. That ends the claim, and the task is offered again at once with the new history: any further request of the
+        old claim gets a 409, the fail route's included, and records nothing. Without such an activity nothing is recorded, and the
+        claim stays with the worker, which reports the failed task through the fail route. A 422 whose validation_errors name only
+        fields of commands says that no repeat can make these commands valid. The Server then marks the run as blocked with the text
+        of the refusal, and the next try comes after a growing pause (durable-workflow/.github#989).
       parameters:
         - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
         - $ref: "#/components/parameters/ServerCapabilitiesDigestHeader"

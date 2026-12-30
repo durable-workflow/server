@@ -119,13 +119,37 @@ pub(super) fn permanent(error: &RuntimeError) -> Option<Refusal> {
     }
 }
 
-/// What a completion's refusal needs of its body: the claim, and the commands
-/// up to the last finished local activity. Only these are copied, so that a
-/// completion without local activities copies none of its commands.
+/// The refusal of a checkpoint whose commands don't begin where the history
+/// ends: it may have them already.
+pub(super) const OTHER_START: &str = "local_activity_checkpoint_sequence_mismatch";
+
+/// The refusals that say that the claim or the run is over.
+const OVER: &[&str] = &["task_not_leased", "lease_expired", "lease_owner_mismatch", "workflow_task_attempt_mismatch", "stale_worker_registration",
+    "workflow_claim_mismatch", "workflow_claim_expired", "run_closed", "run_deadline_expired", "cancellation_deadline_expired"];
+
+/// The reason for which the finished local activities of a refused completion
+/// or checkpoint are recorded, or `None`. A fault of the storage isn't a
+/// refusal: the worker sends the same request again.
+pub(super) fn answered(error: &RuntimeError) -> Option<&str> {
+    let (status, reason) = match error {
+        RuntimeError::Refused { status, reason } => (*status, *reason),
+        RuntimeError::Protocol { status, response } => (*status, response["reason"].as_str().unwrap_or("refused")),
+        _ => return None,
+    };
+    (matches!(status, StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY)
+        && !OVER.contains(&reason) && !reason.ends_with("_checkpoint_sequence_mismatch") && !reason.ends_with("_checkpoint_mismatch")).then_some(reason)
+}
+
+/// What a refusal needs of its completion or checkpoint: the claim, and the
+/// commands up to the last finished local activity. Only these are copied, so
+/// that a completion without local activities copies none of its commands. A
+/// new behavior flag goes with its whole completion, and so do the commands
+/// that were made under it.
 pub(super) fn claim_and_finished(body: &Value) -> Value {
-    let commands = body["commands"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let commands = body["commands"].as_array().filter(|_| body.get("sdk_behavior_flags").is_none())
+        .map(Vec::as_slice).unwrap_or_default();
     json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": body["workflow_task_attempt"],
-        "registration_token": body["registration_token"], "commands": &commands[..finished(commands)]})
+        "registration_token": body["registration_token"], "start_sequence": body["start_sequence"], "commands": &commands[..finished(commands)]})
 }
 
 /// Where the commands end after their last finished local activity, or 0.

@@ -2692,17 +2692,19 @@ impl Runtime {
         self.complete_or_checkpoint(task_id, body, worker, protocol, None).await
     }
 
-    /// After a completion's refusal: if no repeat can make it valid, its run is
-    /// marked as blocked, and its finished local activities are recorded
-    /// (.github#989). The worker gets the refusal in any case, so a fault here
-    /// changes only that the task comes again as before.
+    /// After the refusal of a completion or a checkpoint: its finished local
+    /// activities are recorded, and the task goes back into its queue. If there
+    /// are none and no repeat can make the request valid, its run is marked as
+    /// blocked (.github#989). The worker gets the refusal in any case, so a
+    /// fault here changes only that the task comes again as before.
     pub(crate) async fn completion_refused(&self, task_id: &str, sent: Value, worker: Option<super::runtime_credentials::Principal>,
         protocol: Option<&str>, error: &super::RuntimeError)
     {
-        let Some(refusal) = super::refused_commands::permanent(error) else { return };
-        let checkpoint = super::scope_checkpoint::Checkpoint::finished(&refusal.text);
+        let Some(reason) = super::refused_commands::answered(error) else { return };
+        let refusal = super::refused_commands::permanent(error);
+        let checkpoint = super::scope_checkpoint::Checkpoint::finished(refusal.as_ref().map_or(reason, |refusal| &refusal.text), &sent);
         let mut commands = sent["commands"].as_array().cloned().unwrap_or_default();
-        let mut limit = refusal.index.unwrap_or(commands.len());
+        let mut limit = refusal.as_ref().and_then(|refusal| refusal.index).unwrap_or(commands.len());
         // A refusal that doesn't say its command stands behind the commands
         // that are accepted without it, so shorter parts are tried.
         for _ in 0..REFUSED_PARTS {
@@ -2718,13 +2720,13 @@ impl Runtime {
                 Err(error) => Err(error),
             };
             match kept {
-                Ok(_) => return,
-                Err(error) => match super::refused_commands::permanent(&error) {
-                    Some(shorter) => limit = shorter.index.unwrap_or(usize::MAX).min(commands.len() - 1),
-                    None => break,
-                },
+                Ok(answer) if answer["checkpointed"] == true => return,
+                Err(error) if super::refused_commands::answered(&error).is_none() => break,
+                refused => limit = refused.err().and_then(|error| super::refused_commands::permanent(&error)?.index)
+                    .unwrap_or(usize::MAX).min(commands.len() - 1),
             }
         }
+        let Some(refusal) = refusal else { return };
         let marked = match &*self.storage {
             Storage::Sqlite(store) => store.block_refused_completion(task_id, sent, &refusal.text).await,
             Storage::Postgres(store) => store.block_refused_completion(task_id, sent, &refusal.text).await,
