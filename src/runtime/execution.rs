@@ -2184,25 +2184,13 @@ impl Runtime {
             Storage::MySql(store) => store.complete_update_validation(task_id, &body, failure.as_ref()).await,
         }
     }
-    /// A leased validation task as a worker receives it, with the run's
-    /// replay bundle.
+    /// A leased validation task as a worker receives it.
     async fn update_validation_task(&self, task_id: &str, attempt: i64) -> Result<Value> {
-        let task = match &*self.storage {
-            Storage::Sqlite(store) => store.update_validation_payload(task_id, attempt).await?,
-            Storage::Postgres(store) => store.update_validation_payload(task_id, attempt).await?,
-            Storage::MySql(store) => store.update_validation_payload(task_id, attempt).await?,
-        };
-        self.with_validation_history(task).await
-    }
-
-    async fn with_validation_history(&self, mut task: Value) -> Result<Value> {
-        if task.get("history_events").is_some() && task.get("workflow_task_turns").is_none()
-            && let (Some(workflow_id), Some(run_id)) = (task["workflow_id"].as_str(), task["run_id"].as_str())
-        {
-            let export = self.history_bundle(workflow_id, run_id, false, super::history_export::Format::Bundle(super::history_export::Revision::Legacy)).await?;
-            task["history_export"] = export;
+        match &*self.storage {
+            Storage::Sqlite(store) => store.update_validation_payload(task_id, attempt).await,
+            Storage::Postgres(store) => store.update_validation_payload(task_id, attempt).await,
+            Storage::MySql(store) => store.update_validation_payload(task_id, attempt).await,
         }
-        Ok(task)
     }
     pub(super) async fn project_trace_origin(&self, answer: &mut Value, registration: &str) {
         use super::observability_context::{self, WorkflowLease};
@@ -2420,7 +2408,7 @@ impl Runtime {
     /// `HistoryController::export`: one run's replay bundle.
     pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, schema: Option<&str>, revision: Option<&str>) -> Result<Value> {
         let format = super::history_export::Format::requested(schema, revision)?;
-        let bundle = self.history_bundle(workflow_id, run_id, true, format).await?;
+        let bundle = self.history_bundle(workflow_id, run_id, format).await?;
         // server#1477: a retained cause chain leaves only inside the portable
         // envelope, which bundle readers refuse; a bundle request is refused
         // whole rather than stripped.
@@ -2431,9 +2419,8 @@ impl Runtime {
         }
         Ok(bundle)
     }
-    /// One run's replay bundle, signed when asked and configured.
-    /// `HistoryExport::forRun` itself, as replay tasks carry it, is unsigned.
-    async fn history_bundle(&self, workflow_id: &str, run_id: &str, signed: bool, format: super::history_export::Format) -> Result<Value> {
+    /// One run's replay bundle, signed when configured.
+    async fn history_bundle(&self, workflow_id: &str, run_id: &str, format: super::history_export::Format) -> Result<Value> {
         use super::history_export::Format;
         let revision = match format {
             Format::Bundle(revision) => Some(revision),
@@ -2445,7 +2432,7 @@ impl Runtime {
             Storage::MySql(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
         };
         (rows.memo, rows.memo_payload) = super::memos::export(self.signal_codec.clone(), memo).await?;
-        let signing = crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY").filter(|_| signed).map(|key| {
+        let signing = crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY").map(|key| {
             super::history_export::Signing { key, key_id: crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY_ID") }
         });
         let exported_at = super::task_queues::json_time(Some(super::store::now()));

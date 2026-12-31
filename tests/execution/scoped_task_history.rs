@@ -124,10 +124,6 @@ async fn an_update_validation_on_a_run_with_an_open_scope_carries_each_events_na
     assert_eq!(body["poll_status"], "leased", "{body}");
     let task = body["task"].clone();
     assert_scoped_events_carry_namespace(&task);
-    // The export keeps its own event shape: the bundle names the namespace once.
-    let exported = task["history_export"]["history_events"].as_array().unwrap();
-    assert_eq!(exported.len(), task["history_events"].as_array().unwrap().len(), "{task}");
-    assert!(exported.iter().all(|event| event.get("namespace").is_none()), "{task}");
     let (status, body) = request(&app, "POST",
         &format!("/api/worker/update-validation-tasks/{}/approve", task["update_validation_task_id"].as_str().unwrap()),
         json!({"lease_owner":"reader","update_validation_attempt":1})).await;
