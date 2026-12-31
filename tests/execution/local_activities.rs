@@ -382,3 +382,55 @@ async fn a_long_run_of_local_activity_records_keeps_its_order() {
         assert_eq!(activity["attempts"][0]["worker_attempt_id"], format!("w-{index}"), "{activity}");
     }
 }
+
+/// What an ordinary activity may have, a recorded local activity may have too:
+/// a list as a heartbeat's details, more waits than retries, and an error type
+/// named twice. A refusal here comes after the activity ran, and it would run
+/// again with every try of its task.
+#[tokio::test]
+async fn a_recorded_local_activity_takes_what_an_ordinary_one_takes() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    super::prepared_local_activities::register(&app, "worker", json!(["local_activities", "cooperative_cancellation"])).await;
+    let policy = json!({"max_attempts":2,"backoff_seconds":[1, 2, 3],"non_retryable_error_types":["Declined", "Declined"]});
+    let record = json!({"type":"record_local_activity","activity_type":"charge","arguments":envelope(Payload::Array(vec![])),
+        "outcome":"completed","result":envelope(Payload::Null),"retry_policy":policy,"attempts":[
+            {"attempt_id":"1","attempt_number":1,"outcome":"failed","message":"busy","duration_ms":1,"retry_reason":"failure","backoff_seconds":1},
+            {"attempt_id":"2","attempt_number":2,"outcome":"completed","duration_ms":4,"heartbeats":[{"elapsed_ms":1,"details":[1, 2]},
+                {"elapsed_ms":2,"details":{"note":"half"}},{"elapsed_ms":3,"details":[]},{"elapsed_ms":4}]}]});
+    for route in ["complete", "cancellation-scopes/checkpoint"] {
+        let run = start(&app, &format!("ordinary-{}", &route[..5])).await;
+        let task = super::prepared_local_activities::claim(&app, "worker").await;
+        let mut body = json!({"lease_owner":"worker","workflow_task_attempt":task["workflow_task_attempt"],"commands":[record]});
+        if route == "complete" {
+            body["commands"].as_array_mut().unwrap().push(json!({"type":"open_signal_wait","signal_name":"go"}));
+        } else {
+            body["checkpoint_id"] = json!("local");
+            body["start_sequence"] = json!(1);
+        }
+        let (status, body) = request_protocol(&app, "POST",
+            &format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap()), body, "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let progress: Vec<_> = history.as_array().unwrap().iter()
+            .filter(|event| event["event_type"] == "ActivityHeartbeatRecorded").map(|event| event["payload"]["progress"].clone()).collect();
+        assert_eq!(progress, [json!({"details":[1, 2]}), json!({"note":"half"}), json!({}), Value::Null], "{route}");
+        let done = history.as_array().unwrap().iter().find(|event| event["event_type"] == "ActivityCompleted").unwrap();
+        assert_eq!(done["payload"]["activity"]["retry_policy"],
+            json!({"max_attempts":2,"backoff_seconds":[1, 2, 3],"non_retryable_error_types":["Declined"]}), "{route}");
+        let path = format!("/api/workflows/{}/runs/{}", run["workflow_id"].as_str().unwrap(), run["run_id"].as_str().unwrap());
+        for view in ["", "/history/export", "/activities", "/observation", "/debug"] {
+            let (status, body) = request(&app, "GET", &format!("{path}{view}"), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{route}{view}: {body}");
+        }
+    }
+    // Neither route takes a single value.
+    let mut single = record;
+    for details in [json!("text"), json!(7), json!(true)] {
+        single["attempts"][1]["heartbeats"] = json!([{"elapsed_ms":1,"details":details}]);
+        start(&app, &format!("single-{details}").replace('"', "")).await;
+        let task = super::prepared_local_activities::claim(&app, "worker").await;
+        let (status, body) = published_schemas::refusing("a single value as heartbeat details", finish_task(&app, &task, json!([single]))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{details}: {body}");
+    }
+}
