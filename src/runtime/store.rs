@@ -2185,15 +2185,14 @@ where
         let declared = contract["declared_signals"]
             .as_array()
             .is_some_and(|names| names.iter().any(|value| value == name));
-        // PHP's signalAdmissionForRun: only a complete durable contract can
-        // make a signal unknown. A run started before any worker declared its
-        // contract admits every signal (external_contract_unavailable), and a
-        // declared signal without a parameter contract takes its arguments
-        // as given.
-        // That goes on after its first task, because an SDK may not tell its
-        // author that a signal isn't declared (.github#986).
-        let durable = super::update_contracts::captured(&started)
-            && super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
+        // A list of signals makes the others unknown, whatever else the
+        // declaration lacks. A declared signal without a parameter contract
+        // takes its arguments as given. A run started before any worker
+        // declared its contract takes every signal, also after its first task,
+        // because an SDK may not tell its author that a signal isn't declared
+        // (.github#986).
+        let listed = super::update_contracts::captured(&started)
+            && super::run_observation::declared_signal_names(&contract).is_some();
         let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
         let mut validation_errors = json!({});
         let mut rejection = if !active {
@@ -2202,7 +2201,7 @@ where
                 "run_not_active",
                 Some("rejected_not_active"),
             ))
-        } else if !declared && durable {
+        } else if !declared && listed {
             Some((
                 StatusCode::NOT_FOUND,
                 "unknown_signal",
