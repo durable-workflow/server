@@ -99,6 +99,19 @@ async fn accepted_continuation_records_the_result_and_the_commands_exactly_once(
 }
 
 #[tokio::test]
+async fn a_continuation_takes_several_large_arguments() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "continuing", json!(["echo"]), json!(["activity"])).await;
+    let activity = leased_activity(&app, "continuing", "continuation-large").await;
+    let history = continuation_history(&app, &activity, "continuing").await.1;
+    let large = json!({"type":"schedule_activity","activity_type":"activity","arguments":envelope(Payload::Array(vec![Payload::String("x".repeat(1_200_000))]))});
+    let body = continuation_body(&activity, "continuing", &history, json!([large, large]), "continuation-large-poll");
+    let (status, done) = continue_activity(&app, &activity, body).await;
+    assert_eq!((status, &done["continuation"]["outcome"]), (StatusCode::OK, &json!("accepted")), "{done}");
+}
+
+#[tokio::test]
 async fn a_signal_after_the_history_read_declines_and_leaves_ordinary_work() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();

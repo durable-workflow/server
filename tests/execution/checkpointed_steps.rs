@@ -135,6 +135,36 @@ async fn a_local_activity_behind_a_recorded_step_runs_once() {
     }
 }
 
+// A checkpoint has the limit of the completion whose commands it carries, not
+// that of one payload.
+#[tokio::test]
+async fn a_checkpoint_takes_several_large_results() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    workers(&app).await;
+    let result = envelope(Payload::String("x".repeat(1_200_000)));
+    let side_effect = json!({"type": "record_side_effect", "result": result});
+    let mut finished = [charged(), charged()];
+    for (index, step) in finished.iter_mut().enumerate() {
+        step["result"] = result.clone();
+        step["attempts"][0]["attempt_id"] = json!(format!("large-{index}"));
+    }
+    // Finished local activities stand only in a scope's checkpoint.
+    for (route, commands, event) in [("cancellation-scopes/checkpoint", json!(finished), "ActivityCompleted"),
+        ("local-activities/checkpoint", json!([side_effect, side_effect]), "SideEffectRecorded")]
+    {
+        let id = format!("large-{event}");
+        let started = start(&app, &id).await;
+        let task = claim(&app, "scope-worker", "test").await;
+        let (status, receipt) = task_call(&app, &task, route, json!({"checkpoint_id": "results", "start_sequence": 1, "commands": commands})).await;
+        assert_eq!((status, &receipt["next_sequence"]), (StatusCode::OK, &json!(3)), "{id}: {receipt}");
+        let (status, body) = complete(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+        assert_eq!((status, &body["run_status"]), (StatusCode::OK, &json!("completed")), "{id}: {body}");
+        let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
+        assert_eq!(events_of(&history, event).len(), 2, "{id}");
+    }
+}
+
 // The next task comes as if the completion itself had the step. After the end
 // of a race's loser none comes, because nothing is new for the workflow.
 #[tokio::test]

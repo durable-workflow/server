@@ -933,10 +933,12 @@ The native completion transport correction for [#1136](https://github.com/durabl
 adds `limits.max_workflow_task_completion_bytes` to cluster discovery. It is the
 actual cap on the complete encoded JSON HTTP request body for workflow-task
 completion and activity continuation completion, including envelopes, metadata
-and commands. The default is 33,554,432 bytes. `limits.max_payload_bytes` remains
+and commands. A checkpoint of a task's commands (`cancellation-scopes/checkpoint`,
+`local-activities/checkpoint` and `local-activities/checkpoint-group`) has the
+same cap. The default is 33,554,432 bytes. `limits.max_payload_bytes` remains
 the per-value and ordinary API request limit; a decoded argument sum does not
 measure completion wire size. SDKs use the explicit optional field for those
-two completion routes and preserve their conservative fallback when it is absent.
+routes and preserve their conservative fallback when it is absent.
 A positive integer smaller than the ordinary cap is still authoritative for
 completion. Explicit malformed, null, zero, negative or non-integer values
 refuse completion planning before upload or submission; ordinary routes ignore

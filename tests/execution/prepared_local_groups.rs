@@ -133,6 +133,22 @@ async fn a_group_admits_its_members_and_prepare_starts_each() {
     assert_eq!(events(&history, "WorkflowCompleted").len(), 1, "{history}");
 }
 
+#[tokio::test]
+async fn a_group_takes_several_large_arguments() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "group-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    start(&app, "group-large").await;
+    let task = claim(&app, "group-worker").await;
+    let commands: Vec<Value> = (0..2).map(|index| {
+        let mut command = member("prepare_local_activity", 1, 2, index);
+        command["arguments"] = envelope(Payload::Array(vec![Payload::String("x".repeat(1_200_000))]));
+        command
+    }).collect();
+    let (status, receipt) = checkpoint_group(&app, &task, "group-1", 1, json!(commands)).await;
+    assert_eq!((status, &receipt["checkpointed"]), (StatusCode::OK, &json!(true)), "{receipt}");
+}
+
 /// A changed descriptor cannot start an admitted member, and an ungrouped
 /// local, a selection group or a group of no prepared member is refused
 /// before anything is recorded.
