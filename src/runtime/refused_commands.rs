@@ -12,12 +12,6 @@ use serde_json::{Value, json};
 /// report about the same attempt.
 pub(super) const MARK: &str = "refused_completion";
 
-/// How many tries in a row fail with the same text before the run counts as
-/// blocked. The fifth comes after about 15 seconds, so that a short outage
-/// marks nothing.
-pub(super) const SAME_FAILURES: i64 = 5;
-pub(super) const SAME: &str = "workflow_task_same_failures";
-
 /// The reasons that are about a command's own values. A command, a field or an
 /// option that this Server doesn't know isn't among them: a newer Server may.
 const VALUES: &[&str] = &[
@@ -163,20 +157,6 @@ pub(super) fn of_attempt<'a>(payload: &'a Value, attempt: &Value) -> Option<&'a 
     payload[MARK]["message"].as_str().filter(|_| payload[MARK]["workflow_task_attempt"] == *attempt)
 }
 
-/// Counts a failed try and says whether the run failed often enough with the
-/// same text. Another text begins again, and a success ends the task.
-pub(super) fn repeats(payload: &mut Value, last: Option<&str>, text: &str) -> bool {
-    let before = payload[SAME].as_i64().filter(|_| last == Some(text) && !text.is_empty()).unwrap_or(0);
-    let now = before.saturating_add(1);
-    payload[SAME] = json!(now);
-    now >= SAME_FAILURES
-}
-
-/// Another task of the run takes over the count.
-pub(super) fn carry(from: &Value, to: &mut Value) {
-    to[SAME] = from[SAME].clone();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,15 +181,5 @@ mod tests {
         }
         assert!(permanent(&RuntimeError::Refused { status: StatusCode::UNPROCESSABLE_ENTITY, reason: "invalid_timer_delay" })
             .is_some_and(|refusal| refusal.text.contains("invalid_timer_delay") && refusal.index.is_none()));
-    }
-
-    #[test]
-    fn the_same_text_five_times_in_a_row_counts() {
-        let mut payload = json!({});
-        let mut last: Option<&str> = None;
-        let mut fails = |text: &'static str| { let often = repeats(&mut payload, last, text); last = Some(text); often };
-        assert_eq!([fails("a"), fails("a"), fails("a"), fails("a"), fails("b")], [false; 5]);
-        assert_eq!([fails("a"), fails("a"), fails("a"), fails("a"), fails("a"), fails("a")], [false, false, false, false, true, true]);
-        assert_eq!([(); 6].map(|()| fails("")), [false; 6], "a report without a text says nothing");
     }
 }

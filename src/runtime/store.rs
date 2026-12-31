@@ -4839,9 +4839,8 @@ where
                 blocked = true;
             }
             payload.as_object_mut().map(|fields| fields.remove(super::refused_commands::MARK));
-            blocked |= super::refused_commands::repeats(&mut payload, DB::optional_string(&task, "last_error")?.as_deref(), &message)
-                && !promoted_refusal;
             let faults = super::task_failures::next_fault_count(&payload);
+            blocked |= faults >= super::task_failures::BLOCKING_FAULTS && !promoted_refusal;
             let fields = payload
                 .as_object_mut()
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_task_payload"))?;
@@ -4888,7 +4887,6 @@ where
                 let mut carried = DB::document_row(&row, "payload")?;
                 let blocked_since = blocked_since.map(|since| DB::optional_instant(&row, "blocked_since").map(|first| first.map_or(since, |first| first.min(since)))).transpose()?;
                 carried[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults.max(super::task_failures::next_fault_count(&carried)));
-                super::refused_commands::carry(&payload, &mut carried);
                 for field in ["failure_type", "failure_reason", "failure_sequence"] {
                     carried[field] = payload[field].clone();
                 }

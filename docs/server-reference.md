@@ -1361,8 +1361,10 @@ cases:
   example a signal whose type has changed (`payload_type_mismatch`). A new signal
   that doesn't fit [is rejected](contracts/workflow-messages.md#a-signal-that-doesnt-fit)
   and doesn't block the run.
-- **The same task fails five times in a row with the same text.** The SDK may have
-  refused a mistake itself, or a service that the workflow needs is away.
+- **The same task fails five times in a row,** with whatever text. The SDK may have
+  refused a mistake itself, or a service that the workflow needs is away. A try
+  that gets further, so that the Server records a part of its steps, starts the
+  count over.
 
 None of them ends the run. Correct the code, and the run goes on from where it
 is. One successful try clears `task_attention`, the count and the pause.

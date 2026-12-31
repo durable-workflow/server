@@ -527,6 +527,8 @@ store_methods! {
         if !payload.is_object() {
             payload = json!({});
         }
+        // This try got further than the failed ones before it.
+        super::task_failures::forget_tries(&mut payload);
         let mut receipt = json!({
             "checkpoint_id": checkpoint.id,
             "task_id": task_id,
@@ -557,13 +559,16 @@ store_methods! {
         if let Some(next) = next_task.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
             payload[START_TURN] = json!({"workflow_task_attempt": attempt, "task": next});
         }
-        Self::query("UPDATE workflow_tasks SET payload=$1 WHERE id=$2")
+        if DB::optional_instant(&task, "blocked_since")?.is_some() {
+            tx.summary_changed(&run_id);
+        }
+        Self::query("UPDATE workflow_tasks SET payload=$1,blocked_since=NULL WHERE id=$2")
             .bind(DB::document(&payload))
             .bind(&task_id)
             .execute(&mut *tx)
             .await?;
-        // Core projects the run at completion, not at a checkpoint: the run's
-        // status and summary stay as the claim found them.
+        // Core projects the run at completion, not at a checkpoint: the status
+        // of a run that wasn't blocked stays as the claim found it.
         tx.commit().await?;
         self.wake.notify_waiters();
         let mut response = receipt;

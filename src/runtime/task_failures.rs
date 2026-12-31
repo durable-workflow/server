@@ -7,6 +7,11 @@ use sha2::{Digest, Sha256};
 
 pub(super) const CONSECUTIVE_FAULTS: &str = "workflow_task_consecutive_faults";
 
+/// How many tries in a row fail before the run counts as blocked, whatever
+/// they report. The fifth comes after about 15 seconds, so that a short outage
+/// marks nothing.
+pub(super) const BLOCKING_FAULTS: i64 = 5;
+
 pub(super) fn next_fault_count(payload: &Value) -> i64 {
     payload[CONSECUTIVE_FAULTS]
         .as_i64()
@@ -22,9 +27,9 @@ pub(super) fn spread(run_id: &str) -> i64 {
 
 /// Removes what [`note_report`] and the count of failed tries added.
 pub(super) fn forget_tries(payload: &mut Value) {
-    use super::refused_commands::{MARK, SAME};
+    use super::refused_commands::MARK;
     if let Some(task) = payload.as_object_mut() {
-        task.retain(|field, _| ![CONSECUTIVE_FAULTS, MARK, SAME, "failure_type", "failure_reason", "failure_sequence"].contains(&field.as_str()));
+        task.retain(|field, _| ![CONSECUTIVE_FAULTS, MARK, "failure_type", "failure_reason", "failure_sequence"].contains(&field.as_str()));
     }
 }
 
@@ -194,11 +199,10 @@ mod tests {
     fn a_task_that_takes_over_starts_without_the_failed_tries() {
         let wake = json!({"resume_source_kind":"timer","resume_source_id":"t","scope_id":"s"});
         let mut task = wake.clone();
-        assert!(!super::super::refused_commands::repeats(&mut task, None, "no"));
         task[super::super::refused_commands::MARK] = json!({"message":"no"});
         task[CONSECUTIVE_FAULTS] = json!(next_fault_count(&task));
         note_report(task.as_object_mut().unwrap(), json!({"type":"T","reason":"r","sequence":7}).as_object().unwrap());
-        assert_eq!(task.as_object().unwrap().len(), 9);
+        assert_eq!(task.as_object().unwrap().len(), 8);
         forget_tries(&mut task);
         assert_eq!(task, wake);
     }

@@ -604,6 +604,16 @@ async fn promoted_build_refusal_backs_off_until_a_promotion_wakes_it() {
     assert!(poll(&app, "old-worker", "workflow").await.is_null());
     assert_eq!(history().await, history_before);
 
+    // However often it's refused, the run isn't blocked: it waits for a build.
+    let mut failed = failed;
+    for number in 3..=6 {
+        database.execute("UPDATE workflow_tasks SET available_at='2020-01-01 00:00:00' WHERE status='ready'").await;
+        failed = refuse_and_fail(poll(&app, "old-worker", "workflow").await).await;
+        let (_, debug) = request(&app, "GET", "/api/workflows/paced-continuation/debug", Value::Null).await;
+        assert_eq!(debug["pending_workflow_tasks"][0]["consecutive_fault_count"], number, "{debug}");
+        assert_eq!(super::blocked_runs::attention(&app, "paced-continuation").await, Value::Null, "try {number}");
+    }
+
     // Draining a build that leaves no promotion selected wakes nothing.
     let build_ids = "/api/task-queues/test/build-ids";
     assert_eq!(request(&app, "POST", &format!("{build_ids}/drain"), json!({"build_id":"unrelated"})).await.0, StatusCode::OK);
