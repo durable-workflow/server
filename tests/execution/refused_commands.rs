@@ -323,27 +323,27 @@ async fn a_lost_claim_marks_nothing() {
     database.remove().await;
 }
 
-// The SDK refuses its own mistake, or a connection is lost: the Server sees
-// only the same text again and again.
+// The SDK refuses its own mistake, or a connection is lost. The Server sees
+// only that the task fails again and again, and the text can differ each time.
 #[tokio::test]
-async fn the_same_failure_again_and_again_blocks_the_run_until_a_try_succeeds() {
+async fn a_task_that_fails_again_and_again_blocks_the_run_until_a_try_succeeds() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     worker(&app).await;
     let skip = || async { database.execute("UPDATE workflow_tasks SET available_at='2020-01-01 00:00:00' WHERE status='ready'").await };
-    let lost = json!({"type":"ConnectionError","message":"connection refused: ledger:5432"});
+    let lost = |number: i32| json!({"type":"ConnectionError","message":format!("connection refused: ledger:5432, try {number}")});
     for (id, tries) in [("short", 4), ("long", 6)] {
         let run = start(&app, id).await;
         for number in 1..=tries {
             let turn = poll(&app, "worker", "workflow").await;
             assert_eq!(turn["workflow_id"], id, "{turn}");
-            fails(&app, &turn, lost.clone()).await;
+            fails(&app, &turn, lost(number)).await;
             let shown = attention(&app, id).await;
             if number < 5 {
                 assert_eq!(shown, Value::Null, "try {number}");
             } else {
-                assert_eq!((&shown["reason"], &shown["message"]), (&json!("workflow_replay_blocked"), &lost["message"]), "try {number}: {shown}");
+                assert_eq!((&shown["reason"], &shown["message"]), (&json!("workflow_replay_blocked"), &lost(number)["message"]), "try {number}: {shown}");
             }
             skip().await;
         }
@@ -352,13 +352,47 @@ async fn the_same_failure_again_and_again_blocks_the_run_until_a_try_succeeds() 
         assert_eq!(attention(&app, id).await, Value::Null, "one success clears it");
         // The count begins again, too.
         let turn = poll_with_timeout(&app, "worker", "workflow", 10).await;
-        fails(&app, &turn, lost.clone()).await;
+        fails(&app, &turn, lost(1)).await;
         assert_eq!(attention(&app, id).await, Value::Null, "the first failure of another task");
         skip().await;
         let turn = poll(&app, "worker", "workflow").await;
         assert_eq!(finish_task(&app, &turn, done()).await.0, StatusCode::OK);
         assert_eq!(count(&run_history(&app, &run["workflow_id"], &run["run_id"]).await, "WorkflowCompleted"), 1);
     }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// A long task can fail for one reason after another and still get on. Each
+// accepted checkpoint starts the count over, and clears the mark.
+#[tokio::test]
+async fn a_try_that_got_further_starts_the_count_over() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"php",
+        "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["cooperative_cancellation","local_activities"]}), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let run = start(&app, "further").await["run_id"].clone();
+    let mut recorded = 0;
+    for tries in [4, 6, 4] {
+        for number in 1..=tries {
+            let task = cooperative::claim(&app, &run).await;
+            if number == 1 {
+                let (status, body) = cooperative::call(&app, &task, "cancellation-scopes/checkpoint",
+                    json!({"commands":[charged(&format!("further-{recorded}"))],"checkpoint_id":format!("further-{recorded}"),"start_sequence":recorded + 1})).await;
+                assert_eq!((status, &body["checkpointed"]), (StatusCode::OK, &json!(true)), "{body}");
+                recorded += 1;
+                assert_eq!(attention(&app, "further").await, Value::Null, "a step was recorded");
+            }
+            let (status, body) = cooperative::call(&app, &task, "fail", json!({"failure":{"type":"Error","message":format!("{recorded}/{number}")}})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let shown = attention(&app, "further").await;
+            assert_eq!(shown["consecutive"], if number < 5 { Value::Null } else { json!(number) }, "{recorded}/{number}: {shown}");
+            database.execute("UPDATE workflow_tasks SET available_at='2020-01-01 00:00:00' WHERE status='ready'").await;
+        }
+    }
+    summaries_settled(&database).await;
     runtime.close().await;
     database.remove().await;
 }

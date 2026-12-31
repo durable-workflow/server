@@ -4760,9 +4760,8 @@ where
                 blocked = true;
             }
             payload.as_object_mut().map(|fields| fields.remove(super::refused_commands::MARK));
-            blocked |= super::refused_commands::repeats(&mut payload, DB::optional_string(&task, "last_error")?.as_deref(), &message)
-                && !promoted_refusal;
             let faults = super::task_failures::next_fault_count(&payload);
+            blocked |= faults >= super::task_failures::BLOCKING_FAULTS && !promoted_refusal;
             let fields = payload
                 .as_object_mut()
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow_task_payload"))?;
@@ -4792,7 +4791,7 @@ where
                 // refusal until an operator promotes a build, and a promotion
                 // makes the parked retry available at once
                 // (`wake_promoted_build_refusals`).
-                let pause = super::task_failures::fault_delay_ms(&run_id, faults, blocked);
+                let pause = super::task_failures::fault_delay_ms(&run_id, faults);
                 // As PHP in poll mode, a task is dispatched to pollers when it is offered.
                 Self::query("UPDATE workflow_tasks SET status='ready',available_at=$1,leased_at=NULL,lease_owner=NULL,\
                     sticky_worker_id=NULL,sticky_until=NULL,sticky_replay_mode=NULL,sticky_claimed_at=NULL,\
@@ -4809,7 +4808,6 @@ where
                 let mut carried = DB::document_row(&row, "payload")?;
                 let blocked_since = blocked_since.map(|since| DB::optional_instant(&row, "blocked_since").map(|first| first.map_or(since, |first| first.min(since)))).transpose()?;
                 carried[super::task_failures::CONSECUTIVE_FAULTS] = json!(faults.max(super::task_failures::next_fault_count(&carried)));
-                super::refused_commands::carry(&payload, &mut carried);
                 for field in ["failure_type", "failure_reason", "failure_sequence"] {
                     carried[field] = payload[field].clone();
                 }

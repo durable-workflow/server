@@ -157,7 +157,7 @@ async fn core_normalization_refusals_name_workflow_type_after_the_reservation_ch
     let long_key = "A".repeat(65);
     let (status, body) = start_with(&app, "long-key", json!({long_key.clone(): "x"})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let message = "Workflow v2 search attribute keys must be 1-64 URL-safe characters using letters, numbers, \".\", \"_\", \"-\", and \":\".";
+    let message = format!("Search attribute key [{long_key}] must be up to 64 characters.");
     assert_eq!((body["reason"].clone(), body["message"].clone()), (json!("validation_failed"), json!(message)), "{body}");
     assert_eq!(body["errors"], json!({"workflow_type": [message]}), "{body}");
     let many: serde_json::Map<String, Value> = (0..101).map(|index| (format!("Attr{index:03}"), json!(index))).collect();

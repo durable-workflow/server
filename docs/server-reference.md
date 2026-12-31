@@ -1361,8 +1361,10 @@ cases:
   example a signal whose type has changed (`payload_type_mismatch`). A new signal
   that doesn't fit [is rejected](contracts/workflow-messages.md#a-signal-that-doesnt-fit)
   and doesn't block the run.
-- **The same task fails five times in a row with the same text.** The SDK may have
-  refused a mistake itself, or a service that the workflow needs is away.
+- **The same task fails five times in a row,** with whatever text. The SDK may have
+  refused a mistake itself, or a service that the workflow needs is away. A try
+  that gets further, so that the Server records a part of its steps, starts the
+  count over.
 
 None of them ends the run. Correct the code, and the run goes on from where it
 is. One successful try clears `task_attention`, the count and the pause.
@@ -1958,14 +1960,13 @@ unexecuted cell.
 ### Worker Protocol
 
 An ordinary workflow-task fault leaves the run open and schedules another
-attempt of that logical task. The delay starts at one second, doubles with
-each consecutive accepted fault, and includes up to 255 milliseconds of
-stable per-run jitter, capped at 60 seconds. A task created after successful
-progress begins with a fresh count. Run describe exposes the selected pending
+attempt of that logical task. The delay starts at one second and doubles with
+each consecutive accepted fault up to four minutes. Up to a quarter is added,
+which differs from run to run. A task created after successful
+progress begins with a fresh count, and an accepted checkpoint starts it over. Run describe exposes the selected pending
 retry in `workflow_task_retry`. That view and run diagnostics show its
 `consecutive_fault_count` and `available_at`. The retry is the same task with a
-higher attempt number. If the worker can't replay the run's history, the pause
-grows up to five minutes, see
+higher attempt number. After five faults in a row the run counts as blocked, see
 [A run that no worker can replay](#a-run-that-no-worker-can-replay). A
 waiting-for-history acknowledgement isn't a fault.
 
