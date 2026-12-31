@@ -3220,7 +3220,7 @@ where
     }
 
     /// Whether a workflow or activity poll should claim.
-    async fn task_poll_ready(
+    pub(super) async fn task_poll_ready(
         &self,
         connection: &mut DB::Connection,
         body: &Value,

@@ -3256,6 +3256,11 @@ components:
         task_queue: { type: string, minLength: 1 }
         history_page_size: { type: [integer, "null"], minimum: 1, maximum: 1000 }
         accept_history_encoding: { type: [string, "null"], maxLength: 64 }
+        poll_request_id:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 255
+          description: As in a workflow poll.
         timeout_seconds: { type: integer, minimum: 0, maximum: 60 }
     WorkflowTaskPollResponse:
       oneOf:

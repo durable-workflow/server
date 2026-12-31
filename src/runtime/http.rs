@@ -2473,7 +2473,6 @@ async fn strict_poll_admission(runtime: &Runtime, body: &Value) -> Result<bool> 
 #[derive(Clone, Copy)]
 enum StrictPoll<'a> {
     Workflow { registration: Option<&'a str> },
-    UpdateValidation,
     Query,
 }
 
@@ -2499,7 +2498,6 @@ async fn strict_workflow_poll(
                 }
                 answer
             }
-            StrictPoll::UpdateValidation => worker_response(Box::pin(runtime.poll_update_validation(request.clone(), protocol)).await.map_err(worker_refusal)?),
             StrictPoll::Query => Box::pin(runtime.poll_query(request.clone(), protocol)).await?,
         };
         if !answer["task"].is_object() {
@@ -3155,21 +3153,12 @@ async fn poll_workflow(
     Ok(workflow_task_response(&runtime, &headers, &request, surface, StatusCode::OK, answer, page).await)
 }
 
-async fn poll_update_validation(
-    Extension(runtime): Extension<Runtime>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<Response> {
-    let protocol = request_protocol(&headers)?;
-    if Box::pin(strict_poll_admission(&runtime, &body)).await? {
-        let wait = runtime.worker_poll_wait();
-        return Box::pin(strict_workflow_poll(&runtime, &headers, body, protocol, StrictPoll::UpdateValidation, wait)).await;
+/// A workflow poll for validation tasks alone.
+async fn poll_update_validation(runtime: Extension<Runtime>, headers: HeaderMap, Json(mut body): Json<Value>) -> Result<Response> {
+    if body.is_object() {
+        body["task_kinds"] = json!(["update_validation"]);
     }
-    let request = body.clone();
-    let answer = worker_response(runtime.poll_update_validation(body, protocol).await.map_err(worker_refusal)?);
-    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
-    Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::UpdateValidation,
-        StatusCode::OK, answer, page).await)
+    poll_workflow(runtime, headers, Json(body)).await
 }
 
 async fn update_validation_history(
