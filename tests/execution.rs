@@ -369,6 +369,8 @@ mod values_come_back;
 mod workflow_repair;
 #[path = "execution/history_retention.rs"]
 mod history_retention;
+#[path = "execution/restarted_polls.rs"]
+mod restarted_polls;
 #[path = "execution/retention_plan.rs"]
 mod retention_plan;
 #[path = "execution/repair_status.rs"]
