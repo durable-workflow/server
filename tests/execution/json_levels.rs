@@ -138,3 +138,47 @@ async fn deepest_json() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// Server #2360: a payload may nest deeper than readers of JSON go, so an answer
+/// shows such a value only in its envelope.
+#[tokio::test]
+async fn a_deep_payload_is_shown_only_in_its_envelope() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    query_worker(&app, "worker").await;
+    let deep = |levels: usize| envelope((1..levels).fold(Payload::Array(vec![]), |inner, _| Payload::Array(vec![inner])));
+    let json = |levels: usize| (1..levels).fold(json!([]), |inner, _| json!([inner]));
+    for (levels, shown) in [(24, json(24)), (25, Value::Null), (1024, Value::Null)] {
+        let path = format!("/api/workflows/deep-{levels}");
+        let (status, started) = request(&app, "POST", "/api/workflows", json!({"workflow_id":format!("deep-{levels}"),
+            "workflow_type":"echo","task_queue":"test","input":deep(levels)})).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let task = poll(&app, "worker", "workflow").await;
+        let done = finish_task(&app, &task, json!([{"type":"complete_workflow","result":deep(levels)}])).await;
+        assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+        let (status, run) = request(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{levels}: {run}");
+        for (value, encoded) in [("input", "input_envelope"), ("output", "output_envelope")] {
+            assert_eq!((&run[value], &run[encoded]["blob"]), (&shown, &deep(levels)["blob"]), "{levels}: {value}");
+        }
+
+        // The worker sends its answer encoded, some also as JSON.
+        for plain in [None, Some(json(levels.min(500)))] {
+            let caller = tokio::spawn({
+                let (app, path) = (app.clone(), format!("{path}/query/state"));
+                let input = json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))});
+                async move { request(&app, "POST", &path, input).await }
+            });
+            let claim = await_query(&app, "worker").await;
+            let mut body = json!({"lease_owner":"worker","query_task_attempt":claim["query_task_attempt"],"result_envelope":deep(levels)});
+            if let Some(plain) = plain {
+                body["result"] = plain;
+            }
+            let answered = request(&app, "POST", &format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap()), body).await;
+            assert_eq!(answered.0, StatusCode::OK, "{}", answered.1);
+            let (status, answer) = caller.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!((&answer["result"], &answer["result_envelope"]), (&shown, &deep(levels)), "{levels}");
+        }
+    }
+}
