@@ -378,6 +378,7 @@ async fn protected_update_failures_expose_only_the_allowlisted_fixed_type() {
     assert_eq!(status, StatusCode::CREATED, "{registration}");
 
     for (workflow, request_id, exception_type, expected_type) in [
+        ("protected-large-result", "large-result", "UpdateResultTooLarge", Some("UpdateResultTooLarge")),
         ("protected-decode-failure", "decode-failure", "update_argument_decode_failed", Some("update_argument_decode_failed")),
         ("protected-application-failure", "application-failure", "PrivateApplicationFailure", None),
     ] {
@@ -402,10 +403,7 @@ async fn protected_update_failures_expose_only_the_allowlisted_fixed_type() {
         let (status, receipt) = asked.await.unwrap();
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{receipt}");
         assert_eq!(receipt["failure_message"], "Protected update execution failed.");
-        match expected_type {
-            Some(kind) => assert_eq!(receipt["failure_type"], kind, "{receipt}"),
-            None => assert!(receipt.get("failure_type").is_none(), "{receipt}"),
-        }
+        assert_eq!(receipt["failure_type"], json!(expected_type), "{receipt}");
 
         let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
         let event = history.as_array().unwrap().iter()
@@ -438,7 +436,7 @@ async fn protected_update_failures_expose_only_the_allowlisted_fixed_type() {
     let (status, receipt) = request(&app, "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{receipt}");
     assert_eq!(receipt["failure_message"], "ordinary application failure");
-    assert!(receipt.get("failure_type").is_none(), "{receipt}");
+    assert_eq!(receipt["failure_type"], "OrdinaryApplicationFailure", "{receipt}");
     let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
     let event = history.as_array().unwrap().iter()
         .find(|event| event["event_type"] == "UpdateCompleted")

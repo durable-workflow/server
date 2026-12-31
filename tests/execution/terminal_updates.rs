@@ -136,6 +136,7 @@ pub(super) async fn closed_receipt(
     );
     // A task that was handed out before the close applied it, unanswered.
     assert_eq!(result.1["workflow_sequence"].is_null(), result.1["applied_at"].is_null());
+    assert_eq!(result.1.get("failure_type"), Some(&Value::Null), "the Server closed it: {}", result.1);
     assert!(result.1["closed_at"].is_string());
     assert!(result.1["result_envelope"].is_null());
     let history = run_history(app, &run["workflow_id"], &run["run_id"]).await;

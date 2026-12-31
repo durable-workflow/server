@@ -25,10 +25,13 @@ same status codes:
 - `200` with `update_status: "completed"`: the handler returned.
   `result_envelope` holds the result, including an encoded null.
 - `422` with `update_status: "failed"`: the handler failed, with
-  `failure_id` and `failure_message`. The receipt can also carry the closed,
-  server-owned `failure_type` `update_argument_decode_failed`; protected
-  application-authored failure types remain absent.
-- A rejected update answers with its original rejection status and fields.
+  `failure_id`, `failure_message` and `failure_type`: the type that the worker
+  reported as `exception_type`, or null if it reported none or the Server
+  itself failed the update. A protected update only names
+  `update_argument_decode_failed` or `UpdateResultTooLarge`; any other type is
+  null, because it could tell something of the content.
+- A rejected update answers with its original rejection status and fields. Its
+  `failure_type` is the type that the validator reported, or null.
 
 A read takes the same roles as submitting an update (operator or admin) in the
 request's namespace. It writes nothing: no command, history event or task.
@@ -36,6 +39,9 @@ request's namespace. It writes nothing: no command, history event or task.
 `404` with `reason: "update_not_found"` means no retained update has that id
 for that workflow in the namespace. That includes an update pruned with its
 run. It does not prove the update was never admitted.
+
+The updates in a run's description have the same failure fields, without the
+ones that are null.
 
 The update follows its workflow instance, so it can still be read after a
 continue-as-new hands it to the successor run. `run_id` names the run that
