@@ -176,37 +176,6 @@ pub(super) fn stale_failure(workflow_id: &str, run_id: &str, name: &str, update_
     (StatusCode::CONFLICT, body)
 }
 
-/// `RunCommandContract::forRun` from durable history: the start event holds
-/// every declared contract field, and each declared query and update has a
-/// handler contract.
-pub(super) fn durable_contract(started: &Value) -> bool {
-    const FIELDS: [&str; 9] = ["declared_queries", "declared_query_contracts", "declared_signals",
-        "declared_signal_contracts", "declared_updates", "declared_update_contracts", "declared_entry_method",
-        "declared_entry_mode", "declared_entry_declaring_class"];
-    if !FIELDS.iter().all(|field| started.get(*field).is_some()) {
-        return false;
-    }
-    let lists = ["declared_queries", "declared_query_contracts", "declared_signals", "declared_signal_contracts",
-        "declared_updates", "declared_update_contracts"];
-    if !lists.iter().all(|field| started[*field].is_array()) {
-        return false;
-    }
-    if started["declared_entry_method"] != "handle"
-        || started["declared_entry_mode"] != "canonical"
-        || string_value(&started["declared_entry_declaring_class"]).is_none()
-    {
-        return false;
-    }
-    let covered = |names: &str, contracts: &str| {
-        let handled: Vec<&str> = started[contracts]
-            .as_array()
-            .map(|items| items.iter().filter_map(|item| string_value(&item["name"])).collect())
-            .unwrap_or_default();
-        string_list(&started[names]).iter().all(|name| handled.contains(&name.as_str()))
-    };
-    covered("declared_queries", "declared_query_contracts") && covered("declared_updates", "declared_update_contracts")
-}
-
 /// What one update's validation decided.
 pub(super) enum Validation {
     /// Admit the update under the task's id.
