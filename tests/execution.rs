@@ -1716,8 +1716,10 @@ async fn history_budget_counts_utf8_bytes_before_hydration() {
         Value::Null,
     )
     .await;
-    assert_eq!(history.0, StatusCode::PAYLOAD_TOO_LARGE, "{}", history.1);
-    assert_eq!(history.1["reason"], "history_event_exceeds_page_budget");
+    // 3 Mi characters are 9 MiB: the event has the page to itself.
+    assert_eq!(history.0, StatusCode::OK, "{}", history.1["reason"]);
+    assert_eq!(history.1["events"].as_array().unwrap().len(), 1);
+    assert!(history.1["next_page_token"].is_string(), "{}", history.1["next_page_token"]);
     runtime.close().await;
     database.remove().await;
 }

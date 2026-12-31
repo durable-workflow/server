@@ -37,7 +37,6 @@ const OWN: &[&str] = &[
     "development_parallel_group_unqualified",
     "development_selection_shape_unqualified",
     "history_budget_unavailable",
-    "history_event_exceeds_page_budget",
     "history_sequence_exhausted",
     "invalid_activity_retry_policy",
     "invalid_bound_command_contract",
@@ -193,7 +192,7 @@ mod tests {
             ("a payload that can't be parsed", RuntimeError::Json(json), true),
             ("a column of another type", RuntimeError::Database(Error::Decode("x".into())), true),
             ("a missing row", RuntimeError::Database(Error::RowNotFound), true),
-            ("an event that is too large", refused(StatusCode::PAYLOAD_TOO_LARGE, "history_event_exceeds_page_budget"), true),
+            ("missing events", refused(StatusCode::INTERNAL_SERVER_ERROR, "invalid_history_sequence"), true),
             ("a task payload of another shape", refused(StatusCode::CONFLICT, "invalid_workflow_task_payload"), true),
             ("a refusal with an answer", RuntimeError::Protocol { status: StatusCode::CONFLICT, response: json!({"reason": "child_call_mismatch"}) }, true),
             // On neither list, whatever its status.

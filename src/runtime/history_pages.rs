@@ -1,10 +1,9 @@
 //! History pages for workflow-task polls and continuation requests, as
 //! Server 2.10.0 and Workflow 2.9.0 serve them:
-//! - a poll returns the whole history unless the worker asks for a page size
-//!   or a supported encoding (`WorkflowTaskPoller::fetchHistory`);
-//! - a continuation page holds the requested size, else the configured
-//!   default, bounded by the configured maximum;
-//! - every page holds 1 to 1000 events (`historyPayloadPaginated`);
+//! - a page holds the requested size, else the configured default, bounded by
+//!   the configured maximum;
+//! - every page holds 1 to 1000 events (`historyPayloadPaginated`), and ends
+//!   earlier at 8 MiB of stored payloads (`Backend::HISTORY_PAGE`);
 //! - a worker that accepts gzip or deflate receives a page of 50 or more
 //!   events as one compressed, base64-encoded JSON array, with
 //!   `history_events` left empty (`HistoryPayloadCompression`).
@@ -39,19 +38,9 @@ fn bounded(size: i64) -> i64 {
 }
 
 impl HistoryPages {
-    /// A poll's page size, or `None` for the whole history. An explicit size
-    /// is capped by the maximum. An accepted encoding alone pages at the
-    /// default, as compression is page-oriented.
-    pub(super) fn poll(self, requested: Option<i64>, encoding: Option<&str>) -> Option<i64> {
-        match (requested, encoding) {
-            (Some(size), _) => Some(bounded(size.min(self.max))),
-            (None, Some(_)) => Some(bounded(self.default.min(self.max))),
-            (None, None) => None,
-        }
-    }
-
-    /// `workflowTaskHistory`: `min(history_page_size ?? default, max)`.
-    pub(super) fn continuation(self, requested: Option<i64>) -> i64 {
+    /// The size of a page, of a poll as of a later one:
+    /// `min(history_page_size ?? default, max)`.
+    pub(super) fn size(self, requested: Option<i64>) -> i64 {
         bounded(requested.unwrap_or(self.default).min(self.max))
     }
 }
@@ -134,20 +123,15 @@ mod tests {
     #[test]
     fn page_sizes_follow_the_server_and_bridge() {
         let pages = HistoryPages::default();
-        assert_eq!(pages.poll(None, None), None);
-        assert_eq!(pages.poll(Some(2), None), Some(2));
-        assert_eq!(pages.poll(None, Some("gzip")), Some(500));
-        assert_eq!(pages.poll(Some(800), Some("gzip")), Some(800));
-        assert_eq!(pages.continuation(None), 500);
-        assert_eq!(pages.continuation(Some(7)), 7);
+        assert_eq!(pages.size(None), 500);
+        assert_eq!(pages.size(Some(7)), 7);
         let configured = HistoryPages { default: 2000, max: 300 };
-        assert_eq!(configured.poll(Some(800), None), Some(300));
-        assert_eq!(configured.poll(None, Some("deflate")), Some(300));
-        assert_eq!(configured.continuation(None), 300);
+        assert_eq!(configured.size(Some(800)), 300);
+        assert_eq!(configured.size(None), 300);
         let zero = HistoryPages { default: 0, max: 0 };
-        assert_eq!(zero.poll(Some(5), None), Some(1));
-        assert_eq!(zero.continuation(None), 1);
-        assert_eq!(HistoryPages { default: 5000, max: 9000 }.continuation(None), 1000);
+        assert_eq!(zero.size(Some(5)), 1);
+        assert_eq!(zero.size(None), 1);
+        assert_eq!(HistoryPages { default: 5000, max: 9000 }.size(None), 1000);
         assert_eq!(requested_size(&json!({})).unwrap(), None);
         assert_eq!(requested_size(&json!({"history_page_size": null})).unwrap(), None);
         assert_eq!(requested_size(&json!({"history_page_size": 1000})).unwrap(), Some(1000));

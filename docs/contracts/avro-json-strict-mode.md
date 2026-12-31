@@ -285,7 +285,7 @@ the workflow task:
 | --- | --- |
 | `history_not_inline` | A history payload is an external payload reference or another non-inline envelope. |
 | `history_not_value` | A history payload is not a complete inline Value, for example a protected frame. |
-| `history_over_budget` | A history payload, or one history event, exceeds the inline bound or the history page budget. |
+| `history_over_budget` | A history payload, or one history event, exceeds the inline bound. |
 | `arguments_not_inline`, `arguments_not_value`, `arguments_over_budget` | The same causes in a query's or update's arguments. |
 | `response_over_budget` | The poll answer, shortened to its smallest first page, still exceeds `DW_MAX_PAYLOAD_BYTES`. |
 

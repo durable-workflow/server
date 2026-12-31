@@ -1869,8 +1869,8 @@ first page and for any later token, including one issued before the prune.
 run's history export does. Published PHP Server answers the same empty, final
 page without those two fields, after waiting out `wait_new_event=1`. A retained
 run's page has neither field. Use a history archive taken before the prune to
-read the pruned events. The `413 history_event_exceeds_page_budget` refusal is
-reserved for a retained event larger than one history page.
+read the pruned events. A page ends at 8 MiB of stored payloads, but it always
+holds at least one event, whatever its size.
 
 History export responses are the exception inside the workflow route group:
 `GET /api/workflows/{id}/runs/{runId}/history/export` returns the replay bundle
@@ -3840,7 +3840,7 @@ a setting, restart or replace every Server process that uses it.
 | `DW_WORKER_LONG_POLL_RESERVED_HTTP_WORKERS` | (unset) | Request-pool database connections that worker poll probes leave free for health, readiness and control-plane requests. Unset, none are reserved; the held-poll work listed under [native long-poll capacity](#native-long-poll-capacity) still leaves the request pool's last connection free. |
 | `DW_QUERY_TASK_POLL_MAX_CONCURRENT` | (unset) | Node-wide cap on held query-task and update-validation poll waits, separate from `DW_WORKER_LONG_POLL_MAX_CONCURRENT` so idle workflow and activity polls cannot starve live queries. A pending query is still claimed before a poll waits. Unset, waits are unbounded. |
 | `DW_EXPIRED_WORKFLOW_TASK_RECOVERY_SCAN_LIMIT` | `5` | Most workflow tasks leased to each stale worker that one poll probe recovers, at least 1. |
-| `DW_HISTORY_PAGE_SIZE_DEFAULT` | `500` | Default page size for worker history reads. |
+| `DW_HISTORY_PAGE_SIZE_DEFAULT` | `500` | Page size for worker history reads and workflow polls that name none. A page also ends at 8 MiB of stored payloads. |
 | `DW_HISTORY_PAGE_SIZE_MAX` | `1000` | Maximum page size honored for worker history reads. Every page holds 1 to 1000 events. |
 | `DW_QUERY_TASK_TIMEOUT` | `min(max(DW_WORKER_POLL_TIMEOUT + 15, 40), 55)` | Seconds the control plane waits for a worker query response. The default covers one worker long-poll cycle plus dispatch grace, while the 55-second ceiling preserves time to return a structured failure before the standard client transport deadline. |
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |

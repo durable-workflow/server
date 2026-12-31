@@ -292,7 +292,7 @@ store_methods! {
             let request=json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0,
                 "poll_request_id":format!("rollback-{}",ulid::Ulid::new())});
             let mut tx=self.begin().await.unwrap();
-            let claim=self.claim_in(&mut tx,&request,kind,"1.20",None,None).await.unwrap().unwrap();
+            let claim=self.claim_in(&mut tx,&request,kind,"1.20",None).await.unwrap().unwrap();
             assert_eq!(claim["task_id"],task_id);
             tx.rollback().await.unwrap();
             let row=self.ready_age_row(&task_id).await;

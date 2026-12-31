@@ -3036,7 +3036,7 @@ where
         } else {
             None
         };
-        let page = pages.poll(requested, encoding);
+        let page = pages.size(requested);
         // `WorkerPollFence`: the poll belongs to the registration it is
         // admitted under. One that is not fresh is answered at once,
         // uncached, before any replay.
@@ -3447,7 +3447,7 @@ where
         body: &Value,
         kind: &str,
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         until: tokio::time::Instant,
@@ -3478,7 +3478,7 @@ where
         body: &Value,
         kind: &str,
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         grants: super::avro_json_strict::PollGrants<'_>,
@@ -3510,7 +3510,7 @@ where
         body: &Value,
         kind: &str,
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         request: &super::workflow_poll_requests::WorkflowPollRequest,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         until: tokio::time::Instant,
@@ -3540,7 +3540,7 @@ where
         body: &Value,
         kind: &str,
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         request: &super::workflow_poll_requests::WorkflowPollRequest,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         grants: super::avro_json_strict::PollGrants<'_>,
@@ -3586,10 +3586,9 @@ where
         body: &Value,
         kind: &str,
         protocol_version: &str,
-        page: Option<i64>,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
     ) -> Result<Option<Value>> {
-        self.claim_with_registration(tx,body,kind,protocol_version,page,poll_request,None).await
+        self.claim_with_registration(tx,body,kind,protocol_version,super::history_pages::HistoryPages::default().size(None),poll_request,None).await
     }
 
     pub(super) async fn workflow_history_supported(
@@ -3896,7 +3895,7 @@ where
         body: &Value,
         kind: &str,
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         registration: Option<Arc<DB::Row>>,
     ) -> Result<Option<Value>> {
@@ -3917,7 +3916,7 @@ where
         body: &Value,
         kind: &str,
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         registration: Option<Arc<DB::Row>>,
     ) -> Result<Option<Value>> {
@@ -4482,15 +4481,10 @@ where
                     };
                     if let Some((_, snapshot, key)) = tracked {
                         let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot, after);
-                        let size = page.unwrap_or(super::history_pages::HistoryPages::default().default);
-                        Self::write_workflow_turn_history_page(&mut **tx, &run_id, self.namespace.as_ref(), cursor, size, &key, &mut claim).await?;
+                        Self::write_workflow_turn_history_page(&mut **tx, &run_id, self.namespace.as_ref(), cursor, page, &key, &mut claim).await?;
                         snapshot.write_budget(tx.history_budget, &mut claim);
                     } else {
-                        let (mut events, next) = match page {
-                            Some(size) => Self::history_page_connection_with_total(&mut **tx, &run_id, after, size, Some(last)).await?,
-                            None if after > 0 => Self::history_page_connection_with_total(&mut **tx, &run_id, after, last - after, Some(last)).await?,
-                            None => (Self::whole_history(&mut **tx, &run_id, last).await?, None),
-                        };
+                        let (mut events, next) = Self::history_page_connection_with_total(&mut **tx, &run_id, after, page, Some(last)).await?;
                         Self::present_task_history(&mut **tx, &run_id, self.namespace.as_ref(), &mut events).await?;
                         claim["history_events"] = json!(events);
                         claim["next_history_page_token"] = json!(next);
@@ -4707,7 +4701,7 @@ where
         pages: super::history_pages::HistoryPages,
         protocol: &str,
     ) -> Result<Value> {
-        let size = pages.continuation(super::history_pages::requested_size(&body)?);
+        let size = pages.size(super::history_pages::requested_size(&body)?);
         let encoding = super::history_pages::requested(&body)?;
         let mut tx = self.begin_read().await?;
         let task = self.task_row(&mut tx, task_id).await?;
@@ -7894,8 +7888,6 @@ where
         Self::with_signal_sequences_at(connection, run_id, events, snapshot).await
     }
 
-    /// A poll's whole history, read in bounded pages: published PHP sends
-    /// every event unless the worker asks for pages.
     /// `WorkflowTaskPoller::historyEventsWithSignalArgumentEnvelopes`: the
     /// history a worker reads shows a consumed signal's workflow sequence on
     /// its `SignalReceived`, from the signal's record. The run's own history
@@ -7967,23 +7959,6 @@ where
         Ok(())
     }
 
-    async fn whole_history(connection: &mut DB::Connection, run_id: &str, last: i64) -> Result<Vec<Value>> {
-        let mut events = Vec::new();
-        let mut after = 0;
-        loop {
-            let (page, next) = Self::history_page_connection_with_total(
-                &mut *connection, run_id, after, 1000, (after == 0).then_some(last),
-            ).await?;
-            if let Some(last) = page.last() {
-                after = last["sequence"].as_i64().unwrap_or(after);
-            }
-            events.extend(page);
-            if next.is_none() {
-                return Ok(events);
-            }
-        }
-    }
-
     pub(super) async fn history_page_connection(
         connection: &mut DB::Connection,
         run_id: &str,
@@ -8048,17 +8023,13 @@ where
             // Server #1365: retention deletes a pruned run's events and keeps
             // its `last_history_sequence`. No event remains to page, as
             // published PHP's query finds none, so the page is empty and
-            // final. Only a retained event larger than the page budget is
-            // refused.
+            // final. A retained run whose events are missing is refused.
             let pruned = Self::query("SELECT details_pruned_at FROM workflow_runs WHERE id=$1")
                 .bind(run_id).fetch_one(&mut *connection).await?;
             if DB::optional_instant(&pruned, "details_pruned_at")?.is_some() {
                 return Ok((Vec::new(), None));
             }
-            return Err(refuse(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "history_event_exceeds_page_budget",
-            ));
+            return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_history_sequence"));
         }
         let next = (last < total).then_some(last);
         Ok((

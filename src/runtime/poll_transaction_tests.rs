@@ -139,7 +139,8 @@ store_methods! {
             let row = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).fetch_one(&self.pool).await.unwrap();
             assert_eq!(DB::string(&row,"status").unwrap(), "ready");
-            assert!(DB::optional_string(&row,"last_claim_error").unwrap().unwrap().contains("history_event_exceeds_page_budget"));
+            let error = DB::optional_string(&row,"last_claim_error").unwrap().unwrap();
+            assert!(error.contains("history_budget_unavailable"), "{error}");
             assert_eq!(DB::number(&row,"attempt_count").unwrap(), 0);
             assert!(DB::optional_string(&row,"lease_owner").unwrap().is_none());
             assert!(DB::optional_instant(&row,"lease_expires_at").unwrap().is_none());
@@ -369,7 +370,7 @@ store_methods! {
         // optimization cannot bypass that fallback.
         let body = json!({"worker_id":"fence-reuse","task_queue":"fence-reuse"});
         let mut tx = self.begin().await.unwrap();
-        let (claimed,reads) = super::sql_counts::measure(self.claim_in(&mut tx,&body,"activity","1.20",None,None)).await;
+        let (claimed,reads) = super::sql_counts::measure(self.claim_in(&mut tx,&body,"activity","1.20",None)).await;
         assert!(claimed.unwrap().is_none());
         assert_eq!(reads.count(super::worker_poll_fence::FENCE_REGISTRATION),1);
         tx.rollback().await.unwrap();
