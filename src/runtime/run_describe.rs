@@ -14,6 +14,7 @@ use super::{
     transaction::Transaction,
 };
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
@@ -194,8 +195,13 @@ where
             (super::export_waits::WAITS_SQL, super::export_waits::WAITS),
             (export::SUMMARY_SQL, export::SUMMARY),
         ] {
-            let rows = Self::query(sql).bind(run_id).fetch_all(&mut *tx).await?;
-            sections.push(rows.iter().map(|row| export::row_json::<DB>(row, columns)).collect::<Result<Vec<_>>>()?);
+            let mut rows = Self::query(sql).bind(run_id).fetch(&mut *tx);
+            let mut section = Vec::new();
+            while let Some(row) = rows.try_next().await? {
+                section.push(export::row_json::<DB>(&row, columns)?);
+            }
+            drop(rows);
+            sections.push(section);
         }
         let mut memo = Vec::new();
         for row in Self::query(DB::MEMO_READ).bind(run_id).fetch_all(&mut *tx).await? {

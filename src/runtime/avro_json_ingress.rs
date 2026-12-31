@@ -1641,8 +1641,8 @@ mod tests {
         let bundle = runtime
             .history_export("completion-identity", run_id, None, None)
             .await
-            .unwrap()
-            .to_string();
+            .unwrap();
+        let bundle = String::from_utf8(bundle).unwrap();
         assert!(bundle.contains(SORTED), "{bundle}");
         assert!(!bundle.contains(REVERSED) && !bundle.contains("avro-json"));
         runtime.close().await;
