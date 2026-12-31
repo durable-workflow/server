@@ -266,7 +266,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"], json!({"failure":["The failure field is required."],"failure.message":["The failure.message field is required."]}));
     let (status, body) = complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1,
-        "failure":{"message":"too small","validation_errors":{"v":["too small"]}}})).await;
+        "failure":{"message":"too small","type":"TooSmall","validation_errors":{"v":["too small"]}}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["outcome"], "rejected");
     assert_eq!(body["reason"], "update_validator_rejected");
@@ -280,6 +280,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
         ("update_status", json!("rejected")),
         ("command_status", json!("rejected")),
         ("message", json!("too small")),
+        ("failure_type", json!("TooSmall")),
         ("validation_errors", json!({"v":["too small"]})),
         ("update_validation_attempt", json!(1)),
         ("update_id", json!(id)),
@@ -287,6 +288,12 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     ] {
         assert_eq!(rejected[field], expected, "{field}: {rejected}");
     }
+    // A later read and the run's description name the same type.
+    let (status, read) = request(&app, "GET", &format!("/api/workflows/validated/updates/{id}"), Value::Null).await;
+    assert_eq!((status, &read["failure_type"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("TooSmall")), "{read}");
+    let (_, run) = request(&app, "GET", "/api/workflows/validated", Value::Null).await;
+    let entry = run["updates"].as_array().unwrap().iter().find(|entry| entry["id"] == json!(id)).unwrap();
+    assert_eq!(entry["failure_type"], "TooSmall", "{entry}");
     let (status, again) = complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1,
         "failure":{"message":"again"}})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");

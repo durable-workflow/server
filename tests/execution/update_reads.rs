@@ -81,6 +81,53 @@ async fn an_update_is_read_later_by_id_without_admitting_another() {
     database.remove().await;
 }
 
+/// The update in the run's description.
+async fn described(app: &Router, workflow: &str, update: &Value) -> Value {
+    let (status, body) = request(app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["updates"].as_array().unwrap().iter().find(|entry| entry["id"] == *update).unwrap_or_else(|| panic!("no {update}: {body}")).clone()
+}
+
+/// The caller learns the type the handler's failure had (Server #2342): from
+/// the call that waits, from a later read and from the run's description.
+#[tokio::test]
+async fn every_answer_about_a_failed_update_names_the_failures_type() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let (status, body) = request(&app, "POST", "/api/worker/register", json!({"worker_id":"failing","task_queue":"test",
+        "runtime":"python","supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["workflow_updates"],
+        "workflow_command_contracts":{"echo":{"signals":[],"queries":[],"updates":["u"],"update_validators":[],
+            "update_contracts":[{"name":"u","parameters":[]}]}}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    start(&app, "failing").await;
+    let task = poll(&app, "failing", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (key, kind) in [("typed", json!("CardDeclined")), ("large", json!("UpdateResultTooLarge")), ("untyped", Value::Null)] {
+        let caller = {
+            let app = app.clone();
+            let body = json!({"input":envelope(Payload::Array(vec![])),"wait_for":"completed","wait_timeout_seconds":30,"request_id":key});
+            tokio::spawn(async move { request(&app, "POST", "/api/workflows/failing/update/u", body).await })
+        };
+        let task = poll_with_timeout(&app, "failing", "workflow", 5).await;
+        let id = applied_update(&task);
+        let mut failure = json!({"type":"fail_update","update_id":id,"message":"no luck"});
+        if !kind.is_null() {
+            failure["exception_type"] = kind.clone();
+        }
+        let (status, body) = finish_task(&app, &task, json!([failure])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answered = caller.await.unwrap();
+        let read = request(&app, "GET", &format!("/api/workflows/failing/updates/{}", id.as_str().unwrap()), Value::Null).await;
+        for (status, answer) in [answered, read] {
+            assert_eq!((status, &answer["failure_message"], answer.get("failure_type")),
+                (StatusCode::UNPROCESSABLE_ENTITY, &json!("no luck"), Some(&kind)), "{answer}");
+        }
+        let entry = described(&app, "failing", &id).await;
+        assert_eq!((&entry["failure_message"], entry.get("failure_type")), (&json!("no luck"), Some(&kind).filter(|kind| !kind.is_null())), "{entry}");
+    }
+}
+
 // A completed update's result arrives only as the stored envelope. Every read
 // projects it into JSON `result`, as published PHP returns a completed
 // update's decoded result, and keeps the envelope unchanged (Server #1701).

@@ -524,9 +524,7 @@ where
         let message = DB::optional_string(task, "rejection_message")?.unwrap_or_else(|| "Synchronous update validation failed.".into());
         let errors = validation_errors(&DB::optional_document_row(task, "validation_errors")?.unwrap_or(Value::Null));
         let mut failure = broker_failure(request.workflow_id, request.run_id, request.name, &reason, &message, errors.clone(), &task_id, false);
-        if let Some(kind) = DB::optional_string(task, "failure_type")? {
-            failure["failure_type"] = json!(kind);
-        }
+        failure["failure_type"] = json!(DB::optional_string(task, "failure_type")?);
         failure["update_validation_attempt"] = json!(DB::number(task, "attempt_count")?);
         if status == "rejected" && (reason == VALIDATOR_REJECTED || request.protected && reason == "invalid_update_arguments") {
             return Ok(Validation::Rejected { failure, validation_errors: Value::Object(errors) });
