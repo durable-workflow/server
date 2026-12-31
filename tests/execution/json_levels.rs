@@ -158,8 +158,11 @@ fn a_deep_payload_is_shown_only_in_its_envelope() {
 
 async fn deep_answers() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
     query_worker(&app, "worker").await;
+    // The test router can't add it to a body that nests this deep.
+    let token = runtime.current_registration_token("default", "worker").await.unwrap();
     for (levels, shown) in [(24, json_lists(24)), (25, Value::Null), (1024, Value::Null)] {
         let path = format!("/api/workflows/deep-{levels}");
         let (status, started) = request(&app, "POST", "/api/workflows", json!({"workflow_id":format!("deep-{levels}"),
@@ -185,7 +188,8 @@ async fn deep_answers() {
                 async move { request(&app, "POST", &path, input).await }
             });
             let claim = await_query(&app, "worker").await;
-            let mut body = json!({"lease_owner":"worker","query_task_attempt":claim["query_task_attempt"],"result_envelope":lists(levels)});
+            let mut body = json!({"lease_owner":"worker","query_task_attempt":claim["query_task_attempt"],"result_envelope":lists(levels),
+                "registration_token":token});
             if let Some(plain) = plain {
                 body["result"] = plain;
             }
