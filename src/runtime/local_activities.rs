@@ -264,18 +264,6 @@ fn retry_policy_shape(command: &Value, index: usize, errors: &mut Errors) {
     };
     let path = format!("commands.{index}.retry_policy");
     unknown_fields(raw, &RETRY_POLICY_FIELDS, &path, "local activity retry policy", errors);
-    if let Some(types) = raw.get("non_retryable_error_types").and_then(Value::as_array) {
-        let mut unique: Vec<&Value> = Vec::new();
-        for entry in types {
-            if !unique.contains(&entry) {
-                unique.push(entry);
-            }
-        }
-        if unique.len() != types.len() {
-            errors.set(format!("{path}.non_retryable_error_types"),
-                "Local activity retry policy non_retryable_error_types must not contain duplicates.");
-        }
-    }
 }
 
 /// `normalizeLocalActivityHeartbeats`.
@@ -319,8 +307,12 @@ fn heartbeats(value: Option<&Value>, attempt_path: &str, errors: &mut Errors) ->
                 errors.set(format!("{path}.details.blob"), crate::codec::CodecError::TooManyLevels.to_string());
             } else if details.is_object() {
                 entry["details"] = details;
+            } else if details.is_array() {
+                // The progress of a heartbeat is an object. A list is its
+                // `details`, as in an ordinary activity's heartbeat.
+                entry["details"] = json!({"details": details});
             } else {
-                errors.set(format!("{path}.details"), "Local activity heartbeat details must be an object when provided.");
+                errors.set(format!("{path}.details"), "Local activity heartbeat details must be a list or an object when provided.");
             }
         }
         normalized.push(entry);
@@ -351,10 +343,6 @@ fn attempts(command: &Value, outcome: &str, terminal_non_retryable: Option<bool>
     }
     let schedule: Vec<i64> = policy.and_then(|policy| policy.get("backoff_seconds")).and_then(Value::as_array)
         .map(|entries| entries.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
-    if schedule.len() as i64 > (max_attempts - 1).max(0) {
-        errors.set(format!("commands.{index}.retry_policy.backoff_seconds"),
-            "Local activity retry backoff entries must not exceed the number of possible retries.");
-    }
     let mut normalized = Vec::new();
     let mut identities = HashSet::new();
     let mut heartbeat_count = 0;

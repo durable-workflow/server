@@ -87,7 +87,7 @@ const RULES: &Rules = &[
     ("commands.*.attempts.*.retry_reason", &[NUL, STR, one_of(&["failure", "timeout", "cold_replay"])]),
     ("commands.*.attempts.*.backoff_seconds", &[NUL, INT, min(0)]),
     ("commands.*.attempts.*.heartbeats", &[NUL, LIST, max(1000)]),
-    ("commands.*.attempts.*.heartbeats.*.details", &[NUL, OBJ]),
+    ("commands.*.attempts.*.heartbeats.*.details", &[NUL, Rule::ListOrObject]),
     ("commands.*.attempts.*.heartbeats.*.elapsed_ms", &[NUL, INT, min(0)]),
     ("commands.*.worker_session", &[NUL, OBJ]),
     ("commands.*.worker_session.session_id", &[NUL, STR, max(255)]),
