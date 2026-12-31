@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::OwnedSemaphorePermit;
 
-pub(super) const STORED_PREFIX: &str = "dw-native-external-payload-v1:";
+pub(super) use crate::external_payload::STORED_PREFIX;
 
 pub(crate) struct PreparedExternal {
     pub(super) reference: Reference,

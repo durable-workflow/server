@@ -8,7 +8,6 @@
 use super::{Result, refuse};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 pub(super) const VERSION: i64 = 1;
 pub(super) const CAPABILITY: &str = "activity_workflow_continuation";
@@ -143,9 +142,7 @@ const RECEIPT: &str = "activity_workflow_continuation_v1";
 /// Object ordering is transport spelling, while every supplied field and
 /// array position belongs to the exact authored request.
 pub(super) fn request_hash(body: &Value, protocol: Option<&str>) -> String {
-    let mut canonical = body.clone();
-    canonical.sort_all_objects();
-    Sha256::digest(json!({"request": canonical, "protocol": protocol}).to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+    super::json_order::request_digest(&json!({"request": body, "protocol": protocol}))
 }
 
 store_methods! {

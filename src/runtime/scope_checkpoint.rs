@@ -23,7 +23,6 @@ use super::{Result, RuntimeError};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 /// The checkpoint fields Server validates before the completion's own rules,
 /// in its order (`mutateWorkflowTaskCommands`).
@@ -153,14 +152,6 @@ pub(super) fn start_turn(task_payload: &Value, attempt: &Value) -> Option<Value>
 /// workflow has passed all of them.
 pub(super) fn finished_local_activities(commands: &[Value]) -> usize {
     commands.iter().rposition(|command| command["type"] == super::local_activities::COMMAND).map_or(0, |last| last + 1)
-}
-
-/// The prefix's identity for retries: SHA-256 over its commands' JSON, with
-/// keys sorted so that a retry's key order does not change it.
-fn fingerprint(commands: &[Value]) -> String {
-    // A `Value` always serializes.
-    let encoded = serde_json::to_vec(&super::json_order::sorted_keys(&Value::Array(commands.to_vec()))).unwrap_or_default();
-    super::bundle_verifier::hex(&Sha256::digest(&encoded))
 }
 
 /// A context's RFC 3339 instant.
@@ -373,7 +364,7 @@ store_methods! {
             tx.rollback().await?;
             return refusal(&invalid_commands);
         }
-        let fingerprint = fingerprint(commands);
+        let fingerprint = super::json_order::request_digest(&json!(commands));
         // The claim, read in this transaction.
         let expires = DB::optional_instant(&task, "lease_expires_at")?;
         if DB::string(&task, "task_type")? != "workflow" || DB::string(&task, "status")? != "leased"

@@ -27,6 +27,7 @@
 use super::external_resolution::PreparedCommands;
 use super::validation::{self, Rule};
 use super::local_activities::PreparedFields;
+use super::json_order::request_digest;
 use super::prepared_local::{Capability, refused};
 use super::store::{id, now};
 use super::transaction::Transaction;
@@ -34,7 +35,6 @@ use super::{Result, RuntimeError, refuse};
 use axum::http::StatusCode;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 /// The task payload key of each prepared attempt's issued authority.
 const CLAIMS_KEY: &str = "_server_prepared_local_activity_claims";
@@ -105,12 +105,6 @@ fn instant(value: &Value) -> Option<DateTime<Utc>> {
 
 fn optional_iso(at: Option<DateTime<Utc>>) -> Value {
     at.map_or(Value::Null, |at| json!(iso(at)))
-}
-
-fn sha256(value: &Value) -> String {
-    // A `Value` always serializes.
-    let encoded = serde_json::to_vec(&super::json_order::sorted_keys(value)).unwrap_or_default();
-    super::bundle_verifier::hex(&Sha256::digest(&encoded))
 }
 
 /// A descriptor after `normalizeDescriptor` (contract 1).
@@ -189,7 +183,7 @@ fn descriptor(raw: &Value, external: &PreparedCommands) -> Option<Descriptor> {
         cancellation_scope_id,
         cancellation_cleanup,
         grouped,
-        fingerprint: sha256(&normalized),
+        fingerprint: request_digest(&normalized),
     })
 }
 
@@ -2209,7 +2203,7 @@ store_methods! {
         let Some(report) = report else {
             return refusal("invalid_local_activity_outcome");
         };
-        let fingerprint = sha256(report);
+        let fingerprint = request_digest(report);
         let (attempt_row, execution_row, run, task) = match Self::attempt_context(tx, attempt_id).await? {
             Ok(rows) => rows,
             Err(reason) => return refusal(reason),
