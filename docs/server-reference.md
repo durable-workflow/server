@@ -1553,7 +1553,7 @@ Every query failure has the query response shape (`workflow_id`, `run_id`,
 | 422 | `invalid_query_arguments` | The arguments do not match the declared query contract; `validation_errors` lists each problem. |
 | 409 | `query_worker_unavailable` | No active worker on the task queue accepts query tasks. The request first waits up to `DW_QUERY_TASK_TIMEOUT` for one to register. Start or register a query-capable worker. |
 | 409 | `query_worker_incompatible` | Query-capable workers exist, but none advertise the workflow type, the run's build compatibility or its recorded definition fingerprint. Refused at once. Deploy a compatible worker. |
-| 429 | `query_task_queue_full` | The task queue already holds 1024 pending queries. Retry later. |
+| 429 | `query_task_queue_full` | The namespace already has 16 open queries. Retry shortly. |
 | 409 | worker-supplied, default `query_rejected` | The worker failed the query; `message` carries its explanation. |
 | 504 | `query_task_not_claimed` | No compatible worker claimed the query before its deadline, for example because every worker was busy. If the route disappeared meanwhile, the route's 409 reason is returned instead. Safe to retry. |
 | 504 | `query_worker_execution_timeout` | A worker claimed the query but did not answer before the deadline, for example during a long replay. The message names the worker. Retry, or raise `DW_QUERY_TASK_TIMEOUT` for runs with long histories. |
