@@ -161,8 +161,8 @@ where
                 (Some(status), _) if open(status) => child.child_run,
                 _ => continue,
             };
-            Self::query("INSERT INTO dw_child_supervisions(id,namespace,supervising_workflow_run_id,transferred_from_workflow_run_id,workflow_link_id,parent_workflow_instance_id,parent_workflow_run_id,sequence,child_workflow_instance_id,child_workflow_run_id,parent_close_policy,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
-                .bind(id()).bind(namespace).bind(continued).bind(closing).bind(&child.link_id)
+            Self::query("INSERT INTO dw_child_supervisions(id,namespace,supervising_workflow_run_id,workflow_link_id,parent_workflow_instance_id,parent_workflow_run_id,sequence,child_workflow_instance_id,child_workflow_run_id,parent_close_policy,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+                .bind(id()).bind(namespace).bind(continued).bind(&child.link_id)
                 .bind(&child.parent_instance).bind(&child.parent_run).bind(DB::optional_integer(child.sequence))
                 .bind(&child.child_instance).bind(&current).bind(&child.policy)
                 .bind(DB::bind_time(at)).bind(DB::bind_time(at))

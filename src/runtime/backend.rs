@@ -527,21 +527,10 @@ pub(super) trait Backend: Database {
     const STREAM_ITEMS_WINDOW: &str = "SELECT * FROM workflow_durable_stream_items WHERE stream_id=$1 AND \"offset\">=$2 ORDER BY \"offset\" LIMIT $3";
     const STREAM_SWEEP_BOUNDARY: &str = "SELECT \"offset\" FROM workflow_durable_stream_items WHERE stream_id=$1 ORDER BY \"offset\" LIMIT 1 OFFSET $2";
     const STREAM_SWEEP_THROUGH: &str = "DELETE FROM workflow_durable_stream_items WHERE stream_id=$1 AND \"offset\"<=$2";
-    // Durable stream items, and streams, holding an external payload
-    // reference, which native does not settle (Server #774). PostgreSQL
-    // stores these payloads as `json`, matched through its text.
-    const STREAM_ITEM_REFERENCES: &str = concat!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE stream_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload::text"), ")");
-    const RUN_STREAM_REFERENCES: &str = concat!(
-        "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload::text"), "))",
-        "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE workflow_run_id=$2 AND ", super::retention::reference!("metadata::text"), ")"
-    );
     // The namespace's stream rows holding an external reference, which
     // native's namespace delete does not settle ($1-$3 bind the namespace).
-    const NAMESPACE_STREAM_REFERENCES: &str = concat!(
-        "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE namespace=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload::text"), "))",
-        "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE namespace=$2 AND ", super::retention::reference!("metadata::text"), ")",
-        "+(SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE namespace=$3 AND ", super::retention::reference!("payload_blob"), ")"
-    );
+    const NAMESPACE_MESSAGE_REFERENCES: &str =
+        concat!("SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE namespace=$1 AND ", super::retention::reference!("payload_blob"));
     // `duplicateBridgeCommand`: the latest accepted command PHP recorded for
     // this adapter, action, key and target name ($6 names the target field),
     // filtered in the database as PHP's JSON-path query is. PHP's bridge
@@ -692,16 +681,8 @@ WHERE (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND 
 ORDER BY t.available_order,t.id LIMIT 100
 "#;
     const SELECTION_RESOLUTION_SQL: &str = "SELECT sequence,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='SelectionResolved' AND json_extract(payload,'$.selection_group_id')=$2 ORDER BY sequence DESC LIMIT 1";
-    const STREAM_ITEM_REFERENCES: &str = concat!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE stream_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), ")");
-    const RUN_STREAM_REFERENCES: &str = concat!(
-        "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), "))",
-        "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE workflow_run_id=$2 AND ", super::retention::reference!("metadata"), ")"
-    );
-    const NAMESPACE_STREAM_REFERENCES: &str = concat!(
-        "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE namespace=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), "))",
-        "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE namespace=$2 AND ", super::retention::reference!("metadata"), ")",
-        "+(SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE namespace=$3 AND ", super::retention::reference!("payload_blob"), ")"
-    );
+    const NAMESPACE_MESSAGE_REFERENCES: &str =
+        concat!("SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE namespace=$1 AND ", super::retention::reference!("payload_blob"));
     const BRIDGE_COMMAND: &str = "SELECT workflow_run_id,resolved_workflow_run_id FROM workflow_commands WHERE workflow_instance_id=$1 AND command_type=$2 AND status='accepted' AND json_extract(context,'$.server.metadata.adapter')=$3 AND json_extract(context,'$.server.metadata.action')=$4 AND json_extract(context,'$.server.metadata.idempotency_key')=$5 AND json_extract(context,'$.server.metadata.'||$6)=$7 AND (request_id IS NULL OR request_id=$8) ORDER BY accepted_at DESC,command_sequence DESC LIMIT 1";
     const REPAIR_COUNTER_MAX: i64 = i64::MAX;
     const ACTIVITY_OPEN_TASK_SQL: &str = "SELECT * FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='activity' AND status IN ('ready','leased') AND json_extract(payload,'$.activity_execution_id')=$2 ORDER BY id LIMIT 1";
@@ -1051,16 +1032,8 @@ impl Backend for MySql {
     const STREAM_ITEMS_WINDOW: &str = "SELECT * FROM workflow_durable_stream_items WHERE stream_id=$1 AND `offset`>=$2 ORDER BY `offset` LIMIT $3";
     const STREAM_SWEEP_BOUNDARY: &str = "SELECT `offset` FROM workflow_durable_stream_items WHERE stream_id=$1 ORDER BY `offset` LIMIT 1 OFFSET $2";
     const STREAM_SWEEP_THROUGH: &str = "DELETE FROM workflow_durable_stream_items WHERE stream_id=$1 AND `offset`<=$2";
-    const STREAM_ITEM_REFERENCES: &str = concat!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE stream_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), ")");
-    const RUN_STREAM_REFERENCES: &str = concat!(
-        "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), "))",
-        "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE workflow_run_id=$2 AND ", super::retention::reference!("metadata"), ")"
-    );
-    const NAMESPACE_STREAM_REFERENCES: &str = concat!(
-        "SELECT (SELECT COUNT(*) FROM workflow_durable_stream_items WHERE namespace=$1 AND (payload_reference IS NOT NULL OR ", super::retention::reference!("payload"), "))",
-        "+(SELECT COUNT(*) FROM workflow_durable_streams WHERE namespace=$2 AND ", super::retention::reference!("metadata"), ")",
-        "+(SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE namespace=$3 AND ", super::retention::reference!("payload_blob"), ")"
-    );
+    const NAMESPACE_MESSAGE_REFERENCES: &str =
+        concat!("SELECT COUNT(*) FROM workflow_inbound_stream_items WHERE namespace=$1 AND ", super::retention::reference!("payload_blob"));
     const READ_SNAPSHOT_BEGIN: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
     // WITH CONSISTENT SNAPSHOT keeps the session's isolation and is ignored
     // outside REPEATABLE READ. SET TRANSACTION without SESSION or GLOBAL

@@ -165,8 +165,7 @@ Rollback and audit:
 - A failed or interrupted import commits no partial rows.
 - Retrying the same bundle is idempotent by `run_id` plus `dedupe_key`.
 - The server stores `import_source=embedded_v2`, `import_id`,
-  `import_dedupe_key`, `import_contract_version` and `imported_at` with each
-  imported run, and `engine_source=embedded_v2_import` in its summary.
+  `import_dedupe_key` and `imported_at` with each imported run, and `engine_source=embedded_v2_import` in its summary.
 - Describing an imported run, listing workflows and listing a workflow's runs
   return `engine_source`, `import_source` and `import_id`. Runs the server
   started itself don't have these fields.

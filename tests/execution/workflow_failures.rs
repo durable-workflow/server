@@ -167,7 +167,7 @@ async fn workflow_failure_resolves_original_child_failure_and_one_parent_wakeup(
     assert!(resolved["payload"].get("exception_type").is_none());
     assert_eq!(resolved["payload"]["exception"], failure["exception"]);
     assert_ne!(failure["failure_id"], activity_failure);
-    assert_eq!(task_retry::rows(&database,"SELECT COUNT(*) FROM workflow_child_calls c JOIN workflow_failures f ON f.id=c.failure_reference AND f.workflow_run_id=c.resolved_child_run_id WHERE c.status='failed' AND f.propagation_kind='terminal'").await,1);
+    assert_eq!(task_retry::rows(&database,"SELECT COUNT(*) FROM workflow_child_calls c JOIN workflow_failures f ON f.workflow_run_id=c.resolved_child_run_id WHERE c.status='failed' AND f.propagation_kind='terminal'").await,1);
     assert_eq!(
         resolved["payload"]["child_workflow_run_id"],
         child["run_id"]

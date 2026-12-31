@@ -73,7 +73,6 @@ CREATE TABLE IF NOT EXISTS `dw_child_supervisions` (
   `id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
   `namespace` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
   `supervising_workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `transferred_from_workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
   `workflow_link_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
   `parent_workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
   `parent_workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -85,7 +84,6 @@ CREATE TABLE IF NOT EXISTS `dw_child_supervisions` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `dw_child_supervisions_run_link` (`supervising_workflow_run_id`,`workflow_link_id`),
-  KEY `dw_child_supervisions_link` (`workflow_link_id`),
   KEY `dw_child_supervisions_child` (`child_workflow_instance_id`),
   KEY `dw_child_supervisions_namespace` (`namespace`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -129,7 +127,6 @@ CREATE TABLE IF NOT EXISTS `workflow_commands` (
   KEY `workflow_commands_requested_workflow_run_id_index` (`requested_workflow_run_id`),
   KEY `workflow_commands_resolved_workflow_run_id_index` (`resolved_workflow_run_id`),
   KEY `workflow_commands_command_type_index` (`command_type`),
-  KEY `workflow_commands_source_index` (`source`),
   KEY `workflow_commands_status_index` (`status`),
   KEY `workflow_commands_command_sequence_index` (`command_sequence`),
   CONSTRAINT `dw_json_text_1365410084c0cd12ed37` CHECK (json_valid(`context`))
@@ -151,7 +148,6 @@ CREATE TABLE IF NOT EXISTS `dw_external_payload_deletions` (
   `storage_uri` text COLLATE utf8mb4_unicode_ci NOT NULL,
   `storage_uri_sha256` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
   `storage_policy` longtext COLLATE utf8mb4_unicode_ci NOT NULL,
-  `attempts` bigint NOT NULL DEFAULT '0',
   `failure_code` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `created_at` datetime(6) NOT NULL,
   `updated_at` datetime(6) NOT NULL,
@@ -200,7 +196,6 @@ CREATE TABLE IF NOT EXISTS `workflow_runs` (
   `import_source` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `import_id` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `import_dedupe_key` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `import_contract_version` smallint unsigned DEFAULT NULL,
   `imported_at` timestamp(6) NULL DEFAULT NULL,
   `cancellation_request_command_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `cancellation_requested_at` timestamp(6) NULL DEFAULT NULL,
@@ -211,15 +206,9 @@ CREATE TABLE IF NOT EXISTS `workflow_runs` (
   `cancellation_scope_recovery_until` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_runs_workflow_instance_id_run_number_unique` (`workflow_instance_id`,`run_number`),
-  KEY `workflow_runs_business_key_index` (`business_key`),
   KEY `workflow_runs_sticky_worker_id_index` (`sticky_worker_id`),
   KEY `workflow_runs_sticky_until_index` (`sticky_until`),
-  KEY `workflow_runs_archived_at_index` (`archived_at`),
-  KEY `workflow_runs_archive_command_id_index` (`archive_command_id`),
   KEY `workflow_runs_import_source_index` (`import_source`),
-  KEY `workflow_runs_import_id_index` (`import_id`),
-  KEY `workflow_runs_import_dedupe_key_index` (`import_dedupe_key`),
-  KEY `workflow_runs_imported_at_index` (`imported_at`),
   KEY `workflow_runs_prom_metrics_queue_idx` (`namespace`,`queue`),
   KEY `workflow_runs_namespace_status_quota_idx` (`namespace`,`status`),
   KEY `workflow_runs_cancellation_request_command_id_index` (`cancellation_request_command_id`),
@@ -325,10 +314,8 @@ CREATE TABLE IF NOT EXISTS `dw_query_cache` (
 CREATE TABLE IF NOT EXISTS `dw_run_command_contracts` (
   `workflow_run_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
   `namespace` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_type` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
   `contract` longtext COLLATE utf8mb4_unicode_ci NOT NULL,
   `worker_id` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `workflow_task_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
   `bound_at` datetime(6) NOT NULL,
   PRIMARY KEY (`workflow_run_id`),
   KEY `dw_run_command_contracts_namespace` (`namespace`)
@@ -359,7 +346,6 @@ CREATE TABLE IF NOT EXISTS `workflow_history_events` (
   `recorded_at` timestamp(6) NULL DEFAULT NULL,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
-  `recorded_at_utc` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_history_events_workflow_run_id_sequence_unique` (`workflow_run_id`,`sequence`),
   KEY `workflow_history_events_workflow_task_id_index` (`workflow_task_id`),
@@ -454,7 +440,6 @@ CREATE TABLE IF NOT EXISTS `workflow_update_validation_tasks` (
   `workflow_type` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
   `task_queue` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
   `compatibility` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `workflow_definition_fingerprint` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `update_name` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
   `request_id` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
   `input_hash` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -469,7 +454,6 @@ CREATE TABLE IF NOT EXISTS `workflow_update_validation_tasks` (
   `rejection_message` text COLLATE utf8mb4_unicode_ci,
   `failure_type` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `validation_errors` longtext COLLATE utf8mb4_bin,
-  `approved_at` timestamp(6) NULL DEFAULT NULL,
   `rejected_at` timestamp(6) NULL DEFAULT NULL,
   `failed_at` timestamp(6) NULL DEFAULT NULL,
   `timed_out_at` timestamp(6) NULL DEFAULT NULL,
@@ -478,12 +462,9 @@ CREATE TABLE IF NOT EXISTS `workflow_update_validation_tasks` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_update_validation_tasks_idempotency_key_unique` (`idempotency_key`),
   KEY `workflow_update_validation_poll_index` (`namespace`,`task_queue`,`status`,`created_at`),
-  KEY `workflow_update_validation_tasks_workflow_instance_id_index` (`workflow_instance_id`),
   KEY `workflow_update_validation_tasks_workflow_run_id_index` (`workflow_run_id`),
-  KEY `workflow_update_validation_tasks_workflow_type_index` (`workflow_type`),
   KEY `workflow_update_validation_tasks_task_queue_index` (`task_queue`),
   KEY `workflow_update_validation_tasks_compatibility_index` (`compatibility`),
-  KEY `workflow_update_validation_tasks_update_name_index` (`update_name`),
   KEY `workflow_update_validation_tasks_status_index` (`status`),
   KEY `workflow_update_validation_tasks_lease_owner_index` (`lease_owner`),
   KEY `workflow_update_validation_tasks_lease_expires_at_index` (`lease_expires_at`),
@@ -571,13 +552,6 @@ CREATE TABLE IF NOT EXISTS `dw_workflow_turn_inputs` (
   CONSTRAINT `dw_workflow_turn_inputs_chk_1` CHECK ((`application_ordinal` > 0))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS `migrations` (
-  `id` int unsigned NOT NULL AUTO_INCREMENT,
-  `migration` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `batch` int NOT NULL,
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
 CREATE TABLE IF NOT EXISTS `runtime_credentials` (
   `id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
   `name` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
@@ -594,8 +568,6 @@ CREATE TABLE IF NOT EXISTS `runtime_credentials` (
   `updated_at` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `runtime_credentials_token_hash_unique` (`token_hash`),
-  KEY `runtime_credentials_tenant_index` (`tenant`),
-  KEY `runtime_credentials_expires_at_index` (`expires_at`),
   KEY `runtime_credentials_revoked_at_index` (`revoked_at`),
   CONSTRAINT `dw_json_text_075fecde0a757510fdf7` CHECK (json_valid(`roles`)),
   CONSTRAINT `dw_json_text_5f7fdbad00226a90f331` CHECK (json_valid(`claims`))
@@ -647,7 +619,6 @@ CREATE TABLE IF NOT EXISTS `runtime_external_payloads` (
   `upload_status` varchar(16) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ready',
   `retained_at` timestamp NULL DEFAULT NULL,
   `expires_at` timestamp NULL DEFAULT NULL,
-  `last_fetched_at` timestamp NULL DEFAULT NULL,
   `created_at` timestamp NULL DEFAULT NULL,
   `updated_at` timestamp NULL DEFAULT NULL,
   `storage_binding` text COLLATE utf8mb4_unicode_ci,
@@ -692,21 +663,14 @@ CREATE TABLE IF NOT EXISTS `workflow_child_calls` (
   `sequence` int unsigned NOT NULL,
   `child_workflow_type` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
   `child_workflow_class` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `requested_child_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `resolved_child_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `resolved_child_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `parent_close_policy` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'abandon',
-  `connection` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `queue` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `compatibility` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `retry_policy` longtext COLLATE utf8mb4_bin,
   `timeout_policy` longtext COLLATE utf8mb4_bin,
-  `cancellation_propagation` tinyint(1) NOT NULL DEFAULT '0',
   `status` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'scheduled',
-  `result_payload_reference` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `failure_reference` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `closed_reason` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `scheduled_at` timestamp(6) NOT NULL,
   `started_at` timestamp(6) NULL DEFAULT NULL,
   `closed_at` timestamp(6) NULL DEFAULT NULL,
   `arguments` longtext COLLATE utf8mb4_bin,
@@ -715,10 +679,8 @@ CREATE TABLE IF NOT EXISTS `workflow_child_calls` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `child_calls_parent_seq` (`parent_workflow_run_id`,`sequence`),
-  KEY `child_calls_child_parent` (`resolved_child_instance_id`,`parent_workflow_run_id`),
   KEY `workflow_child_calls_parent_workflow_instance_id_index` (`parent_workflow_instance_id`),
   KEY `workflow_child_calls_sequence_index` (`sequence`),
-  KEY `workflow_child_calls_resolved_child_run_id_index` (`resolved_child_run_id`),
   KEY `workflow_child_calls_status_index` (`status`),
   KEY `dw_child_calls_run_status_sequence` (`parent_workflow_run_id`,`status`,`sequence`),
   CONSTRAINT `workflow_child_calls_parent_workflow_run_id_foreign` FOREIGN KEY (`parent_workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE,
@@ -726,20 +688,6 @@ CREATE TABLE IF NOT EXISTS `workflow_child_calls` (
   CONSTRAINT `dw_json_text_40e45e4f94944c511ab5` CHECK (json_valid(`timeout_policy`)),
   CONSTRAINT `dw_json_text_55a3cac14b0a3feca840` CHECK (json_valid(`retry_policy`)),
   CONSTRAINT `dw_json_text_9c078ba0f6c256bb7d9c` CHECK (json_valid(`arguments`))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `workflow_child_projection_repairs` (
-  `workflow_history_event_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_task_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `history_sequence` int unsigned NOT NULL,
-  `failure_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `failed_child_counted_at` timestamp(6) NULL DEFAULT NULL,
-  `created_at` timestamp(6) NULL DEFAULT NULL,
-  `updated_at` timestamp(6) NULL DEFAULT NULL,
-  PRIMARY KEY (`workflow_history_event_id`),
-  KEY `workflow_child_projection_repairs_drain_idx` (`workflow_run_id`,`workflow_task_id`,`history_sequence`),
-  KEY `workflow_child_projection_repairs_failure_idx` (`workflow_run_id`,`failure_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_durable_streams` (
@@ -757,16 +705,12 @@ CREATE TABLE IF NOT EXISTS `workflow_durable_streams` (
   `closed_at` timestamp(6) NULL DEFAULT NULL,
   `error_reason` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `pending_items` bigint unsigned NOT NULL DEFAULT '0',
-  `metadata` longtext COLLATE utf8mb4_bin,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `wf_durable_streams_run_name_unique` (`workflow_run_id`,`stream_name`),
   KEY `wf_durable_streams_ns_instance_name_idx` (`namespace`,`workflow_instance_id`,`stream_name`),
-  KEY `wf_durable_streams_ns_status_idx` (`namespace`,`status`),
-  KEY `workflow_durable_streams_workflow_instance_id_index` (`workflow_instance_id`),
-  KEY `workflow_durable_streams_status_index` (`status`),
-  CONSTRAINT `dw_json_text_da0f067f234347705b1c` CHECK (json_valid(`metadata`))
+  KEY `wf_durable_streams_ns_status_idx` (`namespace`,`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_durable_stream_items` (
@@ -780,7 +724,6 @@ CREATE TABLE IF NOT EXISTS `workflow_durable_stream_items` (
   `origin` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'workflow_command',
   `origin_reference` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `payload` longtext COLLATE utf8mb4_bin,
-  `payload_reference` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `payload_codec` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `item_type` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `content_type` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
@@ -814,8 +757,7 @@ CREATE TABLE IF NOT EXISTS `workflow_failures` (
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `workflow_failures_source_kind_source_id_index` (`source_kind`,`source_id`),
-  KEY `workflow_failures_workflow_run_id_index` (`workflow_run_id`),
-  KEY `workflow_failures_failure_category_index` (`failure_category`)
+  KEY `workflow_failures_workflow_run_id_index` (`workflow_run_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_inbound_streams` (
@@ -836,15 +778,10 @@ CREATE TABLE IF NOT EXISTS `workflow_inbound_streams` (
   `last_input_at` timestamp(6) NULL DEFAULT NULL,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
-  `cleanup_blocked_at` timestamp(6) NULL DEFAULT NULL,
-  `cleanup_blocked_reason` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `cleanup_blocked_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `wf_inbound_streams_ns_instance_name_unique` (`namespace`,`workflow_instance_id`,`stream_name`),
   KEY `workflow_inbound_streams_workflow_instance_id_index` (`workflow_instance_id`),
-  KEY `workflow_inbound_streams_cursor_checkpoint_run_id_index` (`cursor_checkpoint_run_id`),
-  KEY `workflow_inbound_streams_waiting_run_id_index` (`waiting_run_id`),
-  KEY `workflow_inbound_streams_cleanup_blocked_run_id_index` (`cleanup_blocked_run_id`)
+  KEY `workflow_inbound_streams_cursor_checkpoint_run_id_index` (`cursor_checkpoint_run_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_inbound_stream_items` (
@@ -862,7 +799,6 @@ CREATE TABLE IF NOT EXISTS `workflow_inbound_stream_items` (
   `workflow_command_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `delivered_at` timestamp(6) NULL DEFAULT NULL,
   `consumed_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `consumed_task_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `consumed_at` timestamp(6) NULL DEFAULT NULL,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
@@ -875,7 +811,6 @@ CREATE TABLE IF NOT EXISTS `workflow_inbound_stream_items` (
   KEY `workflow_inbound_stream_items_delivered_run_id_index` (`delivered_run_id`),
   KEY `workflow_inbound_stream_items_workflow_command_id_index` (`workflow_command_id`),
   KEY `workflow_inbound_stream_items_consumed_run_id_index` (`consumed_run_id`),
-  KEY `workflow_inbound_stream_items_consumed_task_id_index` (`consumed_task_id`),
   KEY `workflow_inbound_stream_items_payload_released_at_index` (`payload_released_at`),
   CONSTRAINT `workflow_inbound_stream_items_stream_id_foreign` FOREIGN KEY (`stream_id`) REFERENCES `workflow_inbound_streams` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -892,13 +827,11 @@ CREATE TABLE IF NOT EXISTS `workflow_instances` (
   `current_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `run_count` int unsigned NOT NULL DEFAULT '0',
   `last_message_sequence` int unsigned NOT NULL DEFAULT '0',
-  `reserved_at` timestamp(6) NULL DEFAULT NULL,
   `started_at` timestamp(6) NULL DEFAULT NULL,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `workflow_instances_namespace_index` (`namespace`),
-  KEY `workflow_instances_business_key_index` (`business_key`),
   KEY `workflow_instances_current_run_id_index` (`current_run_id`),
   CONSTRAINT `dw_json_text_4d686a7e3879bc8d7c6c` CHECK (json_valid(`memo`)),
   CONSTRAINT `dw_json_text_5dec5cdd6359edc700f2` CHECK (json_valid(`visibility_labels`))
@@ -946,47 +879,6 @@ CREATE TABLE IF NOT EXISTS `workflow_memos` (
   CONSTRAINT `dw_json_text_fcdcfa03c1ad3583628c` CHECK (json_valid(`value`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS `workflow_messages` (
-  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-  `workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `direction` varchar(16) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `channel` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `stream_key` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `sequence` bigint unsigned NOT NULL,
-  `source_workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `source_workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `target_workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `target_workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `correlation_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `idempotency_key` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `payload_reference` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `consume_state` varchar(16) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
-  `consumed_at` timestamp(6) NULL DEFAULT NULL,
-  `consumed_by_sequence` int unsigned DEFAULT NULL,
-  `expires_at` timestamp(6) NULL DEFAULT NULL,
-  `delivery_attempt_count` int unsigned NOT NULL DEFAULT '0',
-  `last_delivery_attempt_at` timestamp(6) NULL DEFAULT NULL,
-  `last_delivery_error` text COLLATE utf8mb4_unicode_ci,
-  `metadata` longtext COLLATE utf8mb4_bin,
-  `created_at` timestamp(6) NULL DEFAULT NULL,
-  `updated_at` timestamp(6) NULL DEFAULT NULL,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `wf_msgs_stream_seq_unique` (`workflow_instance_id`,`stream_key`,`sequence`),
-  KEY `wf_msgs_run_dir_state` (`workflow_run_id`,`direction`,`consume_state`),
-  KEY `wf_msgs_stream_seq_state` (`stream_key`,`sequence`,`consume_state`),
-  KEY `wf_msgs_target_state` (`target_workflow_instance_id`,`consume_state`),
-  KEY `workflow_messages_direction_index` (`direction`),
-  KEY `workflow_messages_channel_index` (`channel`),
-  KEY `workflow_messages_sequence_index` (`sequence`),
-  KEY `workflow_messages_source_workflow_instance_id_index` (`source_workflow_instance_id`),
-  KEY `workflow_messages_correlation_id_index` (`correlation_id`),
-  KEY `workflow_messages_idempotency_key_index` (`idempotency_key`),
-  KEY `workflow_messages_consume_state_index` (`consume_state`),
-  CONSTRAINT `workflow_messages_workflow_run_id_foreign` FOREIGN KEY (`workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `dw_json_text_b0a2ae51e86f4f80b9fb` CHECK (json_valid(`metadata`))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
 CREATE TABLE IF NOT EXISTS `workflow_namespaces` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `name` varchar(128) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -1001,48 +893,6 @@ CREATE TABLE IF NOT EXISTS `workflow_namespaces` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_namespaces_name_unique` (`name`),
   CONSTRAINT `dw_json_text_4281ef3e52494643312f` CHECK (json_valid(`external_payload_storage`))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `workflow_run_lineage_entries` (
-  `id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `direction` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `lineage_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `position` int unsigned NOT NULL,
-  `link_type` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `child_call_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `sequence` int unsigned DEFAULT NULL,
-  `is_primary_parent` tinyint(1) NOT NULL DEFAULT '0',
-  `related_workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `related_workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `related_run_number` int unsigned DEFAULT NULL,
-  `related_workflow_type` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `related_workflow_class` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `status` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `status_bucket` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `closed_reason` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `linked_at` timestamp(6) NULL DEFAULT NULL,
-  `payload` longtext COLLATE utf8mb4_bin,
-  `created_at` timestamp(6) NULL DEFAULT NULL,
-  `updated_at` timestamp(6) NULL DEFAULT NULL,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `workflow_run_lineage_run_direction_lineage_unique` (`workflow_run_id`,`direction`,`lineage_id`),
-  KEY `workflow_run_lineage_run_direction_position_index` (`workflow_run_id`,`direction`,`position`),
-  KEY `workflow_run_lineage_instance_direction_type_index` (`workflow_instance_id`,`direction`,`link_type`),
-  KEY `workflow_run_lineage_entries_direction_index` (`direction`),
-  KEY `workflow_run_lineage_entries_link_type_index` (`link_type`),
-  KEY `workflow_run_lineage_entries_child_call_id_index` (`child_call_id`),
-  KEY `workflow_run_lineage_entries_sequence_index` (`sequence`),
-  KEY `workflow_run_lineage_entries_is_primary_parent_index` (`is_primary_parent`),
-  KEY `workflow_run_lineage_entries_related_workflow_instance_id_index` (`related_workflow_instance_id`),
-  KEY `workflow_run_lineage_entries_related_workflow_run_id_index` (`related_workflow_run_id`),
-  KEY `workflow_run_lineage_entries_related_workflow_type_index` (`related_workflow_type`),
-  KEY `workflow_run_lineage_entries_status_index` (`status`),
-  KEY `workflow_run_lineage_entries_status_bucket_index` (`status_bucket`),
-  KEY `workflow_run_lineage_entries_closed_reason_index` (`closed_reason`),
-  KEY `workflow_run_lineage_entries_linked_at_index` (`linked_at`),
-  CONSTRAINT `dw_json_text_1874a82e6e4c5698bc68` CHECK (json_valid(`payload`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_run_summaries` (
@@ -1111,85 +961,6 @@ CREATE TABLE IF NOT EXISTS `workflow_run_summaries` (
   CONSTRAINT `dw_json_text_accf32ee2c1a832ab845` CHECK (json_valid(`visibility_labels`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS `workflow_run_timeline_entries` (
-  `id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `history_event_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `sequence` int unsigned NOT NULL,
-  `type` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `kind` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `entry_kind` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'point',
-  `source_kind` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `source_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `summary` text COLLATE utf8mb4_unicode_ci,
-  `recorded_at` timestamp(6) NULL DEFAULT NULL,
-  `command_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `command_sequence` int unsigned DEFAULT NULL,
-  `task_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `activity_execution_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `timer_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `failure_id` varchar(26) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `payload` longtext COLLATE utf8mb4_bin,
-  `created_at` timestamp(6) NULL DEFAULT NULL,
-  `updated_at` timestamp(6) NULL DEFAULT NULL,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `workflow_run_timeline_run_event_unique` (`workflow_run_id`,`history_event_id`),
-  KEY `workflow_run_timeline_run_sequence_index` (`workflow_run_id`,`sequence`),
-  KEY `workflow_run_timeline_instance_kind_recorded_index` (`workflow_instance_id`,`kind`,`recorded_at`),
-  KEY `workflow_run_timeline_entries_history_event_id_index` (`history_event_id`),
-  KEY `workflow_run_timeline_entries_sequence_index` (`sequence`),
-  KEY `workflow_run_timeline_entries_type_index` (`type`),
-  KEY `workflow_run_timeline_entries_kind_index` (`kind`),
-  KEY `workflow_run_timeline_entries_source_kind_index` (`source_kind`),
-  KEY `workflow_run_timeline_entries_source_id_index` (`source_id`),
-  KEY `workflow_run_timeline_entries_recorded_at_index` (`recorded_at`),
-  KEY `workflow_run_timeline_entries_command_id_index` (`command_id`),
-  KEY `workflow_run_timeline_entries_command_sequence_index` (`command_sequence`),
-  KEY `workflow_run_timeline_entries_task_id_index` (`task_id`),
-  KEY `workflow_run_timeline_entries_activity_execution_id_index` (`activity_execution_id`),
-  KEY `workflow_run_timeline_entries_timer_id_index` (`timer_id`),
-  KEY `workflow_run_timeline_entries_failure_id_index` (`failure_id`),
-  CONSTRAINT `dw_json_text_4a34bf0686f5464d6b56` CHECK (json_valid(`payload`))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `workflow_run_timer_entries` (
-  `id` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `timer_id` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `schema_version` smallint unsigned NOT NULL DEFAULT '1',
-  `position` int unsigned NOT NULL,
-  `sequence` int unsigned DEFAULT NULL,
-  `status` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `source_status` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `delay_seconds` int DEFAULT NULL,
-  `fire_at` timestamp(6) NULL DEFAULT NULL,
-  `fired_at` timestamp(6) NULL DEFAULT NULL,
-  `cancelled_at` timestamp(6) NULL DEFAULT NULL,
-  `timer_kind` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `condition_wait_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `condition_key` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `condition_definition_fingerprint` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `history_authority` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `history_unsupported_reason` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `payload` longtext COLLATE utf8mb4_bin,
-  `created_at` timestamp(6) NULL DEFAULT NULL,
-  `updated_at` timestamp(6) NULL DEFAULT NULL,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `workflow_run_timer_entries_run_timer_unique` (`workflow_run_id`,`timer_id`),
-  KEY `workflow_run_timer_entries_run_status_position_index` (`workflow_run_id`,`status`,`position`),
-  KEY `workflow_run_timer_entries_instance_kind_status_index` (`workflow_instance_id`,`timer_kind`,`status`),
-  KEY `workflow_run_timer_entries_sequence_index` (`sequence`),
-  KEY `workflow_run_timer_entries_status_index` (`status`),
-  KEY `workflow_run_timer_entries_source_status_index` (`source_status`),
-  KEY `workflow_run_timer_entries_timer_kind_index` (`timer_kind`),
-  KEY `workflow_run_timer_entries_condition_wait_id_index` (`condition_wait_id`),
-  KEY `workflow_run_timer_entries_condition_key_index` (`condition_key`),
-  KEY `workflow_run_timer_entries_history_authority_index` (`history_authority`),
-  CONSTRAINT `dw_json_text_cb1a9145e9dc22308d3d` CHECK (json_valid(`payload`))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
 CREATE TABLE IF NOT EXISTS `workflow_run_timers` (
   `id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
   `workflow_run_id` varchar(26) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -1233,8 +1004,6 @@ CREATE TABLE IF NOT EXISTS `workflow_run_waits` (
   `command_status` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `command_outcome` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `history_authority` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `history_unsupported_reason` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `payload` longtext COLLATE utf8mb4_bin,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
@@ -1245,14 +1014,8 @@ CREATE TABLE IF NOT EXISTS `workflow_run_waits` (
   KEY `workflow_run_waits_sequence_index` (`sequence`),
   KEY `workflow_run_waits_status_index` (`status`),
   KEY `workflow_run_waits_source_status_index` (`source_status`),
-  KEY `workflow_run_waits_target_name_index` (`target_name`),
-  KEY `workflow_run_waits_task_backed_index` (`task_backed`),
-  KEY `workflow_run_waits_resume_source_kind_index` (`resume_source_kind`),
   KEY `workflow_run_waits_resume_source_id_index` (`resume_source_id`),
-  KEY `workflow_run_waits_task_id_index` (`task_id`),
-  KEY `workflow_run_waits_command_id_index` (`command_id`),
-  KEY `workflow_run_waits_history_authority_index` (`history_authority`),
-  CONSTRAINT `dw_json_text_e331c14bcddf551ccfdd` CHECK (json_valid(`payload`))
+  KEY `workflow_run_waits_task_id_index` (`task_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_schedule_history_events` (
@@ -1274,8 +1037,6 @@ CREATE TABLE IF NOT EXISTS `workflow_schedule_history_events` (
   KEY `wf_schedule_history_namespace_schedule_idx` (`namespace`,`schedule_id`),
   KEY `wf_schedule_history_event_recorded_idx` (`event_type`,`recorded_at`),
   KEY `wf_schedule_history_schedule_idx` (`schedule_id`),
-  KEY `wf_schedule_history_instance_idx` (`workflow_instance_id`),
-  KEY `wf_schedule_history_run_idx` (`workflow_run_id`),
   KEY `wf_schedule_history_occurrence_idx` (`workflow_schedule_id`,`event_type`,`occurrence_at_utc`),
   CONSTRAINT `dw_json_text_5c5faf594e8d31ebe991` CHECK (json_valid(`payload`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -1291,7 +1052,6 @@ CREATE TABLE IF NOT EXISTS `workflow_schedules` (
   `note` text COLLATE utf8mb4_unicode_ci,
   `memo` longtext COLLATE utf8mb4_bin,
   `search_attributes` longtext COLLATE utf8mb4_bin,
-  `visibility_labels` longtext COLLATE utf8mb4_bin,
   `jitter_seconds` int unsigned NOT NULL DEFAULT '0',
   `max_runs` bigint unsigned DEFAULT NULL,
   `remaining_actions` bigint unsigned DEFAULT NULL,
@@ -1302,8 +1062,6 @@ CREATE TABLE IF NOT EXISTS `workflow_schedules` (
   `last_fired_at` timestamp(6) NULL DEFAULT NULL,
   `next_fire_at` timestamp(6) NULL DEFAULT NULL,
   `latest_workflow_instance_id` varchar(191) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `connection` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `queue` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `paused_at` timestamp(6) NULL DEFAULT NULL,
   `deleted_at` timestamp(6) NULL DEFAULT NULL,
   `last_skip_reason` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
@@ -1319,7 +1077,6 @@ CREATE TABLE IF NOT EXISTS `workflow_schedules` (
   CONSTRAINT `dw_json_text_023daf97483a6925003e` CHECK (json_valid(`recent_actions`)),
   CONSTRAINT `dw_json_text_0779e5110faa8bb3a1ce` CHECK (json_valid(`action`)),
   CONSTRAINT `dw_json_text_127f3a5484eae46b4296` CHECK (json_valid(`memo`)),
-  CONSTRAINT `dw_json_text_260b502951aabe6967a2` CHECK (json_valid(`visibility_labels`)),
   CONSTRAINT `dw_json_text_348ceaaa72578f94b30d` CHECK (json_valid(`search_attributes`)),
   CONSTRAINT `dw_json_text_d7aa273e112ccdb9bce4` CHECK (json_valid(`spec`)),
   CONSTRAINT `dw_json_text_fcbf8efdd61dbed85da4` CHECK (json_valid(`buffered_actions`))
@@ -1347,14 +1104,7 @@ CREATE TABLE IF NOT EXISTS `workflow_search_attributes` (
   KEY `workflow_search_attrs_instance_key_type` (`workflow_instance_id`,`key`,`type`),
   KEY `workflow_search_attrs_key_keyword` (`key`,`value_keyword`),
   KEY `workflow_search_attrs_key_int` (`key`,`value_int`),
-  KEY `workflow_search_attrs_key_float` (`key`,`value_float`),
   KEY `workflow_search_attrs_key_bool` (`key`,`value_bool`),
-  KEY `workflow_search_attrs_key_datetime` (`key`,`value_datetime`),
-  KEY `workflow_search_attributes_value_keyword_index` (`value_keyword`),
-  KEY `workflow_search_attributes_value_int_index` (`value_int`),
-  KEY `workflow_search_attributes_value_float_index` (`value_float`),
-  KEY `workflow_search_attributes_value_bool_index` (`value_bool`),
-  KEY `workflow_search_attributes_value_datetime_index` (`value_datetime`),
   CONSTRAINT `workflow_search_attributes_workflow_run_id_foreign` FOREIGN KEY (`workflow_run_id`) REFERENCES `workflow_runs` (`id`) ON DELETE CASCADE,
   CONSTRAINT `dw_json_text_df0541f7f01fef92919f` CHECK (json_valid(`value_keyword_list`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -1422,17 +1172,11 @@ CREATE TABLE IF NOT EXISTS `workflow_service_calls` (
   KEY `wf_service_calls_operation_idx` (`workflow_service_operation_id`),
   KEY `wf_service_calls_caller_instance_idx` (`caller_workflow_instance_id`),
   KEY `wf_service_calls_caller_run_idx` (`caller_workflow_run_id`),
-  KEY `wf_service_calls_linked_instance_idx` (`linked_workflow_instance_id`),
   KEY `wf_service_calls_linked_run_idx` (`linked_workflow_run_id`),
-  KEY `wf_service_calls_linked_update_idx` (`linked_workflow_update_id`),
   KEY `wf_service_calls_status_idx` (`status`),
   KEY `wf_service_calls_outcome_idx` (`outcome`),
-  KEY `wf_service_calls_mode_idx` (`operation_mode`),
   KEY `wf_service_calls_binding_kind_idx` (`resolved_binding_kind`),
   KEY `wf_service_calls_idempotency_idx` (`idempotency_key`),
-  KEY `wf_service_calls_outcome_category_idx` (`outcome_category`),
-  KEY `wf_service_calls_policy_idx` (`policy_name`),
-  KEY `wf_service_calls_principal_subject_idx` (`caller_principal_subject`),
   KEY `wf_service_calls_accepted_at_idx` (`accepted_at`),
   CONSTRAINT `dw_json_text_4a6c5e40752d4ed0bdb4` CHECK (json_valid(`metadata`)),
   CONSTRAINT `dw_json_text_5a480bd9165f2eb68e43` CHECK (json_valid(`caller_principal_roles`)),
@@ -1450,15 +1194,13 @@ CREATE TABLE IF NOT EXISTS `workflow_service_endpoints` (
   `namespace` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `endpoint_name` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
   `description` text COLLATE utf8mb4_unicode_ci,
-  `boundary_policy` longtext COLLATE utf8mb4_bin,
   `metadata` longtext COLLATE utf8mb4_bin,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `wf_service_endpoints_namespace_name_unique` (`namespace`,`endpoint_name`),
   KEY `wf_service_endpoints_name_idx` (`endpoint_name`),
-  CONSTRAINT `dw_json_text_3c3c6c7139ec6ffc9fd5` CHECK (json_valid(`metadata`)),
-  CONSTRAINT `dw_json_text_6e65cde38938c5bf2752` CHECK (json_valid(`boundary_policy`))
+  CONSTRAINT `dw_json_text_3c3c6c7139ec6ffc9fd5` CHECK (json_valid(`metadata`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_service_operations` (
@@ -1486,8 +1228,6 @@ CREATE TABLE IF NOT EXISTS `workflow_service_operations` (
   KEY `wf_service_ops_endpoint_idx` (`workflow_service_endpoint_id`),
   KEY `wf_service_ops_service_idx` (`workflow_service_id`),
   KEY `wf_service_ops_name_idx` (`operation_name`),
-  KEY `wf_service_ops_mode_idx` (`operation_mode`),
-  KEY `wf_service_ops_binding_kind_idx` (`handler_binding_kind`),
   CONSTRAINT `dw_json_text_05dd84f339d72c2ea677` CHECK (json_valid(`boundary_policy`)),
   CONSTRAINT `dw_json_text_13e161b371e6bd18c390` CHECK (json_valid(`cancellation_policy`)),
   CONSTRAINT `dw_json_text_2409229a6279aa76321a` CHECK (json_valid(`retry_policy`)),
@@ -1503,7 +1243,6 @@ CREATE TABLE IF NOT EXISTS `workflow_services` (
   `namespace` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `service_name` varchar(191) COLLATE utf8mb4_unicode_ci NOT NULL,
   `description` text COLLATE utf8mb4_unicode_ci,
-  `boundary_policy` longtext COLLATE utf8mb4_bin,
   `metadata` longtext COLLATE utf8mb4_bin,
   `created_at` timestamp(6) NULL DEFAULT NULL,
   `updated_at` timestamp(6) NULL DEFAULT NULL,
@@ -1512,7 +1251,6 @@ CREATE TABLE IF NOT EXISTS `workflow_services` (
   KEY `wf_services_namespace_name_idx` (`namespace`,`service_name`),
   KEY `wf_services_endpoint_idx` (`workflow_service_endpoint_id`),
   KEY `wf_services_name_idx` (`service_name`),
-  CONSTRAINT `dw_json_text_1af5bae7acfe0b9d3f11` CHECK (json_valid(`boundary_policy`)),
   CONSTRAINT `dw_json_text_4e612803d0ef9c0cfcaa` CHECK (json_valid(`metadata`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1547,11 +1285,8 @@ CREATE TABLE IF NOT EXISTS `workflow_signal_records` (
   KEY `workflow_signal_records_requested_workflow_run_id_index` (`requested_workflow_run_id`),
   KEY `workflow_signal_records_resolved_workflow_run_id_index` (`resolved_workflow_run_id`),
   KEY `workflow_signal_records_signal_name_index` (`signal_name`),
-  KEY `workflow_signal_records_signal_wait_id_index` (`signal_wait_id`),
   KEY `workflow_signal_records_status_index` (`status`),
-  KEY `workflow_signal_records_outcome_index` (`outcome`),
   KEY `workflow_signal_records_command_sequence_index` (`command_sequence`),
-  KEY `workflow_signal_records_workflow_sequence_index` (`workflow_sequence`),
   CONSTRAINT `dw_json_text_87990e1e6c171fd7edb3` CHECK (json_valid(`validation_errors`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1596,12 +1331,9 @@ CREATE TABLE IF NOT EXISTS `workflow_updates` (
   KEY `workflow_updates_workflow_run_id_index` (`workflow_run_id`),
   KEY `workflow_updates_requested_workflow_run_id_index` (`requested_workflow_run_id`),
   KEY `workflow_updates_resolved_workflow_run_id_index` (`resolved_workflow_run_id`),
-  KEY `workflow_updates_update_name_index` (`update_name`),
   KEY `workflow_updates_status_index` (`status`),
-  KEY `workflow_updates_outcome_index` (`outcome`),
   KEY `workflow_updates_command_sequence_index` (`command_sequence`),
   KEY `workflow_updates_workflow_sequence_index` (`workflow_sequence`),
-  KEY `workflow_updates_failure_id_index` (`failure_id`),
   CONSTRAINT `dw_json_text_efe19529950144852322` CHECK (json_valid(`validation_errors`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1616,36 +1348,10 @@ CREATE TABLE IF NOT EXISTS `workflow_worker_build_id_rollouts` (
   `updated_at` timestamp NULL DEFAULT NULL,
   `promoted_at` timestamp NULL DEFAULT NULL,
   `rolled_back_at` timestamp NULL DEFAULT NULL,
-  `required_compatibility` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `recorded_fingerprint` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `compatibility_policy` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `workflow_types` longtext COLLATE utf8mb4_bin,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_build_id_rollouts_scope_unique` (`namespace`,`task_queue`,`build_id`),
   CONSTRAINT `dw_json_text_19de9b23ee283257b769` CHECK (json_valid(`workflow_types`))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `workflow_worker_compatibility_heartbeats` (
-  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-  `worker_id` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `scope_key` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
-  `namespace` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `host` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `process_id` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `connection` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `queue` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-  `supported` longtext COLLATE utf8mb4_bin NOT NULL,
-  `recorded_at` datetime(6) NOT NULL,
-  `expires_at` datetime(6) NOT NULL,
-  `created_at` timestamp(6) NULL DEFAULT NULL,
-  `updated_at` timestamp(6) NULL DEFAULT NULL,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `workflow_worker_compatibility_heartbeats_scope_unique` (`worker_id`,`scope_key`),
-  KEY `workflow_worker_compatibility_heartbeats_namespace_index` (`namespace`),
-  KEY `workflow_worker_compatibility_heartbeats_connection_index` (`connection`),
-  KEY `workflow_worker_compatibility_heartbeats_queue_index` (`queue`),
-  KEY `workflow_worker_compatibility_heartbeats_expires_at_index` (`expires_at`),
-  CONSTRAINT `dw_json_text_c9c8573bb83f23ce864d` CHECK (json_valid(`supported`))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `workflow_worker_registrations` (

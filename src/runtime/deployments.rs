@@ -61,9 +61,6 @@ pub(super) struct Rollout {
     pub(super) drained_at: Option<DateTime<Utc>>,
     pub(super) promoted_at: Option<DateTime<Utc>>,
     pub(super) rolled_back_at: Option<DateTime<Utc>>,
-    required: Option<String>,
-    fingerprint: Option<String>,
-    policy: Option<String>,
     workflow_types: Option<Value>,
 }
 
@@ -76,16 +73,13 @@ impl Rollout {
             drained_at: DB::optional_instant(row, "drained_at")?,
             promoted_at: DB::optional_instant(row, "promoted_at")?,
             rolled_back_at: DB::optional_instant(row, "rolled_back_at")?,
-            required: DB::optional_string(row, "required_compatibility")?,
-            fingerprint: DB::optional_string(row, "recorded_fingerprint")?,
-            policy: DB::optional_string(row, "compatibility_policy")?,
             workflow_types: DB::optional_document_row(row, "workflow_types")?,
         })
     }
 
     fn new(key: String) -> Self {
         Self { id: 0, key, drain_intent: ACTIVE.to_owned(), drained_at: None, promoted_at: None, rolled_back_at: None,
-            required: None, fingerprint: None, policy: None, workflow_types: None }
+            workflow_types: None }
     }
 
     /// `WorkerBuildIdNewStartSelector::isSelectable`.
@@ -151,9 +145,6 @@ pub(super) struct Deployment {
     task_queue: String,
     build: Option<String>,
     state: State,
-    policy: &'static str,
-    required: Option<String>,
-    fingerprint: Option<String>,
     workflow_types: Vec<String>,
     promoted_at: Option<DateTime<Utc>>,
     drained_at: Option<DateTime<Utc>>,
@@ -162,10 +153,9 @@ pub(super) struct Deployment {
 
 impl Deployment {
     /// `forActiveBuild`, and `find`'s answer for a build only workers know.
-    fn active(namespace: &str, task_queue: &str, build: Option<String>, required: Option<String>) -> Self {
+    fn active(namespace: &str, task_queue: &str, build: Option<String>) -> Self {
         Self { namespace: namespace.to_owned(), task_queue: task_queue.to_owned(), build, state: State::Active,
-            policy: "pinned", required, fingerprint: None, workflow_types: Vec::new(), promoted_at: None,
-            drained_at: None, rolled_back_at: None }
+            workflow_types: Vec::new(), promoted_at: None, drained_at: None, rolled_back_at: None }
     }
 
     /// `deploymentFromRollout`.
@@ -183,11 +173,8 @@ impl Deployment {
         Self {
             namespace: namespace.to_owned(),
             task_queue: task_queue.to_owned(),
-            required: trimmed(rollout.required.clone()).or_else(|| build.clone()),
             build,
             state: State::of(rollout),
-            policy: if rollout.policy.as_deref() == Some("auto_upgrade") { "auto_upgrade" } else { "pinned" },
-            fingerprint: trimmed(rollout.fingerprint.clone()),
             workflow_types,
             promoted_at: rollout.promoted_at,
             drained_at: rollout.drained_at,
@@ -203,8 +190,7 @@ impl Deployment {
     pub(super) fn view(&self, selected: Option<&str>, time: fn(Option<DateTime<Utc>>) -> Value) -> Value {
         json!({"name":self.name(),"namespace":self.namespace,"task_queue":self.task_queue,"build_id":self.build,
             "state":self.state.name(),"accepts_new_work":matches!(self.state, State::Active | State::Promoted),
-            "compatibility_policy":self.policy,"required_compatibility":self.required,
-            "recorded_fingerprint":self.fingerprint,"workflow_types":self.workflow_types,
+            "workflow_types":self.workflow_types,
             "promoted_at":time(self.promoted_at),"drained_at":time(self.drained_at),"rolled_back_at":time(self.rolled_back_at),
             "new_start_selected":selected == Some(key(self.build.as_deref()).as_str())})
     }
@@ -214,9 +200,6 @@ impl Deployment {
     fn scope(&self, plan: bool) -> Value {
         let mut scope = json!({"namespace":self.namespace,"task_queue":self.task_queue,"build_id":self.build,
             "state":self.state.name()});
-        if let Some(required) = &self.required {
-            scope["required_compatibility"] = json!(required);
-        }
         if plan && !self.workflow_types.is_empty() {
             scope["workflow_types"] = json!(self.workflow_types.join(","));
         }
@@ -477,15 +460,9 @@ where
         if let Some(rollout) = Self::rollout(tx, namespace, task_queue, &key(build)).await? {
             return Ok(Some(Deployment::of(namespace, task_queue, &rollout)));
         }
-        let worker = Self::query("SELECT build_id FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND (($3 IS NULL AND (build_id IS NULL OR build_id='')) OR build_id=$4) ORDER BY last_heartbeat_at DESC LIMIT 1")
+        let known = Self::query("SELECT build_id FROM workflow_worker_registrations WHERE namespace=$1 AND task_queue=$2 AND (($3 IS NULL AND (build_id IS NULL OR build_id='')) OR build_id=$4) ORDER BY last_heartbeat_at DESC LIMIT 1")
             .bind(namespace).bind(task_queue).bind(build).bind(build).fetch_optional(&mut **tx).await?;
-        Ok(match worker {
-            Some(worker) => {
-                let required = trimmed(DB::optional_string(&worker, "build_id")?);
-                Some(Deployment::active(namespace, task_queue, build.map(str::to_owned), required))
-            }
-            None => None,
-        })
+        Ok(known.map(|_| Deployment::active(namespace, task_queue, build.map(str::to_owned))))
     }
 
     /// `fleetSnapshot`. PHP joins two views of the queue's workers. Its
@@ -550,7 +527,7 @@ where
             blockages.push(Blockage { reason: "fleet_is_draining", message: format!("Deployment {name} is draining; resume it before promoting."),
                 scope: deployment.scope(true), expected: Some("Resume the deployment, then retry promotion.".to_owned()) });
         }
-        let Some(required) = &deployment.required else {
+        let Some(required) = &deployment.build else {
             return blockages;
         };
         let (namespace, queue) = (&deployment.namespace, &deployment.task_queue);
@@ -619,7 +596,7 @@ where
                 let Some(deployment) = found else {
                     return Ok(Err((None, vec![Blockage::unknown(namespace, task_queue, build, false)])));
                 };
-                let fleet = self.fleet(tx, task_queue, deployment.required.as_deref()).await?;
+                let fleet = self.fleet(tx, task_queue, deployment.build.as_deref()).await?;
                 let blockages = Self::promote_blockages(&deployment, &fleet);
                 if !blockages.is_empty() {
                     return Ok(Err((Some(deployment), blockages)));
@@ -641,7 +618,7 @@ where
                 Ok(Ok(Deployment::of(namespace, task_queue, &rollout)))
             }
             Action::Drain => {
-                let deployment = found.unwrap_or_else(|| Deployment::active(namespace, task_queue, build.map(str::to_owned), None));
+                let deployment = found.unwrap_or_else(|| Deployment::active(namespace, task_queue, build.map(str::to_owned)));
                 if deployment.state == State::RolledBack {
                     let message = format!("Deployment {} is rolled back; drain is unnecessary because the deployment no longer accepts work.", deployment.name());
                     let blockage = Blockage::policy(&deployment, message, "No action required; the deployment is already terminal.");
@@ -658,7 +635,7 @@ where
                 Ok(Ok(Deployment::of(namespace, task_queue, &rollout)))
             }
             Action::Resume => {
-                let deployment = found.unwrap_or_else(|| Deployment::active(namespace, task_queue, build.map(str::to_owned), None));
+                let deployment = found.unwrap_or_else(|| Deployment::active(namespace, task_queue, build.map(str::to_owned)));
                 let refused = match deployment.state {
                     State::Drained => Some((format!("Deployment {} is fully drained; resume is not allowed once a deployment has reached the drained terminal state — recreate it instead.", deployment.name()),
                         "Create a new active deployment for this build id.")),
@@ -801,7 +778,7 @@ where
                     let (queue, rollout) = rollouts.remove(index);
                     (queue.clone(), Deployment::of(namespace, &queue, &rollout))
                 }
-                None => (queue.clone(), Deployment::active(namespace, &queue, build.clone(), build)),
+                None => (queue.clone(), Deployment::active(namespace, &queue, build)),
             });
         }
         deployments.extend(rollouts.iter().map(|(queue, rollout)| (queue.clone(), Deployment::of(namespace, queue, rollout))));

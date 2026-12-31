@@ -56,7 +56,7 @@ async fn child_policies_are_validated_and_recorded_like_php() {
         assert_eq!(event["payload"]["cancellation_policy"], "wait_cancellation_completed", "{event}");
     }
     let rows = |sql: &'static str| task_retry::rows(&database, sql);
-    assert_eq!(rows("SELECT COUNT(*) FROM workflow_child_calls WHERE parent_close_policy='request_cancellation' AND cancellation_propagation").await, 1);
+    assert_eq!(rows("SELECT COUNT(*) FROM workflow_child_calls WHERE parent_close_policy='request_cancellation'").await, 1);
     assert_eq!(rows("SELECT COUNT(*) FROM workflow_links WHERE link_type='child_workflow' AND parent_close_policy='request_cancellation'").await, 1);
 
     // A parent whose child propagates its cancellation admits the request

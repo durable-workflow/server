@@ -670,8 +670,8 @@ where
                 continue;
             }
             let at = now();
-            Self::query("UPDATE workflow_inbound_stream_items SET consumed_run_id=$1,consumed_task_id=$2,consumed_at=$3,updated_at=$4 WHERE stream_id=$5 AND position>$6 AND position<=$7")
-                .bind(run_id).bind(task_id).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::number(&row, "id")?)
+            Self::query("UPDATE workflow_inbound_stream_items SET consumed_run_id=$1,consumed_at=$2,updated_at=$3 WHERE stream_id=$4 AND position>$5 AND position<=$6")
+                .bind(run_id).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(DB::number(&row, "id")?)
                 .bind(previous).bind(through).execute(&mut **tx).await?;
             Self::query("UPDATE workflow_inbound_streams SET cursor_position=$1,waiting_run_id=NULL,waiting_after_position=NULL,waiting_since=NULL,updated_at=$2 WHERE id=$3")
                 .bind(through).bind(DB::bind_time(at)).bind(DB::number(&row, "id")?).execute(&mut **tx).await?;

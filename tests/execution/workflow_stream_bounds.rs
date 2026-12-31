@@ -198,26 +198,6 @@ async fn the_retention_pass_reclaims_expired_streams_in_bounded_resumable_steps(
     assert_eq!(usage(&app, "workflow_stream_items").await, 2);
 }
 
-#[tokio::test]
-async fn a_stream_whose_items_hold_external_references_is_left_with_its_items() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    let run = start(&app, "stream-references").await;
-    let (workflow, run) = (&run["workflow_id"], &run["run_id"]);
-    let (status, _) = request(&app, "POST", &route(workflow, run, "tokens", "/items"), json!({"items":items(2)})).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = request(&app, "POST", &route(workflow, run, "tokens", "/close"), json!({"retention_seconds":1})).await;
-    assert_eq!(status, StatusCode::OK);
-    // Native admits no external reference and settles none, so a row
-    // holding one, written here directly, keeps its stream unreclaimed.
-    database.execute("UPDATE workflow_durable_stream_items SET payload_reference='file:///php/stream-item.bin'").await;
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-    let (status, body) = request(&app, "POST", "/api/system/retention/pass", json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(usage(&app, "workflow_stream_items").await, 2);
-    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM dw_stream_reclaims").await, 1);
-}
-
 async fn completed_run(app: &Router, workflow: &str, stream_items: usize) -> String {
     let started = start(app, workflow).await;
     let (status, _) = request(app, "POST", &route(&started["workflow_id"], &started["run_id"], "tokens", "/items"), json!({"items":items(stream_items)})).await;
@@ -231,38 +211,32 @@ async fn completed_run(app: &Router, workflow: &str, stream_items: usize) -> Str
 }
 
 #[tokio::test]
-async fn run_retention_removes_a_pruned_runs_streams_unless_they_hold_references() {
+async fn run_retention_removes_a_pruned_runs_streams() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "worker", json!(["echo"]), json!([])).await;
     let pruned = completed_run(&app, "stream-run-pruned", 2).await;
-    let held = completed_run(&app, "stream-run-held", 1).await;
-    for run in [&pruned, &held] {
-        for table in ["workflow_runs", "workflow_run_summaries"] {
-            database
-                .execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET closed_at='2020-01-01 00:00:00.000000' WHERE id='{run}'")))
-                .await;
-        }
+    let kept = completed_run(&app, "stream-run-kept", 1).await;
+    for table in ["workflow_runs", "workflow_run_summaries"] {
+        database
+            .execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET closed_at='2020-01-01 00:00:00.000000' WHERE id='{pruned}'")))
+            .await;
     }
-    database
-        .execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_durable_stream_items SET payload_reference='file:///php/held.bin' WHERE workflow_run_id='{held}'")))
-        .await;
 
-    let (status, body) = request(&app, "POST", "/api/system/retention/pass", json!({"run_ids":[pruned, held]})).await;
+    let (status, body) = request(&app, "POST", "/api/system/retention/pass", json!({"run_ids":[pruned]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let result = &body["results"][0];
     assert_eq!(result["outcome"], "pruned", "{body}");
     assert_eq!(result["deleted"]["durable_stream_items_deleted"], 2, "{body}");
     assert_eq!(result["deleted"]["durable_streams_deleted"], 1, "{body}");
-    assert_eq!(body["results"][1]["reason"], "external_payload_cleanup_unavailable", "{body}");
     // A pruned run has no streams to write: a later append opens none.
     let (status, body) = request(&app, "POST", &route(&json!("stream-run-pruned"), &json!(pruned), "late", "/items"), json!({"items":items(1)})).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::NOT_FOUND, json!("stream_not_found")), "{body}");
     for (sql, expected) in [
         (format!("SELECT COUNT(*) FROM workflow_durable_streams WHERE workflow_run_id='{pruned}'"), 0),
         (format!("SELECT COUNT(*) FROM dw_stream_reclaims WHERE workflow_run_id='{pruned}'"), 0),
-        (format!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id='{held}'"), 1),
-        (format!("SELECT COUNT(*) FROM dw_stream_reclaims WHERE workflow_run_id='{held}'"), 1),
+        (format!("SELECT COUNT(*) FROM workflow_durable_stream_items WHERE workflow_run_id='{kept}'"), 1),
+        (format!("SELECT COUNT(*) FROM dw_stream_reclaims WHERE workflow_run_id='{kept}'"), 1),
     ] {
         let sql: &'static str = Box::leak(sql.into_boxed_str());
         assert_eq!(task_retry::rows(&database, sql).await, expected, "{sql}");

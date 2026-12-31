@@ -44,23 +44,17 @@ pub(super) fn maintenance_offset(namespace: &str, update: Option<i64>) -> i64 {
     offsets.get(namespace).copied().unwrap_or(0)
 }
 
-/// The deletes of PHP's `WorkflowRunRetentionCleanup::pruneRun`, in its
-/// order: report key, statement, and how many times it binds the run id.
+/// What a prune deletes of a run, in order: report key, statement, and how many times it binds the run id.
 pub(super) const PRUNED: &[(&str, &str, usize)] = &[
     ("activity_attempts_deleted", "DELETE FROM activity_attempts WHERE workflow_run_id=$1", 1),
     ("updates_deleted", "DELETE FROM workflow_updates WHERE workflow_run_id=$1 OR requested_workflow_run_id=$2 OR resolved_workflow_run_id=$3", 3),
     ("signals_deleted", "DELETE FROM workflow_signal_records WHERE workflow_run_id=$1 OR requested_workflow_run_id=$2 OR resolved_workflow_run_id=$3", 3),
-    ("messages_deleted", "DELETE FROM workflow_messages WHERE workflow_run_id=$1", 1),
     ("child_calls_deleted", "DELETE FROM workflow_child_calls WHERE parent_workflow_run_id=$1", 1),
     ("links_deleted", "DELETE FROM workflow_links WHERE parent_workflow_run_id=$1 OR child_workflow_run_id=$2", 2),
     ("activity_executions_deleted", "DELETE FROM activity_executions WHERE workflow_run_id=$1", 1),
     ("commands_deleted", "DELETE FROM workflow_commands WHERE workflow_run_id=$1 OR requested_workflow_run_id=$2 OR resolved_workflow_run_id=$3", 3),
     ("failures_deleted", "DELETE FROM workflow_failures WHERE workflow_run_id=$1", 1),
-    ("child_projection_repairs_deleted", "DELETE FROM workflow_child_projection_repairs WHERE workflow_run_id=$1", 1),
     ("run_waits_deleted", "DELETE FROM workflow_run_waits WHERE workflow_run_id=$1", 1),
-    ("timeline_entries_deleted", "DELETE FROM workflow_run_timeline_entries WHERE workflow_run_id=$1", 1),
-    ("run_timer_entries_deleted", "DELETE FROM workflow_run_timer_entries WHERE workflow_run_id=$1", 1),
-    ("run_lineage_entries_deleted", "DELETE FROM workflow_run_lineage_entries WHERE workflow_run_id=$1", 1),
     ("timers_deleted", "DELETE FROM workflow_run_timers WHERE workflow_run_id=$1", 1),
     ("memos_deleted", "DELETE FROM workflow_memos WHERE workflow_run_id=$1", 1),
     ("search_attributes_deleted", "DELETE FROM workflow_search_attributes WHERE workflow_run_id=$1", 1),
@@ -161,8 +155,7 @@ pub(super) const STREAM_COUNTS: [&str; 3] =
 
 /// Counts that hold a run's details, the run-id binds of each, and the
 /// skip reason. An abandoned activity's hold is read from history. Durable
-/// workflow streams go with the run (`DURABLE_STREAMS`) unless they hold an
-/// external reference (`Backend::RUN_STREAM_REFERENCES`).
+/// workflow streams go with the run (`DURABLE_STREAMS`).
 pub(super) const HOLDS: &[(&str, usize, &str)] = &[(INBOUND_REFERENCES_SQL, 1, "external_payload_cleanup_unavailable")];
 
 /// `MessageStreamRetentionCleanup::planForRun`'s plan for one run: the

@@ -551,9 +551,6 @@ store_methods! {
                 return Ok(Some(Hold::PayloadCleanupUnavailable));
             }
         }
-        if Self::scalar(DB::RUN_STREAM_REFERENCES).bind(run_id).bind(run_id).fetch_one(&mut **tx).await? > 0 {
-            return Ok(Some(Hold::PayloadCleanupUnavailable));
-        }
         let mut query = Self::query(retention::REFERENCE_VALUES);
         for _ in 0..retention::REFERENCE_VALUE_BINDS {
             query = query.bind(run_id);

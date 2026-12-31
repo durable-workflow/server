@@ -461,7 +461,6 @@ async fn fetch_inner(runtime: Runtime, identity: String, headers: HeaderMap) -> 
         )
         .await
         .map_err(snapshot_error)?;
-    runtime.mark_external_fetched(&expected).await?;
     let mut response = Response::new(Body::from_stream(ReaderStream::with_capacity(
         snapshot.into_async(),
         8192,

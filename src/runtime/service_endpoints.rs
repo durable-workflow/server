@@ -239,8 +239,6 @@ pub(crate) struct Row {
 pub(crate) struct Endpoint {
     pub(crate) row: Row,
     metadata: Value,
-    /// Not settable over the API; a taken-over PHP database may hold one.
-    pub(crate) boundary_policy: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -248,8 +246,6 @@ pub(crate) struct Service {
     pub(crate) row: Row,
     pub(crate) endpoint_id: String,
     metadata: Value,
-    /// Not settable over the API; a taken-over PHP database may hold one.
-    pub(crate) boundary_policy: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -390,7 +386,6 @@ store_methods! {
         Ok(Endpoint {
             row: Self::catalog_row(row, "endpoint_name")?,
             metadata: Self::catalog_document(row, "metadata")?,
-            boundary_policy: Self::catalog_document(row, "boundary_policy")?,
         })
     }
 
@@ -399,7 +394,6 @@ store_methods! {
             row: Self::catalog_row(row, "service_name")?,
             endpoint_id: DB::string(row, "workflow_service_endpoint_id")?,
             metadata: Self::catalog_document(row, "metadata")?,
-            boundary_policy: Self::catalog_document(row, "boundary_policy")?,
         })
     }
 
@@ -500,7 +494,6 @@ store_methods! {
                 description: fields.get("description").and_then(Value::as_str).map(str::to_owned),
                 created_at: Some(at), updated_at: Some(at) },
             metadata: object(fields.get("metadata").cloned().unwrap_or(Value::Null)),
-            boundary_policy: Value::Null,
         };
         Self::query("INSERT INTO workflow_service_endpoints(id,namespace,endpoint_name,description,metadata,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(endpoint.row.id.as_str()).bind(self.namespace.as_ref()).bind(endpoint.row.name.as_str())
@@ -599,7 +592,6 @@ store_methods! {
                 created_at: Some(at), updated_at: Some(at) },
             endpoint_id: endpoint.row.id.clone(),
             metadata: object(fields.get("metadata").cloned().unwrap_or(Value::Null)),
-            boundary_policy: Value::Null,
         };
         Self::query("INSERT INTO workflow_services(id,workflow_service_endpoint_id,namespace,service_name,description,metadata,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(service.row.id.as_str()).bind(service.endpoint_id.as_str()).bind(service.row.namespace.as_deref())

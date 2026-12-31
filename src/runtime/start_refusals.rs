@@ -26,14 +26,14 @@ const TEXTS: [(&str, &str); 15] = [
      "This database has no tables of the Server yet. Start the Server once, or run the command schema-bootstrap. \
       Also check that DB_CONNECTION and DB_DATABASE name the right database."),
     ("native_schema_too_old",
-     "This database is older than Server 3.77.0. Stop every Server, make a backup, and start the image durableworkflow/server:3.81.0 once. \
+     "This database is older than Server 3.82.0. Stop every Server, make a backup, and start the image durableworkflow/server:3.84.0 once. \
       It upgrades the database, or says what has to come first. Then start this version."),
     ("native_schema_upgrade_incomplete",
      "An upgrade of this database was interrupted. Start the Server again. It goes on where it stopped."),
     ("native_schema_upgrade_required",
      "This database belongs to an earlier Server version. Start this version of the Server once, and it upgrades the database."),
     ("native_schema_upgrade_rights_required",
-     "This database user may not change the tables. Nothing has changed. Give the user the rights ALTER, INDEX and DROP on this database, \
+     "This database user may not change the tables. Give the user the rights ALTER, INDEX and DROP on this database, \
       and start again."),
     ("postgres_public_schema_required",
      "The PostgreSQL user works in another schema than 'public'. Set its search_path to public, or use a user that has the default one."),

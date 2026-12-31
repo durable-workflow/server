@@ -247,8 +247,7 @@ async fn operator_metrics_and_health_count_a_waiting_run_as_published_php_does()
         ],
         [&json!("default"), &json!("bounded"), &json!(30)]
     );
-    // PHP 2.x's twelve checks plus Workflow 2.24.0's replay_blocked_runs.
-    assert_eq!(health["health"]["checks"].as_array().unwrap().len(), 13);
+    assert_eq!(health["health"]["checks"].as_array().unwrap().len(), 12);
     assert_eq!(health["health"]["status"], "ok", "{health}");
 
     // A run started before any worker declared its command contract.

@@ -76,7 +76,7 @@ store_methods! {
         }
         let id = ulid::Ulid::new().to_string();
         let at = now();
-        Self::query("INSERT INTO dw_external_payload_deletions(id,namespace,storage_uri,storage_uri_sha256,storage_policy,attempts,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,0,$6,$7)")
+        Self::query("INSERT INTO dw_external_payload_deletions(id,namespace,storage_uri,storage_uri_sha256,storage_policy,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(&id)
             .bind(namespace)
             .bind(uri)
@@ -96,7 +96,6 @@ store_methods! {
         for id in ids {
             if self.settle_payload_deletion(id).await.is_err() {
                 self.record_deletion_failure(id, STORAGE_UNAVAILABLE).await;
-                eprintln!("external_payload_deletion_pending: {id}");
             }
         }
     }
@@ -159,7 +158,8 @@ store_methods! {
     /// A failed attempt: the deletion stays for a later pass. Even when this
     /// update fails the committed deletion remains to retry.
     async fn record_deletion_failure(&self, id: &str, failure: &str) {
-        let recorded = Self::query("UPDATE dw_external_payload_deletions SET attempts=attempts+1,failure_code=$1,updated_at=$2 WHERE id=$3")
+        eprintln!("{}", json!({"event": "external_payload_deletion_pending", "deletion_id": id, "reason": failure}));
+        let recorded = Self::query("UPDATE dw_external_payload_deletions SET failure_code=$1,updated_at=$2 WHERE id=$3")
             .bind(failure)
             .bind(DB::bind_time(now()))
             .bind(id)

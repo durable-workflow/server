@@ -39,13 +39,13 @@ pub(super) async fn parent_task(database: &TestDatabase, run: &Value) -> Value {
 }
 
 pub(super) async fn wait(database: &TestDatabase, run: &Value) -> Value {
-    let query = "SELECT wait_id,status,source_status,CAST(CASE WHEN task_backed THEN 1 ELSE 0 END AS BIGINT),task_id,task_type,task_status,history_authority,history_unsupported_reason FROM workflow_run_waits WHERE workflow_run_id=$1 AND kind='child'";
+    let query = "SELECT wait_id,status,source_status,CAST(CASE WHEN task_backed THEN 1 ELSE 0 END AS BIGINT),task_id,task_type,task_status,history_authority FROM workflow_run_waits WHERE workflow_run_id=$1 AND kind='child'";
     macro_rules! row {
         ($pool:expr, $query:expr) => {{
             let pool = $pool;
-            let row: Option<(String,String,String,i64,Option<String>,Option<String>,Option<String>,Option<String>,Option<String>)> = sqlx::query_as($query).bind(run["run_id"].as_str().unwrap()).fetch_optional(&pool).await.unwrap();
+            let row: Option<(String,String,String,i64,Option<String>,Option<String>,Option<String>,Option<String>)> = sqlx::query_as($query).bind(run["run_id"].as_str().unwrap()).fetch_optional(&pool).await.unwrap();
             pool.close().await;
-            row.map_or(Value::Null, |row| json!({"wait_id":row.0,"status":row.1,"source_status":row.2,"task_backed":row.3 == 1,"task_id":row.4,"task_type":row.5,"task_status":row.6,"history_authority":row.7,"history_unsupported_reason":row.8}))
+            row.map_or(Value::Null, |row| json!({"wait_id":row.0,"status":row.1,"source_status":row.2,"task_backed":row.3 == 1,"task_id":row.4,"task_type":row.5,"task_status":row.6,"history_authority":row.7}))
         }};
     }
     match database {
@@ -70,7 +70,7 @@ pub(super) async fn wait(database: &TestDatabase, run: &Value) -> Value {
                 .connect_with(options.as_ref().clone())
                 .await
                 .unwrap(),
-            "SELECT wait_id,status,source_status,CAST(CASE WHEN task_backed THEN 1 ELSE 0 END AS SIGNED),task_id,task_type,task_status,history_authority,history_unsupported_reason FROM workflow_run_waits WHERE workflow_run_id=? AND kind='child'"
+            "SELECT wait_id,status,source_status,CAST(CASE WHEN task_backed THEN 1 ELSE 0 END AS SIGNED),task_id,task_type,task_status,history_authority FROM workflow_run_waits WHERE workflow_run_id=? AND kind='child'"
         ),
     }
 }
@@ -196,7 +196,6 @@ async fn resolution(leased: bool, outcome: &str, missing: bool, rollback: bool) 
             }
         );
         assert_eq!(projected["history_authority"], "typed_history");
-        assert!(projected["history_unsupported_reason"].is_null());
     }
     export(&database, &app, &parent, &resume, "ready", &projected).await;
     let parent_events = run_history(&app, &parent["workflow_id"], &parent["run_id"]).await;

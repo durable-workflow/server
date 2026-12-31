@@ -556,8 +556,7 @@ where
     async fn needs_attention(&self, now: DateTime<Utc>, types: Option<&str>) -> Result<Value> {
         let hour = now - Duration::hours(1);
         let mut alerts = Vec::new();
-        let stuck = self.tally("SELECT COUNT(*) FROM workflow_worker_compatibility_heartbeats WHERE namespace=$1 AND recorded_at<$2 AND recorded_at>$3",
-            &[now - Duration::minutes(5), hour]).await?;
+        let stuck = self.tally("SELECT COUNT(*) FROM workflow_worker_registrations WHERE namespace=$1 AND last_heartbeat_at<$2", &[now - Duration::minutes(5)]).await?;
         if stuck > 0 {
             alerts.push(json!({"type": "stuck_workers", "scope": "operator_workers", "severity": "warning",
                 "message": format!("{stuck} worker(s) have not sent heartbeat in 5+ minutes"), "count": stuck,
@@ -1199,8 +1198,6 @@ where
                 "process_id": null,
                 "connection": null,
                 "queue": DB::optional_string(row, "task_queue")?,
-                "supported": [],
-                "supports_required": true,
                 "recorded_at": time(recorded),
                 "expires_at": time(recorded.map(|at| at + Duration::seconds(COMPATIBILITY_HEARTBEAT_TTL_SECONDS))),
                 "source": "worker_registration",
@@ -1208,10 +1205,8 @@ where
         }
         Ok(json!({
             "compatibility_namespace": self.namespace.as_ref(),
-            "required_compatibility": null,
             "active_workers": fleet.len(),
             "active_worker_scopes": fleet.len(),
-            "active_workers_supporting_required": fleet.len(),
             "fleet": fleet,
         }))
     }
@@ -1502,7 +1497,7 @@ where
         if policy.forever {
             return Ok(Skipped("namespace_retention_forever"));
         }
-        let Some(summary) = Self::query("SELECT status,archived_at,workflow_instance_id FROM workflow_run_summaries WHERE id=$1 AND namespace=$2")
+        let Some(summary) = Self::query("SELECT status,archived_at FROM workflow_run_summaries WHERE id=$1 AND namespace=$2")
             .bind(run_id)
             .bind(self.namespace.as_ref())
             .fetch_optional(&self.pool)
@@ -1516,27 +1511,16 @@ where
         if DB::optional_instant(&summary, "archived_at")?.is_some() {
             return Ok(Skipped("run_archived"));
         }
-        // `DetachedActivityRetentionHold` keeps the run before its streams
-        // are planned, so it marks nothing.
         if self.abandoned_activity_open(run_id).await? {
             return Ok(Skipped("detached_activity_still_open"));
         }
-        // Any other skip or failure marks the instance's inbound streams
-        // blocked, as PHP's `MessageStreamRetentionCleanup::markBlocked` does;
-        // a later prune of the run clears the mark.
-        let instance_id = DB::string(&summary, "workflow_instance_id")?;
-        let outcome = match self.prune_unheld_run(run_id).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.mark_streams_blocked(&instance_id, run_id, "external_payload_cleanup_failed").await?;
-                return Err(error);
-            }
+        let outcome = self.prune_unheld_run(run_id).await.unwrap_or_else(|error| Error(error.safe_reason()));
+        let reason = match &outcome {
+            Pruned(..) => return Ok(outcome),
+            Skipped(reason) => reason,
+            Error(reason) => reason.as_str(),
         };
-        match &outcome {
-            Skipped(reason) => self.mark_streams_blocked(&instance_id, run_id, reason).await?,
-            Error(_) => self.mark_streams_blocked(&instance_id, run_id, "external_payload_cleanup_failed").await?,
-            Pruned(..) => {}
-        }
+        eprintln!("{}", json!({"event": "run_retention_blocked", "namespace": self.namespace, "run_id": run_id, "reason": reason}));
         Ok(outcome)
     }
 
@@ -1712,37 +1696,12 @@ where
                     .await?,
             );
         }
-        for stream_id in &plan.stream_ids {
-            Self::query("UPDATE workflow_inbound_streams SET cleanup_blocked_at=NULL,cleanup_blocked_reason=NULL,cleanup_blocked_run_id=NULL,updated_at=$1 WHERE id=$2 AND cleanup_blocked_run_id=$3")
-                .bind(DB::bind_time(at))
-                .bind(*stream_id)
-                .bind(run_id)
-                .execute(&mut *tx)
-                .await?;
-        }
         Ok(counts)
     }
 
-    /// `MessageStreamRetentionCleanup::markBlocked`: every inbound stream of
-    /// the run's instance records why the run's prune did not complete.
-    async fn mark_streams_blocked(&self, instance_id: &str, run_id: &str, reason: &str) -> Result<()> {
-        let at = now();
-        let reason: String = reason.chars().take(64).collect();
-        Self::query("UPDATE workflow_inbound_streams SET cleanup_blocked_at=$1,cleanup_blocked_reason=$2,cleanup_blocked_run_id=$3,updated_at=$4 WHERE namespace=$5 AND workflow_instance_id=$6")
-            .bind(DB::bind_time(at))
-            .bind(reason)
-            .bind(run_id)
-            .bind(DB::bind_time(at))
-            .bind(self.namespace.as_ref())
-            .bind(instance_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// What keeps a closed run's details before its transaction: an external
-    /// payload reference on an inbound or durable stream, which native does
-    /// not settle. The run's other references are settled in its transaction
+    /// payload reference on an inbound stream, which native does not settle.
+    /// The run's other references are settled in its transaction
     /// (`retention_payloads`).
     async fn retention_hold(&self, run_id: &str) -> Result<Option<&'static str>> {
         for (sql, binds, reason) in retention::HOLDS {
@@ -1753,9 +1712,6 @@ where
             if query.fetch_one(&self.pool).await? > 0 {
                 return Ok(Some(reason));
             }
-        }
-        if Self::scalar(DB::RUN_STREAM_REFERENCES).bind(run_id).bind(run_id).fetch_one(&self.pool).await? > 0 {
-            return Ok(Some("external_payload_cleanup_unavailable"));
         }
         Ok(None)
     }
