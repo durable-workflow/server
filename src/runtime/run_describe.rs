@@ -254,10 +254,11 @@ where
             .bind(run_id)
             .fetch_all(&mut *connection)
             .await?;
+        let types = Self::update_failure_types(connection, run_id, None).await?;
         let mut updates = Vec::with_capacity(rows.len());
         for row in rows {
             let text = |field: &str| DB::optional_string(&row, field);
-            updates.push(without_empty(json!({"id":text("id")?,"command_id":text("workflow_command_id")?,
+            let mut update = json!({"id":text("id")?,"command_id":text("workflow_command_id")?,
                 "workflow_id":text("workflow_instance_id")?,"run_id":text("workflow_run_id")?,
                 "target_scope":text("target_scope")?,"requested_run_id":text("requested_workflow_run_id")?,
                 "resolved_run_id":text("resolved_workflow_run_id")?,"update_name":text("update_name")?,
@@ -266,11 +267,12 @@ where
                 "workflow_sequence":DB::optional_number(&row, "workflow_sequence")?,
                 "rejection_reason":text("rejection_reason")?,
                 "validation_errors":DB::optional_document_row(&row, "validation_errors")?,
-                "failure_id":text("failure_id")?,"failure_message":text("failure_message")?,
                 "accepted_at":json_time(DB::optional_instant(&row, "accepted_at")?),
                 "applied_at":json_time(DB::optional_instant(&row, "applied_at")?),
                 "rejected_at":json_time(DB::optional_instant(&row, "rejected_at")?),
-                "closed_at":json_time(DB::optional_instant(&row, "closed_at")?)})));
+                "closed_at":json_time(DB::optional_instant(&row, "closed_at")?)});
+            update.as_object_mut().expect("update").extend(Self::update_failure_fields(&row, &types)?);
+            updates.push(without_empty(update));
         }
         Ok(updates)
     }

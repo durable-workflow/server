@@ -763,3 +763,22 @@ async fn a_receipt_points_to_a_history_with_the_checkpoints_local_activities() {
     runtime.close().await;
     database.remove().await;
 }
+
+/// A checkpoint too large for one transaction says what was too large (Server
+/// #2342).
+#[tokio::test]
+async fn a_checkpoint_over_the_budget_names_the_limit_and_the_size() {
+    let database = TestDatabase::new().await;
+    let limits = durable_workflow_server::runtime::StructuralLimits { history_events: Some(1), ..Default::default() };
+    let app = router(database.open().await.unwrap().with_structural_limits(limits));
+    register(&app, "scope-worker", json!(["cooperative_cancellation"])).await;
+    start(&app, "scope-budget").await;
+    let task = claim(&app, "scope-worker").await;
+    let (status, refused) = checkpoint(&app, &task, json!({"checkpoint_id":"large","start_sequence":1,"commands":prefix()}), "1.20").await;
+    assert_eq!((status, &refused["reason"], &refused["checkpointed"]),
+        (StatusCode::CONFLICT, &json!("history_transaction_limit_exceeded"), &json!(false)), "{refused}");
+    assert_eq!((&refused["limit_kind"], &refused["current_value"], &refused["configured_limit"]),
+        (&json!("history_transaction_size"), &json!(2), &json!(1)), "{refused}");
+    assert_eq!(refused["message"],
+        "Structural limit exceeded: history_transaction_size: this workflow task completion would write 2 history events in one transaction (limit 1).");
+}
