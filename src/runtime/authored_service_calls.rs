@@ -69,6 +69,7 @@
 use super::*;
 use crate::runtime::children::ChildResolution;
 use crate::runtime::runtime_credentials::Principal;
+use crate::runtime::step_outcomes::resumed_at_admission;
 use crate::runtime::transaction::Transaction;
 
 /// The command type.
@@ -395,16 +396,6 @@ fn admission_event(call: &Call) -> &'static str {
         _ if !call.accepted_shape() => "ServiceCallFailed",
         _ => "ServiceCallStarted",
     }
-}
-
-/// `serviceCallStartedEventIsVisible` on a recorded admission event. A
-/// scheduled event names its own visibility, since its `wait_for` is the
-/// scheduler's.
-fn resumed_at_admission(payload: &Value) -> bool {
-    if let Some(visible) = payload["workflow_resume_on_admission"].as_bool() {
-        return visible;
-    }
-    payload["wait_for"] == "accepted" || payload["operation_mode"] == "async" || payload["service_call"]["wait_for"] == "accepted"
 }
 
 /// `LinkedServiceCallCloser`'s terminal values for a closing target run.

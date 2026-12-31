@@ -775,3 +775,44 @@ async fn a_target_that_continues_as_new_ends_the_callers_wait() {
     runtime.close().await;
     database.remove().await;
 }
+
+#[tokio::test]
+async fn a_call_that_was_over_before_the_request_takes_no_delivery() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    billing_catalog(&app).await;
+    register_worker(&app, "default", "caller-worker", "test", "echo", nexus_capable()).await;
+    let mut accepted = call_command("invoice", "accepted-key");
+    accepted["mode_override"] = json!("async");
+    accepted["wait_for"] = json!("accepted");
+    for (workflow, command, over) in [("accepted-caller", accepted, "ServiceCallStarted"),
+        ("failed-caller", call_command("missing", "failed-key"), "ServiceCallFailed")]
+    {
+        let (status, caller) = request(&app, "POST", "/api/workflows", json!({"workflow_id": workflow, "workflow_type": "echo",
+            "task_queue": "test", "input": envelope(Payload::Null)})).await;
+        assert_eq!(status, StatusCode::CREATED, "{caller}");
+        let task = claim(&app, "default", "caller-worker", "test").await;
+        let (status, body) = complete(&app, "default", &task, json!([command])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let history = scoped_history(&app, "default", &caller["workflow_id"], &caller["run_id"]).await;
+        assert_eq!(service_events(&history)[0]["event_type"], over, "{history}");
+        let task = claim(&app, "default", "caller-worker", "test").await;
+        let (status, body) = complete(&app, "default", &task, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, requested) = request(&app, "POST", &format!("/api/workflows/{workflow}/cancel"), json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+        let root = &requested["cancellation_request"]["request_id"];
+
+        // The workflow waits for the timer behind the call.
+        let task = claim(&app, "default", "caller-worker", "test").await;
+        let (status, refused) = deliver(&app, "default", &task, root, 1, "service_operation").await;
+        assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("cancellation_delivery_not_eligible")), "{refused}");
+        let (status, delivered) = deliver(&app, "default", &task, root, 2, "timer").await;
+        assert_eq!((status, delivered["delivered"].clone()), (StatusCode::OK, json!(true)), "{delivered}");
+        let (status, body) = complete(&app, "default", &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+        assert_eq!((status, body["run_status"].clone()), (StatusCode::OK, json!("cancelled")), "{body}");
+    }
+    runtime.close().await;
+    database.remove().await;
+}

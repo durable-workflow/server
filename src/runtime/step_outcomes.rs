@@ -295,6 +295,16 @@ pub(super) fn resolves_call(event_type: &str) -> bool {
     }
 }
 
+/// `serviceCallStartedEventIsVisible` on a recorded admission event. A
+/// scheduled event names its own visibility, since its `wait_for` is the
+/// scheduler's.
+pub(super) fn resumed_at_admission(payload: &serde_json::Value) -> bool {
+    if let Some(visible) = payload["workflow_resume_on_admission"].as_bool() {
+        return visible;
+    }
+    payload["wait_for"] == "accepted" || payload["operation_mode"] == "async" || payload["service_call"]["wait_for"] == "accepted"
+}
+
 /// The recorded failure policy field of a group frame: whether the group ends
 /// with its first failed member.
 pub(super) const GROUP_POLICY: &str = "parallel_group_policy";
