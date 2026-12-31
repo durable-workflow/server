@@ -7,8 +7,7 @@
 //! after its connection died unnoticed. Once a repeat has the query, it ends
 //! and doesn't take the next one, whose answer nobody would read.
 use super::{
-    Backend, ColumnIndex, Decode, Encode, Executor, IntoArguments, QueryClaim, QueryReader, QueryTaskConfig, Result, Store,
-    Transaction, Type, Value, authority, json, key, now,
+    QueryClaim, QueryReader, QueryTaskConfig, Result, Transaction, Value, authority, json, key, now,
 };
 use sha2::{Digest, Sha256};
 
