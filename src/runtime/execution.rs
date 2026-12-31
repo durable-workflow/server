@@ -2281,9 +2281,9 @@ impl Runtime {
             // A repeat waits only for the rest of the poll's time.
             let timeout = body["timeout_seconds"].as_u64().map_or(timeout, |left| left.min(timeout));
             match &*self.storage {
-                Storage::Sqlite(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout, wait).await,
-                Storage::Postgres(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout, wait).await,
-                Storage::MySql(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout, wait).await,
+                Storage::Sqlite(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout).await,
+                Storage::Postgres(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout).await,
+                Storage::MySql(store) => store.multiplexed_poll(&body, kinds, protocol_version, pages, timeout).await,
             }
         }).await?;
         match leased {
@@ -2890,7 +2890,7 @@ impl Runtime {
                 }
             }
         }
-        let polling = super::carried_polls::Config { protocol, pages: self.history_pages(), default_wait: self.worker_poll_wait() };
+        let polling = super::carried_polls::Config { protocol, pages: self.history_pages() };
         match &*self.storage {
             Storage::Sqlite(store) => {
                 store
@@ -3064,7 +3064,7 @@ impl Runtime {
                 Storage::MySql(store) => store.fail_activity(task_id, body, failure, blob, limit, None).await,
             };
         }
-        let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages(), default_wait: self.worker_poll_wait() };
+        let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages() };
         match &*self.storage {
             Storage::Sqlite(store) => store.complete_activity_continuing(task_id, body, external, polling, prefix).await,
             Storage::Postgres(store) => store.complete_activity_continuing(task_id, body, external, polling, prefix).await,
@@ -3084,7 +3084,7 @@ impl Runtime {
         &self, task_id: &str, body: Value, continuation: super::continuation::Request,
         worker: Option<super::runtime_credentials::Principal>, protocol: &str,
     ) -> Result<Value> {
-        let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages(), default_wait: self.worker_poll_wait() };
+        let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages() };
         let replay = match &*self.storage {
             Storage::Sqlite(store) => store.replay_activity_continuation(task_id, &body, polling).await?,
             Storage::Postgres(store) => store.replay_activity_continuation(task_id, &body, polling).await?,
@@ -3124,7 +3124,7 @@ impl Runtime {
         &self, task_id: &str, body: Value, continuation: super::continuation_v2::Request,
         worker: Option<super::runtime_credentials::Principal>, protocol: &str,
     ) -> Result<Value> {
-        let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages(), default_wait: self.worker_poll_wait() };
+        let polling = super::carried_polls::Config { protocol: Some(protocol), pages: self.history_pages() };
         let (result, external) = self.prepare_activity_result(&body).await?;
         if super::memo_limits::Exceeded::payload(self.structural.payload_bytes, &result).is_some() {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "continuation_result_exceeds_budget"));

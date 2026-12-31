@@ -73,7 +73,6 @@ fn debug_future_sizes_stay_within_stack_budget() {
                         None,
                         carried_polls::Config {
                             pages: HistoryPages::default(),
-                            default_wait: 0,
                             protocol: None,
                         },
                         StructuralLimits::default(),
@@ -97,7 +96,6 @@ fn debug_future_sizes_stay_within_stack_budget() {
                         None,
                         carried_polls::Config {
                             pages: HistoryPages::default(),
-                            default_wait: 0,
                             protocol: None,
                         },
                         StructuralLimits::default(),

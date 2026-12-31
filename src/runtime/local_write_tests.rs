@@ -30,7 +30,7 @@ store_methods! {
                 task["task_id"].as_str().unwrap(),json!({"lease_owner":"local-batch-worker",
                     "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands}),
                 Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
-                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
+                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()},
                 Default::default(), None)).await;
             assert_eq!(answer.unwrap()["recorded"],true);
             let executions = statements.count_prefix("INSERT INTO activity_executions(");
@@ -81,7 +81,7 @@ store_methods! {
             let body = json!({"lease_owner":"local-batch-worker","workflow_task_attempt":task["workflow_task_attempt"],"commands":commands});
             let (answer,statements) = super::sql_counts::measure(self.complete_or_checkpoint(
                 task["task_id"].as_str().unwrap(),body.clone(),Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
-                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},limits, None)).await;
+                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()},limits, None)).await;
             let Err(RuntimeError::Protocol {status,response}) = answer else { panic!("{name}: a refused budget"); };
             assert_eq!(status,axum::http::StatusCode::CONFLICT);
             assert_eq!(response["reason"],reason);
@@ -98,7 +98,7 @@ store_methods! {
             assert_eq!(DB::number(&row,"last_history_sequence").unwrap(),2);
             let accepted = self.complete_or_checkpoint(task["task_id"].as_str().unwrap(),body,
                 Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
-                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
+                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()},
                 Default::default(), None).await.unwrap();
             assert_eq!(accepted["recorded"],true,"{name}: the refused claim remains usable");
         }

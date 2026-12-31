@@ -105,16 +105,15 @@ impl GroupCommit {
 pub(super) struct Polling {
     protocol: Option<String>,
     pages: super::history_pages::HistoryPages,
-    default_wait: u64,
 }
 
 impl Polling {
     pub(super) fn of(config: super::carried_polls::Config<'_>) -> Self {
-        Self { protocol: config.protocol.map(str::to_owned), pages: config.pages, default_wait: config.default_wait }
+        Self { protocol: config.protocol.map(str::to_owned), pages: config.pages }
     }
 
     pub(super) fn config(&self) -> super::carried_polls::Config<'_> {
-        super::carried_polls::Config { protocol: self.protocol.as_deref(), pages: self.pages, default_wait: self.default_wait }
+        super::carried_polls::Config { protocol: self.protocol.as_deref(), pages: self.pages }
     }
 }
 

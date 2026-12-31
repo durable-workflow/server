@@ -286,7 +286,7 @@ store_methods! {
             json!({"lease_owner":"authored-once-worker","workflow_task_attempt":claimed["task"]["workflow_task_attempt"],
                 "commands":[{"type":"complete_workflow","result":input}]}),
             Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
-            super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
+            super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default() },
             Default::default(), None)).await;
         assert_eq!(result.unwrap()["recorded"], true);
         assert_eq!(statements.count(super::store::AUTHORED_RUN_SQL), 1,

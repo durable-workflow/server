@@ -1,7 +1,5 @@
-//! Workflow-task poll request IDs replay their last answer as published PHP
-//! does (`WorkflowTaskPollRequestStore`): an empty answer stays empty for the
-//! pending window, a lease replays while deliverable, and an ID whose task is
-//! no longer deliverable polls afresh rather than being refused.
+//! A repeated workflow-task poll gets the task that its request ID was handed,
+//! while that is deliverable. An ID without such a task polls afresh.
 use super::*;
 
 async fn poll_id(app: &Router, request_id: &str) -> Value {
@@ -12,18 +10,16 @@ async fn poll_id(app: &Router, request_id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn poll_request_ids_replay_like_php() {
+async fn poll_request_ids_replay_the_task_they_were_handed() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     register(&app, "replay-worker", json!(["echo"]), json!([])).await;
 
-    // An empty answer replays even after work arrives.
-    assert_eq!(poll_id(&app, "empty-id").await["poll_status"], "empty");
+    // An ID that got no task leases once work arrives; the same ID, padded or
+    // not, replays that lease.
+    assert_eq!(poll_id(&app, "lease-id").await["poll_status"], "empty");
     let first = start(&app, "replay-first").await;
-    assert_eq!(poll_id(&app, "empty-id").await["poll_status"], "empty");
-
-    // A fresh ID leases; the same ID, padded or not, replays that lease.
     let leased = poll_id(&app, "lease-id").await;
     assert_eq!((leased["poll_status"].clone(), leased["task"]["run_id"].clone()), (json!("leased"), first["run_id"].clone()));
     for id in ["lease-id", "  lease-id  "] {
@@ -49,10 +45,9 @@ async fn poll_request_ids_replay_like_php() {
 }
 
 // A duplicate with the same ID can lease after a held poll's last probe and
-// before that poll records its no-task answer. The held poll then returns the
-// duplicate's lease, and a retry whose original response was lost recovers
-// it, rather than either seeing an `empty` or `task_queue_changed` written
-// over a live lease. Debug builds stop the held poll between the two steps.
+// before that poll answers. The held poll then returns the duplicate's lease,
+// and a retry whose original response was lost recovers it. Debug builds stop
+// the held poll between the two steps.
 #[cfg(debug_assertions)]
 mod terminal_races {
     use super::*;

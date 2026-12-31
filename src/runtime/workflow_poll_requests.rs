@@ -1,48 +1,40 @@
 //! Workflow-task poll request idempotency, as published PHP keeps it
 //! (`WorkflowTaskPollRequestStore` with `PollRequestLeaseBinding`). A request
 //! ID binds to its normalized task-kind set: the same ID with another set is
-//! refused with `poll_request_task_kinds_conflict`. It replays its last answer
-//! while that answer is still deliverable: an empty or queue-changed poll for
-//! the pending window, a workflow lease for as long as its task stays leased
-//! to the worker at the same attempt, with the task's current lease, and a
-//! validation lease while it stays leased at the same attempt. Once a lease is
-//! no longer deliverable, the ID polls afresh. PHP never refuses a retry as
-//! expired.
+//! refused with `poll_request_task_kinds_conflict`. It replays the task it was
+//! handed while that is still deliverable: a workflow lease for as long as its
+//! task stays leased to the worker at the same attempt, with the task's current
+//! lease, and a validation lease while it stays leased at the same attempt.
+//! Once a lease is no longer deliverable, the ID polls afresh. PHP never
+//! refuses a retry as expired.
 //!
-//! PHP elects one pending leader per ID, and duplicates only read its answer.
-//! Native duplicates each probe, so every write of an answer first replays a
-//! deliverable lease a duplicate committed: a claim replays it instead of
-//! leasing again, and a poll that found nothing returns it instead of
-//! recording `empty` or `task_queue_changed` over it.
+//! A poll that gets no task writes nothing, and its ID polls again. A claim
+//! writes the ID's kind set and answer in its own transaction. Every transaction
+//! that can claim holds the Server's one transition lock, so of two polls with
+//! the same ID the later one sees the other's task and replays it.
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, store::now};
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 // Distinct from the query poll prefix, so each sweep sees only its own rows.
-const PREFIX: &str = "dw-native-workflow-poll-v2:";
+const PREFIX: &str = "dw-native-workflow-poll-v3:";
+/// How long an answer is kept. Its task decides for how long it replays.
+const KEPT_SECONDS: i64 = 3600;
 
-#[derive(Clone)]
-pub(super) struct WorkflowPollKeys {
-    pub(super) binding: String,
-    pub(super) result: String,
-}
-
-/// A workflow poll's request ID, its keys, its pending window and the
-/// normalized task-kind set it binds to.
+/// A workflow poll's request ID, the key of its answer and the normalized
+/// task-kind set it binds to.
 #[derive(Clone)]
 pub(super) struct WorkflowPollRequest {
     pub(super) id: String,
-    pub(super) keys: WorkflowPollKeys,
-    pub(super) pending_ttl: i64,
+    pub(super) key: String,
     pub(super) kinds: Vec<&'static str>,
 }
 
 impl WorkflowPollRequest {
     pub(super) fn replayed_in<DB: crate::runtime::backend::Backend>(&self, tx: &Transaction<'_, DB>) -> bool {
-        tx.workflow_poll_replayed.as_deref() == Some(self.keys.binding.as_str())
+        tx.workflow_poll_replayed.as_deref() == Some(self.key.as_str())
     }
 }
 
@@ -52,11 +44,6 @@ pub(super) fn request_id(body: &serde_json::Value) -> Option<String> {
     body["poll_request_id"].as_str().map(super::validation::trimmed).filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
-/// PHP's pending window: the configured poll timeout plus five seconds.
-pub(super) fn pending_ttl(default_wait: u64) -> i64 {
-    (i64::try_from(default_wait).unwrap_or(60) + 5).max(5)
-}
-
 /// `normalizeTaskKinds`: the distinct kinds in string order, so either order
 /// of a multiplexed request is one set.
 pub(super) fn normalized(kinds: &[&'static str]) -> Vec<&'static str> {
@@ -64,20 +51,6 @@ pub(super) fn normalized(kinds: &[&'static str]) -> Vec<&'static str> {
     kinds.sort_unstable();
     kinds.dedup();
     kinds
-}
-
-/// `resultTtl`: an answer holding a live lease is kept until five seconds
-/// after the lease ends, up to an hour; any other answer for the pending
-/// window, up to a minute. The binding is rewritten with the same expiry.
-fn result_ttl(response: &Value, pending_ttl: i64) -> i64 {
-    let lease = response["task"]["lease_expires_at"]
-        .as_str()
-        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-        .map(|at| at.with_timezone(&Utc));
-    match lease {
-        Some(expires) if expires > now() => ((expires - now()).num_seconds() + 5).clamp(5, 3600),
-        _ => pending_ttl.clamp(5, 60),
-    }
 }
 
 /// The kind a cached answer delivered; native workflow answers name none.
@@ -100,20 +73,14 @@ fn epoch() -> i64 {
 }
 
 fn validate_cached_answer(answer: &Value) -> Result<()> {
-    let valid = answer.as_object().is_some_and(|fields| fields.contains_key("task"))
-        && if answer["task"].is_object() {
-            let fields = match answer["task"]["task_kind"].as_str() {
-                None | Some("workflow") => Some(("task_id", "workflow_task_attempt")),
-                Some("update_validation") => Some(("update_validation_task_id", "update_validation_attempt")),
-                _ => None,
-            };
-            answer["poll_status"] == "leased" && fields.is_some_and(|(id, attempt)|
-                answer["task"][id].as_str().is_some_and(|id| !id.trim().is_empty())
-                    && answer["task"][attempt].as_i64().is_some_and(|attempt| attempt > 0))
-        } else {
-            answer["task"].is_null() && matches!(answer["poll_status"].as_str(),
-                Some("empty" | "timeout" | "task_queue_changed" | "stale_worker_registration"))
-        };
+    let fields = match answer["task"]["task_kind"].as_str() {
+        None | Some("workflow") => Some(("task_id", "workflow_task_attempt")),
+        Some("update_validation") => Some(("update_validation_task_id", "update_validation_attempt")),
+        _ => None,
+    };
+    let valid = answer["poll_status"] == "leased" && fields.is_some_and(|(id, attempt)|
+        answer["task"][id].as_str().is_some_and(|id| !id.trim().is_empty())
+            && answer["task"][attempt].as_i64().is_some_and(|attempt| attempt > 0));
     if valid { Ok(()) } else { Err(super::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_poll_receipt")) }
 }
 
@@ -135,64 +102,57 @@ store_methods! {
     ) -> Result<Option<Value>> {
         let mut read = self.begin_read_on(connection).await?;
         if !self.worker_poll_fence_holds_in(&mut read, fence, worker_id).await? { return Ok(None); }
-        let answer = self.cached_workflow_poll_read_only_in(&mut read, request, worker_id, queue).await?;
+        let answer = self.workflow_poll_answer(&mut read, request, worker_id, queue).await?;
         read.commit().await?;
         Ok(answer)
     }
 
-    async fn workflow_poll_pair_rows(
-        tx: &mut Transaction<'_, DB>, keys: &WorkflowPollKeys,
-    ) -> Result<(Option<DB::Row>, Option<DB::Row>)> {
-        let rows = Self::query(DB::QUERY_CACHE_GET_PAIR).bind(&keys.binding).bind(&keys.result)
-            .fetch_all(&mut **tx).await?;
-        let (mut binding, mut result) = (None, None);
-        for row in rows {
-            match DB::number(&row, "cache_part")? {
-                0 => binding = Some(row),
-                1 => result = Some(row),
-                _ => return Err(super::refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_poll_receipt")),
-            }
-        }
-        Ok((binding, result))
+    /// The task that this ID was handed, if it can still be delivered. An ID
+    /// that got a task for another kind set is refused.
+    pub(super) async fn workflow_poll_answer(
+        &self, tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
+    ) -> Result<Option<Value>> {
+        let Some(answer) = Self::remembered_workflow_poll(tx, request).await? else { return Ok(None); };
+        self.deliverable_workflow_poll(tx, answer, worker_id, queue).await
     }
 
-    async fn cached_workflow_poll_read_only_in(
-        &self, read: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
+    async fn remembered_workflow_poll(tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest) -> Result<Option<Value>> {
+        let Some(row) = Self::query(DB::QUERY_CACHE_GET).bind(&request.key).fetch_optional(&mut **tx).await? else { return Ok(None); };
+        if DB::number(&row, "expiration")? <= epoch() { return Ok(None); }
+        let mut remembered: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
+        if remembered["task_kinds"] != json!(request.kinds) {
+            return Err(kinds_conflict(request, remembered["task_kinds"].take()));
+        }
+        let answer = remembered["answer"].take();
+        validate_cached_answer(&answer)?;
+        Ok(Some(answer))
+    }
+
+    /// A workflow lease shows the task's current lease, as PHP rebuilds it. A
+    /// validation lease replays as it was delivered.
+    async fn deliverable_workflow_poll(
+        &self, tx: &mut Transaction<'_, DB>, mut answer: Value, worker_id: &str, queue: &str,
     ) -> Result<Option<Value>> {
-        let at = epoch();
-        let (binding, result) = Self::workflow_poll_pair_rows(read, &request.keys).await?;
-        let Some(binding) = binding else { return Ok(None); };
-        if DB::number(&binding, "expiration")? <= at { return Ok(None); }
-        let bound: Value = serde_json::from_str(&DB::string(&binding, "value")?)?;
-        if bound["task_kinds"] != json!(request.kinds) { return Err(kinds_conflict(request, bound["task_kinds"].clone())); }
-        let Some(row) = result else { return Ok(None); };
-        if DB::number(&row, "expiration")? <= at { return Ok(None); }
-        let mut result: Value = serde_json::from_str(&DB::string(&row, "value")?)?;
-        validate_cached_answer(&result)?;
-        if !result["task"].is_object() { return Ok(None); }
-        let kind = task_kind(&result);
-        if !request.kinds.contains(&kind) { return Ok(None); }
-        let deliverable = if kind == "update_validation" {
-            self.validation_deliverable(read, &result["task"], worker_id, queue).await?
+        let deliverable = if task_kind(&answer) == "update_validation" {
+            self.validation_deliverable(tx, &answer["task"], worker_id, queue).await?
         } else {
-            self.workflow_lease_deliverable(read, &mut result["task"], worker_id, queue).await?
+            self.workflow_lease_deliverable(tx, &mut answer["task"], worker_id, queue).await?
         };
-        Ok(deliverable.then_some(result))
+        Ok(deliverable.then_some(answer))
     }
 
     /// Keys cover namespace, queue, the registration's build ID, the worker
-    /// and the request ID, as PHP's cache keys do; the kind set is the
-    /// binding's value, not part of the key.
+    /// and the request ID, as PHP's cache keys do; the kind set is part of the
+    /// value, not of the key.
     pub(super) async fn workflow_poll_request(
         &self,
         worker_id: &str,
         queue: &str,
         id: String,
-        default_wait: u64,
         kinds: &[&'static str],
     ) -> Result<WorkflowPollRequest> {
         let mut connection = self.pool.acquire().await?;
-        self.workflow_poll_request_on(&mut connection, worker_id, queue, id, default_wait, kinds).await
+        self.workflow_poll_request_on(&mut connection, worker_id, queue, id, kinds).await
     }
 
     /// [`workflow_poll_request`](Self::workflow_poll_request) on a connection
@@ -204,7 +164,6 @@ store_methods! {
         worker_id: &str,
         queue: &str,
         id: String,
-        default_wait: u64,
         kinds: &[&'static str],
     ) -> Result<WorkflowPollRequest> {
         let registration = Self::query("SELECT build_id FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
@@ -212,7 +171,7 @@ store_methods! {
             .bind(worker_id)
             .fetch_optional(connection)
             .await?;
-        self.workflow_poll_request_for(registration.as_ref(), worker_id, queue, id, default_wait, kinds)
+        self.workflow_poll_request_for(registration.as_ref(), worker_id, queue, id, kinds)
     }
 
     /// [`workflow_poll_request_on`](Self::workflow_poll_request_on) from a
@@ -225,7 +184,6 @@ store_methods! {
         worker_id: &str,
         queue: &str,
         id: String,
-        default_wait: u64,
         kinds: &[&'static str],
     ) -> Result<WorkflowPollRequest> {
         let build = registration
@@ -234,21 +192,14 @@ store_methods! {
             .flatten()
             .filter(|build| !build.is_empty());
         // MySQL and MariaDB keys are varchar(64): keep 128 bits of the digest.
-        let key = |kind: &str| {
-            let material = json!([kind, self.namespace.as_ref(), queue, build, worker_id, id]);
-            let digest: String = Sha256::digest(material.to_string().as_bytes())[..16]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            format!("{PREFIX}{digest}")
-        };
-        let keys = WorkflowPollKeys { binding: key("binding"), result: key("result") };
-        Ok(WorkflowPollRequest { keys, pending_ttl: pending_ttl(default_wait), kinds: normalized(kinds), id })
+        let material = json!([self.namespace.as_ref(), queue, build, worker_id, id]);
+        let digest: String = Sha256::digest(material.to_string().as_bytes())[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(WorkflowPollRequest { key: format!("{PREFIX}{digest}"), kinds: normalized(kinds), id })
     }
 
-    /// At the start of a poll: bind the request ID to its kind set, then
-    /// replay its answer if that answer is still deliverable. A stale lease
-    /// is forgotten, and the caller polls afresh under the same ID.
+    /// At the start of a poll: replay the request ID's task if it is still
+    /// deliverable. Otherwise its answer is forgotten, and the caller polls
+    /// afresh under the same ID.
     pub(super) async fn replay_workflow_poll_in(
         &self,
         tx: &mut Transaction<'_, DB>,
@@ -257,93 +208,13 @@ store_methods! {
         queue: &str,
     ) -> Result<Option<Value>> {
         self.sweep_workflow_poll_rows(tx).await?;
-        let cached = Self::bind_workflow_poll(tx, request).await?;
-        let replay = self.deliverable_workflow_poll(tx, request, worker_id, queue, cached).await?;
-        tx.workflow_poll_replayed = Some(request.keys.binding.clone());
+        tx.workflow_poll_replayed = Some(request.key.clone());
+        let Some(answer) = Self::remembered_workflow_poll(tx, request).await? else { return Ok(None); };
+        let replay = self.deliverable_workflow_poll(tx, answer, worker_id, queue).await?;
+        if replay.is_none() {
+            Self::query(DB::QUERY_CACHE_DELETE).bind(&request.key).execute(&mut **tx).await?;
+        }
         Ok(replay)
-    }
-
-    /// `bindTaskKinds`: a live binding to another set refuses the poll; an
-    /// absent or expired one is written for the pending window. The binding
-    /// row stays locked to the end of the transaction, so a duplicate's
-    /// claim waits and then sees this one's answer.
-    pub(super) async fn bind_workflow_poll(tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest) -> Result<Option<DB::Row>> {
-        let binding = json!({"task_kinds": request.kinds});
-        let expiration = epoch() + request.pending_ttl;
-        Self::query(DB::QUERY_CACHE_LOCK)
-            .bind(&request.keys.binding)
-            .bind(binding.to_string())
-            .bind(expiration)
-            .execute(&mut **tx)
-            .await?;
-        let (row, result) = Self::workflow_poll_pair_rows(tx, &request.keys).await?;
-        // An expired binding is replaced in place: the upsert below sets both
-        // its value and expiration, so deleting it first would only write the
-        // same key twice (Server #1683).
-        let live = match row {
-            Some(row) if DB::number(&row, "expiration")? <= epoch() => None,
-            row => row,
-        };
-        if let Some(bound) = Self::workflow_poll_value(tx, &request.keys.binding, live).await? {
-            if bound["task_kinds"] != binding["task_kinds"] {
-                return Err(kinds_conflict(request, bound["task_kinds"].clone()));
-            }
-        } else {
-            Self::put_workflow_poll_row_until(tx, &request.keys.binding, &binding, expiration).await?;
-        }
-        // The result remains an undecoded database row until the kind binding
-        // has succeeded. A malformed result cannot mask a kinds conflict.
-        Ok(result)
-    }
-
-    /// The cached answer if its task can still be delivered; a stale answer
-    /// is deleted. A workflow lease shows the task's current lease, as PHP
-    /// rebuilds it; a validation lease replays as it was delivered. An
-    /// answer of a kind this request did not ask for is not replayed.
-    pub(super) async fn deliverable_workflow_poll(
-        &self,
-        tx: &mut Transaction<'_, DB>,
-        request: &WorkflowPollRequest,
-        worker_id: &str,
-        queue: &str,
-        cached: Option<DB::Row>,
-    ) -> Result<Option<Value>> {
-        let Some(mut result) = Self::workflow_poll_value(tx, &request.keys.result, cached).await? else {
-            return Ok(None);
-        };
-        validate_cached_answer(&result)?;
-        if !result["task"].is_object() {
-            // An empty or queue-changed answer stays as it was.
-            return Ok(Some(result));
-        }
-        if !request.kinds.contains(&task_kind(&result)) {
-            return Ok(None);
-        }
-        let deliverable = if task_kind(&result) == "update_validation" {
-            self.validation_deliverable(tx, &result["task"], worker_id, queue).await?
-        } else {
-            self.workflow_lease_deliverable(tx, &mut result["task"], worker_id, queue).await?
-        };
-        if deliverable {
-            return Ok(Some(result));
-        }
-        Self::query(DB::QUERY_CACHE_DELETE).bind(&request.keys.result).execute(&mut **tx).await?;
-        Ok(None)
-    }
-
-    /// A deliverable lease a duplicate left under this request ID, which a
-    /// claim or a no-task answer must replay rather than overwrite. Call it
-    /// after `bind_workflow_poll`, whose lock orders it after any duplicate's
-    /// committed answer.
-    pub(super) async fn deliverable_workflow_lease(
-        &self,
-        tx: &mut Transaction<'_, DB>,
-        request: &WorkflowPollRequest,
-        worker_id: &str,
-        queue: &str,
-        cached: Option<DB::Row>,
-    ) -> Result<Option<Value>> {
-        Ok(self.deliverable_workflow_poll(tx, request, worker_id, queue, cached).await?.filter(|answer| answer["task"].is_object()))
     }
 
     /// `cachedTaskStillDeliverable` for a workflow task: leased on this
@@ -419,343 +290,60 @@ store_methods! {
             && attempt.is_none_or(|attempt| attempt == attempt_count))
     }
 
-    /// Remember a poll's answer under its request ID, and rewrite the
-    /// binding with PHP's result expiry. A workflow lease's answer is kept
-    /// while its task can be delivered (the row decides), as PHP's lease
-    /// binding replays for the whole live lease.
-    ///
-    /// Both rows go in one two-row upsert, after the claim's binding lock.
-    /// Each expiry is still the clock read just before the statement that
-    /// writes the row plus that row's own ttl, as each of PHP's two puts
-    /// reads its own clock; one statement now writes both, so they share
-    /// one reading. The answer can expire no later than two sequential
-    /// writes would leave it, and the binding still never outlives it.
-    pub(super) async fn remember_workflow_poll(tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, response: &Value) -> Result<()> {
-        let ttl = result_ttl(response, request.pending_ttl);
-        let kept = if response["task"].is_object() && task_kind(response) == "workflow" { 3600 } else { ttl };
-        let origin = epoch();
-        Self::put_workflow_poll_pair_until(tx, &request.keys, &json!({"task_kinds": request.kinds}), origin + ttl,
-            response, origin + kept).await
+    /// Remember the task that a poll was handed under its request ID, in the
+    /// transaction that leases it.
+    pub(super) async fn remember_workflow_poll(tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, answer: &Value) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct Remembered<'a> { task_kinds: &'a [&'static str], answer: &'a Value }
+        let value = serde_json::to_string(&Remembered { task_kinds: &request.kinds, answer })?;
+        Self::query(DB::QUERY_CACHE_PUT).bind(&request.key).bind(value).bind(epoch() + KEPT_SECONDS).execute(&mut **tx).await?;
+        Ok(())
     }
 
     /// Whether a concurrent duplicate already left an answer to replay.
-    pub(super) async fn workflow_poll_answered(&self, connection: &mut DB::Connection, keys: &WorkflowPollKeys) -> Result<bool> {
-        Ok(match Self::query(DB::QUERY_CACHE_GET).bind(&keys.result).fetch_optional(connection).await? {
+    pub(super) async fn workflow_poll_answered(&self, connection: &mut DB::Connection, request: &WorkflowPollRequest) -> Result<bool> {
+        Ok(match Self::query(DB::QUERY_CACHE_GET).bind(&request.key).fetch_optional(connection).await? {
             Some(row) => DB::number(&row, "expiration")? > epoch(),
             None => false,
         })
     }
 
-    /// Remember an answer that leased nothing (`empty` or
-    /// `task_queue_changed`), in its own transaction. A duplicate may have
-    /// leased under this ID after this poll's last probe; its deliverable
-    /// lease is returned for the caller to replay, and stays recorded. A
-    /// `stale_worker_registration` answer is never remembered: registration
-    /// staleness is transient, and caching it traps a worker that retries the
-    /// same `poll_request_id` after heartbeating or renewing (`poll_liveness`,
-    /// `.github#1038`).
-    pub(super) async fn remember_empty_workflow_poll(
-        &self,
-        request: &WorkflowPollRequest,
-        body: &Value,
-        poll_status: &str,
-    ) -> Result<Option<Value>> {
-        let (worker_id, queue) = (super::text(body, "worker_id")?, super::text(body, "task_queue")?);
-        let remembered = poll_status != super::worker_refusals::STALE;
+    /// The task a duplicate got under this ID after this poll's last probe. A
+    /// poll that found nothing answers with it.
+    pub(super) async fn duplicate_workflow_lease(&self, request: &WorkflowPollRequest, body: &Value) -> Result<Option<Value>> {
         #[cfg(debug_assertions)]
         super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Terminal).await;
-        let mut tx = self.begin().await?;
-        let cached = Self::bind_workflow_poll(&mut tx, request).await?;
-        let lease = self.deliverable_workflow_lease(&mut tx, request, worker_id, queue, cached).await?;
-        if lease.is_none() && remembered {
-            Self::remember_workflow_poll(&mut tx, request, &json!({"task": null, "poll_status": poll_status})).await?;
-        }
-        tx.commit().await?;
+        let mut read = self.begin_repeatable_read().await?;
+        let lease = self.workflow_poll_answer(&mut read, request, super::text(body, "worker_id")?, super::text(body, "task_queue")?).await?;
+        read.commit().await?;
         Ok(lease)
     }
 
+    /// One statement remembers an answer and one reads it back. Another kind set
+    /// is refused before the answer is looked at, and an answer past its time is
+    /// none.
     #[cfg(test)]
-    pub(super) async fn workflow_poll_row(tx: &mut Transaction<'_, DB>, key: &str) -> Result<Option<Value>> {
-        let row = Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_optional(&mut **tx).await?;
-        Self::workflow_poll_value(tx, key, row).await
-    }
-
-    async fn workflow_poll_value(tx: &mut Transaction<'_, DB>, key: &str, row: Option<DB::Row>) -> Result<Option<Value>> {
-        let Some(row) = row else { return Ok(None); };
-        if DB::number(&row, "expiration")? <= epoch() {
-            Self::query(DB::QUERY_CACHE_DELETE).bind(key).execute(&mut **tx).await?;
-            return Ok(None);
-        }
-        Ok(Some(serde_json::from_str(&DB::string(&row, "value")?)?))
-    }
-
-    #[cfg(test)]
-    async fn put_workflow_poll_row(tx: &mut Transaction<'_, DB>, key: &str, value: &Value, ttl: i64) -> Result<()> {
-        Self::put_workflow_poll_row_until(tx, key, value, epoch() + ttl).await
-    }
-
-    /// The binding and answer rows of one poll request in one statement.
-    /// Keys, JSON values and both expirations are exactly the caller's.
-    async fn put_workflow_poll_pair_until(
-        tx: &mut Transaction<'_, DB>, keys: &WorkflowPollKeys, binding: &Value, binding_expiration: i64,
-        result: &Value, result_expiration: i64,
-    ) -> Result<()> {
-        Self::query(DB::QUERY_CACHE_PUT_PAIR)
-            .bind(&keys.binding).bind(binding.to_string()).bind(binding_expiration)
-            .bind(&keys.result).bind(result.to_string()).bind(result_expiration)
-            .execute(&mut **tx).await?;
-        Ok(())
-    }
-
-    async fn put_workflow_poll_row_until(tx: &mut Transaction<'_, DB>, key: &str, value: &Value, expiration: i64) -> Result<()> {
-        Self::query(DB::QUERY_CACHE_PUT).bind(key).bind(value.to_string())
-            .bind(expiration).execute(&mut **tx).await?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) async fn expire_workflow_poll_binding_for_test(&self, request: &WorkflowPollRequest) {
-        Self::query(DB::QUERY_CACHE_PUT).bind(&request.keys.binding)
-            .bind(json!({"task_kinds":request.kinds}).to_string()).bind(epoch() - 1)
-            .execute(&self.pool).await.unwrap();
-        let row = Self::query(DB::QUERY_CACHE_GET).bind(&request.keys.result).fetch_one(&self.pool).await.unwrap();
-        Self::query(DB::QUERY_CACHE_UPDATE).bind(DB::string(&row, "value").unwrap())
-            .bind(epoch() + 20).bind(&request.keys.result).execute(&self.pool).await.unwrap();
-    }
-
-    #[cfg(test)]
-    pub(super) async fn qualify_workflow_poll_cache_writes(&self) {
+    pub(super) async fn qualify_remembered_workflow_polls(&self) {
+        let request = WorkflowPollRequest { id: "remembered".into(), key: format!("{PREFIX}remembered"), kinds: vec!["workflow"] };
+        let other = WorkflowPollRequest { kinds: vec!["update_validation"], ..request.clone() };
+        let answer = json!({"task":{"task_id":"escaped \\\" λ","workflow_task_attempt":1},"poll_status":"leased"});
         let mut tx = self.begin().await.unwrap();
-        let key = "dw-native-workflow-poll-v2:upsert-control";
-        for (index, value) in [json!({"first":true}), json!({"replacement":null}), json!({"expired":"replaced"})].into_iter().enumerate() {
-            let (result, count) = super::sql_counts::measure(Self::put_workflow_poll_row(&mut tx, key, &value, 60)).await;
-            result.unwrap();
-            assert_eq!(count.total(), 1);
-            assert_eq!(count.count(DB::QUERY_CACHE_PUT), 1);
-            let row = Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_one(&mut *tx).await.unwrap();
-            assert_eq!(DB::string(&row,"value").unwrap(), value.to_string());
-            assert!(DB::number(&row,"expiration").unwrap() > epoch());
-            if index == 1 {
-                Self::query(DB::QUERY_CACHE_UPDATE).bind(value.to_string()).bind(1_i64).bind(key).execute(&mut *tx).await.unwrap();
-            }
+        let (written, counts) = super::sql_counts::measure(Self::remember_workflow_poll(&mut tx, &request, &answer)).await;
+        written.unwrap();
+        assert_eq!((counts.total(), counts.count(DB::QUERY_CACHE_PUT)), (1, 1));
+        let (read, counts) = super::sql_counts::measure(Self::remembered_workflow_poll(&mut tx, &request)).await;
+        assert_eq!((read.unwrap(), counts.total()), (Some(answer), 1));
+        // A second answer takes the place of the first.
+        Self::remember_workflow_poll(&mut tx, &request, &json!({"task":null})).await.unwrap();
+        match Self::remembered_workflow_poll(&mut tx, &other).await.unwrap_err() {
+            RuntimeError::Protocol { response, .. } => assert_eq!(response["reason"], "poll_request_task_kinds_conflict"),
+            other => panic!("{other:?}"),
         }
-        tx.rollback().await.unwrap();
-        assert!(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_optional(&self.pool).await.unwrap().is_none());
-        self.qualify_workflow_poll_pair_writes().await;
-        self.qualify_workflow_poll_pair_reads().await;
-    }
-
-    #[cfg(test)]
-    async fn qualify_workflow_poll_pair_writes(&self) {
-        let keys = WorkflowPollKeys {binding:"dw-native-workflow-poll-v2:pair-binding".into(),
-            result:"dw-native-workflow-poll-v2:pair-result".into()};
-        let binding = json!({"task_kinds":["workflow","update_validation"]});
-        let stored = |row: DB::Row| (DB::string(&row,"value").unwrap(),DB::number(&row,"expiration").unwrap());
-        // The pair statement stores exactly the rows the two sequential
-        // upserts store for the same values and expirations, whichever of
-        // the two rows already exists, and touches no other key.
-        for existing in [0,1,2,3] {
-            let mut tx = self.begin().await.unwrap();
-            Self::put_workflow_poll_row_until(&mut tx,"dw-native-workflow-poll-v2:pair-neighbour",&json!({"kept":true}),7).await.unwrap();
-            for (bit,key) in [(1,&keys.binding),(2,&keys.result)] {
-                if existing & bit != 0 {
-                    Self::put_workflow_poll_row_until(&mut tx,key,&json!({"old":bit}),1).await.unwrap();
-                }
-            }
-            for (result,binding_expiration,result_expiration) in [
-                (json!({"task":null,"poll_status":"empty"}),40_i64,41_i64),
-                (json!({"task":{"text":"escaped \\\" λ"},"poll_status":"leased"}),4_102_444_700,4_102_444_800),
-            ] {
-                let (written,counts) = super::sql_counts::measure(Self::put_workflow_poll_pair_until(
-                    &mut tx,&keys,&binding,binding_expiration,&result,result_expiration)).await;
-                written.unwrap();
-                assert_eq!(counts.total(),1);
-                assert_eq!(counts.count(DB::QUERY_CACHE_PUT_PAIR),1);
-                let mut paired = Vec::new();
-                for key in [&keys.binding,&keys.result] {
-                    paired.push(stored(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_one(&mut *tx).await.unwrap()));
-                }
-                assert_eq!(paired,vec![(binding.to_string(),binding_expiration),(result.to_string(),result_expiration)]);
-                let (sequential,counts) = super::sql_counts::measure(async {
-                    Self::put_workflow_poll_row_until(&mut tx,&keys.binding,&binding,binding_expiration).await?;
-                    Self::put_workflow_poll_row_until(&mut tx,&keys.result,&result,result_expiration).await
-                }).await;
-                sequential.unwrap();
-                assert_eq!(counts.total(),2);
-                assert_eq!(counts.count(DB::QUERY_CACHE_PUT),2);
-                for (key,expected) in [&keys.binding,&keys.result].into_iter().zip(paired) {
-                    assert_eq!(stored(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_one(&mut *tx).await.unwrap()),expected);
-                }
-            }
-            let neighbour = Self::query(DB::QUERY_CACHE_GET).bind("dw-native-workflow-poll-v2:pair-neighbour").fetch_one(&mut *tx).await.unwrap();
-            assert_eq!(stored(neighbour),(json!({"kept":true}).to_string(),7));
-            tx.rollback().await.unwrap();
+        assert!(Self::remembered_workflow_poll(&mut tx, &request).await.is_err(), "a stored answer holds a task");
+        Self::query(DB::QUERY_CACHE_UPDATE).bind("not JSON").bind(epoch()).bind(&request.key).execute(&mut *tx).await.unwrap();
+        for request in [&request, &other] {
+            assert_eq!(Self::remembered_workflow_poll(&mut tx, request).await.unwrap(), None);
         }
-        // Rolling back the transition restores both committed rows, value
-        // and expiry, or leaves no row where there was none.
-        for existing in [false,true] {
-            if existing {
-                for (key,value,expiration) in [(&keys.binding,"{\"task_kinds\":[\"old\"]}",11_i64),(&keys.result,"{\"task\":null,\"poll_status\":\"old\"}",12)] {
-                    Self::query(DB::QUERY_CACHE_PUT).bind(key).bind(value).bind(expiration).execute(&self.pool).await.unwrap();
-                }
-            }
-            let mut before = Vec::new();
-            for key in [&keys.binding,&keys.result] {
-                before.push(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_optional(&self.pool).await.unwrap().map(stored));
-            }
-            let mut tx = self.begin().await.unwrap();
-            Self::put_workflow_poll_pair_until(&mut tx,&keys,&binding,2_000_000_000,&json!({"task":null,"poll_status":"empty"}),2_000_000_001).await.unwrap();
-            assert!(Self::query(DB::QUERY_CACHE_GET).bind(&keys.result).fetch_optional(&mut *tx).await.unwrap().is_some());
-            tx.rollback().await.unwrap();
-            for (key,expected) in [&keys.binding,&keys.result].into_iter().zip(before) {
-                let after = Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_optional(&self.pool).await.unwrap().map(stored);
-                assert_eq!(after,expected);
-                assert_eq!(after.is_some(),existing);
-            }
-            for key in [&keys.binding,&keys.result] {
-                Self::query(DB::QUERY_CACHE_DELETE).bind(key).execute(&self.pool).await.unwrap();
-            }
-        }
-        // The caller: one statement; each row is its own ttl past one clock
-        // reading taken inside the call, so the answer's expiry exceeds the
-        // binding's by exactly the difference of the two ttls. A workflow
-        // lease's answer is kept for an hour, any other answer only as long
-        // as its binding. These are cache-writer vectors, not admitted
-        // protocol deliveries.
-        let request = WorkflowPollRequest {id:"pair-writer".into(),keys:keys.clone(),pending_ttl:35,
-            kinds:normalized(&["workflow","update_validation"])};
-        for (response,ttl,kept) in [
-            (json!({"task":null,"poll_status":"empty"}),35,35),
-            (json!({"task":{"task_id":"workflow","lease_expires_at":"2000-01-01T00:00:00Z"},"poll_status":"leased"}),35,3600),
-            (json!({"task":{"task_kind":"update_validation","update_validation_task_id":"validation","lease_expires_at":"2000-01-01T00:00:00Z"},"poll_status":"leased"}),35,35),
-        ] {
-            let mut tx = self.begin().await.unwrap();
-            let before = epoch();
-            let (result,counts) = super::sql_counts::measure(Self::remember_workflow_poll(&mut tx,&request,&response)).await;
-            result.unwrap();
-            let after = epoch();
-            assert_eq!(counts.total(),1);
-            assert_eq!(counts.count(DB::QUERY_CACHE_PUT_PAIR),1);
-            let mut expirations = Vec::new();
-            for (key,value,retained) in [(&keys.binding,json!({"task_kinds":request.kinds}),ttl),(&keys.result,response,kept)] {
-                let (stored_value,expiration) = stored(Self::query(DB::QUERY_CACHE_GET).bind(key).fetch_one(&mut *tx).await.unwrap());
-                assert_eq!(stored_value,value.to_string());
-                assert!((before+retained..=after+retained).contains(&expiration));
-                expirations.push(expiration);
-            }
-            assert_eq!(expirations[1]-expirations[0],kept-ttl);
-            tx.rollback().await.unwrap();
-        }
-    }
-
-    #[cfg(test)]
-    async fn qualify_workflow_poll_pair_reads(&self) {
-        let keys = WorkflowPollKeys {binding:"dw-native-workflow-poll-v2:read-binding".into(),
-            result:"dw-native-workflow-poll-v2:read-result".into()};
-        for existing in [0,1,2,3] {
-            let mut tx = self.begin().await.unwrap();
-            for (bit,key,value,expiration) in [
-                (1,&keys.binding,"{\"task_kinds\":[\"workflow\"]}",1_i64),
-                (2,&keys.result,"opaque \" λ not JSON",2_000_000_000_i64),
-            ] {
-                if existing & bit != 0 {
-                    Self::query(DB::QUERY_CACHE_PUT).bind(key).bind(value).bind(expiration)
-                        .execute(&mut *tx).await.unwrap();
-                }
-            }
-            let (pair,counts) = super::sql_counts::measure(Self::workflow_poll_pair_rows(&mut tx,&keys)).await;
-            let (binding,result) = pair.unwrap();
-            assert_eq!(counts.count(DB::QUERY_CACHE_GET_PAIR),1);
-            assert_eq!(counts.total(),1);
-            let (reference,counts) = super::sql_counts::measure(async {
-                let binding = Self::query(DB::QUERY_CACHE_GET).bind(&keys.binding).fetch_optional(&mut *tx).await?;
-                let result = Self::query(DB::QUERY_CACHE_GET).bind(&keys.result).fetch_optional(&mut *tx).await?;
-                Ok::<_,super::RuntimeError>((binding,result))
-            }).await;
-            assert_eq!(counts.count(DB::QUERY_CACHE_GET),2);
-            assert_eq!(counts.total(),2);
-            let (old_binding,old_result) = reference.unwrap();
-            for (actual,expected) in [(binding,old_binding),(result,old_result)] {
-                let bytes = |row: Option<DB::Row>| row.map(|row|
-                    (DB::string(&row,"value").unwrap(),DB::number(&row,"expiration").unwrap()));
-                assert_eq!(bytes(actual),bytes(expected));
-            }
-            tx.rollback().await.unwrap();
-        }
-        self.qualify_workflow_poll_pair_decoding(&keys).await;
-    }
-
-    #[cfg(test)]
-    async fn qualify_workflow_poll_pair_decoding(&self, keys: &WorkflowPollKeys) {
-        let request = WorkflowPollRequest {id:"paired-reader".into(),keys:keys.clone(),pending_ttl:35,
-            kinds:vec!["workflow"]};
-        let response = json!({"task":null,"poll_status":"empty"});
-        for (conflict,expired) in [(false,false),(true,false),(false,true),(true,true)] {
-            let mut tx = self.begin().await.unwrap();
-            let kinds = if conflict {vec!["update_validation"]} else {request.kinds.clone()};
-            Self::put_workflow_poll_row_until(&mut tx,&keys.binding,&json!({"task_kinds":kinds}),2_000_000_000_i64).await.unwrap();
-            Self::query(DB::QUERY_CACHE_PUT).bind(&keys.result)
-                .bind(if conflict {"malformed JSON must not hide the kind conflict".into()} else {response.to_string()})
-                .bind(if expired {1_i64} else {2_000_000_000_i64}).execute(&mut *tx).await.unwrap();
-            let (read,counts) = super::sql_counts::measure(
-                self.cached_workflow_poll_read_only_in(&mut tx,&request,"reader","queue"),
-            ).await;
-            assert_eq!(counts.total(),1);
-            assert_eq!(counts.count(DB::QUERY_CACHE_GET_PAIR),1);
-            if conflict {
-                match read.unwrap_err() {
-                    super::RuntimeError::Protocol {response,..} => assert_eq!(response["reason"],"poll_request_task_kinds_conflict"),
-                    other => panic!("a kind conflict must precede result decoding: {other:?}"),
-                }
-                let error = Self::bind_workflow_poll(&mut tx,&request).await.err().expect("kind binding must refuse before result parsing");
-                assert!(matches!(error,super::RuntimeError::Protocol {..}));
-            } else {
-                assert_eq!(read.unwrap(),None,"a snapshot replays only a lease");
-                // Snapshot reads leave expired rows alone, as before. The
-                // locked transition deletes them when interpreting its row.
-                assert!(Self::query(DB::QUERY_CACHE_GET).bind(&keys.result).fetch_optional(&mut *tx).await.unwrap().is_some());
-                let (answer,counts) = super::sql_counts::measure(async {
-                    let cached = Self::bind_workflow_poll(&mut tx,&request).await?;
-                    self.deliverable_workflow_poll(&mut tx,&request,"reader","queue",cached).await
-                }).await;
-                assert_eq!(answer.unwrap(),(!expired).then_some(response.clone()));
-                assert_eq!(counts.count(DB::QUERY_CACHE_GET_PAIR),1);
-                assert_eq!(counts.count(DB::QUERY_CACHE_GET),0);
-                assert_eq!(counts.count(DB::QUERY_CACHE_DELETE),usize::from(expired));
-                assert_eq!(counts.total(),2+usize::from(expired));
-                assert_eq!(Self::query(DB::QUERY_CACHE_GET).bind(&keys.result).fetch_optional(&mut *tx).await.unwrap().is_none(),expired);
-            }
-            tx.rollback().await.unwrap();
-        }
-        // Missing/expired bindings suppress a malformed result. With a
-        // matching live binding, that same result remains a visible error.
-        for state in [0,1,2] {
-            let mut tx = self.begin().await.unwrap();
-            if state != 0 {
-                Self::put_workflow_poll_row_until(&mut tx,&keys.binding,&json!({"task_kinds":request.kinds}),
-                    if state == 1 {1} else {2_000_000_000_i64}).await.unwrap();
-            }
-            Self::query(DB::QUERY_CACHE_PUT).bind(&keys.result).bind("malformed result")
-                .bind(2_000_000_000_i64).execute(&mut *tx).await.unwrap();
-            let read = self.cached_workflow_poll_read_only_in(&mut tx,&request,"reader","queue").await;
-            if state == 2 { assert!(read.is_err()); } else { assert_eq!(read.unwrap(),None); }
-            tx.rollback().await.unwrap();
-        }
-        // An expired binding is replaced in place by one upsert (server
-        // #1683): no delete. The original result expiry/value are not
-        // renewed by reading the pair.
-        let mut tx = self.begin().await.unwrap();
-        Self::put_workflow_poll_row_until(&mut tx,&keys.binding,&json!({"task_kinds":["old"]}),1).await.unwrap();
-        Self::put_workflow_poll_row_until(&mut tx,&keys.result,&response,2_000_000_000_i64).await.unwrap();
-        let (cached,counts) = super::sql_counts::measure(Self::bind_workflow_poll(&mut tx,&request)).await;
-        assert_eq!(counts.count(DB::QUERY_CACHE_DELETE),0);
-        assert_eq!(counts.count(DB::QUERY_CACHE_PUT),1);
-        let binding = Self::query(DB::QUERY_CACHE_GET).bind(&keys.binding).fetch_one(&mut *tx).await.unwrap();
-        assert_eq!(DB::string(&binding,"value").unwrap(),json!({"task_kinds":request.kinds}).to_string());
-        assert!(DB::number(&binding,"expiration").unwrap() > epoch());
-        let row = cached.unwrap().unwrap();
-        assert_eq!(DB::string(&row,"value").unwrap(),response.to_string());
-        assert_eq!(DB::number(&row,"expiration").unwrap(),2_000_000_000_i64);
         tx.rollback().await.unwrap();
     }
 
@@ -792,15 +380,5 @@ mod tests {
         assert_eq!(normalized(&["workflow", "update_validation"]), ["update_validation", "workflow"]);
         assert_eq!(normalized(&["update_validation", "workflow"]), ["update_validation", "workflow"]);
         assert_eq!(normalized(&["workflow"]), ["workflow"]);
-    }
-
-    #[test]
-    fn a_live_lease_keeps_its_answer_until_five_seconds_after_it_ends() {
-        let lease = |seconds: i64| json!({"task":{"lease_expires_at":super::super::cooperative::timestamp(now() + chrono::Duration::seconds(seconds))}});
-        assert!((64..=65).contains(&result_ttl(&lease(60), 35)));
-        assert_eq!(result_ttl(&lease(7200), 35), 3600);
-        assert_eq!(result_ttl(&lease(-1), 35), 35);
-        assert_eq!(result_ttl(&json!({"task":null}), 35), 35);
-        assert_eq!(result_ttl(&json!({"task":null}), 95), 60);
     }
 }

@@ -869,7 +869,7 @@ async fn a_completed_validation_delivery_polls_afresh_under_its_id() {
     assert_eq!((workflow.0.clone(), workflow.2.clone()), (json!("workflow"), json!(1)), "{next}");
     let (_, replay) = poll_kinds(&app, "fresh", "q-fresh", Some("fresh-id"), both()).await;
     assert_eq!(delivery(&replay), workflow, "{replay}");
-    // With nothing else ready, a fresh ID answers empty and replays empty.
+    // With nothing else ready, an ID answers empty each time.
     for _ in 0..2 {
         let (status, empty) = poll_kinds(&app, "fresh", "q-fresh", Some("empty-id"), both()).await;
         assert_eq!((status, empty["poll_status"].clone(), empty["task"].clone()), (StatusCode::OK, json!("empty"), Value::Null), "{empty}");
