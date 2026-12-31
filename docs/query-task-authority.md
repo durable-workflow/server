@@ -4,7 +4,8 @@ This describes the source change for #433. Published-package and SDK execution
 qualification is required before adopting this contract.
 
 Every newly admitted query snapshots `query_admitted_at` and
-`query_deadline_at`. The original result duration starts at queue admission.
+`query_deadline_at`. The time for the result counts from the caller's request, so a
+wait for a place in the queue is part of it.
 Both timestamps use UTC with six fractional digits and `Z`. Configuration
 changes, queueing, redelivery and repeated polls cannot extend the deadline.
 A zero duration expires immediately. The SDK HTTP timeout is a separate bound.
