@@ -163,30 +163,3 @@ async fn history_export_serves_signal_waits_and_failures_like_php() {
         (Value::Null, json!("unresolved")));
     assert!(timeline.iter().any(|entry| entry["summary"] == "Applied signal go."));
 }
-
-/// Server #2360: a payload may nest 1,024 levels, but a JSON reader stops far
-/// earlier. The timeline shows such a value as it's stored, so the file can be
-/// written, read by a tool and imported.
-#[tokio::test]
-async fn the_history_of_a_deeply_nested_input_is_exported() {
-    let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
-    for (levels, shown) in [(24, true), (25, false), (1024, false)] {
-        let workflow = format!("nested-{levels}");
-        let input = envelope((1..levels).fold(Payload::Array(vec![]), |inner, _| Payload::Array(vec![inner])));
-        let (status, started) = request(&app, "POST", "/api/workflows",
-            json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":"test","input":input})).await;
-        assert_eq!(status, StatusCode::CREATED, "{started}");
-        let path = format!("/api/workflows/{workflow}/runs/{}/history/export", started["run_id"].as_str().unwrap());
-        let (status, bundle) = request(&app, "GET", &path, Value::Null).await;
-        assert_eq!(status, StatusCode::OK, "{levels}: {bundle}");
-        assert_eq!(bundle["integrity"]["checksum"], checksum(&bundle), "{levels}");
-        assert_eq!(bundle["payloads"]["arguments"]["data"], input["blob"], "{levels}");
-        let command = bundle["timeline"].as_array().unwrap().iter().map(|entry| &entry["command"])
-            .find(|command| command["type"] == "start").expect("the start");
-        let value = (1..levels).fold(json!([]), |inner, _| json!([inner]));
-        assert_eq!(command["payload"], if shown { value } else { input["blob"].clone() }, "{levels}");
-        let (_, report) = request(&app, "POST", "/api/workflows/import/embedded-v2", json!({"dry_run":true,"bundle":bundle})).await;
-        assert_eq!(report["schema"], "durable-workflow.v2.embedded-v2-import.report", "{levels}: {report}");
-    }
-}

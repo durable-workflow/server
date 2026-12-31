@@ -139,41 +139,52 @@ async fn deepest_json() {
     database.remove().await;
 }
 
+/// A payload of `levels` lists.
+fn lists(levels: usize) -> Value {
+    envelope((1..levels).fold(Payload::Array(vec![]), |inner, _| Payload::Array(vec![inner])))
+}
+
+fn json_lists(levels: usize) -> Value {
+    (1..levels).fold(json!([]), |inner, _| json!([inner]))
+}
+
 /// Server #2360: a payload may nest deeper than readers of JSON go, so an answer
 /// shows such a value only in its envelope.
-#[tokio::test]
-async fn a_deep_payload_is_shown_only_in_its_envelope() {
+#[test]
+fn a_deep_payload_is_shown_only_in_its_envelope() {
+    run(deep_answers);
+}
+
+async fn deep_answers() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     query_worker(&app, "worker").await;
-    let deep = |levels: usize| envelope((1..levels).fold(Payload::Array(vec![]), |inner, _| Payload::Array(vec![inner])));
-    let json = |levels: usize| (1..levels).fold(json!([]), |inner, _| json!([inner]));
-    for (levels, shown) in [(24, json(24)), (25, Value::Null), (1024, Value::Null)] {
+    for (levels, shown) in [(24, json_lists(24)), (25, Value::Null), (1024, Value::Null)] {
         let path = format!("/api/workflows/deep-{levels}");
         let (status, started) = request(&app, "POST", "/api/workflows", json!({"workflow_id":format!("deep-{levels}"),
-            "workflow_type":"echo","task_queue":"test","input":deep(levels)})).await;
+            "workflow_type":"echo","task_queue":"test","input":lists(levels)})).await;
         assert_eq!(status, StatusCode::CREATED, "{started}");
         let task = poll(&app, "worker", "workflow").await;
-        let done = finish_task(&app, &task, json!([{"type":"complete_workflow","result":deep(levels)}])).await;
+        let done = finish_task(&app, &task, json!([{"type":"complete_workflow","result":lists(levels)}])).await;
         assert_eq!(done.0, StatusCode::OK, "{}", done.1);
         let (status, run) = request(&app, "GET", &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{levels}: {run}");
         for (value, encoded) in [("input", "input_envelope"), ("output", "output_envelope")] {
-            assert_eq!((&run[value], &run[encoded]["blob"]), (&shown, &deep(levels)["blob"]), "{levels}: {value}");
+            assert_eq!((&run[value], &run[encoded]["blob"]), (&shown, &lists(levels)["blob"]), "{levels}: {value}");
         }
 
         let previews = &run["payload_previews"];
         assert_eq!((&previews["input_omitted"], &previews["output_omitted"]), (&json!(levels > 24), &json!(levels > 24)), "{levels}");
 
         // The worker sends its answer encoded, some also as JSON.
-        for plain in [None, Some(json(levels.min(500)))] {
+        for plain in [None, Some(json_lists(levels.min(500)))] {
             let caller = tokio::spawn({
                 let (app, path) = (app.clone(), format!("{path}/query/state"));
                 let input = json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))});
                 async move { request(&app, "POST", &path, input).await }
             });
             let claim = await_query(&app, "worker").await;
-            let mut body = json!({"lease_owner":"worker","query_task_attempt":claim["query_task_attempt"],"result_envelope":deep(levels)});
+            let mut body = json!({"lease_owner":"worker","query_task_attempt":claim["query_task_attempt"],"result_envelope":lists(levels)});
             if let Some(plain) = plain {
                 body["result"] = plain;
             }
@@ -181,7 +192,38 @@ async fn a_deep_payload_is_shown_only_in_its_envelope() {
             assert_eq!(answered.0, StatusCode::OK, "{}", answered.1);
             let (status, answer) = caller.await.unwrap();
             assert_eq!(status, StatusCode::OK, "{answer}");
-            assert_eq!((&answer["result"], &answer["result_envelope"]), (&shown, &deep(levels)), "{levels}");
+            assert_eq!((&answer["result"], &answer["result_envelope"]), (&shown, &lists(levels)), "{levels}");
         }
+    }
+}
+
+/// Server #2360: a payload may nest 1,024 levels, but a JSON reader stops far
+/// earlier. The timeline shows such a value as it's stored, so the file can be
+/// written, read by a tool and imported.
+#[test]
+fn the_history_of_a_deeply_nested_input_is_exported() {
+    run(deep_export);
+}
+
+async fn deep_export() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for (levels, shown) in [(24, true), (25, false), (1024, false)] {
+        let workflow = format!("nested-{levels}");
+        let input = lists(levels);
+        let (status, started) = request(&app, "POST", "/api/workflows",
+            json!({"workflow_id":workflow,"workflow_type":"echo","task_queue":"test","input":input})).await;
+        assert_eq!(status, StatusCode::CREATED, "{started}");
+        let path = format!("/api/workflows/{workflow}/runs/{}/history/export", started["run_id"].as_str().unwrap());
+        let (status, bundle) = request(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{levels}: {bundle}");
+        assert_eq!(bundle["integrity"]["checksum"], super::history_export::checksum(&bundle), "{levels}");
+        assert_eq!(bundle["payloads"]["arguments"]["data"], input["blob"], "{levels}");
+        let command = bundle["timeline"].as_array().unwrap().iter().map(|entry| &entry["command"])
+            .find(|command| command["type"] == "start").expect("the start");
+        let value = json_lists(levels);
+        assert_eq!(command["payload"], if shown { value } else { input["blob"].clone() }, "{levels}");
+        let (_, report) = request(&app, "POST", "/api/workflows/import/embedded-v2", json!({"dry_run":true,"bundle":bundle})).await;
+        assert_eq!(report["schema"], "durable-workflow.v2.embedded-v2-import.report", "{levels}: {report}");
     }
 }
