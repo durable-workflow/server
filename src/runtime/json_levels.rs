@@ -20,6 +20,11 @@ pub(super) fn refused(body: &Value, route: &str) -> Option<String> {
     if route.starts_with("/api/workflows/import/") { None } else { too_deep(body, 1, true, "") }
 }
 
+/// Whether the JSON the Server makes of a payload is one every database stores.
+pub(super) fn storable(value: &Value) -> bool {
+    too_deep(value, 1, false, "").is_none()
+}
+
 pub(super) fn message(field: &str) -> String {
     format!("The {field} field nests too deep. Outside of payloads, a request may nest at most {MAX_LEVELS} lists and objects.")
 }

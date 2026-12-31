@@ -30,6 +30,11 @@ fn invalid() -> super::RuntimeError {
     refuse(StatusCode::UNPROCESSABLE_ENTITY, INVALID)
 }
 
+/// The same reason with a message that says what is wrong.
+fn refused(message: String) -> super::RuntimeError {
+    super::RuntimeError::Protocol { status: StatusCode::UNPROCESSABLE_ENTITY, response: json!({"reason":INVALID, "message":message}) }
+}
+
 fn valid_key(key: &str) -> bool {
     let numeric = key.strip_prefix('-').unwrap_or(key);
     !key.is_empty()
@@ -90,6 +95,14 @@ fn project(value: Payload) -> Value {
     }
 }
 
+/// A value that is sent. One that is already stored isn't checked again.
+fn storable(key: &str, memo: StoredMemo) -> Result<StoredMemo> {
+    if super::json_levels::storable(&memo.projection) {
+        return Ok(memo);
+    }
+    Err(refused(format!("The memo's value for {key} nests more than {} levels.", super::json_levels::MAX_LEVELS)))
+}
+
 fn encode(values: BTreeMap<String, Payload>) -> Result<PreparedMemo> {
     if values.len() > MAX_ENTRIES || values.keys().any(|key| !valid_key(key)) {
         return Err(invalid());
@@ -101,8 +114,11 @@ fn encode(values: BTreeMap<String, Payload>) -> Result<PreparedMemo> {
         let blob = codec.encode_ordered(&value).map_err(|_| invalid())?;
         let size = STANDARD.decode(&blob).map_err(|_| invalid())?.len();
         total += size;
-        if size > MAX_VALUE_BYTES || total > MAX_TOTAL_BYTES {
-            return Err(invalid());
+        if size > MAX_VALUE_BYTES {
+            return Err(refused(format!("The memo's value for {key} takes {size} bytes. At most {MAX_VALUE_BYTES} are allowed.")));
+        }
+        if total > MAX_TOTAL_BYTES {
+            return Err(refused(format!("The memo's values take more than {MAX_TOTAL_BYTES} bytes together.")));
         }
         prepared.insert(
             key,
@@ -130,7 +146,13 @@ pub(super) fn initial(value: Value) -> Result<PreparedMemo> {
             .filter(|(_, value)| !value.is_null())
             .map(|(key, value)| Ok((key, from_json(value)?)))
             .collect::<Result<_>>()?,
-    )
+    )?
+    .into_iter()
+    .map(|(key, memo)| {
+        let memo = storable(&key, memo)?;
+        Ok((key, memo))
+    })
+    .collect()
 }
 
 fn decode_rows(rows: StoredRows, codec: &ValueCodec) -> Result<BTreeMap<String, Payload>> {
@@ -206,7 +228,7 @@ fn update(
             let change = if matches!(value, Payload::Null) {
                 None
             } else {
-                Some(prepared.remove(&key).ok_or_else(invalid)?)
+                Some(storable(&key, prepared.remove(&key).ok_or_else(invalid)?)?)
             };
             Ok((key, change))
         })
@@ -279,6 +301,15 @@ pub(super) async fn read_stored(
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "memo_codec_unavailable"))?
 }
 
+fn exported(rows: StoredRows) -> Result<(Value, Value)> {
+    let codec = ValueCodec::new().map_err(|_| invalid())?;
+    let values = decode_rows(rows, &codec)?;
+    let blob = codec.encode_ordered(&Payload::Map(values.clone())).map_err(|_| invalid())?;
+    let projection: serde_json::Map<String, Value> =
+        encode(values)?.into_iter().map(|(key, value)| (key, value.projection)).collect();
+    Ok((Value::Object(projection), json!({"codec": "avro", "blob": blob})))
+}
+
 /// A history export's memo: the projection and the whole memo as one Avro
 /// map envelope.
 pub(super) async fn export(
@@ -291,15 +322,7 @@ pub(super) async fn export(
         .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "memo_codec_unavailable"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let read = || -> Result<(Value, Value)> {
-            let codec = ValueCodec::new().map_err(|_| invalid())?;
-            let values = decode_rows(rows, &codec)?;
-            let blob = codec.encode_ordered(&Payload::Map(values.clone())).map_err(|_| invalid())?;
-            let projection: serde_json::Map<String, Value> =
-                encode(values)?.into_iter().map(|(key, value)| (key, value.projection)).collect();
-            Ok((Value::Object(projection), json!({"codec": "avro", "blob": blob})))
-        };
-        read().map_err(|_| refuse(StatusCode::CONFLICT, "unsupported_stored_memo"))
+        exported(rows).map_err(|_| refuse(StatusCode::CONFLICT, "unsupported_stored_memo"))
     })
     .await
     .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "memo_codec_unavailable"))?
@@ -387,6 +410,21 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_deeper_value_that_is_stored_stays_readable_and_other_keys_change() {
+        let test = || {
+            let codec = ValueCodec::new().unwrap();
+            let lists = |levels: usize| (0..levels).fold(Payload::Null, |inner, _| Payload::Array(vec![inner]));
+            let entries = |levels: usize| codec.encode_ordered(&Payload::Map(BTreeMap::from([("new".into(), lists(levels))]))).unwrap();
+            let rows = || vec![("old".into(), Value::Null, Some(super::super::wire(&codec.encode_ordered(&lists(40)).unwrap())))];
+            assert!(update(rows(), entries(24), None).is_ok());
+            assert!(update(rows(), entries(25), None).is_err());
+            assert!(exported(rows()).is_ok());
+        };
+        // A debug build needs the stack.
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(test).unwrap().join().unwrap();
     }
 
     #[test]

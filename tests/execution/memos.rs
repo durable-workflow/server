@@ -534,11 +534,12 @@ async fn invalid_initial_memo_is_refused_before_any_original_is_admitted() {
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     let many: serde_json::Map<_, _> = (0..101).map(|n| (format!("key-{n}"), json!(1))).collect();
-    for (index, memo) in [
-        json!({"0":1}),
-        json!({"bad key":1}),
-        json!({"large":"x".repeat(10_240)}),
-        Value::Object(many),
+    for (index, (memo, message)) in [
+        (json!({"0":1}), "workflow_memo_validation_failed"),
+        (json!({"bad key":1}), "workflow_memo_validation_failed"),
+        (json!({"large":"x".repeat(10_240)}), "The memo's value for large takes 10254 bytes. At most 10240 are allowed."),
+        (Value::Object((0..7).map(|n| (format!("key-{n}"), json!("x".repeat(10_000)))).collect()), "The memo's values take more than 65536 bytes together."),
+        (Value::Object(many), "workflow_memo_validation_failed"),
     ]
     .into_iter()
     .enumerate()
@@ -555,7 +556,7 @@ async fn invalid_initial_memo_is_refused_before_any_original_is_admitted() {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
-        assert_eq!(response["reason"], "workflow_memo_validation_failed");
+        assert_eq!((&response["reason"], &response["message"]), (&json!("workflow_memo_validation_failed"), &json!(message)));
         assert_eq!(
             request(&app, "GET", &format!("/api/workflows/{id}"), Value::Null)
                 .await
