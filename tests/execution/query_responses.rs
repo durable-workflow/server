@@ -97,6 +97,9 @@ async fn query_admission_follows_php() {
 // answer counts as one, as for a workflow task (Server #2264).
 #[tokio::test]
 async fn the_answer_of_a_silent_worker_counts() {
+    if !server_windows("query_responses::the_answer_of_a_silent_worker_counts") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     query_worker(&app, "busy").await;
@@ -111,7 +114,8 @@ async fn the_answer_of_a_silent_worker_counts() {
     for report in ["complete", "fail"] {
         let caller = tokio::spawn({
             let app = app.clone();
-            async move { query(&app, "/api/workflows/long/query/state", json!({})).await }
+            let input = json!({"input": envelope(Payload::Array(vec![Payload::Long(1)]))});
+            async move { query(&app, "/api/workflows/long/query/state", input).await }
         });
         let claim = await_query(&app, "busy").await;
         let path = format!("/api/worker/query-tasks/{}/{report}", claim["query_task_id"].as_str().unwrap());

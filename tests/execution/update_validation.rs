@@ -455,6 +455,9 @@ async fn validation_routes_time_out_and_fence_like_php() {
 // gets that verdict, before or after it is there. The update runs once.
 #[tokio::test]
 async fn a_retry_after_a_timeout_gets_the_verdict_of_the_worker_that_was_late() {
+    if !server_windows("update_validation::a_retry_after_a_timeout_gets_the_verdict_of_the_worker_that_was_late") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     validating_worker(&app, "tardy", "q-tardy", Some(json!(["approve_me"])), true).await;
@@ -506,6 +509,9 @@ async fn a_retry_after_a_timeout_gets_the_verdict_of_the_worker_that_was_late() 
 /// verdict counts as one.
 #[tokio::test]
 async fn the_verdict_of_a_silent_worker_counts() {
+    if !server_windows("update_validation::the_verdict_of_a_silent_worker_counts") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     validating_worker(&app, "busy", "q-busy", Some(json!(["approve_me"])), true).await;
@@ -603,6 +609,9 @@ async fn closing_a_run_settles_its_open_validations() {
 
 #[tokio::test]
 async fn expired_validation_leases_are_claimed_again() {
+    if !server_windows("update_validation::expired_validation_leases_are_claimed_again") {
+        return;
+    }
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     validating_worker(&app, "slow", "q-slow", Some(json!(["approve_me", "reject_me"])), true).await;

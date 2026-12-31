@@ -1035,7 +1035,7 @@ where
         let row = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
             .bind(self.namespace.as_ref()).bind(owner).fetch_optional(&mut **tx).await?.ok_or_else(lost)?;
         let token = DB::optional_string(&row, "incarnation_token")?.ok_or_else(lost)?;
-        if !self.registration(&row)?.fresh || !body["registration_token"].as_str()
+        if !active::<DB>(&row)? || !body["registration_token"].as_str()
             .is_some_and(|supplied| super::constant_time::eq_str(&token, supplied))
         {
             return Err(lost());
@@ -1044,7 +1044,7 @@ where
     }
 
     /// `POST /worker/update-validation-tasks/{taskId}/history`: another page
-    /// for the worker that holds the validation. Its lease starts again.
+    /// for the worker that holds the validation.
     pub(super) async fn update_validation_history(
         &self, task_id: &str, body: &Value, pages: HistoryPages, protocol: &str,
     ) -> Result<(StatusCode, Value)> {
