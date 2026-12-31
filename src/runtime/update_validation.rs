@@ -1351,7 +1351,6 @@ where
         protocol_version: &str,
         pages: super::history_pages::HistoryPages,
         timeout: u64,
-        default_wait: u64,
     ) -> Result<Leased> {
         let worker_id = text(body, "worker_id")?;
         let types = self.validation_poller(worker_id, text(body, "task_queue")?).await?;
@@ -1361,7 +1360,7 @@ where
         if !self.worker_validates(worker_id).await? {
             return Err(not_advertised());
         }
-        self.poll_task_kinds(body, kinds, protocol_version, pages, timeout, default_wait).await
+        self.poll_task_kinds(body, kinds, protocol_version, pages, timeout).await
     }
 
     /// Whether a claimable validation task waits on this queue.
@@ -1404,30 +1403,22 @@ where
     }
 
     /// `WorkflowTaskKindSelector`'s cursor: which kind this queue tries
-    /// first. A missing cursor starts at `update_validation`; the row stays
-    /// locked to the end of the probe, so concurrent probes take turns.
-    async fn lock_task_kind_cursor(&self, tx: &mut Transaction<'_, DB>, task_queue: &str) -> Result<String> {
-        let at = now();
-        Self::query(DB::TASK_KIND_CURSOR_LOCK)
-            .bind(self.namespace.as_ref())
-            .bind(task_queue)
-            .bind(DB::bind_time(at))
-            .bind(DB::bind_time(at))
-            .execute(&mut **tx)
-            .await?;
+    /// first. Without one, it starts at `update_validation`.
+    async fn first_task_kind(&self, tx: &mut Transaction<'_, DB>, task_queue: &str) -> Result<String> {
         let cursor = Self::query("SELECT next_task_kind FROM workflow_task_poll_cursors WHERE namespace=$1 AND task_queue=$2")
             .bind(self.namespace.as_ref())
             .bind(task_queue)
-            .fetch_one(&mut **tx)
+            .fetch_optional(&mut **tx)
             .await?;
-        DB::string(&cursor, "next_task_kind")
+        cursor.map_or_else(|| Ok("update_validation".to_owned()), |cursor| DB::string(&cursor, "next_task_kind"))
     }
 
     /// After a lease, the queue tries the other kind first.
     async fn turn_task_kind(&self, tx: &mut Transaction<'_, DB>, task_queue: &str, leased: &str) -> Result<()> {
         let next = if leased == "workflow" { "update_validation" } else { "workflow" };
-        Self::query("UPDATE workflow_task_poll_cursors SET next_task_kind=$1,updated_at=$2 WHERE namespace=$3 AND task_queue=$4")
-            .bind(next).bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(task_queue)
+        let at = now();
+        Self::query(DB::TASK_KIND_CURSOR_PUT)
+            .bind(self.namespace.as_ref()).bind(task_queue).bind(next).bind(DB::bind_time(at)).bind(DB::bind_time(at))
             .execute(&mut **tx)
             .await?;
         Ok(())
@@ -1450,7 +1441,7 @@ where
         &self, request: Option<&WorkflowPollRequest>, body: &Value, poll_status: &str, encoding: Option<&'static str>,
     ) -> Result<Leased> {
         if let Some(request) = request
-            && let Some(lease) = self.remember_empty_workflow_poll(request, body, poll_status).await?
+            && let Some(lease) = self.duplicate_workflow_lease(request, body).await?
         {
             return Self::replayed(lease, encoding);
         }
@@ -1458,9 +1449,9 @@ where
     }
 
     /// `WorkflowTaskPoller` with validation tasks requested. A request ID
-    /// binds to the normalized kind set and replays its deliverable answer
-    /// first. Each probe then runs `WorkflowTaskKindSelector` as one
-    /// transaction: replay a duplicate's answer, lock the queue's cursor,
+    /// binds to the normalized kind set. Each probe runs
+    /// `WorkflowTaskKindSelector` as one transaction: answer for the task that
+    /// the request ID already had, or read the queue's cursor,
     /// claim the kind it names first and then the other, turn the cursor
     /// after a lease, and record the answer under the request ID. When
     /// neither kind has work, the workflow poll's answer stands, unless a
@@ -1473,7 +1464,6 @@ where
         protocol_version: &str,
         pages: super::history_pages::HistoryPages,
         timeout: u64,
-        default_wait: u64,
     ) -> Result<Leased> {
         let worker_id = text(body, "worker_id")?.to_owned();
         let task_queue = text(body, "task_queue")?.to_owned();
@@ -1488,7 +1478,7 @@ where
             super::worker_poll_fence::PollAdmission::Unregistered => None,
         };
         let request = match super::workflow_poll_requests::request_id(body) {
-            Some(id) => Some(self.workflow_poll_request_on(admission.get(), &worker_id, &task_queue, id, default_wait, kinds).await?),
+            Some(id) => Some(self.workflow_poll_request_on(admission.get(), &worker_id, &task_queue, id, kinds).await?),
             None => None,
         };
         // As in a poll for one kind: work of a kind this poll doesn't take ends the wait.
@@ -1522,7 +1512,7 @@ where
                 None => true,
             };
             let probed = if current {
-                self.probe_task_kinds(body, kinds, protocol_version, page, request.as_ref(), fence.as_ref(), first_probe,
+                self.probe_task_kinds(body, kinds, protocol_version, page, request.as_ref(), fence.as_ref(),
                     deadline + super::store::POLL_CLAIM_MARGIN).await?
             } else {
                 Some(Probe::Stale)
@@ -1530,7 +1520,7 @@ where
             match probed {
                 Some(Probe::Stale) => {
                     if let Some(request) = &request
-                        && let Some(lease) = self.remember_empty_workflow_poll(request, body, super::worker_refusals::STALE).await?
+                        && let Some(lease) = self.duplicate_workflow_lease(request, body).await?
                     {
                         return Self::replayed(lease, encoding);
                     }
@@ -1576,13 +1566,12 @@ where
         page: i64,
         request: Option<&WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        first: bool,
         until: tokio::time::Instant,
     ) -> Result<Option<Probe>> {
         // Every probe is a transition; a budgeted background one, so it never
         // holds the connection held polls leave free (Server #1355).
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let mut probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence, first).await;
+        let mut probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence).await;
         connection.finish().await;
         let mut tries = 0;
         while let Err(super::RuntimeError::TaskFault(fault)) = probed {
@@ -1590,7 +1579,7 @@ where
                 return Ok(None);
             }
             let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-            probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence, first).await;
+            probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence).await;
             connection.finish().await;
         }
         probed
@@ -1607,32 +1596,21 @@ where
         page: i64,
         request: Option<&WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        first: bool,
     ) -> Result<Option<Probe>> {
         let mut tx = self.begin_on(connection, queued).await?;
         #[cfg(debug_assertions)]
         if let Some(request) = request {
             super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Claiming).await;
         }
-        if first && let Some(request) = request
+        if let Some(request) = request
             && let Some(answer) = self.replay_workflow_poll_in(&mut tx, request, text(body, "worker_id")?, text(body, "task_queue")?).await?
         {
             tx.commit().await?;
             return Ok(Some(Probe::Replayed(answer)));
         }
-        let saved = tx.poll_savepoint().await?;
-        let probed = match self.probe_task_kinds_in(&mut tx, body, kinds, protocol_version, page, request, fence).await {
-            Ok(probed) => {
-                tx.release_poll_claim().await?;
-                Ok(probed)
-            }
-            Err(error) => {
-                tx.rollback_poll_claim(saved).await?;
-                Err(error)
-            }
-        };
+        let probed = self.probe_task_kinds_in(&mut tx, body, kinds, protocol_version, page, request, fence).await?;
         tx.commit_hand_out().await?;
-        probed
+        Ok(probed)
     }
 
     async fn probe_task_kinds_in(
@@ -1656,18 +1634,8 @@ where
                 return Ok(Some(Probe::Stale));
             }
         }
-        // A concurrent duplicate may have leased since this poll began: the
-        // binding row, locked first, makes it wait for that one's answer.
-        if let Some(request) = request
-            && !request.replayed_in(tx)
-        {
-            let cached = Self::bind_workflow_poll(tx, request).await?;
-            if let Some(answer) = self.deliverable_workflow_lease(tx, request, worker_id, task_queue, cached).await? {
-                return Ok(Some(Probe::Replayed(answer)));
-            }
-        }
         let multiplexed = kinds.len() > 1;
-        let first = if multiplexed { self.lock_task_kind_cursor(tx, task_queue).await? } else { kinds[0].to_owned() };
+        let first = if multiplexed { self.first_task_kind(tx, task_queue).await? } else { kinds[0].to_owned() };
         let mut order = kinds.to_vec();
         order.sort_by_key(|kind| *kind != first);
         for kind in order {

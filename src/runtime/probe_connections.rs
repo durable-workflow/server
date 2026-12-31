@@ -315,7 +315,7 @@ mod tests {
         writer.start(start("validating"), Default::default(), None, None).await.unwrap();
         unbudgeted.store(0, Ordering::SeqCst);
         let leased = store.poll_task_kinds(&json!({"worker_id":"validating","task_queue":"validating","timeout_seconds":1}),
-            &["workflow", "update_validation"], "1.20", Default::default(), 1, 30).await.unwrap();
+            &["workflow", "update_validation"], "1.20", Default::default(), 1).await.unwrap();
         assert!(matches!(&leased, super::super::update_validation::Leased::Workflow(answer) if answer["poll_status"] == "leased"));
         assert_eq!(unbudgeted.load(Ordering::SeqCst), 0, "update validation borrows only budgeted connections");
 

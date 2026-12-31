@@ -2371,14 +2371,15 @@ async fn strict_projection(
 }
 
 /// Returns a task leased in `answer` (a poll answer, or a carried poll's
-/// answer) that a strict worker will not be sent. A lease that is no
-/// longer this one returns when it expires.
-async fn release_strict_task(runtime: &Runtime, answer: &Value, decline: super::avro_json_strict::Decline) {
+/// answer) that a strict worker will not be sent. `request` is the poll. A
+/// lease that is no longer this one returns when it expires.
+async fn release_strict_task(runtime: &Runtime, request: &Value, answer: &Value, decline: super::avro_json_strict::Decline) {
     let task = &answer["task"];
     let owner = task["lease_owner"].as_str().unwrap_or_default();
     let _ = match task["task_kind"].as_str() {
         Some("update_validation") => match (task["update_validation_task_id"].as_str(), task["update_validation_attempt"].as_i64()) {
-            (Some(id), Some(attempt)) => runtime.release_strict_validation(id, owner, attempt).await,
+            (Some(id), Some(attempt)) => runtime.release_strict_validation(id, owner, attempt,
+                request["task_queue"].as_str().unwrap_or_default(), super::workflow_poll_requests::request_id(request).as_deref()).await,
             _ => Ok(false),
         },
         Some("query") => match (task["query_task_id"].as_str(), task["query_task_attempt"].as_i64()) {
@@ -2402,7 +2403,7 @@ async fn strict_delivery(
         Ok(bytes) => Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response()),
         Err(decline) => {
             runtime.strict_declines().record(decline);
-            release_strict_task(runtime, &answer, decline).await;
+            release_strict_task(runtime, request, &answer, decline).await;
             Err(decline)
         }
     }
@@ -2427,7 +2428,7 @@ async fn strict_answer(
             if let Some(carried) = answer.get("workflow_poll").and_then(|poll| poll.get("answer"))
                 .filter(|carried| carried["task"].is_object())
             {
-                release_strict_task(runtime, carried, decline).await;
+                release_strict_task(runtime, &Value::Null, carried, decline).await;
             }
             if let Some(fields) = answer.as_object_mut() {
                 fields.remove("workflow_poll");

@@ -531,6 +531,25 @@ async fn response_over_budget(app: &Router, strict: &Worker, binary: &Worker) {
     let (status, body) = post(app, &task_path(&task, "complete"), completion(&task, json!([{"type":"complete_workflow",
         "result":envelope(Payload::Null)}]))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A poll that gives such a task back goes on under its request ID, and
+    // gets the next task that its worker can read.
+    let wide = envelope(Payload::Array(vec![Payload::String("w".repeat(1_100_000))]));
+    start(app, "w3-wide-first", wide).await;
+    start(app, "w3-narrow-next", envelope(Payload::Long(1))).await;
+    let (status, answer) = post(app, "/api/worker/workflow-tasks/poll", json!({"worker_id":strict.id,"task_queue":QUEUE,
+        "timeout_seconds":5,"poll_request_id":"w3-goes-on","registration_token":strict.token})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["task"]["workflow_id"], "w3-narrow-next", "{}", answer["poll_status"]);
+    complete(app, strict, &answer["task"], json!([{"type":"complete_workflow","result":avro_json(&Payload::Null)}])).await;
+    let (status, answer) = post(app, "/api/worker/workflow-tasks/poll", json!({"worker_id":binary.id,"task_queue":QUEUE,
+        "timeout_seconds":2,"history_page_size":1})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["task"]["workflow_id"], "w3-wide-first");
+    let task = answer["task"].clone();
+    let (status, body) = post(app, &task_path(&task, "complete"), completion(&task, json!([{"type":"complete_workflow",
+        "result":envelope(Payload::Null)}]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// Activity-phase flags a strict worker that also runs activities needs.

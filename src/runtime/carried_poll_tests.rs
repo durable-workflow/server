@@ -19,7 +19,7 @@ fn workflow_poll() -> Value {
 }
 
 fn polling() -> super::carried_polls::Config<'static> {
-    super::carried_polls::Config { protocol: Some("1.20"), pages: super::history_pages::HistoryPages { default: 1, max: 1 }, default_wait: 30 }
+    super::carried_polls::Config { protocol: Some("1.20"), pages: super::history_pages::HistoryPages { default: 1, max: 1 } }
 }
 
 fn assert_granted(result: &Value) -> &Value {
@@ -297,7 +297,7 @@ store_methods! {
         assert_granted(&done["workflow_poll"]);
         assert_eq!(store.test_transitions.load(Ordering::Relaxed), 1);
         store.test_transitions.store(0, Ordering::Relaxed);
-        let replay = store.poll_with_pages(workflow_poll(), "workflow", "1.20", polling().pages, polling().default_wait).await.unwrap();
+        let replay = store.poll_with_pages(workflow_poll(), "workflow", "1.20", polling().pages, 30).await.unwrap();
         assert_store_poll_matches(assert_granted(&done["workflow_poll"]), replay.clone(), true);
         assert_eq!(store.test_transitions.load(Ordering::Relaxed), 0, "a carried workflow lease replays without another transition");
         assert_eq!(replay["task"]["task_id"], done["next_task_id"]);
@@ -305,7 +305,7 @@ store_methods! {
         assert!(replay["task"]["next_history_page_token"].is_string());
         assert_eq!(replay["task"]["workflow_task_attempt"], 1);
         assert!(replay["task"]["ready_age_ms"].is_u64());
-        assert_eq!(store.poll_with_pages(workflow_poll(), "workflow", "1.20", polling().pages, polling().default_wait).await.unwrap(), replay);
+        assert_eq!(store.poll_with_pages(workflow_poll(), "workflow", "1.20", polling().pages, 30).await.unwrap(), replay);
         let duplicate = store.carrier_finish_activity(&activity, Some(workflow_poll())).await.unwrap_err();
         assert!(matches!(duplicate, super::RuntimeError::Protocol { ref response, .. } if response["reason"] == "stale_attempt" && response.get("workflow_poll").is_none()), "{duplicate:?}");
 
@@ -352,11 +352,7 @@ store_methods! {
         let empty = store.poll(workflow_poll(), "workflow", "1.20").await.unwrap();
         assert!(empty["task"].is_null());
         let done = store.carrier_finish_activity(&activity, Some(workflow_poll())).await.unwrap();
-        assert_eq!(done["workflow_poll"], json!({"leased":false}));
-        assert_eq!(store.poll(workflow_poll(), "workflow", "1.20").await.unwrap(), empty);
-        let mut fresh = workflow_poll();
-        fresh["poll_request_id"] = json!("new-id-after-prior-empty");
-        assert_eq!(store.poll(fresh, "workflow", "1.20").await.unwrap()["task"]["task_id"], done["next_task_id"]);
+        assert_eq!(assert_granted(&done["workflow_poll"])["task"]["task_id"], done["next_task_id"]);
 
         let store = self.in_namespace("workflow-carrier-empty-arrival");
         store.carrier_workers().await;
@@ -449,7 +445,7 @@ store_methods! {
             let activity = store.carrier_activity(&name).await;
             let poll = workflow_poll();
             let request = store.workflow_poll_request("owner", "carried", super::workflow_poll_requests::request_id(&poll).unwrap(),
-                30, &["workflow"]).await.unwrap();
+                &["workflow"]).await.unwrap();
             let mut tx = store.begin().await.unwrap();
             Self::remember_workflow_poll(&mut tx, &request, &malformed).await.unwrap();
             tx.commit().await.unwrap();

@@ -1,6 +1,6 @@
-//! A live query lease belongs to the poll request that claimed it. As in
-//! published PHP, a retry of that same request receives it again; any other
-//! poll, from the same worker or another, is an independent slot.
+//! A live query lease belongs to the poll request that claimed it. A retry of
+//! that same request receives it again; any other poll, from the same worker or
+//! another, is an independent slot.
 use super::*;
 
 async fn poll_with(app: &Router, worker: &str, request_id: Option<&str>) -> Value {
@@ -53,8 +53,6 @@ async fn query_lease_replays_only_to_the_poll_request_that_claimed_it() {
                 json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await
         })
     };
-    // One waiting poll claims it. Repeating an ID that already got an empty
-    // answer would only get that answer again.
     let (status, claimed) = request(&app, "POST", "/api/worker/query-tasks/poll",
         json!({"worker_id":"request-worker","task_queue":"test","timeout_seconds":5,
             "poll_request_id":"first"})).await;
@@ -139,41 +137,15 @@ async fn finish_query(app: &Router, task: &Value) {
 }
 
 #[tokio::test]
-async fn a_retried_empty_poll_request_returns_its_remembered_answer() {
-    let (database, runtime, app, path) = queryable("remembered-empty-query").await;
+async fn a_repeated_poll_that_got_nothing_polls_again() {
+    let (database, runtime, app, path) = queryable("repeated-empty-query").await;
     let (first, _) = poll_waiting(&app, "empty-first", 0).await;
     assert!(first["task"].is_null(), "{first}");
     let waiting = admit_query(&app, &path);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    // The retry gets the original's answer, even though a query now waits.
-    let (retry, _) = poll_waiting(&app, "empty-first", 0).await;
-    assert!(retry["task"].is_null(), "{retry}");
-    assert_eq!(retry["poll_status"], first["poll_status"]);
-    let (fresh, _) = poll_waiting(&app, "empty-fresh", 5).await;
-    assert!(fresh["task"].is_object(), "{fresh}");
-    finish_query(&app, &fresh["task"]).await;
+    let (repeated, _) = poll_waiting(&app, "empty-first", 5).await;
+    assert!(repeated["task"].is_object(), "{repeated}");
+    finish_query(&app, &repeated["task"]).await;
     assert_eq!(waiting.await.unwrap().0, StatusCode::OK);
-    runtime.close().await;
-    database.remove().await;
-}
-
-#[tokio::test]
-async fn a_newer_poll_request_ends_an_older_waiting_poll() {
-    let (database, runtime, app, _) = queryable("superseded-query-poll").await;
-    let older = {
-        let app = app.clone();
-        tokio::spawn(async move { poll_waiting(&app, "older", 10).await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let (newer, _) = poll_waiting(&app, "newer", 0).await;
-    assert!(newer["task"].is_null(), "{newer}");
-    let (ended, elapsed) = older.await.unwrap();
-    assert!(ended["task"].is_null(), "{ended}");
-    assert!(elapsed < std::time::Duration::from_secs(3), "the older poll ended early: {elapsed:?}");
-    // Its retry keeps the same answer instead of waiting again.
-    let (retry, elapsed) = poll_waiting(&app, "older", 10).await;
-    assert!(retry["task"].is_null(), "{retry}");
-    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
     runtime.close().await;
     database.remove().await;
 }

@@ -37,7 +37,6 @@ fn no_carried_poll() -> super::carried_polls::Config<'static> {
     super::carried_polls::Config {
         protocol: None,
         pages: Default::default(),
-        default_wait: 30,
     }
 }
 

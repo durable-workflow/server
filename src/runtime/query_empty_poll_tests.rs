@@ -1,12 +1,11 @@
-//! Server #1057: a new non-waiting query poll is answered "empty" from one
-//! read snapshot, without the transition lock, only while every fact of that
-//! answer holds at once. Each other state takes the maintained locked path.
+//! Server #1057: a query poll's first probe takes the transition lock only if
+//! one read snapshot can't prove that a claim would find and write nothing.
 // `now` is the query cache's clock: epoch seconds, as the bookkeeping rows use.
 use super::{EXPIRY_MARK, now, read_arguments};
 use crate::codec::{Value as Payload, ValueCodec};
 use crate::runtime::{QueryTaskConfig, RuntimeError, store::Store, worker_poll_fence::PollAdmission};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::{Arc, atomic::Ordering}, time::{Duration, Instant}};
+use std::{collections::BTreeMap, sync::{Arc, atomic::Ordering}, time::Duration};
 use tokio::sync::{Semaphore, oneshot};
 
 const WORKER: &str = "empty-worker";
@@ -39,9 +38,9 @@ store_methods! {
             "workflow_task_attempt":task["task"]["workflow_task_attempt"],
             "commands":[{"type":"complete_workflow","result":input()}]}),
             Arc::new(Semaphore::new(1)), Default::default(), None,
-            crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
+            crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default() },
             Default::default(), None).await.unwrap();
-        // One locked poll starts the receipt sweep's mark and reserves the poll-row sweep.
+        // One locked poll starts the receipt sweep's mark.
         let warm = self.poll_query(body("warm"), &config(), "1.20").await.unwrap();
         assert!(warm["task"].is_null(), "{warm}");
         self.pin_expiry_mark().await;
@@ -113,18 +112,19 @@ store_methods! {
     }
 
     /// The proof inputs `poll_query` computes before it reaches the peek.
-    async fn proof_inputs(&self, id: &str) -> (String, Option<crate::runtime::worker_poll_fence::WorkerPollFence>, super::poll_requests::PollKeys) {
+    async fn proof_inputs(&self, id: &'static str) -> (String, Option<crate::runtime::worker_poll_fence::WorkerPollFence>, super::poll_requests::QueryPollRequest<'static>) {
         let proof = Self::query_worker_proof(&self.pool, self.namespace.as_ref(), WORKER, &config()).await.unwrap().unwrap();
         let fence = match self.admit_worker_poll(WORKER, QUEUE).await.unwrap() {
             PollAdmission::Fenced(fence) => Some(fence),
             _ => None,
         };
-        (proof, fence, self.poll_keys(&body(id), id).await.unwrap())
+        let request = super::poll_requests::QueryPollRequest::new(self.namespace.as_ref(), QUEUE, &proof, id);
+        (proof, fence, request)
     }
 
-    async fn peek(&self, id: &str, proof: Option<&str>) -> bool {
-        let (real, fence, keys) = self.proof_inputs(id).await;
-        self.peek_empty_poll(&body(id), &config(), proof.unwrap_or(&real), fence.as_ref(), &keys, std::future::ready(())).await.unwrap()
+    async fn peek(&self, id: &'static str, proof: Option<&str>) -> bool {
+        let (real, fence, request) = self.proof_inputs(id).await;
+        self.no_query_to_claim(&body(id), &config(), proof.unwrap_or(&real), fence.as_ref(), Some(&request), std::future::ready(())).await.unwrap()
     }
 
     async fn pending_query_visible(&self) -> bool {
@@ -155,11 +155,8 @@ store_methods! {
     }
 
     async fn qualify_lock_free_empty_answer(&self) {
-        // A retry of a remembered request replays it under the lock.
-        assert!(self.assert_forced_lock("warm", "remembered request").await["task"].is_null());
         self.assert_lock_free_empty("fresh-1", "proven empty").await;
-        // Nothing was remembered, so its retry polls again, also lock-free.
-        self.assert_lock_free_empty("fresh-1", "retry of an unremembered empty answer").await;
+        self.assert_lock_free_empty("fresh-1", "its repeat").await;
         // A registration that no longer matches the poll's proof.
         assert!(!self.peek("fresh-2", Some("not-this-registration")).await);
         assert!(self.peek("fresh-2", None).await);
@@ -200,60 +197,35 @@ store_methods! {
         self.assert_lock_free_empty("open-absent", "absent open set").await;
     }
 
-    async fn qualify_request_rows_force_lock(&self) {
-        let (_, _, keys) = self.proof_inputs("own").await;
-        // This request already has a remembered answer or a pending leader.
-        self.put_test_poll_row(&keys, "result", Some("own"), &json!({"query_task_id":null,"poll_status":"empty"}).to_string(), 60).await;
-        assert!(!self.peek("own", None).await, "remembered request");
-        let (_, _, keys) = self.proof_inputs("own-pending").await;
-        self.put_test_poll_row(&keys, "pending", Some("own-pending"), &json!({"pending":true}).to_string(), 60).await;
-        assert!(!self.peek("own-pending", None).await, "pending request");
-        // The worker's current request is another one that has not answered:
-        // it may be about to wait, and only the locked path ends it.
-        self.put_test_poll_row(&keys, "current", None, &json!({"poll_request_id":"other"}).to_string(), 60).await;
-        self.assert_forced_lock("after-unanswered", "current request without an answer").await;
-        self.put_test_poll_row(&keys, "current", None, &json!({"poll_request_id":"other"}).to_string(), 60).await;
-        self.put_test_poll_row(&keys, "result", Some("other"), &json!({"query_task_id":null,"poll_status":"empty"}).to_string(), 60).await;
-        self.put_test_poll_row(&keys, "pending", Some("other"), &json!({"pending":true}).to_string(), 60).await;
-        assert!(!self.peek("after-pending", None).await, "current request still pending");
-        // An expired row is unproven, not absent: the locked path deletes it.
-        self.put_test_poll_row(&keys, "pending", Some("other"), &json!({"pending":true}).to_string(), -1).await;
-        assert!(!self.peek("after-expired-pending", None).await, "an expired row is unproven");
-        // A current row this reader cannot read exactly. The locked path
-        // overwrites it as before, without a new refusal.
-        for (raw, why) in [("not json", "unreadable current row"), ("\"other\"", "current row not an object"),
-            (r#"{"poll_request_id":"other","extra":1}"#, "unexpected current field"), (r#"{"poll_request_id":7}"#, "current id not text")] {
-            self.put_test_poll_row(&keys, "current", None, raw, 60).await;
-            let answer = self.assert_forced_lock(&format!("current-{why}"), why).await;
-            assert!(answer["task"].is_null(), "{why}: {answer}");
-        }
-        // The current row names this very request.
-        self.put_test_poll_row(&keys, "current", None, &json!({"poll_request_id":"self-named"}).to_string(), 60).await;
-        assert!(!self.peek("self-named", None).await, "current names this request");
-    }
-
-    /// A newer request still ends an older waiting one: it is never answered
-    /// lock-free while that request is pending.
-    async fn qualify_waiting_request_is_superseded(&self) {
-        let (_, _, keys) = self.proof_inputs("waiting").await;
-        let waiting = async {
-            let started = Instant::now();
-            let answer = self.poll_query(json!({"worker_id":WORKER,"task_queue":QUEUE,"poll_request_id":"waiting","timeout_seconds":5}), &config(), "1.20").await.unwrap();
-            (answer, started.elapsed())
-        };
-        let newer = async {
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while self.test_poll_row(&keys, "pending", Some("waiting")).await.is_none() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+    /// A repeat gets the query that its ID was handed. When that is answered,
+    /// the ID gets nothing, not even the next query, until its note expires.
+    async fn qualify_an_id_gets_one_query(&self) {
+        let (_, _, request) = self.proof_inputs("one").await;
+        for id in ["one", "two"] {
+            let worker = async {
+                self.wait_for_pending_query().await;
+                if id == "two" {
+                    let over = self.assert_forced_lock("one", "an ID that got a query").await;
+                    assert_eq!((&over["task"], &over["poll_status"]), (&Value::Null, &json!("empty")), "{over}");
                 }
-            }).await.expect("the older request starts waiting");
-            assert!(!self.peek("newer", None).await, "a pending current request forces the lock");
-            let newer = self.poll_query(body("newer"), &config(), "1.20").await.unwrap();
-            assert!(newer["task"].is_null(), "{newer}");
-        };
-        let ((answer, elapsed), ()) = tokio::join!(waiting, newer);
-        assert_eq!(answer["poll_status"], "empty", "{answer}");
-        assert!(elapsed < Duration::from_secs(4), "the newer request ended the older wait: {elapsed:?}");
+                let claimed = self.assert_forced_lock(id, "a waiting query").await;
+                let mut repeated = self.assert_forced_lock(id, "its repeat").await;
+                repeated["task"]["server_time"] = claimed["task"]["server_time"].clone();
+                assert_eq!(repeated, claimed);
+                self.answer(&claimed).await;
+            };
+            let (answer, ()) = tokio::join!(self.submit_query(), worker);
+            assert_eq!(answer.unwrap().1["result"], 7);
+        }
+        assert!(!self.peek("one", None).await);
+        let mut tx = self.begin().await.unwrap();
+        self.note_query_poll(&mut tx, &request, "expired", &QueryTaskConfig { lease_timeout_seconds: 1, poll_timeout_seconds: -1, ..config() }).await.unwrap();
+        Self::query("UPDATE dw_query_cache SET expiration=$1 WHERE value=$2").bind(now()).bind(json!({"query_task_id":"expired"}).to_string())
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        // The first claim takes the answered queries out of the open set.
+        self.assert_forced_lock("one", "answered queries still listed").await;
+        self.assert_lock_free_empty("one", "an expired note").await;
     }
 
     async fn qualify_registration_mismatch_keeps_its_refusal(&self) {
@@ -266,20 +238,13 @@ store_methods! {
 
     /// Every #1057 control on a fresh store of any backend: SQLite here, and
     /// the MySQL/MariaDB and PostgreSQL qualification suites.
-    pub(in crate::runtime) async fn qualify_empty_query_poll(&mut self) {
-        // The poll-row sweep stays reserved for the test once warmed.
-        self.poll_sweep_config.interval = Duration::from_secs(3600);
+    pub(in crate::runtime) async fn qualify_empty_query_poll(&self) {
         self.empty_fixture().await;
         self.qualify_lock_free_empty_answer().await;
         self.qualify_bookkeeping_forces_lock().await;
-        self.qualify_request_rows_force_lock().await;
-        self.qualify_waiting_request_is_superseded().await;
+        self.qualify_an_id_gets_one_query().await;
         self.qualify_registration_mismatch_keeps_its_refusal().await;
         self.qualify_query_arrival_race().await;
-        // A due poll-row sweep is left to the locked path, which takes it.
-        self.poll_sweeps = Arc::default();
-        self.assert_forced_lock("sweep-due", "poll-row sweep due").await;
-        self.assert_lock_free_empty("after-sweep", "sweep reserved again").await;
     }
 
     /// The race the issue requires, in both commit orders, ordered by
@@ -288,7 +253,7 @@ store_methods! {
         // Order 1: the query commits after the snapshot read its first row.
         // The snapshot cannot see it, so "empty" is an answer from before it
         // existed, and nothing written hides it from the next poll.
-        let (proof, fence, keys) = self.proof_inputs("race-before").await;
+        let (proof, fence, request) = self.proof_inputs("race-before").await;
         let (taken_tx, taken_rx) = oneshot::channel::<()>();
         let (go_tx, go_rx) = oneshot::channel::<()>();
         let hook = async move {
@@ -296,7 +261,7 @@ store_methods! {
             go_rx.await.unwrap();
         };
         let (race_body, race_config) = (body("race-before"), config());
-        let peek = self.peek_empty_poll(&race_body, &race_config, &proof, fence.as_ref(), &keys, hook);
+        let peek = self.no_query_to_claim(&race_body, &race_config, &proof, fence.as_ref(), Some(&request), hook);
         let racer = async move {
             taken_rx.await.unwrap();
             let query = self.submit_query();
@@ -340,7 +305,7 @@ store_methods! {
 #[tokio::test]
 async fn sqlite_empty_query_poll_takes_no_lock_only_when_proven() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::<sqlx::Sqlite>::new(crate::runtime::sqlite::open(dir.path().join("empty.sqlite").to_str().unwrap()).await.unwrap());
+    let store = Store::<sqlx::Sqlite>::new(crate::runtime::sqlite::open(dir.path().join("empty.sqlite").to_str().unwrap()).await.unwrap());
     store.qualify_empty_query_poll().await;
     store.close().await;
 }

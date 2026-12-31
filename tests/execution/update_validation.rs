@@ -822,11 +822,13 @@ async fn poll_request_ids_bind_their_normalized_kind_set() {
         let (status, refused) = poll_kinds(&app, "pr", "q-pr", Some("pr-x"), Some(kinds.clone())).await;
         assert_kinds_conflict(status, &refused, "pr-x", kinds, json!(["update_validation", "workflow"]));
     }
-    // Once the lease expires the ID polls afresh: the same task, attempt 2,
-    // which it then replays.
+    // Once the lease expires the ID gets nothing. The next ID gets the same
+    // task, attempt 2, and then replays it.
     database.execute("UPDATE workflow_update_validation_tasks SET lease_expires_at='2026-01-01 00:00:00'").await;
+    let (status, used) = poll_kinds(&app, "pr", "q-pr", Some("pr-x"), both()).await;
+    assert_eq!((status, used["poll_status"].clone(), used["task"].clone()), (StatusCode::OK, json!("empty"), Value::Null), "{used}");
     for _ in 0..2 {
-        let (status, again) = poll_kinds(&app, "pr", "q-pr", Some("pr-x"), both()).await;
+        let (status, again) = poll_kinds(&app, "pr", "q-pr", Some("pr-y"), both()).await;
         assert_eq!((status, delivery(&again)), (StatusCode::OK, (json!("update_validation"), json!(task_id), json!(2))), "{again}");
     }
     let approved = complete(&app, &task_id, "approve", json!({"lease_owner":"pr","update_validation_attempt":2})).await;
@@ -847,7 +849,7 @@ async fn poll_request_ids_bind_their_normalized_kind_set() {
 }
 
 #[tokio::test]
-async fn a_completed_validation_delivery_polls_afresh_under_its_id() {
+async fn a_request_id_gets_nothing_after_its_validation_completed() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     validating_worker(&app, "fresh", "q-fresh", Some(json!(["approve_me"])), true).await;
@@ -861,15 +863,17 @@ async fn a_completed_validation_delivery_polls_afresh_under_its_id() {
     let approved = complete(&app, task.as_str().unwrap(), "approve", json!({"lease_owner":"fresh","update_validation_attempt":1})).await;
     assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
     assert_eq!(pending.await.unwrap().0, StatusCode::ACCEPTED);
-    // The approval is no longer deliverable: the same ID leases the update's
+    // The approval is no longer deliverable. The next ID leases the update's
     // workflow task (the cursor turned to workflow), then replays it.
-    let (status, next) = poll_kinds(&app, "fresh", "q-fresh", Some("fresh-id"), both()).await;
+    let (status, used) = poll_kinds(&app, "fresh", "q-fresh", Some("fresh-id"), both()).await;
+    assert_eq!((status, used["poll_status"].clone(), used["task"].clone()), (StatusCode::OK, json!("empty"), Value::Null), "{used}");
+    let (status, next) = poll_kinds(&app, "fresh", "q-fresh", Some("next-id"), both()).await;
     assert_eq!(status, StatusCode::OK, "{next}");
     let workflow = delivery(&next);
     assert_eq!((workflow.0.clone(), workflow.2.clone()), (json!("workflow"), json!(1)), "{next}");
-    let (_, replay) = poll_kinds(&app, "fresh", "q-fresh", Some("fresh-id"), both()).await;
+    let (_, replay) = poll_kinds(&app, "fresh", "q-fresh", Some("next-id"), both()).await;
     assert_eq!(delivery(&replay), workflow, "{replay}");
-    // With nothing else ready, a fresh ID answers empty and replays empty.
+    // With nothing else ready, an ID answers empty each time.
     for _ in 0..2 {
         let (status, empty) = poll_kinds(&app, "fresh", "q-fresh", Some("empty-id"), both()).await;
         assert_eq!((status, empty["poll_status"].clone(), empty["task"].clone()), (StatusCode::OK, json!("empty"), Value::Null), "{empty}");
@@ -966,6 +970,48 @@ mod terminal_races {
     async fn multiplexed(app: &Router, worker: &str, queue: &str, request_id: &str, timeout: u64) -> (StatusCode, Value) {
         request(app, "POST", "/api/worker/workflow-tasks/poll", json!({"worker_id":worker,"task_queue":queue,
             "timeout_seconds":timeout,"poll_request_id":request_id,"task_kinds":["workflow","update_validation"]})).await
+    }
+
+    /// As for the other kinds of work: a poll whose connection broke unnoticed
+    /// takes no validation once its repeat had one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_poll_takes_no_validation_once_its_repeat_had_one() {
+        let database = TestDatabase::new().await;
+        let app = router(database.open().await.unwrap());
+        let (worker, queue, id) = ("forgotten", "q-forgotten", "forgotten-validation");
+        validating_worker(&app, worker, queue, Some(json!(["approve_me"])), true).await;
+        for run in ["forgotten-1", "forgotten-2"] {
+            waiting_run(&app, run, queue, worker).await;
+        }
+        let poll = |id: &'static str, timeout: u64| {
+            let app = app.clone();
+            async move {
+                request(&app, "POST", "/api/worker/workflow-tasks/poll", json!({"worker_id":worker,"task_queue":queue,
+                    "timeout_seconds":timeout,"poll_request_id":id,"task_kinds":["update_validation"]})).await
+            }
+        };
+        let mut terminal = pause_workflow_poll(id, PollPoint::Terminal);
+        let forgotten = tokio::spawn(poll(id, 1));
+        (&mut terminal.reached).await.unwrap();
+
+        let first = send_update(&app, "forgotten-1", "approve_me", update_body(1, Some("f1")));
+        let (status, repeated) = poll(id, 10).await;
+        assert_eq!((status, delivery(&repeated).0), (StatusCode::OK, json!("update_validation")), "{repeated}");
+        let approved = complete(&app, delivery(&repeated).1.as_str().unwrap(), "approve", json!({"lease_owner":worker,"update_validation_attempt":1})).await;
+        assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+        assert_eq!(first.await.unwrap().0, StatusCode::ACCEPTED);
+
+        let second = send_update(&app, "forgotten-2", "approve_me", update_body(2, Some("f2")));
+        let (_, used) = poll(id, 2).await;
+        assert!(used["task"].is_null(), "nobody reads this answer: {used}");
+        terminal.release.send(()).unwrap();
+        let (_, answered) = forgotten.await.unwrap();
+        assert!(answered["task"].is_null(), "nobody reads this answer: {answered}");
+        let (status, next) = poll("forgotten-validation-next", 10).await;
+        assert_eq!((status, delivery(&next).0), (StatusCode::OK, json!("update_validation")), "{next}");
+        let approved = complete(&app, delivery(&next).1.as_str().unwrap(), "approve", json!({"lease_owner":worker,"update_validation_attempt":1})).await;
+        assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+        assert_eq!(second.await.unwrap().0, StatusCode::ACCEPTED);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -59,8 +59,6 @@ fn debug_future_sizes_stay_within_stack_budget() {
             &'static RecordedCommands<'static>,
         );
         let name = DB::NAME;
-        let (outer_query_poll, inner_query_poll) =
-            super::queries::coordinated_query_poll_future_sizes::<DB>();
         let checks = [
             (
                 "complete_or_checkpoint_in (boxed)",
@@ -73,7 +71,6 @@ fn debug_future_sizes_stay_within_stack_budget() {
                         None,
                         carried_polls::Config {
                             pages: HistoryPages::default(),
-                            default_wait: 0,
                             protocol: None,
                         },
                         StructuralLimits::default(),
@@ -97,7 +94,6 @@ fn debug_future_sizes_stay_within_stack_budget() {
                         None,
                         carried_polls::Config {
                             pages: HistoryPages::default(),
-                            default_wait: 0,
                             protocol: None,
                         },
                         StructuralLimits::default(),
@@ -166,8 +162,7 @@ fn debug_future_sizes_stay_within_stack_budget() {
                 }),
                 MAX_INNER_FRAME_BYTES,
             ),
-            ("coordinated_query_poll (boxed)", outer_query_poll, MAX_BOXED_OUTER_BYTES),
-            ("coordinated_query_poll_inner", inner_query_poll, MAX_INNER_FRAME_BYTES),
+            ("wait_for_query", super::queries::wait_for_query_future_size::<DB>(), MAX_INNER_FRAME_BYTES),
             (
                 "deliver_cancellation (boxed)",
                 size_of_future(|store: &'static Store<DB>| {

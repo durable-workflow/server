@@ -246,7 +246,7 @@ store_methods! {
         let mut payload = DB::optional_document_row(&task, "payload")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
         let map = payload.as_object_mut().expect("object payload");
         map.remove(super::cooperative::CLAIM_KEY);
-        map.remove("_server_poll_request_id");
+        let poll_request_id = map.remove("_server_poll_request_id");
         if let (Decline::Deterministic(reason), Some(config)) = (decline, self.strict_workflow.as_ref()) {
             payload[MARK_KEY] = mark(reason, config.limits());
         }
@@ -255,6 +255,9 @@ store_methods! {
             attempt_count=$1,payload=$2,updated_at=$3 WHERE id=$4 AND status='leased' AND lease_owner=$5")
             .bind(attempt.saturating_sub(1)).bind(DB::document(&payload)).bind(DB::bind_time(super::store::now()))
             .bind(task_id).bind(owner).execute(&mut *tx).await?;
+        if let Some(id) = poll_request_id.as_ref().and_then(Value::as_str) {
+            self.forget_workflow_poll(&mut tx, owner, &DB::string(&task, "queue")?, id).await?;
+        }
         tx.summary_changed(&DB::string(&task, "workflow_run_id")?);
         tx.commit().await?;
         self.wake.notify_waiters();
@@ -263,13 +266,18 @@ store_methods! {
 
     /// Returns a strict worker's update-validation lease: pending again with
     /// no attempt spent.
-    pub(super) async fn release_strict_validation(&self, task_id: &str, owner: &str, attempt: i64) -> Result<bool> {
+    pub(super) async fn release_strict_validation(
+        &self, task_id: &str, owner: &str, attempt: i64, queue: &str, poll_request_id: Option<&str>,
+    ) -> Result<bool> {
         let mut tx = self.begin().await?;
         let released = DB::affected(Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,
             attempt_count=$1,updated_at=$2 WHERE id=$3 AND namespace=$4 AND status='leased' AND lease_owner=$5 AND attempt_count=$6")
             .bind(attempt.saturating_sub(1)).bind(DB::bind_time(super::store::now())).bind(task_id)
             .bind(self.namespace.as_ref()).bind(owner).bind(attempt)
             .execute(&mut *tx).await?) == 1;
+        if released && let Some(id) = poll_request_id {
+            self.forget_workflow_poll(&mut tx, owner, queue, id).await?;
+        }
         tx.commit().await?;
         if released {
             self.wake.notify_waiters();

@@ -17,7 +17,6 @@ const NO_HISTORY: i64 = 0;
 pub(super) struct Config<'a> {
     pub(super) protocol: Option<&'a str>,
     pub(super) pages: super::history_pages::HistoryPages,
-    pub(super) default_wait: u64,
 }
 
 #[derive(Clone)]
@@ -32,8 +31,8 @@ pub(super) struct WorkflowPoll {
 
 impl WorkflowPoll {
     fn can_replay(&self, mode: super::workflow_turns::Mode, answer: &Value) -> bool {
-        !mode.negotiates() || answer["task"].get("workflow_task_turn").is_none()
-            || (self.fence.workflow_turns && self.protocol.trim() == super::workflow_turns::PROTOCOL_VERSION)
+        answer["task"].is_object() && (!mode.negotiates() || answer["task"].get("workflow_task_turn").is_none()
+            || (self.fence.workflow_turns && self.protocol.trim() == super::workflow_turns::PROTOCOL_VERSION))
     }
 }
 
@@ -350,8 +349,7 @@ store_methods! {
         }
         let PollAdmission::Fenced(fence) = self.admit_carried_worker_poll(owner, queue).await? else { return Ok(None); };
         let request = self.workflow_poll_request(owner, queue,
-            super::workflow_poll_requests::request_id(&poll).expect("validated poll request identity"),
-            config.default_wait, &["workflow"]).await?;
+            super::workflow_poll_requests::request_id(&poll).expect("validated poll request identity"), &["workflow"]).await?;
         let encoding = super::history_pages::requested(&poll)?;
         let page = config.pages.size(super::history_pages::requested_size(&poll)?);
         Ok(Some(WorkflowPoll { body: poll, fence, protocol: protocol.to_owned(), page, encoding, request }))
@@ -365,8 +363,7 @@ store_methods! {
             return Ok(None);
         };
         if !poll.can_replay(self.workflow_turn_mode, &answer) { return Ok(None); }
-        let outcome = if answer["task"].is_object() { Outcome::Leased(answer["task"].clone()) } else { Outcome::Empty };
-        outcome.workflow_response(Some(poll))
+        Outcome::Leased(answer["task"].clone()).workflow_response(Some(poll))
     }
 
     pub(super) async fn claim_carried_workflow(
@@ -384,21 +381,13 @@ store_methods! {
         if occupied > 0 && self.occupied_activity_slots(tx, owner).await? > 0 { return Ok(Outcome::Declined); }
         let saved = tx.poll_savepoint().await?;
         let result: Result<Outcome> = async {
-            // A preceding ordinary empty poll is already an answer for this
-            // ID. A carrier must honor it instead of claiming past it.
             if let Some(answer) = self.replay_workflow_poll_in(tx, &poll.request, owner, super::text(&poll.body, "task_queue")?).await? {
                 if !poll.can_replay(self.workflow_turn_mode, &answer) { return Ok(Outcome::Declined); }
-                return Ok(if answer["task"].is_object() { Outcome::Leased(answer["task"].clone()) } else { Outcome::Empty });
+                return Ok(Outcome::Leased(answer["task"].clone()));
             }
             let task = self.claim_with_registration(tx, &poll.body, "workflow", &poll.protocol, poll.page, Some(&poll.request), Some(registration)).await?;
-            if let Some(task) = task {
-                // The claim already remembered the lease under this request ID.
-                Ok(Outcome::Leased(task))
-            } else {
-                // Keep the kind binding, but no new ordinary empty answer:
-                // follow-up polling under this ID must see later arrivals.
-                Ok(Outcome::Empty)
-            }
+            // The claim already remembered the lease under this request ID.
+            Ok(task.map_or(Outcome::Empty, Outcome::Leased))
         }.await;
         match result {
             Ok(outcome) => { tx.release_poll_claim().await?; Ok(outcome) }
