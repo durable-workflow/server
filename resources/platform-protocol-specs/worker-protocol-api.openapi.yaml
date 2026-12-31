@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "140"
+  version: "141"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -21,7 +21,7 @@ x-durable-workflow-worker-protocol-negotiation:
   fail_closed_on: [missing_header, any_other_version]
 x-durable-workflow-catalog-entry: worker_protocol_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 26
+x-durable-workflow-catalog-version: 27
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-workflow-task-turns:
   server_capabilities: [workflow_task_turns, staged_workflow_patches, plain_child_turn_inputs, grouped_workflow_turn_inputs]
@@ -3180,7 +3180,7 @@ components:
           type: [integer, "null"]
           minimum: 1
           maximum: 1000
-          description: Absent or null returns the whole history, or a default-size page when accept_history_encoding names an encoding.
+          description: The most events in the first page. Absent or null means the default size (DW_HISTORY_PAGE_SIZE_DEFAULT). A page also ends at 8 MiB of stored payloads, and next_history_page_token names the next one.
         accept_history_encoding: { type: [string, "null"], maxLength: 64 }
         task_kinds:
           type: array

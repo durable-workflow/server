@@ -157,9 +157,7 @@ The bound can be exceeded by one of these pages:
 Such a page is read again with fewer events, down to one, until it fits. Its
 `next_history_page_token`, and in workflow-turn mode its
 `workflow_task_turns` and `workflow_task_turn_inputs`, come from that shorter
-read. The worker follows the token as it would for any other page. A poll
-that asked for the whole history can therefore receive a page with a next
-token.
+read. The worker follows the token as it would for any other page.
 
 The page falls back to binary only when one event does not fit alone, or
 after eight shorter reads. It also falls back when it is the sticky suffix of

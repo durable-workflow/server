@@ -369,7 +369,7 @@ store_methods! {
         // optimization cannot bypass that fallback.
         let body = json!({"worker_id":"fence-reuse","task_queue":"fence-reuse"});
         let mut tx = self.begin().await.unwrap();
-        let (claimed,reads) = super::sql_counts::measure(self.claim_in(&mut tx,&body,"activity","1.20",None,None)).await;
+        let (claimed,reads) = super::sql_counts::measure(self.claim_in(&mut tx,&body,"activity","1.20",None)).await;
         assert!(claimed.unwrap().is_none());
         assert_eq!(reads.count(super::worker_poll_fence::FENCE_REGISTRATION),1);
         tx.rollback().await.unwrap();

@@ -1418,7 +1418,7 @@ where
         let worker_id = text(body, "worker_id")?.to_owned();
         let task_queue = text(body, "task_queue")?.to_owned();
         let encoding = super::history_pages::requested(body)?;
-        let page = pages.poll(super::history_pages::requested_size(body)?, encoding);
+        let page = pages.size(super::history_pages::requested_size(body)?);
         // `WorkerPollFence`, as for a workflow poll. Admission reads share
         // one budgeted probe connection (Server #1355).
         let mut admission = self.probe_connection().await?;
@@ -1496,7 +1496,7 @@ where
         body: &Value,
         kinds: &[&'static str],
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         request: Option<&WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         first: bool,
@@ -1527,7 +1527,7 @@ where
         body: &Value,
         kinds: &[&'static str],
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         request: Option<&WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         first: bool,
@@ -1564,7 +1564,7 @@ where
         body: &Value,
         kinds: &[&'static str],
         protocol_version: &str,
-        page: Option<i64>,
+        page: i64,
         request: Option<&WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
     ) -> Result<Option<Probe>> {

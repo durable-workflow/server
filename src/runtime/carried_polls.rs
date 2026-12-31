@@ -10,6 +10,9 @@ pub(super) struct ActivityPoll {
     protocol: String,
 }
 
+/// The page size of an activity claim, whose answer holds no history.
+const NO_HISTORY: i64 = 0;
+
 #[derive(Clone, Copy)]
 pub(super) struct Config<'a> {
     pub(super) protocol: Option<&'a str>,
@@ -22,7 +25,7 @@ pub(super) struct WorkflowPoll {
     pub(super) body: Value,
     fence: WorkerPollFence,
     protocol: String,
-    page: Option<i64>,
+    page: i64,
     encoding: Option<&'static str>,
     request: super::workflow_poll_requests::WorkflowPollRequest,
 }
@@ -286,7 +289,7 @@ store_methods! {
         }
         let saved = tx.poll_savepoint().await?;
         let claimed = match created {
-            None => self.claim_with_registration(tx, &poll.body, "activity", &poll.protocol, None, None, Some(registration)).await,
+            None => self.claim_with_registration(tx, &poll.body, "activity", &poll.protocol, NO_HISTORY, None, Some(registration)).await,
             Some(created) => self.claim_created_activity(tx, poll, owner, created, registration).await,
         };
         match claimed {
@@ -319,7 +322,7 @@ store_methods! {
             };
             let previous = tx.claim_only.replace(super::transaction::ClaimTarget {
                 task_id: task_id.clone(), kind: "activity" });
-            let claimed = self.claim_with_registration(tx, &poll.body, "activity", &poll.protocol, None, None, Some(registration)).await;
+            let claimed = self.claim_with_registration(tx, &poll.body, "activity", &poll.protocol, NO_HISTORY, None, Some(registration)).await;
             tx.claim_only = previous;
             if let Some(task) = claimed? {
                 return Ok(Some(task));
@@ -350,7 +353,7 @@ store_methods! {
             super::workflow_poll_requests::request_id(&poll).expect("validated poll request identity"),
             config.default_wait, &["workflow"]).await?;
         let encoding = super::history_pages::requested(&poll)?;
-        let page = config.pages.poll(super::history_pages::requested_size(&poll)?, encoding);
+        let page = config.pages.size(super::history_pages::requested_size(&poll)?);
         Ok(Some(WorkflowPoll { body: poll, fence, protocol: protocol.to_owned(), page, encoding, request }))
     }
 

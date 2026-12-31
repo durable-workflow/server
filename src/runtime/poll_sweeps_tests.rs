@@ -125,7 +125,7 @@ store_methods! {
             "supported_workflow_types":["bounds"],"supported_activity_types":["bounds"]}), &super::QueryTaskConfig::default()).await.unwrap();
         let body = json!({"worker_id":"bounds-worker","task_queue":"bounds","poll_request_id":"receipt-019","timeout_seconds":0});
         let mut tx = self.begin().await.unwrap();
-        assert!(self.claim_in(&mut tx, &body, "activity", "1.20", None, None).await.unwrap().is_none());
+        assert!(self.claim_in(&mut tx, &body, "activity", "1.20", None).await.unwrap().is_none());
         tx.commit().await.unwrap();
         assert_eq!(self.poll_work_count("SELECT COUNT(*) FROM dw_poll_receipts").await, 12);
         // Unexpired receipts and expired receipts whose task is still leased
@@ -134,7 +134,7 @@ store_methods! {
         let mut tx = self.begin().await.unwrap();
         let mut future = body.clone();
         future["poll_request_id"] = json!("future");
-        let error = self.claim_in(&mut tx, &future, "activity", "1.20", None, None).await.unwrap_err();
+        let error = self.claim_in(&mut tx, &future, "activity", "1.20", None).await.unwrap_err();
         assert!(format!("{error:?}").contains("poll_cached_task_expired"));
         tx.rollback().await.unwrap();
         Self::query("UPDATE workflow_tasks SET status='leased',lease_owner='bounds-worker',attempt_count=1,lease_expires_at=$1 WHERE id=$2")
@@ -142,7 +142,7 @@ store_methods! {
         let mut tx = self.begin().await.unwrap();
         let mut old = body.clone();
         old["poll_request_id"] = json!("receipt-018");
-        assert_eq!(self.claim_in(&mut tx, &old, "activity", "1.20", None, None).await.unwrap(), Some(json!({"original":"receipt"})));
+        assert_eq!(self.claim_in(&mut tx, &old, "activity", "1.20", None).await.unwrap(), Some(json!({"original":"receipt"})));
         tx.commit().await.unwrap();
         // An expired receipt with an unverifiable/null lease deadline is also
         // protected, exactly as the old SQL's three-valued predicate was.

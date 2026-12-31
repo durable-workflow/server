@@ -123,7 +123,11 @@ fn sequences(task: &Value) -> Vec<i64> {
 #[tokio::test]
 async fn a_suffix_worker_gets_only_the_events_after_its_cached_boundary() {
     let database = TestDatabase::new().await;
-    let app = router(database.open().await.unwrap());
+    // Pages of the configured size, also after the boundary.
+    let app = router(database.open().await.unwrap().with_query_task_config(durable_workflow_server::runtime::QueryTaskConfig {
+        history_page_size_default: 2,
+        ..Default::default()
+    }));
     let (_, cluster) = request(&app, "GET", "/api/cluster/info", Value::Null).await;
     assert_eq!(cluster["worker_protocol"]["server_capabilities"]["sticky_history_suffix"], json!({"supported":true,"version":1}));
     suffix_worker(&app, "suffix-a").await;
@@ -144,8 +148,17 @@ async fn a_suffix_worker_gets_only_the_events_after_its_cached_boundary() {
     assert_eq!(second["sticky_replay_mode"], "sticky_hit_expected", "{second}");
     let after = *delivered.last().unwrap();
     assert_eq!(second["history_after_sequence"], after, "{second}");
-    let suffix = sequences(&second);
-    assert_eq!(suffix.first(), Some(&(after + 1)), "{second}");
+    let mut suffix = sequences(&second);
+    assert_eq!(suffix, [after + 1, after + 2], "{second}");
+    let mut token = second["next_history_page_token"].clone();
+    assert!(token.is_string(), "{second}");
+    while token.is_string() {
+        let (status, page) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/history", second["task_id"].as_str().unwrap()),
+            json!({"lease_owner":"suffix-a","workflow_task_attempt":second["workflow_task_attempt"],"next_history_page_token":token})).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        suffix.extend(sequences(&page));
+        token = page["next_history_page_token"].clone();
+    }
     assert!(suffix.windows(2).all(|pair| pair[1] == pair[0] + 1), "{suffix:?}");
     assert_eq!(second["history_last_sequence"], json!(suffix.last().unwrap()), "{second}");
 }
