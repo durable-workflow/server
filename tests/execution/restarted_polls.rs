@@ -81,12 +81,12 @@ fn handed_out(mut answer: Value) -> Value {
 
 /// Polls, kills the Server once the answer has left, and repeats the request on
 /// a new one. Returns the task of the lost answer.
-async fn repeated_after_a_kill(database: &TestDatabase, kind: &str, query: Option<&str>) -> Value {
+async fn repeated_after_a_kill(database: &TestDatabase, kind: &str, caller: Option<(&str, Value)>) -> Value {
     let path = format!("/api/worker/{kind}-tasks/poll");
     let body = |id: &str, wait: u64| json!({"worker_id":"worker","task_queue":"test","timeout_seconds":wait,"poll_request_id":id});
     let server = Server::start(database).await;
-    let caller = match query {
-        Some(path) => Some(server.send(path, json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await),
+    let caller = match caller {
+        Some((path, body)) => Some(server.send(path, body).await),
         None => None,
     };
     let polled = server.send(&path, body("lost", 20)).await;
@@ -155,8 +155,23 @@ async fn a_repeated_query_poll_gets_its_task_after_the_server_was_killed() {
     runtime.close().await;
 
     let query = format!("/api/workflows/killed/runs/{}/query/state", started["run_id"].as_str().unwrap());
-    let task = repeated_after_a_kill(&database, "query", Some(&query)).await;
+    let task = repeated_after_a_kill(&database, "query", Some((&query, super::update_validation::update_body(1, None)))).await;
     assert_eq!(task["query_task_attempt"], 1, "{task}");
+    database.remove().await;
+}
+
+#[tokio::test]
+async fn a_repeated_validation_poll_gets_its_task_after_the_server_was_killed() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    super::update_validation::validating_worker(&app, "worker", "test", Some(json!(["approve_me"])), true).await;
+    super::update_validation::waiting_run(&app, "killed", "test", "worker").await;
+    runtime.close().await;
+
+    let update = ("/api/workflows/killed/update/approve_me", super::update_validation::update_body(1, Some("update")));
+    let task = repeated_after_a_kill(&database, "update-validation", Some(update)).await;
+    assert_eq!(task["update_validation_attempt"], 1, "{task}");
     database.remove().await;
 }
 
