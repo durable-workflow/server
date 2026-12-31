@@ -35,6 +35,7 @@
 use super::*;
 use crate::runtime::child_cancellation::ChildBoundary;
 use crate::runtime::cooperative::CLAIM_KEY;
+use crate::runtime::step_outcomes::resumed_at_admission;
 use crate::runtime::transaction::Transaction;
 use crate::runtime::worker_poll_fence::WorkerPollFence;
 use std::sync::Arc;
@@ -586,6 +587,10 @@ store_methods! {
         let Some((_, admission)) = admissions.at(sequence) else {
             return Ok(Ok(None));
         };
+        // The step was over when the call was accepted, so nothing is left to stop.
+        if resumed_at_admission(admission) {
+            return Ok(Ok(None));
+        }
         let call = match Self::caller_call(tx, run, admission).await? {
             Ok(call) => call,
             Err(reason) => return Ok(Err(reason.into())),
