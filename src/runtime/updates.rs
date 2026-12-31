@@ -34,7 +34,9 @@ pub(super) fn protected_update_arguments(arguments: &str) -> bool {
         || crate::codec::protected_prefix(arguments.as_bytes())
 }
 
-const PROTECTED_UPDATE_FAILURE_TYPES: [&str; 1] = ["update_argument_decode_failed"];
+/// The failure types a protected update may name: they say nothing about its
+/// content.
+const PROTECTED_UPDATE_FAILURE_TYPES: [&str; 2] = ["update_argument_decode_failed", "UpdateResultTooLarge"];
 
 /// The task was made for an update, so only a worker with its handler gets it.
 pub(super) fn carries_update(payload: &Value) -> bool {
@@ -910,16 +912,11 @@ where
                 && !failed
                 && tokio::time::Instant::now() >= deadline;
             if completed || failed || wait_for == "accepted" || timed_out {
-                let mut response = Self::update_result(&update, wait_for, timed_out, reported)?;
+                let mut response = self.update_result(&update, wait_for, timed_out, reported).await?;
                 // Published PHP returns a completed update's decoded result;
                 // native projects it from the stored envelope (#1701).
                 if completed {
                     super::previews::answer_result(codec.clone(), &mut response).await;
-                }
-                if failed
-                    && let Some(kind) = self.retained_protected_update_failure_type(&update).await?
-                {
-                    response["failure_type"] = json!(kind);
                 }
                 return Ok((
                     if failed {
@@ -1128,7 +1125,7 @@ where
         wait_for: &str,
         timeout: Option<i64>,
     ) -> Result<Value> {
-        let mut result = Self::update_result(update, wait_for, false, timeout)?;
+        let mut result = self.update_result(update, wait_for, false, timeout).await?;
         if DB::optional_string(update, "rejection_reason")?.as_deref() != Some("structural_limit_exceeded") {
             return Ok(result);
         }
@@ -1162,7 +1159,8 @@ where
         Ok(result)
     }
 
-    fn update_result(
+    async fn update_result(
+        &self,
         update: &DB::Row,
         wait_for: &str,
         timed_out: bool,
@@ -1200,16 +1198,21 @@ where
             "resolved_run_id":DB::string(update,"resolved_workflow_run_id")?,"requested_run_id":null,"target_scope":"instance",
             "workflow_type":DB::string(update,"workflow_type")?,"command_id":DB::string(update,"workflow_command_id")?,
             "command_sequence":DB::number(update,"command_sequence")?,"command_status":if rejected {"rejected"} else {"accepted"},"command_source":"control_plane",
-            "update_id":DB::string(update,"id")?,"update_name":DB::string(update,"update_name")?,"update_status":status,
+            "update_id":DB::string(update,"id")?,"update_name":DB::string(update,"update_name")?,"update_status":&status,
             "workflow_sequence":sequence,
             "outcome":DB::optional_string(update,"outcome")?,"result":null,"result_envelope":result.as_deref().map(wire),
-            "failure_id":failure_id,"failure_message":failure_message,
             "accepted_at":DB::optional_instant(update,"accepted_at")?,"applied_at":DB::optional_instant(update,"applied_at")?,
             "closed_at":DB::optional_instant(update,"closed_at")?,"reason":if rejected {json!(rejection_reason)} else {Value::Null},
             "rejection_reason":rejection_reason,"validation_errors":validation_errors,
             "wait_for":wait_for,"wait_timed_out":timed_out,"wait_timeout_seconds":timeout,
             "rejected_at":DB::optional_instant(update,"rejected_at")?
         });
+        let types = if status == "failed" || rejected {
+            Self::update_failure_types(&mut *self.pool.acquire().await?, &DB::string(update, "workflow_run_id")?, Some(&DB::string(update, "id")?)).await?
+        } else {
+            HashMap::new()
+        };
+        response.as_object_mut().expect("update response").extend(Self::update_failure_fields(update, &types)?);
         // `ControlPlaneResultMapper` drops `accepted` and puts it back only
         // when it is false.
         if rejected {
@@ -1222,31 +1225,6 @@ where
         }
         let name = response["update_name"].as_str().unwrap_or_default().to_owned();
         Ok(super::control_plane::Operation::Update(&name).response(response))
-    }
-
-    async fn retained_protected_update_failure_type(
-        &self,
-        update: &DB::Row,
-    ) -> Result<Option<String>> {
-        if !protected_update_arguments(&DB::string(update, "arguments")?) {
-            return Ok(None);
-        }
-        let Some(event) = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND workflow_command_id=$2 AND event_type='UpdateCompleted' ORDER BY sequence DESC LIMIT 1")
-            .bind(DB::string(update, "workflow_run_id")?)
-            .bind(DB::string(update, "workflow_command_id")?)
-            .fetch_optional(&self.pool)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let payload = DB::document_row(&event, "payload")?;
-        if payload["update_id"].as_str() != Some(DB::string(update, "id")?.as_str())
-            || payload["failure_id"].as_str()
-                != DB::optional_string(update, "failure_id")?.as_deref()
-        {
-            return Ok(None);
-        }
-        Ok(protected_update_failure_type(payload["exception_type"].as_str()).map(str::to_owned))
     }
 
     pub(super) fn update_worker_supported(
@@ -1437,7 +1415,7 @@ where
         let mut payload = DB::document_row(task, "payload")?;
         let turn = payload[CLAIM_ORDINAL].as_i64();
         if let Some(map) = payload.as_object_mut() {
-            for key in [super::cooperative::CLAIM_KEY, "_server_poll_request_id", CLAIM_ORDINAL, CLAIM_SNAPSHOT, CLAIM_CURSOR_KEY] {
+            for key in [super::claims::CLAIM_KEY, "_server_poll_request_id", CLAIM_ORDINAL, CLAIM_SNAPSHOT, CLAIM_CURSOR_KEY] {
                 map.remove(key);
             }
         }

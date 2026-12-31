@@ -4,10 +4,12 @@
 //! `FailureSnapshots::forRun` builds them from the run's failure rows and
 //! typed history, then compacted as the controller compacts them. A run
 //! deadline or execution timeout is a failed run too, so its `failure` names
-//! the timeout kind as its `reason`.
+//! the timeout kind as its `reason`. Also what every answer about an update says
+//! of its failure.
 use super::Result;
 use super::transaction::Transaction;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 /// The history events `FailureSnapshots` reads a typed failure from.
 const FAILURE_EVENTS: [&str; 10] = [
@@ -390,6 +392,41 @@ pub(super) fn describe_fields(status: &str, rows: &[FailureRow], events: &[Failu
 }
 
 store_methods! {
+    /// The type each failed or refused update of a run was reported with, by
+    /// update id: of all of them, or of one. It says what the handler's
+    /// failure or the validator's refusal named; the Server's own failures
+    /// have none. A protected update's was already reduced to the names in
+    /// `updates::PROTECTED_UPDATE_FAILURE_TYPES` when it was recorded.
+    pub(super) async fn update_failure_types(
+        connection: &mut DB::Connection,
+        run_id: &str,
+        update_id: Option<&str>,
+    ) -> Result<HashMap<String, String>> {
+        let mut types = HashMap::new();
+        for failed in Self::query("SELECT u.id,h.payload FROM workflow_updates u JOIN workflow_history_events h ON h.workflow_run_id=u.workflow_run_id AND h.workflow_command_id=u.workflow_command_id AND h.event_type='UpdateCompleted' WHERE u.workflow_run_id=$1 AND u.id=COALESCE($2,u.id) AND u.status='failed'")
+            .bind(run_id).bind(update_id).fetch_all(&mut *connection).await?
+        {
+            if let Some(kind) = DB::document_row(&failed, "payload")?["exception_type"].as_str() {
+                types.insert(DB::string(&failed, "id")?, kind.to_owned());
+            }
+        }
+        for refused in Self::query("SELECT v.id,v.failure_type FROM workflow_updates u JOIN workflow_update_validation_tasks v ON v.id=u.id WHERE u.workflow_run_id=$1 AND u.id=COALESCE($2,u.id) AND u.status='rejected' AND v.failure_type IS NOT NULL")
+            .bind(run_id).bind(update_id).fetch_all(&mut *connection).await?
+        {
+            types.insert(DB::string(&refused, "id")?, DB::string(&refused, "failure_type")?);
+        }
+        Ok(types)
+    }
+
+    /// What every answer about an update says of its failure.
+    pub(super) fn update_failure_fields(update: &DB::Row, types: &HashMap<String, String>) -> Result<Map<String, Value>> {
+        Ok(Map::from_iter([
+            ("failure_id".into(), json!(DB::optional_string(update, "failure_id")?)),
+            ("failure_message".into(), json!(DB::optional_string(update, "failure_message")?)),
+            ("failure_type".into(), json!(types.get(&DB::string(update, "id")?))),
+        ]))
+    }
+
     /// The run's terminal failure fields for describe, read in one snapshot.
     pub(super) async fn terminal_failure_describe(
         tx: &mut Transaction<'_, DB>,

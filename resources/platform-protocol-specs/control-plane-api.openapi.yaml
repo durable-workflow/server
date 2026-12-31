@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.control-plane-api
-  version: "29"
+  version: "30"
   summary: Durable Workflow control-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the standalone Durable Workflow
@@ -12,7 +12,7 @@ info:
     protocol catalog.
 x-durable-workflow-catalog-entry: control_plane_api
 x-durable-workflow-catalog-schema: durable-workflow.v2.platform-protocol-specs.catalog
-x-durable-workflow-catalog-version: 28
+x-durable-workflow-catalog-version: 29
 x-durable-workflow-evolution-rule: additive_minor_breaking_major
 x-durable-workflow-message-streams-contract:
   discovery_path: /cluster/info#/message_streams_contract
@@ -593,6 +593,10 @@ paths:
     post:
       tags: [workflows]
       operationId: updateWorkflow
+      description: >-
+        A failed update answers 422 with failure_id, failure_message and
+        failure_type (text, or null when no type was reported). A refused one
+        has the type its validator reported, or null.
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -1018,7 +1022,9 @@ paths:
       operationId: getWorkflowUpdate
       description: >-
         One update of the current run by id: 200 once completed, 202 while it
-        has not completed, and 422 when it failed.
+        has not completed, and 422 when it failed, with failure_id,
+        failure_message and failure_type (text, or null when no type was
+        reported).
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
@@ -1033,7 +1039,9 @@ paths:
       operationId: getWorkflowRunUpdate
       description: >-
         One update of the selected run by id: 200 once completed, 202 while it
-        has not completed, and 422 when it failed.
+        has not completed, and 422 when it failed, with failure_id,
+        failure_message and failure_type (text, or null when no type was
+        reported).
       parameters:
         - $ref: "#/components/parameters/ControlPlaneVersionHeader"
         - $ref: "#/components/parameters/WorkflowIdPath"
