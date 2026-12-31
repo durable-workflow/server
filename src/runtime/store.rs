@@ -2847,8 +2847,9 @@ where
             Self::return_unadmitted_activity_deliveries(&mut tx, self.namespace.as_ref(), worker_id).await?;
             // The new registration's token must not settle a validation the
             // replaced process holds: its leased update validations return to
-            // pending and a later poll opens a new attempt.
-            Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND status='leased'")
+            // pending and a later poll opens a new attempt. One without a
+            // caller stays timed out.
+            Self::query("UPDATE workflow_update_validation_tasks SET status=CASE status WHEN 'leased' THEN 'pending' ELSE status END,lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE namespace=$2 AND lease_owner=$3 AND status IN ('leased','timed_out') AND lease_expires_at IS NOT NULL")
                 .bind(DB::bind_time(now())).bind(self.namespace.as_ref()).bind(worker_id).execute(&mut *tx).await?;
             // Expire leased queries held by the replaced process so an idle
             // worker can claim a fresh attempt at once (Server #2236).
@@ -2945,8 +2946,8 @@ where
         worker_id: &str,
     ) -> Result<()> {
         let at = now();
-        Self::query("UPDATE workflow_update_validation_tasks SET lease_expires_at=$1,updated_at=$2 WHERE namespace=$3 AND lease_owner=$4 AND status='leased'")
-            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(namespace).bind(worker_id).execute(&mut **tx).await?;
+        Self::query("UPDATE workflow_update_validation_tasks SET lease_expires_at=$1,updated_at=$2 WHERE namespace=$3 AND lease_owner=$4 AND status IN ('leased','timed_out') AND lease_expires_at>$5")
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(namespace).bind(worker_id).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         Self::expire_worker_query_leases(tx, namespace, worker_id).await
     }
 
