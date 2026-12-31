@@ -206,9 +206,9 @@ async fn a_signal_of_the_later_declaration_survives_continue_as_new() {
 }
 
 /// Server #1969: a worker that names a query or update without its handler
-/// contract leaves the run without a durable contract, but its declared
-/// signals still wake the run. Before the fix the signal stayed received and
-/// the run waited for the hour-long timer.
+/// contract leaves the run without a durable contract, but its list of
+/// signals still counts: a declared one wakes the run. Before the fix the
+/// signal stayed received and the run waited for the hour-long timer.
 #[tokio::test]
 async fn a_declared_signal_wakes_the_run_when_a_query_or_update_lacks_its_contract() {
     for (index, commands) in [
@@ -240,10 +240,9 @@ async fn a_declared_signal_wakes_the_run_when_a_query_or_update_lacks_its_contra
         assert!(events(&history, "TimerCancelled").is_empty(), "the timer wait stays open");
         assert!(poll(&app, "declaring", "workflow").await.is_null(), "{commands}: one delivery");
 
-        // The contract is still not durable: an undeclared signal is admitted
-        // and waits for a wait that takes it, as on a run without a contract.
-        signal(&app, &workflow, "other").await;
-        assert!(poll(&app, "declaring", "workflow").await.is_null(), "{commands}: no task for an undeclared signal");
+        // The list also refuses the signals that it lacks.
+        let (status, refused) = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/other"), json!([])).await;
+        assert_eq!((status, &refused["reason"]), (StatusCode::NOT_FOUND, &json!("unknown_signal")), "{commands}: {refused}");
         runtime.close().await;
         database.remove().await;
     }

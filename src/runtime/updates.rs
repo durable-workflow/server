@@ -669,25 +669,22 @@ where
                 let (status, failure) = super::update_validation::stale_failure(workflow_id, &run_id, name, &approval.task_id, message);
                 return Ok(UpdateAdmitted::Answer(status, validation_response(failure, wait_for, context, name)));
             }
-            // `ValidatedExternalWorkflowUpdateAdmission::preAdmissionValidation`:
-            // a live run's declared update on a durable contract checks its
-            // validator declaration before anything is recorded.
+            // A live run's declared update looks for its validator before
+            // anything is recorded. That takes only the list of validators,
+            // whatever else the declaration has or lacks.
             let payload_limit = super::memo_limits::Exceeded::payload(limits.payload_bytes, prepared.frame());
             let imported = super::workflow_import::imported::<DB>(&run)?;
-            if active && declared && approval.is_none()
-                && (protected && payload_limit.is_none()
-                    || !protected && (imported || super::update_validation::durable_contract(&contract)))
-            {
+            if active && declared && approval.is_none() && !(protected && payload_limit.is_some()) {
                 // Workflow's contract never says which updates have a
                 // validator, so an imported run asks the workers that serve
                 // it now (Server #2037).
-                let has_validator = match contract.get("declared_update_validators").filter(|validators| !imported || validators.is_array()) {
+                let has_validator = match contract.get("declared_update_validators").filter(|validators| validators.is_array()) {
                     Some(validators) => Ok(super::query_route::strings(validators).iter().any(|validator| validator == name)),
                     None if imported => {
                         self.worker_declares_validator(&mut **tx, &run, name).await?
                     }
                     None => Err(("update_validator_contract_missing",
-                        "The durable workflow contract does not state whether this update has a validator.", false)),
+                        "The worker's declaration doesn't say which updates have a validator. Declare update_validators, as an empty list if none has one.", false)),
                 };
                 let has_validator = match has_validator {
                     Ok(has_validator) => has_validator,

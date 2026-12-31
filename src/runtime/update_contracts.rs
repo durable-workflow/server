@@ -163,10 +163,6 @@ mod tests {
         // This worker doesn't say which updates have a validator.
         assert!(contract.get("declared_update_validators").is_none());
         assert_eq!(effective(&started, None), started);
-        // Without the contracts of its handlers, it isn't a durable one.
-        assert!(!super::super::update_validation::durable_contract(&bound));
-        let whole = json!({"updates":["set_note"],"update_contracts":[{"name":"set_note","parameters":[]}]});
-        assert!(super::super::update_validation::durable_contract(&Value::Object(started_fields("noted", Some(&whole)).unwrap())));
     }
 
     #[test]
