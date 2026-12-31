@@ -34,9 +34,10 @@ async fn read(app: &Router, path: &str) -> Value {
     body
 }
 
-/// With the stack that the Server's threads have; a debug build needs it.
-fn run<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
-    let stack = 64 * 1024 * 1024;
+/// With a larger stack than the Server's 64 MiB: a debug build needs it for a
+/// payload with 1,024 levels.
+pub(super) fn run<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+    let stack = 512 * 1024 * 1024;
     std::thread::Builder::new().stack_size(stack).spawn(move || {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(stack).enable_all().build().unwrap().block_on(test())
     }).unwrap().join().unwrap();
