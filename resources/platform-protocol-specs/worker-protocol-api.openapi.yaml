@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "145"
+  version: "146"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -98,7 +98,7 @@ x-durable-workflow-carried-workflow-poll:
   worker_binding: completing_lease_owner_before_admission_and_under_the_retained_task_fence
   capacity_rule: no_live_activity_lease_for_the_worker_null_deadline_is_protected
   omitted_result: no_workflow_lease_delivered_reservation_may_be_freed_without_inference_of_queue_emptiness
-  empty_probe: preserve_existing_cached_empty_but_do_not_cache_a_new_empty_answer
+  empty_probe: writes_nothing_and_the_same_id_polls_again
   duplicate_completion: preserve_stale_attempt_receipt_without_new_dispatch_recover_original_poll_request_id
   claim_fault_before_commit: fail_visibly_and_roll_back_the_completion_transaction
   commit_outcome_unknown: preserve_existing_storage_unavailable_503_and_recover_with_original_completion_and_poll_ids
@@ -3032,7 +3032,11 @@ components:
           type: [string, "null"]
           minLength: 1
           maxLength: 255
-          description: Retrying the same ID replays its answer while that answer is still deliverable.
+          description: >-
+            Repeat a poll whose answer didn't arrive with the same ID, also
+            after the client's own time limit. If the ID was handed a task,
+            the repeat gets that task while its lease lasts. Otherwise it polls
+            again. After an answer, the next poll takes a new ID.
         timeout_seconds:
           type: [integer, "null"]
           minimum: 0
@@ -3128,8 +3132,7 @@ components:
         follow-up. The actual configured page limits, encoding and history
         budgets apply. Invalid carriers or ordinary admission declines leave a
         valid completion recorded. Internal faults roll back and surface.
-        Existing ordinary cached empty replies are honored; a new empty carrier
-        probe records no new ordinary empty reply, so later arrivals remain visible.
+        A probe that gets no task writes nothing, so the same ID polls again.
       properties:
         worker_id: { type: string, minLength: 1 }
         task_queue: { type: string, minLength: 1 }
@@ -3220,7 +3223,10 @@ components:
           type: [string, "null"]
           minLength: 1
           maxLength: 255
-          description: Idempotency identity bound to the normalized task_kinds set for the binding TTL.
+          description: >-
+            Repeat a poll whose answer didn't arrive with the same ID. The task
+            that an ID is handed binds it to the normalized task_kinds set. An
+            ID that got no task is bound to nothing and polls again.
         timeout_seconds:
           type: [integer, "null"]
           minimum: 0

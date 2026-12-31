@@ -66,7 +66,8 @@ must produce a warning with the observed duration and requested wait.
 A completed socket write does not prove that an SDK received or started a
 task. A failed duplicate response must not revoke a lease delivered through
 another response. A worker that didn't receive the answer repeats its poll with
-the same `poll_request_id` and gets the same task.
+the same `poll_request_id` and gets the same task. If the first poll got none,
+the repeat polls again, and either of the two may take the next task.
 Wait-slot or cache hints do not authorize task revocation.
 
 ## Queue diagnostics
