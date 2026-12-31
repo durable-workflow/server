@@ -69,12 +69,8 @@ chart MINOR bump and an entry below.
 ### Chart 6.31.0 / Server 3.83.0 (native)
 
 Chart 6.31.0 selects [native Server 3.83.0](../../../../docs/releases/3.83.0.md). The
-chart's values are unchanged.
-
-- **From chart 6.30.0 (Server 3.82.0):** the database schema stays as it is, so the
-  upgrade needs no schema step.
-- **From an older chart:** the schema changes, as described for chart 6.30.0 below. Make a
-  backup first.
+chart's values are unchanged. The database schema is that of Server 3.82.0, so the upgrade
+needs no schema step.
 
 ### Chart 6.30.0 / Server 3.82.0 (native)
 
