@@ -54,11 +54,8 @@ Released SDKs read it:
   `SignalReceived` carries the member. Its query handlers and update
   validators read a `QueryContext`, which does not read the member.
 - The Python SDK uses it to bind a received signal to a selection-group
-  condition wait. Its query and validation worker also fills the member from
-  the signal record in an attached `history_export`, and keeps an integer
-  the event already carries.
-- The Rust SDK exposes it on `QuerySignal`, from query history or else from
-  an attached `history_export`.
+  condition wait.
+- The Rust SDK exposes it on `QuerySignal`, from query history.
 - The Go SDK reads it only to compare a retained `SignalReceived` with a
   fresh read.
 

@@ -259,7 +259,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     assert!(task["next_history_page_token"].is_null() && task.get("next_history_page_token").is_some());
     assert_eq!(task["update_arguments"], update_body(2, None)["input"]);
     assert!(task["history_events"].as_array().is_some_and(|events| !events.is_empty()), "{task}");
-    assert!(task["history_export"].is_object(), "{task}");
+    assert!(task.get("history_export").is_none(), "the events are there once: {task}");
     let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
     let (status, body) = published_schemas::refusing("rejection without a failure",
         complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1}))).await;
