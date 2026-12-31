@@ -431,6 +431,43 @@ async fn a_workflow_task_lease_lasts_the_published_sixty_seconds() {
     database.remove().await;
 }
 
+/// Server #2348: the SDKs renew before and after every local activity. Only a
+/// renewal that moves the lease by a twentieth or more writes it.
+#[tokio::test]
+async fn a_renewal_moves_the_lease_only_when_part_of_it_is_used() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "renewing", json!(["echo"]), json!([])).await;
+    start(&app, "renewed-lease").await;
+    let task = poll(&app, "renewing", "workflow").await;
+    let renew = async || {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (status, answer) = request(&app, "POST",
+            &format!("/api/worker/workflow-tasks/{}/heartbeat", task["task_id"].as_str().unwrap()),
+            json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"]})).await;
+        assert_eq!((status, &answer["renewed"]), (StatusCode::OK, &json!(true)), "{answer}");
+        let ends = chrono::DateTime::parse_from_rfc3339(answer["lease_expires_at"].as_str().unwrap()).unwrap();
+        (ends.with_timezone(&chrono::Utc), answer)
+    };
+    let (claimed, _) = renew().await;
+    assert_eq!(renew().await.0, claimed, "nothing to gain");
+
+    let soon = chrono::Utc::now() + chrono::Duration::seconds(20);
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET lease_expires_at='{}'", soon.format("%Y-%m-%d %H:%M:%S")))).await;
+    let (moved, _) = renew().await;
+    assert!(moved > claimed, "{moved} {claimed}");
+    assert_eq!(renew().await.0, moved);
+
+    // A cancelled run's lease is shorter until the worker has delivered the cancellation.
+    let (status, cancelled) = request(&app, "POST", "/api/workflows/renewed-lease/cancel", json!({})).await;
+    assert!(status.is_success(), "{cancelled}");
+    let (short, answer) = renew().await;
+    assert!(short < moved && answer["cancellation_request"].is_object(), "{answer}");
+    runtime.close().await;
+    database.remove().await;
+}
+
 /// Server #553: the worker list is paged at 100 in worker id order, with a
 /// continuation token, and the status filters apply before the page is cut.
 #[tokio::test]

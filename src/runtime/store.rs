@@ -4672,15 +4672,35 @@ where
         Ok(Some(super::replay_clock::carrier(run_id, anchor.with_timezone(&chrono::Utc), super::replay_clock::REDRIVE_ANCHOR)))
     }
 
-    pub(crate) async fn heartbeat_task(&self, task_id: &str, body: Value) -> Result<Value> {
-        let mut tx = self.begin().await?;
-        let task = self.task_row(&mut tx, task_id).await?;
+    /// The run of a workflow task whose claim `body` holds, when the task's lease
+    /// ends and when it would end if it were renewed now.
+    async fn held_workflow_lease(
+        &self, tx: &mut Transaction<'_, DB>, task_id: &str, body: &Value,
+    ) -> Result<(Arc<DB::Row>, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+        let task = self.task_row(tx, task_id).await?;
         if DB::string(&task, "task_type")? != "workflow" {
             return Err(refuse(StatusCode::NOT_FOUND, "task_not_found"));
         }
-        self.workflow_task_guard(&mut tx, &task, &body).await?;
-        let run = Self::active_run(&mut tx, &DB::string(&task, "workflow_run_id")?).await?;
-        let expires = self.renewed_workflow_lease(&run, &task)?;
+        self.workflow_task_guard(tx, &task, body).await?;
+        let run = Self::active_run(tx, &DB::string(&task, "workflow_run_id")?).await?;
+        let ends = DB::optional_instant(&task, "lease_expires_at")?.unwrap_or_else(now);
+        let renewed = self.renewed_workflow_lease(&run, &task)?;
+        Ok((run, ends, renewed))
+    }
+
+    /// Renews a workflow task's lease. The SDKs do that before and after every
+    /// local activity, so a renewal that would add less than a twentieth of the
+    /// lease only reads (Server #2348).
+    pub(crate) async fn heartbeat_task(&self, task_id: &str, body: Value) -> Result<Value> {
+        let mut read = self.begin_read().await?;
+        let (run, ends, renewed) = self.held_workflow_lease(&mut read, task_id, &body).await?;
+        read.commit().await?;
+        let gain = renewed - ends;
+        if gain >= chrono::Duration::zero() && gain * 20 < chrono::Duration::seconds(self.workflow_task_lease_seconds) {
+            return Self::renewed_answer(task_id, &body, &run, ends);
+        }
+        let mut tx = self.begin().await?;
+        let (run, _, expires) = self.held_workflow_lease(&mut tx, task_id, &body).await?;
         tx.summary_changed(&DB::string(&run, "id")?);
         Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
             .bind(DB::bind_time(expires))
@@ -4688,11 +4708,15 @@ where
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        Self::renewed_answer(task_id, &body, &run, expires)
+    }
+
+    fn renewed_answer(task_id: &str, body: &Value, run: &DB::Row, expires: chrono::DateTime<chrono::Utc>) -> Result<Value> {
         // PHP's heartbeat also reports the run's and the task's status.
         let mut response = json!({"task_id": task_id, "workflow_task_attempt": body["workflow_task_attempt"],
             "lease_owner": body["lease_owner"], "lease_expires_at": super::cooperative::timestamp(expires), "renewed": true,
-            "run_status": DB::string(&run, "status")?, "task_status": "leased", "reason": null});
-        if let Some(cancellation) = Self::cancellation_request(&run)? {
+            "run_status": DB::string(run, "status")?, "task_status": "leased", "reason": null});
+        if let Some(cancellation) = Self::cancellation_request(run)? {
             response["cancellation_request"] = cancellation;
         }
         Ok(response)

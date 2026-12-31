@@ -1957,7 +1957,7 @@ is refused again backs off for longer.
 - `POST /api/worker/registrations/{workerId}/deregister` — Worker self-deregistration. See [the retry and authority contract](worker-deregistration-contract.md).
 - `POST /api/worker/heartbeat` — Worker fleet heartbeat (free task slots, basic process metrics)
 - `POST /api/worker/workflow-tasks/poll` — Long-poll for workflow tasks
-- `POST /api/worker/workflow-tasks/{id}/heartbeat` — Workflow task heartbeat
+- `POST /api/worker/workflow-tasks/{id}/heartbeat` — Renew the workflow task's lease. The answer says in `lease_expires_at` when it ends. A renewal that would add less than a twentieth of the lease leaves it as it is
 - `POST /api/worker/workflow-tasks/{id}/complete` — Complete workflow task
 - `POST /api/worker/workflow-tasks/{id}/fail` — Fail workflow task
 - `POST /api/worker/activity-tasks/poll` — Long-poll for activity tasks
