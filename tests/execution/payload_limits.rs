@@ -160,8 +160,7 @@ async fn a_stalled_oversized_body_cannot_hold_the_refusal_open_indefinitely() {
 }
 
 // Server #1136 (.github#228): a fan-out whose commands are each within the
-// payload limit completes even when the whole completion is over it; a
-// completion over the aggregate limit is refused with a typed 413.
+// payload limit completes even when the whole completion is over it.
 #[tokio::test]
 async fn a_large_fan_out_completion_is_not_refused_as_one_body() {
     let database = TestDatabase::new().await;
@@ -175,14 +174,21 @@ async fn a_large_fan_out_completion_is_not_refused_as_one_body() {
     assert!(body.to_string().len() > 2 * 1024 * 1024, "the completion exceeds one payload limit");
     let (status, answer) = finish_task(&app, &task, body["commands"].clone()).await;
     assert_eq!(status, StatusCode::OK, "{}", answer.to_string().chars().take(400).collect::<String>());
+}
 
-    let huge = format!("{{\"lease_owner\":\"fan-out\",\"workflow_task_attempt\":1,\"commands\":[],\"pad\":\"{}\"}}", "x".repeat(33 * 1024 * 1024));
-    let (status, _, answer) = raw(&app, &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
-        Some("application/json"), huge.into_bytes(), true).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
-    assert_eq!(answer["reason"], "payload_too_large", "{answer}");
-    assert_eq!(answer["limit_kind"], "workflow_task_completion_bytes", "{answer}");
-    assert_eq!(answer["limit"], 32 * 1024 * 1024, "{answer}");
+// Every request with a workflow task's commands has the limit of a completion.
+#[tokio::test]
+async fn commands_over_the_completion_limit_are_refused_by_name() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let huge = format!("{{\"commands\":[],\"pad\":\"{}\"}}", "x".repeat(33 * 1024 * 1024)).into_bytes();
+    for route in ["workflow-tasks/any/complete", "workflow-tasks/any/cancellation-scopes/checkpoint", "workflow-tasks/any/local-activities/checkpoint",
+        "workflow-tasks/any/local-activities/checkpoint-group", "activity-tasks/any/continuation/complete"]
+    {
+        let (status, _, answer) = raw(&app, &format!("/api/worker/{route}"), Some("application/json"), huge.clone(), true).await;
+        assert_eq!((status, &answer["reason"], &answer["limit_kind"], &answer["limit"]), (StatusCode::PAYLOAD_TOO_LARGE, &json!("payload_too_large"),
+            &json!("workflow_task_completion_bytes"), &json!(32 * 1024 * 1024)), "{route}: {answer}");
+    }
 }
 
 // .github#228: a fan-out completion the wire cap admits is also within the

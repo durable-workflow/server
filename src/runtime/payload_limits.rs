@@ -37,13 +37,14 @@ pub(crate) fn body_read_timeout() -> Duration {
     Duration::from_secs(crate::settings::integer("DW_HTTP_BODY_READ_TIMEOUT_SECONDS").map_or(60, i64::unsigned_abs))
 }
 
-/// A request that completes a workflow task with commands.
+/// A request with a workflow task's commands: its completion, or a checkpoint of
+/// the first of them.
 fn carries_commands(method: &Method, path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
-    *method == Method::POST
-        && matches!(parts.as_slice(), ["", "api", "worker", "workflow-tasks", task, "complete"] if !task.is_empty())
-        || *method == Method::POST
-            && matches!(parts.as_slice(), ["", "api", "worker", "activity-tasks", task, "continuation", "complete"] if !task.is_empty())
+    let ["", "api", "worker", kind, task, route @ ..] = parts.as_slice() else { return false };
+    *method == Method::POST && !task.is_empty() && matches!((*kind, route),
+        ("workflow-tasks", ["complete"] | ["cancellation-scopes", "checkpoint"] | ["local-activities", "checkpoint" | "checkpoint-group"])
+        | ("activity-tasks", ["continuation", "complete"]))
 }
 
 /// `server.limits.max_payload_bytes`.
