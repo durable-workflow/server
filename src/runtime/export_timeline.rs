@@ -826,7 +826,8 @@ fn external_envelope(value: &Value) -> Option<Value> {
 }
 
 /// `CommandPayloadPreview::previewWithCodec`: the decoded value, the stored
-/// envelope of an external payload, or the blob itself when it does not decode.
+/// envelope of an external payload, or the blob itself when it does not decode
+/// or nests deeper than readers of JSON go (Server #2360).
 fn preview(blob: Option<&str>, codec: Option<&str>, context: &Context<'_>) -> Value {
     let Some(blob) = blob else {
         return Value::Null;
@@ -840,7 +841,9 @@ fn preview(blob: Option<&str>, codec: Option<&str>, context: &Context<'_>) -> Va
     context
         .codec
         .and_then(|codec| codec.decode(blob).ok())
-        .map_or_else(|| json!(blob), context.project)
+        .map(context.project)
+        .filter(super::json_levels::storable)
+        .unwrap_or_else(|| json!(blob))
 }
 
 fn command_status(kind: &str, command: Option<&Value>) -> Value {

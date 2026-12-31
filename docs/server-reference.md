@@ -1900,6 +1900,9 @@ request for that run is refused with `409 history_export_portable_envelope_requi
 `POST /api/workflows/import/history` accepts the envelope only when activity
 failure cause admission is enabled. See
 [Remote activity failure causes](contracts/activity-failure-cause-chain.md#native-export-and-import).
+The timeline shows the payload of a command decoded, for reading. A value that
+nests more than 24 lists and maps stays encoded there, as everywhere else in the
+bundle.
 The bundle keeps each external payload as a reference envelope and copies no
 bytes. For an archive that outlives retention cleanup and the payload store,
 copy the referenced objects under the backup hold into a
