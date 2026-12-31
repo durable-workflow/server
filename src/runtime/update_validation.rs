@@ -1388,15 +1388,15 @@ where
 
     /// The answer of a poll that reached its deadline without a task: under
     /// a request ID, a duplicate's lease committed meanwhile replays instead.
-    async fn empty_task_kinds_answer(
-        &self, request: Option<&WorkflowPollRequest>, body: &Value, encoding: Option<&'static str>,
+    async fn no_task_kinds_answer(
+        &self, request: Option<&WorkflowPollRequest>, body: &Value, poll_status: &str, encoding: Option<&'static str>,
     ) -> Result<Leased> {
         if let Some(request) = request
-            && let Some(lease) = self.remember_empty_workflow_poll(request, body, "empty").await?
+            && let Some(lease) = self.remember_empty_workflow_poll(request, body, poll_status).await?
         {
             return Self::replayed(lease, encoding);
         }
-        Ok(Leased::Workflow(json!({"task":null,"poll_status":"empty","server_capabilities":super::store::capabilities_slot()})))
+        Ok(Leased::Workflow(json!({"task":null,"poll_status":poll_status,"server_capabilities":super::store::capabilities_slot()})))
     }
 
     /// `WorkflowTaskPoller` with validation tasks requested. A request ID
@@ -1433,6 +1433,13 @@ where
             Some(id) => Some(self.workflow_poll_request_on(admission.get(), &worker_id, &task_queue, id, default_wait, kinds).await?),
             None => None,
         };
+        // As in a poll for one kind: work of a kind this poll doesn't take ends the wait.
+        let other_than = if kinds.contains(&"workflow") { "workflow" } else { "update_validation" };
+        let mut cross_kind = if timeout > 0 {
+            self.poll_wake_snapshot(admission.get(), body, other_than).await?
+        } else {
+            None
+        };
         admission.finish().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
         let mut pace = super::poll_readiness::ReadPace::new();
@@ -1448,7 +1455,7 @@ where
                     // A later probe that cannot get a read slot by the poll's
                     // deadline answers as at its deadline (Server #1355).
                     let Some(mut reads) = self.probe_reads(first_probe, deadline).await? else {
-                        return self.empty_task_kinds_answer(request.as_ref(), body, encoding).await;
+                        return self.no_task_kinds_answer(request.as_ref(), body, "empty", encoding).await;
                     };
                     let holds = self.worker_poll_fence_holds(reads.get(), fence, &worker_id).await;
                     reads.finish().await;
@@ -1480,7 +1487,17 @@ where
                 None => {}
             }
             if tokio::time::Instant::now() >= deadline {
-                return self.empty_task_kinds_answer(request.as_ref(), body, encoding).await;
+                return self.no_task_kinds_answer(request.as_ref(), body, "empty", encoding).await;
+            }
+            if cross_kind.is_some() {
+                let Some(mut reads) = self.probe_connection_by(deadline).await? else {
+                    return self.no_task_kinds_answer(request.as_ref(), body, "empty", encoding).await;
+                };
+                let changed = self.poll_queue_changed(reads.get(), body, other_than, &mut cross_kind).await;
+                reads.finish().await;
+                if changed? && tokio::time::Instant::now() < deadline {
+                    return self.no_task_kinds_answer(request.as_ref(), body, "task_queue_changed", encoding).await;
+                }
             }
             // A workflow poll that also takes validation tasks waits in the
             // worker pool, as a workflow poll does.
