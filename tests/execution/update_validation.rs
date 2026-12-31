@@ -417,7 +417,7 @@ async fn validation_routes_time_out_and_fence_like_php() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"], json!({"task_kinds.1":["The selected task_kinds.1 is invalid."]}));
 
-    // Nobody claims: the request waits out the timeout, and retries replay it.
+    // Nobody claims: the request waits out the timeout, and a retry validates again.
     validating_worker(&app, "idle", "q-idle", Some(json!(["approve_me"])), true).await;
     waiting_run(&app, "idle-run", "q-idle", "idle").await;
     let unclaimed = send_update(&app, "idle-run", "approve_me", update_body(5, Some("r3")));
@@ -435,11 +435,19 @@ async fn validation_routes_time_out_and_fence_like_php() {
     let (status, body) = unclaimed.await.unwrap();
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
     assert_eq!(body["reason"], "update_validation_task_not_claimed");
-    assert_eq!(body["update_validation_attempt"], 0);
-    let (status, again) = request(&app, "POST", "/api/workflows/idle-run/update/approve_me", update_body(5, Some("r3"))).await;
-    assert_eq!((status, again["update_id"].clone()), (StatusCode::GATEWAY_TIMEOUT, body["update_id"].clone()));
+    assert_eq!((body["update_validation_attempt"].clone(), body["retryable"].clone()), (json!(0), json!(true)));
+    let (status, empty) = request(&app, "POST", "/api/worker/update-validation-tasks/poll",
+        json!({"worker_id":"idle","task_queue":"q-idle","timeout_seconds":0})).await;
+    assert_eq!((status, empty["poll_status"].clone()), (StatusCode::OK, json!("empty")), "no caller waits: {empty}");
     let (status, conflict) = request(&app, "POST", "/api/workflows/idle-run/update/approve_me", update_body(6, Some("r3"))).await;
     assert_eq!((status, conflict["reason"].clone()), (StatusCode::CONFLICT, json!("update_validation_idempotency_conflict")));
+    let again = send_update(&app, "idle-run", "approve_me", update_body(5, Some("r3")));
+    let task = poll_validation(&app, "idle", "q-idle").await;
+    assert_eq!(task["update_validation_task_id"], body["update_id"], "{task}");
+    let id = task["update_validation_task_id"].as_str().unwrap();
+    assert_eq!(complete(&app, id, "approve", json!({"lease_owner":"idle","update_validation_attempt":1})).await.0, StatusCode::OK);
+    let (status, again) = again.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
     let (status, body) = lost.await.unwrap();
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
     assert_eq!(body["reason"], "update_validator_worker_lost");
@@ -447,6 +455,57 @@ async fn validation_routes_time_out_and_fence_like_php() {
     // With no worker left on the queue.
     let (status, body) = request(&app, "POST", "/api/workflows/lost-run/update/approve_me", update_body(7, Some("u1"))).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("update_validator_worker_unavailable")));
+}
+
+// Server #2345: a caller's timeout ends its wait, not the validation. The
+// worker still answers under its lease, and a retry with the same request ID
+// gets that verdict, before or after it is there. The update runs once.
+#[tokio::test]
+async fn a_retry_after_a_timeout_gets_the_verdict_of_the_worker_that_was_late() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "tardy", "q-tardy", Some(json!(["approve_me"])), true).await;
+    // The verdict of each run, and whether it comes before the retry.
+    let cases = [("tardy-approved", "approve", true), ("tardy-joined", "approve", false), ("tardy-rejected", "reject", true)];
+    let mut callers = vec![];
+    for (run, ..) in cases {
+        waiting_run(&app, run, "q-tardy", "tardy").await;
+        callers.push(send_update(&app, run, "approve_me", update_body(5, Some("t1"))));
+    }
+    // Claimed so late that the lease outlives the callers' 10 seconds.
+    tokio::time::sleep(Duration::from_millis(7500)).await;
+    let mut tasks = std::collections::HashMap::new();
+    for _ in cases {
+        let task = poll_validation(&app, "tardy", "q-tardy").await;
+        tasks.insert(task["workflow_id"].as_str().unwrap().to_owned(), task["update_validation_task_id"].as_str().unwrap().to_owned());
+    }
+    for ((run, verdict, before), caller) in cases.into_iter().zip(callers) {
+        let (status, body) = caller.await.unwrap();
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{run}: {body}");
+        assert_eq!((body["reason"].clone(), body["retryable"].clone()), (json!("update_validation_execution_timeout"), json!(true)));
+        let id = &tasks[run];
+        let mut answer = json!({"lease_owner":"tardy","update_validation_attempt":1});
+        if verdict == "reject" {
+            answer["failure"] = json!({"message":"too small"});
+        }
+        let retry = || send_update(&app, run, "approve_me", update_body(5, Some("t1")));
+        let joined = (!before).then(retry);
+        if joined.is_some() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let (status, body) = complete(&app, id, verdict, answer).await;
+        assert_eq!(status, StatusCode::OK, "{run}: {body}");
+        let (status, body) = joined.unwrap_or_else(retry).await.unwrap();
+        if verdict == "reject" {
+            assert_eq!((status, body["reason"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("update_validator_rejected")), "{run}: {body}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}: {body}");
+        let (status, again) = retry().await.unwrap();
+        assert_eq!((status, &again["update_id"]), (StatusCode::ACCEPTED, &body["update_id"]), "{run}: {again}");
+    }
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_updates WHERE status='accepted'").await, 2, "one update for each approval");
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE attempt_count=1").await, 3);
 }
 
 /// Wait until `count` validation tasks are open, so a close finds them.

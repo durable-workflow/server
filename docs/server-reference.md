@@ -1603,6 +1603,10 @@ opaque and case-sensitive, including the literal string `0`, up to the existing
 retain that logical key; the indexed database column uses an internal bounded
 lookup token.
 
+**An update whose validation takes too long** gets a `504` with `retryable: true`. Send it again
+with the same `request_id`. The worker that validates it goes on, and the retry gets its
+verdict. If no worker holds it any more, the retry has it validated again.
+
 Keep one key for retries of the same logical operation and use a new key for a
 new operation. `wait_for: "accepted"` confirms admission, while `wait_for:
 "completed"` requests the retained completion result. The PHP Server 2.x line
