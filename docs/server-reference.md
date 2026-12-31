@@ -1512,9 +1512,11 @@ envelope projected into `result` with the run description's preview rules:
 int64 values stay exact JSON integers, and bytes become
 `{"$type":"bytes","base64":"…"}`. A protected frame becomes
 `{"$type":"protected","version":1}` and is never opened. `result` stays `null`
-for an external payload reference, a frame that does not decode, or a blob or
-projection larger than the 256 KiB query result budget. Read `result_envelope`
-in those cases. A completed update's `result` is projected the same way on the
+for an external payload reference, a frame that does not decode, a value that
+nests more than 24 lists and maps, or a blob or projection larger than the
+256 KiB query result budget. Read `result_envelope` in those cases. A run's
+description follows the same limit of 24 for `input` and `output`: read
+`input_envelope` and `output_envelope`. A completed update's `result` is projected the same way on the
 update route, `GET /api/workflows/{id}/updates/{updateId}` and
 `GET /api/workflows/{id}/runs/{runId}/updates/{updateId}`. `result_envelope`
 is always returned unchanged and remains the authoritative value. Before

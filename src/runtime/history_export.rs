@@ -776,7 +776,7 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
         view
     }).collect();
     let codec = crate::codec::ValueCodec::new().ok();
-    let timeline = super::export_timeline::timeline(rows, &timers, &failures, codec.as_ref(), super::previews::project);
+    let timeline = super::export_timeline::timeline(rows, &timers, &failures, codec.as_ref(), super::previews::shown);
     let waits = super::export_waits::waits(rows, &timers);
     let mut bundle = json!({
         "schema": SCHEMA, "schema_version": Revision::Legacy as i64, "exported_at": exported_at, "dedupe_key": dedupe_key,

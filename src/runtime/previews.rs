@@ -20,13 +20,20 @@ pub(super) fn project(value: Payload) -> Value {
     }
 }
 
+/// [`project`], unless the value nests deeper than readers of JSON go: 128
+/// levels for some, and a payload may have 1,024 (Server #2360).
+pub(super) fn shown(value: Payload) -> Option<Value> {
+    Some(project(value)).filter(super::json_levels::storable)
+}
+
 /// The JSON `result` for a `result_envelope` (Server #1701): a query a worker
 /// answered only with its envelope, as a Go worker does, or a completed
 /// update, whose result is stored only as its envelope. It follows the run
 /// description's preview rules: an inline Value-schema frame is [`project`]ed
 /// and a protected frame becomes its marker. A frame that does not decode, an
-/// external reference, or a blob or projection over the query result budget
-/// stays `null`. The envelope is returned unchanged beside it.
+/// external reference, a value that isn't [`shown`], or a blob or projection
+/// over the query result budget stays `null`. The envelope is returned
+/// unchanged beside it.
 async fn envelope_result(semaphore: Arc<Semaphore>, envelope: &Value) -> Value {
     if envelope["codec"] != "avro" || !envelope["blob"].is_string() {
         return Value::Null;
@@ -53,21 +60,21 @@ fn project_blob(blob: &str, budget: usize) -> Value {
     let Ok(value) = ValueCodec::new().and_then(|codec| codec.decode(blob)) else {
         return Value::Null;
     };
-    let projected = project(value);
-    if serde_json::to_vec(&projected).map_or(true, |bytes| bytes.len() > budget) {
-        return Value::Null;
-    }
-    projected
+    shown(value)
+        .filter(|value| serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= budget))
+        .unwrap_or(Value::Null)
 }
 
 /// A query or update response's `result`, and its control-plane copy, when
-/// the worker supplied only the envelope ([`envelope_result`]).
+/// the worker supplied only the envelope ([`envelope_result`]) or its JSON
+/// nests too deep to be read.
 pub(super) async fn answer_result(semaphore: Arc<Semaphore>, answer: &mut Value) {
-    if !answer["result"].is_null() || !answer["result_envelope"].is_object() {
+    let readable = !answer["result"].is_null() && super::json_levels::storable(&answer["result"]);
+    if readable || !answer["result_envelope"].is_object() {
         return;
     }
     let result = envelope_result(semaphore, &answer["result_envelope"]).await;
-    if result.is_null() {
+    if result.is_null() && answer["result"].is_null() {
         return;
     }
     if answer["control_plane"].get("result").is_some() {
@@ -109,7 +116,11 @@ pub(super) async fn describe(semaphore: Arc<Semaphore>, mut description: Value) 
             let value = codec
                 .decode(blob)
                 .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "invalid_stored_payload"))?;
-            description[field] = project(value);
+            let shown = shown(value);
+            if shown.is_none() {
+                description["payload_previews"][format!("{field}_omitted")] = json!(true);
+            }
+            description[field] = shown.unwrap_or(Value::Null);
         }
         Ok(description)
     })

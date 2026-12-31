@@ -162,6 +162,9 @@ async fn a_deep_payload_is_shown_only_in_its_envelope() {
             assert_eq!((&run[value], &run[encoded]["blob"]), (&shown, &deep(levels)["blob"]), "{levels}: {value}");
         }
 
+        let previews = &run["payload_previews"];
+        assert_eq!((&previews["input_omitted"], &previews["output_omitted"]), (&json!(levels > 24), &json!(levels > 24)), "{levels}");
+
         // The worker sends its answer encoded, some also as JSON.
         for plain in [None, Some(json(levels.min(500)))] {
             let caller = tokio::spawn({

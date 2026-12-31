@@ -161,7 +161,7 @@ struct Context<'a> {
     timers: HashMap<String, Value>,
     failures: HashMap<String, Value>,
     codec: Option<&'a ValueCodec>,
-    project: fn(crate::codec::Value) -> Value,
+    show: fn(crate::codec::Value) -> Option<Value>,
 }
 
 fn index<'a>(rows: &'a [Value]) -> HashMap<&'a str, &'a Value> {
@@ -175,7 +175,7 @@ pub(super) fn timeline(
     timers: &[Value],
     failures: &[Value],
     codec: Option<&ValueCodec>,
-    project: fn(crate::codec::Value) -> Value,
+    show: fn(crate::codec::Value) -> Option<Value>,
 ) -> Vec<Value> {
     let mut failures: HashMap<String, Value> = failures
         .iter()
@@ -199,7 +199,7 @@ pub(super) fn timeline(
             .collect(),
         failures,
         codec,
-        project,
+        show,
     };
     let mut events: Vec<&Value> = rows.events.iter().collect();
     events.sort_by_key(|event| event["sequence"].as_i64().unwrap_or(i64::MAX));
@@ -841,8 +841,7 @@ fn preview(blob: Option<&str>, codec: Option<&str>, context: &Context<'_>) -> Va
     context
         .codec
         .and_then(|codec| codec.decode(blob).ok())
-        .map(context.project)
-        .filter(super::json_levels::storable)
+        .and_then(context.show)
         .unwrap_or_else(|| json!(blob))
 }
 

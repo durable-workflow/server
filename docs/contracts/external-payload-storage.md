@@ -65,9 +65,10 @@ immutable caching; SDK caches must be bounded and cannot delete runtime-owned
 objects.
 
 Workflow descriptions retain the complete `input_envelope` and `output_envelope`.
-For external objects larger than the ordinary request limit, the convenient
-decoded `input` or `output` preview is `null`; `payload_previews.input_omitted`
-and `output_omitted` distinguish this from a real null value, and
+For external objects larger than the ordinary request limit, and for a value that
+nests more than 24 lists and maps, the convenient decoded `input` or `output`
+preview is `null`; `payload_previews.input_omitted` and `output_omitted`
+distinguish this from a real null value, and
 `max_encoded_bytes` gives the preview ceiling. Command diagnostics similarly
 report `payload_preview_omitted` when payload-derived fields are omitted. Use
 the authenticated payload endpoint or SDK to read the complete value. A status
