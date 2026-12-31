@@ -1516,9 +1516,11 @@ envelope projected into `result` with the run description's preview rules:
 int64 values stay exact JSON integers, and bytes become
 `{"$type":"bytes","base64":"…"}`. A protected frame becomes
 `{"$type":"protected","version":1}` and is never opened. `result` stays `null`
-for an external payload reference, a frame that does not decode, or a blob or
-projection larger than the 256 KiB query result budget. Read `result_envelope`
-in those cases. A completed update's `result` is projected the same way on the
+for an external payload reference, a frame that does not decode, a value that
+nests more than 24 lists and maps, or a blob or projection larger than the
+256 KiB query result budget. Read `result_envelope` in those cases. A run's
+description follows the same limit of 24 for `input` and `output`: read
+`input_envelope` and `output_envelope`. A completed update's `result` is projected the same way on the
 update route, `GET /api/workflows/{id}/updates/{updateId}` and
 `GET /api/workflows/{id}/runs/{runId}/updates/{updateId}`. `result_envelope`
 is always returned unchanged and remains the authoritative value. Before
@@ -1904,6 +1906,9 @@ request for that run is refused with `409 history_export_portable_envelope_requi
 `POST /api/workflows/import/history` accepts the envelope only when activity
 failure cause admission is enabled. See
 [Remote activity failure causes](contracts/activity-failure-cause-chain.md#native-export-and-import).
+The timeline shows the payload of a command decoded, for reading. A value that
+nests more than 24 lists and maps stays encoded there, as everywhere else in the
+bundle.
 The bundle keeps each external payload as a reference envelope and copies no
 bytes. For an archive that outlives retention cleanup and the payload store,
 copy the referenced objects under the backup hold into a

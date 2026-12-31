@@ -163,14 +163,10 @@ async fn an_answer_with_too_many_levels_is_refused() {
     database.remove().await;
 }
 
-/// An uploaded payload is read up to the limit, for which a debug build needs a
-/// larger stack.
+/// An uploaded payload is read up to the limit.
 #[test]
 fn a_payload_with_the_most_levels_is_taken_also_from_storage() {
-    let stack = 512 * 1024 * 1024;
-    std::thread::Builder::new().stack_size(stack).spawn(move || {
-        tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(stack).enable_all().build().unwrap().block_on(most_levels())
-    }).unwrap().join().unwrap();
+    super::json_levels::run(most_levels);
 }
 
 async fn most_levels() {
