@@ -171,7 +171,7 @@ curl -X POST http://localhost:8080/api/worker/register \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
   -H "X-Durable-Workflow-Protocol-Version: 1.20" \
-  -d '{"worker_id":"compose-worker","task_queue":"compose","runtime":"python"}'
+  -d '{"worker_id":"compose-worker","task_queue":"compose","runtime":"python","capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.20"},"worker_sessions":{"supported":false,"minimum_protocol_version":"1.20"},"sticky_execution":{"supported":false,"minimum_protocol_version":"1.20"}}}'
 ```
 
 To open the [operator UI](#operator-ui-waterline) on the same machine, turn it
