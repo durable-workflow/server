@@ -31,9 +31,9 @@ impl PreparedCommands {
         Self::default()
     }
 
-    /// Whether the batch carries no reference at all.
+    /// Whether nothing was prepared, so that the commands say everything.
     pub(super) fn is_empty(&self) -> bool {
-        self.references.is_empty() && self.service_requests.is_empty()
+        self.references.is_empty() && self.service_requests.is_empty() && self.signals.is_empty()
     }
 
     /// The verified reference in a payload field, if it holds one.
