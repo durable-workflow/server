@@ -16,7 +16,7 @@ pub(super) const MARK: &str = "refused_completion";
 /// blocked. The fifth comes after about 15 seconds, so that a short outage
 /// marks nothing.
 pub(super) const SAME_FAILURES: i64 = 5;
-const SAME: &str = "workflow_task_same_failures";
+pub(super) const SAME: &str = "workflow_task_same_failures";
 
 /// The reasons that are about a command's own values. A command, a field or an
 /// option that this Server doesn't know isn't among them: a newer Server may.

@@ -20,6 +20,14 @@ pub(super) fn spread(run_id: &str) -> i64 {
     i64::from(Sha256::digest(run_id.as_bytes())[0])
 }
 
+/// Removes what [`note_report`] and the count of failed tries added.
+pub(super) fn forget_tries(payload: &mut Value) {
+    use super::refused_commands::{MARK, SAME};
+    if let Some(task) = payload.as_object_mut() {
+        task.retain(|field, _| ![CONSECUTIVE_FAULTS, MARK, SAME, "failure_type", "failure_reason", "failure_sequence"].contains(&field.as_str()));
+    }
+}
+
 /// Keeps what the worker reported with its task, for the run's diagnostics.
 pub(super) fn note_report(task: &mut Map<String, Value>, failure: &Map<String, Value>) {
     for (field, target) in [("type", "failure_type"), ("reason", "failure_reason"), ("sequence", "failure_sequence")] {
@@ -181,6 +189,19 @@ pub(super) fn blocks_replay(failure: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_task_that_takes_over_starts_without_the_failed_tries() {
+        let wake = json!({"resume_source_kind":"timer","resume_source_id":"t","scope_id":"s"});
+        let mut task = wake.clone();
+        assert!(!super::super::refused_commands::repeats(&mut task, None, "no"));
+        task[super::super::refused_commands::MARK] = json!({"message":"no"});
+        task[CONSECUTIVE_FAULTS] = json!(next_fault_count(&task));
+        note_report(task.as_object_mut().unwrap(), json!({"type":"T","reason":"r","sequence":7}).as_object().unwrap());
+        assert_eq!(task.as_object().unwrap().len(), 9);
+        forget_tries(&mut task);
+        assert_eq!(task, wake);
+    }
 
     #[test]
     fn fault_retry_delay_grows_monotonically_and_stays_capped() {
