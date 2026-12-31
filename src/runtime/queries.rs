@@ -2080,7 +2080,14 @@ where
         } else {
             // `completeQueryTask`: a worker may also send the plain `result`,
             // which published PHP returns to the caller beside the envelope.
+            // JSON that readers can't take is left out beside the envelope.
             plain = body.get("result").filter(|value| !value.is_null()).cloned();
+            if plain.as_ref().is_some_and(|plain| !super::json_levels::storable(plain)) {
+                if body["result_envelope"].is_null() {
+                    return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query_result"));
+                }
+                plain = None;
+            }
             if task["protected_query"].is_object() && protected_result.is_none() {
                 return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "protected_query_result_required"));
             }

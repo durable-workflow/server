@@ -66,15 +66,13 @@ fn project_blob(blob: &str, budget: usize) -> Value {
 }
 
 /// A query or update response's `result`, and its control-plane copy, when
-/// the worker supplied only the envelope ([`envelope_result`]) or its JSON
-/// nests too deep to be read.
+/// the worker supplied only the envelope ([`envelope_result`]).
 pub(super) async fn answer_result(semaphore: Arc<Semaphore>, answer: &mut Value) {
-    let readable = !answer["result"].is_null() && super::json_levels::storable(&answer["result"]);
-    if readable || !answer["result_envelope"].is_object() {
+    if !answer["result"].is_null() || !answer["result_envelope"].is_object() {
         return;
     }
     let result = envelope_result(semaphore, &answer["result_envelope"]).await;
-    if result.is_null() && answer["result"].is_null() {
+    if result.is_null() {
         return;
     }
     if answer["control_plane"].get("result").is_some() {

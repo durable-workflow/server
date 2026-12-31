@@ -190,10 +190,17 @@ async fn deep_answers() {
             let claim = await_query(&app, "worker").await;
             let mut body = json!({"lease_owner":"worker","query_task_attempt":claim["query_task_attempt"],"result_envelope":lists(levels),
                 "registration_token":token});
+            let complete = format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap());
             if let Some(plain) = plain {
                 body["result"] = plain;
+                if levels > 24 {
+                    let mut alone = body.clone();
+                    alone.as_object_mut().unwrap().remove("result_envelope");
+                    let refused = request(&app, "POST", &complete, alone).await;
+                    assert_eq!((refused.0, &refused.1["reason"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_query_result")), "{}", refused.1);
+                }
             }
-            let answered = request(&app, "POST", &format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap()), body).await;
+            let answered = request(&app, "POST", &complete, body).await;
             assert_eq!(answered.0, StatusCode::OK, "{}", answered.1);
             let (status, answer) = caller.await.unwrap();
             assert_eq!(status, StatusCode::OK, "{answer}");
