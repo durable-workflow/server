@@ -64,8 +64,6 @@ pub(super) const INLINE_SWEEP: (i64, i64) = (10, 500);
 /// `(namespace, reclaim_at, stream_id)` index of `dw_stream_reclaims`.
 pub(super) const DUE_STREAMS: &str =
     "SELECT stream_id FROM dw_stream_reclaims WHERE namespace=$1 AND reclaim_at<=$2 ORDER BY reclaim_at,stream_id LIMIT $3";
-/// `LegacyV1ProjectionContract::IMPORT_SOURCE`.
-const PROJECTION_SOURCE: &str = "waterline_v1_projection";
 /// `readWithWait` checks again every 250 ms.
 const WAIT_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -263,22 +261,17 @@ where
         Ok(found > 0)
     }
 
-    /// `locateRun`, then `LegacyV1Projection::isProjectedRun`: nothing when
-    /// the run is not in this namespace, else whether it is a read-only
-    /// Waterline v1 projection.
-    pub(super) async fn stream_run(&self, workflow_id: &str, run_id: &str) -> Result<Option<bool>> {
-        let row = Self::query("SELECT import_source FROM workflow_runs WHERE namespace=$1 AND workflow_instance_id=$2 AND id=$3 AND EXISTS (SELECT 1 FROM workflow_instances WHERE id=$4 AND namespace=$5)")
+    /// `locateRun`: whether the run is in this namespace.
+    pub(super) async fn stream_run(&self, workflow_id: &str, run_id: &str) -> Result<bool> {
+        Ok(Self::query("SELECT id FROM workflow_runs WHERE namespace=$1 AND workflow_instance_id=$2 AND id=$3 AND EXISTS (SELECT 1 FROM workflow_instances WHERE id=$4 AND namespace=$5)")
             .bind(self.namespace.as_ref())
             .bind(workflow_id)
             .bind(run_id)
             .bind(workflow_id)
             .bind(self.namespace.as_ref())
             .fetch_optional(&self.pool)
-            .await?;
-        match row {
-            Some(row) => Ok(Some(DB::optional_string(&row, "import_source")?.as_deref() == Some(PROJECTION_SOURCE))),
-            None => Ok(None),
-        }
+            .await?
+            .is_some())
     }
 
     /// `formatStream`.
@@ -786,20 +779,8 @@ fn invalid_name(reason: &str) -> RuntimeError {
 }
 
 /// The run lookup every route makes first.
-async fn located(runtime: &Runtime, workflow_id: &str, run_id: &str) -> Result<bool> {
-    runtime.stream_run(workflow_id, run_id).await?.ok_or_else(run_not_found)
-}
-
-/// `projectedRunReadOnly`.
-fn projected_read_only(workflow_id: &str, run_id: &str) -> RuntimeError {
-    protocol(StatusCode::CONFLICT, json!({
-        "message": "Durable streams cannot mutate a read-only v1 projection.",
-        "reason": "v1_projection_read_only",
-        "remediation": "Continue execution and stream production on the source v1 application.",
-        "workflow_id": workflow_id,
-        "run_id": run_id,
-        "execution_owner": "v1",
-    }))
+async fn located(runtime: &Runtime, workflow_id: &str, run_id: &str) -> Result<()> {
+    if runtime.stream_run(workflow_id, run_id).await? { Ok(()) } else { Err(run_not_found()) }
 }
 
 /// The items to append. An item with none of the known fields is left out. A
@@ -927,9 +908,7 @@ pub(super) async fn append(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     let body = validation::request_fields(body);
-    if located(&runtime, &workflow_id, &run_id).await? {
-        return Err(projected_read_only(&workflow_id, &run_id));
-    }
+    located(&runtime, &workflow_id, &run_id).await?;
     validation::validate(&body, APPEND_RULES)?;
     let items = validated_items(&body)?;
     let max_pending = body.get("max_pending_items").and_then(Value::as_i64).unwrap_or(DEFAULT_MAX_PENDING_ITEMS);
@@ -960,9 +939,7 @@ pub(super) async fn close(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     let body = validation::request_fields(body);
-    if located(&runtime, &workflow_id, &run_id).await? {
-        return Err(projected_read_only(&workflow_id, &run_id));
-    }
+    located(&runtime, &workflow_id, &run_id).await?;
     validation::validate(&body, CLOSE_RULES)?;
     let error_reason = body.get("error_reason").and_then(Value::as_str).map(str::to_owned);
     let retention_seconds = body.get("retention_seconds").and_then(Value::as_i64);

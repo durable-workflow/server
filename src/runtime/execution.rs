@@ -1537,14 +1537,6 @@ impl Runtime {
                 response: json!({"accepted":false,"workflow_id":workflow_id,"stream_name":stream,"outcome":"rejected","reason":"instance_not_found"}),
             });
         }
-        // A read-only Waterline projection takes no messages, whatever the
-        // body; the store checks again under its lock.
-        if let Some(run_id) = self.projected_current_run(workflow_id).await? {
-            return Err(super::RuntimeError::Protocol {
-                status: StatusCode::CONFLICT,
-                response: super::v1_projection::read_only_append(workflow_id, &run_id, stream),
-            });
-        }
         let body = super::validation::request_fields(body.clone());
         let blob = match self.message_payload(&body).await {
             Ok(blob) => blob,
@@ -1923,7 +1915,7 @@ impl Runtime {
     }
 
     delegate!(run_in_namespace(workflow_id: &str, run_id: &str) -> Result<bool>);
-    delegate!(stream_run(workflow_id: &str, run_id: &str) -> Result<Option<bool>>);
+    delegate!(stream_run(workflow_id: &str, run_id: &str) -> Result<bool>);
     delegate!(list_workflow_streams(run_id: &str) -> Result<Vec<Value>>);
     delegate!(show_workflow_stream(run_id: &str, name: &str) -> Result<Option<Value>>);
     delegate!(append_workflow_stream(
@@ -3171,8 +3163,6 @@ impl Runtime {
     delegate!(import_instance_namespace(instance_id: &str) -> Result<Option<String>>);
     delegate!(import_target_preflight(target: &super::workflow_import::Target) -> std::result::Result<Option<super::workflow_import::TargetRefusal>, String>);
     delegate!(import_write(plan: &super::workflow_import::Plan) -> std::result::Result<super::workflow_import::Rows, super::workflow_import::ImportFailure>);
-    delegate!(projected_current_run(workflow_id: &str) -> Result<Option<String>>);
-    delegate!(projected_run(workflow_id: &str, run_id: &str) -> Result<Option<String>>);
     /// The namespace this runtime's store serves.
     pub(crate) fn namespace_name(&self) -> String {
         match &*self.storage {

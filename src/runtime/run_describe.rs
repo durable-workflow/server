@@ -351,13 +351,7 @@ where
         fields.extend(compatibility);
         fields.extend(super::workflow_import::provenance::<DB>(run)?);
         // `ServerWorkflowControlPlane::withDefinitionRouting`.
-        // A Waterline v1 projection has no standalone routing, and may have
-        // no task queue at all.
-        let routing = if DB::optional_string(run, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
-            Value::Null
-        } else {
-            self.definition_inspect(tx, run, None, Some(&started)).await?
-        };
+        let routing = self.definition_inspect(tx, run, None, Some(&started)).await?;
         fields.insert("definition_routing".into(), routing);
         fields.insert("payload_previews".into(), json!({"input_omitted":input_omitted,"output_omitted":output_omitted,
             "max_encoded_bytes":super::payload_limits::max_payload_bytes()}));

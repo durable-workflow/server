@@ -726,20 +726,6 @@ pub(super) fn canonical_json(bundle: &Value) -> String {
     super::php_value::decode(&text).expect("serialized JSON decodes").canonical().encode(super::php_value::CANONICAL)
 }
 
-/// `LegacyV1Projection::metadataForRun` from the export's own rows.
-fn projection_metadata(rows: &Rows) -> Value {
-    let migration = rows.events.first().map(|event| event["payload"]["migration_projection"].clone()).unwrap_or(Value::Null);
-    json!({
-        "origin": migration["origin"],
-        "identity": migration["identity"],
-        "task_queue_context": migration["task_queue_context"],
-        "unsupported_fields": migration["unsupported_fields"].as_array().cloned().unwrap_or_default(),
-        "projection": {"schema": super::v1_projection::SCHEMA, "version": super::v1_projection::VERSION,
-            "read_only": true, "execution_owner": "v1", "imported_at": rows.run["imported_at"],
-            "dedupe_key": rows.run["import_dedupe_key"]},
-    })
-}
-
 /// `HistoryExport::forRun`.
 pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) -> Value {
     let run = &rows.run;
@@ -801,11 +787,6 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
         "codec_schemas": codec_schemas(),
     });
     bundle["payload_manifest"] = manifest(&bundle);
-    // `decorateHistoryExport`: a Waterline v1 projection carries its
-    // provenance, and the integrity block covers it.
-    if run["import_source"] == super::v1_projection::IMPORT_SOURCE {
-        bundle["migration_projection"] = projection_metadata(rows);
-    }
     if let Some(turns) = &rows.workflow_turns {
         bundle["schema_version"] = json!(Revision::WorkflowTurns as i64);
         bundle["workflow_task_turns"] = json!(turns.turns);

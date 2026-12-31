@@ -221,7 +221,6 @@ mod staged_patch_rollouts;
 mod task_queues;
 mod query_route;
 mod run_describe;
-mod v1_projection;
 mod workflow_import;
 mod workflow_import_shapes;
 mod workflow_streams;
