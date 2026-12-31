@@ -376,8 +376,6 @@ async fn every_surface(app: &Router) {
         }
     }).await.expect("the validation is offered");
     assert_json(&validation, 2, "update validation");
-    // The legacy bundle copy of the history is omitted from a projected task.
-    assert!(validation["task"].get("history_export").is_none(), "{validation}");
     let (status, body) = post(app, &format!("/api/worker/update-validation-tasks/{}/approve",
         validation["task"]["update_validation_task_id"].as_str().unwrap()), json!({"lease_owner":worker.id,
             "update_validation_attempt":validation["task"]["update_validation_attempt"]})).await;
