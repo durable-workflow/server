@@ -414,7 +414,8 @@ pub(super) trait Backend: Database {
     // Waits whose stored position differs from their chronological ordinal
     // over every retained wait of the run, as Workflow #941's projector stores.
     const WAIT_POSITION_MOVES: &str = "WITH clocks AS (SELECT id,wait_id,position,opened_at,EXTRACT(EPOCH FROM opened_at) AS seconds FROM workflow_run_waits WHERE workflow_run_id=$1), ordinals AS (SELECT id,position,ROW_NUMBER() OVER (ORDER BY CASE WHEN opened_at IS NULL THEN 1 ELSE 0 END,ROUND((CASE WHEN seconds<0 THEN 2*FLOOR(seconds)-seconds ELSE seconds END)*1000),wait_id)-1 AS ordinal FROM clocks) SELECT id,ordinal FROM ordinals WHERE position IS DISTINCT FROM ordinal ORDER BY ordinal LIMIT 100";
-    const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::SUMMARY_UPSERT_SQL;
+    /// The statements that write a run's summary, until one changes a row.
+    const SUMMARY_WRITES: &'static [&'static str] = &[super::terminal_summary::SUMMARY_UPSERT_SQL];
     const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS TEXT) AS payload_json FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
     /// The failures that are only in the run's history: those of its children,
     /// and those that a redrive copied. `$2` and `$3` are the kinds it copies.
@@ -607,6 +608,7 @@ fn sqlite_instant(value: String) -> Result<DateTime<Utc>> {
 }
 
 impl Backend for Sqlite {
+    const SUMMARY_WRITES: &'static [&'static str] = &[super::terminal_summary::SQLITE_UNINDEXED_SUMMARY_SQL, super::terminal_summary::SUMMARY_UPSERT_SQL];
     const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE id=$1 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<$2 RETURNING last_history_sequence";
     const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+$1 WHERE id=$2 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<=$3 RETURNING last_history_sequence";
     type EncodedInteger = Option<i64>;
@@ -1048,7 +1050,7 @@ impl Backend for MySql {
     // The run-and-sequence index keeps MySQL from sorting whole rows: a
     // filesort of one large payload exceeds the default sort buffer and
     // fails the transaction ("Out of sort memory").
-    const SUMMARY_UPSERT_SQL: &str = super::terminal_summary::MYSQL_SUMMARY_UPSERT_SQL;
+    const SUMMARY_WRITES: &'static [&'static str] = &[super::terminal_summary::MYSQL_SUMMARY_UPSERT_SQL];
     const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS CHAR) AS payload_json FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
     const UNSTORED_FAILURES_SQL: &str = "SELECT COUNT(DISTINCT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id')) COLLATE utf8mb4_bin) FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildRunFailed','ChildRunCancelled','ChildRunTerminated',$2,$3) AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id'))<>'' AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id'))<>'null' AND (event_type LIKE 'ChildRun%' OR JSON_EXTRACT(payload,'$.reused_from_run_id') IS NOT NULL)";
     const OBSERVATION_FAILURE_EVENT: &str = "SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=? AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.failure_id')) AS BINARY)=CAST(? AS BINARY) AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1";
