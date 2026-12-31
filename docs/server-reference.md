@@ -976,6 +976,12 @@ the packet size as `limit`, which is not retryable. A database that instead
 drops the connection mid-statement still surfaces as
 `503 storage_unavailable`, so keep the recommended headroom.
 
+Lists and maps inside a payload may nest at most 1,024 levels. The Server
+refuses a deeper value with HTTP 422 and names `payload_nesting_limit`. Outside
+of payloads, a request may nest at most 24 lists and objects, for example in a
+memo. A deeper field gets `422 validation_failed`, or
+`422 workflow_memo_validation_failed` for a memo that a workflow changes.
+
 ### Namespaces
 - `GET /api/namespaces` — List namespaces
 - `POST /api/namespaces` — Create namespace
