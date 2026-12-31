@@ -1449,9 +1449,9 @@ where
     }
 
     /// `WorkflowTaskPoller` with validation tasks requested. A request ID
-    /// binds to the normalized kind set and replays its deliverable answer
-    /// first. Each probe then runs `WorkflowTaskKindSelector` as one
-    /// transaction: replay a duplicate's answer, read the queue's cursor,
+    /// binds to the normalized kind set. Each probe runs
+    /// `WorkflowTaskKindSelector` as one transaction: answer for the task that
+    /// the request ID already had, or read the queue's cursor,
     /// claim the kind it names first and then the other, turn the cursor
     /// after a lease, and record the answer under the request ID. When
     /// neither kind has work, the workflow poll's answer stands, unless a
@@ -1512,7 +1512,7 @@ where
                 None => true,
             };
             let probed = if current {
-                self.probe_task_kinds(body, kinds, protocol_version, page, request.as_ref(), fence.as_ref(), first_probe,
+                self.probe_task_kinds(body, kinds, protocol_version, page, request.as_ref(), fence.as_ref(),
                     deadline + super::store::POLL_CLAIM_MARGIN).await?
             } else {
                 Some(Probe::Stale)
@@ -1566,13 +1566,12 @@ where
         page: i64,
         request: Option<&WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        first: bool,
         until: tokio::time::Instant,
     ) -> Result<Option<Probe>> {
         // Every probe is a transition; a budgeted background one, so it never
         // holds the connection held polls leave free (Server #1355).
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let mut probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence, first).await;
+        let mut probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence).await;
         connection.finish().await;
         let mut tries = 0;
         while let Err(super::RuntimeError::TaskFault(fault)) = probed {
@@ -1580,7 +1579,7 @@ where
                 return Ok(None);
             }
             let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-            probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence, first).await;
+            probed = self.probe_task_kinds_on(connection.get(), queued, body, kinds, protocol_version, page, request, fence).await;
             connection.finish().await;
         }
         probed
@@ -1597,14 +1596,13 @@ where
         page: i64,
         request: Option<&WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        first: bool,
     ) -> Result<Option<Probe>> {
         let mut tx = self.begin_on(connection, queued).await?;
         #[cfg(debug_assertions)]
         if let Some(request) = request {
             super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Claiming).await;
         }
-        if first && let Some(request) = request
+        if let Some(request) = request
             && let Some(answer) = self.replay_workflow_poll_in(&mut tx, request, text(body, "worker_id")?, text(body, "task_queue")?).await?
         {
             tx.commit().await?;
@@ -1635,13 +1633,6 @@ where
             } else if !self.worker_poll_fence_holds_in(tx,fence,worker_id).await? {
                 return Ok(Some(Probe::Stale));
             }
-        }
-        // A concurrent duplicate may have leased since this poll began.
-        if let Some(request) = request
-            && !request.replayed_in(tx)
-            && let Some(answer) = self.workflow_poll_answer(tx, request, worker_id, task_queue).await?
-        {
-            return Ok(Some(Probe::Replayed(answer)));
         }
         let multiplexed = kinds.len() > 1;
         let first = if multiplexed { self.first_task_kind(tx, task_queue).await? } else { kinds[0].to_owned() };

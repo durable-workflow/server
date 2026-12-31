@@ -78,7 +78,6 @@ impl RunTags {
 
 pub(super) struct PollSavepoint {
     summaries: std::collections::BTreeSet<String>,
-    workflow_poll_replayed: Option<String>,
     history_sequences: BTreeMap<String, i64>,
     remembered_events: Option<Vec<(String, serde_json::Value)>>,
 }
@@ -95,7 +94,6 @@ pub(super) struct ClaimTarget {
 pub(super) struct Saved<DB: Backend> {
     run_tags: BTreeMap<String, RunTags>,
     summaries: std::collections::BTreeSet<String>,
-    workflow_poll_replayed: Option<String>,
     history_budget: super::history_budget::Config,
     meter: Option<super::history_meter::Meter>,
     scope_history: Option<super::cancellation_scopes::HistoryCache>,
@@ -113,7 +111,6 @@ pub(super) struct Transaction<'a, DB: Backend> {
     summaries: std::collections::BTreeSet<String>,
     /// Runs whose waits may need another order.
     moved_waits: std::collections::BTreeSet<String>,
-    pub(super) workflow_poll_replayed: Option<String>,
     pub(super) history_budget: super::history_budget::Config,
     /// How long this store leases a workflow task.
     pub(super) workflow_task_lease_seconds: i64,
@@ -201,7 +198,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             run_tags: BTreeMap::new(),
             summaries: std::collections::BTreeSet::new(),
             moved_waits: std::collections::BTreeSet::new(),
-            workflow_poll_replayed: None,
             history_budget,
             workflow_task_lease_seconds: 60,
             workflow_turn_enrollment,
@@ -390,7 +386,7 @@ where
 
     fn saved(&self) -> Saved<DB> {
         Saved { run_tags: self.run_tags.clone(), summaries: self.summaries.clone(),
-            workflow_poll_replayed: self.workflow_poll_replayed.clone(), history_budget: self.history_budget,
+            history_budget: self.history_budget,
             meter: self.meter.clone(), scope_history: self.scope_history.clone(),
             local_writes: self.local_writes.clone(), claim_only: self.claim_only.clone(),
             history_sequences: self.history_sequences.clone(), remembered_events: self.remembered_events.clone(),
@@ -400,7 +396,6 @@ where
     fn restore(&mut self, saved: Saved<DB>) {
         self.run_tags = saved.run_tags;
         self.summaries = saved.summaries;
-        self.workflow_poll_replayed = saved.workflow_poll_replayed;
         self.history_budget = saved.history_budget;
         self.meter = saved.meter;
         self.scope_history = saved.scope_history;
@@ -430,14 +425,13 @@ where
         Self::control(self, "SAVEPOINT dw_poll_claim").await?;
         // A rolled-back claim's history writes leave neither the remembered
         // sequence nor the remembered events behind (Server #1181).
-        Ok(PollSavepoint { summaries: self.summaries.clone(), workflow_poll_replayed: self.workflow_poll_replayed.clone(),
+        Ok(PollSavepoint { summaries: self.summaries.clone(),
             history_sequences: self.history_sequences.clone(), remembered_events: self.remembered_events.clone() })
     }
 
     pub(super) async fn rollback_poll_claim(&mut self, saved: PollSavepoint) -> Result<()> {
         Self::control(self, "ROLLBACK TO SAVEPOINT dw_poll_claim").await?;
         self.summaries = saved.summaries;
-        self.workflow_poll_replayed = saved.workflow_poll_replayed;
         self.history_sequences = saved.history_sequences;
         self.remembered_events = saved.remembered_events;
         self.forget_history();

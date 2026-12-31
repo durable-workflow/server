@@ -1,5 +1,6 @@
 //! A repeated workflow-task poll gets the task that its request ID was handed,
-//! while that is deliverable. An ID without such a task polls afresh.
+//! while that is deliverable, and nothing after that. An ID that had no task
+//! polls again.
 use super::*;
 
 async fn poll_id(app: &Router, request_id: &str) -> Value {
@@ -28,18 +29,17 @@ async fn poll_request_ids_replay_the_task_they_were_handed() {
         assert_eq!(replay["task"]["workflow_task_attempt"], leased["task"]["workflow_task_attempt"], "{id}");
     }
 
-    // Once its task completes, the ID polls afresh: the next ready task, then
-    // nothing, never an expired-cache refusal.
+    // Once its task completes, the ID gets nothing any more. The next task goes
+    // to the next ID.
     let second = start(&app, "replay-second").await;
     let done = finish_task(&app, &leased["task"], json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
-    let next = poll_id(&app, "lease-id").await;
+    let used = poll_id(&app, "lease-id").await;
+    assert_eq!((used["poll_status"].clone(), used["task"].clone()), (json!("empty"), Value::Null), "{used}");
+    let next = poll_id(&app, "next-id").await;
     assert_eq!((next["poll_status"].clone(), next["task"]["run_id"].clone()), (json!("leased"), second["run_id"].clone()), "{next}");
-    assert_eq!(poll_id(&app, "lease-id").await["task"]["task_id"], next["task"]["task_id"]);
     let done = finish_task(&app, &next["task"], json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!(done.0, StatusCode::OK, "{}", done.1);
-    let drained = poll_id(&app, "lease-id").await;
-    assert_eq!((drained["poll_status"].clone(), drained["task"].clone()), (json!("empty"), Value::Null), "{drained}");
     runtime.close().await;
     database.remove().await;
 }
@@ -64,6 +64,62 @@ mod terminal_races {
     fn lease(body: &Value) -> Value {
         let task = &body["task"];
         json!([body["poll_status"], task["task_kind"], task["task_id"], task["run_id"], task["workflow_task_attempt"], task["lease_owner"]])
+    }
+
+    /// A poll waits, and its connection breaks without the Server noticing. The
+    /// worker repeats it, gets a task and completes it. The first poll must not
+    /// take the next task: nobody would read its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_poll_takes_nothing_once_its_repeat_had_a_task() {
+        let database = TestDatabase::new().await;
+        let runtime = database.open().await.unwrap();
+        let app = router(runtime.clone());
+        for kind in ["workflow", "activity"] {
+            let worker = format!("forgotten-{kind}");
+            register(&app, &worker, if kind == "workflow" { json!(["echo"]) } else { json!([]) },
+                if kind == "activity" { json!(["act"]) } else { json!([]) }).await;
+            let poll = |id: &str, timeout: u64| {
+                let (app, body) = (app.clone(), json!({"worker_id":worker,"task_queue":"test","timeout_seconds":timeout,"poll_request_id":id}));
+                async move { request(&app, "POST", &format!("/api/worker/{kind}-tasks/poll"), body).await }
+            };
+            let work = |id: String| {
+                let app = app.clone();
+                async move {
+                    let (status, started) = if kind == "workflow" {
+                        request(&app, "POST", "/api/workflows", json!({"workflow_id":id,"workflow_type":"echo","task_queue":"test"})).await
+                    } else {
+                        request(&app, "POST", "/api/activities", json!({"activity_id":id,"activity_type":"act","task_queue":"test"})).await
+                    };
+                    assert_eq!(status, StatusCode::CREATED, "{started}");
+                }
+            };
+            let id = format!("forgotten-{kind}");
+            let mut waiting = pause_workflow_poll(&id, PollPoint::Waiting);
+            let forgotten = tokio::spawn(poll(&id, 20));
+            (&mut waiting.reached).await.unwrap();
+
+            work(format!("{kind}-first")).await;
+            let (status, repeated) = poll(&id, 0).await;
+            assert_eq!((status, repeated["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{repeated}");
+            let task = &repeated["task"];
+            let done = if kind == "workflow" {
+                finish_task(&app, task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await
+            } else {
+                request(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", task["task_id"].as_str().unwrap()),
+                    json!({"activity_attempt_id":task["activity_attempt_id"],"lease_owner":worker,"result":envelope(Payload::Null)})).await
+            };
+            assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+
+            work(format!("{kind}-second")).await;
+            waiting.release.send(()).unwrap();
+            let (_, answered) = tokio::time::timeout(std::time::Duration::from_secs(10), forgotten).await
+                .expect("the forgotten poll ends").unwrap();
+            assert!(answered["task"].is_null(), "{kind}: nobody reads this answer: {answered}");
+            let (status, next) = poll(&format!("{id}-next"), 0).await;
+            assert_eq!((status, next["poll_status"].clone()), (StatusCode::OK, json!("leased")), "{kind}: {next}");
+        }
+        runtime.close().await;
+        database.remove().await;
     }
 
     async fn lost_response_lease(app: &Router, request_id: &str, run: &Value) -> Value {

@@ -31,8 +31,8 @@ pub(super) struct WorkflowPoll {
 
 impl WorkflowPoll {
     fn can_replay(&self, mode: super::workflow_turns::Mode, answer: &Value) -> bool {
-        !mode.negotiates() || answer["task"].get("workflow_task_turn").is_none()
-            || (self.fence.workflow_turns && self.protocol.trim() == super::workflow_turns::PROTOCOL_VERSION)
+        answer["task"].is_object() && (!mode.negotiates() || answer["task"].get("workflow_task_turn").is_none()
+            || (self.fence.workflow_turns && self.protocol.trim() == super::workflow_turns::PROTOCOL_VERSION))
     }
 }
 

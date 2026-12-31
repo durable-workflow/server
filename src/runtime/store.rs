@@ -179,9 +179,12 @@ pub(super) fn worker_build<DB: Backend>(row: &DB::Row) -> Result<Option<String>>
         .map(|build| build.trim().to_owned())
         .filter(|build| !build.is_empty()))
 }
-enum FirstProbe {
-    Replayed(Value),
-    Claimed(Result<Option<Value>>),
+/// What one probe of a workflow or activity poll found.
+enum PollProbe {
+    /// The poll's request ID already had a task. This is what it answers now.
+    Answered(Value),
+    Leased(Value),
+    Nothing,
 }
 
 /// The ID a test pause seam stops a poll by: a workflow poll's request ID,
@@ -3050,10 +3053,7 @@ where
                 && !self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval));
             let (current, mut claimed) = match (&poll_request, first_activity_fence) {
                 (Some(request), _) if first_probe => {
-                    match Box::pin(self.replay_or_claim(&body, kind, protocol_version, page, request, fence.as_ref(), claim_until, grants)).await? {
-                        FirstProbe::Replayed(answer) => return replayed_poll(answer, encoding),
-                        FirstProbe::Claimed(claimed) => (true, claimed),
-                    }
+                    (true, Box::pin(self.claim(&body, kind, protocol_version, page, Some(request), fence.as_ref(), claim_until, grants)).await)
                 }
                 (None, Some(fence)) => {
                     let (current, ready) = Box::pin(self.first_activity_readiness(&body, fence, worker_id)).await?;
@@ -3063,7 +3063,7 @@ where
                     } else if ready || self.poll_sweeps.is_due(super::poll_sweeps::Kind::Receipts, self.poll_sweep_config.interval) {
                         Box::pin(self.claim(&body, kind, protocol_version, page, None, Some(fence), claim_until, grants)).await
                     } else {
-                        Ok(None)
+                        Ok(PollProbe::Nothing)
                     };
                     (current, claimed)
                 }
@@ -3117,7 +3117,7 @@ where
                     } else if first_probe || ready {
                         Box::pin(self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants)).await
                     } else {
-                        Ok(None)
+                        Ok(PollProbe::Nothing)
                     };
                     (current, claimed)
                 }
@@ -3127,27 +3127,29 @@ where
             // when it recovered one.
             if current
                 && kind == "workflow"
-                && matches!(claimed, Ok(None))
+                && matches!(claimed, Ok(PollProbe::Nothing))
                 && Box::pin(self.recover_abandoned_workflow_leases(text(&body, "task_queue")?)).await?
             {
                 claimed = Box::pin(self.claim(&body, kind, protocol_version, page, poll_request.as_ref(), fence.as_ref(), claim_until, grants)).await;
             }
-            let claimed = match claimed {
+            match claimed {
                 // A fenced poll records stale_worker_registration like any
                 // other no-task answer: a live lease a duplicate committed
                 // under the same request ID replays instead.
                 Err(error) if super::worker_poll_fence::is_stale_claim(&error) => {
                     return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), super::worker_refusals::STALE, encoding)).await;
                 }
-                other => other?,
-            };
-            if let Some(mut task) = claimed {
-                // Compressed after the claim commits; a replayed receipt keeps
-                // the plain events and takes this request's encoding.
-                super::history_pages::compress(&mut task, encoding)?;
-                let mut answer = leased_answer(task);
-                answer["server_capabilities"] = capabilities_slot();
-                return Ok(activity_server_time(kind, answer));
+                Err(error) => return Err(error),
+                Ok(PollProbe::Answered(answer)) => return replayed_poll(answer, encoding),
+                Ok(PollProbe::Leased(mut task)) => {
+                    // Compressed after the claim commits; a replayed receipt keeps
+                    // the plain events and takes this request's encoding.
+                    super::history_pages::compress(&mut task, encoding)?;
+                    let mut answer = leased_answer(task);
+                    answer["server_capabilities"] = capabilities_slot();
+                    return Ok(activity_server_time(kind, answer));
+                }
+                Ok(PollProbe::Nothing) => {}
             }
             if tokio::time::Instant::now() >= deadline {
                 return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
@@ -3249,8 +3251,8 @@ where
             Some(row) if DB::string(row, "task_queue")? == queue => worker_build::<DB>(row)?,
             _ => return Ok(true),
         };
-        // A concurrent poll with the same request ID may have answered
-        // already; the claim replays that answer.
+        // A concurrent poll with the same request ID may have had a task
+        // already; the claim then answers for that ID.
         if let Some(request) = poll_request
             && self.workflow_poll_answered(&mut *connection, request).await?
         {
@@ -3368,6 +3370,8 @@ where
         Ok(*tries < super::claim_faults::TRIES)
     }
 
+    /// One probe that may claim. A workflow poll's request ID answers first
+    /// with the task it had, under the same transition lock.
     #[allow(clippy::too_many_arguments)]
     async fn claim(
         &self,
@@ -3379,7 +3383,7 @@ where
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         until: tokio::time::Instant,
         grants: super::avro_json_strict::PollGrants<'_>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<PollProbe> {
         // A held poll's claim is a budgeted background transition (Server
         // #1355): it never holds the connection held polls leave free.
         let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
@@ -3388,7 +3392,7 @@ where
         let mut tries = 0;
         while let Err(super::RuntimeError::TaskFault(fault)) = claimed {
             if !self.go_on_without(*fault, &mut tries, until).await? {
-                return Ok(None);
+                return Ok(PollProbe::Nothing);
             }
             let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
             claimed = self.claim_on(connection.get(), queued, body, kind, protocol_version, page, poll_request, fence, grants).await;
@@ -3409,11 +3413,17 @@ where
         poll_request: Option<&super::workflow_poll_requests::WorkflowPollRequest>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         grants: super::avro_json_strict::PollGrants<'_>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<PollProbe> {
         let mut tx = self.begin_on(connection, queued).await?;
         #[cfg(debug_assertions)]
         if let Some(id) = poll_pause_id(kind, body, poll_request) {
             super::poll_pauses::stop_at(id, super::poll_pauses::PollPoint::Claiming).await;
+        }
+        if let Some(request) = poll_request
+            && let Some(answer) = self.replay_workflow_poll_in(&mut tx, request, text(body, "worker_id")?, text(body, "task_queue")?).await?
+        {
+            tx.commit().await?;
+            return Ok(PollProbe::Answered(answer));
         }
         let registration = match fence {
             Some(fence) => Some(self.fenced_claim_registration(&mut tx,fence,text(body,"worker_id")?).await?
@@ -3425,71 +3435,7 @@ where
         tx.strict = grants.strict;
         let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, poll_request, registration).await?;
         tx.commit_hand_out().await?;
-        Ok(claimed)
-    }
-
-    /// One first workflow probe: replay and claim while holding the same
-    /// transition lock.
-    #[allow(clippy::too_many_arguments)]
-    async fn replay_or_claim(
-        &self,
-        body: &Value,
-        kind: &str,
-        protocol_version: &str,
-        page: i64,
-        request: &super::workflow_poll_requests::WorkflowPollRequest,
-        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        until: tokio::time::Instant,
-        grants: super::avro_json_strict::PollGrants<'_>,
-    ) -> Result<FirstProbe> {
-        // A budgeted background transition, as `claim` is (Server #1355).
-        let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-        let mut probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, grants).await;
-        connection.finish().await;
-        let mut tries = 0;
-        while let Err(super::RuntimeError::TaskFault(fault)) = probed {
-            if !self.go_on_without(*fault, &mut tries, until).await? {
-                return Ok(FirstProbe::Claimed(Ok(None)));
-            }
-            let (queued, mut connection) = self.queue_budgeted_transition(Some(until)).await?;
-            probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, grants).await;
-            connection.finish().await;
-        }
-        probed
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn replay_or_claim_on(
-        &self,
-        connection: &mut DB::Connection,
-        queued: TransitionPermit,
-        body: &Value,
-        kind: &str,
-        protocol_version: &str,
-        page: i64,
-        request: &super::workflow_poll_requests::WorkflowPollRequest,
-        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        grants: super::avro_json_strict::PollGrants<'_>,
-    ) -> Result<FirstProbe> {
-        let worker_id = text(body, "worker_id")?;
-        let queue = text(body, "task_queue")?;
-        let mut tx = self.begin_on(connection, queued).await?;
-        if let Some(answer) = self.replay_workflow_poll_in(&mut tx, request, worker_id, queue).await? {
-            tx.commit().await?;
-            return Ok(FirstProbe::Replayed(answer));
-        }
-        let registration = if let Some(fence) = fence {
-            let Some(row) = self.fenced_claim_registration(&mut tx,fence,worker_id).await? else {
-                tx.commit().await?;
-                return Ok(FirstProbe::Claimed(Err(super::worker_poll_fence::stale_claim())));
-            };
-            Some(row)
-        } else { None };
-        tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, grants.trace_registration);
-        tx.strict = grants.strict;
-        let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, Some(request), registration).await?;
-        tx.commit_hand_out().await?;
-        Ok(FirstProbe::Claimed(Ok(claimed)))
+        Ok(claimed.map_or(PollProbe::Nothing, PollProbe::Leased))
     }
 
     /// One claim inside the caller's transaction, which commits it: a
@@ -3871,20 +3817,8 @@ where
             _ => None,
         };
         self.sweep_poll_receipts(tx).await?;
-        // A concurrent duplicate may have leased since this poll began. Only
-        // a workflow answer replays as a workflow claim; a multiplexed probe
-        // replays a validation answer itself before claiming.
-        if let Some(request) = poll_request
-            && !request.replayed_in(tx)
-        {
-            if let Some(answer) = self.workflow_poll_answer(tx, request, worker_id, queue).await? {
-                if answer["task"]["task_kind"] != "update_validation" {
-                    return Ok(Some(answer["task"].clone()));
-                }
-            }
-        }
-        // Activity polls keep their receipts; workflow polls use the answer
-        // above.
+        // Activity polls keep receipts. A workflow poll's caller has looked at
+        // what its request ID had before it claims.
         let request_id = if kind == "workflow" {
             None
         } else {

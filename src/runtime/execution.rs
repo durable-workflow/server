@@ -2671,7 +2671,7 @@ impl Runtime {
     delegate!(strict_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
     delegate!(strict_workflow_registration(worker_id: &str) -> Result<Option<super::avro_json_strict_workflow::Registration>>);
     delegate!(release_strict_workflow_task(task_id: &str, owner: &str, attempt: i64, decline: super::avro_json_strict::Decline) -> Result<bool>);
-    delegate!(release_strict_validation(task_id: &str, owner: &str, attempt: i64) -> Result<bool>);
+    delegate!(release_strict_validation(task_id: &str, owner: &str, attempt: i64, queue: &str, poll_request_id: Option<&str>) -> Result<bool>);
     delegate!(release_strict_query(task_id: &str, owner: &str, attempt: i64) -> Result<bool>);
     delegate!(strict_workflow_marks(run_id: Option<&str>, queue: Option<&str>) -> Result<Vec<(String, Value)>>);
     delegate!(create_worker_session(body: Value) -> Result<super::worker_sessions::Answer>);

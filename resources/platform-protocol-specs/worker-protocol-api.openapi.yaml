@@ -3035,8 +3035,9 @@ components:
           description: >-
             Repeat a poll whose answer didn't arrive with the same ID, also
             after the client's own time limit. If the ID was handed a task,
-            the repeat gets that task while its lease lasts. Otherwise it polls
-            again. After an answer, the next poll takes a new ID.
+            the repeat gets that task while its lease lasts, and an empty
+            answer after that. If it wasn't, the repeat polls again. After an
+            answer, the next poll takes a new ID.
         timeout_seconds:
           type: [integer, "null"]
           minimum: 0

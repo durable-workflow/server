@@ -5,8 +5,8 @@
 //! handed while that is still deliverable: a workflow lease for as long as its
 //! task stays leased to the worker at the same attempt, with the task's current
 //! lease, and a validation lease while it stays leased at the same attempt.
-//! Once a lease is no longer deliverable, the ID polls afresh. PHP never
-//! refuses a retry as expired.
+//! After that the ID ends empty: a poll whose connection broke unnoticed waits
+//! on, and would otherwise take the next task into that connection.
 //!
 //! A poll that gets no task writes nothing, and its ID polls again. A claim
 //! writes the ID's kind set and answer in its own transaction. Every transaction
@@ -30,12 +30,6 @@ pub(super) struct WorkflowPollRequest {
     pub(super) id: String,
     pub(super) key: String,
     pub(super) kinds: Vec<&'static str>,
-}
-
-impl WorkflowPollRequest {
-    pub(super) fn replayed_in<DB: crate::runtime::backend::Backend>(&self, tx: &Transaction<'_, DB>) -> bool {
-        tx.workflow_poll_replayed.as_deref() == Some(self.key.as_str())
-    }
 }
 
 /// The request ID with surrounding space removed. A blank ID asks for no
@@ -85,7 +79,7 @@ fn validate_cached_answer(answer: &Value) -> Result<()> {
 }
 
 store_methods! {
-    /// A live workflow lease replays in one snapshot.
+    /// [`workflow_poll_answer`](Self::workflow_poll_answer) in one snapshot.
     pub(super) async fn replay_workflow_poll_read_only(
         &self, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
         fence: &super::worker_poll_fence::WorkerPollFence,
@@ -107,13 +101,14 @@ store_methods! {
         Ok(answer)
     }
 
-    /// The task that this ID was handed, if it can still be delivered. An ID
-    /// that got a task for another kind set is refused.
+    /// What an ID that had a task answers: that task while it can still be
+    /// delivered, and nothing after that. An ID that had none gives `None` and
+    /// may claim. An ID that had a task for another kind set is refused.
     pub(super) async fn workflow_poll_answer(
         &self, tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
     ) -> Result<Option<Value>> {
         let Some(answer) = Self::remembered_workflow_poll(tx, request).await? else { return Ok(None); };
-        self.deliverable_workflow_poll(tx, answer, worker_id, queue).await
+        self.deliverable_workflow_poll(tx, answer, worker_id, queue).await.map(Some)
     }
 
     async fn remembered_workflow_poll(tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest) -> Result<Option<Value>> {
@@ -132,13 +127,13 @@ store_methods! {
     /// validation lease replays as it was delivered.
     async fn deliverable_workflow_poll(
         &self, tx: &mut Transaction<'_, DB>, mut answer: Value, worker_id: &str, queue: &str,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Value> {
         let deliverable = if task_kind(&answer) == "update_validation" {
             self.validation_deliverable(tx, &answer["task"], worker_id, queue).await?
         } else {
             self.workflow_lease_deliverable(tx, &mut answer["task"], worker_id, queue).await?
         };
-        Ok(deliverable.then_some(answer))
+        Ok(if deliverable { answer } else { json!({"task":null,"poll_status":"empty"}) })
     }
 
     /// Keys cover namespace, queue, the registration's build ID, the worker
@@ -197,24 +192,13 @@ store_methods! {
         Ok(WorkflowPollRequest { key: format!("{PREFIX}{digest}"), kinds: normalized(kinds), id })
     }
 
-    /// At the start of a poll: replay the request ID's task if it is still
-    /// deliverable. Otherwise its answer is forgotten, and the caller polls
-    /// afresh under the same ID.
+    /// [`workflow_poll_answer`](Self::workflow_poll_answer) in the transaction
+    /// that claims if it is `None`.
     pub(super) async fn replay_workflow_poll_in(
-        &self,
-        tx: &mut Transaction<'_, DB>,
-        request: &WorkflowPollRequest,
-        worker_id: &str,
-        queue: &str,
+        &self, tx: &mut Transaction<'_, DB>, request: &WorkflowPollRequest, worker_id: &str, queue: &str,
     ) -> Result<Option<Value>> {
         self.sweep_workflow_poll_rows(tx).await?;
-        tx.workflow_poll_replayed = Some(request.key.clone());
-        let Some(answer) = Self::remembered_workflow_poll(tx, request).await? else { return Ok(None); };
-        let replay = self.deliverable_workflow_poll(tx, answer, worker_id, queue).await?;
-        if replay.is_none() {
-            Self::query(DB::QUERY_CACHE_DELETE).bind(&request.key).execute(&mut **tx).await?;
-        }
-        Ok(replay)
+        self.workflow_poll_answer(tx, request, worker_id, queue).await
     }
 
     /// `cachedTaskStillDeliverable` for a workflow task: leased on this
@@ -300,7 +284,15 @@ store_methods! {
         Ok(())
     }
 
-    /// Whether a concurrent duplicate already left an answer to replay.
+    /// The Server took this ID's task back before the worker was sent anything,
+    /// so the ID may claim again.
+    pub(super) async fn forget_workflow_poll(&self, tx: &mut Transaction<'_, DB>, worker_id: &str, queue: &str, id: &str) -> Result<()> {
+        let request = self.workflow_poll_request_on(&mut **tx, worker_id, queue, id.to_owned(), &[]).await?;
+        Self::query(DB::QUERY_CACHE_DELETE).bind(&request.key).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Whether this ID already had a task.
     pub(super) async fn workflow_poll_answered(&self, connection: &mut DB::Connection, request: &WorkflowPollRequest) -> Result<bool> {
         Ok(match Self::query(DB::QUERY_CACHE_GET).bind(&request.key).fetch_optional(connection).await? {
             Some(row) => DB::number(&row, "expiration")? > epoch(),
@@ -314,9 +306,9 @@ store_methods! {
         #[cfg(debug_assertions)]
         super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::Terminal).await;
         let mut read = self.begin_repeatable_read().await?;
-        let lease = self.workflow_poll_answer(&mut read, request, super::text(body, "worker_id")?, super::text(body, "task_queue")?).await?;
+        let answer = self.workflow_poll_answer(&mut read, request, super::text(body, "worker_id")?, super::text(body, "task_queue")?).await?;
         read.commit().await?;
-        Ok(lease)
+        Ok(answer.filter(|answer| answer["task"].is_object()))
     }
 
     /// One statement remembers an answer and one reads it back. Another kind set
