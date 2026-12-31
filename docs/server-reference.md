@@ -1553,7 +1553,7 @@ Every query failure has the query response shape (`workflow_id`, `run_id`,
 | 422 | `invalid_query_arguments` | The arguments do not match the declared query contract; `validation_errors` lists each problem. |
 | 409 | `query_worker_unavailable` | No active worker on the task queue accepts query tasks. The request first waits up to `DW_QUERY_TASK_TIMEOUT` for one to register. Start or register a query-capable worker. |
 | 409 | `query_worker_incompatible` | Query-capable workers exist, but none advertise the workflow type, the run's build compatibility or its recorded definition fingerprint. Refused at once. Deploy a compatible worker. |
-| 429 | `query_task_queue_full` | The task queue already holds 1024 pending queries. Retry later. |
+| 429 | `query_task_queue_full` | Too many queries were open for the whole wait. Of one namespace, each Server process has 16 open at a time and all processes together 64; the next waits up to `DW_QUERY_TASK_TIMEOUT` for its place, first come, first served. Safe to retry. |
 | 413 | `query_snapshot_exceeds_budget` | The run's history is larger than one query snapshot. |
 | 409 | worker-supplied, default `query_rejected` | The worker failed the query; `message` carries its explanation. |
 | 504 | `query_task_not_claimed` | No compatible worker claimed the query before its deadline, for example because every worker was busy. If the route disappeared meanwhile, the route's 409 reason is returned instead. Safe to retry. |
@@ -1563,7 +1563,8 @@ Every query failure has the query response shape (`workflow_id`, `run_id`,
 
 The query deadline is `DW_QUERY_TASK_TIMEOUT`: by default
 `min(max(DW_WORKER_POLL_TIMEOUT + 15, 40), 55)` seconds, so 45 seconds with the
-default 30-second worker poll. A worker's lease on a query task is
+default 30-second worker poll. It counts from the request, so a wait for a
+worker or for a place shortens the time for the answer. A worker's lease on a query task is
 `DW_QUERY_TASK_LEASE_TIMEOUT` and never extends that deadline. A timed-out
 query is not resumed; submit it again as a new query.
 

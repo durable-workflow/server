@@ -3658,32 +3658,35 @@ async fn queries_bound_abandoned_requests_reclaim_expired_entries_and_deliver_wo
         StatusCode::OK
     );
     let input = json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))});
-    let mut requests = tokio::task::JoinSet::new();
-    for _ in 0..17 {
-        let app = app.clone();
-        let input = input.clone();
-        requests.spawn(async move {
-            request(
-                &app,
-                "POST",
-                "/api/workflows/bounded-queries/query/state",
-                input,
-            )
-            .await
-        });
-    }
-    let rejected = tokio::time::timeout(std::time::Duration::from_secs(5), requests.join_next())
+    // A caller that goes away frees its place, but its query stays open until
+    // its deadline. All Server processes together hold 64 of them.
+    for open in [16, 32, 48, 64] {
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let (app, input) = (app.clone(), input.clone());
+            callers.spawn(async move { request(&app, "POST", "/api/workflows/bounded-queries/query/state", input).await });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let queue = request(&app, "GET", "/api/task-queues/test", Value::Null).await.1;
+                if queue["admission"]["query_tasks"]["approximate_pending_count"] == open {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
+        callers.abort_all();
+        while callers.join_next().await.is_some() {}
+    }
+    let hasty = router(runtime.clone().with_query_task_config(durable_workflow_server::runtime::QueryTaskConfig {
+        timeout_seconds: 1,
+        ..Default::default()
+    }));
+    let rejected = request(&hasty, "POST", "/api/workflows/bounded-queries/query/state", input.clone()).await;
     // PHP answers a full queue 429 with its query refusal body.
-    assert_eq!(
-        rejected.0,
-        StatusCode::TOO_MANY_REQUESTS,
-        "{}",
-        rejected.1
-    );
+    assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS, "{}", rejected.1);
     assert_eq!(rejected.1["reason"], "query_task_queue_full");
     assert_eq!(
         (&rejected.1["workflow_id"], &rejected.1["query_name"], &rejected.1["target_scope"], &rejected.1["result"]),
@@ -3694,22 +3697,9 @@ async fn queries_bound_abandoned_requests_reclaim_expired_entries_and_deliver_wo
     assert!(rejected.1["run_id"].as_str().is_some_and(|id| !id.is_empty()), "{}", rejected.1);
     assert_eq!(
         rejected.1["message"],
-        "Query task queue [test] in namespace [default] reached the configured pending limit of 16.",
+        "Query task queue [test] in namespace [default] reached the configured pending limit of 64.",
         "{}",
         rejected.1
-    );
-    requests.abort_all();
-    while requests.join_next().await.is_some() {}
-    assert_eq!(
-        request(
-            &app,
-            "POST",
-            "/api/workflows/bounded-queries/query/state",
-            input.clone()
-        )
-        .await
-        .1["reason"],
-        "query_task_queue_full"
     );
     database
         .execute("UPDATE dw_query_cache SET expiration=0")

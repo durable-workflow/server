@@ -14,12 +14,15 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const PREFIX: &str = "dw-native-query:";
 /// The name under which a failed query is left out.
 const QUERIES: &str = "queries";
-const MAX_PENDING: usize = 16;
+/// Open queries of one namespace per Server process. Each one costs the
+/// others time, so the next waits for its place (Server #2345).
+const PLACES: usize = 16;
+/// Open queries of one namespace in all processes.
 pub(super) const MAX_ENTRIES: usize = 64;
 /// One row per namespace listing its open query task ids (Server #964).
 const OPEN_PREFIX: &str = "dw-native-query-open:";
@@ -306,6 +309,29 @@ pub(super) async fn read_arguments(semaphore: Arc<Semaphore>, blob: String) -> R
 pub(super) enum QueryAttempt {
     Answered((StatusCode, Value)),
     Unroutable { run_id: String, route: super::query_route::QueryRoute },
+    /// The Server processes together hold `MAX_ENTRIES` open queries.
+    Full { run_id: String, queue: String },
+}
+
+/// A caller's one wait, for a worker, a place and the answer.
+struct QueryWait {
+    arrived: chrono::DateTime<chrono::Utc>,
+    until: tokio::time::Instant,
+    place: Option<OwnedSemaphorePermit>,
+}
+
+/// The places for open queries by namespace; a namespace's callers get them in
+/// the order in which they came.
+#[derive(Default)]
+pub(super) struct QueryPlaces(std::sync::Mutex<std::collections::HashMap<Arc<str>, Arc<Semaphore>>>);
+
+impl QueryPlaces {
+    /// A place, or none when no query ends before `until`.
+    async fn take(&self, namespace: &Arc<str>, until: tokio::time::Instant) -> Option<OwnedSemaphorePermit> {
+        let places = self.0.lock().expect("query places").entry(namespace.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(PLACES))).clone();
+        tokio::time::timeout_at(until, places.acquire_owned()).await.ok()?.ok()
+    }
 }
 
 /// `queryFailed`: PHP's refusal body for one query.
@@ -723,6 +749,7 @@ where
     /// `WorkflowQueryTaskBroker::query`. While no worker can take the query,
     /// it waits up to the query timeout for one to register
     /// (`awaitRegisteredQueryRoute`), then refuses with the route's reason.
+    /// While too many queries are open, it waits as long for one to end.
     pub(super) async fn query_workflow(
         &self,
         workflow_id: &str,
@@ -733,21 +760,33 @@ where
         config: &QueryTaskConfig,
         command: Option<&Value>,
     ) -> Result<(StatusCode, Value)> {
-        let wait_until =
-            tokio::time::Instant::now() + Duration::from_secs(config.timeout_seconds.max(0) as u64);
+        let mut wait = QueryWait {
+            arrived: authority::now(),
+            until: tokio::time::Instant::now() + Duration::from_secs(config.timeout_seconds.max(0) as u64),
+            place: None,
+        };
         loop {
             match self
-                .query_attempt(workflow_id, selected_run, name, &arguments, &values, config, command)
+                .query_attempt(workflow_id, selected_run, name, &arguments, &values, config, command, &mut wait)
                 .await?
             {
                 QueryAttempt::Answered(answer) => return Ok(answer),
                 QueryAttempt::Unroutable { run_id, route } => {
+                    wait.place = None;
                     let now = tokio::time::Instant::now();
-                    if route.reason == Some("query_worker_unavailable") && now < wait_until {
-                        tokio::time::sleep((wait_until - now).min(Duration::from_millis(250))).await;
+                    if route.reason == Some("query_worker_unavailable") && now < wait.until {
+                        tokio::time::sleep((wait.until - now).min(Duration::from_millis(250))).await;
                         continue;
                     }
                     return Err(route_refusal(workflow_id, &run_id, name, &route));
+                }
+                // Other processes hold the places. They can't wake this one.
+                QueryAttempt::Full { run_id, queue } => {
+                    let now = tokio::time::Instant::now();
+                    if now >= wait.until {
+                        return Err(queue_full(workflow_id, &run_id, name, &queue, self.namespace.as_ref(), MAX_ENTRIES));
+                    }
+                    tokio::time::sleep((wait.until - now).min(Duration::from_secs(1))).await;
                 }
             }
         }
@@ -762,6 +801,7 @@ where
         values: &QueryArguments,
         config: &QueryTaskConfig,
         command: Option<&Value>,
+        wait: &mut QueryWait,
     ) -> Result<QueryAttempt> {
         // Refusal order: retained history, query contract, then route. A
         // closed run is queried read-only like an open one (Server #587;
@@ -798,6 +838,12 @@ where
         if !route.servable {
             return Ok(QueryAttempt::Unroutable { run_id, route });
         }
+        if wait.place.is_none() {
+            wait.place = self.query_places.take(&self.namespace, wait.until).await;
+            if wait.place.is_none() {
+                return Err(queue_full(workflow_id, &run_id, name, &DB::string(&run, "queue")?, self.namespace.as_ref(), PLACES));
+            }
+        }
         let mut tx = self.begin().await?;
         // The run read again under the transaction is the one admitted.
         let run = Self::query(lookup)
@@ -816,14 +862,10 @@ where
             .await?;
         let cutoff = (leased != 0).then_some(observed);
         let entries = self.query_entries(&mut tx).await?;
-        let pending = entries
-            .iter()
-            .filter(|(_, v)| matches!(v["status"].as_str(), Some("pending" | "leased")))
-            .count();
         let queue = DB::string(&run, "queue")?;
-        if entries.len() >= MAX_ENTRIES || pending >= MAX_PENDING {
-            let limit = if pending >= MAX_PENDING { MAX_PENDING } else { MAX_ENTRIES };
-            return Err(queue_full(workflow_id, &run_id, name, &queue, self.namespace.as_ref(), limit));
+        if entries.len() >= MAX_ENTRIES {
+            tx.commit().await?;
+            return Ok(QueryAttempt::Full { run_id, queue });
         }
         // Native delivers one bounded history page; a run already past it
         // cannot be queried.
@@ -842,8 +884,8 @@ where
         drop(history);
         let task_id = super::store::id();
         let key = key(&task_id)?;
-        let admitted = authority::now();
-        let (deadline, retained_until) = config.timing(admitted)?;
+        let (deadline, retained_until) = config.timing(wait.arrived)?;
+        let admitted = authority::now().min(deadline);
         let mut task = json!({"query_task_id":task_id,"query_task_attempt":0,"status":"pending",
             "namespace":self.namespace.as_ref(),"workflow_id":workflow_id,"run_id":run_id,
             "workflow_type":DB::string(&run,"workflow_type")?,"workflow_class":DB::string(&run,"workflow_class")?,
