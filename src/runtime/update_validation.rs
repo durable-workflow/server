@@ -268,6 +268,14 @@ fn validator_declared(workers: &[Registration], workflow_type: &str, name: &str)
     Ok(false)
 }
 
+/// Why a verdict is refused whose worker's registration is over.
+const WORKER_LOST: (&str, &str) = ("update_validator_worker_lost", "The validator worker is no longer active.");
+
+/// Whether a registration still counts, however old its last heartbeat is.
+fn active<DB: Backend>(row: &DB::Row) -> Result<bool> {
+    Ok(DB::optional_string(row, "status")?.as_deref() == Some("active"))
+}
+
 /// The name under which a failed validation is left out.
 const VALIDATIONS: &str = "update_validations";
 
@@ -1000,7 +1008,7 @@ where
             let row = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
                 .bind(self.namespace.as_ref()).bind(owner).fetch_optional(&mut *tx).await?.ok_or_else(lost)?;
             let token = DB::optional_string(&row, "incarnation_token")?.ok_or_else(lost)?;
-            if !self.registration(&row)?.fresh || !body["registration_token"].as_str()
+            if !active::<DB>(&row)? || !body["registration_token"].as_str()
                 .is_some_and(|supplied| super::constant_time::eq_str(&token, supplied))
             {
                 return Err(lost());
@@ -1036,15 +1044,15 @@ where
                 .fetch_optional(&mut *tx)
                 .await?;
             let protected = super::updates::protected_update_arguments(&DB::string(&task, "arguments")?);
-            let fresh = match worker {
-                Some(worker) => {
-                    let worker = self.registration(&worker)?;
-                    worker.fresh && (!protected || worker.capable && Self::validator_matches_task(&worker, &task)?)
+            let there = match worker {
+                Some(row) => {
+                    let worker = self.registration(&row)?;
+                    active::<DB>(&row)? && (!protected || worker.capable && Self::validator_matches_task(&worker, &task)?)
                 }
                 None => false,
             };
-            if !fresh {
-                Some(("update_validator_worker_lost", "The validator worker is no longer active."))
+            if !there {
+                Some(WORKER_LOST)
             } else if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires <= now()) {
                 Some(("update_validation_lease_expired", "Update validation task lease has expired."))
             } else {
@@ -1056,6 +1064,10 @@ where
             return refusal(reason, message, StatusCode::CONFLICT, Some(current));
         }
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
+        // The verdict of a silent worker counts as a heartbeat (`worker_silence`).
+        if self.lease_owner_refusal(&mut tx, self.namespace.as_ref(), owner).await?.is_some() {
+            return refusal(WORKER_LOST.0, WORKER_LOST.1, StatusCode::CONFLICT, Some(current));
+        }
         if let Some(snapshot) = snapshot
             && snapshot["incarnation"].as_str() != registration.as_deref()
         {

@@ -2033,9 +2033,16 @@ where
             self.wake.notify_waiters();
             return Err(authority::reject_reason(reason));
         }
-        if let Some(reason) =
-            Self::query_claim_reason(&mut *tx, &task, owner, attempt, config).await?
+        let mut reason = Self::query_claim_reason(&mut *tx, &task, owner, attempt, config).await?;
+        // A silent worker that proves its registration is there: its answer
+        // counts as a heartbeat (`worker_silence`).
+        if reason == Some(super::worker_refusals::STALE)
+            && Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await.is_ok()
+            && self.lease_owner_refusal(&mut tx, self.namespace.as_ref(), owner).await?.is_none()
         {
+            reason = Self::query_claim_reason(&mut *tx, &task, owner, attempt, config).await?;
+        }
+        if let Some(reason) = reason {
             return Err(authority::reject_reason(reason));
         }
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
