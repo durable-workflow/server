@@ -442,6 +442,40 @@ async fn validation_routes_time_out_and_fence_like_php() {
     assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("update_validator_worker_unavailable")));
 }
 
+/// A worker that replays a long run can't send a heartbeat meanwhile. Its
+/// verdict counts as one.
+#[tokio::test]
+async fn the_verdict_of_a_silent_worker_counts() {
+    if !server_windows("update_validation::the_verdict_of_a_silent_worker_counts") {
+        return;
+    }
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "busy", "q-busy", Some(json!(["approve_me"])), true).await;
+    waiting_run(&app, "busy-run", "q-busy", "busy").await;
+    let silent = |status: &str| {
+        let heard = (chrono::Utc::now() - chrono::Duration::seconds(45)).format("%Y-%m-%d %H:%M:%S");
+        sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET status='{status}', last_heartbeat_at='{heard}' WHERE worker_id='busy'"))
+    };
+    let caller = send_update(&app, "busy-run", "approve_me", update_body(1, Some("b1")));
+    let task = poll_validation(&app, "busy", "q-busy").await;
+    let id = task["update_validation_task_id"].as_str().unwrap();
+    let verdict = json!({"lease_owner":"busy","update_validation_attempt":1});
+
+    // A registration that was replaced is over, silent or not.
+    database.execute(silent("superseded")).await;
+    let (status, body) = complete(&app, id, "approve", verdict.clone()).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("update_validator_worker_lost")), "{body}");
+
+    database.execute(silent("active")).await;
+    let (status, body) = complete(&app, id, "approve", verdict).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = caller.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let worker = request(&app, "GET", "/api/workers/busy", Value::Null).await.1;
+    assert_eq!(worker["status"], "active", "{worker}");
+}
+
 /// Wait until `count` validation tasks are open, so a close finds them.
 async fn open_validations(database: &TestDatabase, count: i64) {
     for _ in 0..400 {
