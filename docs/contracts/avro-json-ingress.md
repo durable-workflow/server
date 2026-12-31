@@ -50,10 +50,10 @@ writes them in UTF-8 key order.
 ## Keyed current-run signal admission
 
 `DW_AVRO_JSON_SIGNAL_INPUT_ENABLED` is a Native startup setting. It defaults
-off. Unset, `false`, or `0` keeps the ordinary request parser, which refuses
-an `avro-json` envelope. Explicit `true` or `1` admits Avro JSON on one route
-only: `POST /api/workflows/{workflow_id}/signal/{signal_name}`. Native refuses
-invalid values at startup.
+on (set `false` or `0` to disable it, which keeps the ordinary request parser
+and refuses an `avro-json` envelope). Unset, `true`, or `1` admits Avro JSON on
+one route only: `POST /api/workflows/{workflow_id}/signal/{signal_name}`.
+Native refuses invalid values at startup.
 
 When enabled, the route accepts this body:
 
@@ -127,8 +127,8 @@ and the namespace and the `request_id` rules above apply unchanged.
 ## Selected-run signal admission
 
 `DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED` is a separate Native startup
-setting. It defaults off and accepts the same values as the keyed switch.
-Explicit `true` or `1` admits Avro JSON on one route only:
+setting. It defaults on and accepts the same values as the keyed switch.
+Unset, `true`, or `1` admits Avro JSON on one route only:
 `POST /api/workflows/{workflow_id}/runs/{run_id}/signal/{signal_name}`.
 Native refuses invalid values at startup. The two signal switches are
 independent: neither one admits Avro JSON on the other's route.
@@ -194,8 +194,8 @@ writes nothing, so the client can resend as binary Avro under the same
 ## Signal-with-start admission
 
 `DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED` is a separate Native startup
-setting. It defaults off and accepts the same values as the other signal
-switches. Explicit `true` or `1` admits Avro JSON in one body member of one
+setting. It defaults on and accepts the same values as the other signal
+switches. Unset, `true`, or `1` admits Avro JSON in one body member of one
 route: `signal_input` on
 `POST /api/workflows/{workflow_id}/signal-with-start/{signal_name}`. Native
 refuses invalid values at startup. The three signal switches are independent:
@@ -334,8 +334,8 @@ under the same `request_id`. Discovery grants no authority.
 ## Update admission
 
 `DW_AVRO_JSON_UPDATE_INPUT_ENABLED` is a separate Native startup setting. It
-defaults off and accepts the same values as the signal switches. Native
-refuses invalid values at startup. Explicit `true` or `1` admits Avro JSON in
+defaults on and accepts the same values as the signal switches. Native
+refuses invalid values at startup. Unset, `true`, or `1` admits Avro JSON in
 one body member, `input`, on both update routes:
 
 - `POST /api/workflows/{workflow_id}/update/{update_name}`
@@ -439,8 +439,8 @@ same `request_id`. Discovery grants no authority.
 ## Message-stream append admission
 
 `DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED` is a separate Native startup
-setting. It defaults off and accepts the same values as the other Avro JSON
-switches. Native refuses invalid values at startup. Explicit `true` or `1`
+setting. It defaults on and accepts the same values as the other Avro JSON
+switches. Native refuses invalid values at startup. Unset, `true`, or `1`
 admits Avro JSON in one body member, `input`, of one route:
 `POST /api/workflows/{workflow_id}/message-streams/{stream_name}/messages`.
 No other switch admits this route, and this switch admits no other route.
@@ -540,8 +540,8 @@ binary Avro under the same `message_id`. Discovery grants no authority.
 ## Activity-worker input admission
 
 `DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED` is a separate Native startup
-setting. It defaults off and accepts the same values as the signal switches.
-Native refuses invalid values at startup. Explicit `true` or `1` admits Avro
+setting. It defaults on and accepts the same values as the signal switches.
+Native refuses invalid values at startup. Unset, `true`, or `1` admits Avro
 JSON in one payload member of each activity-worker write route:
 
 | Route | Member |
@@ -641,8 +641,8 @@ retry of a binary completion does.
 ## Workflow-worker input admission
 
 `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` is a separate Native startup
-setting. It defaults off and accepts the same values as the other Avro JSON
-switches. Native refuses invalid values at startup. Explicit `true` or `1`
+setting. It defaults on and accepts the same values as the other Avro JSON
+switches. Native refuses invalid values at startup. Unset, `true`, or `1`
 admits Avro JSON in every payload member a workflow worker writes. This is
 gate W1 of the [workflow-worker design](avro-json-workflow-workers.md).
 

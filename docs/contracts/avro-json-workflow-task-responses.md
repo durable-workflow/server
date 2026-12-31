@@ -9,9 +9,11 @@ receipts and history stay binary.
 
 ## Switch and discovery
 
-`DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` defaults to `false` and
-accepts `true`, `false`, `1` or `0`. Any other value refuses startup. So does
-`true` without `DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`, because a worker
+`DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED` defaults to on when
+`DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED` is on, follows that setting when
+unset, and accepts `true`, `false`, `1` or `0`. Any other value refuses
+startup. So does explicit `true` without
+`DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED`, because a worker
 that reads Avro JSON must be able to write it
 ([workflow-worker input admission](avro-json-ingress.md#workflow-worker-input-admission)).
 

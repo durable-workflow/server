@@ -250,6 +250,94 @@ fn switch(is_on: impl Fn(&str) -> bool, name: &str, needs: &[&str]) -> Result<bo
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct AvroJsonSwitches {
+    activity_arguments: bool,
+    signal_input: bool,
+    selected_run_signal_input: bool,
+    signal_with_start_input: bool,
+    update_input: bool,
+    message_stream_input: bool,
+    activity_worker_input: bool,
+    workflow_worker_input: bool,
+    workflow_task_responses: bool,
+    strict_activity_workers: bool,
+    strict_workflow_workers: bool,
+}
+
+/// Whether a default-on switch that depends on other switches is on.
+/// When unset (`None`), it follows its prerequisites so disabling a
+/// prerequisite alone does not refuse startup. When explicitly `true`,
+/// every prerequisite must also be on.
+fn dependent_switch(
+    explicit: Option<bool>,
+    name: &str,
+    needs: &[(&str, bool)],
+) -> Result<bool, String> {
+    match explicit {
+        Some(false) => Ok(false),
+        Some(true) => match needs.iter().find(|(_, on)| !on) {
+            Some((missing, _)) => Err(format!("{name} requires {missing}")),
+            None => Ok(true),
+        },
+        None => Ok(needs.iter().all(|(_, on)| *on)),
+    }
+}
+
+/// Resolves all eleven Avro JSON startup switches (Server #2046). Each
+/// defaults to on and stays an off switch. The dependent response and strict
+/// switches follow their prerequisites when unset, and refuse startup when
+/// explicitly set to `true` without a prerequisite.
+fn resolve_avro_json_switches(
+    read: impl Fn(&str) -> Option<bool>,
+) -> Result<AvroJsonSwitches, String> {
+    let default_on = |name: &str| read(name).unwrap_or(true);
+    let activity_arguments = default_on("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED");
+    let signal_input = default_on("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED");
+    let selected_run_signal_input = default_on("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED");
+    let signal_with_start_input = default_on("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED");
+    let update_input = default_on("DW_AVRO_JSON_UPDATE_INPUT_ENABLED");
+    let message_stream_input = default_on("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED");
+    let activity_worker_input = default_on("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED");
+    let workflow_worker_input = default_on("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED");
+    // A worker that reads Avro JSON must also be able to write it, and a
+    // strict worker (Server #1598) reads and writes nothing else.
+    let workflow_task_responses = dependent_switch(
+        read("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED"),
+        "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED",
+        &[("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED", workflow_worker_input)],
+    )?;
+    let strict_activity_workers = dependent_switch(
+        read("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED"),
+        "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED",
+        &[
+            ("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED", activity_arguments),
+            ("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED", activity_worker_input),
+        ],
+    )?;
+    let strict_workflow_workers = dependent_switch(
+        read("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED"),
+        "DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED",
+        &[
+            ("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED", workflow_worker_input),
+            ("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED", workflow_task_responses),
+        ],
+    )?;
+    Ok(AvroJsonSwitches {
+        activity_arguments,
+        signal_input,
+        selected_run_signal_input,
+        signal_with_start_input,
+        update_input,
+        message_stream_input,
+        activity_worker_input,
+        workflow_worker_input,
+        workflow_task_responses,
+        strict_activity_workers,
+        strict_workflow_workers,
+    })
+}
+
 /// The token driver always; the `none` driver, which admits every request as
 /// an administrator, only in a development build.
 fn auth_driver_allowed(driver: &str, release: bool) -> Result<(), &'static str> {
@@ -465,14 +553,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let on = |name: &str| settings::flag(name, false);
     let turn_enrollment = on("DW_WORKFLOW_TURN_ENROLLMENT");
     let grouped_authoring = switch(on, "DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING", &["DW_WORKFLOW_TURN_ENROLLMENT"])?;
-    // A worker that reads Avro JSON must also be able to write it, and a
-    // strict worker (Server #1598) reads and writes nothing else.
-    let avro_json_workflow_task_responses = switch(on, "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED",
-        &["DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED"])?;
-    let avro_json_strict_activity_workers = switch(on, "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED",
-        &["DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED", "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED"])?;
-    let avro_json_strict_workflow_workers = switch(on, "DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED",
-        &["DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED", "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED"])?;
+    let avro_json = resolve_avro_json_switches(settings::optional_flag)?;
     let driver = settings::text("DW_AUTH_DRIVER").unwrap_or_else(|| "token".into());
     auth_driver_allowed(&driver, release_build())?;
     let (anonymous, runtime_credentials) = (driver == "none", on("DW_RUNTIME_CREDENTIALS_ENABLED"));
@@ -571,17 +652,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .with_waterline_ui(waterline_ui)
         .with_auth_options(anonymous, runtime_credentials)
         .with_auth_guard(auth_guard)
-        .with_avro_json_activity_poll(on("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED"))
-        .with_avro_json_signal_input(on("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED"))
-        .with_avro_json_selected_run_signal_input(on("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED"))
-        .with_avro_json_signal_with_start_input(on("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED"))
-        .with_avro_json_update_input(on("DW_AVRO_JSON_UPDATE_INPUT_ENABLED"))
-        .with_avro_json_message_stream_input(on("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED"))
-        .with_avro_json_activity_worker_input(on("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED"))
-        .with_avro_json_workflow_worker_input(on("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED"))
-        .with_avro_json_workflow_task_responses(avro_json_workflow_task_responses)
-        .with_avro_json_strict_workflow_workers(avro_json_strict_workflow_workers)
-        .with_avro_json_strict_activity_workers(avro_json_strict_activity_workers)
+        .with_avro_json_activity_poll(avro_json.activity_arguments)
+        .with_avro_json_signal_input(avro_json.signal_input)
+        .with_avro_json_selected_run_signal_input(avro_json.selected_run_signal_input)
+        .with_avro_json_signal_with_start_input(avro_json.signal_with_start_input)
+        .with_avro_json_update_input(avro_json.update_input)
+        .with_avro_json_message_stream_input(avro_json.message_stream_input)
+        .with_avro_json_activity_worker_input(avro_json.activity_worker_input)
+        .with_avro_json_workflow_worker_input(avro_json.workflow_worker_input)
+        .with_avro_json_workflow_task_responses(avro_json.workflow_task_responses)
+        .with_avro_json_strict_workflow_workers(avro_json.strict_workflow_workers)
+        .with_avro_json_strict_activity_workers(avro_json.strict_activity_workers)
         .with_activity_failure_causes(on("DW_ACTIVITY_FAILURE_CAUSES_ENABLED"))
         .with_observability_context(on("DW_OBSERVABILITY_CONTEXT_ENABLED"));
     let runtime = if grouped_authoring {
@@ -635,6 +716,124 @@ mod startup_tests {
         assert_eq!(switch(with(&["B"]), "A", &["B"]), Ok(false));
         assert_eq!(switch(with(&["A", "B", "C"]), "A", &["B", "C"]), Ok(true));
         assert_eq!(switch(with(&["A", "B"]), "A", &["B", "C"]), Err("A requires C".into()));
+    }
+
+    #[test]
+    fn avro_json_switches_default_on_and_dependents_follow_prerequisites_when_unset() {
+        let lookup = |entries: &'static [(&'static str, bool)]| {
+            move |name: &str| entries.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+        };
+
+        // Unset: all eleven switches are on.
+        assert_eq!(
+            resolve_avro_json_switches(lookup(&[])),
+            Ok(AvroJsonSwitches {
+                activity_arguments: true,
+                signal_input: true,
+                selected_run_signal_input: true,
+                signal_with_start_input: true,
+                update_input: true,
+                message_stream_input: true,
+                activity_worker_input: true,
+                workflow_worker_input: true,
+                workflow_task_responses: true,
+                strict_activity_workers: true,
+                strict_workflow_workers: true,
+            })
+        );
+
+        // Turning off only DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED turns off
+        // unset DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED instead of refusing startup.
+        let activity_input_off = resolve_avro_json_switches(lookup(&[(
+            "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED",
+            false,
+        )]))
+        .expect("dependent strict switch follows prerequisite");
+        assert!(!activity_input_off.activity_worker_input);
+        assert!(!activity_input_off.strict_activity_workers);
+        assert!(activity_input_off.activity_arguments);
+        assert!(activity_input_off.strict_workflow_workers);
+
+        // Turning off only DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED does the same.
+        let activity_args_off = resolve_avro_json_switches(lookup(&[(
+            "DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED",
+            false,
+        )]))
+        .expect("dependent strict switch follows activity arguments prerequisite");
+        assert!(!activity_args_off.activity_arguments);
+        assert!(!activity_args_off.strict_activity_workers);
+        assert!(activity_args_off.activity_worker_input);
+
+        // Turning off only DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED turns off both
+        // unset DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED and
+        // DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED cleanly.
+        let wf_input_off = resolve_avro_json_switches(lookup(&[(
+            "DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED",
+            false,
+        )]))
+        .expect("dependent workflow switches follow prerequisite");
+        assert!(!wf_input_off.workflow_worker_input);
+        assert!(!wf_input_off.workflow_task_responses);
+        assert!(!wf_input_off.strict_workflow_workers);
+        assert!(wf_input_off.strict_activity_workers);
+
+        // Turning off only DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED turns off
+        // unset DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED while keeping workflow input on.
+        let wf_resp_off = resolve_avro_json_switches(lookup(&[(
+            "DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED",
+            false,
+        )]))
+        .expect("strict workflow switch follows responses prerequisite");
+        assert!(wf_resp_off.workflow_worker_input);
+        assert!(!wf_resp_off.workflow_task_responses);
+        assert!(!wf_resp_off.strict_workflow_workers);
+
+        // Explicitly setting a dependent switch to false keeps its prerequisites on.
+        let strict_off = resolve_avro_json_switches(lookup(&[(
+            "DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED",
+            false,
+        )]))
+        .expect("explicit false turns off only strict activity workers");
+        assert!(strict_off.activity_arguments);
+        assert!(strict_off.activity_worker_input);
+        assert!(!strict_off.strict_activity_workers);
+
+        // Explicitly setting a dependent switch to true without its prerequisite refuses startup.
+        assert_eq!(
+            resolve_avro_json_switches(lookup(&[
+                ("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED", false),
+                ("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED", true),
+            ])),
+            Err("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED requires DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED".into())
+        );
+        assert_eq!(
+            resolve_avro_json_switches(lookup(&[
+                ("DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED", false),
+                ("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED", true),
+            ])),
+            Err("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED requires DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED".into())
+        );
+        assert_eq!(
+            resolve_avro_json_switches(lookup(&[
+                ("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED", false),
+                ("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED", true),
+            ])),
+            Err("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED requires DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED".into())
+        );
+        assert_eq!(
+            resolve_avro_json_switches(lookup(&[
+                ("DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED", false),
+                ("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED", true),
+            ])),
+            Err("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED requires DW_AVRO_JSON_WORKFLOW_TASK_RESPONSES_ENABLED".into())
+        );
+        assert_eq!(
+            resolve_avro_json_switches(lookup(&[
+                ("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED", false),
+                ("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED", true),
+            ])),
+            Err("DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED requires DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED".into())
+        );
     }
 
     #[test]

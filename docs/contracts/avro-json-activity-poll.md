@@ -149,7 +149,7 @@ use the original binary path with their current registration.
 ## Rollback
 
 `DW_AVRO_JSON_ACTIVITY_ARGUMENTS_ENABLED` is a startup setting. It defaults
-off. Unset, `false`, or `0` keeps binary responses. Explicit `true` or `1`
+on. Explicit `false` or `0` keeps binary responses. Unset, `true`, or `1`
 allows the projection only for an eligible delivery with the opt-in
 registration. Native refuses invalid values at startup.
 
