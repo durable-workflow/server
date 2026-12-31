@@ -1,4 +1,4 @@
-//! Bounded transient queries over an immutable, quiescent history snapshot.
+//! Transient queries over a run's history up to a fixed end.
 //! These cache entries are native-owned; PHP cache values are never decoded.
 use super::transaction::Transaction;
 use super::{
@@ -7,6 +7,7 @@ use super::{
     envelope,
     query_authority::{self as authority, QueryTaskConfig},
     refuse,
+    replay_history::{Extent, PageRequest},
     store::Store,
     text, wire,
 };
@@ -34,7 +35,6 @@ const SWEEP_MINUTES: usize = 30;
 const SWEEP_PAGES: usize = 2;
 /// Bookkeeping rows never expire on their own.
 const BOOKKEEPING_EXPIRATION: i64 = i64::MAX / 2;
-const SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub(super) const ARGUMENT_BYTES: usize = 64 * 1024;
 
 #[cfg(test)]
@@ -57,30 +57,25 @@ where
         &'static super::store::Store<DB>,
         &'static serde_json::Value,
         &'static super::QueryTaskConfig,
+        QueryReader<'static>,
         &'static poll_requests::PollKeys,
     );
-    let outer = size_of_future(|(store, body, cfg, keys): Args<DB>| {
+    let outer = size_of_future(|(store, body, cfg, reader, keys): Args<DB>| {
         store.coordinated_query_poll(
             body,
             cfg,
-            QueryReader {
-                proof: "",
-                flag_protocol: false,
-            },
+            reader,
             None,
             0,
             tokio::time::Instant::now(),
             keys,
         )
     });
-    let inner = size_of_future(|(store, body, cfg, keys): Args<DB>| {
+    let inner = size_of_future(|(store, body, cfg, reader, keys): Args<DB>| {
         store.coordinated_query_poll_inner(
             body,
             cfg,
-            QueryReader {
-                proof: "",
-                flag_protocol: false,
-            },
+            reader,
             None,
             0,
             tokio::time::Instant::now(),
@@ -110,6 +105,7 @@ enum QueryClaim {
 struct QueryReader<'a> {
     proof: &'a str,
     flag_protocol: bool,
+    pages: PageRequest,
 }
 
 #[derive(Clone, Copy)]
@@ -121,7 +117,7 @@ struct QueryProjection {
 enum QueryHistory {
     Ready,
     Incompatible,
-    Failed,
+    Pruned,
 }
 
 /// Private handoff from the immediate poll after it checked this proof,
@@ -132,6 +128,8 @@ struct CheckedQueryPoll<'a> {
 
 pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,w.capabilities,w.capability_manifest,w.build_id,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
 const STAGED_PATCH_REFUSALS: &str = "_server_staged_patch_refusals";
+/// The history through the query's end needs a reader of SDK behavior flags.
+const FLAGS_READER_REQUIRED: &str = "_server_flags_reader_required";
 
 const LEASED_WORKFLOW_TASKS: &str = "SELECT COUNT(*) FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='leased' AND (lease_expires_at IS NULL OR lease_expires_at>$2)";
 
@@ -866,21 +864,10 @@ where
             tx.commit().await?;
             return Ok(QueryAttempt::Full { run_id, queue });
         }
-        // Native delivers one bounded history page; a run already past it
-        // cannot be queried.
-        let (history, next) = Self::history_page_connection(&mut tx, &run_id, 0, 1000).await?;
         // Retention may have pruned the run since the first read.
-        let pruned = DB::optional_instant(&run, "details_pruned_at")?.is_some();
-        if history.is_empty() || pruned {
-            return Err(history_unavailable(workflow_id, &run_id, name, &status, pruned));
+        if DB::optional_instant(&run, "details_pruned_at")?.is_some() {
+            return Err(history_unavailable(workflow_id, &run_id, name, &status, true));
         }
-        if next.is_some() || serde_json::to_vec(&history)?.len() > SNAPSHOT_BYTES {
-            return Err(refuse(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "query_snapshot_exceeds_budget",
-            ));
-        }
-        drop(history);
         let task_id = super::store::id();
         let key = key(&task_id)?;
         let (deadline, retained_until) = config.timing(wait.arrived)?;
@@ -889,7 +876,7 @@ where
             "namespace":self.namespace.as_ref(),"workflow_id":workflow_id,"run_id":run_id,
             "workflow_type":DB::string(&run,"workflow_type")?,"workflow_class":DB::string(&run,"workflow_class")?,
             "task_queue":DB::string(&run,"queue")?,"payload_codec":"avro","query_name":name,
-            "workflow_arguments":wire(&DB::string(&run,"arguments")?),"query_arguments":wire(&arguments),
+            "query_arguments":wire(&arguments),
             "run_status":status,"last_history_sequence":observed,
             "history_observed_sequence":observed,"history_cutoff_sequence":cutoff,
             "query_admitted_at":authority::wire(admitted),"query_deadline_at":authority::wire(deadline),
@@ -914,12 +901,6 @@ where
             }
         }
         authority::expire(&mut task, authority::now())?;
-        if serde_json::to_vec(&task)?.len() > SNAPSHOT_BYTES {
-            return Err(refuse(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "query_snapshot_exceeds_budget",
-            ));
-        }
         Self::query(DB::QUERY_CACHE_INSERT)
             .bind(&key)
             .bind(task.to_string())
@@ -967,7 +948,6 @@ where
                     let status = match task["failure"]["reason"].as_str() {
                         Some("rejected_unknown_query") => StatusCode::NOT_FOUND,
                         Some("invalid_query_arguments") => StatusCode::UNPROCESSABLE_ENTITY,
-                        Some("query_snapshot_exceeds_budget") => StatusCode::PAYLOAD_TOO_LARGE,
                         _ => StatusCode::CONFLICT,
                     };
                     let mut body = task["failure"].clone();
@@ -1049,11 +1029,15 @@ where
         Ok(query_refusal(StatusCode::GATEWAY_TIMEOUT, workflow_id, run_id, name, reason, &message))
     }
 
-    pub(super) async fn poll_query(&self, body: Value, config: &QueryTaskConfig, protocol: &str) -> Result<Value> {
-        let owner = text(&body, "worker_id")?;
+    pub(super) async fn poll_query(
+        &self, body: Value, config: &QueryTaskConfig, protocol: &str,
+    ) -> Result<Value> {
+        let body = &body;
+        let pages = PageRequest::read(body, config.history_pages())?;
+        let owner = text(body, "worker_id")?;
         // Admission reads share one budgeted probe connection (Server #1355).
         let mut admission = self.probe_connection().await?;
-        self.refuse_draining_worker_on(admission.get(), owner, text(&body, "task_queue")?).await?;
+        self.refuse_draining_worker_on(admission.get(), owner, text(body, "task_queue")?).await?;
         // `queryPollTimeoutSeconds`: the requested wait, or the worker poll
         // wait (DW_WORKER_POLL_TIMEOUT), capped by DW_QUERY_TASK_POLL_TIMEOUT.
         let timeout = match body.get("timeout_seconds") {
@@ -1070,7 +1054,7 @@ where
         let request_id = body
             .get("poll_request_id")
             .filter(|value| !value.is_null())
-            .map(|_| text(&body, "poll_request_id"))
+            .map(|_| text(body, "poll_request_id"))
             .transpose()?;
         let Some(proof) =
             Self::query_worker_proof(admission.get(), self.namespace.as_ref(), owner, config).await?
@@ -1078,21 +1062,21 @@ where
             return Ok(poll_result(None, "stale_worker_registration"));
         };
         // `WorkerPollFence`, as for workflow and activity polls.
-        let fence = match self.admit_worker_poll_on(admission.get(), owner, text(&body, "task_queue")?).await? {
+        let fence = match self.admit_worker_poll_on(admission.get(), owner, text(body, "task_queue")?).await? {
             super::worker_poll_fence::PollAdmission::Stale => return Ok(poll_result(None, "stale_worker_registration")),
             super::worker_poll_fence::PollAdmission::Fenced(fence) => Some(fence),
             super::worker_poll_fence::PollAdmission::Unregistered => None,
         };
         admission.finish().await;
-        let reader = QueryReader { proof: &proof, flag_protocol: protocol == super::workflow_turns::PROTOCOL_VERSION };
+        let reader = QueryReader { proof: &proof, flag_protocol: protocol == super::workflow_turns::PROTOCOL_VERSION, pages };
         match request_id {
             None => {
-                self.wait_for_query(&body, config, reader, fence.as_ref(), timeout, deadline, None)
+                self.wait_for_query(body, config, reader, fence.as_ref(), timeout, deadline, None)
                     .await
             }
             Some(request_id) => {
-                let keys = self.poll_keys(&body, request_id).await?;
-                self.coordinated_query_poll(&body, config, reader, fence.as_ref(), timeout, deadline, &keys)
+                let keys = self.poll_keys(body, request_id).await?;
+                self.coordinated_query_poll(body, config, reader, fence.as_ref(), timeout, deadline, &keys)
                     .await
             }
         }
@@ -1239,13 +1223,22 @@ where
         Ok(rows.pop().map(|row| (row, digest)))
     }
 
-    fn query_delivery(task: &Value) -> Value {
+    /// The task as its worker gets it: with the run's arguments and the first
+    /// page of its history, which the row doesn't hold, and without what only
+    /// the Server needs. A query whose run can't be read isn't handed out.
+    async fn query_delivery(connection: &mut DB::Connection, task: &Value, pages: PageRequest) -> Result<Value> {
         let mut delivered = task.clone();
+        let run = Self::query("SELECT arguments FROM workflow_runs WHERE id=$1")
+            .bind(text(task, "run_id")?).fetch_one(&mut *connection).await?;
+        delivered["workflow_arguments"] = wire(&DB::string(&run, "arguments")?);
+        let extent = Self::query_extent(task, task["history_after_sequence"].as_i64().unwrap_or(0))?;
+        Self::write_replay_page(connection, extent, pages, &mut delivered).await?;
         for field in [
             "receipt_expires_at",
             "terminal_receipt",
             "registration_incarnation",
             STAGED_PATCH_REFUSALS,
+            FLAGS_READER_REQUIRED,
             "legacy_refusal_at",
             "poll_request_id",
         ] {
@@ -1255,7 +1248,7 @@ where
                 .remove(field);
         }
         delivered["server_time"] = json!(authority::wire(authority::now()));
-        delivered
+        Ok(delivered)
     }
 
     /// Whether a held query poll should claim again. `proof` is the
@@ -1512,13 +1505,12 @@ where
                 if existing_owner == owner
                     && request_id.is_some_and(|id| task["poll_request_id"] == id)
                 {
-                    if super::sdk_behavior_flags::snapshot_contains_activation(&task["history_events"])
+                    if task[FLAGS_READER_REQUIRED] == true
                         && !projection.flags
                     {
                         continue;
                     }
-                    let delivered = Self::query_delivery(&task);
-                    return Ok(QueryClaim::Task(delivered));
+                    return Ok(QueryClaim::Task(Self::query_delivery(&mut **tx, &task, reader.pages).await?));
                 }
                 continue;
             }
@@ -1528,10 +1520,10 @@ where
                 }
                 continue;
             }
-            match Self::query_delivery_history(tx, &mut task, projection).await? {
+            match Self::fix_query_history(tx, &mut task, &worker, projection).await? {
                 QueryHistory::Ready => {}
                 QueryHistory::Incompatible => continue,
-                QueryHistory::Failed => {
+                QueryHistory::Pruned => {
                     Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
                     continue;
                 }
@@ -1553,7 +1545,7 @@ where
             task["registration_incarnation"] = json!(proof);
             task["poll_request_id"] = request_id.map_or(Value::Null, |id| json!(id));
             Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
-            return Ok(QueryClaim::Task(Self::query_delivery(&task)));
+            return Ok(QueryClaim::Task(Self::query_delivery(&mut **tx, &task, reader.pages).await?));
         }
         tx.handing_out = None;
         // The caller commits cleanup even when no compatible task is found.
@@ -1675,74 +1667,98 @@ where
         Ok(Some(QueryProjection { turns: project_turns, flags }))
     }
 
-    async fn query_delivery_history(conn: &mut DB::Connection, task: &mut Value, eligibility: QueryProjection) -> Result<QueryHistory> {
+    /// Fixes the history that this claim's worker replays: its end, and the
+    /// event after which the worker needs it. The pages are read later.
+    async fn fix_query_history(
+        conn: &mut DB::Connection, task: &mut Value, worker: &DB::Row, eligibility: QueryProjection,
+    ) -> Result<QueryHistory> {
         let run_id = task["run_id"].as_str().unwrap_or_default().to_owned();
-        let run = Self::query("SELECT id,workflow_instance_id,started_at,status,last_history_sequence FROM workflow_runs WHERE id=$1")
+        let run = Self::query("SELECT id,workflow_instance_id,started_at,status,last_history_sequence,details_pruned_at,sticky_worker_id,sticky_until FROM workflow_runs WHERE id=$1")
             .bind(&run_id)
             .fetch_one(&mut *conn)
             .await?;
+        // A run pruned after admission has no history to replay (Server #587).
+        if DB::optional_instant(&run, "details_pruned_at")?.is_some() {
+            task["status"] = json!("failed");
+            task["failure"] = json!({"reason":"query_history_unavailable",
+                "message":"The run's history is no longer retained."});
+            return Ok(QueryHistory::Pruned);
+        }
         let last = DB::number(&run, "last_history_sequence")?;
         let cutoff = task["history_cutoff_sequence"]
             .as_i64()
             .map(|cutoff| cutoff.min(last).max(0));
-        // Each event names the task's namespace, as on a workflow task
-        // (Server #1920). The page reads through the run's sequence above.
-        let namespace = task["namespace"].as_str().map(str::to_owned);
-        let (mut history, next) =
-            Self::task_history_page_through(conn, &run_id, 0, 1000, last, namespace.as_deref()).await?;
-        let covered = history
-            .last()
-            .and_then(|event| event["sequence"].as_i64())
-            .unwrap_or(0);
-        let replay_cut = cutoff.unwrap_or(last);
-        history.retain(|event| event["sequence"].as_i64().is_some_and(|sequence| sequence <= replay_cut));
-        // A consumed signal's late `workflow_sequence`, once the history
-        // through the cut holds its application (Server #1922).
-        Self::with_applied_signal_sequences(conn, &run_id, &mut history).await?;
-        let activated = super::sdk_behavior_flags::events_contain_activation(&history);
+        let through = cutoff.unwrap_or(last);
+        let activated = Self::has_sdk_behavior_activation_through(&mut *conn, &run_id, through).await?;
         if activated && !eligibility.flags {
             return Ok(QueryHistory::Incompatible);
         }
-        let complete = next.is_none() || covered >= replay_cut;
-        // A run pruned after admission has no history to replay (Server #587).
-        if history.is_empty() {
-            task["status"] = json!("failed");
-            task["failure"] = json!({"reason":"query_history_unavailable",
-                "message":"The run's history is no longer retained."});
-            return Ok(QueryHistory::Failed);
-        }
-        let mut bytes = serde_json::to_vec(&history)?.len();
         let fields = task.as_object_mut().expect("native query task");
         fields.shift_remove("workflow_task_turns");
         fields.shift_remove("workflow_task_turn_inputs");
         if eligibility.turns {
-            let projection = Self::workflow_turn_projection_through(conn, &run_id, replay_cut).await?;
+            let projection = Self::workflow_turn_projection_through(conn, &run_id, through).await?;
             if projection.turns.is_empty() && activated {
                 return Ok(QueryHistory::Incompatible);
             }
             if !projection.turns.is_empty() {
-                bytes = bytes.saturating_add(serde_json::to_vec(&projection.turns)?.len())
-                    .saturating_add(serde_json::to_vec(&projection.inputs)?.len());
                 task["workflow_task_turns"] = json!(projection.turns);
                 task["workflow_task_turn_inputs"] = json!(projection.inputs);
             }
         }
-        if !complete || bytes > SNAPSHOT_BYTES {
-            task["status"] = json!("failed");
-            task["failure"] = json!({"reason":"query_snapshot_exceeds_budget",
-                "message":"The run's history is larger than one query snapshot."});
-            return Ok(QueryHistory::Failed);
-        }
+        task[FLAGS_READER_REQUIRED] = json!(activated);
         task["run_status"] = json!(DB::string(&run, "status")?);
         // .github#215: the same entry instant the run's workflow tasks carry,
         // so a query that rebuilds a body which read it at entry sees it too.
         // An explicit null says this Server checked and proved no start, which
         // a worker can tell apart from an older Server that omits the key.
         task["replay_clock"] = Self::replay_clock(&mut *conn, &run).await?.unwrap_or(Value::Null);
-        task["history_events"] = json!(history);
-        task["last_history_sequence"] = json!(cutoff.unwrap_or(last));
         task["history_cutoff_sequence"] = json!(cutoff);
+        Self::fix_replay_extent(conn, worker, &run, through, super::store::now(), task).await?;
         Ok(QueryHistory::Ready)
+    }
+
+    fn query_extent(task: &Value, after: i64) -> Result<Extent<'_>> {
+        Ok(Extent {
+            run_id: text(task, "run_id")?,
+            namespace: text(task, "namespace")?,
+            after,
+            through: task["last_history_sequence"].as_i64().unwrap_or(0),
+        })
+    }
+
+    /// `POST /worker/query-tasks/{taskId}/history`: another page for the
+    /// worker that holds the query.
+    pub(super) async fn query_history(
+        &self, id: &str, body: &Value, config: &QueryTaskConfig, protocol: &str,
+    ) -> Result<Value> {
+        let request = PageRequest::read(body, config.history_pages())?;
+        let owner = text(body, "lease_owner")?;
+        let attempt = body["query_task_attempt"].as_i64().filter(|attempt| *attempt > 0)
+            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query_task_attempt"))?;
+        let mut tx = self.begin_read().await?;
+        let row = Self::query(DB::QUERY_CACHE_GET).bind(key(id)?).fetch_optional(&mut *tx).await?
+            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "query_task_not_found"))?;
+        let task = Self::cached_query(&row, id, self.namespace.as_ref())?;
+        if let Some(reason) = Self::query_claim_reason(&mut *tx, &task, owner, attempt, config).await? {
+            return Err(authority::reject_reason(reason));
+        }
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
+        if task[FLAGS_READER_REQUIRED] == true && protocol != super::workflow_turns::PROTOCOL_VERSION {
+            return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
+        }
+        let mut answer = json!({"query_task_id":id,"query_task_attempt":attempt});
+        let after = super::history_pages::decode_cursor(body["next_history_page_token"].as_str());
+        if after == 0 {
+            for field in ["workflow_task_turns", "workflow_task_turn_inputs"] {
+                if let Some(value) = task.get(field) {
+                    answer[field] = value.clone();
+                }
+            }
+        }
+        Self::write_replay_page(&mut *tx, Self::query_extent(&task, after)?, request, &mut answer).await?;
+        tx.commit().await?;
+        Ok(answer)
     }
 
     fn cached_query(row: &DB::Row, id: &str, namespace: &str) -> Result<Value> {

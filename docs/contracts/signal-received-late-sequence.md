@@ -32,10 +32,8 @@ stored in the event.
 - **When.** It is absent until the view holds the signal's application. On a
   tracked turn page, the application must be a turn input at or before the
   page's snapshot. In query and update-validation task
-  history, the application must be among the events the task delivers: the
-  `SignalApplied` naming the signal, or, in a history from before Server 3.77.0,
-  the `ConditionWaitSatisfied` naming it or the `MessageCursorAdvanced` that
-  moved the instance's message cursor to the signal's position. A query
+  history, the signal's `SignalApplied` must be at or before the task's
+  `last_history_sequence`, whichever page the worker reads. A query
   whose history cutoff comes before that transaction therefore shows no
   member, even when the signal has been applied by the time the query is
   claimed.

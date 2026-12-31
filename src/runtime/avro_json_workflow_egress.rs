@@ -64,7 +64,7 @@ pub(super) enum Surface {
     /// A workflow-task poll or offer, including an update-validation task a
     /// multiplexed poll leased.
     WorkflowPoll,
-    /// `…/workflow-tasks/{id}/history`.
+    /// `…/{id}/history` of a workflow, query or update-validation task.
     History,
     /// A completion that carries a workflow poll or a continuation tail.
     Completion,
@@ -339,9 +339,50 @@ impl<'a> Requester<'a> {
 /// The members of a history page a shorter read replaces.
 const PAGE_MEMBERS: [&str; 4] = ["history_events", "next_history_page_token", "workflow_task_turns", "workflow_task_turn_inputs"];
 
+/// The kind of task whose history a page belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PagedTask {
+    Workflow,
+    Query,
+    UpdateValidation,
+}
+
+impl PagedTask {
+    fn of(task: &Value) -> Option<Self> {
+        match task["task_kind"].as_str() {
+            Some("workflow") => Some(Self::Workflow),
+            Some("update_validation") => Some(Self::UpdateValidation),
+            _ => task.get("query_task_id").map(|_| Self::Query),
+        }
+    }
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Workflow => "task_id",
+            Self::Query => "query_task_id",
+            Self::UpdateValidation => "update_validation_task_id",
+        }
+    }
+
+    const fn attempt(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow_task_attempt",
+            Self::Query => "query_task_attempt",
+            Self::UpdateValidation => "update_validation_attempt",
+        }
+    }
+
+    /// The members a page brings. A query's or validation's turns come whole
+    /// with its first page, and no shorter page changes them.
+    fn members(self) -> &'static [&'static str] {
+        if self == Self::Workflow { &PAGE_MEMBERS } else { &PAGE_MEMBERS[..2] }
+    }
+}
+
 /// How to read a response's history page again with fewer events.
 #[derive(Clone, Debug)]
 pub(super) struct Page {
+    kind: PagedTask,
     holder: Vec<&'static str>,
     task_id: String,
     owner: String,
@@ -350,7 +391,7 @@ pub(super) struct Page {
 }
 
 impl Page {
-    /// The first page of the leased workflow task at `holder` in `answer`.
+    /// The first page of the leased task at `holder` in `answer`.
     /// A sticky suffix of a workflow-turn history starts at a cursor no
     /// history request can name, so that page cannot be shortened.
     pub(super) fn first(answer: &Value, holder: &[&'static str]) -> Option<Self> {
@@ -358,12 +399,11 @@ impl Page {
         for key in holder {
             task = task.get(*key)?;
         }
-        if task.get("task_kind").and_then(Value::as_str) != Some("workflow") || task.get("next_history_page_token").is_none() {
-            return None;
-        }
+        let kind = PagedTask::of(task)?;
+        task.get("next_history_page_token")?;
         let after = task["history_after_sequence"].as_i64().unwrap_or(0);
         let start = if after > 0 {
-            if task.get("workflow_task_turns").is_some() {
+            if kind == PagedTask::Workflow && task.get("workflow_task_turns").is_some() {
                 return None;
             }
             json!(STANDARD.encode(after.to_string()))
@@ -371,27 +411,29 @@ impl Page {
             Value::Null
         };
         Some(Self {
+            kind,
             holder: holder.to_vec(),
-            task_id: task["task_id"].as_str()?.to_owned(),
+            task_id: task[kind.id()].as_str()?.to_owned(),
             owner: task["lease_owner"].as_str()?.to_owned(),
-            attempt: task["workflow_task_attempt"].clone(),
+            attempt: task[kind.attempt()].clone(),
             start,
         })
     }
 
     /// The page a `…/history` request read.
-    pub(super) fn requested(task_id: &str, body: &Value) -> Option<Self> {
+    pub(super) fn requested(kind: PagedTask, task_id: &str, body: &Value) -> Option<Self> {
         Some(Self {
+            kind,
             holder: Vec::new(),
             task_id: task_id.to_owned(),
             owner: body["lease_owner"].as_str()?.to_owned(),
-            attempt: body["workflow_task_attempt"].clone(),
+            attempt: body[kind.attempt()].clone(),
             start: body.get("next_history_page_token").cloned().unwrap_or(Value::Null),
         })
     }
 
     fn request(&self, size: usize, token: &str) -> Value {
-        json!({"lease_owner": self.owner, "workflow_task_attempt": self.attempt, "next_history_page_token": self.start,
+        json!({"lease_owner": self.owner, self.kind.attempt(): self.attempt, "next_history_page_token": self.start,
             "history_page_size": size, "registration_token": token})
     }
 
@@ -400,7 +442,7 @@ impl Page {
         let holder = member_mut(answer, &self.holder).and_then(Value::as_object_mut).ok_or(Reason::Unavailable)?;
         holder.remove("history_events_compressed");
         holder.remove("history_events_encoding");
-        for member in PAGE_MEMBERS {
+        for &member in self.kind.members() {
             match read.get(member) {
                 Some(value) => { holder.insert(member.to_owned(), value.clone()); }
                 None => { holder.remove(member); }
@@ -485,8 +527,13 @@ impl super::Runtime {
                 }
                 Attempt::Shorten(count) => {
                     let page = page.as_ref().ok_or(Reason::ResponseOverBudget)?;
-                    let read = self.task_history(&page.task_id, page.request(count, requester.token), self.history_pages(), protocol)
-                        .await.map_err(|_| Reason::Unavailable)?;
+                    let request = page.request(count, requester.token);
+                    let read = match page.kind {
+                        PagedTask::Workflow => self.task_history(&page.task_id, request, self.history_pages(), protocol).await,
+                        PagedTask::Query => self.query_history(&page.task_id, request, protocol).await,
+                        PagedTask::UpdateValidation => self.update_validation_history(&page.task_id, request, protocol).await
+                            .map(|(_, read)| read),
+                    }.map_err(|_| Reason::Unavailable)?;
                     page.splice(&mut source, &read)?;
                 }
             }

@@ -69,6 +69,10 @@ pub(super) fn worker_registration_retention(configured: i64, stale_after: i64) -
 }
 
 impl QueryTaskConfig {
+    pub(super) fn history_pages(&self) -> super::history_pages::HistoryPages {
+        super::history_pages::HistoryPages { default: self.history_page_size_default, max: self.history_page_size_max }
+    }
+
     pub(super) fn from_env() -> Self {
         use crate::settings::integer;
         let poll = integer("DW_WORKER_POLL_TIMEOUT").unwrap_or(30);
@@ -237,9 +241,7 @@ pub(super) fn claim_reason(
 
 pub(super) fn discard_snapshot(task: &mut Value) {
     if let Some(object) = task.as_object_mut() {
-        for field in ["history_events", "workflow_arguments", "query_arguments"] {
-            object.remove(field);
-        }
+        object.remove("query_arguments");
         if let Some(protected) = object.get_mut("protected_query").and_then(Value::as_object_mut) {
             protected.remove("contract");
         }
@@ -311,7 +313,7 @@ mod tests {
         ] {
             let mut task = json!({"status":"leased","deadline":9999999999_i64,"query_admitted_at":wire(time),
                 "query_deadline_at":unavailable,"receipt_expires_at":wire(time+chrono::Duration::seconds(120)),
-                "history_events":[{"must_not_be_consumed":true}]});
+                "query_arguments":"must_not_be_consumed"});
             assert_eq!(
                 claim_reason(&task, "worker", 1, time),
                 Some("query_deadline_unavailable")
@@ -322,7 +324,7 @@ mod tests {
             assert_eq!(task, once);
             assert_eq!(task["status"], "failed");
             assert_eq!(task["query_admitted_at"], wire(time));
-            assert!(task.get("history_events").is_none());
+            assert!(task.get("query_arguments").is_none());
             assert_eq!(
                 timestamp(&task["receipt_expires_at"]),
                 Some(time + chrono::Duration::seconds(120))

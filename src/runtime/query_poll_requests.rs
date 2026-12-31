@@ -271,11 +271,11 @@ where
         });
         let response = match deliverable {
             Some(task) if !reader.flag_protocol
-                && super::super::sdk_behavior_flags::snapshot_contains_activation(&task["history_events"]) =>
+                && task[super::FLAGS_READER_REQUIRED] == true =>
             {
                 poll_result(None, "empty")
             }
-            Some(task) => poll_result(Some(Self::query_delivery(task)), "leased"),
+            Some(task) => poll_result(Some(Self::query_delivery(&mut **tx, task, reader.pages).await?), "leased"),
             None => {
                 Self::put_poll_row(
                     tx,

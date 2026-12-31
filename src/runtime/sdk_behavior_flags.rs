@@ -54,10 +54,6 @@ fn claim_matches_reader(payload: &Value, token: &str) -> bool {
     payload[CLAIM_INCARNATION] == super::worker_sessions::incarnation_digest(token)
 }
 
-pub(super) fn snapshot_contains_activation(history: &Value) -> bool {
-    history.as_array().is_some_and(|events| events_contain_activation(events))
-}
-
 pub(super) fn events_contain_activation(events: &[Value]) -> bool {
     events.iter().any(|event| event["event_type"] == ACTIVATED)
 }

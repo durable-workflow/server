@@ -377,7 +377,7 @@ impl Operation<'_> {
                  query_not_found rejected_unknown_query invalid_query_arguments workflow_definition_unavailable \
                  query_rejected query_worker_unavailable query_worker_incompatible \
                  query_task_queue_full query_task_queue_unavailable query_task_not_claimed \
-                 query_worker_execution_timeout query_worker_timeout query_snapshot_exceeds_budget \
+                 query_worker_execution_timeout query_worker_timeout \
                  query_task_timed_out query_outcome_unavailable query_codec_unavailable \
                  v1_projection_read_only",
             ),
@@ -532,7 +532,7 @@ mod tests {
             ),
             (
                 Operation::Query("q"),
-                &["instance_not_found", "query_snapshot_exceeds_budget", "query_task_timed_out", "query_outcome_unavailable"],
+                &["instance_not_found", "query_task_timed_out", "query_outcome_unavailable"],
             ),
             (
                 Operation::Signal("s"),

@@ -9,7 +9,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -407,11 +406,19 @@ pub fn router(runtime: Runtime) -> Router {
             get(query_status),
         )
         .route(
+            "/api/worker/query-tasks/{task_id}/history",
+            post(query_history),
+        )
+        .route(
             "/api/worker/query-tasks/{task_id}/complete",
             post(complete_query),
         )
         .route("/api/worker/query-tasks/{task_id}/fail", post(fail_query))
         .route("/api/worker/update-validation-tasks/poll", post(poll_update_validation))
+        .route(
+            "/api/worker/update-validation-tasks/{task_id}/history",
+            post(update_validation_history),
+        )
         .route(
             "/api/worker/update-validation-tasks/{task_id}/approve",
             post(approve_update_validation),
@@ -745,8 +752,8 @@ async fn guard(State(runtime): State<Runtime>, mut request: Request, next: Next)
     let flag_reader_route = runtime.workflow_turn_mode().reads_sdk_behavior_flags()
         && match (request.method().as_str(), path.split('/').collect::<Vec<_>>().as_slice()) {
             ("POST", ["", "api", "worker", "query-tasks" | "update-validation-tasks", "poll"]) => true,
-            ("POST", ["", "api", "worker", "query-tasks", _, "complete" | "fail"]) => true,
-            ("POST", ["", "api", "worker", "update-validation-tasks", _, "approve" | "reject"]) => true,
+            ("POST", ["", "api", "worker", "query-tasks", _, "history" | "complete" | "fail"]) => true,
+            ("POST", ["", "api", "worker", "update-validation-tasks", _, "history" | "approve" | "reject"]) => true,
             ("GET", ["", "api", "worker", "query-tasks", _, "status"]) => true,
             _ => false,
         };
@@ -2107,7 +2114,7 @@ async fn history(
         ));
     }
     // Match the current public history cursor's sequence/base64 contract.
-    let after = decode_cursor(query.next_page_token.as_deref());
+    let after = super::history_pages::decode_cursor(query.next_page_token.as_deref());
     const RULES: &super::validation::Rules = &[("wait_new_event", &[Rule::Nullable, Rule::Boolean])];
     let wait = super::validation::query_fields(query.wait_new_event.as_deref().map(|text| ("wait_new_event", text)), RULES);
     super::validation::validate(&wait, RULES)?;
@@ -2123,15 +2130,6 @@ async fn history(
     ))
 }
 
-pub(super) fn decode_cursor(token: Option<&str>) -> i64 {
-    token
-        .and_then(|v| STANDARD.decode(v).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|n| *n >= 0)
-        .unwrap_or(0)
-}
-
 async fn task_history(
     Extension(runtime): Extension<Runtime>,
     Path(task_id): Path<String>,
@@ -2141,7 +2139,7 @@ async fn task_history(
     let pages = runtime.history_pages();
     let request = body.clone();
     let answer = runtime.task_history(&task_id, body, pages, request_protocol(&headers)?).await?;
-    let page = super::avro_json_workflow_egress::Page::requested(&task_id, &request);
+    let page = super::avro_json_workflow_egress::Page::requested(super::avro_json_workflow_egress::PagedTask::Workflow, &task_id, &request);
     Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::History,
         StatusCode::OK, answer, page).await)
 }
@@ -3167,9 +3165,24 @@ async fn poll_update_validation(
         return Box::pin(strict_workflow_poll(&runtime, &headers, body, protocol, StrictPoll::UpdateValidation, wait)).await;
     }
     let request = body.clone();
-    let answer = runtime.poll_update_validation(body, protocol).await.map_err(worker_refusal)?;
+    let answer = worker_response(runtime.poll_update_validation(body, protocol).await.map_err(worker_refusal)?);
+    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
     Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::UpdateValidation,
-        StatusCode::OK, worker_response(answer), None).await)
+        StatusCode::OK, answer, page).await)
+}
+
+async fn update_validation_history(
+    Extension(runtime): Extension<Runtime>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response> {
+    use super::avro_json_workflow_egress::{Page, PagedTask, Surface};
+    let protocol = request_protocol(&headers)?;
+    let request = body.clone();
+    let (status, answer) = runtime.update_validation_history(&task_id, body, protocol).await.map_err(worker_refusal)?;
+    let page = Page::requested(PagedTask::UpdateValidation, &task_id, &request);
+    Ok(workflow_task_response(&runtime, &headers, &request, Surface::History, status, worker_response(answer), page).await)
 }
 
 async fn approve_update_validation(
@@ -3963,8 +3976,21 @@ async fn poll_query(
     }
     let request = body.clone();
     let answer = runtime.poll_query(body, request_protocol(&headers)?).await?;
+    let page = super::avro_json_workflow_egress::Page::first(&answer, &["task"]);
     Ok(workflow_task_response(&runtime, &headers, &request, super::avro_json_workflow_egress::Surface::Query,
-        StatusCode::OK, answer, None).await)
+        StatusCode::OK, answer, page).await)
+}
+async fn query_history(
+    Extension(runtime): Extension<Runtime>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response> {
+    use super::avro_json_workflow_egress::{Page, PagedTask, Surface};
+    let request = body.clone();
+    let answer = runtime.query_history(&task_id, body, request_protocol(&headers)?).await?;
+    let page = Page::requested(PagedTask::Query, &task_id, &request);
+    Ok(workflow_task_response(&runtime, &headers, &request, Surface::History, StatusCode::OK, answer, page).await)
 }
 async fn complete_query(
     Extension(runtime): Extension<Runtime>,

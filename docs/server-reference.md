@@ -1560,7 +1560,6 @@ Every query failure has the query response shape (`workflow_id`, `run_id`,
 | 409 | `query_worker_unavailable` | No active worker on the task queue accepts query tasks. The request first waits up to `DW_QUERY_TASK_TIMEOUT` for one to register. Start or register a query-capable worker. |
 | 409 | `query_worker_incompatible` | Query-capable workers exist, but none advertise the workflow type, the run's build compatibility or its recorded definition fingerprint. Refused at once. Deploy a compatible worker. |
 | 429 | `query_task_queue_full` | Too many queries were open for the whole wait. Of one namespace, each Server process has 16 open at a time and all processes together 64; the next waits up to `DW_QUERY_TASK_TIMEOUT` for its place, first come, first served. Safe to retry. |
-| 413 | `query_snapshot_exceeds_budget` | The run's history is larger than one query snapshot. |
 | 409 | worker-supplied, default `query_rejected` | The worker failed the query; `message` carries its explanation. |
 | 504 | `query_task_not_claimed` | No compatible worker claimed the query before its deadline, for example because every worker was busy. If the route disappeared meanwhile, the route's 409 reason is returned instead. Safe to retry. |
 | 504 | `query_worker_execution_timeout` | A worker claimed the query but did not answer before the deadline, for example during a long replay. The message names the worker. Retry, or raise `DW_QUERY_TASK_TIMEOUT` for runs with long histories. |
@@ -1573,6 +1572,20 @@ default 30-second worker poll. It counts from the request, so a wait for a
 worker or for a place shortens the time for the answer. A worker's lease on a query task is
 `DW_QUERY_TASK_LEASE_TIMEOUT` and never extends that deadline. A timed-out
 query is not resumed; submit it again as a new query.
+
+A query and an update validation replay the run up to `last_history_sequence`,
+which stays the same even if the run goes on. The worker reads that history as
+it reads a workflow task's:
+
+- The task brings the first page. `POST /api/worker/query-tasks/{id}/history`
+  and `POST /api/worker/update-validation-tasks/{id}/history` bring the others,
+  until `next_history_page_token` is `null`.
+- A worker with `sticky_history_suffix` that still has the run gets only the
+  events after `history_after_sequence`.
+- Reading a page renews no lease. A validation's lease is that of a workflow
+  task, `DW_WORKFLOW_TASK_TIMEOUT`.
+- A worker whose last event isn't `last_history_sequence` reports a failure. It
+  never answers from a part of the history.
 
 A signal or update `request_id` is a durable command key on the workflow
 instance (native Server 3.9.0 and later, advertised as
@@ -3865,7 +3878,7 @@ a setting, restart or replace every Server process that uses it.
 | `DW_QUERY_TASK_TIMEOUT` | `min(max(DW_WORKER_POLL_TIMEOUT + 15, 40), 55)` | Seconds the control plane waits for a worker query response. The default covers one worker long-poll cycle plus dispatch grace, while the 55-second ceiling preserves time to return a structured failure before the standard client transport deadline. |
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |
 | `DW_QUERY_TASK_TTL_SECONDS` | `180` | Retention floor for query-task result rows. Effective retention is `max(60, DW_QUERY_TASK_TTL_SECONDS, DW_QUERY_TASK_TIMEOUT + max(1, DW_QUERY_TASK_LEASE_TIMEOUT) + 60)` seconds. Retention does not extend query execution authority. |
-| `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). Don't go below 15 with PHP workers up to 3.70.0: during a local activity they renew the task every 10 seconds, so with less they lose it, and the activity can run again. |
+| `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Seconds that a worker holds a workflow task or an update validation. Don't go below 15 with PHP workers up to 3.70.0: during a local activity they renew the task every 10 seconds, so with less they lose it, and the activity can run again. |
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, from 1 to 86400 seconds. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
@@ -3884,7 +3897,6 @@ a setting, restart or replace every Server process that uses it.
 | `DW_EXTERNAL_PAYLOAD_NAMESPACE_OVERRIDES` | `{}` | JSON object with a namespace's own limits, such as `{"billing":{"max_bytes":1073741824,"max_objects":10000}}`. |
 | `DW_STORAGE_ADMISSION_FILE`, `DW_STORAGE_ADMISSION_SOURCE`, `DW_STORAGE_ADMISSION_MAX_AGE_SECONDS` | (unset), (unset), `15` | Stop new work before the disk is full. See [storage admission](storage-admission.md). |
 | `DW_UPDATE_VALIDATION_TIMEOUT` | `10` | Seconds an update waits for a worker to validate it. |
-| `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` | `5` | Seconds a worker has to answer a validation task it claimed. |
 | `DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` | `200` | Prepared statements kept on each MySQL, MariaDB or PostgreSQL connection, from 0 to 4095. See [prepared statements](database.md#prepared-statements). |
 | `DW_NATIVE_POLL_SWEEP_INTERVAL_MS`, `DW_NATIVE_POLL_SWEEP_BATCH_SIZE` | `1000`, `256` | How often expired poll answers are deleted, and how many at a time. |
 | `DW_MAX_PENDING_ACTIVITIES` | `2000` | Advertised as `limits.max_pending_activities` in cluster discovery. The per-run cap native enforces is `DW_V2_LIMIT_PENDING_ACTIVITIES`. |
