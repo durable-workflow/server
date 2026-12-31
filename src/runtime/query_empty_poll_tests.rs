@@ -39,7 +39,7 @@ store_methods! {
             "workflow_task_attempt":task["task"]["workflow_task_attempt"],
             "commands":[{"type":"complete_workflow","result":input()}]}),
             Arc::new(Semaphore::new(1)), Default::default(), None,
-            crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 },
+            crate::runtime::carried_polls::Config { protocol: Some("1.20"), pages: Default::default() },
             Default::default(), None).await.unwrap();
         // One locked poll starts the receipt sweep's mark and reserves the poll-row sweep.
         let warm = self.poll_query(body("warm"), &config(), "1.20").await.unwrap();

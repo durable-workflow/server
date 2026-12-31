@@ -26,7 +26,7 @@ store_methods! {
                         "retry_policy":{"max_attempts":2,"backoff_seconds":[]},
                         "start_to_close_timeout":120,"schedule_to_close_timeout":600,"heartbeat_timeout":300}]}),
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
-                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
+                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()},
                 Default::default(), None).await.unwrap();
             let activity = Self::query("SELECT id FROM activity_executions WHERE workflow_run_id=$1")
                 .bind(run_id).fetch_one(&self.pool).await.unwrap();
@@ -94,7 +94,7 @@ store_methods! {
             let body = json!({"lease_owner":worker,"activity_attempt_id":task["activity_attempt_id"],"result":result});
             let (answer, counts) = super::sql_counts::measure(self.complete_activity(
                 task["task_id"].as_str().unwrap(), body.clone(), None,
-                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30})).await;
+                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()})).await;
             assert_eq!(answer.unwrap()["recorded"], true);
             assert_eq!(counts.count("SELECT * FROM activity_executions WHERE id=$1"), 0,
                 "completion must not reread the row it just updated");
@@ -138,7 +138,7 @@ store_methods! {
             changed["result"] = json!({"codec":"avro","blob":input});
             for repeat in [body.clone(), changed] {
                 let error = self.complete_activity(task["task_id"].as_str().unwrap(), repeat, None,
-                    super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30}).await.unwrap_err();
+                    super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()}).await.unwrap_err();
                 match error {
                     super::RuntimeError::Protocol {status, response} => {
                         assert_eq!(status, axum::http::StatusCode::CONFLICT);
@@ -188,7 +188,7 @@ store_methods! {
                 task["task_id"].as_str().unwrap(),json!({"lease_owner":worker,
                     "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands}),
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
-                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
+                super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()},
                 Default::default(), None)).await;
             let answer = answer.unwrap();
             assert_eq!(answer["recorded"],true);
@@ -254,7 +254,7 @@ store_methods! {
                 let (answer,count) = super::sql_counts::measure(self.complete_or_checkpoint(
                     task["task_id"].as_str().unwrap(),body,
                     std::sync::Arc::new(tokio::sync::Semaphore::new(1)),Default::default(),None,
-                    super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default(),default_wait:30},
+                    super::carried_polls::Config {protocol:Some("1.20"),pages:Default::default()},
                     Default::default(), None)).await;
                 let answer = answer.unwrap();
                 assert_eq!(answer["recorded"],true,"{answer}");
@@ -614,7 +614,7 @@ async fn sqlite_poll_cache_writes_use_one_statement_and_rollback() {
     store.qualify_authored_run_sequences().await;
     store.qualify_transaction_run_tags().await;
     store.qualify_query_poll_cache_writes().await;
-    store.qualify_workflow_poll_cache_writes().await;
+    store.qualify_remembered_workflow_polls().await;
     store.qualify_summary_projection_bytes().await;
     store.qualify_summary_history_pages().await;
     store.qualify_resumed_summaries().await;

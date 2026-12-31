@@ -109,7 +109,7 @@ impl Stall {
             "commands":[{"type":"schedule_activity","activity_type":"act","arguments":arguments,
                 "start_to_close_timeout":120,"schedule_to_close_timeout":600}]
         }), Arc::new(tokio::sync::Semaphore::new(1)), Default::default(), None,
-            super::super::carried_polls::Config { protocol:Some("1.20"), pages:Default::default(), default_wait:30 },
+            super::super::carried_polls::Config { protocol:Some("1.20"), pages:Default::default() },
             Default::default(), None).await.unwrap();
         assert_eq!(result["created_task_ids"].as_array().unwrap().len(), 1);
     }
@@ -376,7 +376,7 @@ async fn qualification_update_validation_probe_leaves_registration_a_connection_
         let store = stall.store.clone();
         let body = json!({"worker_id":"stall-validation","task_queue":"stall-validation","timeout_seconds":8,"poll_request_id":request});
         stall.polls.push(tokio::spawn(async move {
-            store.poll_task_kinds(&body, &["workflow", "update_validation"], "1.20", Default::default(), 8, 30).await
+            store.poll_task_kinds(&body, &["workflow", "update_validation"], "1.20", Default::default(), 8).await
                 .map(|_| Value::Null)
         }));
         pause.reached.await.unwrap();

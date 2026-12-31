@@ -73,7 +73,7 @@ store_methods! {
     async fn count_poll(&self, id: &str, multiplexed: bool) -> Value {
         let body = json!({"worker_id":"count-worker","task_queue":"counted","poll_request_id":id,"timeout_seconds":0});
         if multiplexed {
-            match self.poll_task_kinds(&body, &["workflow","update_validation"], "1.20", Default::default(), 0, 30).await.unwrap() {
+            match self.poll_task_kinds(&body, &["workflow","update_validation"], "1.20", Default::default(), 0).await.unwrap() {
                 super::update_validation::Leased::Workflow(answer) => answer,
                 _ => panic!("fixture contains no validation task"),
             }
@@ -102,20 +102,18 @@ store_methods! {
             assert_eq!(self.count_get(), usize::from(multiplexed), "a plain live lease replays in a read snapshot; multiplexed replay retains its transition");
             assert_eq!(claimed, replayed);
             self.count_reset();
+            let rows = Self::scalar("SELECT COUNT(*) FROM dw_query_cache").fetch_one(&self.pool).await.unwrap();
             let empty = self.count_poll(&format!("{name}-empty"), multiplexed).await;
             assert!(empty["task"].is_null());
-            // The probe takes one lock. Terminal receipt writing remains a
-            // separate transition, preserving the existing duplicate-race seam.
-            assert_eq!(self.count_get(), 2, "one probe plus terminal receipt");
-            self.count_reset();
-            assert_eq!(self.count_poll(&format!("{name}-empty"), multiplexed).await, empty);
-            assert_eq!(self.count_get(), 1, "cached empty answer");
+            assert_eq!(self.count_get(), 1, "one probe; the look at a duplicate's answer is a read");
+            let stored = Self::scalar("SELECT COUNT(*) FROM dw_query_cache").fetch_one(&self.pool).await.unwrap();
+            assert_eq!(stored, rows, "an empty poll stores nothing");
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE id=$1")
                 .bind(claimed["task"]["task_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
         }
         // A mismatched history high-watermark fails after the task UPDATE. That
         // lease must not be committed. The poll sets the task aside and goes on
-        // (Server #2210), and the prior request-kind binding stays.
+        // (Server #2210), and its request ID can still get the task.
         for multiplexed in [false,true] {
             let name = format!("counted-partial-claim-{multiplexed}");
             let started = self.count_start(&name).await;
@@ -128,14 +126,14 @@ store_methods! {
             self.count_reset();
             let (result, statements) = super::sql_counts::measure(async {
                 if multiplexed {
-                    self.poll_task_kinds(&body, &["workflow","update_validation"], "1.20", Default::default(), 0, 30).await.map(|_| ())
+                    self.poll_task_kinds(&body, &["workflow","update_validation"], "1.20", Default::default(), 0).await.map(|_| ())
                 } else {
                     self.poll(body.clone(), "workflow", "1.20").await.map(|_| ())
                 }
             }).await;
             result.unwrap();
             assert_eq!(statements.count_prefix("UPDATE workflow_tasks SET ready_origin_at="), 1, "the refused claim actually reached the lease write");
-            assert_eq!(self.count_get(), 4, "the probe, the mark, the second probe and the empty answer");
+            assert_eq!(self.count_get(), 3, "the probe, the mark and the second probe");
             let row = Self::query("SELECT * FROM workflow_tasks WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).fetch_one(&self.pool).await.unwrap();
             assert_eq!(DB::string(&row,"status").unwrap(), "ready");
@@ -147,21 +145,11 @@ store_methods! {
             let payload = DB::document_row(&row,"payload").unwrap();
             assert!(payload.get("_server_poll_request_id").is_none());
             assert!(payload.get(super::cooperative::CLAIM_KEY).is_none());
-            let conflict = if multiplexed {
-                self.poll(body.clone(), "workflow", "1.20").await.unwrap_err()
-            } else {
-                self.poll_task_kinds(&body, &["workflow","update_validation"], "1.20", Default::default(), 0, 30)
-                    .await.err().expect("different kinds must conflict")
-            };
-            match conflict {
-                super::RuntimeError::Protocol { response, .. } => assert_eq!(response["reason"], "poll_request_task_kinds_conflict"),
-                other => panic!("{other:?}"),
-            }
             Self::query("UPDATE workflow_runs SET last_history_sequence=$1 WHERE id=$2")
                 .bind(original).bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
             Self::query("UPDATE workflow_tasks SET available_at=NULL WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
-            let retried = self.count_poll(&format!("{name}-again"), multiplexed).await;
+            let retried = self.count_poll(&name, multiplexed).await;
             assert_eq!(retried["task"]["workflow_task_attempt"], 1);
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
@@ -173,13 +161,7 @@ store_methods! {
             let body = json!({"worker_id":"count-worker","task_queue":"counted","poll_request_id":"counted-refused","timeout_seconds":0});
             self.count_reset();
             assert!(self.poll(body.clone(), "workflow", "1.20").await.unwrap()["task"].is_null());
-            assert_eq!(self.count_get(), 4, "the probe, the mark, the second probe and the empty answer");
-            // A refused claim must not erase the already accepted kind set.
-            let error = self.poll_task_kinds(&body, &["workflow","update_validation"], "1.20", Default::default(), 0, 30).await.err().expect("the original binding must refuse different kinds");
-            match error {
-                super::RuntimeError::Protocol { response, .. } => assert_eq!(response["reason"], "poll_request_task_kinds_conflict"),
-                other => panic!("{other:?}"),
-            }
+            assert_eq!(self.count_get(), 3, "the probe, the mark and the second probe");
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
         }
@@ -448,35 +430,6 @@ store_methods! {
         tx.rollback().await.unwrap();
     }
 
-    /// Server #1683: an expired workflow poll binding is replaced by one
-    /// upsert, and the request still replays its answer exactly (W9).
-    pub(super) async fn qualify_expired_binding_replaced_in_place(&self) {
-        self.count_worker().await;
-        let name = "counted-expired-binding";
-        self.count_start(name).await;
-        let claimed = self.count_poll(name, false).await;
-        assert!(claimed["task"].is_object(), "{claimed}");
-        let request = self.workflow_poll_request("count-worker", "counted", name.into(), 30, &["workflow"]).await.unwrap();
-        self.expire_workflow_poll_binding_for_test(&request).await;
-        // The periodic expired-row sweep would delete the binding itself;
-        // keep it out of the measured poll.
-        use super::poll_sweeps::Kind;
-        let held = std::time::Instant::now() + std::time::Duration::from_secs(3600);
-        let previous = self.poll_sweeps.swap_last_for_test(Kind::Workflow, Some(held));
-        let (replayed, statements) = super::sql_counts::measure(self.count_poll(name, false)).await;
-        self.poll_sweeps.swap_last_for_test(Kind::Workflow, previous);
-        assert_eq!(replayed, claimed, "the duplicate replays the claimed answer");
-        assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0, "the expired binding is not deleted before its upsert");
-        assert_eq!(statements.count(DB::QUERY_CACHE_PUT), 1, "one upsert replaces the expired binding");
-        let binding = Self::query(DB::QUERY_CACHE_GET).bind(&request.keys.binding).fetch_one(&self.pool).await.unwrap();
-        assert!(DB::number(&binding, "expiration").unwrap() > super::store::now().timestamp());
-        assert_eq!(serde_json::from_str::<Value>(&DB::string(&binding, "value").unwrap()).unwrap(), json!({"task_kinds":["workflow"]}));
-        // A further duplicate reads the renewed binding and replays again.
-        assert_eq!(self.count_poll(name, false).await, claimed);
-        Self::query("UPDATE workflow_tasks SET status='completed' WHERE id=$1")
-            .bind(claimed["task"]["task_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
-    }
-
     pub(super) async fn qualify_query_poll_transactions(&self) {
         self.count_worker().await;
         let workflow_id = "counted-query-workflow";
@@ -485,7 +438,7 @@ store_methods! {
         self.complete_or_checkpoint(workflow["task"]["task_id"].as_str().unwrap(), json!({"lease_owner":"count-worker",
             "workflow_task_attempt":workflow["task"]["workflow_task_attempt"],
             "commands":[{"type":"complete_workflow","result":input()}]}),
-            Arc::new(Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }, Default::default(), None).await.unwrap();
+            Arc::new(Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default() }, Default::default(), None).await.unwrap();
         let config = QueryTaskConfig { timeout_seconds: 10, ..Default::default() };
         // A positive-wait query still uses the existing coordinated path but
         // finds a task immediately. It is the unchanged five-lock control.
@@ -555,7 +508,6 @@ async fn sqlite_workflow_and_query_poll_transaction_counts() {
     store.qualify_claim_history_sequence().await;
     store.qualify_fenced_registration_reuse().await;
     store.qualify_poll_registration_reads().await;
-    store.qualify_expired_binding_replaced_in_place().await;
     store.qualify_query_poll_transactions().await;
     store.close().await;
 }

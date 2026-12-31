@@ -30,7 +30,7 @@ pub(super) struct SeededTurn {
 }
 
 pub(super) fn fixture_polling() -> super::carried_polls::Config<'static> {
-    super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default(), default_wait: 30 }
+    super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default() }
 }
 
 store_methods! {
@@ -259,7 +259,7 @@ store_methods! {
             assert_eq!(counts.count(continuation_v2::CONTINUATION_PROOF_SQL), 1);
             assert_eq!(counts.count("SELECT id FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2"), 0,
                 "the indexed boundary ID is read with the pending work");
-            assert_eq!(counts.count(DB::QUERY_CACHE_PUT_PAIR), 1,
+            assert_eq!(counts.count(DB::QUERY_CACHE_PUT), 1,
                 "the carried workflow claim stores its answer once: {:#?}", entries(counts));
             assert_eq!(counts.count("INSERT INTO dw_task_completions(task_id,receipt) VALUES ($1,$2)"), 2);
             // Server #1683: the claim's census returns the start payload, one

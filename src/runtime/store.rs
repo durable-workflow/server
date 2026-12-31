@@ -3000,7 +3000,7 @@ where
                 if DB::string(row, "task_queue")? != queue {
                     return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
                 }
-                Some(self.workflow_poll_request_for(Some(row), worker_id, queue, id, default_wait, &["workflow"])?)
+                Some(self.workflow_poll_request_for(Some(row), worker_id, queue, id, &["workflow"])?)
             }
             _ => None,
         };
@@ -3193,7 +3193,7 @@ where
         encoding: Option<&'static str>,
     ) -> Result<Value> {
         if let Some(request) = poll_request
-            && let Some(lease) = self.remember_empty_workflow_poll(request, body, poll_status).await?
+            && let Some(lease) = self.duplicate_workflow_lease(request, body).await?
         {
             return replayed_poll(lease, encoding);
         }
@@ -3252,7 +3252,7 @@ where
         // A concurrent poll with the same request ID may have answered
         // already; the claim replays that answer.
         if let Some(request) = poll_request
-            && self.workflow_poll_answered(&mut *connection, &request.keys).await?
+            && self.workflow_poll_answered(&mut *connection, request).await?
         {
             return Ok(true);
         }
@@ -3429,8 +3429,7 @@ where
     }
 
     /// One first workflow probe: replay and claim while holding the same
-    /// transition lock. A refused claim rolls back to the already-validated
-    /// binding, retaining the old refusal and committed binding behavior.
+    /// transition lock.
     #[allow(clippy::too_many_arguments)]
     async fn replay_or_claim(
         &self,
@@ -3448,7 +3447,7 @@ where
         let mut probed = self.replay_or_claim_on(connection.get(), queued, body, kind, protocol_version, page, request, fence, grants).await;
         connection.finish().await;
         let mut tries = 0;
-        while let Err(super::RuntimeError::TaskFault(fault)) | Ok(FirstProbe::Claimed(Err(super::RuntimeError::TaskFault(fault)))) = probed {
+        while let Err(super::RuntimeError::TaskFault(fault)) = probed {
             if !self.go_on_without(*fault, &mut tries, until).await? {
                 return Ok(FirstProbe::Claimed(Ok(None)));
             }
@@ -3488,19 +3487,9 @@ where
         } else { None };
         tx.trace_grant = super::observability_context::granting_incarnation_digest(fence, grants.trace_registration);
         tx.strict = grants.strict;
-        let saved = tx.poll_savepoint().await?;
-        let claimed = match self.claim_with_registration(&mut tx, body, kind, protocol_version, page, Some(request), registration).await {
-            Ok(claimed) => {
-                tx.release_poll_claim().await?;
-                Ok(claimed)
-            }
-            Err(error) => {
-                tx.rollback_poll_claim(saved).await?;
-                Err(error)
-            }
-        };
+        let claimed = self.claim_with_registration(&mut tx, body, kind, protocol_version, page, Some(request), registration).await?;
         tx.commit_hand_out().await?;
-        Ok(FirstProbe::Claimed(claimed))
+        Ok(FirstProbe::Claimed(Ok(claimed)))
     }
 
     /// One claim inside the caller's transaction, which commits it: a
@@ -3882,15 +3871,13 @@ where
             _ => None,
         };
         self.sweep_poll_receipts(tx).await?;
-        // A concurrent duplicate may have leased since this poll began: the
-        // binding row, locked here, makes it wait for that one's answer. Only
+        // A concurrent duplicate may have leased since this poll began. Only
         // a workflow answer replays as a workflow claim; a multiplexed probe
         // replays a validation answer itself before claiming.
         if let Some(request) = poll_request
             && !request.replayed_in(tx)
         {
-            let cached = Self::bind_workflow_poll(tx, request).await?;
-            if let Some(answer) = self.deliverable_workflow_lease(tx, request, worker_id, queue, cached).await? {
+            if let Some(answer) = self.workflow_poll_answer(tx, request, worker_id, queue).await? {
                 if answer["task"]["task_kind"] != "update_validation" {
                     return Ok(Some(answer["task"].clone()));
                 }
