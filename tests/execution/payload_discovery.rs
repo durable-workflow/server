@@ -63,6 +63,7 @@ async fn cluster_info_discovers_runtime_payload_storage_like_php() {
             "{name} namespace transport is the worker capability");
         assert_eq!(info["limits"]["max_payload_bytes"], 2_097_152);
         assert_eq!(info["limits"]["max_workflow_task_completion_bytes"], 33_554_432);
+        assert_eq!(info["limits"]["max_update_result_bytes"], 262_144);
         assert_eq!(info["limits"]["max_memo_bytes"], 262_144);
         assert_eq!(info["limits"]["max_search_attributes"], 100);
         // Native caps operation names at their 255-character columns (#607).

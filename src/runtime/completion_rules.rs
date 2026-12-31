@@ -185,7 +185,7 @@ const RULES: &Rules = &[
     ("commands.*.workflow_stream.command_ordinal", &[STREAM, INT, min(0)]),
     ("commands.*.workflow_stream.items", &[NUL, LIST, max(100)]),
     ("commands.*.workflow_stream.items.*", &[OBJ]),
-    ("commands.*.workflow_stream.items.*.payload_reference", &[NUL, STR, max(191)]),
+    ("commands.*.workflow_stream.items.*.payload_reference", &[NO]),
     ("commands.*.workflow_stream.items.*.payload_codec", &[NUL, STR, max(64)]),
     ("commands.*.workflow_stream.items.*.idempotency_key", &[NUL, STR, max(191)]),
     ("commands.*.workflow_stream.items.*.item_type", &[NUL, STR, max(64)]),

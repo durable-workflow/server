@@ -1864,7 +1864,7 @@ impl Runtime {
         )
         .await?;
         if let Some(external) = &external {
-            prepared.arguments = external.stored();
+            prepared.keep(external.stored());
         }
         Ok((body, PreparedSignal::Plain(prepared), external))
     }
@@ -2347,7 +2347,7 @@ impl Runtime {
                 Some(prepared) if prepared.protected => prepared.blob()?,
                 _ => super::envelope(&body, "result_envelope")?,
             };
-            if result.len() > super::queries::RESULT_BYTES {
+            if result.len() > super::payload_limits::RESULT_BYTES {
                 return Err(refuse(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "query_result_exceeds_budget",
@@ -2801,6 +2801,31 @@ impl Runtime {
         }
     }
 
+    /// Checks the payloads of a request's commands, verifies every reference
+    /// among them and decodes what the store compares, before the transaction.
+    async fn prepare_commands(
+        &self, body: Value, worker: Option<&super::runtime_credentials::Principal>,
+    ) -> Result<(Value, super::external_resolution::PreparedCommands)> {
+        self.check_command_payloads(&body).await?;
+        // Service-call requests stored by reference release their transfer
+        // slot before the command references take it (Server #1746).
+        let service_requests = self.prepare_service_requests(&body, worker).await?;
+        let commands = body["commands"].as_array()
+            .filter(|commands| !commands.is_empty() || super::sdk_behavior_flags::has_additions(&body))
+            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"))?;
+        let payloads = commands.iter().flat_map(super::command_payloads::by_reference).collect();
+        let mut external = self.verify_references(payloads).await?;
+        external.service_requests = service_requests;
+        let body = super::completion_rules::canonical_payloads(body)?;
+        for (index, command) in body["commands"].as_array().into_iter().flatten().enumerate() {
+            if command["type"] == super::external_signals::COMMAND {
+                let signal = super::external_signals::prepare(self.transition_codec.clone(), command, &mut external).await?;
+                external.signals.insert(index, signal);
+            }
+        }
+        Ok((body, external))
+    }
+
     async fn complete_or_checkpoint_checked(
         &self,
         task_id: &str,
@@ -2809,27 +2834,21 @@ impl Runtime {
         protocol: Option<&str>,
         checkpoint: Option<&super::scope_checkpoint::Checkpoint>,
     ) -> Result<Value> {
-        self.check_command_payloads(&body).await?;
-        // Service-call requests stored by reference release their transfer
-        // slot before the command references take it (Server #1746).
-        let service_requests = self.prepare_service_requests(&body, worker.as_ref()).await?;
-        let mut external = self.prepare_command_payloads(&body).await?;
-        external.service_requests = service_requests;
-        let body = super::completion_rules::canonical_payloads(body)?;
+        let (body, mut external) = self.prepare_commands(body, worker.as_ref()).await?;
         if let Some(commands) = body["commands"].as_array() {
-            for (index, command) in commands
+            for command in commands
                 .iter()
-                .enumerate()
-                .filter(|(_, command)| command["type"] == "continue_as_new")
+                .filter(|command| command["type"] == "continue_as_new")
             {
-                if external.get(&(index, "arguments")).is_some_and(|payload| payload.protected) {
-                    continue;
-                }
                 if command
                     .get("arguments")
                     .is_some_and(|value| !value.is_null())
                 {
-                    let arguments = super::envelope(command, "arguments")?;
+                    let arguments = match external.get_mut(&command["arguments"]) {
+                        Some(payload) if payload.protected => continue,
+                        Some(payload) => payload.blob()?,
+                        None => super::envelope(command, "arguments")?,
+                    };
                     if !self.check_protected_payload(&arguments).await? {
                         super::queries::decode(
                             self.signal_codec.clone(), arguments, true, "invalid_continue_as_new_arguments",
@@ -2837,21 +2856,21 @@ impl Runtime {
                     }
                 }
             }
-            for (index, command) in commands
-                .iter().enumerate()
-                .filter(|(_, command)| command["type"] == "complete_update")
+            for command in commands
+                .iter()
+                .filter(|command| command["type"] == "complete_update")
             {
                 // A verified reference, protected or not, was validated when
                 // it was prepared; its size takes the inline result's budget
                 // (Server #1802).
-                if let Some(prepared) = external.get(&(index, "result")) {
-                    if prepared.reference.size_bytes > super::queries::RESULT_BYTES as i64 {
+                if let Some(prepared) = external.get(&command["result"]) {
+                    if prepared.reference.size_bytes > super::payload_limits::RESULT_BYTES as i64 {
                         return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "update_result_exceeds_budget"));
                     }
                     continue;
                 }
                 let result = super::envelope(command, "result")?;
-                if result.len() > super::queries::RESULT_BYTES {
+                if result.len() > super::payload_limits::RESULT_BYTES {
                     return Err(refuse(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "update_result_exceeds_budget",
@@ -3069,11 +3088,7 @@ impl Runtime {
         }
         let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1, "commands": continuation.commands,
             "cancellation_point": continuation.cancellation_point});
-        self.check_command_payloads(&commands).await?;
-        let service_requests = self.prepare_service_requests(&commands, worker.as_ref()).await?;
-        let mut command_external = self.prepare_command_payloads(&commands).await?;
-        command_external.service_requests = service_requests;
-        let mut commands = super::completion_rules::canonical_payloads(commands)?;
+        let (mut commands, command_external) = self.prepare_commands(commands, worker.as_ref()).await?;
         carry_lease_credential(&body, &mut commands);
         match &*self.storage {
             Storage::Sqlite(store) => store.complete_activity_continuation(task_id, body, continuation, external, result,
@@ -3108,11 +3123,7 @@ impl Runtime {
         let commands = json!({"lease_owner": body["lease_owner"], "workflow_task_attempt": 1,
             "commands": continuation.commands, "sticky_cache": continuation.sticky_cache,
             "cancellation_point": continuation.cancellation_point});
-        self.check_command_payloads(&commands).await?;
-        let service_requests = self.prepare_service_requests(&commands, worker.as_ref()).await?;
-        let mut command_external = self.prepare_command_payloads(&commands).await?;
-        command_external.service_requests = service_requests;
-        let mut commands = super::completion_rules::canonical_payloads(commands)?;
+        let (mut commands, command_external) = self.prepare_commands(commands, worker.as_ref()).await?;
         // The nested completion returns the tail and carries only an
         // activity it created.
         commands["continuation_tail"] = json!({"version": super::continuation_tail::VERSION});
@@ -3188,9 +3199,27 @@ impl Runtime {
     delegate!(open_cancellation_scope(task_id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(prepare_cancellation_scope(task_id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)>);
     delegate!(deliver_cancellation_scope(task_id: &str, body: Value) -> Result<(axum::http::StatusCode, Value)>);
-    delegate!(prepare_local_activity(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
-    delegate!(recover_local_activity(task_id: &str, body: Value, protocol: &str) -> Result<(axum::http::StatusCode, Value)>);
-    delegate!(local_activity_operation(task_id: &str, attempt_id: &str, operation: super::prepared_local_attempts::Operation, body: Value) -> Result<(axum::http::StatusCode, Value)>);
+    /// The arguments of a local activity and its result, as references
+    /// verified before the store reads them.
+    async fn prepare_local_payload(&self, value: &Value) -> Result<super::external_resolution::PreparedCommands> {
+        self.verify_references(vec![(value, false)]).await
+    }
+    pub(crate) async fn prepare_local_activity(&self, task_id: &str, body: Value, protocol: &str, recover: bool)
+        -> Result<(axum::http::StatusCode, Value)>
+    {
+        let external = self.prepare_local_payload(&body["descriptor"]["arguments"]).await?;
+        self.admit_local_activity(task_id, body, protocol, recover, external).await
+    }
+    delegate!(admit_local_activity(task_id: &str, body: Value, protocol: &str, recover: bool,
+        external: super::external_resolution::PreparedCommands) -> Result<(axum::http::StatusCode, Value)>);
+    pub(crate) async fn local_activity_operation(&self, task_id: &str, attempt_id: &str,
+        operation: super::prepared_local_attempts::Operation, body: Value) -> Result<(axum::http::StatusCode, Value)>
+    {
+        let external = self.prepare_local_payload(&body["report"]["result"]).await?;
+        self.apply_local_activity_operation(task_id, attempt_id, operation, body, external).await
+    }
+    delegate!(apply_local_activity_operation(task_id: &str, attempt_id: &str, operation: super::prepared_local_attempts::Operation,
+        body: Value, external: super::external_resolution::PreparedCommands) -> Result<(axum::http::StatusCode, Value)>);
     /// `POST /worker/activity-tasks/{taskId}/fail`. With cause admission on,
     /// `raw` must not repeat a member, and after the ordinary validation the
     /// cause list is admitted before anything durable is read or written

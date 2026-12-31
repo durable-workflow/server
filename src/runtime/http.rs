@@ -3769,7 +3769,7 @@ async fn prepare_local_activity(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.prepare_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.prepare_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?, false).await?;
     Ok((status, Json(body)))
 }
 
@@ -3780,7 +3780,7 @@ async fn recover_local_activity(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let (status, body) = runtime.recover_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?).await?;
+    let (status, body) = runtime.prepare_local_activity(&task_id, request_json(&body)?, request_protocol(&headers)?, true).await?;
     Ok((status, Json(body)))
 }
 

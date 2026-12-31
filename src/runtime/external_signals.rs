@@ -6,9 +6,10 @@
 //! same sequence, then gives the sender one turn to read it
 //! (docs/contracts/signal-external-workflow.md).
 use super::signal_payloads::PreparedSignal;
+use super::external_resolution::PreparedCommands;
 use super::store::{Store, prepare_control_arguments, reject_fields};
 use super::transaction::Transaction;
-use super::{Result, RuntimeError, backend::Backend, envelope, refuse, text, wire};
+use super::{Result, RuntimeError, backend::Backend, refuse, text, wire};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -24,7 +25,7 @@ pub(super) const CAPABILITY: &str = "signal_external_workflow";
 const MAX_ID_CHARS: usize = 191;
 
 /// The command's own field rules, before the batch applies.
-pub(super) fn validate(command: &Value) -> Result<()> {
+pub(super) fn validate(command: &Value, external: &PreparedCommands) -> Result<()> {
     reject_fields(command, &["type", "workflow_id", "run_id", "signal_name", "arguments"])?;
     let id = |value: &Value| value.as_str().is_some_and(|id| !id.trim().is_empty() && id.chars().count() <= MAX_ID_CHARS);
     if !id(&command["workflow_id"]) {
@@ -43,8 +44,23 @@ pub(super) fn validate(command: &Value) -> Result<()> {
     if name.trim().is_empty() || name.chars().count() > MAX_ID_CHARS {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_name"));
     }
-    envelope(command, "arguments")?;
+    external.stored(command, "arguments")?;
     Ok(())
+}
+
+/// Decodes the command's arguments, which must be a list (or a non-empty map)
+/// of values, as a signal request's are; anything else refuses the completion.
+pub(super) async fn prepare(codec: Arc<Semaphore>, command: &Value, external: &mut PreparedCommands) -> Result<PreparedSignal> {
+    let name = command["signal_name"].as_str().unwrap_or_default().to_owned();
+    let (arguments, stored) = match external.get_mut(&command["arguments"]) {
+        Some(reference) => (reference.blob()?, Some(reference.stored())),
+        None => (super::envelope(command, "arguments")?, None),
+    };
+    let mut prepared = prepare_control_arguments(codec, name, arguments, "invalid_signal_arguments", true).await?;
+    if let Some(stored) = stored {
+        prepared.keep(stored);
+    }
+    Ok(PreparedSignal::Plain(prepared))
 }
 
 /// The caller key a delivery reserves on its target instance (Server #934):
@@ -97,22 +113,21 @@ where
         run: &DB::Row,
         task_id: &str,
         run_id: &str,
+        index: usize,
         command: &Value,
         sequence: i64,
+        external: &PreparedCommands,
         codec: Arc<Semaphore>,
         limits: super::memo_limits::StructuralLimits,
     ) -> Result<Value> {
         let target = text(command, "workflow_id")?;
         let requested_run = command["run_id"].as_str();
         let name = text(command, "signal_name")?;
-        let arguments = envelope(command, "arguments")?;
+        let arguments = self.take_payload(tx, external, command, "arguments").await?;
         let sender = DB::string(run, "workflow_instance_id")?;
         let key = command_key(run_id, sequence);
-        // The arguments must be a list (or a non-empty map) of values, as a
-        // signal request's are; anything else refuses the completion.
-        let prepared = PreparedSignal::Plain(prepare_control_arguments(
-            codec.clone(), name.to_owned(), arguments.clone(), "invalid_signal_arguments", true,
-        ).await?);
+        let prepared = external.signals.get(&index)
+            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signal_arguments"))?;
         Self::append(tx, run_id, "ExternalSignalRequested", json!({"sequence": sequence,
             "target_workflow_instance_id": target, "target_workflow_run_id": requested_run, "signal_name": name,
             "arguments": wire(&arguments), "payload_codec": "avro", "request_id": key}), Some(task_id), None).await?;
@@ -124,7 +139,7 @@ where
             let context = json!({"caller": {"type": "workflow", "label": "Workflow"},
                 "auth": {"status": "not_applicable", "method": "none"},
                 "workflow": {"parent_instance_id": sender, "parent_run_id": run_id, "sequence": sequence}});
-            self.deliver_external(tx, target, requested_run, name, &prepared, codec, limits, &context, &key, "workflow").await?
+            self.deliver_external(tx, target, requested_run, name, prepared, codec, limits, &context, &key, "workflow").await?
         };
         let mut payload = json!({"sequence": sequence, "target_workflow_instance_id": target,
             "target_workflow_run_id": resolution.target_run, "signal_name": name, "request_id": key,
@@ -256,7 +271,7 @@ mod tests {
     }
 
     fn reason(command: &Value) -> Option<&'static str> {
-        match validate(command) {
+        match validate(command, &PreparedCommands::new()) {
             Ok(()) => None,
             Err(RuntimeError::Refused { reason, .. }) => Some(reason),
             Err(error) => panic!("{error:?}"),
@@ -277,8 +292,8 @@ mod tests {
         assert_eq!(reason(&command(json!({"signal_name": " "}))), Some("invalid_signal_name"));
         assert_eq!(reason(&command(json!({"signal_name": "n".repeat(192)}))), Some("invalid_signal_name"));
         assert_eq!(reason(&command(json!({"signal_name": "n".repeat(191)}))), None);
-        assert!(matches!(validate(&command(json!({"signal_name": "n".repeat(256)}))), Err(RuntimeError::Protocol { .. })));
-        assert!(matches!(validate(&command(json!({"signal_name": "bad\u{7}name"}))), Err(RuntimeError::Protocol { .. })));
+        assert!(matches!(validate(&command(json!({"signal_name": "n".repeat(256)})), &PreparedCommands::new()), Err(RuntimeError::Protocol { .. })));
+        assert!(matches!(validate(&command(json!({"signal_name": "bad\u{7}name"})), &PreparedCommands::new()), Err(RuntimeError::Protocol { .. })));
         assert_eq!(reason(&command(json!({"arguments": {"codec": "json", "blob": "[]"}}))), Some("unsupported_payload_codec"));
         let mut missing = command(json!({}));
         missing.as_object_mut().unwrap().remove("arguments");

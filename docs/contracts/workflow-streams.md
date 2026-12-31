@@ -164,26 +164,11 @@ responses.
     so its reads stop at that cap.
   - It deletes a capped number of items in small transactions, and
     the next pass resumes where it stopped.
-  - Before deleting a batch it settles the batch's external
-    payloads as run retention does: an object no other retained row
-    references is deleted (honoring backup holds), and an object
-    another row still references is kept.
-  - If the namespace's external payload storage is unavailable, or a
-    deletion fails, the batch's items stay and a later pass retries
-    them.
 - When a run is pruned, its streams and their items are removed with
-  it, after the same external payload handling. Pruning takes the
+  it. Pruning takes the
   run's lock before anything else, so an append to the run that
   arrives meanwhile waits, then answers `404 stream_not_found` and
   writes nothing.
-- Appends and cleanup decide each external payload object under that
-  object's lock. An admitted append claims its items' references in
-  its own transaction. Cleanup asks again, under the lock, whether
-  any retained row references the object before deleting it. If
-  cleanup deleted the object first, the append is refused and writes
-  nothing; over HTTP it answers `422 external_payload_unsupported`,
-  and the producer uploads the payload again. Otherwise the object
-  stays.
 
 ## SDK implementation notes
 
@@ -218,9 +203,10 @@ responses.
 - **Close semantics**: a closed stream rejects further appends
   with `stream_closed`; consumers continue to read the persisted
   history up to retention.
-- **Large payloads**: payloads larger than the namespace inline
-  limit should be uploaded through the existing external payload
-  storage and referenced via `payload_reference`.
+- **Large payloads**: an item is always sent inline, never as a reference to
+  an uploaded value (`422 validation_failed`), and holds at most
+  `limits.max_payload_bytes` of cluster discovery. A larger one answers
+  `422 invalid_payload_envelope`; send it as several items.
 
 ## Relationship to embedded MessageStream
 
@@ -239,9 +225,6 @@ The differences are intentional:
 - Service-mode Workflow Streams do not transfer a cursor across
   continue-as-new. Embedded `MessageStream` does transfer its inbox
   cursor as part of that model.
-- An external `payload_reference` is decoded only when the consuming
-  SDK has the corresponding storage driver configured. SDKs without a
-  storage transport preserve the reference as opaque metadata.
 
 ## Out of scope (v1)
 

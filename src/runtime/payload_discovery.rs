@@ -110,6 +110,7 @@ pub(super) fn limits() -> Result<Value> {
     Ok(json!({
         "max_payload_bytes": super::payload_limits::max_payload_bytes(),
         "max_workflow_task_completion_bytes": super::payload_limits::max_completion_bytes(),
+        "max_update_result_bytes": super::payload_limits::RESULT_BYTES,
         "max_memo_bytes": super::schedules::max_memo_bytes(),
         "max_search_attributes": super::search_attributes::configured_limit(),
         "max_search_attribute_key_length": attributes.key_length,

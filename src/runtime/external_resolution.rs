@@ -15,13 +15,15 @@ pub(crate) struct PreparedExternal {
     // Keep verified bytes and bounded transfer capacity until state commits.
     snapshot: Option<Snapshot>,
 }
-/// A batch's verified command references, by command index and payload field,
-/// and its service-call requests stored by reference, by command index
-/// (Server #1746). It reads as the reference map.
+/// A request's verified references, by their id. The store reads every payload
+/// field of a command through it ([`Self::stored`]). By command index: the
+/// service-call requests stored by reference (Server #1746) and the decoded
+/// arguments of each signal to another workflow.
 #[derive(Default)]
 pub(crate) struct PreparedCommands {
-    references: BTreeMap<(usize, &'static str), PreparedExternal>,
+    references: BTreeMap<String, PreparedExternal>,
     pub(super) service_requests: BTreeMap<usize, super::service_calls::requests::ServiceRequest>,
+    pub(super) signals: BTreeMap<usize, super::signal_payloads::PreparedSignal>,
 }
 
 impl PreparedCommands {
@@ -29,23 +31,33 @@ impl PreparedCommands {
         Self::default()
     }
 
-    /// Whether the batch carries no reference at all.
+    /// Whether nothing was prepared, so that the commands say everything.
     pub(super) fn is_empty(&self) -> bool {
-        self.references.is_empty() && self.service_requests.is_empty()
+        self.references.is_empty() && self.service_requests.is_empty() && self.signals.is_empty()
+    }
+
+    /// The verified reference in a payload field, if it holds one.
+    pub(super) fn get(&self, envelope: &Value) -> Option<&PreparedExternal> {
+        self.references.get(envelope["external_payload"]["reference_id"].as_str()?)
+    }
+
+    pub(super) fn get_mut(&mut self, envelope: &Value) -> Option<&mut PreparedExternal> {
+        self.references.get_mut(envelope["external_payload"]["reference_id"].as_str()?)
+    }
+
+    /// A command's payload as the store keeps it: its verified reference, or
+    /// its inline value. A reference that wasn't verified is refused.
+    pub(super) fn stored(&self, command: &Value, field: &str) -> Result<String> {
+        match self.get(&command[field]) {
+            Some(prepared) => Ok(prepared.stored()),
+            None => super::envelope(command, field),
+        }
     }
 
     /// The prepared request of the `start_service_operation` command at
     /// `index`.
     pub(super) fn service_request(&self, index: usize) -> Option<&super::service_calls::requests::ServiceRequest> {
         self.service_requests.get(&index)
-    }
-}
-
-impl std::ops::Deref for PreparedCommands {
-    type Target = BTreeMap<(usize, &'static str), PreparedExternal>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.references
     }
 }
 
@@ -116,69 +128,36 @@ impl Runtime {
         self.prepare_external_with_permit(value, None, true).await
     }
 
-    pub(super) async fn prepare_command_payloads(&self, body: &Value) -> Result<PreparedCommands> {
-        let commands = body["commands"]
-            .as_array()
-            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"))?;
-        if commands.is_empty() && !super::sdk_behavior_flags::has_additions(body) {
-            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_commands"));
-        }
-        // Local activity payloads admit no protected frame, inline or by
-        // reference (Server #1684).
-        let selected: Vec<_> = commands
-            .iter()
-            .enumerate()
-            .flat_map(|(index, command)| {
-                let fields: &[&'static str] = match command["type"].as_str() {
-                    Some("complete_workflow" | "complete_update" | "record_side_effect") => &["result"],
-                    Some("schedule_activity" | "start_child_workflow" | "continue_as_new") => &["arguments"],
-                    Some(super::local_activities::COMMAND) => &["arguments", "result"],
-                    _ => &[],
-                };
-                let allow_protected = command["type"] != super::local_activities::COMMAND;
-                fields.iter().filter_map(move |field| {
-                    let value = &command[*field];
-                    (value.get("external_payload").is_some() || value.get("external_storage").is_some())
-                        .then_some(((index, *field), value, allow_protected))
-                })
-            })
+    /// Verifies every reference among these payload fields of one request.
+    /// The flag allows a protected frame behind it.
+    pub(super) async fn verify_references(&self, fields: Vec<(&Value, bool)>) -> Result<PreparedCommands> {
+        let selected: Vec<_> = fields.into_iter()
+            .filter(|(value, _)| value.get("external_payload").is_some() || value.get("external_storage").is_some())
             .collect();
+        let mut prepared = PreparedCommands::new();
         if selected.is_empty() {
-            return Ok(PreparedCommands::new());
+            return Ok(prepared);
         }
+        let unavailable = || refuse(StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable");
         let prepare = async {
-            let permit = Arc::new(
-                self.external
-                    .workers
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| {
-                        refuse(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "external_payload_unavailable",
-                        )
-                    })?,
-            );
-            let mut prepared = BTreeMap::new();
-            for (slot, value, allow_protected) in selected {
+            let permit = Arc::new(self.external.workers.clone().acquire_owned().await.map_err(|_| unavailable())?);
+            for (value, allow_protected) in selected {
+                // The same value again.
+                if prepared.get(value).is_some_and(|known| (allow_protected || !known.protected)
+                    && *value == json!({"codec": "avro", "external_payload": known.reference}))
+                {
+                    continue;
+                }
                 let payload = self
                     .prepare_external_with_permit(value, Some(permit.clone()), allow_protected)
                     .await?
                     .expect("selected external envelope");
-                prepared.insert(slot, payload);
+                prepared.references.insert(payload.reference.reference_id.clone(), payload);
             }
-            Ok(PreparedCommands { references: prepared, service_requests: BTreeMap::new() })
+            Ok(prepared)
         };
         // One original deadline covers capacity admission and every reference.
-        tokio::time::timeout(self.external.timeout, prepare)
-            .await
-            .map_err(|_| {
-                refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "external_payload_unavailable",
-                )
-            })?
+        tokio::time::timeout(self.external.timeout, prepare).await.map_err(|_| unavailable())?
     }
 
     async fn prepare_external_with_permit(

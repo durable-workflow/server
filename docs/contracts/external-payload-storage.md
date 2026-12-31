@@ -29,10 +29,13 @@ The only remote reference schema is
 }
 ```
 
-Payload envelope fields use `{codec, external_payload}`. Persisted fields named
-`payload_reference` use the reference object directly. Provider-specific
-`external_storage` envelopes and string provider URIs are not accepted on the
-remote boundary.
+Payload envelope fields use `{codec, external_payload}`. Every value a workflow
+task's command passes on may be such an envelope: the arguments of an activity, a
+local activity, a child, a continued run or a signal to another workflow, and the
+result of a workflow, an update, a local activity or a side effect. The descriptor
+and the outcome of a prepared local activity take it too. A memo and the items of
+a workflow stream are always inline. Provider-specific `external_storage`
+envelopes and string provider URIs are not accepted on the remote boundary.
 
 ## Upload and fetch
 

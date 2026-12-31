@@ -39,8 +39,8 @@ namespace.
   empty, at most 255 bytes, no control characters), not blank, and at most
   191 characters (the command field rule).
 - `arguments` (required): the payload envelope with the Avro codec, as for
-  `start_child_workflow`. An SDK sends an encoded empty array for no
-  arguments.
+  `start_child_workflow`, with the encoded value or a reference to an uploaded
+  one. An SDK sends an encoded empty array for no arguments.
 
 Any other field, a blank or over-long target or name, or arguments that are
 not an Avro envelope are refused with 422 before anything is written, as for

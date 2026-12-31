@@ -422,7 +422,7 @@ store_methods! {
         if DB::optional_string(&run, "cancellation_request_command_id")?.is_some() && checkpoint.kind == Kind::Group {
             // Its local activities belong to the cleanup, so the request is
             // delivered, and then its other members may start too.
-            if let Some(reason) = Box::pin(Self::group_cleanup_refusal(&mut tx, &run, &checkpoint.members, checkpoint.start_sequence)).await? {
+            if let Some(reason) = Box::pin(Self::group_cleanup_refusal(&mut tx, &run, &checkpoint.members, recorded.external, checkpoint.start_sequence)).await? {
                 tx.rollback().await?;
                 return refusal(reason);
             }
@@ -486,7 +486,7 @@ store_methods! {
         for (index, command) in commands.iter().enumerate() {
             if let Some(raw) = checkpoint.members.get(&index) {
                 Self::guard_pending(&mut tx, &run_id, super::memo_limits::Pending::Activities, limits, &task_id, &body["workflow_task_attempt"]).await?;
-                match Box::pin(self.admit_group_member(&mut tx, &run, &task, &mut sequence, raw, command, &checkpoint.id, &fingerprint, attempt)).await? {
+                match Box::pin(self.admit_group_member(&mut tx, &run, &task, &mut sequence, raw, command, recorded.external, &checkpoint.id, &fingerprint, attempt)).await? {
                     Ok(member) => members.push(member),
                     Err(reason) => {
                         tx.rollback().await?;

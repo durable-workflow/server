@@ -529,7 +529,7 @@ fn payload(command: &Value, field: &'static str, index: usize, external: &Prepar
             if envelope.contains_key("external_payload") {
                 // Never read as a plain value: a reference the batch did not
                 // verify is refused, not dropped.
-                let prepared = external.get(&(index, field))
+                let prepared = external.get(value).filter(|prepared| !prepared.protected)
                     .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "external_payload_unavailable"))?;
                 return Ok((Some(prepared.stored()), Some("avro".to_owned())));
             }
@@ -1617,10 +1617,9 @@ pub(super) struct PreparedFields {
     pub(super) timeouts: [Option<i64>; 3],
 }
 
-/// The descriptor's activity fields, or None when any is invalid. An
-/// external payload reference is resolved by the caller first; one left here
-/// is invalid.
-pub(super) fn prepared_fields(descriptor: &Value) -> Option<PreparedFields> {
+/// The descriptor's activity fields, or None when any is invalid, such as a
+/// reference that wasn't verified.
+pub(super) fn prepared_fields(descriptor: &Value, external: &PreparedCommands) -> Option<PreparedFields> {
     let mut errors = Errors::default();
     let activity_type = descriptor["activity_type"].as_str().map(str::trim).filter(|text| !text.is_empty())?.to_owned();
     let policy = retry_policy(descriptor, 0, &mut errors);
@@ -1632,13 +1631,15 @@ pub(super) fn prepared_fields(descriptor: &Value) -> Option<PreparedFields> {
     {
         return None;
     }
-    let (arguments, resolved) = payload(descriptor, "arguments", 0, &PreparedCommands::default(), &mut errors).ok()?;
+    let (arguments, resolved) = payload(descriptor, "arguments", 0, external, &mut errors).ok()?;
     let codec = payload_codec(descriptor, resolved.as_deref(), "arguments", 0, &mut errors);
     if !errors.0.is_empty() {
         return None;
     }
     let arguments = arguments?;
-    crate::codec::check_levels(&arguments).ok()?;
+    if external.get(&descriptor["arguments"]).is_none() {
+        crate::codec::check_levels(&arguments).ok()?;
+    }
     Some(PreparedFields {
         activity_type,
         arguments,

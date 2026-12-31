@@ -15,7 +15,8 @@
 //! published PHP keeps it by reference and resolves it when history crosses
 //! to a worker, which native does not do yet.
 use super::validation::{self, Rule};
-use super::store::{PreparedControlArguments, SignalWrite, Store, id, now};
+use super::signal_payloads::PreparedControlArguments;
+use super::store::{SignalWrite, Store, id, now};
 use super::transaction::Transaction;
 use super::{Result, RuntimeError, backend::Backend};
 use axum::http::StatusCode;
