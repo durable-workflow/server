@@ -120,7 +120,8 @@ The worker reports its task as failed, with the reason and the place of the sign
 `sequence` is the history sequence of the `SignalReceived`. `message` never
 contains the value. The Server rejects the signal, records `SignalRejected` and
 answers with `next_task_id`. The run isn't blocked, and the next task replays its
-history as if the signal hadn't come.
+history as if the signal hadn't come. If something else woke the run, such as an
+activity's result or a time limit, the next task names it as the first one did.
 
 **`withdrawn_history_sequences` in `SignalRejected` lists the events that no longer
 count.** Replay reads these lists first and leaves out every event that they name.

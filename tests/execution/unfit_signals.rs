@@ -3,6 +3,7 @@
 //! if it hadn't come.
 use super::blocked_runs::attention;
 use super::message_streams::{append, complete, deliveries, receive, streams};
+use super::query_open_tasks::{admitted_poll, query_request};
 use super::selections::{child_and_signal_selection, nested_child_selection, selection_pair};
 use super::task_retry::{report, rows};
 use super::*;
@@ -12,9 +13,9 @@ async fn setup(workflow: &str) -> (TestDatabase, Router, Value) {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     let (status, body) = request(&app, "POST", "/api/worker/register", json!({
-        "worker_id":"reader","task_queue":"test","runtime":"php","capabilities":["workflow_updates","message_streams"],
+        "worker_id":"reader","task_queue":"test","runtime":"php","capabilities":["workflow_updates","message_streams","query_tasks"],
         "supported_workflow_types":["echo"],"supported_activity_types":["activity-echo"],
-        "workflow_command_contracts":{"echo":{"signals":["first","go"],"updates":["set"],"update_validators":[]}}})).await;
+        "workflow_command_contracts":{"echo":{"queries":["state"],"signals":["first","go"],"updates":["set"],"update_validators":[]}}})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let run = start(&app, workflow).await;
     (database, app, run)
@@ -312,6 +313,82 @@ async fn a_signal_for_a_handler_is_withdrawn_alone() {
     let last = poll(&app, "reader", "workflow").await;
     let (status, body) = finish_task(&app, &last, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The next task says again what woke the run, and a query waits for it as before. If the signal came first, the task was
+/// the signal's. An activity and a time limit then have a task of their own, and it comes next. Beside an open task, a
+/// child and an update get none, and a query waits for neither the signal's task nor the next one.
+#[tokio::test]
+async fn the_next_task_takes_over_what_woke_the_run() {
+    let arguments = envelope(Payload::Array(vec![]));
+    let causes = [
+        ("timer", json!({"type":"open_signal_wait","signal_name":"first","timeout_seconds":1})),
+        ("activity", json!({"type":"schedule_activity","activity_type":"activity-echo","queue":"test","arguments":arguments})),
+        ("child", json!({"type":"start_child_workflow","workflow_type":"selection-child","payload_codec":"avro","arguments":arguments})),
+        ("update", json!({"type":"open_condition_wait","condition_key":"ready"})),
+    ];
+    for (cause, command, signal_first) in causes.into_iter().flat_map(|(cause, command)| [(cause, command.clone(), false), (cause, command, true)]) {
+        let case = format!("{cause}, signal first: {signal_first}");
+        let (_database, app, run) = setup("unfit-wake").await;
+        register(&app, "child-worker", json!(["selection-child"]), json!([])).await;
+        waits_for(&app, json!([command])).await;
+        if signal_first {
+            send(&app, &run, "go", 1).await;
+        }
+        match cause {
+            "timer" => while events_of(&app, &run, "TimerFired").await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            },
+            "activity" => {
+                let activity = poll(&app, "reader", "activity").await;
+                let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{}/complete", activity["task_id"].as_str().unwrap()),
+                    json!({"activity_attempt_id":activity["activity_attempt_id"],"lease_owner":"reader","result":envelope(Payload::Null)})).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            "child" => {
+                let child = poll(&app, "child-worker", "workflow").await;
+                let (status, body) = finish_task(&app, &child, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            _ => {
+                let (status, body) = request(&app, "POST", "/api/workflows/unfit-wake/update/set", json!({"input":value(5),"wait_for":"accepted"})).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            }
+        }
+        if !signal_first {
+            send(&app, &run, "go", 1).await;
+        }
+        let asks = async || {
+            let query = query_request(&app, "unfit-wake", &run["run_id"]);
+            let answer = admitted_poll(&app, "reader", 1).await["poll_status"].clone();
+            query.abort();
+            answer
+        };
+        let own_task = !signal_first || matches!(cause, "timer" | "activity");
+        let waits = if own_task { "workflow_task_pending" } else { "leased" };
+        assert_eq!(asks().await, waits, "{case}");
+        let task = poll(&app, "reader", "workflow").await;
+        assert_eq!(values(&task), [value(1)], "{case}: {task}");
+        // A task made for a message doesn't tell its worker so.
+        let silent = ["workflow_wait_kind", "resume_source_id", "activity_execution_id"].iter().all(|field| task[field].is_null());
+        assert_eq!(silent, signal_first || cause == "update", "{case}: {task}");
+        let answer = unfit(&app, &task, 1).await;
+        assert_eq!(asks().await, waits, "{case}");
+
+        if cause == "update" {
+            // The update is applied, so a worker without its handler doesn't get the task.
+            register(&app, "without-updates", json!(["echo"]), json!([])).await;
+            assert!(poll(&app, "without-updates", "workflow").await.is_null(), "{case}");
+        }
+        let again = poll(&app, "reader", "workflow").await;
+        assert_eq!((&again["task_id"], &again["workflow_task_attempt"]), (&answer["next_task_id"], &json!(1)), "{case}: {again}");
+        for field in ["workflow_wait_kind", "open_wait_id", "resume_source_kind", "resume_source_id", "workflow_command_id", "activity_execution_id",
+            "activity_attempt_id", "activity_type", "child_call_id", "child_workflow_run_id", "workflow_sequence", "workflow_event_type", "timer_id",
+            "condition_wait_id", "condition_key", "condition_definition_fingerprint"] {
+            assert!(signal_first || again[field] == task[field], "{case}: {field}: {again}");
+        }
+        assert_eq!(again["resume_source_kind"].is_null(), !own_task || cause == "update", "{case}: {again}");
+    }
 }
 
 /// What the workflow did after the signal can't be taken back.

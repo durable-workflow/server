@@ -19,7 +19,7 @@ async fn query_poll(app: &Router, worker: &str, timeout: u64) -> Value {
     body
 }
 
-fn query_request(app: &Router, workflow: &str, run: &Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+pub(super) fn query_request(app: &Router, workflow: &str, run: &Value) -> tokio::task::JoinHandle<(StatusCode, Value)> {
     let app = app.clone();
     let path = format!("/api/workflows/{workflow}/runs/{}/query/state", run.as_str().unwrap());
     tokio::spawn(async move {
@@ -29,7 +29,7 @@ fn query_request(app: &Router, workflow: &str, run: &Value) -> tokio::task::Join
 
 /// Polls until the query is admitted and the poll reports something other
 /// than an empty queue.
-async fn admitted_poll(app: &Router, worker: &str, timeout: u64) -> Value {
+pub(super) async fn admitted_poll(app: &Router, worker: &str, timeout: u64) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let body = query_poll(app, worker, timeout).await;

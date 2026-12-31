@@ -38,11 +38,11 @@ impl Event {
 
 store_methods! {
     /// Takes back the signal that was received at this place in the history,
-    /// and returns whether that was still possible. If the signal ended a wait,
+    /// and returns its ID if that was still possible. If the signal ended a wait,
     /// the messages applied after it go back, too: the next task applies them
     /// again, in the same order, to the waits that are then open.
-    pub(in crate::runtime) async fn withdraw_signal(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, received: i64) -> Result<bool> {
-        let Some(receipt) = Self::query(RECEIPT).bind(run_id).bind(received).fetch_optional(&mut **tx).await? else { return Ok(false) };
+    pub(in crate::runtime) async fn withdraw_signal(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, received: i64) -> Result<Option<Value>> {
+        let Some(receipt) = Self::query(RECEIPT).bind(run_id).bind(received).fetch_optional(&mut **tx).await? else { return Ok(None) };
         let signal = DB::document_row(&receipt, "payload")?["signal_id"].clone();
         // A task that finished has read what it was handed out with.
         let finished = Self::finished_claim(tx, run_id).await?.unwrap_or(0);
@@ -54,10 +54,10 @@ store_methods! {
         let gone = withdrawn(events.iter().map(|event| (event.kind.as_str(), &event.payload)));
         events.retain(|event| !gone.contains(&event.sequence));
         let Some(first) = events.iter().position(|event| event.kind == "SignalApplied" && event.payload["signal_id"] == signal) else {
-            return Ok(false);
+            return Ok(None);
         };
         if events[first..].iter().any(|event| event.by_workflow && !APPLICATION.contains(&event.kind.as_str())) {
-            return Ok(false);
+            return Ok(None);
         }
         let ended_wait = events[first].payload["signal_wait_id"].is_string();
         let messages: Vec<&Event> = events[first..].iter().filter(|event| event.is_message()).take(if ended_wait { usize::MAX } else { 1 }).collect();
@@ -85,7 +85,7 @@ store_methods! {
             let since = events.iter().filter(|event| event.sequence > race.sequence).map(|event| (event.kind.as_str(), event.id.as_str(), &event.payload));
             Self::settle_race_again(tx, run_id, &race.payload["selection_group_id"], since).await?;
         }
-        Ok(true)
+        Ok(Some(signal))
     }
 
     /// The message waits for a task again, as before it was applied.

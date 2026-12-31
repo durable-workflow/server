@@ -4895,9 +4895,14 @@ where
         if failure.get("reason").and_then(Value::as_str).map(str::trim) == Some(super::withdrawn_events::UNFIT)
             && let Some(received) = failure.get("sequence").and_then(Value::as_i64)
             && turn.is_none()
-            && Self::withdraw_signal(&mut tx, &run_id, task_id, received).await?
+            && let Some(signal) = Self::withdraw_signal(&mut tx, &run_id, task_id, received).await?
         {
-            // This task ends, and another one replays the history without the signal.
+            // This task ends, and another one replays the history without the
+            // signal. It takes over what woke the run, unless the signal did.
+            // The claim and the failed tries belong to this task alone.
+            let mut resume = if payload["workflow_signal_id"] == signal { json!({}) } else { payload.clone() };
+            super::workflow_turns::remove_local_claim_fields(&mut resume);
+            super::task_failures::forget_tries(&mut resume);
             if let Some(fields) = payload.as_object_mut() {
                 super::task_failures::note_report(fields, failure);
             }
@@ -4905,7 +4910,7 @@ where
                 .bind(message.as_ref()).bind(DB::document(&payload)).bind(DB::bind_time(now())).bind(task_id).execute(&mut *tx).await?;
             let next = match Self::ready_turn(&mut tx, &run_id).await? {
                 Some(next) => next,
-                None => Self::create_task(&mut tx, &run_id, &DB::string(&run, "queue")?, "workflow", json!({})).await?,
+                None => Self::create_task(&mut tx, &run_id, &DB::string(&run, "queue")?, "workflow", resume).await?,
             };
             tx.summary_changed(&run_id);
             tx.commit().await?;
