@@ -440,8 +440,8 @@ store_methods! {
             "commands":[{"type":"complete_workflow","result":input()}]}),
             Arc::new(Semaphore::new(1)), Default::default(), None, super::carried_polls::Config { protocol: Some("1.20"), pages: Default::default() }, Default::default(), None).await.unwrap();
         let config = QueryTaskConfig { timeout_seconds: 10, ..Default::default() };
-        // A positive-wait query still uses the existing coordinated path but
-        // finds a task immediately. It is the unchanged five-lock control.
+        // A poll that gets a query takes the lock once, whether or not it may
+        // wait, and so does its repeat.
         for timeout in [0,1] {
             let blob = input()["blob"].as_str().unwrap().to_owned();
             let values = super::queries::read_arguments(Arc::new(Semaphore::new(1)), blob.clone()).await.unwrap();
@@ -461,16 +461,11 @@ store_methods! {
                 self.count_reset();
                 let (claimed, statements) = super::sql_counts::measure(self.poll_query(body.clone(), &config, "1.20")).await;
                 let claimed = claimed.unwrap();
-                assert_eq!(statements.count(super::queries::QUERY_WORKER_PROOF_SQL), if timeout == 0 {2} else {3},
-                    "fresh immediate admission reuses its proof under the same lock");
-                if timeout == 0 {
-                    assert_eq!(statements.count(DB::QUERY_CACHE_PUT), 2, "current request and remembered answer each use one write");
-                    // Server #1683: the pending row was read absent under the
-                    // same lock, so retiring it would change nothing.
-                    assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0, "a fresh immediate answer deletes no pending row");
-                }
+                assert_eq!(statements.count(super::queries::QUERY_WORKER_PROOF_SQL), 3, "at admission, in the snapshot and under the lock");
+                assert_eq!(statements.count(DB::QUERY_CACHE_PUT), 1, "the lease and its request ID commit together");
+                assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0);
                 assert!(claimed["task"].is_object(), "{claimed}");
-                assert_eq!(self.count_get(), if timeout == 0 {1} else {5});
+                assert_eq!(self.count_get(), 1);
                 if timeout == 0 {
                     self.count_reset();
                     let mut repeated = self.poll_query(body.clone(), &config, "1.20").await.unwrap();
@@ -483,9 +478,7 @@ store_methods! {
                     let empty = empty.unwrap();
                     assert!(empty["task"].is_null());
                     assert_eq!(self.count_get(), 1);
-                    assert_eq!(statements.count(DB::QUERY_CACHE_DELETE), 0, "a fresh empty answer deletes no pending row");
-                    // W9: the duplicate replays the remembered empty answer.
-                    assert_eq!(self.poll_query(other, &config, "1.20").await.unwrap(), empty);
+                    assert_eq!((statements.count(DB::QUERY_CACHE_PUT), statements.count(DB::QUERY_CACHE_DELETE)), (0, 0), "an empty answer isn't stored");
                 }
                 self.finish_query(claimed["task"]["query_task_id"].as_str().unwrap(), json!({"lease_owner":"count-worker",
                     "query_task_attempt":claimed["task"]["query_task_attempt"],"result":7}), false, &config, None).await.unwrap();

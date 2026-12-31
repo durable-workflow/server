@@ -745,7 +745,6 @@ mod tests {
         store.qualify_completion_waiting_status().await;
         store.qualify_authored_run_sequences().await;
         store.qualify_transaction_run_tags().await;
-        store.qualify_query_poll_cache_writes().await;
         store.qualify_remembered_workflow_polls().await;
         store.qualify_summary_projection_bytes().await;
         store.qualify_summary_history_pages().await;

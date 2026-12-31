@@ -159,3 +159,87 @@ async fn a_repeated_query_poll_gets_its_task_after_the_server_was_killed() {
     assert_eq!(task["query_task_attempt"], 1, "{task}");
     database.remove().await;
 }
+
+#[tokio::test]
+async fn a_repeated_query_poll_gets_a_query_after_the_server_was_killed_while_it_waited() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    query_worker(&app, "worker").await;
+    let started = start(&app, "killed").await;
+    let task = poll(&app, "worker", "workflow").await;
+    let done = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
+    assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+    runtime.close().await;
+
+    let path = "/api/worker/query-tasks/poll";
+    let body = json!({"worker_id":"worker","task_queue":"test","timeout_seconds":5,"poll_request_id":"waited"});
+    let server = Server::start(&database).await;
+    let waiting = server.send(path, body.clone()).await;
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), waiting.readable()).await.is_err(), "the poll waits");
+    server.kill();
+
+    let server = Server::start(&database).await;
+    let query = format!("/api/workflows/killed/runs/{}/query/state", started["run_id"].as_str().unwrap());
+    let caller = server.send(&query, json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))})).await;
+    let repeated = server.send(path, body).await;
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(5), answer(repeated)).await.expect("the repeated poll gets the query at once");
+    assert_eq!(answered["task"]["query_task_attempt"], 1, "{answered}");
+    drop(caller);
+    server.kill();
+    database.remove().await;
+}
+
+/// A worker's connection breaks while its query poll waits, and it repeats the
+/// poll with the same ID. The Server learns of the break at once (`noticed`),
+/// or not at all: then the first poll waits on, and can take the query too.
+#[tokio::test]
+async fn a_repeated_query_poll_gets_the_query_after_its_connection_broke() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    query_worker(&app, "worker").await;
+    let started = start(&app, "broken").await;
+    let task = poll(&app, "worker", "workflow").await;
+    let done = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
+    assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+    let token = runtime.current_registration_token("default", "worker").await.unwrap().unwrap();
+    runtime.close().await;
+
+    let server = Server::start(&database).await;
+    let query = format!("/api/workflows/broken/runs/{}/query/state", started["run_id"].as_str().unwrap());
+    let input = json!({"input":envelope(Payload::Array(vec![Payload::Long(1)]))});
+    let poll = |id: String| server.send("/api/worker/query-tasks/poll",
+        json!({"worker_id":"worker","task_queue":"test","timeout_seconds":5,"poll_request_id":id}));
+    let soon = std::time::Duration::from_secs(3);
+    for round in 0..6 {
+        let noticed = round % 2 == 1;
+        let id = format!("broken-{round}");
+        let broken = poll(id.clone()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let unread = if noticed {
+            broken.set_zero_linger().unwrap();
+            drop(broken);
+            None
+        } else {
+            Some(broken)
+        };
+        // The second query comes while the first poll may still wait. It
+        // must not go there.
+        for id in [id, format!("next-{round}")] {
+            let repeated = poll(id).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let caller = server.send(&query, input.clone()).await;
+            let answered = tokio::time::timeout(soon, answer(repeated)).await.expect("the live poll gets the query soon");
+            let task = &answered["task"];
+            assert_eq!(task["query_task_attempt"], 1, "round {round}: {answered}");
+            let done = server.send(&format!("/api/worker/query-tasks/{}/complete", task["query_task_id"].as_str().unwrap()),
+                json!({"lease_owner":"worker","registration_token":token,"query_task_attempt":1,"result_envelope":envelope(Payload::Long(7))})).await;
+            answer(done).await;
+            tokio::time::timeout(soon, answer(caller)).await.expect("the caller gets its answer soon");
+        }
+        drop(unread);
+    }
+    server.kill();
+    database.remove().await;
+}
