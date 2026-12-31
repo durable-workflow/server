@@ -783,7 +783,7 @@ async fn poll_request_ids_bind_their_normalized_kind_set() {
     }
     // Once the lease expires the ID polls afresh: the same task, attempt 2,
     // which it then replays.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    database.execute("UPDATE workflow_update_validation_tasks SET lease_expires_at='2026-01-01 00:00:00'").await;
     for _ in 0..2 {
         let (status, again) = poll_kinds(&app, "pr", "q-pr", Some("pr-x"), both()).await;
         assert_eq!((status, delivery(&again)), (StatusCode::OK, (json!("update_validation"), json!(task_id), json!(2))), "{again}");
