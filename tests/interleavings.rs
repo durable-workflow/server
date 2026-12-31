@@ -100,10 +100,14 @@ fn every_scenario_keeps_its_invariants_in_every_explored_ordering() {
     let mut found = Vec::new();
     let mut coverage = Vec::new();
     let started = std::time::Instant::now();
-    for scenario in scenarios::SCENARIOS.iter() {
-        if ![&only, &shard].iter().all(|names| names.as_ref().is_none_or(|names| names.iter().any(|name| name == scenario.name))) {
-            continue;
-        }
+    let chosen: Vec<_> = scenarios::SCENARIOS.iter()
+        .filter(|scenario| [&only, &shard].iter().all(|names| names.as_ref().is_none_or(|names| names.iter().any(|name| name == scenario.name))))
+        .collect();
+    // The deep tier says each minute how far it is, and its jobs have few scenarios.
+    if chosen.len() > 1 && !deep() {
+        return each_in_its_own_process(chosen.iter().map(|scenario| scenario.name).collect());
+    }
+    for scenario in chosen {
         // `DW_EXPLORER_SCALE` (percent) shrinks or grows every scenario's
         // budget, for a slower database.
         let scale = |budget: usize| budget * number("DW_EXPLORER_SCALE").unwrap_or(100) / 100;
@@ -135,6 +139,35 @@ fn every_scenario_keeps_its_invariants_in_every_explored_ordering() {
         eprintln!("\nFAIL {report}");
     }
     assert!(reports.is_empty(), "{} invariant(s) broken:\n\n{}", reports.len(), reports.join("\n\n"));
+}
+
+/// Runs the test above once for each scenario, as many side by side as there
+/// are CPUs. The simulated clock is process-wide, so each needs a process.
+fn each_in_its_own_process(names: Vec<&'static str>) {
+    let program = std::env::current_exe().unwrap();
+    let left = std::sync::Mutex::new(names.into_iter());
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|threads| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            threads.spawn(|| {
+                loop {
+                    let Some(name) = left.lock().unwrap().next() else { return };
+                    let run = std::process::Command::new(&program)
+                        .args(["--exact", "every_scenario_keeps_its_invariants_in_every_explored_ordering", "--nocapture"])
+                        .env("DW_EXPLORER_SCENARIO", name)
+                        .output()
+                        .unwrap();
+                    let output = String::from_utf8_lossy(&run.stderr).into_owned();
+                    eprintln!("{output}");
+                    if !run.status.success() {
+                        failed.lock().unwrap().push(format!("{name}, {}:\n{output}", run.status));
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "{} scenario(s) failed:\n\n{}", failed.len(), failed.join("\n\n"));
 }
 
 /// `<scenario>:<step>,<step>,...`

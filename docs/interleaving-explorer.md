@@ -189,8 +189,8 @@ search. A test also checks that the nightly jobs together run every scenario.
 ## Tiers and settings
 
 - **Fast tier.** `cargo test --test interleavings` runs every scenario at its
-  fast budget, on SQLite. It is part of `cargo test --all-targets` in the
-  `native-tests` job.
+  fast budget, on SQLite, each in a process of its own and as many side by side as
+  there are CPUs. It is part of `cargo test --all-targets` in the `native-tests` job.
 - **Deep tier.** `DW_EXPLORER_TIER=deep` raises every budget. The
   `Interleaving explorer (deep)` workflow runs it nightly, and on dispatch, on
   SQLite, PostgreSQL, MySQL and MariaDB, with a seed that changes each run. Each

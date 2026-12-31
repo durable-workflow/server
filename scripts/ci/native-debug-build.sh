@@ -12,14 +12,10 @@ output=$(realpath -m "$1")
 case "$output" in "$root"/*) ;; *) echo 'native debug output must be inside this checkout' >&2; exit 2 ;; esac
 [[ ! -e "$output" ]]
 mkdir -p "$output" cargo-home rust-target
-# The library's codegen alone peaks near 6.4 GB with debug info (6.38 GB on
-# main before server#1746 slice 4, 6.53 GB after), past a 6 GiB cap.
-memory=8g
-jobs=2
+# The runner has 4 CPUs and 16 GB. One job of the library takes about 6.5 GB.
+memory=14g
 command='set -e; rustc --version; cargo check --locked --offline --all-targets; cargo build --locked --offline --bin durable-workflow-server'
 if [[ ${NATIVE_DEBUG_ARTIFACT_KIND:-server} == postgres-tests ]]; then
-  memory=8g
-  jobs=1
   command='set -e; rustc --version; cargo test --locked --offline --lib --test execution --no-run --message-format=json-render-diagnostics > /artifact/cargo-messages.jsonl'
 fi
 started=$SECONDS
@@ -31,8 +27,8 @@ docker run --rm --init --name "$RESOURCE_SCOPE-clean" \
   "$image" cargo clean --locked --offline --package durable-workflow-server
 if ! docker run --rm --init --name "$RESOURCE_SCOPE-build" \
   --label "dw.task=server-native-debug-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-  --user="$(id -u):$(id -g)" --network=none --cpus=2 --memory="$memory" --memory-swap="$memory" \
-  -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS="$jobs" \
+  --user="$(id -u):$(id -g)" --network=none --cpus=4 --memory="$memory" --memory-swap="$memory" \
+  -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=2 \
   -v "$root:/source:ro" -v "$root/cargo-home:/cargo" -v "$root/rust-target:/target" \
   -v "$output:/artifact" -w /source "$image" bash -c "$command" \
   > "$output.build.txt" 2>&1; then

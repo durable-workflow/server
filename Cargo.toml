@@ -69,6 +69,10 @@ debug = 0
 [profile.test]
 debug = 0
 
+# SQLite and the JSON code do most of the work of a test.
+[profile.dev.package."*"]
+opt-level = 2
+
 [patch.crates-io]
 apache-avro = { path = "vendor/apache-avro" }
 sqlx-mysql = { path = "vendor/sqlx-mysql" }
