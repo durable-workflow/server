@@ -100,6 +100,17 @@ impl ControlRoute {
         }
     }
 
+    /// The startup setting that enables Avro JSON on this route.
+    pub(super) const fn setting(self) -> &'static str {
+        match self {
+            Self::Current => "DW_AVRO_JSON_SIGNAL_INPUT_ENABLED",
+            Self::SelectedRun => "DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED",
+            Self::SignalWithStart => "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED",
+            Self::Update | Self::SelectedRunUpdate => "DW_AVRO_JSON_UPDATE_INPUT_ENABLED",
+            Self::MessageStream => "DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED",
+        }
+    }
+
     fn enabled(self, runtime: &Runtime) -> bool {
         match self {
             Self::Current => runtime.avro_json_signal_input_enabled(),
@@ -137,6 +148,22 @@ pub(super) fn advertise(runtime: &Runtime, capabilities: &mut Value) {
     if runtime.avro_json_workflow_worker_input_enabled() {
         capabilities[WORKFLOW_WORKER_CAPABILITY] = json!({"supported": true, "version": 1});
     }
+}
+
+/// The startup setting that enables Avro JSON for workflow-worker writes.
+const WORKFLOW_WORKER_SETTING: &str = "DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED";
+
+/// The startup setting that enables Avro JSON for activity-worker writes.
+const ACTIVITY_WORKER_SETTING: &str = "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED";
+
+fn disabled_codec_message(setting: &str) -> String {
+    format!(
+        "unsupported_payload_codec: workflow payload codec \"avro-json\" is disabled on this route; set {setting}=true or use codec=\"avro\"."
+    )
+}
+
+fn is_avro_json_value(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.get("codec") == Some(&Value::String("avro-json".into())))
 }
 
 /// The `GET /api/cluster/info` `capabilities` member for the workflow-worker
@@ -368,10 +395,19 @@ impl<S: Send + Sync, R: AdmittedWorkflowRoute> FromRequest<S> for WorkflowWorker
         let enabled = request.extensions().get::<Runtime>()
             .is_some_and(Runtime::avro_json_workflow_worker_input_enabled);
         if !enabled {
-            return json_body::JsonWithBytes::<Value>::from_request(request, state)
+            let json_body::JsonWithBytes(body, bytes) = json_body::JsonWithBytes::<Value>::from_request(request, state)
                 .await
-                .map(|json_body::JsonWithBytes(body, bytes)| Self(body, bytes, PhantomData))
-                .map_err(IntoResponse::into_response);
+                .map_err(IntoResponse::into_response)?;
+            if let Ok(found) = workflow_envelopes(&bytes, route)
+                && let Some(first) = found.first()
+            {
+                return Err(command_payloads::invalid(
+                    &format!("{}.codec", first.field()),
+                    &disabled_codec_message(WORKFLOW_WORKER_SETTING),
+                )
+                .into_response());
+            }
+            return Ok(Self(body, bytes, PhantomData));
         }
 
         let (parts, body) = request.into_parts();
@@ -505,10 +541,30 @@ impl<S: Send + Sync, R: AdmittedActivityRoute> FromRequest<S> for ActivityWorker
         let enabled = request.extensions().get::<Runtime>()
             .is_some_and(Runtime::avro_json_activity_worker_input_enabled);
         if !enabled {
-            return json_body::JsonWithBytes::<Value>::from_request(request, state)
+            let json_body::JsonWithBytes(body, bytes) = json_body::JsonWithBytes::<Value>::from_request(request, state)
                 .await
-                .map(|json_body::JsonWithBytes(body, bytes)| Self(body, bytes, PhantomData))
-                .map_err(IntoResponse::into_response);
+                .map_err(IntoResponse::into_response)?;
+            let mut target = &body;
+            for member in route.path() {
+                target = &target[*member];
+            }
+            if is_avro_json_value(target) {
+                let message = disabled_codec_message(ACTIVITY_WORKER_SETTING);
+                let error = match route {
+                    ActivityWorkerRoute::Complete | ActivityWorkerRoute::Heartbeat => RuntimeError::Protocol {
+                        status: StatusCode::UNPROCESSABLE_ENTITY,
+                        response: json!({
+                            "reason": "unsupported_payload_codec",
+                            "message": message,
+                        }),
+                    },
+                    ActivityWorkerRoute::Fail => {
+                        command_payloads::invalid(&format!("{}.codec", route.field()), &message)
+                    }
+                };
+                return Err(error.into_response());
+            }
+            return Ok(Self(body, bytes, PhantomData));
         }
 
         let (parts, body) = request.into_parts();
@@ -639,7 +695,15 @@ impl<S: Send + Sync, R: AdmittedRoute> FromRequest<S> for ControlBody<R> {
         let route = R::ROUTE;
         // The guard installs the namespace runtime. No request can supply it.
         if !request.extensions().get::<Runtime>().is_some_and(|runtime| route.enabled(runtime)) {
-            return ordinary_body(request, state).await.map(|body| Self(body, PhantomData));
+            let body = ordinary_body(request, state).await?;
+            if is_avro_json_value(&body[route.field()]) {
+                return Err(command_payloads::invalid(
+                    &format!("{}.codec", route.field()),
+                    &disabled_codec_message(route.setting()),
+                )
+                .into_response());
+            }
+            return Ok(Self(body, PhantomData));
         }
 
         let (parts, body) = request.into_parts();
@@ -1194,6 +1258,18 @@ mod tests {
         runtime.close().await;
     }
 
+    async fn assert_disabled_response(response: Response, setting: &str) {
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["message"].as_str().is_some_and(|text| {
+                text.starts_with("unsupported_payload_codec") && text.contains(setting)
+            }),
+            "expected {setting} in refusal message, got {body}"
+        );
+    }
+
     #[tokio::test]
     async fn signal_with_start_parser_converts_only_signal_input() {
         use crate::runtime::runtime_credentials::Principal;
@@ -1211,13 +1287,12 @@ mod tests {
         request.extensions_mut().insert(AuthenticatedPrincipal {
             principal: Principal::role("operator", "token", false),
         });
-        // The keyed signal switch alone converts nothing on this route.
+        // The keyed signal switch alone does not enable this route; an avro-json signal_input is refused naming its setting.
         let mut keyed_only = Request::builder().header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.as_slice())).unwrap();
         keyed_only.extensions_mut().insert(runtime.clone().with_avro_json_signal_input(true));
-        let ControlBody::<SignalWithStart>(untouched, _) =
-            ControlBody::from_request(keyed_only, &()).await.unwrap();
-        assert_eq!(untouched, expected);
+        let refused = ControlBody::<SignalWithStart>::from_request(keyed_only, &()).await.err().unwrap();
+        assert_disabled_response(refused, "DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED").await;
 
         request.extensions_mut().insert(runtime.clone().with_avro_json_signal_with_start_input(true));
         let ControlBody::<SignalWithStart>(parsed, _) =
@@ -1256,10 +1331,10 @@ mod tests {
         }
         let body = br#"{"message_id":"m1","signal_input":{"codec":"avro-json","value":{"value":null}},
             "input":{"codec":"avro-json","value":{"value":null}}}"#;
-        // The update switch converts nothing on this route.
-        let ControlBody::<MessageStreamAppend>(untouched, _) = ControlBody::from_request(
-            request(body, runtime.clone().with_avro_json_update_input(true)), &()).await.unwrap();
-        assert_eq!(untouched["input"]["codec"], "avro-json");
+        // The update switch does not enable this route; an avro-json input is refused naming its setting.
+        let refused = ControlBody::<MessageStreamAppend>::from_request(
+            request(body, runtime.clone().with_avro_json_update_input(true)), &()).await.err().unwrap();
+        assert_disabled_response(refused, "DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED").await;
         let ControlBody::<MessageStreamAppend>(parsed, _) = ControlBody::from_request(
             request(body, runtime.clone().with_avro_json_message_stream_input(true)), &()).await.unwrap();
         let binary = ValueCodec::new().unwrap().transcode_avro_json(br#"{"value":null}"#, 2048).unwrap();
@@ -1292,10 +1367,15 @@ mod tests {
                 ActivityWorkerBody::from_request(request, &()).await.unwrap();
             (parsed, raw)
         }
-        // Switch off: the ordinary extractor, untouched.
-        let (untouched, raw) = parse::<ActivityComplete>(runtime.clone(), &body).await;
-        assert_eq!(untouched, expected);
-        assert_eq!(raw, body.as_bytes());
+        // Switch off: an avro-json envelope in the route's member is refused naming its setting.
+        let mut off_req = Request::builder().header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone())).unwrap();
+        off_req.extensions_mut().insert(AuthenticatedPrincipal {
+            principal: Principal::role("worker", "token", false),
+        });
+        off_req.extensions_mut().insert(runtime.clone());
+        let refused = ActivityWorkerBody::<ActivityComplete>::from_request(off_req, &()).await.err().unwrap();
+        assert_disabled_response(refused, "DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED").await;
         let on = runtime.clone().with_avro_json_activity_worker_input(true);
         for (pointer, parsed) in [
             ("/result", parse::<ActivityComplete>(on.clone(), &body).await),
@@ -1368,10 +1448,21 @@ mod tests {
             }
             want
         };
-        // Switch off: the ordinary extractor, untouched, on every route.
-        for body in [&completion, &continuation, &query] {
-            assert_eq!(parse::<WorkflowTaskComplete>(runtime.clone(), body).await.unwrap(), expect(body, &[]));
+        // Switch off: avro-json envelopes in admitted workflow-worker members are refused naming the setting.
+        for refused in [
+            parse::<WorkflowTaskComplete>(runtime.clone(), &completion).await.unwrap_err(),
+            parse::<ScopeCheckpoint>(runtime.clone(), &completion).await.unwrap_err(),
+            parse::<ContinuationComplete>(runtime.clone(), &continuation).await.unwrap_err(),
+            parse::<QueryComplete>(runtime.clone(), &query).await.unwrap_err(),
+        ] {
+            assert_disabled_response(refused, "DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED").await;
         }
+        // Switch off: a non-avro-json body passes through untouched.
+        let plain_completion = r#"{"lease_owner":"w","workflow_task_attempt":1,"commands":[]}"#;
+        assert_eq!(
+            parse::<WorkflowTaskComplete>(runtime.clone(), plain_completion).await.unwrap(),
+            expect(plain_completion, &[]),
+        );
         let on = runtime.clone().with_avro_json_workflow_worker_input(true);
         let in_commands = |prefix: &str| admitted.iter().map(|pointer| format!("{prefix}{pointer}")).collect::<Vec<_>>();
         for (parsed, body, pointers) in [

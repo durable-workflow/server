@@ -495,6 +495,7 @@ async fn assert_refused_when_off(app: &Router, database: &TestDatabase, targets:
         let (status, refused) = post_raw(app, &path, body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message} {path} {field}: {refused}");
         assert!(refused.to_string().contains("unsupported_payload_codec"), "{message} {path} {field}: {refused}");
+        assert!(refused.to_string().contains("DW_AVRO_JSON_WORKFLOW_WORKER_INPUT_ENABLED"), "{message} {path} {field}: {refused}");
         assert_eq!(table_counts(database).await, rows, "{message} {path} {field}");
     }
 }

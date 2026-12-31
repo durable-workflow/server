@@ -156,11 +156,11 @@ pub(super) fn view(payload: &Value, current: Limits) -> Option<Value> {
 }
 
 /// `409 avro_json_strict_unavailable`, naming the unmet condition.
-pub(super) fn unavailable(detail: &'static str) -> RuntimeError {
+pub(super) fn unavailable_with_message(detail: &'static str, message: &'static str) -> RuntimeError {
     RuntimeError::Protocol {
         status: StatusCode::CONFLICT,
         response: json!({"reason": "avro_json_strict_unavailable", "detail": detail,
-            "message": "This server cannot serve this worker without binary Avro."}),
+            "message": message}),
     }
 }
 
@@ -203,24 +203,35 @@ pub(super) fn registration_refusal(phases: Phases, anonymous: bool, body: &Value
     let projects_workflow_tasks = flags.is_some_and(|flags| flags.iter().any(super::avro_json_workflow_egress::is_flag));
     let workflows = lists_workflow_types(body);
     let activities = needs_activity_phase(body);
-    let detail = if !phases.activity && !phases.workflow {
-        "strict_switch_off"
+    let (detail, message) = if !phases.activity && !phases.workflow {
+        let message = match (workflows, activities) {
+            (true, true) => "This server cannot serve this worker without binary Avro; set DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED=true and DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED=true.",
+            (true, false) => "This server cannot serve this worker without binary Avro; set DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED=true.",
+            (false, _) => "This server cannot serve this worker without binary Avro; set DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED=true.",
+        };
+        ("strict_switch_off", message)
     } else if anonymous {
-        "identity_required"
+        ("identity_required", "This server cannot serve this worker without binary Avro.")
     } else if workflows && !phases.workflow {
-        "workflow_phase_reserved"
+        (
+            "workflow_phase_reserved",
+            "This server cannot serve this worker without binary Avro; set DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED=true.",
+        )
     } else if activities && !phases.activity {
-        "strict_switch_off"
+        (
+            "strict_switch_off",
+            "This server cannot serve this worker without binary Avro; set DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED=true.",
+        )
     } else if activities && (!projects_arguments || !has(super::activity_deliveries::CAPABILITY)) {
-        "missing_capability"
+        ("missing_capability", "This server cannot serve this worker without binary Avro.")
     } else if workflows && !projects_workflow_tasks {
-        "missing_capability"
+        ("missing_capability", "This server cannot serve this worker without binary Avro.")
     } else if manifest["worker_sessions"]["supported"] == true {
-        "worker_sessions_unsupported"
+        ("worker_sessions_unsupported", "This server cannot serve this worker without binary Avro.")
     } else {
         return None;
     };
-    Some(unavailable(detail))
+    Some(unavailable_with_message(detail, message))
 }
 
 /// The registration reply's confirmation of strict mode. It names the
@@ -247,7 +258,10 @@ pub(super) fn admit_poll(fence: &WorkerPollFence, body: &Value, strict: Option<L
         return Ok(());
     }
     if strict.is_none() {
-        return Err(unavailable("strict_switch_off"));
+        return Err(unavailable_with_message(
+            "strict_switch_off",
+            "This server cannot serve this worker without binary Avro; set DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED=true.",
+        ));
     }
     let Some(token) = super::avro_json_egress::registration_token(body) else {
         return Err(RuntimeError::Protocol {

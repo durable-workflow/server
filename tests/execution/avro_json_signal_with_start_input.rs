@@ -118,6 +118,12 @@ fn assert_unsupported(answer: &(StatusCode, Value), message: &str) {
         "{message}: {}", answer.1);
 }
 
+fn assert_disabled(answer: &(StatusCode, Value), message: &str) {
+    assert_unsupported(answer, message);
+    assert!(answer.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_SIGNAL_WITH_START_INPUT_ENABLED")),
+        "{message}: {}", answer.1);
+}
+
 fn assert_retained(answer: &(StatusCode, Value), first: &Value, message: &str) {
     assert_eq!(answer.0, StatusCode::CREATED, "{message}: {}", answer.1);
     assert_eq!(answer.1["retained"], true, "{message}: {}", answer.1);
@@ -146,12 +152,12 @@ async fn avro_json_signal_with_start_input_is_default_off_and_rolls_back_on_the_
     let off = discovery(&app).await;
     assert!(off["capabilities"].get(CAPABILITY).is_none(), "{off}");
     let empty = table_counts(&database).await;
-    assert_unsupported(&post(&app, ROUTE, keyed(&avro_json(&forward))).await, "switch unset");
+    assert_disabled(&post(&app, ROUTE, keyed(&avro_json(&forward))).await, "switch unset");
     // Neither signal route's switch widens to signal-with-start.
     let others = router(runtime.clone().with_avro_json_signal_input(true)
         .with_avro_json_selected_run_signal_input(true));
     assert_eq!(discovery(&others).await, advertised(&off, &OTHER_CAPABILITIES));
-    assert_unsupported(&post(&others, ROUTE, keyed(&avro_json(&forward))).await, "other switches on");
+    assert_disabled(&post(&others, ROUTE, keyed(&avro_json(&forward))).await, "other switches on");
     assert_eq!(table_counts(&database).await, empty);
     assert_eq!(instance(&app).await, StatusCode::NOT_FOUND);
     drop((app, others));
@@ -239,7 +245,7 @@ async fn avro_json_signal_with_start_input_is_default_off_and_rolls_back_on_the_
     let app = router(runtime.clone());
     assert_eq!(discovery(&app).await, off);
     assert_retained(&post(&app, ROUTE, keyed(&binary(&canonical))).await, &first, "binary after rollback");
-    assert_unsupported(&post(&app, ROUTE, keyed(&avro_json(&forward))).await, "after rollback");
+    assert_disabled(&post(&app, ROUTE, keyed(&avro_json(&forward))).await, "after rollback");
     assert_eq!(table_counts(&database).await, admitted);
     drop(app);
     runtime.close().await;

@@ -121,6 +121,7 @@ async fn avro_json_selected_run_signal_input_is_default_off_and_rolls_back_on_th
     let route = selected(&run);
     let refused = signal(&app, &route, json_body(Some(KEY), &forward)).await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+    assert!(refused.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED")), "{}", refused.1);
     // The keyed current-run switch does not widen to the selected-run route.
     let keyed_only = router(runtime.clone().with_avro_json_signal_input(true));
     assert_eq!(discovery(&keyed_only).await, advertised(&off, KEYED_CAPABILITY));
@@ -141,6 +142,7 @@ async fn avro_json_selected_run_signal_input_is_default_off_and_rolls_back_on_th
     // The selected-run switch does not widen to the keyed current-run route.
     let refused = signal(&app, &current(), json_body(Some(KEY), &forward)).await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+    assert!(refused.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED")), "{}", refused.1);
 
     // Anonymous callers and unkeyed requests are refused before any write.
     // The none driver cannot use the route, so it is not advertised there.
@@ -199,6 +201,7 @@ async fn avro_json_selected_run_signal_input_is_default_off_and_rolls_back_on_th
     assert_retained(&signal(&app, &route, binary_body(&canonical)).await, &first, "binary after rollback");
     let refused = signal(&app, &route, json_body(Some(KEY), &forward)).await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+    assert!(refused.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_SELECTED_RUN_SIGNAL_INPUT_ENABLED")), "{}", refused.1);
     assert_eq!(stored_signals(&database).await, stored);
     drop(app);
     runtime.close().await;

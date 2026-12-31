@@ -125,6 +125,7 @@ fn advertised(off: &Value, members: &[&str]) -> Value {
 fn assert_unsupported(answer: &(StatusCode, Value), message: &str) {
     assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY, "{message}: {}", answer.1);
     assert!(answer.1.to_string().contains("unsupported_payload_codec"), "{message}: {}", answer.1);
+    assert!(answer.1.to_string().contains("DW_AVRO_JSON_MESSAGE_STREAM_INPUT_ENABLED"), "{message}: {}", answer.1);
 }
 
 fn assert_duplicate(answer: &(StatusCode, Value), position: i64, message: &str) {

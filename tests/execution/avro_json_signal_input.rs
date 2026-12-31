@@ -106,6 +106,7 @@ async fn avro_json_signal_input_is_default_off_and_rolls_back_on_the_same_rows()
     let started = start(&app, "avro-signal").await;
     let refused = signal(&app, json_body(Some(KEY), &forward)).await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+    assert!(refused.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED")), "{}", refused.1);
     assert!(stored_signals(&database).await.is_empty());
     drop(app);
     runtime.close().await;
@@ -170,6 +171,7 @@ async fn avro_json_signal_input_is_default_off_and_rolls_back_on_the_same_rows()
     assert_retained(&signal(&app, binary_body(&canonical)).await, &first, "binary after rollback");
     let refused = signal(&app, json_body(Some(KEY), &forward)).await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+    assert!(refused.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_SIGNAL_INPUT_ENABLED")), "{}", refused.1);
     assert_eq!(stored_signals(&database).await, stored);
     drop(app);
     runtime.close().await;

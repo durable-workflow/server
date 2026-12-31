@@ -92,6 +92,7 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
     assert_eq!((refused.1["reason"].as_str(), refused.1["detail"].as_str()),
         (Some("avro_json_strict_unavailable"), Some("strict_switch_off")));
+    assert!(refused.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED")), "{}", refused.1);
     assert_eq!(table_counts(&database).await, empty);
     assert!(declines(&metrics(&app).await, "transient").is_none(), "no strict series while off");
     drop(app);
@@ -241,6 +242,7 @@ async fn strict_activity_workers_never_receive_binary_and_roll_back_on_the_same_
     let (status, refused) = worker(&app, "/api/worker/activity-tasks/poll", json!({"worker_id":"strict",
         "task_queue":"test","timeout_seconds":0,"poll_request_id":"p5","registration_token":token})).await;
     assert_eq!((status, refused["detail"].as_str()), (StatusCode::CONFLICT, Some("strict_switch_off")), "{refused}");
+    assert!(refused["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_STRICT_ACTIVITY_WORKERS_ENABLED")), "{refused}");
     assert!(refused.get("task").is_none_or(Value::is_null), "{refused}");
     assert_eq!(table_counts(&database).await, before);
     let (status, queue) = request(&app, "GET", "/api/task-queues/test", Value::Null).await;

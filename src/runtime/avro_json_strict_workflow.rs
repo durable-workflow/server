@@ -311,7 +311,10 @@ store_methods! {
 /// registration's active token.
 pub(super) fn admission(enabled: bool, token: Option<&str>, authority: Option<bool>) -> Result<()> {
     if !enabled {
-        return Err(super::avro_json_strict::unavailable("strict_switch_off"));
+        return Err(super::avro_json_strict::unavailable_with_message(
+            "strict_switch_off",
+            "This server cannot serve this worker without binary Avro; set DW_AVRO_JSON_STRICT_WORKFLOW_WORKERS_ENABLED=true.",
+        ));
     }
     if token.is_none() {
         return Err(RuntimeError::Protocol {

@@ -134,6 +134,8 @@ fn assert_unsupported(answer: &(StatusCode, Value), message: &str) {
     assert_refused(answer, StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", message);
     assert!(answer.1["message"].as_str().is_some_and(|text| text.starts_with("unsupported_payload_codec")),
         "{message}: {}", answer.1);
+    assert!(answer.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_UPDATE_INPUT_ENABLED")),
+        "{message}: {}", answer.1);
 }
 
 fn assert_retained(answer: &(StatusCode, Value), first: &Value, message: &str) {

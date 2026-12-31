@@ -105,11 +105,14 @@ fn assert_reason(answer: &(StatusCode, Value), status: StatusCode, reason: &str,
 async fn assert_all_refused_when_off(app: &Router, task: &Value, datum: &str, message: &str) {
     let complete = post(app, &path(task, "complete"), complete_body(task, &avro_json(datum))).await;
     assert_reason(&complete, StatusCode::UNPROCESSABLE_ENTITY, "unsupported_payload_codec", message);
+    assert!(complete.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED")), "{message}: {}", complete.1);
     let fail = post(app, &path(task, "fail"), fail_body(task, &avro_json(datum))).await;
     assert_status(&fail, StatusCode::UNPROCESSABLE_ENTITY, message);
     assert!(fail.1.to_string().contains("unsupported_payload_codec"), "{message}: {}", fail.1);
+    assert!(fail.1.to_string().contains("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED"), "{message}: {}", fail.1);
     let heartbeat = post(app, &path(task, "heartbeat"), heartbeat_body(task, &avro_json(datum))).await;
     assert_reason(&heartbeat, StatusCode::UNPROCESSABLE_ENTITY, "unsupported_payload_codec", message);
+    assert!(heartbeat.1["message"].as_str().is_some_and(|text| text.contains("DW_AVRO_JSON_ACTIVITY_WORKER_INPUT_ENABLED")), "{message}: {}", heartbeat.1);
 }
 
 async fn completed_results(database: &TestDatabase) -> Vec<(String, String)> {
