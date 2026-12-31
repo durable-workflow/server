@@ -169,6 +169,10 @@ pub(super) fn written_kinds<DB: Backend>(sql: &str) -> [bool; KINDS] {
     if sql == DB::HISTORY_ADVANCE_SQL || sql == DB::HISTORY_BATCH_ADVANCE_SQL || sql == RUN_WAITING_SQL || sql == RUN_STICKY_SQL {
         return kinds;
     }
+    // Most statements are reads. They aren't worth taking apart.
+    if sql.trim_start().get(..7).is_some_and(|start| start.eq_ignore_ascii_case("select ")) {
+        return kinds;
+    }
     let words: Vec<String> = sql
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .filter(|word| !word.is_empty())
