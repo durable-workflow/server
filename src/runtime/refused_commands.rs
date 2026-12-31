@@ -105,7 +105,7 @@ pub(super) fn permanent(error: &RuntimeError) -> Option<Refusal> {
         RuntimeError::Protocol { status: StatusCode::UNPROCESSABLE_ENTITY, response } => {
             let Some(fields) = response["validation_errors"].as_object().filter(|fields| !fields.is_empty()) else {
                 let refusal = unnamed(response["reason"].as_str()?)?;
-                return Some(match response["message"].as_str() {
+                return Some(match response["message"].as_str().or(response["error"].as_str()) {
                     Some(message) => Refusal { text: message.to_owned(), ..refusal },
                     None => refusal,
                 });

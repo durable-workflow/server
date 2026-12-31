@@ -41,7 +41,6 @@ const MAX_ATTRIBUTES_PER_RUN: usize = 100;
 const MAX_STRING_LENGTH: usize = 2048;
 const MAX_KEYWORD_LENGTH: usize = 255;
 const MAX_TOTAL_SIZE_BYTES: usize = 65536;
-/// `UpsertSearchAttributesCall` keys: 1-64 URL-safe characters.
 const MAX_CALL_KEY_LENGTH: usize = 64;
 const VALID_TYPES: [&str; 7] = ["string", "keyword", "keyword_list", "int", "float", "bool", "datetime"];
 
@@ -331,11 +330,8 @@ fn checked_call(attributes: &Map<String, Value>) -> std::result::Result<BTreeMap
     }
     let mut checked = BTreeMap::new();
     for (key, value) in attributes {
-        if key.is_empty()
-            || key.chars().count() > MAX_CALL_KEY_LENGTH
-            || !key.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
-        {
-            return Err("Workflow v2 search attribute keys must be 1-64 URL-safe characters using letters, numbers, \".\", \"_\", \"-\", and \":\".".to_owned());
+        if key.chars().count() > MAX_CALL_KEY_LENGTH {
+            return Err(format!("Search attribute key [{key}] must be up to {MAX_CALL_KEY_LENGTH} characters."));
         }
         match value {
             Value::String(text) if text.chars().count() > MAX_STRING_LENGTH => {

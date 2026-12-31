@@ -238,6 +238,8 @@ async fn an_upsert_over_the_run_limits_is_rejected_as_php_rejects_it() {
     assert_eq!((&refused.1["reason"], &refused.1["outcome"], &refused.1["recorded"], &refused.1["error"]),
         (&json!("invalid_workflow_stream_command"), &json!("rejected"), &json!(false),
             &json!("Search attributes count exceeds maximum (101 > 100)")));
+    // Whoever looks at the waiting run reads the same.
+    assert_eq!(super::blocked_runs::attention(&app, "limit-upserts").await["message"], refused.1["error"]);
     assert_eq!(refused.1["task_id"], task["task_id"]);
     let large = Value::Object((0..33).map(|index| (format!("Attr{index:03}"), json!("v".repeat(2048)))).collect());
     let refused = finish_task(&app, &task, json!([{"type":"upsert_search_attributes","attributes":large}])).await;
