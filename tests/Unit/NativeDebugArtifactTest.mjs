@@ -228,14 +228,14 @@ for (const failure of [false, 'build', 'check']) {
     assert.equal(builds.length, 2);
     for (const args of builds) {
       assert.ok(args.includes('--rm') && args.includes('--init') && args.includes('--network=none'));
-      assert.ok(args.includes('--cpus=2') && args.includes(env.NATIVE_RUST_IMAGE));
+      assert.ok(args.includes(env.NATIVE_RUST_IMAGE));
       assert.ok(args.includes(`--user=${process.getuid()}:${process.getgid()}`));
     }
     assert.deepEqual(builds[0].slice(-6), ['cargo', 'clean', '--locked', '--offline', '--package', 'durable-workflow-server']);
     assert.ok(builds[1].some(arg => arg.includes('cargo build --locked --offline --bin durable-workflow-server')));
     assert.ok(builds[1].some(arg => arg.includes('cargo check --locked --offline --all-targets')));
     if (failure === 'check') assert.equal(existsSync(join(root, 'bundle', 'build.json')), false);
-    assert.ok(builds[1].includes('--memory=8g') && builds[1].includes('--memory-swap=8g'));
+    assert.ok(builds[1].includes('--cpus=4') && builds[1].includes('--memory=14g') && builds[1].includes('--memory-swap=14g'));
     assert.deepEqual(builds.map(args => args[args.indexOf('--name') + 1]),
       [`${env.RESOURCE_SCOPE}-clean`, `${env.RESOURCE_SCOPE}-build`]);
     assert.equal(calls.some(args => args[0] === 'rm'), false, 'cleanup belongs to the workflow always-step');
@@ -253,7 +253,7 @@ test('the build helper stages the PostgreSQL bundle in one serial compile', t =>
   assert.equal(run.status, 0, run.stderr);
   const builds = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(builds.length, 2);
-  assert.ok(builds[1].includes('CARGO_BUILD_JOBS=1') && builds[1].includes('--memory=8g'));
+  assert.ok(builds[1].includes('CARGO_BUILD_JOBS=2') && builds[1].includes('--memory=14g'));
   assert.ok(builds[1].some(arg => arg.includes('cargo test --locked --offline --lib --test execution --no-run')));
   assert.equal(verifyArtifact(join(root, 'bundle'), {root, env: commandEnv}).kind, 'postgres-tests');
 });

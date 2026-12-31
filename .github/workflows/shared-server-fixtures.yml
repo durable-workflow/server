@@ -947,10 +947,10 @@ jobs:
           trap rust_test_failures ERR
           mkdir -p cargo-home rust-target fixture-evidence
           # --no-fail-fast: the explorer also runs when a test before it fails.
-          # Keep the 8 GB limit. Rustc was killed compiling the test binary
-          # with two Cargo jobs and incremental compilation (PRs #1287 and #1288).
-          docker run --rm --user="$(id -u):$(id -g)" --cpus=2 --memory=8g --memory-swap=8g \
-            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=1 \
+          # The runner has 4 CPUs and 16 GB. Two Cargo jobs need more than 8 GB
+          # (PRs #1287 and #1288).
+          docker run --rm --user="$(id -u):$(id -g)" --cpus=4 --memory=14g --memory-swap=14g \
+            -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=2 \
             -e CARGO_PROFILE_TEST_INCREMENTAL=false \
             -e DW_UPGRADE_TEST_WRITABLE=/evidence -e DW_UPGRADE_TEST_READONLY=/source/fixture-evidence \
             -v "$PWD:/source:ro" -v "$PWD/cargo-home:/cargo" -v "$PWD/rust-target:/target" \

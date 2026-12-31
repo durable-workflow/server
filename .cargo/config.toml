@@ -1,0 +1,4 @@
+# Test threads have 2 MiB by default, and the Server's own have 64. The Avro
+# encoder needs more than 2 for deeply nested values in a test build.
+[env]
+RUST_MIN_STACK = "8388608"
