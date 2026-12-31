@@ -1383,7 +1383,7 @@ paths:
             schema: { $ref: "#/components/schemas/UpdateValidationTaskHistoryRequest" }
       responses:
         "200":
-          description: Another page of the history the validation replays. The validation's lease starts again.
+          description: Another page of the history the validation replays. Reading it renews no lease.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UpdateValidationTaskHistoryPage" }
@@ -4651,11 +4651,10 @@ components:
       allOf:
         - $ref: "#/components/schemas/WorkerEnvelope"
         - type: object
-          required: [update_validation_task_id, update_validation_attempt, history_events, next_history_page_token, lease_expires_at]
+          required: [update_validation_task_id, update_validation_attempt, history_events, next_history_page_token]
           properties:
             update_validation_task_id: { type: string, minLength: 1 }
             update_validation_attempt: { type: integer, minimum: 1 }
-            lease_expires_at: { type: string, format: date-time }
             history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
             history_events_compressed: { type: string }
             history_events_encoding: { type: string, enum: [gzip, deflate] }

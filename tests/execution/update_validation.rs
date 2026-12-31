@@ -465,13 +465,14 @@ async fn a_retry_after_a_timeout_gets_the_verdict_of_the_worker_that_was_late() 
         waiting_run(&app, run, "q-tardy", "tardy").await;
         callers.push(send_update(&app, run, "approve_me", update_body(5, Some("t1"))));
     }
-    // Claimed so late that the lease outlives the callers' 10 seconds.
-    tokio::time::sleep(Duration::from_millis(7500)).await;
     let mut tasks = std::collections::HashMap::new();
     for _ in cases {
         let task = poll_validation(&app, "tardy", "q-tardy").await;
         tasks.insert(task["workflow_id"].as_str().unwrap().to_owned(), task["update_validation_task_id"].as_str().unwrap().to_owned());
     }
+    // Busy with a long replay, it sends no heartbeat either.
+    let heard = (chrono::Utc::now() - chrono::Duration::seconds(45)).format("%Y-%m-%d %H:%M:%S");
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET last_heartbeat_at='{heard}' WHERE worker_id='tardy'"))).await;
     for ((run, verdict, before), caller) in cases.into_iter().zip(callers) {
         let (status, body) = caller.await.unwrap();
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{run}: {body}");
@@ -499,6 +500,37 @@ async fn a_retry_after_a_timeout_gets_the_verdict_of_the_worker_that_was_late() 
     }
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_updates WHERE status='accepted'").await, 2, "one update for each approval");
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_update_validation_tasks WHERE attempt_count=1").await, 3);
+}
+
+/// A worker that replays a long run can't send a heartbeat meanwhile. Its
+/// verdict counts as one.
+#[tokio::test]
+async fn the_verdict_of_a_silent_worker_counts() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    validating_worker(&app, "busy", "q-busy", Some(json!(["approve_me"])), true).await;
+    waiting_run(&app, "busy-run", "q-busy", "busy").await;
+    let silent = |status: &str| {
+        let heard = (chrono::Utc::now() - chrono::Duration::seconds(45)).format("%Y-%m-%d %H:%M:%S");
+        sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET status='{status}', last_heartbeat_at='{heard}' WHERE worker_id='busy'"))
+    };
+    let caller = send_update(&app, "busy-run", "approve_me", update_body(1, Some("b1")));
+    let task = poll_validation(&app, "busy", "q-busy").await;
+    let id = task["update_validation_task_id"].as_str().unwrap();
+    let verdict = json!({"lease_owner":"busy","update_validation_attempt":1});
+
+    // A registration that was replaced is over, silent or not.
+    database.execute(silent("superseded")).await;
+    let (status, body) = complete(&app, id, "approve", verdict.clone()).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("update_validator_worker_lost")), "{body}");
+
+    database.execute(silent("active")).await;
+    let (status, body) = complete(&app, id, "approve", verdict).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = caller.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let worker = request(&app, "GET", "/api/workers/busy", Value::Null).await.1;
+    assert_eq!(worker["status"], "active", "{worker}");
 }
 
 /// Wait until `count` validation tasks are open, so a close finds them.
@@ -578,7 +610,10 @@ async fn expired_validation_leases_are_claimed_again() {
     let pending = send_update(&app, "slow-run", "approve_me", update_body(8, Some("r4")));
     let first = poll_validation(&app, "slow", "q-slow").await;
     let id = first["update_validation_task_id"].as_str().unwrap().to_owned();
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // The lease is that of a workflow task.
+    let expires = chrono::DateTime::parse_from_rfc3339(first["lease_expires_at"].as_str().unwrap()).unwrap();
+    assert!((50..=60).contains(&(expires.to_utc() - chrono::Utc::now()).num_seconds()), "{expires}");
+    database.execute("UPDATE workflow_update_validation_tasks SET lease_expires_at='2026-01-01 00:00:00'").await;
     let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"slow","update_validation_attempt":1})).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("update_validation_lease_expired")));
     let second = poll_validation(&app, "slow", "q-slow").await;

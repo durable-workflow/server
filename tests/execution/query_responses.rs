@@ -92,3 +92,46 @@ async fn query_admission_follows_php() {
     assert_eq!(answer.1["control_plane"]["result_envelope"], result);
     // Closed runs of every status answer queries: query_closed_runs.rs.
 }
+
+// A worker that replays a long run can't send a heartbeat meanwhile. Its
+// answer counts as one, as for a workflow task (Server #2264).
+#[tokio::test]
+async fn the_answer_of_a_silent_worker_counts() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    query_worker(&app, "busy").await;
+    start(&app, "long").await;
+    let task = poll(&app, "busy", "workflow").await;
+    let (status, body) = finish_task(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let silent = |status: &str| {
+        let heard = (chrono::Utc::now() - chrono::Duration::seconds(45)).format("%Y-%m-%d %H:%M:%S");
+        sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET status='{status}', last_heartbeat_at='{heard}' WHERE worker_id='busy'"))
+    };
+    for report in ["complete", "fail"] {
+        let caller = tokio::spawn({
+            let app = app.clone();
+            async move { query(&app, "/api/workflows/long/query/state", json!({})).await }
+        });
+        let claim = await_query(&app, "busy").await;
+        let path = format!("/api/worker/query-tasks/{}/{report}", claim["query_task_id"].as_str().unwrap());
+        let mut body = json!({"lease_owner":"busy","query_task_attempt":claim["query_task_attempt"]});
+        if report == "complete" {
+            body["result_envelope"] = envelope(Payload::Long(7));
+            body["result"] = json!(7);
+        } else {
+            body["failure"] = json!({"reason":"query_rejected","message":"no"});
+        }
+
+        // A registration that was replaced is over, silent or not.
+        database.execute(silent("superseded")).await;
+        let refused = query(&app, &path, body.clone()).await;
+        assert_eq!((refused.0, &refused.1["reason"]), (StatusCode::CONFLICT, &json!("stale_worker_registration")), "{}", refused.1);
+
+        database.execute(silent("active")).await;
+        let sent = query(&app, &path, body).await;
+        assert_eq!(sent.0, StatusCode::OK, "{report}: {}", sent.1);
+        let answer = caller.await.unwrap();
+        assert_eq!(answer.0, if report == "complete" { StatusCode::OK } else { StatusCode::CONFLICT }, "{}", answer.1);
+    }
+}

@@ -5,7 +5,7 @@
 //! An update whose durable contract declares a validator is not admitted until
 //! a validator-capable worker approves it. The caller waits up to
 //! `DW_UPDATE_VALIDATION_TIMEOUT` seconds. A worker claims the validation task
-//! for `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` seconds and approves or rejects it.
+//! for as long as a workflow task and approves or rejects it.
 //! Every outcome stays on the task row, so a retry with the same `request_id`
 //! and arguments gets the same answer.
 use super::transaction::Transaction;
@@ -35,12 +35,12 @@ const TIMEOUT_MESSAGE: &str = "Synchronous update validation did not complete be
 const NOT_ADVERTISED: &str = "Worker registration does not advertise synchronous update validation.";
 
 /// `server.update_validation`: how long a caller waits for a validator, and
-/// how long a worker's claim lasts.
+/// how long a worker's claim lasts, which is as long as a workflow task's.
 pub(super) fn timeouts() -> (i64, i64) {
     static TIMEOUTS: OnceLock<(i64, i64)> = OnceLock::new();
     *TIMEOUTS.get_or_init(|| (
         crate::settings::integer("DW_UPDATE_VALIDATION_TIMEOUT").unwrap_or(10),
-        crate::settings::integer("DW_UPDATE_VALIDATION_LEASE_TIMEOUT").unwrap_or(5),
+        crate::settings::integer("DW_WORKFLOW_TASK_TIMEOUT").unwrap_or(60),
     ))
 }
 
@@ -298,6 +298,14 @@ fn validator_declared(workers: &[Registration], workflow_type: &str, name: &str)
             "No active worker for this imported run declares the update. Register its handler, then retry.", true));
     }
     Ok(false)
+}
+
+/// Why a verdict is refused whose worker's registration is over.
+const WORKER_LOST: (&str, &str) = ("update_validator_worker_lost", "The validator worker is no longer active.");
+
+/// Whether a registration still counts, however old its last heartbeat is.
+fn active<DB: Backend>(row: &DB::Row) -> Result<bool> {
+    Ok(DB::optional_string(row, "status")?.as_deref() == Some("active"))
 }
 
 /// The name under which a failed validation is left out.
@@ -590,7 +598,7 @@ where
                 None => None,
             };
             lost = match worker {
-                Some(worker) => !self.registration(&worker)?.fresh,
+                Some(worker) => !active::<DB>(&worker)?,
                 None => true,
             };
         }
@@ -1004,15 +1012,15 @@ where
             .fetch_optional(&mut **tx)
             .await?;
         let protected = super::updates::protected_update_arguments(&DB::string(task, "arguments")?);
-        let fresh = match worker {
-            Some(worker) => {
-                let worker = self.registration(&worker)?;
-                worker.fresh && (!protected || worker.capable && Self::validator_matches_task(&worker, task)?)
+        let there = match worker {
+            Some(row) => {
+                let worker = self.registration(&row)?;
+                active::<DB>(&row)? && (!protected || worker.capable && Self::validator_matches_task(&worker, task)?)
             }
             None => false,
         };
-        Ok(if !fresh {
-            Some(("update_validator_worker_lost", "The validator worker is no longer active."))
+        Ok(if !there {
+            Some(WORKER_LOST)
         } else if expires.is_none_or(|expires| expires <= now()) {
             Some(("update_validation_lease_expired", "Update validation task lease has expired."))
         } else {
@@ -1080,15 +1088,6 @@ where
         let namespace = DB::string(&task, "namespace")?;
         Self::write_replay_page(&mut *tx, Self::validation_extent(snapshot, &run_id, &namespace, after), request, &mut answer).await?;
         tx.commit().await?;
-        // Reading the page took part of the lease. It is still this worker's
-        // unless the validation ended or went to another claim meanwhile.
-        let expires = now() + chrono::Duration::seconds(timeouts().1);
-        let renewed = Self::query("UPDATE workflow_update_validation_tasks SET lease_expires_at=$1 WHERE id=$2 AND lease_owner=$3 AND attempt_count=$4 AND status IN ('leased','timed_out') AND lease_expires_at IS NOT NULL")
-            .bind(DB::bind_time(expires)).bind(task_id).bind(owner).bind(attempt).execute(&self.pool).await?;
-        if DB::affected(renewed) == 0 {
-            return Err(stale());
-        }
-        answer["lease_expires_at"] = json!(super::task_queues::json_time(Some(expires)));
         Ok((StatusCode::OK, answer))
     }
 
@@ -1144,6 +1143,10 @@ where
             return Ok(refused(task_id, refusal, StatusCode::CONFLICT, Some(current)));
         }
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
+        // The verdict of a silent worker counts as a heartbeat (`worker_silence`).
+        if self.lease_owner_refusal(&mut tx, self.namespace.as_ref(), owner).await?.is_some() {
+            return Ok(refused(task_id, WORKER_LOST, StatusCode::CONFLICT, Some(current)));
+        }
         if incarnation.is_some() && incarnation != registration.as_deref() {
             return Err(lost());
         }

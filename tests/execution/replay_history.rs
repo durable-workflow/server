@@ -157,10 +157,9 @@ async fn a_worker_that_still_has_the_run_gets_only_the_events_after_it() {
     assert_eq!(query.await.unwrap().0, StatusCode::OK);
 }
 
-/// Each page starts the validation's five seconds again, so a long history
-/// doesn't cost the worker its lease.
+/// A validation's worker reads the history to its fixed end, under its claim.
 #[tokio::test]
-async fn a_validation_keeps_its_lease_while_its_worker_reads_pages() {
+async fn a_validation_brings_its_history_in_pages() {
     let database = TestDatabase::new().await;
     let app = small_pages(&database).await;
     validating_worker(&app, "reader", "q-pages", Some(json!(["approve_me"])), true).await;
@@ -177,23 +176,12 @@ async fn a_validation_keeps_its_lease_while_its_worker_reads_pages() {
     assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("stale_update_validation_completion")), "{refused}");
     let mut read = sequences(&task);
     let mut token = task["next_history_page_token"].clone();
-    // Three waits of three seconds: longer than one lease.
-    for _ in 0..2 {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let (status, next) = page(1, token.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{next}");
-        if token.is_string() {
-            read.extend(sequences(&next));
-            token = next["next_history_page_token"].clone();
-        }
-    }
     while token.is_string() {
         let (_, next) = page(1, token).await;
         read.extend(sequences(&next));
         token = next["next_history_page_token"].clone();
     }
     assert_eq!(read, (1..=end).collect::<Vec<_>>());
-    tokio::time::sleep(Duration::from_secs(3)).await;
     let (status, body) = complete(&app, id, "approve", json!({"lease_owner":"reader","update_validation_attempt":1})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(caller.await.unwrap().0, StatusCode::ACCEPTED);

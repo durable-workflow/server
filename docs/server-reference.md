@@ -171,7 +171,7 @@ curl -X POST http://localhost:8080/api/worker/register \
   -H "Content-Type: application/json" \
   -H "X-Namespace: default" \
   -H "X-Durable-Workflow-Protocol-Version: 1.20" \
-  -d '{"worker_id":"compose-worker","task_queue":"compose","runtime":"python"}'
+  -d '{"worker_id":"compose-worker","task_queue":"compose","runtime":"python","capability_manifest":{"local_activities":{"supported":false,"minimum_protocol_version":"1.20"},"worker_sessions":{"supported":false,"minimum_protocol_version":"1.20"},"sticky_execution":{"supported":false,"minimum_protocol_version":"1.20"}}}'
 ```
 
 To open the [operator UI](#operator-ui-waterline) on the same machine, turn it
@@ -1575,8 +1575,8 @@ it reads a workflow task's:
   until `next_history_page_token` is `null`.
 - A worker with `sticky_history_suffix` that still has the run gets only the
   events after `history_after_sequence`.
-- Each page starts a validation's lease again
-  (`DW_UPDATE_VALIDATION_LEASE_TIMEOUT`). A query's lease and deadline stay.
+- Reading a page renews no lease. A validation's lease is that of a workflow
+  task, `DW_WORKFLOW_TASK_TIMEOUT`.
 - A worker whose last event isn't `last_history_sequence` reports a failure. It
   never answers from a part of the history.
 
@@ -3868,7 +3868,7 @@ a setting, restart or replace every Server process that uses it.
 | `DW_QUERY_TASK_TIMEOUT` | `min(max(DW_WORKER_POLL_TIMEOUT + 15, 40), 55)` | Seconds the control plane waits for a worker query response. The default covers one worker long-poll cycle plus dispatch grace, while the 55-second ceiling preserves time to return a structured failure before the standard client transport deadline. |
 | `DW_QUERY_TASK_LEASE_TIMEOUT` | `DW_WORKFLOW_TASK_TIMEOUT` | Configured lease timeout for ephemeral query tasks, with a minimum of 1 second. Each claim expires at the earlier of claim time plus this timeout and the original query deadline. A short lease can expire before the caller deadline. |
 | `DW_QUERY_TASK_TTL_SECONDS` | `180` | Retention floor for query-task result rows. Effective retention is `max(60, DW_QUERY_TASK_TTL_SECONDS, DW_QUERY_TASK_TIMEOUT + max(1, DW_QUERY_TASK_LEASE_TIMEOUT) + 60)` seconds. Retention does not extend query execution authority. |
-| `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Default workflow-task lease timeout (seconds). Don't go below 15 with PHP workers up to 3.70.0: during a local activity they renew the task every 10 seconds, so with less they lose it, and the activity can run again. |
+| `DW_WORKFLOW_TASK_TIMEOUT` | `60` | Seconds that a worker holds a workflow task or an update validation. Don't go below 15 with PHP workers up to 3.70.0: during a local activity they renew the task every 10 seconds, so with less they lose it, and the activity can run again. |
 | `DW_ACTIVITY_TASK_TIMEOUT` | `300` | Default activity-task lease timeout, from 1 to 86400 seconds. |
 | `DW_WORKER_STALE_AFTER_SECONDS` | `max(DW_WORKER_HEARTBEAT_INTERVAL_SECONDS * 3, 30)` | Seconds before a worker heartbeat is considered stale. |
 | `DW_WORKER_REGISTRATION_RETENTION_SECONDS` | `86400` | Seconds without a heartbeat after which a worker registration is deleted. Never less than `DW_WORKER_STALE_AFTER_SECONDS`. |
@@ -3887,7 +3887,6 @@ a setting, restart or replace every Server process that uses it.
 | `DW_EXTERNAL_PAYLOAD_NAMESPACE_OVERRIDES` | `{}` | JSON object with a namespace's own limits, such as `{"billing":{"max_bytes":1073741824,"max_objects":10000}}`. |
 | `DW_STORAGE_ADMISSION_FILE`, `DW_STORAGE_ADMISSION_SOURCE`, `DW_STORAGE_ADMISSION_MAX_AGE_SECONDS` | (unset), (unset), `15` | Stop new work before the disk is full. See [storage admission](storage-admission.md). |
 | `DW_UPDATE_VALIDATION_TIMEOUT` | `10` | Seconds an update waits for a worker to validate it. |
-| `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` | `5` | Seconds a worker has to answer a validation task it claimed, or to read its next page of history. |
 | `DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` | `200` | Prepared statements kept on each MySQL, MariaDB or PostgreSQL connection, from 0 to 4095. See [prepared statements](database.md#prepared-statements). |
 | `DW_NATIVE_POLL_SWEEP_INTERVAL_MS`, `DW_NATIVE_POLL_SWEEP_BATCH_SIZE` | `1000`, `256` | How often expired poll answers are deleted, and how many at a time. |
 | `DW_MAX_PENDING_ACTIVITIES` | `2000` | Advertised as `limits.max_pending_activities` in cluster discovery. The per-run cap native enforces is `DW_V2_LIMIT_PENDING_ACTIVITIES`. |
