@@ -468,7 +468,7 @@ mod tests {
         assert!(!workflow_shape(&extra, "owner"));
         assert!(!soft_refusal(&sqlx::Error::PoolTimedOut.into()));
         assert!(!soft_refusal(&serde_json::from_str::<Value>("{").unwrap_err().into()));
-        for reason in ["invalid_request", "task_attempt_exhausted", "history_event_exceeds_page_budget", "unsupported_stored_timestamp"] {
+        for reason in ["invalid_request", "task_attempt_exhausted", "invalid_history_sequence", "unsupported_stored_timestamp"] {
             assert!(!soft_refusal(&super::super::refuse(StatusCode::CONFLICT, reason)));
         }
         assert!(soft_refusal(&super::super::refuse(StatusCode::CONFLICT, "poll_cached_task_expired")));

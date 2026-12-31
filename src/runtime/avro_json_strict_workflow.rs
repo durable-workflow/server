@@ -194,13 +194,7 @@ store_methods! {
             return Ok(None);
         }
         loop {
-            let (events, next) = match Self::history_page_through(&mut *connection, run_id, after, CHECK_PAGE, through).await {
-                Ok(page) => page,
-                Err(RuntimeError::Refused { reason: "history_event_exceeds_page_budget", .. }) => {
-                    return Ok(Some(Decline::Deterministic(Reason::HistoryOverBudget)));
-                }
-                Err(error) => return Err(error),
-            };
+            let (events, next) = Self::history_page_through(&mut *connection, run_id, after, CHECK_PAGE, through).await?;
             if let Err(decline) = check_all(events, limits).await {
                 return Ok(Some(decline));
             }

@@ -3180,7 +3180,7 @@ components:
           type: [integer, "null"]
           minimum: 1
           maximum: 1000
-          description: The most events in the first page. Absent or null means the default size (DW_HISTORY_PAGE_SIZE_DEFAULT). A page also ends at 8 MiB of stored payloads, and next_history_page_token names the next one.
+          description: The most events in the first page. Absent or null means the default size (DW_HISTORY_PAGE_SIZE_DEFAULT). A page also ends at 8 MiB of stored payloads, but always holds at least one event, and next_history_page_token names the next one.
         accept_history_encoding: { type: [string, "null"], maxLength: 64 }
         task_kinds:
           type: array

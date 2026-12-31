@@ -356,6 +356,8 @@ pub(super) trait Backend: Database {
     type EncodedInteger: for<'q> Encode<'q, Self> + Type<Self> + Send + Sync + 'static;
     type EncodedFloat: for<'q> Encode<'q, Self> + Type<Self> + Send + Sync + 'static;
     type EncodedFlag: for<'q> Encode<'q, Self> + Type<Self> + Send + Sync + 'static;
+    /// Events up to 8 MiB of stored payloads. The first one always counts, so
+    /// a page is never empty because of its size.
     const HISTORY_PAGE: &str;
     const WORKFLOW_TURN_SIGNAL_SQL: &str;
     // Multi-statement reads that must observe one committed state. SQLite's
@@ -738,7 +740,7 @@ ORDER BY t.available_order,t.id LIMIT 100
         "substr(c.payload,1,23) COLLATE BINARY='dw-external-payload:v1:'"
     );
     const WORKFLOW_TURN_SIGNAL_SQL: &str = "SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=$1 AND s.id=$2 AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=$3 AND i.turn_sequence<=$4 AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND json_extract(e.payload,'$.workflow_signal_id')=s.id)))";
-    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(length(CAST(payload AS BLOB))) OVER (ORDER BY sequence) AS page_bytes FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4) AS page WHERE page_bytes<=8388608 ORDER BY sequence";
+    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(length(CAST(payload AS BLOB))) OVER (ORDER BY sequence) AS page_bytes,ROW_NUMBER() OVER (ORDER BY sequence) AS position FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4) AS page WHERE page_bytes<=8388608 OR position=1 ORDER BY sequence";
     // Normalize only the two supported UTC storage shapes. Removing trailing
     // fractional zeros preserves exact decimal ordering, including earlier
     // native precision; SQLite's floating-point date functions are avoided.
@@ -879,7 +881,7 @@ impl Backend for Postgres {
     type EncodedDocument = PostgresDocument;
     const TIMER_TASK_SQL: &str = "SELECT id,payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='timer' AND status='ready' AND payload->>'timer_id'=$2 AND namespace=$3";
     const WORKFLOW_TURN_SIGNAL_SQL: &str = concat!("SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=$1 AND s.id=$2 AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=$3 AND i.turn_sequence<=$4 AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND ", json_with_nul!("e.payload"), "->>'workflow_signal_id'=s.id)))");
-    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(octet_length(payload::text)) OVER (ORDER BY sequence) AS page_bytes FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4) AS page WHERE page_bytes<=8388608 ORDER BY sequence";
+    const HISTORY_PAGE: &str = "SELECT * FROM (SELECT *,SUM(octet_length(payload::text)) OVER (ORDER BY sequence) AS page_bytes,ROW_NUMBER() OVER (ORDER BY sequence) AS position FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4) AS page WHERE page_bytes<=8388608 OR position=1 ORDER BY sequence";
     fn bind_time(time: DateTime<Utc>) -> NaiveDateTime {
         time.naive_utc()
     }
@@ -1174,7 +1176,7 @@ impl Backend for MySql {
     // byte counts for this bounded page. Sorting JSON payloads in the window
     // exhausts MySQL's default sort buffer before the size rejection can run.
     const WORKFLOW_TURN_SIGNAL_SQL: &str = "SELECT s.workflow_sequence FROM workflow_signal_records s WHERE s.workflow_run_id=? AND s.id=? AND s.workflow_sequence IS NOT NULL AND EXISTS (SELECT 1 FROM dw_workflow_turn_inputs i JOIN workflow_history_events e ON e.workflow_run_id=i.workflow_run_id AND e.sequence=i.history_sequence WHERE i.workflow_run_id=s.workflow_run_id AND i.history_sequence<=? AND i.turn_sequence<=? AND ((e.event_type='SignalApplied' AND e.workflow_command_id=s.workflow_command_id) OR (e.event_type='ConditionWaitSatisfied' AND JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.workflow_signal_id'))=s.id)))";
-    const HISTORY_PAGE: &str = "SELECT h.* FROM (SELECT id,sequence,SUM(payload_bytes) OVER (ORDER BY sequence) AS page_bytes FROM (SELECT id,sequence,LENGTH(CAST(payload AS CHAR CHARACTER SET utf8mb4)) AS payload_bytes FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?) AS sizes) AS page JOIN workflow_history_events h ON h.id=page.id WHERE page.page_bytes<=8388608 ORDER BY page.sequence";
+    const HISTORY_PAGE: &str = "SELECT h.* FROM (SELECT id,sequence,SUM(payload_bytes) OVER (ORDER BY sequence) AS page_bytes,ROW_NUMBER() OVER (ORDER BY sequence) AS position FROM (SELECT id,sequence,LENGTH(CAST(payload AS CHAR CHARACTER SET utf8mb4)) AS payload_bytes FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?) AS sizes) AS page JOIN workflow_history_events h ON h.id=page.id WHERE page.page_bytes<=8388608 OR page.position=1 ORDER BY page.sequence";
     const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE task_queue=VALUES(task_queue),runtime=VALUES(runtime),sdk_version=VALUES(sdk_version),build_id=VALUES(build_id),supported_workflow_types=VALUES(supported_workflow_types),supported_activity_types=VALUES(supported_activity_types),capabilities=VALUES(capabilities),capability_manifest=VALUES(capability_manifest),last_heartbeat_at=VALUES(last_heartbeat_at),updated_at=VALUES(updated_at)";
     // MySQL quotes the reserved `key` column with backticks.
     const MEMO_REDRIVE_COPY: &str = memo_redrive_copy!("`key`");

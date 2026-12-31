@@ -8018,17 +8018,13 @@ where
             // Server #1365: retention deletes a pruned run's events and keeps
             // its `last_history_sequence`. No event remains to page, as
             // published PHP's query finds none, so the page is empty and
-            // final. Only a retained event larger than the page budget is
-            // refused.
+            // final. A retained run whose events are missing is refused.
             let pruned = Self::query("SELECT details_pruned_at FROM workflow_runs WHERE id=$1")
                 .bind(run_id).fetch_one(&mut *connection).await?;
             if DB::optional_instant(&pruned, "details_pruned_at")?.is_some() {
                 return Ok((Vec::new(), None));
             }
-            return Err(refuse(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "history_event_exceeds_page_budget",
-            ));
+            return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "invalid_history_sequence"));
         }
         let next = (last < total).then_some(last);
         Ok((

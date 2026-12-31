@@ -1869,8 +1869,8 @@ first page and for any later token, including one issued before the prune.
 run's history export does. Published PHP Server answers the same empty, final
 page without those two fields, after waiting out `wait_new_event=1`. A retained
 run's page has neither field. Use a history archive taken before the prune to
-read the pruned events. The `413 history_event_exceeds_page_budget` refusal is
-reserved for a retained event larger than one history page.
+read the pruned events. A page ends at 8 MiB of stored payloads, but it always
+holds at least one event, whatever its size.
 
 History export responses are the exception inside the workflow route group:
 `GET /api/workflows/{id}/runs/{runId}/history/export` returns the replay bundle

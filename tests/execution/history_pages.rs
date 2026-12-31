@@ -203,17 +203,72 @@ async fn large_results_come_in_several_pages_without_a_page_size() {
     let (status, again) = continuation(&app, task, &Value::Null, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{}", again["reason"]);
     for first in [task, &again] {
-        read_large_history(&app, task, first.clone(), &result).await;
+        let pages = read_pages(&app, task, first.clone()).await;
+        assert!(pages.len() >= 5, "{} pages", pages.len());
+        for page in &pages {
+            let size = serde_json::to_vec(page).unwrap().len();
+            assert!(size < 9 * 1024 * 1024, "a page has {size} bytes");
+        }
+        let results = pages.iter().flatten().filter(|event| event["event_type"] == "ActivityCompleted");
+        assert_eq!(results.filter(|event| event["payload"]["result"] == result).count(), 20);
     }
 }
 
-async fn read_large_history(app: &Router, task: &Value, mut page: Value, result: &Value) {
-    let (mut events, mut pages) = (Vec::new(), 0);
+/// A page ends at 8 MiB, but always holds one event. Otherwise a run whose
+/// history has a larger event would never get a task again.
+#[tokio::test]
+async fn an_event_larger_than_a_page_comes_in_a_page_of_its_own() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let supported = json!({"supported":true,"minimum_protocol_version":"1.20"});
+    let (status, body) = request(&app, "POST", "/api/worker/register", json!({"worker_id":"worker","task_queue":"test","runtime":"php",
+        "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["local_activities","cooperative_cancellation"],
+        "capability_manifest":{"local_activities":supported,"cooperative_cancellation":supported,
+            "worker_sessions":{"supported":false,"minimum_protocol_version":"1.18"},"sticky_execution":{"supported":false,"minimum_protocol_version":"1.18"}}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let large = json!({"message":"x".repeat(10 * 1024 * 1024)});
+    let commands = json!([{"type":"record_local_activity","activity_type":"local","outcome":"completed",
+        "arguments":envelope(Payload::Array(vec![])),"result":envelope(Payload::Null),
+        "attempts":[{"attempt_id":"1","attempt_number":1,"outcome":"completed","duration_ms":2,
+            "heartbeats":[{"elapsed_ms":0,"details":{"message":"small"}},{"elapsed_ms":1,"details":large}]}]},
+        {"type":"open_signal_wait","signal_name":"go"}]);
+    for route in ["complete", "cancellation-scopes/checkpoint"] {
+        let workflow = format!("large-event-{}", &route[..5]);
+        start(&app, &workflow).await;
+        let task = poll(&app, "worker", "workflow").await;
+        let path = format!("/api/worker/workflow-tasks/{}", task["task_id"].as_str().unwrap());
+        let mut body = json!({"lease_owner":"worker","workflow_task_attempt":task["workflow_task_attempt"],"commands":commands});
+        if route != "complete" {
+            body["commands"].as_array_mut().unwrap().pop();
+            body["checkpoint_id"] = json!("large");
+            body["start_sequence"] = json!(1);
+        }
+        let (status, answer) = request(&app, "POST", &format!("{path}/{route}"), body).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {}", answer["reason"]);
+        let (status, answer) = if route == "complete" {
+            request(&app, "POST", &format!("/api/workflows/{workflow}/signal/go"), json!({"input":[]})).await
+        } else {
+            request(&app, "POST", &format!("{path}/fail"), json!({"lease_owner":"worker",
+                "workflow_task_attempt":task["workflow_task_attempt"],"failure":{"message":"again"}})).await
+        };
+        assert!(status.is_success(), "{route}: {answer}");
+
+        let (status, polled) = poll_with(&app, json!({"timeout_seconds":10})).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        let task = &polled["task"];
+        assert_eq!(task["workflow_id"], workflow, "{route}: a task comes");
+        let pages = read_pages(&app, task, task.clone()).await;
+        let alone = pages.iter().find(|page| page[0]["payload"]["progress"] == large).expect("the large event starts a page");
+        assert_eq!(alone.len(), 1, "{route}");
+    }
+}
+
+/// The events of each page from `page` on. Together they are the whole
+/// history, once and in order.
+async fn read_pages(app: &Router, task: &Value, mut page: Value) -> Vec<Vec<Value>> {
+    let mut pages: Vec<Vec<Value>> = Vec::new();
     loop {
-        let size = serde_json::to_vec(&page["history_events"]).unwrap().len();
-        assert!(size < 9 * 1024 * 1024, "page {pages} has {size} bytes");
-        pages += 1;
-        events.extend(page["history_events"].as_array().unwrap().iter().cloned());
+        pages.push(page["history_events"].as_array().unwrap().clone());
         let token = page["next_history_page_token"].clone();
         if token.is_null() {
             break;
@@ -222,8 +277,7 @@ async fn read_large_history(app: &Router, task: &Value, mut page: Value, result:
         assert_eq!(status, StatusCode::OK, "{}", next["reason"]);
         page = next;
     }
-    assert!(pages >= 5, "{pages} pages");
-    assert_eq!(sequences(&json!(events)), (1..=task["total_history_events"].as_i64().unwrap()).collect::<Vec<_>>());
-    let results = events.iter().filter(|event| event["event_type"] == "ActivityCompleted");
-    assert_eq!(results.filter(|event| event["payload"]["result"] == *result).count(), 20);
+    let all: Vec<_> = pages.iter().flatten().map(|event| event["sequence"].as_i64().unwrap()).collect();
+    assert_eq!(all, (1..=task["total_history_events"].as_i64().unwrap()).collect::<Vec<_>>());
+    pages
 }
