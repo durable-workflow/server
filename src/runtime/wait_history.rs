@@ -401,7 +401,6 @@ impl Waits {
                 wait.fill(payload);
                 wait.end(End::Satisfied, at);
             }
-            // Until 3.78.0: a wait that Server 3.76.0 ended this way.
             "ConditionWaitTimedOut" => {
                 let Some(id) = condition_id(payload) else { return };
                 self.condition_or_new(id, payload).end(End::TimedOut, at);
@@ -430,13 +429,8 @@ impl Waits {
     /// Server #2053: the workflow raised the run's cancellation at this
     /// boundary, which ends the condition waits it covers.
     fn cancellation_delivered(&mut self, at: i64, payload: &Value) {
-        let openings: Vec<_> = self.condition_openings.values().map(|opening| &opening.payload).collect();
-        let covered: Vec<_> = self.conditions.iter().filter_map(|wait| wait.sequence)
-            .filter(|sequence| delivered_at(payload, *sequence))
-            .map(|sequence| super::previous_release::last_opening(openings.iter().copied(), sequence))
-            .collect();
         for wait in &mut self.conditions {
-            if wait.sequence.is_some_and(|sequence| covered.contains(&sequence)) {
+            if wait.sequence.is_some_and(|sequence| delivered_at(payload, sequence)) {
                 wait.end(End::Fenced, at);
             }
         }

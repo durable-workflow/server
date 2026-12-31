@@ -1,6 +1,6 @@
 //! Bounded two-member selection, with a durable first committed winner.
 use super::transaction::Transaction;
-use super::{Result, backend::Backend, memo_limits::COMMAND_BATCH_SIZE, previous_release, refuse, store::Store};
+use super::{Result, backend::Backend, memo_limits::COMMAND_BATCH_SIZE, refuse, store::Store};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -467,50 +467,16 @@ where
     }
 
     async fn latest_child_selection_await(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<Value> {
-        // A condition retry writes a new physical wait for an old member.
-        // Only a new logical wait supersedes the child-await marker.
-        let mut before = i64::MAX;
-        loop {
-            let page = Self::query(
-                "SELECT sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1
-                 AND sequence<$2 AND event_type IN ('ChildWorkflowAwaited','SignalWaitOpened','ConditionWaitOpened')
-                 ORDER BY sequence DESC LIMIT 16",
-            ).bind(run_id).bind(before).fetch_all(&mut **tx).await?;
-            for event in &page {
-                let kind = DB::string(event, "event_type")?;
-                let payload = DB::document_row(event, "payload")?;
-                if kind == "ConditionWaitOpened" && previous_release::reopened_condition(&payload) {
-                    before = DB::number(event, "sequence")?;
-                    continue;
-                }
-                return Ok(if kind == "ChildWorkflowAwaited" {
-                    payload["selection_handle"].clone()
-                } else {
-                    Value::Null
-                });
-            }
-            if page.len() < 16 {
-                return Ok(Value::Null);
-            }
-        }
-    }
-
-    /// The wait that first stood in this member's place of a race.
-    async fn selection_condition_identity(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        entry: &Value,
-        wait_id: &str,
-    ) -> Result<String> {
-        let waits = Self::waits(tx, run_id).await?;
-        let mismatch = || refuse(StatusCode::CONFLICT, "selection_resolution_mismatch");
-        let opening = waits.condition_opening(wait_id).ok_or_else(mismatch)?;
-        if !previous_release::reopened_condition(&opening.payload) {
-            return Ok(wait_id.into());
-        }
-        waits.condition(member_position(entry))
-            .filter(|(_, first)| previous_release::occurrence(&first.payload) == previous_release::occurrence(&opening.payload))
-            .map(|(wait, _)| wait.id.clone()).ok_or_else(mismatch)
+        let last = Self::query(
+            "SELECT event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1
+             AND event_type IN ('ChildWorkflowAwaited','SignalWaitOpened','ConditionWaitOpened')
+             ORDER BY sequence DESC LIMIT 1",
+        ).bind(run_id).fetch_optional(&mut **tx).await?;
+        Ok(match last {
+            Some(event) if DB::string(&event, "event_type")? == "ChildWorkflowAwaited" =>
+                DB::document_row(&event, "payload")?["selection_handle"].take(),
+            _ => Value::Null,
+        })
     }
 
     pub(super) async fn resolve_selection(
@@ -593,11 +559,7 @@ where
         if Self::selection_winner(tx, run_id, group_id).await?.is_some() {
             return Ok(false);
         }
-        let identity = if kind == "condition" {
-            Self::selection_condition_identity(tx, run_id, entry, identity).await?
-        } else {
-            member_identity(entry, identity)
-        };
+        let identity = member_identity(entry, identity);
         let resolution = json!({
             "selection_group_id":group_id,"selection_group_base_sequence":entry["parallel_group_base_sequence"],
             "selection_group_size":entry["parallel_group_size"],"member_key":entry["selection_member_key"],
