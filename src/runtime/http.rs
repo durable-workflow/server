@@ -3472,10 +3472,19 @@ async fn checkpoint_cancellation_scope(
     let normalized = super::validation::request_fields(body.clone());
     super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Scope);
+    recorded_checkpoint(&runtime, &headers, request, &task_id, body, protocol, &checkpoint).await
+}
+
+/// What every checkpoint route does once it has read its request. A refused
+/// one is treated as a refused completion.
+async fn recorded_checkpoint(
+    runtime: &Runtime, headers: &HeaderMap, request: CommandRequest, task_id: &str, body: Value, protocol: &str,
+    checkpoint: &super::scope_checkpoint::Checkpoint,
+) -> Result<(StatusCode, Json<Value>)> {
     let attempt = body["workflow_task_attempt"].clone();
     let sent = super::refused_commands::claim_and_finished(&body);
-    let answer = match completion_checks(&headers, body) {
-        Ok(body) => runtime.checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint).await,
+    let answer = match completion_checks(headers, body) {
+        Ok(body) => runtime.checkpoint_cancellation_scope(task_id, body, Some(request.principal().clone()), Some(protocol), checkpoint).await,
         Err(error) => Err(error),
     };
     // An answer can be a refusal, too.
@@ -3489,10 +3498,10 @@ async fn checkpoint_cancellation_scope(
         Err(error) => Some(error),
     };
     if let Some(refusal) = refusal {
-        runtime.completion_refused(&task_id, sent, Some(request.principal().clone()), Some(protocol), refusal).await;
+        runtime.completion_refused(task_id, sent, Some(request.principal().clone()), Some(protocol), refusal).await;
     }
     let mut response = answer
-        .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
+        .map_err(|error| completion_refusal(error, task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
     let status = super::scope_checkpoint::status(&response);
     // Server's claim check answers before Core, without the token.
     if response["reason"] != "active_claim_cancellation_not_supported"
@@ -3762,17 +3771,7 @@ async fn checkpoint_local_activities(
     let normalized = super::validation::request_fields(body.clone());
     super::validation::validate(&normalized, super::scope_checkpoint::RULES).map_err(worker_refusal)?;
     let checkpoint = super::scope_checkpoint::Checkpoint::of(&normalized, super::scope_checkpoint::Kind::Local);
-    let body = completion_checks(&headers, body)?;
-    let attempt = body["workflow_task_attempt"].clone();
-    let mut response = runtime
-        .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
-        .await
-        .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
-    let status = super::scope_checkpoint::status(&response);
-    if response.get("history_refresh_page_token").is_none() {
-        response["history_refresh_page_token"] = json!("MA==");
-    }
-    Ok((status, Json(worker_response(response))))
+    recorded_checkpoint(&runtime, &headers, request, &task_id, body, protocol, &checkpoint).await
 }
 
 /// POST …/local-activities/prepare (Server #1827).
@@ -3883,17 +3882,7 @@ async fn checkpoint_local_group(
             "reason": "invalid_local_activity_checkpoint_commands", "history_refresh_page_token": "MA=="});
         return Ok((StatusCode::CONFLICT, Json(worker_response(refused))));
     }
-    let body = completion_checks(&headers, body)?;
-    let attempt = body["workflow_task_attempt"].clone();
-    let mut response = runtime
-        .checkpoint_cancellation_scope(&task_id, body, Some(request.principal().clone()), Some(protocol), &checkpoint)
-        .await
-        .map_err(|error| completion_refusal(error, &task_id, "workflow_task_attempt", attempt, "Workflow task not found."))?;
-    let status = super::scope_checkpoint::status(&response);
-    if response.get("history_refresh_page_token").is_none() {
-        response["history_refresh_page_token"] = json!("MA==");
-    }
-    Ok((status, Json(worker_response(response))))
+    recorded_checkpoint(&runtime, &headers, request, &task_id, body, protocol, &checkpoint).await
 }
 
 async fn acknowledge_activity_cancellation(

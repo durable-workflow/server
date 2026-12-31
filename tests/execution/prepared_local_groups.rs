@@ -926,3 +926,28 @@ async fn a_scopes_cancellation_comes_where_the_workflow_waits_for_a_local_group(
         assert_eq!(ended as i64, size, "{workflow}: {history}");
     }
 }
+
+/// The checkpoints before a local activity and before a group say on the run's
+/// page what the Server refuses, as a completion and the checkpoint of a scope
+/// do (.github#989).
+#[tokio::test]
+async fn a_refused_step_before_a_local_activity_is_named_on_the_run() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "group-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    for (route, members) in [("cancellation-scopes/checkpoint", 0), ("local-activities/checkpoint", 0), ("local-activities/checkpoint-group", 2)] {
+        let workflow = format!("refused-before-{members}-{}", route.len());
+        start(&app, &workflow).await;
+        let task = claim(&app, "group-worker").await;
+        assert_eq!(task["workflow_id"], workflow, "{task}");
+        let mut commands = vec![json!({"type":"schedule_activity","activity_type":"","arguments":envelope(Payload::Array(vec![]))})];
+        commands.extend((0..members).map(|index| member("prepare_local_activity", 2, members, index)));
+        let (status, refused) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap()),
+            json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"checkpoint_id":"refused",
+                "start_sequence":1,"commands":commands}), "1.20").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}: {refused}");
+        let shown = super::blocked_runs::attention(&app, &workflow).await;
+        assert_eq!((&shown["reason"], &shown["message"]), (&json!("workflow_replay_blocked"), &json!("The activity type must not be empty.")),
+            "{route}: {shown}");
+    }
+}
