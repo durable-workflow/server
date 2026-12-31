@@ -38,7 +38,7 @@ const BOOKKEEPING_EXPIRATION: i64 = i64::MAX / 2;
 pub(super) const ARGUMENT_BYTES: usize = 64 * 1024;
 
 #[cfg(test)]
-pub(super) fn coordinated_query_poll_future_sizes<DB: super::backend::Backend>() -> (usize, usize)
+pub(super) fn wait_for_query_future_size<DB: super::backend::Backend>() -> usize
 where
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
     DB::Arguments: sqlx::IntoArguments<DB>,
@@ -58,31 +58,10 @@ where
         &'static serde_json::Value,
         &'static super::QueryTaskConfig,
         QueryReader<'static>,
-        &'static poll_requests::PollKeys,
     );
-    let outer = size_of_future(|(store, body, cfg, reader, keys): Args<DB>| {
-        store.coordinated_query_poll(
-            body,
-            cfg,
-            reader,
-            None,
-            0,
-            tokio::time::Instant::now(),
-            keys,
-        )
-    });
-    let inner = size_of_future(|(store, body, cfg, reader, keys): Args<DB>| {
-        store.coordinated_query_poll_inner(
-            body,
-            cfg,
-            reader,
-            None,
-            0,
-            tokio::time::Instant::now(),
-            keys,
-        )
-    });
-    (outer, inner)
+    size_of_future(|(store, body, cfg, reader): Args<DB>| {
+        store.wait_for_query(body, cfg, reader, None, 0, tokio::time::Instant::now(), None)
+    })
 }
 
 #[path = "query_poll_requests.rs"]
@@ -94,9 +73,9 @@ mod empty_poll_tests;
 enum QueryClaim {
     Task(Value),
     Empty,
-    StaleWorker,
-    // A newer poll request from the same worker replaced this one.
-    Superseded,
+    // The poll gets nothing any more: its registration ended, or a repeat
+    // under its ID got a query.
+    Over,
     // `pendingTaskWorkflowBlockStatus`: every matching query waits on its run.
     Blocked(&'static str),
 }
@@ -118,12 +97,6 @@ enum QueryHistory {
     Ready,
     Incompatible,
     Pruned,
-}
-
-/// Private handoff from the immediate poll after it checked this proof,
-/// fence and fresh current-request row under the same transition lock.
-struct CheckedQueryPoll<'a> {
-    proof: &'a str,
 }
 
 pub(super) const QUERY_WORKER_PROOF_SQL: &str = "SELECT w.worker_id,w.namespace,w.last_heartbeat_at,w.capabilities,w.capability_manifest,w.build_id,i.token,i.worker_id AS incarnation_worker_id,i.namespace AS incarnation_namespace FROM workflow_worker_registrations w JOIN dw_worker_registration_incarnations i ON i.worker_id=w.worker_id AND i.namespace=w.namespace AND i.status='active' WHERE w.namespace=$1 AND w.worker_id=$2 AND w.status='active' LIMIT 2";
@@ -1069,21 +1042,15 @@ where
         };
         admission.finish().await;
         let reader = QueryReader { proof: &proof, flag_protocol: protocol == super::workflow_turns::PROTOCOL_VERSION, pages };
-        match request_id {
-            None => {
-                self.wait_for_query(body, config, reader, fence.as_ref(), timeout, deadline, None)
-                    .await
-            }
-            Some(request_id) => {
-                let keys = self.poll_keys(body, request_id).await?;
-                self.coordinated_query_poll(body, config, reader, fence.as_ref(), timeout, deadline, &keys)
-                    .await
-            }
-        }
+        let request = match request_id {
+            Some(id) => Some(poll_requests::QueryPollRequest::new(self.namespace.as_ref(), text(body, "task_queue")?, &proof, id)),
+            None => None,
+        };
+        Box::pin(self.wait_for_query(body, config, reader, fence.as_ref(), timeout, deadline, request.as_ref())).await
     }
 
-    // One poll's long wait. With request keys, a newer request from the same
-    // worker ends this wait, as in published PHP.
+    // One poll's long wait.
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for_query(
         &self,
         body: &Value,
@@ -1092,7 +1059,7 @@ where
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
         timeout: u64,
         deadline: tokio::time::Instant,
-        keys: Option<&poll_requests::PollKeys>,
+        request: Option<&poll_requests::QueryPollRequest<'_>>,
     ) -> Result<Value> {
         let mut cross_kind = if timeout > 0 {
             let mut reads = self.probe_connection().await?;
@@ -1102,8 +1069,8 @@ where
         } else {
             None
         };
-        // Only the first probe claims under the lock unconditionally; later
-        // probes claim after a lock-free read finds something to claim or refuse.
+        // Every probe claims under the lock only after a lock-free read finds
+        // something to claim or refuse.
         let mut first = true;
         let mut held = false;
         let mut pace = super::poll_readiness::ReadPace::new();
@@ -1114,34 +1081,20 @@ where
             if self.stopping() {
                 return Ok(poll_result(None, if held { "workflow_task_leased" } else { "empty" }));
             }
-            // A later probe that cannot get a read slot by the poll's
-            // deadline answers as at its deadline (Server #1355).
-            let first_probe = std::mem::take(&mut first);
-            // `performPoll`: a registration replaced or silenced during the
-            // wait ends the poll empty, leasing nothing.
-            if let Some(fence) = fence {
-                let Some(mut reads) = self.probe_reads(first_probe, deadline).await? else {
-                    return Ok(poll_result(None, if held { "workflow_task_leased" } else { "empty" }));
-                };
-                let holds = self.worker_poll_fence_holds(reads.get(), fence, text(body, "worker_id")?).await;
-                reads.finish().await;
-                if !holds? {
-                    return Ok(poll_result(None, "empty"));
-                }
-            }
-            let ready = if first_probe {
-                true
+            let ready = if std::mem::take(&mut first) {
+                !self.no_query_to_claim(body, config, reader.proof, fence, request, std::future::ready(())).await?
             } else {
-                match self.query_poll_ready(body, config, reader, keys, deadline).await? {
+                // A later probe that cannot get a read slot by the poll's
+                // deadline answers as at its deadline (Server #1355).
+                match self.query_poll_ready(body, config, reader, fence, request, deadline).await? {
                     Some(ready) => ready,
                     None => return Ok(poll_result(None, if held { "workflow_task_leased" } else { "empty" })),
                 }
             };
             if ready {
-                match self.claim_query(body, config, reader, fence, keys).await? {
+                match self.claim_query(body, config, reader, fence, request).await? {
                     QueryClaim::Task(task) => return Ok(poll_result(Some(task), "leased")),
-                    QueryClaim::StaleWorker => return Ok(poll_result(None, "empty")),
-                    QueryClaim::Superseded => return Ok(poll_result(None, "empty")),
+                    QueryClaim::Over => return Ok(poll_result(None, "empty")),
                     // `performPoll`: a query held by a ready resume task ends
                     // the poll at once; one held by a leased task waits.
                     QueryClaim::Blocked("workflow_task_pending") => {
@@ -1258,7 +1211,8 @@ where
         body: &Value,
         config: &QueryTaskConfig,
         reader: QueryReader<'_>,
-        keys: Option<&poll_requests::PollKeys>,
+        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+        request: Option<&poll_requests::QueryPollRequest<'_>>,
         answer_by: tokio::time::Instant,
     ) -> Result<Option<bool>> {
         #[cfg(debug_assertions)]
@@ -1269,7 +1223,7 @@ where
         let Some(mut reads) = self.probe_connection_by(answer_by).await? else {
             return Ok(None);
         };
-        let ready = self.query_poll_ready_on(reads.get(), body, config, reader, keys).await;
+        let ready = self.query_poll_ready_on(reads.get(), body, config, reader, fence, request).await;
         reads.finish().await;
         ready.map(Some)
     }
@@ -1280,19 +1234,21 @@ where
         body: &Value,
         config: &QueryTaskConfig,
         reader: QueryReader<'_>,
-        keys: Option<&poll_requests::PollKeys>,
+        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
+        request: Option<&poll_requests::QueryPollRequest<'_>>,
     ) -> Result<bool> {
         let owner = text(body, "worker_id")?;
-        // The claim refuses a replaced, removed or stale registration, and
-        // ends a poll a newer request from the same worker has replaced.
+        // The claim ends a poll whose registration was replaced, removed or
+        // silent, and answers one whose ID got a query.
+        if let Some(fence) = fence && !self.worker_poll_fence_holds(&mut *connection, fence, owner).await? {
+            return Ok(true);
+        }
         let Some((worker, _)) = Self::query_worker_registration(&mut *connection, self.namespace.as_ref(), owner, config)
             .await?.filter(|(_, current)| current == reader.proof)
         else {
             return Ok(true);
         };
-        if let Some(keys) = keys
-            && self.poll_request_superseded_on(&mut *connection, keys).await?
-        {
+        if let Some(request) = request && Self::query_poll_answered(&mut *connection, request).await? {
             return Ok(true);
         }
         let candidates = self.ready_query_keys(&mut *connection, text(body, "task_queue")?).await?;
@@ -1330,11 +1286,11 @@ where
         config: &QueryTaskConfig,
         reader: QueryReader<'_>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        keys: Option<&poll_requests::PollKeys>,
+        request: Option<&poll_requests::QueryPollRequest<'_>>,
     ) -> Result<QueryClaim> {
         let mut tries = 0;
         loop {
-            match self.claim_query_once(body, config, reader, fence, keys).await {
+            match self.claim_query_once(body, config, reader, fence, request).await {
                 Err(super::RuntimeError::TaskFault(fault)) => {
                     if !self.go_on_without(*fault, &mut tries, tokio::time::Instant::now()).await? {
                         return Ok(QueryClaim::Empty);
@@ -1351,10 +1307,10 @@ where
         config: &QueryTaskConfig,
         reader: QueryReader<'_>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        keys: Option<&poll_requests::PollKeys>,
+        request: Option<&poll_requests::QueryPollRequest<'_>>,
     ) -> Result<QueryClaim> {
         let mut tx = self.begin().await?;
-        let claim = self.claim_query_in(&mut tx, body, config, reader, fence, keys, None).await
+        let claim = self.claim_query_in(&mut tx, body, config, reader, fence, request).await
             .map_err(|error| super::claim_faults::blame(tx.handing_out.take(), error))?;
         tx.commit_hand_out().await?;
         Ok(claim)
@@ -1405,48 +1361,32 @@ where
         config: &QueryTaskConfig,
         reader: QueryReader<'_>,
         fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-        keys: Option<&poll_requests::PollKeys>,
-        checked: Option<CheckedQueryPoll<'_>>,
+        request: Option<&poll_requests::QueryPollRequest<'_>>,
     ) -> Result<QueryClaim> {
-        let expected_proof = reader.proof;
         let owner = text(body, "worker_id")?;
         let queue = text(body, "task_queue")?;
         if tx.claim_only.is_some() {
             return Ok(QueryClaim::Empty);
         }
-        let request_id = body
-            .get("poll_request_id")
-            .filter(|value| !value.is_null())
-            .map(|_| text(body, "poll_request_id"))
-            .transpose()?;
         let worker = Self::query("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2 AND status='active'")
             .bind(self.namespace.as_ref()).bind(owner)
             .fetch_optional(&mut **tx).await?;
         let Some(worker) = worker else {
-            return Ok(QueryClaim::StaleWorker);
+            return Ok(QueryClaim::Over);
         };
-        let proof = match checked {
-            Some(checked) if checked.proof == expected_proof => checked.proof.to_owned(),
-            _ => {
-                let proof = Self::query_worker_proof(&mut **tx, self.namespace.as_ref(), owner, config).await?;
-                let Some(proof) = proof.filter(|proof| proof == expected_proof) else {
-                    return Ok(QueryClaim::StaleWorker);
-                };
-                if let Some(fence) = fence
-                    && !self.worker_poll_fence_holds_in(tx, fence, owner).await?
-                {
-                    return Ok(QueryClaim::StaleWorker);
-                }
-                if let Some(keys) = keys
-                    && !Self::poll_request_is_current(tx, keys).await?
-                {
-                    return Ok(QueryClaim::Superseded);
-                }
-                proof
-            }
-        };
+        if Self::query_worker_proof(&mut **tx, self.namespace.as_ref(), owner, config).await?.as_deref() != Some(reader.proof) {
+            return Ok(QueryClaim::Over);
+        }
+        if let Some(fence) = fence && !self.worker_poll_fence_holds_in(tx, fence, owner).await? {
+            return Ok(QueryClaim::Over);
+        }
         if DB::string(&worker, "task_queue")? != queue {
             return Err(refuse(StatusCode::CONFLICT, "task_queue_mismatch"));
+        }
+        if let Some(request) = request
+            && let Some(claim) = Self::repeated_query_poll(tx, request, owner, reader).await?
+        {
+            return Ok(claim);
         }
         let types = DB::document_row(&worker, "supported_workflow_types")?;
         // A registration without capabilities has none (`stringArray`).
@@ -1498,20 +1438,6 @@ where
                 Ok(None) => {}
             }
             if self.query_has_live_lease(&mut **tx, &task, config).await? {
-                let existing_owner = task["lease_owner"].as_str().unwrap_or("");
-                // A live lease belongs to the poll request that claimed it. As in
-                // published PHP, only a retry of that same request receives it
-                // again; any other poll from the same worker is an independent slot.
-                if existing_owner == owner
-                    && request_id.is_some_and(|id| task["poll_request_id"] == id)
-                {
-                    if task[FLAGS_READER_REQUIRED] == true
-                        && !projection.flags
-                    {
-                        continue;
-                    }
-                    return Ok(QueryClaim::Task(Self::query_delivery(&mut **tx, &task, reader.pages).await?));
-                }
                 continue;
             }
             if let Some(hold) = Self::query_hold(tx, &task).await? {
@@ -1542,9 +1468,12 @@ where
                 continue;
             }
             task["lease_expires_at"] = json!(authority::wire(expires));
-            task["registration_incarnation"] = json!(proof);
-            task["poll_request_id"] = request_id.map_or(Value::Null, |id| json!(id));
+            task["registration_incarnation"] = json!(reader.proof);
+            task["poll_request_id"] = json!(request.map(|request| request.id));
             Self::put_query(tx, &key, &task, authority::expiration(&task)?).await?;
+            if let Some(request) = request {
+                self.note_query_poll(tx, request, text(&task, "query_task_id")?, config).await?;
+            }
             return Ok(QueryClaim::Task(Self::query_delivery(&mut **tx, &task, reader.pages).await?));
         }
         tx.handing_out = None;

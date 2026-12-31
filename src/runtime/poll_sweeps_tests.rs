@@ -106,19 +106,19 @@ store_methods! {
         let other = self.in_namespace("other");
         let mut tx = other.begin().await.unwrap();
         other.sweep_workflow_poll_rows(&mut tx).await.unwrap();
-        self.sweep_poll_rows(&mut tx).await.unwrap();
+        self.sweep_query_polls(&mut tx).await.unwrap();
         self.sweep_poll_receipts(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(self.poll_work_family_count(true).await, 13);
         assert_eq!(self.poll_work_family_count(false).await, 13);
         assert_eq!(self.poll_work_count("SELECT COUNT(*) FROM dw_poll_receipts").await, 13);
         let mut tx = self.begin().await.unwrap();
-        self.sweep_poll_rows(&mut tx).await.unwrap();
+        self.sweep_query_polls(&mut tx).await.unwrap();
         self.sweep_poll_receipts(&mut tx).await.unwrap();
-        // An expired point read remains absent while the sweep is throttled.
-        assert!(Self::poll_row(&mut tx, "dw-native-query-poll:019").await.unwrap().is_none());
         tx.commit().await.unwrap();
-        assert_eq!(self.poll_work_family_count(true).await, 13);
+        for workflow in [true, false] {
+            assert_eq!(self.poll_work_family_count(workflow).await, 13, "a throttled sweep does nothing");
+        }
         assert_eq!(self.poll_work_count("SELECT COUNT(*) FROM dw_poll_receipts").await, 13);
         self.register(json!({"worker_id":"bounds-worker","task_queue":"bounds","runtime":"php",
             "supported_workflow_types":["bounds"],"supported_activity_types":["bounds"]}), &super::QueryTaskConfig::default()).await.unwrap();
@@ -375,7 +375,7 @@ async fn a_due_sweep_waits_for_the_database_transition_lock() {
     let pending = tokio::spawn(async move {
         sent.send(()).unwrap();
         let mut tx = other.begin().await.unwrap();
-        other.sweep_poll_rows(&mut tx).await.unwrap();
+        other.sweep_query_polls(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
     });
     started.await.unwrap();

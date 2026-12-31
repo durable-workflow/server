@@ -613,7 +613,6 @@ async fn sqlite_poll_cache_writes_use_one_statement_and_rollback() {
     store.qualify_replay_clock_statements().await;
     store.qualify_authored_run_sequences().await;
     store.qualify_transaction_run_tags().await;
-    store.qualify_query_poll_cache_writes().await;
     store.qualify_remembered_workflow_polls().await;
     store.qualify_summary_projection_bytes().await;
     store.qualify_summary_history_pages().await;
