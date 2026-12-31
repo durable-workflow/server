@@ -21,7 +21,7 @@ async fn call(app: &Router, namespace: &str, path: &str, body: Value) -> (Status
 }
 
 async fn register_mixed(app: &Router, namespace: &str, opt_in: bool) {
-    let mut capabilities = vec!["query_tasks"];
+    let mut capabilities = vec!["query_tasks", "workflow_updates", "update_validation_tasks"];
     if opt_in {
         capabilities.push("cross_kind_poll_wake");
     }
@@ -43,6 +43,9 @@ async fn register_mixed(app: &Router, namespace: &str, opt_in: bool) {
     assert_eq!(result.0, StatusCode::CREATED, "{}", result.1);
 }
 
+/// A workflow poll that also takes validations of updates.
+const WITH_VALIDATIONS: &str = "workflow and update_validation";
+
 async fn hold(
     app: &Router,
     namespace: &str,
@@ -51,16 +54,15 @@ async fn hold(
 ) -> tokio::task::JoinHandle<(StatusCode, Value)> {
     let app = app.clone();
     let namespace = namespace.to_owned();
+    let mut body = json!({"worker_id":"mixed","task_queue":"test","timeout_seconds":timeout});
+    let kind = if kind == WITH_VALIDATIONS {
+        body["task_kinds"] = json!(["workflow", "update_validation"]);
+        "workflow"
+    } else {
+        kind
+    };
     let path = format!("/api/worker/{kind}-tasks/poll");
-    let poll = tokio::spawn(async move {
-        call(
-            &app,
-            &namespace,
-            &path,
-            json!({"worker_id":"mixed","task_queue":"test","timeout_seconds":timeout}),
-        )
-        .await
-    });
+    let poll = tokio::spawn(async move { call(&app, &namespace, &path, body).await });
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         !poll.is_finished(),
@@ -189,7 +191,7 @@ async fn scoped_hints_require_original_opt_in_and_a_new_ready_identity() {
 
 #[tokio::test]
 async fn activity_admission_wakes_other_polls_but_same_kind_claim_wins() {
-    for kind in ["workflow", "query"] {
+    for kind in ["workflow", WITH_VALIDATIONS, "query"] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
@@ -225,7 +227,7 @@ async fn activity_admission_wakes_other_polls_but_same_kind_claim_wins() {
 
 #[tokio::test]
 async fn query_admission_wakes_workflow_and_activity_without_leasing_query() {
-    for kind in ["workflow", "activity"] {
+    for kind in ["workflow", WITH_VALIDATIONS, "activity"] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
         let app = router(runtime.clone());
