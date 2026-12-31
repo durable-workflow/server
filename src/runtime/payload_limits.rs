@@ -219,10 +219,10 @@ async fn enforce_within(request: Request, next: Next, read_timeout: Duration) ->
     } else {
         Vec::new()
     };
-    let errors = refused.into_iter().map(|field| {
-        let message = format!("The {field} field must not contain a NUL character.");
-        (field, vec![message])
-    }).collect();
+    let deep = (depth(&bytes) > super::json_levels::MAX_LEVELS).then(|| super::json_body::from_slice::<Value>(&bytes).ok()).flatten();
+    let nested = deep.and_then(|body| super::json_levels::refused(&body, &path)).map(|field| (super::json_levels::message(&field), field));
+    let errors = refused.into_iter().map(|field| (format!("The {field} field must not contain a NUL character."), field)).chain(nested)
+        .map(|(message, field)| (field, vec![message])).collect();
     if let Some(super::RuntimeError::Protocol { status, response }) = super::validation::failure(errors) {
         return refuse(status, response).await;
     }

@@ -656,6 +656,8 @@ mod update_deadlocks;
 mod same_run_workflow_claims;
 #[path = "execution/nul_characters.rs"]
 mod nul_characters;
+#[path = "execution/json_levels.rs"]
+mod json_levels;
 #[path = "execution/payload_levels.rs"]
 mod payload_levels;
 #[path = "execution/local_activity_errors.rs"]
