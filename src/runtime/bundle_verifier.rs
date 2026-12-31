@@ -440,14 +440,7 @@ fn check_integrity(raw: Option<&Php>, unsigned: &PhpArray, key: Option<&str>, fi
         return report;
     }
     let checksum = |canonical: &str| hex(&Sha256::digest(canonical.as_bytes()));
-    let mut canonical = canonical_json(unsigned);
-    let recorded = |canonical: &str| expected.as_ref().is_some_and(|expected| equal(expected, &checksum(canonical)));
-    if !recorded(&canonical) {
-        let earlier = Php::Array(unsigned.clone()).canonical_until_3_76().encode(CANONICAL);
-        if recorded(&earlier) {
-            canonical = earlier;
-        }
-    }
+    let canonical = canonical_json(unsigned);
     let recomputed = checksum(&canonical);
     report["recomputed_checksum"] = json!(recomputed);
     match &expected {
@@ -777,8 +770,8 @@ mod tests {
     }
 
     #[test]
-    fn a_checksum_is_read_from_the_file_or_as_servers_up_to_3_76_wrote_it() {
-        for (hashed, matches) in [(r#"{"b":[],"m":{},"n":{"0":"x"}}"#, true), (r#"{"b":[],"m":[],"n":["x"]}"#, true),
+    fn a_checksum_tells_an_empty_list_from_an_empty_map() {
+        for (hashed, matches) in [(r#"{"b":[],"m":{},"n":{"0":"x"}}"#, true), (r#"{"b":[],"m":[],"n":["x"]}"#, false),
             (r#"{"b":[],"m":[],"n":{"0":"x"}}"#, false), (r#"{"b":{},"m":{},"n":{"0":"x"}}"#, false)]
         {
             let integrity = json!({"canonicalization":"json-recursive-ksort-v1","checksum_algorithm":"sha256",

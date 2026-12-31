@@ -240,20 +240,6 @@ impl Php {
         }
     }
 
-    /// The value as Servers up to 3.76.0 hashed it in a history bundle: an
-    /// object that is empty or has the names 0, 1, … as a list.
-    pub(super) fn canonical_until_3_76(&self) -> Self {
-        fn lists(value: &mut Php) {
-            if let Php::Array(array) = value {
-                array.0.iter_mut().for_each(|(_, value)| lists(value));
-                array.1 = array.0.iter().enumerate().any(|(index, (key, _))| *key != Key::Int(index as i64));
-            }
-        }
-        let mut value = self.canonical();
-        lists(&mut value);
-        value
-    }
-
     /// The document PHP stores and reads back for this value through a JSON
     /// column (`json_encode` without flags, then `json_decode`).
     pub(super) fn to_json(&self) -> serde_json::Value {
@@ -655,8 +641,6 @@ mod tests {
         assert_eq!(value.canonical().encode(CANONICAL),
             r#"{"big":1.8446744073709552e+19,"e":1.0e+25,"f":1.0,"k":"\u03bb/\u00e9","n":["a","b"],"o":{}}"#);
         assert_eq!(decode(r#"{"1":"a","0":"b"}"#).canonical().encode(CANONICAL), r#"{"0":"b","1":"a"}"#);
-        assert_eq!(decode(r#"{"1":"a","0":"b","o":{}}"#).canonical_until_3_76().encode(CANONICAL), r#"{"0":"b","1":"a","o":[]}"#);
-        assert_eq!(decode(r#"{"m":{"1":"a","0":"b"}}"#).canonical_until_3_76().encode(CANONICAL), r#"{"m":["b","a"]}"#);
         assert_eq!(decode(r#"{"x":{"2":1,"10":2}}"#).canonical().encode(CANONICAL), r#"{"x":{"10":2,"2":1}}"#);
         // Published PHP printed "a\/b\u0001\u2028\ud83d\ude00" for this value.
         assert_eq!(decode(r#""a/b\u0001\u2028\ud83d\ude00""#).encode(Flags::default()), r#""a\/b\u0001\u2028\ud83d\ude00""#);

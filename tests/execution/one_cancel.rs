@@ -266,41 +266,6 @@ async fn a_cancel_during_a_claim_without_the_capability_reaches_the_next_worker(
     database.remove().await;
 }
 
-// A child started before 3.77.0 can hold the policy `request_cancel`, which
-// closed it at once.
-#[tokio::test]
-async fn a_closing_parent_lets_a_child_with_the_former_policy_clean_up() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    worker(&app, "cleanup-worker", json!(["cooperative_cancellation"])).await;
-    let parent = start(&app, "former-policy").await;
-    let task = cooperative_poll(&app, "workflow").await;
-    let child = |policy: &str| json!([{"type": "start_child_workflow", "workflow_type": "child", "queue": "test",
-        "arguments": envelope(Payload::Array(vec![])), "parent_close_policy": policy}]);
-    let (status, refused) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap()),
-        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"], "commands": child("request_cancel")}), "1.20").await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-    finish(&app, &task, child("request_cancellation")).await;
-    for table in ["workflow_links", "workflow_child_calls"] {
-        database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET parent_close_policy='request_cancel' WHERE parent_workflow_run_id='{}'",
-            parent["run_id"].as_str().unwrap()))).await;
-    }
-    let task = cooperative_poll(&app, "workflow").await;
-    assert_eq!(task["workflow_type"], "child", "{task}");
-    finish(&app, &task, json!([{"type": "start_timer", "delay_seconds": 3600}])).await;
-    let (status, body) = request(&app, "POST", "/api/workflows/former-policy/terminate", json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let task = cooperative_poll(&app, "workflow").await;
-    assert!(task["cancellation_request"].is_object(), "{task}");
-    let (status, delivered) = deliver(&app, &task, &task["cancellation_request"], 1, "timer").await;
-    assert_eq!((status, &delivered["delivered"]), (StatusCode::OK, &json!(true)), "{delivered}");
-    finish(&app, &task, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
-    assert_eq!(described(&app, task["workflow_id"].as_str().unwrap()).await["status"], "cancelled");
-    runtime.close().await;
-    database.remove().await;
-}
-
 #[tokio::test]
 async fn cancel_other_waits_for_the_cleanup_and_keeps_one_start() {
     let database = TestDatabase::new().await;

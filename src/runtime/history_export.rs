@@ -293,9 +293,9 @@ fn normalized(value: &Value) -> Value {
     }
 }
 
-/// A stored map. 3.76.0 stored an empty one as an empty list.
+/// A stored map, or an empty one.
 fn map_or_empty(value: &Value) -> Value {
-    if value.is_null() { json!({}) } else { super::validation::object(value.clone()) }
+    if value.is_null() { json!({}) } else { value.clone() }
 }
 
 fn workflow(rows: &Rows) -> Value {
@@ -820,16 +820,8 @@ fn turn_projection(bundle: &Value) -> Value {
 }
 
 /// The digest of a bundle's turns, which its deduplication key ends with.
-fn turn_projection_digest(bundle: &Value) -> String {
+pub(super) fn turn_projection_digest(bundle: &Value) -> String {
     hex(&Sha256::digest(canonical_json(&turn_projection(bundle)).as_bytes()))
-}
-
-/// Whether `digest` is the bundle's, also as Servers up to 3.76.0 wrote it.
-pub(super) fn is_turn_projection_digest(bundle: &Value, digest: &str) -> bool {
-    use super::php_value::{CANONICAL, decode};
-    let projection = turn_projection(bundle);
-    let earlier = || decode(projection.to_string().as_bytes()).expect("serialized JSON decodes").canonical_until_3_76().encode(CANONICAL);
-    [canonical_json(&projection), earlier()].iter().any(|canonical| hex(&Sha256::digest(canonical.as_bytes())) == digest)
 }
 
 #[cfg(test)]

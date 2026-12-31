@@ -7,13 +7,9 @@ use super::schedule_dst::{hour_field_is_wildcard, repeated_window_end};
 use jiff::Timestamp;
 use serde_json::Value;
 
-/// A stored list's items. 3.76.0 also stored an object of them.
-fn members(value: &Value) -> Vec<&Value> {
-    match value {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(fields) => fields.values().collect(),
-        _ => Vec::new(),
-    }
+/// A stored list's items.
+fn items(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
 }
 
 /// The next fire time without jitter, `None` when no rule yields one, or the
@@ -35,7 +31,7 @@ pub(crate) fn next_occurrence(spec: &Value, after: Timestamp) -> Result<Option<(
             earliest = Some(next);
         }
     };
-    for expression in members(spec.get("cron_expressions").unwrap_or(&Value::Null)) {
+    for expression in items(&spec["cron_expressions"]) {
         let Some(expression) = expression.as_str().filter(|text| !text.is_empty()) else {
             continue;
         };
@@ -53,7 +49,7 @@ pub(crate) fn next_occurrence(spec: &Value, after: Timestamp) -> Result<Option<(
         }
         consider(next);
     }
-    for interval in members(spec.get("intervals").unwrap_or(&Value::Null)) {
+    for interval in items(&spec["intervals"]) {
         if let Some(next) = interval_occurrence(interval, after) {
             consider((next, 0));
         }
