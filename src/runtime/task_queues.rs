@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const CURRENT_LEASE_LIMIT: usize = 50;
 /// `TaskRepairPolicy::REDISPATCH_AFTER_SECONDS`.
 const REDISPATCH_AFTER_SECONDS: i64 = 3;
-/// The pending query-task bound native enforces (`queries::MAX_PENDING`).
+/// Queries open at once before the next waits for its place (`queries::PLACES`).
 const QUERY_PENDING_LIMIT: i64 = 16;
 const TASK_TYPES: [&str; 2] = ["workflow", "activity"];
 

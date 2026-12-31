@@ -373,6 +373,8 @@ pub(super) struct Store<DB: Backend> {
     #[cfg(debug_assertions)]
     pub(super) group_audit_pool: Arc<std::sync::OnceLock<Pool<DB>>>,
     pub(super) wake: Arc<Notify>,
+    /// Shared by every namespace's store, as its places are by namespace.
+    pub(super) query_places: Arc<super::queries::QueryPlaces>,
     /// Set when the Server is told to stop: a held poll ends empty, and no task
     /// is handed out whose result the worker couldn't deliver any more.
     stopping: Arc<AtomicBool>,
@@ -763,6 +765,7 @@ where
             #[cfg(debug_assertions)]
             group_audit_pool: Arc::default(),
             wake: Arc::new(Notify::new()),
+            query_places: Arc::default(),
             stopping: Arc::default(),
             history_wakes: Arc::default(),
             waiting_timers: Arc::default(),
@@ -827,6 +830,7 @@ where
             #[cfg(debug_assertions)]
             group_audit_pool: self.group_audit_pool.clone(),
             wake: self.wake.clone(),
+            query_places: self.query_places.clone(),
             stopping: self.stopping.clone(),
             history_wakes: self.history_wakes.clone(),
             run_summaries: self.run_summaries.clone(),
