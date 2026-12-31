@@ -37,7 +37,7 @@ async fn envelope_result(semaphore: Arc<Semaphore>, envelope: &Value) -> Value {
     let envelope = envelope.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        project_blob(envelope["blob"].as_str().unwrap_or_default(), super::queries::RESULT_BYTES)
+        project_blob(envelope["blob"].as_str().unwrap_or_default(), super::payload_limits::RESULT_BYTES)
     })
     .await
     .unwrap_or(Value::Null)

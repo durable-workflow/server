@@ -4,7 +4,22 @@
 //! threshold is admitted by reference: native verifies the referenced blob
 //! and stores only the reference. The run's history keeps that reference, and
 //! the worker opens it.
-use super::store::PreparedControlArguments;
+
+/// The decoded arguments of a control request, with the record of its command.
+pub(super) struct PreparedControlArguments {
+    pub(super) arguments: String,
+    pub(super) values: Vec<crate::codec::Value>,
+    pub(super) command: String,
+}
+
+impl PreparedControlArguments {
+    /// Keeps the reference that the arguments were read from in place of
+    /// their bytes, in the command's record too: history repeats that record.
+    pub(super) fn keep(&mut self, reference: String) {
+        self.command.clone_from(&reference);
+        self.arguments = reference;
+    }
+}
 
 /// An admitted signal's arguments. Native can normalize plain values, while
 /// an authenticated payload belongs to the caller and worker.

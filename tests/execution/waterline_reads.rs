@@ -110,7 +110,7 @@ async fn durable_stream_writes_answer_like_php() {
     let (status, body) = request(&app, "POST", &format!("{run}/streams/bad%20name/items"), json!({"items":[{"payload":1}]})).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::BAD_REQUEST, json!("invalid_request")), "{body}");
     let (status, body) = request(&app, "POST", &items, json!({"items":[{"payload_reference":"dw-unstored"}]})).await;
-    assert_eq!((status, body["reason"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("external_payload_unsupported")), "{body}");
+    assert_eq!((status, body["reason"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("validation_failed")), "{body}");
     let (status, body) = get(&app, "default", &format!("{run}/streams")).await;
     assert_eq!((status, body["count"].clone()), (StatusCode::OK, json!(1)), "{body}");
 }

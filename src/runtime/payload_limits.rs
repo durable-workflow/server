@@ -17,6 +17,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Encoded bytes of a query's or an update's result.
+pub(super) const RESULT_BYTES: usize = 256 * 1024;
+
 /// How many payloads' worth of bytes one completion that carries workflow
 /// commands may send (Server #1136, .github#228). Each command's arguments
 /// still meet the payload limit inside the completion; this bounds only the

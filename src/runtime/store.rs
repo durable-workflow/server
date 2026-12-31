@@ -1,6 +1,6 @@
 //! One durable execution state machine for typed database adapters.
 use super::activity_registrations::Reporter;
-use super::signal_payloads::PreparedSignal;
+use super::signal_payloads::{PreparedControlArguments, PreparedSignal};
 use super::transaction::{ClaimTarget, RunTags, Transaction};
 use super::{Result, backend::Backend, envelope, refuse, side_effect_result, text, wire};
 use axum::http::StatusCode;
@@ -45,11 +45,6 @@ pub(super) fn after_delivery(recorded: i64, delivered: i64, delivery: Option<&Va
         .and_then(|span| delivered.checked_add(span - 1)).unwrap_or(delivered)
 }
 
-pub(super) struct PreparedControlArguments {
-    pub(super) arguments: String,
-    pub(super) values: Vec<crate::codec::Value>,
-    pub(super) command: String,
-}
 pub(super) struct TaskEligibility<Row> {
     pub(super) activity: Option<Row>,
     pub(super) activity_queue: String,
@@ -5213,13 +5208,10 @@ where
                 }
                 "complete_workflow" => {
                     reject_fields(command, &["type", "result"])?;
-                    if !external.contains_key(&(index, "result")) {
-                        envelope(command, "result")?;
-                    }
+                    external.stored(command, "result")?;
                 }
                 "continue_as_new" => {
-                    let protected = external.get(&(index, "arguments")).is_some_and(|payload| payload.protected);
-                    super::continuations::validate(command, protocol, protected)?;
+                    super::continuations::validate(command, protocol, &external)?;
                 }
                 "schedule_activity" => {
                     super::selections::fields(
@@ -5240,14 +5232,11 @@ where
                         ],
                     )?;
                     text(command, "activity_type")?;
-                    if !external.contains_key(&(index, "arguments")) {
-                        envelope(command, "arguments")?;
-                    }
+                    external.stored(command, "arguments")?;
                     super::activity_failures::retry_policy(command)?;
                 }
                 "start_child_workflow" => {
-                    let protected = external.get(&(index, "arguments")).is_some_and(|payload| payload.protected);
-                    super::children::validate_child(command, protected)?;
+                    super::children::validate_child(command, &external)?;
                 }
                 "start_timer" => {
                     super::selections::fields(command, &["type", "delay_seconds"])?;
@@ -5261,7 +5250,7 @@ where
                 }
                 "record_side_effect" => {
                     reject_fields(command, &["type", "result", "payload_codec", "workflow_stream"])?;
-                    side_effect_result(command, external.get(&(index, "result")))?;
+                    side_effect_result(command, &external)?;
                     // Server #1870: a stream directive commits with its side effect.
                     super::workflow_streams::directive(command)?;
                 }
@@ -5295,7 +5284,7 @@ where
                     super::wait_timeouts::timeout_for(command, "invalid_condition_timeout")?;
                 }
                 super::external_signals::COMMAND => {
-                    super::external_signals::validate(command)?;
+                    super::external_signals::validate(command, &external)?;
                 }
                 // Server #1746: not advertised until every handler kind runs.
                 super::service_calls::authored::COMMAND => {
@@ -5318,9 +5307,7 @@ where
                     text(command, "update_id")?;
                     // A verified reference, protected or not, as on
                     // `complete_workflow` (Server #1802).
-                    if !external.contains_key(&(index, "result")) {
-                        envelope(command, "result")?;
-                    }
+                    external.stored(command, "result")?;
                 }
                 "fail_update" => {
                     super::updates::update_failure(command)?;
@@ -5704,8 +5691,7 @@ where
                     Self::mark_run_waiting(&mut tx, &run_id).await?;
                 } else {
                     let build = continued_build.as_ref().expect("resolved continue-as-new build");
-                    let prepared = external.get(&(index, "arguments")).filter(|payload| payload.protected);
-                    created.push(Box::pin(self.continue_run(&mut tx, &run, &task, command, sequence, build, prepared)).await?);
+                    created.push(Box::pin(self.continue_run(&mut tx, &run, &task, command, sequence, build, &external)).await?);
                 }
             } else if command["type"] != "complete_workflow" {
                 Box::pin(self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created))
@@ -5731,15 +5717,8 @@ where
                     // Core settles the run's open activities and timers before
                     // the terminal event (Server #1193, workflow#1117); open
                     // children follow their parent-close policies.
-                    let output = match external.get(&(index, "result")) {
-                        Some(prepared) => prepared.stored(),
-                        None => envelope(command, "result")?,
-                    };
+                    let output = self.take_payload(&mut tx, &external, command, "result").await?;
                     let closed_at = now();
-                    if let Some(prepared) = external.get(&(index, "result")) {
-                        self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri)
-                            .await?;
-                    }
                     Box::pin(Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at)).await?;
                     let mut completed = json!({"output": wire(&output), "payload_codec": "avro", "task":Self::task_snapshot(&task)?});
                     if let Some(too_late) = &too_late {
@@ -5946,7 +5925,7 @@ where
             command["type"].as_str(),
             Some("complete_update" | "fail_update")
         ) {
-            Self::answer_update(tx, run, task, command, external.get(&(index, "result"))).await?;
+            Self::answer_update(tx, run, task, command, external.get(&command["result"])).await?;
         } else if command["type"] == super::condition_waits::RESOLVE {
             Self::resolve_condition_wait(tx, run_id, task, command).await?;
         } else if command["type"] == super::selection_cancellation::COMMAND {
@@ -5954,8 +5933,7 @@ where
         } else if command["type"] == "start_child_workflow" {
             Self::guard_pending(tx, &run_id, super::memo_limits::Pending::Children, &limits, task_id, attempt).await?;
             sequence += 1;
-            let prepared = external.get(&(index, "arguments")).filter(|payload| payload.protected);
-            let started = Self::start_child(tx, &run, &task, command, sequence, self.worker_stale_after_seconds, prepared).await?;
+            let started = self.start_child(tx, &run, &task, command, sequence, external).await?;
             created.push(started.task);
             if command["await"] == super::children::AWAIT_STARTED {
                 let mut turn = start_turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5976,7 +5954,7 @@ where
             // Server #1134: one authored sequence, delivered and resolved in
             // this transaction; the sender's next turn reads the outcome.
             sequence += 1;
-            let turn = self.signal_external(tx, run, task_id, run_id, command, sequence, codec.clone(), *limits).await?;
+            let turn = self.signal_external(tx, run, task_id, run_id, index, command, sequence, external, codec.clone(), *limits).await?;
             let mut first = start_turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             first.get_or_insert(turn);
         } else if command["type"] == super::local_activities::COMMAND {
@@ -5986,19 +5964,14 @@ where
             // The record keeps each verified reference, so the objects are
             // retained with it (Server #1684).
             for field in ["arguments", "result"] {
-                if let Some(prepared) = external.get(&(index, field)) {
-                    self.claim_external_in(tx, &prepared.reference, &prepared.uri).await?;
-                }
+                self.claim_payload(tx, external, &command[field]).await?;
             }
             Self::record_local_activity(tx, &run, &task, record, exceptions.get(&index).map(String::as_str), sequence).await?;
         } else if command["type"] == "record_side_effect" {
             // `applyRecordSideEffect`: one authored sequence and its result.
             sequence += 1;
-            let prepared = external.get(&(index, "result"));
-            let result = side_effect_result(command, prepared)?;
-            if let Some(prepared) = prepared {
-                self.claim_external_in(tx, &prepared.reference, &prepared.uri).await?;
-            }
+            let result = side_effect_result(command, external)?;
+            self.claim_payload(tx, external, &command["result"]).await?;
             let payload = json!({"sequence": sequence, "result": wire(&result), "task": Self::task_snapshot(&task)?});
             Self::append(tx, &run_id, "SideEffectRecorded", payload, Some(task_id), None).await?;
             if let Some(directive) = super::workflow_streams::directive(command)? {
@@ -6045,14 +6018,7 @@ where
                 .or_else(|| session.as_ref().and_then(|session| session.connection.clone()));
             let activity_options = session.as_ref().map(|session| json!({"worker_session": session.snapshot()}));
             let activity_type = text(command, "activity_type")?;
-            let arguments = match external.get(&(index, "arguments")) {
-                Some(prepared) => {
-                    self.claim_external_in(tx, &prepared.reference, &prepared.uri)
-                        .await?;
-                    prepared.stored()
-                }
-                None => envelope(command, "arguments")?,
-            };
+            let arguments = self.take_payload(tx, external, command, "arguments").await?;
             let policy = super::activity_failures::retry_policy(command)?;
             let scheduled_at = now();
             let schedule_deadline = super::activity_deadlines::deadline(

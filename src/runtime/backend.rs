@@ -210,13 +210,14 @@ where
 }
 
 // The external payloads held by history: side effects, child results, child
-// workflow arguments (Server #2042) and, in a run a redrive started, the
+// workflow arguments (Server #2042), the arguments of a signal to another
+// workflow and, in a run a redrive started, the
 // activity results it reuses, which have no `activity_executions` row there.
 macro_rules! history_payload_references {
     ($result_ref:expr, $arguments_ref:expr, $column:literal) => {
         concat!("SELECT h.payload FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
             $column, "=$1 AND (((h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ",
-            $result_ref, " IS NOT NULL) OR (h.event_type='ChildWorkflowScheduled' AND ", $arguments_ref, " IS NOT NULL))")
+            $result_ref, " IS NOT NULL) OR (h.event_type IN ('ChildWorkflowScheduled','ExternalSignalRequested') AND ", $arguments_ref, " IS NOT NULL))")
     };
 }
 
@@ -224,7 +225,7 @@ macro_rules! retained_history_payload {
     ($result_ref:expr, $arguments_ref:expr, $column:literal) => {
         concat!("SELECT COUNT(*) FROM workflow_runs r JOIN workflow_history_events h ON h.workflow_run_id=r.id WHERE ",
             $column, "<>$1 AND r.details_pruned_at IS NULL AND (((h.event_type IN ('SideEffectRecorded','ChildRunCompleted') OR (h.event_type='ActivityCompleted' AND r.run_number>1)) AND ",
-            $result_ref, "=$2) OR (h.event_type='ChildWorkflowScheduled' AND ", $arguments_ref, "=$3))")
+            $result_ref, "=$2) OR (h.event_type IN ('ChildWorkflowScheduled','ExternalSignalRequested') AND ", $arguments_ref, "=$3))")
     };
 }
 
@@ -530,7 +531,7 @@ pub(super) trait Backend: Database {
     const SEARCH_ATTRIBUTE_REDRIVE_COPY: &str = search_attribute_redrive_copy!("\"key\"");
     // Durable workflow stream items; `offset` is a reserved word.
     const STREAM_ITEM_BY_KEY: &str = "SELECT \"offset\" FROM workflow_durable_stream_items WHERE stream_id=$1 AND idempotency_key=$2 LIMIT 1";
-    const STREAM_ITEM_INSERT: &str = "INSERT INTO workflow_durable_stream_items(stream_id,namespace,workflow_run_id,stream_name,\"offset\",idempotency_key,origin,origin_reference,payload,payload_reference,payload_codec,item_type,content_type,emitted_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)";
+    const STREAM_ITEM_INSERT: &str = "INSERT INTO workflow_durable_stream_items(stream_id,namespace,workflow_run_id,stream_name,\"offset\",idempotency_key,origin,origin_reference,payload,payload_codec,item_type,content_type,emitted_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)";
     const STREAM_ITEMS_WINDOW: &str = "SELECT * FROM workflow_durable_stream_items WHERE stream_id=$1 AND \"offset\">=$2 ORDER BY \"offset\" LIMIT $3";
     const STREAM_SWEEP_BOUNDARY: &str = "SELECT \"offset\" FROM workflow_durable_stream_items WHERE stream_id=$1 ORDER BY \"offset\" LIMIT 1 OFFSET $2";
     const STREAM_SWEEP_THROUGH: &str = "DELETE FROM workflow_durable_stream_items WHERE stream_id=$1 AND \"offset\"<=$2";
@@ -1054,7 +1055,7 @@ impl Backend for MySql {
     const SEARCH_ATTRIBUTE_KEY_ROWS: &str = "SELECT a.workflow_run_id,a.`key` AS attribute_key,a.type,a.value_string,a.value_keyword,a.value_int,a.value_float,CASE WHEN a.value_bool IS NULL THEN NULL WHEN a.value_bool THEN 1 ELSE 0 END AS value_bool,a.value_datetime,a.value_keyword_list FROM workflow_search_attributes a JOIN workflow_runs r ON r.id=a.workflow_run_id WHERE r.namespace=$1 AND a.`key`=$2";
     const SEARCH_ATTRIBUTE_INHERIT: &str = "INSERT INTO workflow_search_attributes(workflow_run_id,workflow_instance_id,`key`,type,value_string,value_keyword,value_keyword_list,value_int,value_float,value_bool,value_datetime,upserted_at_sequence,inherited_from_parent,created_at,updated_at) SELECT $1,$2,`key`,type,value_string,value_keyword,value_keyword_list,value_int,value_float,value_bool,value_datetime,1,true,$3,$4 FROM workflow_search_attributes WHERE workflow_run_id=$5";
     const STREAM_ITEM_BY_KEY: &str = "SELECT `offset` FROM workflow_durable_stream_items WHERE stream_id=$1 AND idempotency_key=$2 LIMIT 1";
-    const STREAM_ITEM_INSERT: &str = "INSERT INTO workflow_durable_stream_items(stream_id,namespace,workflow_run_id,stream_name,`offset`,idempotency_key,origin,origin_reference,payload,payload_reference,payload_codec,item_type,content_type,emitted_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)";
+    const STREAM_ITEM_INSERT: &str = "INSERT INTO workflow_durable_stream_items(stream_id,namespace,workflow_run_id,stream_name,`offset`,idempotency_key,origin,origin_reference,payload,payload_codec,item_type,content_type,emitted_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)";
     const STREAM_ITEMS_WINDOW: &str = "SELECT * FROM workflow_durable_stream_items WHERE stream_id=$1 AND `offset`>=$2 ORDER BY `offset` LIMIT $3";
     const STREAM_SWEEP_BOUNDARY: &str = "SELECT `offset` FROM workflow_durable_stream_items WHERE stream_id=$1 ORDER BY `offset` LIMIT 1 OFFSET $2";
     const STREAM_SWEEP_THROUGH: &str = "DELETE FROM workflow_durable_stream_items WHERE stream_id=$1 AND `offset`<=$2";

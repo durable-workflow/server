@@ -12,6 +12,7 @@ use super::{
 use crate::external_payload::{REFERENCE_SCHEMA, Reference};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 
@@ -484,6 +485,32 @@ where
         uri: &str,
     ) -> Result<()> {
         Self::claim_external_for(tx, self.namespace.as_ref(), expected, uri).await
+    }
+
+    /// A command's payload as this transaction records it, with its reference
+    /// claimed.
+    pub(super) async fn take_payload(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        external: &super::external_resolution::PreparedCommands,
+        command: &Value,
+        field: &str,
+    ) -> Result<String> {
+        self.claim_payload(tx, external, &command[field]).await?;
+        external.stored(command, field)
+    }
+
+    /// Claims the reference in this payload field, if it holds one.
+    pub(super) async fn claim_payload(
+        &self,
+        tx: &mut Transaction<'_, DB>,
+        external: &super::external_resolution::PreparedCommands,
+        envelope: &Value,
+    ) -> Result<()> {
+        match external.get(envelope) {
+            Some(prepared) => self.claim_external_in(tx, &prepared.reference, &prepared.uri).await,
+            None => Ok(()),
+        }
     }
 
     /// `claim_external_in` for a transaction step that names its namespace.

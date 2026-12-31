@@ -74,6 +74,7 @@ const OWN: &[&str] = &[
 const OTHERS: &[&str] = &[
     "cancellation_codec_unavailable",
     "group_commit_boundary",
+    "invalid_payload_envelope",
     "invalid_query_configuration",
     "invalid_worker_definition",
     "query_task_not_found",

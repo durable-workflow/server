@@ -17,9 +17,8 @@
 //! - A read that reaches the head resets `pending_items` only while the
 //!   stream is still at that head. PHP's unlocked save can also clear the
 //!   count of an append committed after its read.
-//! - A runtime external payload reference object in `payload_reference` is
-//!   refused with 501; PHP resolves and claims it. Other values are refused
-//!   as PHP's transport refuses them.
+//! - An item's value stays inline, within the limit of any payload, so a
+//!   reference is refused, in `payload_reference` and in `payload`.
 use super::validation::{self, Rule};
 use super::{
     Result, Runtime, RuntimeError,
@@ -77,7 +76,7 @@ const STREAM_BY_ID: &str = "SELECT * FROM workflow_durable_streams WHERE id=$1";
 const APPEND_RULES: &validation::Rules = &[
     ("items", &[Rule::Required, Rule::List, Rule::Min(1), Rule::Max(500)]),
     ("items.*", &[Rule::Object]),
-    ("items.*.payload_reference", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
+    ("items.*.payload_reference", &[Rule::Prohibited]),
     ("items.*.payload_codec", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
     ("items.*.idempotency_key", &[Rule::Nullable, Rule::String, Rule::Max(191)]),
     ("items.*.origin", &[Rule::Nullable, Rule::String, Rule::Max(64)]),
@@ -94,9 +93,8 @@ const CLOSE_RULES: &validation::Rules = &[
 
 /// The item fields `append()` validates, which are all its validated data
 /// keeps of an item.
-const ITEM_FIELDS: [&str; 8] = [
+const ITEM_FIELDS: [&str; 7] = [
     "payload",
-    "payload_reference",
     "payload_codec",
     "idempotency_key",
     "origin",
@@ -109,7 +107,6 @@ const ITEM_FIELDS: [&str; 8] = [
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct StreamItem {
     payload: Value,
-    payload_reference: Option<String>,
     payload_codec: Option<String>,
     idempotency_key: Option<String>,
     origin: Option<String>,
@@ -192,7 +189,6 @@ pub(super) fn directive(command: &Value) -> Result<Option<Directive>> {
             if error_reason.is_some() || raw.get("retention_seconds").is_some_and(|value| !value.is_null()) {
                 return Err(invalid("A workflow_stream append takes no error_reason or retention_seconds."));
             }
-            references(&raw)?;
             items = validated_items(&raw)?;
             if items.is_empty() {
                 return Err(invalid("A workflow_stream append requires at least one item."));
@@ -493,7 +489,6 @@ where
                 .bind(item.origin.as_deref().unwrap_or("workflow_command"))
                 .bind(item.origin_reference.as_deref())
                 .bind(DB::optional_document(&item.payload))
-                .bind(item.payload_reference.as_deref())
                 .bind(item.payload_codec.as_deref())
                 .bind(item.item_type.as_deref())
                 .bind(item.content_type.as_deref())
@@ -814,28 +809,6 @@ fn projected_read_only(workflow_id: &str, run_id: &str) -> RuntimeError {
     }))
 }
 
-/// `RuntimeExternalPayloadTransport::incoming` on `items.*.payload_reference`,
-/// which runs before the controller: a value other than null or a reference
-/// object is refused. Native does not resolve reference objects yet.
-fn references(body: &Value) -> Result<()> {
-    for item in body["items"].as_array().into_iter().flatten() {
-        match item.get("payload_reference") {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(_) | Value::Object(_)) => {
-                return Err(refuse(StatusCode::NOT_IMPLEMENTED, "rust_capability_not_implemented"));
-            }
-            Some(_) => {
-                return Err(super::external_transport::typed_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "external_payload_unsupported",
-                    "Payload reference fields require an opaque runtime external payload reference object.",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The items to append. An item with none of the known fields is left out. A
 /// present codec is canonicalized, and the first one refused fails the
 /// request as `items.{index}.payload_codec`.
@@ -847,6 +820,21 @@ fn validated_items(body: &Value) -> Result<Vec<StreamItem>> {
         };
         let text = |field: &str| fields.get(field).and_then(Value::as_str).map(str::to_owned);
         super::validation::payload_levels(&format!("items.{index}.payload"), &item["payload"])?;
+        // Nothing would claim the object behind it, so its cleanup would
+        // delete the value of a recorded item.
+        if item["payload"].get("codec").is_some()
+            && ["external_payload", "external_storage"].iter().any(|form| item["payload"].get(form).is_some())
+        {
+            return Err(validation::invalid(format!("items.{index}.payload"),
+                "The value of a workflow stream item is sent inline, not as a reference."));
+        }
+        let bytes = match item["payload"].as_str().or_else(|| item["payload"]["blob"].as_str()) {
+            Some(blob) => blob.len(),
+            None => item["payload"].to_string().len(),
+        };
+        if bytes > super::PAYLOAD_BYTES {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_payload_envelope"));
+        }
         let payload_codec = match fields.get("payload_codec") {
             None => None,
             Some(codec) => match super::input_envelope::codec_refusal(codec) {
@@ -858,7 +846,6 @@ fn validated_items(body: &Value) -> Result<Vec<StreamItem>> {
         };
         items.push(StreamItem {
             payload: fields.get("payload").cloned().unwrap_or(Value::Null),
-            payload_reference: text("payload_reference"),
             payload_codec,
             idempotency_key: text("idempotency_key"),
             origin: text("origin"),
@@ -947,7 +934,6 @@ pub(super) async fn append(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     let body = validation::request_fields(body);
-    references(&body)?;
     if located(&runtime, &workflow_id, &run_id).await? {
         return Err(projected_read_only(&workflow_id, &run_id));
     }
@@ -1062,14 +1048,26 @@ mod tests {
     }
 
     #[test]
-    fn references_refuse_strings_and_defer_reference_objects() {
-        assert!(references(&json!({"items":[{"payload_reference":null},{"payload":1}]})).is_ok());
-        assert!(references(&json!({"items":"text"})).is_ok());
-        let (status, response) = refusal(references(&json!({"items":[{"payload_reference":"dw-ref"}]})));
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(response["reason"], "external_payload_unsupported");
-        assert!(matches!(references(&json!({"items":[{"payload_reference":{"reference_id":"x"}}]})),
-            Err(RuntimeError::Refused { status: StatusCode::NOT_IMPLEMENTED, reason: "rust_capability_not_implemented" })));
+    fn an_item_has_the_limit_of_any_payload() {
+        let text = |bytes: usize| "x".repeat(bytes);
+        let limit = crate::runtime::PAYLOAD_BYTES;
+        for (payload, fits) in [(json!(text(limit)), true), (json!(text(limit + 1)), false),
+            (json!({"codec":"avro-json","blob":text(limit)}), true), (json!({"codec":"avro-json","blob":text(limit + 1)}), false),
+            (json!([text(limit - 4)]), true), (json!([text(limit)]), false)]
+        {
+            assert_eq!(validated_items(&json!({"items":[{"payload":1},{"payload":payload}]})).is_ok(), fits);
+        }
+    }
+
+    #[test]
+    fn an_item_holds_its_value_and_no_reference_to_it() {
+        for form in ["external_payload", "external_storage"] {
+            let (status, response) = refusal(validated_items(&json!({"items":[{"payload":1},{"payload":{"codec":"avro",form:{}}}]})));
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(response["errors"]["items.1.payload"].is_array(), "{response}");
+            // A value of the caller's own may have such a name.
+            assert!(validated_items(&json!({"items":[{"payload":{form:{}}}]})).is_ok());
+        }
     }
 
     #[test]

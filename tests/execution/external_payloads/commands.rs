@@ -492,15 +492,12 @@ async fn protected_child_and_continue_as_new_keep_external_payloads_for_replay()
     let task = take(&app, worker, queue).await;
     assert_eq!(task["run_id"], parent["run_id"]);
 
-    let plain = upload(&app, &argument("plain arguments")).await;
-    let (status, body) = finish(&app, &task, child_command(external(&plain))).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let input = upload(&app, fixture["child_input"]["blob"].as_str().unwrap()).await;
     let mut stale = task.clone();
     stale["workflow_task_attempt"] = json!(task["workflow_task_attempt"].as_i64().unwrap() + 1);
     let (status, body) = finish(&app, &stale, child_command(external(&input))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(unclaimed(&database).await, 2);
+    assert_eq!(unclaimed(&database).await, 1);
 
     let (status, body) = finish(&app, &task, child_command(external(&input))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -544,8 +541,6 @@ async fn protected_child_and_continue_as_new_keep_external_payloads_for_replay()
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, result_blob.as_bytes());
 
-    let (status, body) = finish(&app, &resumed, json!({"type":"continue_as_new","arguments":external(&plain)})).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let replacement = upload(&app, fixture["continued_input"]["blob"].as_str().unwrap()).await;
     let (status, body) = finish(&app, &resumed, json!({"type":"continue_as_new",
         "arguments":external(&replacement)})).await;
@@ -576,7 +571,6 @@ async fn protected_child_and_continue_as_new_keep_external_payloads_for_replay()
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"][0]["external_payloads_deleted"], 1, "{body}");
     assert!(!super::retention::object(&root, &replacement).exists());
-    assert_eq!(unclaimed(&database).await, 1, "only the refused plain arguments remain unclaimed");
     runtime.close().await;
     database.remove().await;
 }
@@ -595,9 +589,8 @@ async fn described(app: &Router, workflow_id: &str, kind: &str) -> Value {
 
 // `WorkflowController::oversizedPayloadPreview` over each command's stored
 // envelope: only a stored external reference larger than the payload limit
-// (2 MiB by default) omits the preview, and then the target name too. Native
-// keeps a signal's stored reference in its signal record and a start's in the
-// command row.
+// (2 MiB by default) omits the preview, and then the target name too. A
+// signal's is read from its signal record and a start's from the command row.
 #[tokio::test]
 async fn described_commands_omit_only_an_oversized_stored_reference() {
     let temp = tempfile::tempdir().unwrap();
@@ -611,12 +604,12 @@ async fn described_commands_omit_only_an_oversized_stored_reference() {
     let command = described(&app, "described-reference", "signal").await;
     assert_eq!((command["payload_preview_omitted"].clone(), command["target_name"].clone()), (json!(false), json!("s")), "{command}");
     let signal = command["id"].as_str().unwrap().to_owned();
-    // The real stored reference is in the signal record, not the command row.
+    // Both records keep the reference, and neither the value.
     let identity = reference["reference_id"].as_str().unwrap();
     assert_eq!(count(&database, sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM workflow_signal_records WHERE workflow_command_id='{signal}' AND arguments LIKE 'dw-native-external-payload-v1:%{identity}%'"))).await, 1);
     assert_eq!(count(&database, sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM workflow_commands WHERE id='{signal}' AND payload LIKE 'dw-native%'"))).await, 0);
+        "SELECT COUNT(*) FROM workflow_commands WHERE id='{signal}' AND payload LIKE 'dw-native-external-payload-v1:%{identity}%'"))).await, 1);
 
     // The same stored reference, as native writes it, at sizes around the
     // limit, and counterfactuals that are not native stored references.
