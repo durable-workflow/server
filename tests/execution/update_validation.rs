@@ -379,6 +379,40 @@ async fn replay_only_keeps_legacy_completion_for_untracked_validation() {
     assert_eq!(conflict["retained"], true);
 }
 
+/// A validator runs because the worker declares it. Whether the worker also
+/// describes the parameters of its queries and updates doesn't matter.
+#[tokio::test]
+async fn a_declared_validator_runs_when_a_handler_has_no_contract() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for (worker, field, value) in [("bare-query", "queries", json!(["state"])), ("bare-update", "update_contracts", json!([]))] {
+        let mut registration = validating_registration(worker, worker, Some(json!(["approve_me"])), true);
+        registration["workflow_command_contracts"]["echo"][field] = value;
+        let (status, body) = request(&app, "POST", "/api/worker/register", registration).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        waiting_run(&app, worker, worker, worker).await;
+        let caller = send_update(&app, worker, "approve_me", update_body(3, Some("v1")));
+        let task = poll_validation(&app, worker, worker).await;
+        assert_eq!(task["update_name"], "approve_me", "{worker}: {task}");
+        let (status, body) = complete(&app, task["update_validation_task_id"].as_str().unwrap(), "approve",
+            json!({"lease_owner":worker,"update_validation_attempt":1})).await;
+        assert_eq!(status, StatusCode::OK, "{worker}: {body}");
+        let (status, body) = caller.await.unwrap();
+        assert_eq!((status, &body["update_id"]), (StatusCode::ACCEPTED, &task["update_validation_task_id"]), "{worker}: {body}");
+    }
+    // A worker that doesn't say which updates have a validator gets no
+    // update, however little else it says.
+    let mut registration = validating_registration("silent", "silent", None, true);
+    registration["workflow_command_contracts"]["echo"]["queries"] = json!(["state"]);
+    let (status, body) = request(&app, "POST", "/api/worker/register", registration).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    waiting_run(&app, "silent", "silent", "silent").await;
+    let (status, body) = request(&app, "POST", "/api/workflows/silent/update/plain", update_body(1, None)).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("update_validator_contract_missing")), "{body}");
+    drop(app);
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn validation_routes_time_out_and_fence_like_php() {
     let database = TestDatabase::new().await;
