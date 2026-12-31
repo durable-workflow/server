@@ -398,7 +398,7 @@ mod tests {
         }
 
         async fn remove(self) {
-            Postgres::drop_database(&self.url).await.unwrap();
+            Postgres::force_drop_database(&self.url).await.unwrap();
         }
     }
 

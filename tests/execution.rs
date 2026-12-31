@@ -1471,7 +1471,7 @@ impl TestDatabase {
         match &mut self {
             Self::Postgres { url, .. } => {
                 let _phase = PostgresPhase::begin("explicit-drop");
-                Postgres::drop_database(url).await.unwrap();
+                Postgres::force_drop_database(url).await.unwrap();
                 url.clear();
             }
             Self::MySql { url, .. } => MySql::drop_database(url).await.unwrap(),
