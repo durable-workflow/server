@@ -189,6 +189,91 @@ async fn a_prepared_local_activity_takes_its_arguments_and_gives_its_result_by_r
     }
 }
 
+/// A worker that repeats a request may send a value inline the first time and
+/// by reference the second time, or the other way round, because the storage
+/// was away for a moment or the request got too large (Server #2370). It is
+/// the same request.
+#[tokio::test]
+async fn a_repeated_request_may_carry_its_values_in_the_other_form() {
+    for inline_first in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let (database, runtime, app) = setup(ExternalPayloadConfig::default(), &temp.path().join("objects")).await;
+        let values = Values { app: &app, bytes: 10, uploaded: Default::default() };
+        // A value in both forms, in the order in which they are sent.
+        let both = async |name: &str| {
+            let mut forms = [envelope(Payload::Array(vec![Payload::String(format!("{name}{}", "x".repeat(10)))])), values.reference(name).await];
+            if !inline_first {
+                forms.reverse();
+            }
+            forms
+        };
+        start(&app, "forms").await;
+        let mut task = turn(&app, "forms").await;
+
+        for (time, value) in both("side effect").await.iter().enumerate() {
+            let value = value.get("blob").unwrap_or(value);
+            let reply = accepted(&app, &task, "local-activities/checkpoint", json!({"checkpoint_id": "prefix", "start_sequence": 1,
+                "commands": [{"type": "record_side_effect", "result": value}]})).await;
+            assert_eq!(reply["duplicate"], time == 1, "{reply}");
+        }
+
+        let members = [both("first").await, both("second").await];
+        let member = |kind: &str, index: usize, form: usize| {
+            let entry = json!({"parallel_group_id": "parallel-activities:2:2", "parallel_group_kind": "activity",
+                "parallel_group_base_sequence": 2, "parallel_group_size": 2, "parallel_group_index": index});
+            let mut command = json!({"type": kind, "activity_type": "greet", "arguments": members[index][form], "parallel_group_path": [entry]});
+            command.as_object_mut().unwrap().extend(entry.as_object().unwrap().clone());
+            command
+        };
+        for form in [0, 1] {
+            let reply = accepted(&app, &task, "local-activities/checkpoint-group", json!({"checkpoint_id": "group", "start_sequence": 2,
+                "commands": [member("prepare_local_activity", 0, form), member("prepare_local_activity", 1, form)]})).await;
+            assert_eq!(reply["duplicate"], form == 1, "{reply}");
+        }
+
+        let alone = both("alone").await;
+        let descriptor = |form: usize| json!({"type": "record_local_activity", "activity_type": "greet", "arguments": alone[form],
+            "retry_policy": {"max_attempts": 2, "backoff_seconds": [0]}});
+        for (sequence, descriptors) in [(2, [member("record_local_activity", 0, 1), member("record_local_activity", 0, 0)]),
+            (3, [member("record_local_activity", 1, 1), member("record_local_activity", 1, 0)]), (4, [descriptor(0), descriptor(1)])]
+        {
+            if sequence == 4 {
+                // The attempt's worker died. The next one recovers it, and
+                // retries it with the claim after that.
+                let lost = accepted(&app, &task, "local-activities/prepare",
+                    json!({"sequence": 4, "worker_attempt_id": "lost", "descriptor": descriptor(1)})).await;
+                for (table, id) in [("workflow_tasks", &task["task_id"]), ("activity_attempts", &lost["activity_attempt_id"])] {
+                    database.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET lease_expires_at='2000-01-01 00:00:00.000000' WHERE id='{}'",
+                        id.as_str().unwrap()))).await;
+                }
+                task = turn(&app, "forms").await;
+                for form in [0, 1] {
+                    let reply = accepted(&app, &task, "local-activities/recover", json!({"sequence": 4, "descriptor": descriptor(form)})).await;
+                    assert_eq!((&reply["recovered"], &reply["duplicate"]), (&json!(true), &json!(form == 1)), "{reply}");
+                }
+                task = turn(&app, "forms").await;
+            }
+            let mut attempt = Value::Null;
+            for (time, descriptor) in descriptors.iter().enumerate() {
+                let reply = accepted(&app, &task, "local-activities/prepare",
+                    json!({"sequence": sequence, "worker_attempt_id": format!("attempt-{sequence}"), "descriptor": descriptor})).await;
+                assert_eq!((&reply["prepared"], &reply["duplicate"]), (&json!(true), &json!(time == 1)), "{reply}");
+                attempt = reply["activity_attempt_id"].clone();
+            }
+            for (time, result) in both(&format!("result {sequence}")).await.iter().enumerate() {
+                let reply = accepted(&app, &task, &format!("local-activities/{}/outcome", attempt.as_str().unwrap()),
+                    json!({"report": {"outcome": "completed", "result": result}})).await;
+                assert_eq!((&reply["recorded"], &reply["duplicate"]), (&json!(true), &json!(time == 1)), "{reply}");
+            }
+        }
+        for result in both("done").await {
+            accepted(&app, &task, "complete", json!({"commands": [{"type": "complete_workflow", "result": result}]})).await;
+        }
+        runtime.close().await;
+        database.remove().await;
+    }
+}
+
 /// A stream's item is the one value that stays inline. Over the limit it is
 /// refused like any other inline value, and a reference is refused in every
 /// form, because nothing would keep its object. The claim goes on.
