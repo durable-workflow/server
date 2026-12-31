@@ -15,13 +15,14 @@ use super::validation::{self, Rule, Rules};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Mutex, OnceLock},
     time::Instant,
 };
 
 /// The most runs one status read or pass considers.
 pub(super) const MAX_LIMIT: i64 = 100;
+const KEPT_LOG_SECONDS: u64 = 3600;
 /// PHP's inline pass prunes one run per namespace at most once a minute.
 const INLINE_THROTTLE_SECONDS: u64 = 60;
 /// How often the native maintenance loop runs retention (Server #633).
@@ -238,6 +239,40 @@ pub(super) enum Outcome {
     Error(String),
 }
 
+/// Logs what a pass had to keep, as its namespace, ID and reason: one line for
+/// each namespace and reason, with the number and an example. The passes run
+/// every minute and may keep the same for days, so a line appears at most once
+/// an hour in this process.
+pub(super) fn log_kept<'a>(event: &'static str, kept: impl Iterator<Item = (&'a str, &'a str, &'a str)>) {
+    static LOGGED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let mut logged = LOGGED.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for line in kept_lines(event, kept, &mut logged, Instant::now()) {
+        eprintln!("{line}");
+    }
+}
+
+fn kept_lines<'a>(
+    event: &'static str,
+    kept: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    logged: &mut HashMap<String, Instant>,
+    at: Instant,
+) -> Vec<Value> {
+    let mut groups: BTreeMap<_, Vec<&str>> = BTreeMap::new();
+    for (namespace, id, reason) in kept {
+        groups.entry((namespace, reason)).or_default().push(id);
+    }
+    logged.retain(|_, last| at.duration_since(*last).as_secs() < KEPT_LOG_SECONDS);
+    groups.into_iter()
+        .filter(|((namespace, reason), _)| {
+            let key = format!("{event}/{namespace}/{reason}");
+            !logged.contains_key(&key) && logged.insert(key, at).is_none()
+        })
+        .map(|((namespace, reason), ids)| {
+            json!({"event": event, "namespace": namespace, "reason": reason, "count": ids.len(), "example": ids[0]})
+        })
+        .collect()
+}
+
 /// `runPass`'s report over each run's outcome.
 pub(super) fn report(outcomes: Vec<(String, Outcome)>) -> Map<String, Value> {
     let (mut pruned, mut skipped, mut failed) = (0, 0, 0);
@@ -309,6 +344,23 @@ pub(super) fn inline_report(throttled: bool, report: Option<&Map<String, Value>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_stays_is_logged_once_an_hour_for_each_reason() {
+        let mut logged = HashMap::new();
+        let start = Instant::now();
+        let held = [("default", "a", "backup"), ("default", "b", "backup"), ("other", "c", "backup")];
+        let mut lines = |minute: u64, kept: &[(&'static str, &'static str, &'static str)]| {
+            kept_lines("kept", kept.iter().copied(), &mut logged, start + std::time::Duration::from_secs(60 * minute))
+        };
+        let first = json!({"event": "kept", "namespace": "default", "reason": "backup", "count": 2, "example": "a"});
+        assert_eq!(lines(0, &held), [first.clone(), json!({"event": "kept", "namespace": "other", "reason": "backup", "count": 1, "example": "c"})]);
+        for minute in 1..60 {
+            assert!(lines(minute, &held).is_empty(), "{minute}");
+        }
+        assert_eq!(lines(30, &[("default", "a", "storage")]).len(), 1, "a new reason");
+        assert_eq!(lines(60, &held)[0], first);
+    }
 
     #[test]
     fn every_delete_binds_the_run_once_per_reference() {

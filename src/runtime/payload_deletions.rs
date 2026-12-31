@@ -93,24 +93,31 @@ store_methods! {
     /// has committed. A deletion that cannot finish stays pending with its
     /// reason; nothing here reverses the committed prune.
     pub(super) async fn settle_payload_deletions(&self, ids: &[String]) {
+        let mut kept = Vec::new();
         for id in ids {
-            if self.settle_payload_deletion(id).await.is_err() {
-                self.record_deletion_failure(id, STORAGE_UNAVAILABLE).await;
+            let failure = self.settle_payload_deletion(id).await
+                .unwrap_or_else(|_| Some((self.namespace.to_string(), STORAGE_UNAVAILABLE)));
+            if let Some((namespace, failure)) = failure {
+                self.record_deletion_failure(id, failure).await;
+                kept.push((namespace, id.as_str(), failure));
             }
         }
+        super::retention::log_kept("external_payload_deletion_pending",
+            kept.iter().map(|(namespace, id, failure)| (namespace.as_str(), *id, *failure)));
     }
 
     /// `attempt`: under the object's lock, a registration fences the
     /// deletion; otherwise the saved policy's storage deletes the object and
     /// the deletion goes with it. An absent object is already deleted, so a
-    /// lost acknowledgement settles on the next attempt.
-    async fn settle_payload_deletion(&self, id: &str) -> Result<()> {
+    /// lost acknowledgement settles on the next attempt. Returns the deletion's
+    /// namespace and the reason if it stays.
+    async fn settle_payload_deletion(&self, id: &str) -> Result<Option<(String, &'static str)>> {
         let Some(first) = Self::query("SELECT storage_uri FROM dw_external_payload_deletions WHERE id=$1")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let uri = DB::string(&first, "storage_uri")?;
         let mut tx = self.begin().await?;
@@ -121,7 +128,7 @@ store_methods! {
             .await?
         else {
             tx.commit().await?;
-            return Ok(());
+            return Ok(None);
         };
         let registered = Self::scalar("SELECT COUNT(*) FROM runtime_external_payloads WHERE storage_uri_sha256=$1 AND storage_uri=$2")
             .bind(uri_hash(&uri))
@@ -145,20 +152,17 @@ store_methods! {
                 Ok(None) | Err(_) => Some(STORAGE_UNAVAILABLE),
             };
             if let Some(failure) = failure {
-                drop(tx);
-                self.record_deletion_failure(id, failure).await;
-                return Ok(());
+                return Ok(Some((namespace, failure)));
             }
         }
         Self::query("DELETE FROM dw_external_payload_deletions WHERE id=$1").bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(None)
     }
 
     /// A failed attempt: the deletion stays for a later pass. Even when this
     /// update fails the committed deletion remains to retry.
     async fn record_deletion_failure(&self, id: &str, failure: &str) {
-        eprintln!("{}", json!({"event": "external_payload_deletion_pending", "deletion_id": id, "reason": failure}));
         let recorded = Self::query("UPDATE dw_external_payload_deletions SET failure_code=$1,updated_at=$2 WHERE id=$3")
             .bind(failure)
             .bind(DB::bind_time(now()))

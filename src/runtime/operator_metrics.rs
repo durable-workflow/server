@@ -556,7 +556,7 @@ where
     async fn needs_attention(&self, now: DateTime<Utc>, types: Option<&str>) -> Result<Value> {
         let hour = now - Duration::hours(1);
         let mut alerts = Vec::new();
-        let stuck = self.tally("SELECT COUNT(*) FROM workflow_worker_registrations WHERE namespace=$1 AND last_heartbeat_at<$2", &[now - Duration::minutes(5)]).await?;
+        let stuck = self.tally("SELECT COUNT(*) FROM workflow_worker_registrations WHERE namespace=$1 AND last_heartbeat_at<$2 AND status<>'superseded'", &[now - Duration::minutes(5)]).await?;
         if stuck > 0 {
             alerts.push(json!({"type": "stuck_workers", "scope": "operator_workers", "severity": "warning",
                 "message": format!("{stuck} worker(s) have not sent heartbeat in 5+ minutes"), "count": stuck,
@@ -1487,13 +1487,21 @@ where
             };
             outcomes.push((run_id, outcome));
         }
+        retention::log_kept("run_retention_blocked", outcomes.iter().filter_map(|(run_id, outcome)| {
+            let reason = match outcome {
+                retention::Outcome::Pruned(..) => return None,
+                retention::Outcome::Skipped(reason) => reason,
+                retention::Outcome::Error(reason) => reason.as_str(),
+            };
+            Some((self.namespace.as_ref(), run_id.as_str(), reason))
+        }));
         Ok(retention::report(outcomes))
     }
 
     /// `pruneRun`: one run of this namespace loses its details in one
     /// transaction, unless a hold keeps it.
     async fn prune_run(&self, policy: &retention::Policy, run_id: &str) -> Result<retention::Outcome> {
-        use retention::Outcome::{Error, Pruned, Skipped};
+        use retention::Outcome::Skipped;
         if policy.forever {
             return Ok(Skipped("namespace_retention_forever"));
         }
@@ -1514,14 +1522,7 @@ where
         if self.abandoned_activity_open(run_id).await? {
             return Ok(Skipped("detached_activity_still_open"));
         }
-        let outcome = self.prune_unheld_run(run_id).await.unwrap_or_else(|error| Error(error.safe_reason()));
-        let reason = match &outcome {
-            Pruned(..) => return Ok(outcome),
-            Skipped(reason) => reason,
-            Error(reason) => reason.as_str(),
-        };
-        eprintln!("{}", json!({"event": "run_retention_blocked", "namespace": self.namespace, "run_id": run_id, "reason": reason}));
-        Ok(outcome)
+        self.prune_unheld_run(run_id).await
     }
 
     /// `pruneRun`'s transaction for a run no detached activity holds.
