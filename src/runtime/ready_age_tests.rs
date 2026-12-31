@@ -116,34 +116,24 @@ store_methods! {
         // each verified availability into the past to exercise the next
         // real claim without waiting through the full backoff.
         let retry = self.ready_age_task("workflow").await;
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/Fixtures/workflow-task-fault-backoff-v1.json"
-        )).unwrap();
-        let delays = fixture["delay_milliseconds"].as_array().unwrap();
-        let reference_jitter = delays[0].as_i64().unwrap() - 1_000;
         let mut previous_delay = 0;
         Self::query("UPDATE workflow_tasks SET ready_origin_at=$1 WHERE id=$2")
             .bind(DB::bind_time(legacy)).bind(&retry).execute(&self.pool).await.unwrap();
-        for (index, reference) in delays.iter().enumerate() {
+        for faults in 1..=10 {
             let leased = self.poll(json!({"worker_id":"ready-age-worker","task_queue":"ready-age","timeout_seconds":0}), "workflow", "1.20").await.unwrap();
             assert_eq!(leased["task"]["task_id"], retry);
             let failed = self.fail_workflow_task(&retry, json!({"lease_owner":"ready-age-worker",
                 "workflow_task_attempt":leased["task"]["workflow_task_attempt"],
-                "failure":{"message":format!("retry source control {index}"),"type":"RuntimeException"}})).await.unwrap();
+                "failure":{"message":format!("retry source control {faults}"),"type":"RuntimeException"}})).await.unwrap();
             assert_eq!(failed["next_task_id"], retry, "the same task is offered again");
             let row = self.ready_age_row(&retry).await;
             let failed_at = DB::instant(&row, "updated_at").unwrap();
             let available = DB::instant(&row, "available_at").unwrap();
             let delay = (available - failed_at).num_milliseconds();
-            let reference = reference.as_i64().unwrap();
-            assert_eq!(DB::document_row(&row, "payload").unwrap()[super::task_failures::CONSECUTIVE_FAULTS], index + 1);
+            assert_eq!(DB::document_row(&row, "payload").unwrap()[super::task_failures::CONSECUTIVE_FAULTS], faults);
             assert!(delay >= previous_delay);
-            if reference == 60_000 {
-                assert_eq!(delay, reference);
-            } else {
-                let base = reference - reference_jitter;
-                assert!((base..=base + 255).contains(&delay), "fault {} had {delay} ms", index + 1);
-            }
+            let base = (1_000 << (faults - 1)).min(240_000);
+            assert!((base..base + base / 4).contains(&delay), "fault {faults} had {delay} ms");
             assert_eq!(DB::optional_instant(&row, "ready_origin_at").unwrap(), Some(failed_at));
             assert_eq!(super::ready_age::origin::<DB>(&row, "workflow"), Some(available));
             previous_delay = delay;

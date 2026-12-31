@@ -49,21 +49,13 @@ pub(super) fn note_report(task: &mut Map<String, Value>, failure: &Map<String, V
     }
 }
 
-/// The pause before a failed task is offered again: a second, doubling up to a
-/// minute, or up to five if no worker could replay the run. It differs from run
-/// to run, so that many runs that failed together don't come back together.
-pub(super) fn fault_delay_ms(run_id: &str, faults: i64, blocked: bool) -> i64 {
-    let doubled = 1_000 << faults.saturating_sub(1).clamp(0, 9);
-    if blocked {
-        let pause = doubled.min(LONGEST_BLOCKED_PAUSE_MS);
-        pause + pause * spread(run_id) / 1_024
-    } else {
-        (doubled + spread(run_id)).min(60_000)
-    }
+/// The pause before a failed task is offered again: a second, doubling up to
+/// four minutes, and up to a quarter more. That part differs from run to run, so
+/// that many runs that failed together don't come back together.
+pub(super) fn fault_delay_ms(run_id: &str, faults: i64) -> i64 {
+    let pause = (1_000 << faults.saturating_sub(1).clamp(0, 8)).min(240_000);
+    pause + pause * spread(run_id) / 1_024
 }
-
-/// Four minutes, and with the spread of up to a quarter at most five.
-const LONGEST_BLOCKED_PAUSE_MS: i64 = 240_000;
 
 // Keep in sync with PHP WorkerController::STRUCTURED_REPLAY_FAILURE_REASONS.
 const REPLAY_REASONS: &[&str] = &[
@@ -207,39 +199,23 @@ mod tests {
         assert_eq!(task, wake);
     }
 
-    #[test]
-    fn fault_retry_delay_grows_monotonically_and_stays_capped() {
-        let fixture: Value = serde_json::from_str(include_str!("../../tests/Fixtures/workflow-task-fault-backoff-v1.json")).unwrap();
-        let run_id = fixture["run_id"].as_str().unwrap();
-        let expected = fixture["delay_milliseconds"].as_array().unwrap();
-        let mut payload = json!({});
-        let mut delays = Vec::new();
-        for _ in expected {
-            let faults = next_fault_count(&payload);
-            delays.push(json!(fault_delay_ms(run_id, faults, false)));
-            payload[CONSECUTIVE_FAULTS] = json!(faults);
-        }
-        assert_eq!(payload[CONSECUTIVE_FAULTS], 10);
-        assert_eq!(&delays, expected);
-        assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: "old"})), 1);
-        assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: i64::MAX})), i64::MAX);
-    }
-
-    /// Server #2109: a blocked run is tried again for weeks, so the pauses go
-    /// on growing to five minutes, spread by run, and never end. The shared case
+    /// Server #2109: a run is tried again for weeks, so the pauses go on growing
+    /// to five minutes, spread by run, and never end. The shared case
     /// `payload-decode-recovery-v1` promises a first pause of at least a second.
     #[test]
-    fn a_blocked_run_pauses_for_up_to_five_minutes() {
+    fn a_failing_run_pauses_for_up_to_five_minutes() {
         let mut longest = std::collections::BTreeSet::new();
         for run in 0..200 {
             let run_id = format!("run-{run}");
-            let delays: Vec<i64> = (1..=12).map(|tries| fault_delay_ms(&run_id, tries, true)).collect();
+            let delays: Vec<i64> = (1..=12).map(|tries| fault_delay_ms(&run_id, tries)).collect();
             assert!((1_000..1_250).contains(&delays[0]) && delays.is_sorted(), "{delays:?}");
             assert!((240_000..300_000).contains(&delays[11]) && delays[9] == delays[11], "{delays:?}");
-            assert_eq!(fault_delay_ms(&run_id, i64::MAX, true), delays[11]);
+            assert_eq!(fault_delay_ms(&run_id, i64::MAX), delays[11]);
             longest.insert(delays[11]);
         }
         assert!(longest.len() > 100, "the pauses of many runs are spread: {}", longest.len());
+        assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: "old"})), 1);
+        assert_eq!(next_fault_count(&json!({CONSECUTIVE_FAULTS: i64::MAX})), i64::MAX);
     }
 
     #[test]

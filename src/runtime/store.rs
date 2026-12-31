@@ -4870,7 +4870,7 @@ where
                 // refusal until an operator promotes a build, and a promotion
                 // makes the parked retry available at once
                 // (`wake_promoted_build_refusals`).
-                let pause = super::task_failures::fault_delay_ms(&run_id, faults, blocked);
+                let pause = super::task_failures::fault_delay_ms(&run_id, faults);
                 // As PHP in poll mode, a task is dispatched to pollers when it is offered.
                 Self::query("UPDATE workflow_tasks SET status='ready',available_at=$1,leased_at=NULL,lease_owner=NULL,\
                     sticky_worker_id=NULL,sticky_until=NULL,sticky_replay_mode=NULL,sticky_claimed_at=NULL,\
