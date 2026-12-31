@@ -10,6 +10,8 @@ pub use local::LocalStorage;
 pub(crate) use storage_binding::StorageBinding;
 pub use snapshot::{AsyncSnapshot, Snapshot, SnapshotError, capture};
 
+/// What a reference's JSON follows in a column that holds a payload.
+pub(crate) const STORED_PREFIX: &str = "dw-native-external-payload-v1:";
 pub const REFERENCE_SCHEMA: &str = "durable-workflow.v2.runtime-external-payload-reference.v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

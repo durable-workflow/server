@@ -34,7 +34,9 @@ task's command passes on may be such an envelope: the arguments of an activity, 
 local activity, a child, a continued run or a signal to another workflow, and the
 result of a workflow, an update, a local activity or a side effect. The descriptor
 and the outcome of a prepared local activity take it too. A memo and the items of
-a workflow stream are always inline. Provider-specific `external_storage`
+a workflow stream are always inline. A worker that repeats a request may send a
+value inline one time and by reference the other: the runtime compares the value's
+bytes and recognizes the request. Provider-specific `external_storage`
 envelopes and string provider URIs are not accepted on the remote boundary.
 
 ## Upload and fetch

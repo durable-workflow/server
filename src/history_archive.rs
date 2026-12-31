@@ -21,7 +21,7 @@
 //! verifies an archive using nothing but its files. A client such as
 //! `dw workflow:history-archive` copies the bytes through the Server's HTTP
 //! API while it holds the external payload backup hold.
-use crate::external_payload::{REFERENCE_SCHEMA, Reference};
+use crate::external_payload::{REFERENCE_SCHEMA, Reference, STORED_PREFIX};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -40,8 +40,6 @@ pub const OBJECTS_DIR: &str = "objects";
 pub const HOLD_KIND: &str = "durable-workflow.external-payload-backup-hold.v1";
 const EXPORT_SCHEMA: &str = "durable-workflow.v2.history-export";
 const EXPORT_SCHEMA_VERSION: i64 = 2;
-/// A runtime reference stored as text, as native stores it in a column.
-const NATIVE_STORED_PREFIX: &str = "dw-native-external-payload-v1:";
 /// A published PHP stored reference: a provider object, not fetchable
 /// through the runtime transport.
 const PHP_STORED_PREFIX: &str = "dw-external-payload:v1:";
@@ -212,7 +210,7 @@ fn walk(value: &Value, path: String, plan: &mut Plan, seen: &mut BTreeMap<String
             }
         }
         Value::String(text) => {
-            if let Some(stored) = text.strip_prefix(NATIVE_STORED_PREFIX) {
+            if let Some(stored) = text.strip_prefix(STORED_PREFIX) {
                 match serde_json::from_str::<Value>(stored).ok().map(|value| Reference::validate(&value)) {
                     Some(Ok(reference)) => add(plan, seen, reference, path),
                     _ => plan.blockers.push(Finding::new(
@@ -221,7 +219,7 @@ fn walk(value: &Value, path: String, plan: &mut Plan, seen: &mut BTreeMap<String
                         Some(path),
                     )),
                 }
-            } else if text.contains(PHP_STORED_PREFIX) || text.contains(NATIVE_STORED_PREFIX) {
+            } else if text.contains(PHP_STORED_PREFIX) || text.contains(STORED_PREFIX) {
                 // Embedded anywhere else, as retention would count it.
                 plan.blockers.push(unsupported(path));
             }

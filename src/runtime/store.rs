@@ -5866,7 +5866,7 @@ where
             let cached_through = tail.as_ref().map(super::continuation_tail::Tail::cached_through);
             Box::pin(Self::record_sticky_cache(&mut tx, self.namespace.as_ref(), &run_id, task_id, &body, &run_status, metrics, cached_through)).await?;
         }
-        let mut receipt = json!({COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": created});
+        let mut receipt = json!({COMPLETION_REQUEST_DIGEST: super::json_order::request_digest(&body), "created_task_ids": created});
         // Store the original logical boundary separately from the live poll
         // answer. Completion replay cannot grant or revive a carried lease.
         let successor = match &carried_workflow {
@@ -8135,19 +8135,9 @@ const COMPLETION_RECEIPT: &str = "workflow_task_completion";
 /// receipt that copied it into one row refused admitted completions there.
 const COMPLETION_REQUEST_DIGEST: &str = "request_sha256";
 
-/// The exact authored request's digest. Object member order is transport
-/// spelling, as it is for `Value` equality; every value and array position
-/// counts.
-fn completion_request_digest(body: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    let mut canonical = body.clone();
-    canonical.sort_all_objects();
-    Sha256::digest(canonical.to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// Whether a workflow task completion receipt records exactly `body`.
 fn completion_receipt_matches(stored: &Value, body: &Value) -> bool {
-    stored[COMPLETION_REQUEST_DIGEST].as_str() == Some(completion_request_digest(body).as_str())
+    stored[COMPLETION_REQUEST_DIGEST].as_str() == Some(super::json_order::request_digest(body).as_str())
 }
 
 /// Why a batch that doesn't know of the run's cancellation can't follow its
@@ -8436,10 +8426,10 @@ mod completion_receipt_tests {
     fn a_receipt_matches_its_exact_request_by_digest() {
         let body = json!({"lease_owner":"w","workflow_task_attempt":1,"commands":[{"type":"start_timer","delay_seconds":5}]});
         let reordered: Value = serde_json::from_str(r#"{"commands":[{"delay_seconds":5,"type":"start_timer"}],"workflow_task_attempt":1,"lease_owner":"w"}"#).unwrap();
-        let digest = json!({COMPLETION_REQUEST_DIGEST: completion_request_digest(&body), "created_task_ids": []});
+        let digest = json!({COMPLETION_REQUEST_DIGEST: crate::runtime::json_order::request_digest(&body), "created_task_ids": []});
         assert!(completion_receipt_matches(&digest, &body));
         assert!(completion_receipt_matches(&digest, &reordered));
-        assert_eq!(completion_request_digest(&body).len(), 64);
+        assert_eq!(crate::runtime::json_order::request_digest(&body).len(), 64);
         for other in [
             json!({"lease_owner":"w","workflow_task_attempt":2,"commands":[{"type":"start_timer","delay_seconds":5}]}),
             json!({"lease_owner":"w","workflow_task_attempt":1,"commands":[{"type":"start_timer","delay_seconds":5.0}]}),
