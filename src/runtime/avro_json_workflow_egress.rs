@@ -418,7 +418,6 @@ enum Attempt {
 /// One conversion of `answer`: its bytes, or how many events of its page
 /// to read instead.
 fn attempt(mut answer: Value, bounds: Bounds, holder: Option<&[&'static str]>) -> std::result::Result<Attempt, Reason> {
-    omit_bundles(&mut answer);
     let expanded = expand_pages(&mut answer)?;
     let codec = ValueCodec::new().map_err(|_| Reason::Unavailable)?;
     convert(&mut answer, bounds, &codec)?;
@@ -439,18 +438,6 @@ fn attempt(mut answer: Value, bounds: Bounds, holder: Option<&[&'static str]>) -
         // The other members grew with the shorter read: drop one more.
         Some(_) if events.len() > 1 => Ok(Attempt::Shorten(events.len() - 1)),
         _ => Err(Reason::ResponseOverBudget),
-    }
-}
-
-/// An update-validation task's `history_export` is the legacy bundle copy
-/// of the history its `history_events` already carry. Its integrity digest
-/// covers the binary bytes and it holds bare frames, so a projected task
-/// omits it.
-fn omit_bundles(answer: &mut Value) {
-    for path in [&["task"][..], &["workflow_poll", "answer", "task"][..]] {
-        if let Some(task) = member_mut(answer, path).and_then(Value::as_object_mut) {
-            task.remove("history_export");
-        }
     }
 }
 

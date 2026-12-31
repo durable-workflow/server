@@ -863,7 +863,7 @@ where
         Ok(None)
     }
 
-    /// `taskPayload` without the separate export used by the legacy route.
+    /// `taskPayload`: the task with the run's history.
     pub(super) async fn update_validation_payload(&self, task_id: &str, attempt: i64) -> Result<Value> {
         let projected = self.workflow_turn_mode.negotiates();
         if projected {
