@@ -34,6 +34,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, SubsecRound, Utc};
+use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::{collections::HashMap, time::Duration};
@@ -49,6 +50,9 @@ const DEFAULT_MAX_PENDING_ITEMS: i64 = 10_000;
 const DEFAULT_MAX_ITEMS_PER_SUBSCRIBE: i64 = 100;
 /// `WorkflowStreamService::SUBSCRIBE_MAX_ITEMS`.
 const SUBSCRIBE_MAX_ITEMS: i64 = 500;
+/// A window ends early once its values reach this size, as a page of a run's
+/// history does (Server #2345).
+const WINDOW_BYTES: usize = 8 * 1024 * 1024;
 /// `WorkflowStreamService::DEFAULT_CLOSED_RETENTION_SECONDS`.
 const DEFAULT_CLOSED_RETENTION_SECONDS: i64 = 3600;
 /// `WorkflowStreamService::MAX_PENDING_ITEMS_MAX`: a producer may lower its
@@ -599,13 +603,20 @@ where
             return Ok(None);
         }
         let stream_id = DB::number(&row, "id")?;
-        let rows = Self::query(DB::STREAM_ITEMS_WINDOW)
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        let mut rows = Self::query(DB::STREAM_ITEMS_WINDOW)
             .bind(stream_id)
             .bind(from)
             .bind(max_items.clamp(1, SUBSCRIBE_MAX_ITEMS))
-            .fetch_all(&self.pool)
-            .await?;
-        let last = rows.last().map(|item| DB::number(item, "offset")).transpose()?;
+            .fetch(&self.pool);
+        while bytes < WINDOW_BYTES && let Some(row) = rows.try_next().await? {
+            let item = Self::stream_item_json(&row)?;
+            bytes += item["payload"].to_string().len();
+            items.push(item);
+        }
+        drop(rows);
+        let last = items.last().and_then(|item| item["offset"].as_i64());
         let next_offset = last.map_or(from, |offset| offset + 1);
         let head = DB::number(&row, "last_offset")?;
         // The window reached the head: nothing is pending past it.
@@ -623,7 +634,7 @@ where
         let terminal = DB::string(&row, "status")? != "open" && next_offset > DB::number(&row, "last_offset")?;
         Ok(Some(Window {
             stream: Self::stream_json(&row)?,
-            items: rows.iter().map(Self::stream_item_json).collect::<Result<_>>()?,
+            items,
             next_offset,
             terminal,
         }))

@@ -74,6 +74,32 @@ async fn producer_controls_are_bounded() {
     assert_eq!(closed["stream"]["retention_seconds"], 2_592_000);
 }
 
+/// Server #2345: 500 items of 2 MB would be a gigabyte in one answer.
+#[tokio::test]
+async fn a_window_ends_at_eight_mebibytes() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let run = start(&app, "stream-window").await;
+    let (workflow, run) = (&run["workflow_id"], &run["run_id"]);
+    for item in 0..6 {
+        let (status, body) = request(&app, "POST", &route(workflow, run, "tokens", "/items"),
+            json!({"items":[{"payload":format!("{item}{}", "x".repeat(1_900_000))}]})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _) = request(&app, "POST", &route(workflow, run, "tokens", "/close"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let read = |from: usize| {
+        let (app, path) = (app.clone(), route(workflow, run, "tokens", &format!("/items?max_items=500&from={from}")));
+        async move {
+            let (status, window) = request(&app, "GET", &path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            (window["items"].as_array().unwrap().len(), window["next_offset"].clone(), window["terminal"].clone())
+        }
+    };
+    assert_eq!(read(0).await, (5, json!(5), json!(false)));
+    assert_eq!(read(5).await, (1, json!(6), json!(true)));
+}
+
 /// Eight appends of three items at once through two pools, against a cap of
 /// five: `stored` items exist first. Returns the accepted and refused counts.
 async fn contend(stored: usize) -> (usize, usize, i64) {
