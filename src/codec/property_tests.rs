@@ -102,6 +102,15 @@ fn to_unordered(value: &OrderedValue) -> Value {
     }
 }
 
+/// Each list and each map is one level.
+fn levels(value: &Value) -> usize {
+    match value {
+        Value::Array(values) => 1 + values.iter().map(levels).max().unwrap_or(0),
+        Value::Map(values) => 1 + values.values().map(levels).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn gen_long(rng: &mut Rng) -> i64 {
     const EDGES: &[i64] = &[
         0,
@@ -290,6 +299,11 @@ fn run_random_ordered_values_round_trip() {
             to_unordered(&value),
             "seed={s} case={case}: unordered decode mismatch"
         );
+        assert_eq!(
+            super::nesting::levels(&STANDARD.decode(&wire).unwrap()[super::HEADER_LEN..]),
+            Some(levels(&decoded_unordered)),
+            "seed={s} case={case}: levels"
+        );
 
         let avro_json = crate::runtime::test_avro_json_text(&value);
         let transcoded = codec
@@ -432,6 +446,11 @@ fn run_mutated_binary_frames() {
         let b64 = STANDARD.encode(&bytes);
         let unordered = codec.decode(&b64);
         let ordered = codec.decode_ordered(&b64);
+        if let Ok(value) = &unordered {
+            // A key that comes twice keeps only its last value.
+            let walked = super::nesting::levels(&bytes[super::HEADER_LEN..]);
+            assert!(walked >= Some(levels(value)), "seed={s} case={case}: {walked:?} levels in {value:?}");
+        }
 
         if let Ok(val) = ordered {
             assert!(

@@ -1327,8 +1327,11 @@ impl Runtime {
                     Check::Decode { field, blob, allow_protected } => {
                         if allow_protected && let Some(protected) = crate::codec::protected_frame(&blob) {
                             protected.map_err(|error| invalid(&field, &error.to_string()))?;
-                        } else if codec.decode(&blob).is_err() {
-                            return Err(invalid(&field, UNDECODABLE));
+                        } else if let Err(error) = codec.decode(&blob) {
+                            return Err(match error {
+                                crate::codec::CodecError::TooManyLevels => invalid(&field, &error.to_string()),
+                                _ => invalid(&field, UNDECODABLE),
+                            });
                         }
                     }
                     Check::Refuse(error) => return Err(error),
@@ -3008,7 +3011,9 @@ impl Runtime {
             Some(prepared) => prepared.stored(),
             None => {
                 let blob = super::envelope(body, "result")?;
-                self.check_protected_payload(&blob).await?;
+                if !self.check_protected_payload(&blob).await? {
+                    super::validation::payload_levels("result", &body["result"])?;
+                }
                 blob
             }
         };

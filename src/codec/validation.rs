@@ -1,6 +1,6 @@
 //! Validate an external datum through Apache's schema traversal without
 //! constructing decoded arrays/maps. Scalar allocations remain library-owned.
-use super::{CodecError, ValueCodec};
+use super::{CodecError, ValueCodec, nesting::MAX_LEVELS};
 use base64::{
     alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
@@ -15,7 +15,6 @@ use std::{
     io::{self, BufRead, BufReader, Read},
 };
 
-struct Validated;
 struct Key;
 
 /// Version-1 inline Value structure limits: the deepest Value at depth 64 with
@@ -55,6 +54,17 @@ impl<'de, const MAX_DEPTH: usize, const MAX_VALUES: usize> Deserialize<'de>
     }
 }
 
+/// Every nested value of an external datum, within [`MAX_LEVELS`].
+struct Levels;
+
+impl<'de> Deserialize<'de> for Levels {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut remaining = usize::MAX;
+        BoundedSeed::root(&mut remaining, MAX_LEVELS, Counting::Levels).deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
 /// What one unit of the visit budget and one level of depth are.
 #[derive(Clone, Copy, PartialEq)]
 enum Counting {
@@ -62,6 +72,8 @@ enum Counting {
     EveryVisit,
     /// `LogicalValueLimits`: only the `Value` record of each logical Value.
     LogicalValues,
+    /// `Levels`: each list or map is one level, also an empty one.
+    Levels,
 }
 
 /// Where a serde callback sits inside one logical Value.
@@ -94,6 +106,14 @@ impl BoundedSeed<'_> {
         }
     }
 
+    /// Before the values of a list or a map are read.
+    fn enter<E: de::Error>(&self) -> Result<(), E> {
+        if self.counting == Counting::Levels && self.depth >= self.max_depth {
+            return Err(E::custom("payload_nesting_limit"));
+        }
+        Ok(())
+    }
+
     /// A nested serde value; `next_value` is true for an array element or map
     /// value, which is one logical level deeper.
     fn child(&mut self, position: Position, next_value: bool) -> BoundedSeed<'_> {
@@ -116,7 +136,7 @@ impl<'de> DeserializeSeed<'de> for BoundedSeed<'_> {
             if self.depth > self.max_depth || *self.remaining == 0 {
                 return Err(de::Error::custom(match self.counting {
                     Counting::EveryVisit => "stored_inline_payload_traversal_limit",
-                    Counting::LogicalValues => "inline_value_structure_limit",
+                    Counting::LogicalValues | Counting::Levels => "inline_value_structure_limit",
                 }));
             }
             *self.remaining -= 1;
@@ -160,6 +180,7 @@ impl<'de> Visitor<'de> for BoundedSeed<'_> {
     }
     /// Only an `items` field is a sequence; each element is a child Value.
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut values: A) -> Result<(), A::Error> {
+        self.enter()?;
         while values
             .next_element_seed(self.child(Position::Value, true))?
             .is_some()
@@ -172,7 +193,10 @@ impl<'de> Visitor<'de> for BoundedSeed<'_> {
         let (position, next_value) = match self.position {
             Position::Value => (Position::Branch, false),
             Position::Branch => (Position::Field, false),
-            Position::Field => (Position::Value, true),
+            Position::Field => {
+                self.enter()?;
+                (Position::Value, true)
+            }
         };
         while values.next_key::<Key>()?.is_some() {
             values.next_value_seed(self.child(position, next_value))?;
@@ -197,55 +221,6 @@ impl<'de> Deserialize<'de> for Key {
             }
         }
         deserializer.deserialize_any(Identifier)
-    }
-}
-
-impl<'de> Deserialize<'de> for Validated {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Validate;
-        impl<'de> Visitor<'de> for Validate {
-            type Value = Validated;
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a complete finite Avro Value")
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Validated, E> {
-                Ok(Validated)
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Validated, E> {
-                Ok(Validated)
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Validated, E> {
-                Ok(Validated)
-            }
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Validated, E> {
-                if value.is_finite() {
-                    Ok(Validated)
-                } else {
-                    Err(E::custom("non_finite_float"))
-                }
-            }
-            fn visit_string<E: de::Error>(self, _: String) -> Result<Validated, E> {
-                Ok(Validated)
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Validated, E> {
-                Ok(Validated)
-            }
-            fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Validated, E> {
-                Ok(Validated)
-            }
-            fn visit_byte_buf<E: de::Error>(self, _: Vec<u8>) -> Result<Validated, E> {
-                Ok(Validated)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Validated, A::Error> {
-                while values.next_element::<Validated>()?.is_some() {}
-                Ok(Validated)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<Validated, A::Error> {
-                while values.next_entry::<Key, Validated>()?.is_some() {}
-                Ok(Validated)
-            }
-        }
-        deserializer.deserialize_ignored_any(Validate)
     }
 }
 
@@ -326,7 +301,7 @@ impl ValueCodec {
         );
         let source = WhitespaceReader(BufReader::with_capacity(8192, source));
         let mut decoded = DecoderReader::new(source, &engine);
-        self.reader.read_deser::<Validated>(&mut decoded)?;
+        self.reader.read_deser::<Levels>(&mut decoded)?;
         let mut trailing = [0_u8; 1];
         match decoded.read(&mut trailing) {
             Ok(0) => Ok(()),

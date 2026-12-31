@@ -846,6 +846,7 @@ fn validated_items(body: &Value) -> Result<Vec<StreamItem>> {
             continue;
         };
         let text = |field: &str| fields.get(field).and_then(Value::as_str).map(str::to_owned);
+        super::validation::payload_levels(&format!("items.{index}.payload"), &item["payload"])?;
         let payload_codec = match fields.get("payload_codec") {
             None => None,
             Some(codec) => match super::input_envelope::codec_refusal(codec) {

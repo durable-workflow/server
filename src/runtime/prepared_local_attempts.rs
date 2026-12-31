@@ -262,7 +262,7 @@ fn report(raw: &Value) -> Option<Value> {
                 ),
                 _ => return None,
             };
-            if blob.is_empty() || codec.as_deref() != Some("avro")
+            if blob.is_empty() || codec.as_deref() != Some("avro") || crate::codec::check_levels(&blob).is_err()
                 || raw.get("payload_codec").is_some_and(|explicit| explicit != "avro")
             {
                 return None;
@@ -1773,7 +1773,8 @@ fn progress(raw: &Value) -> Option<Value> {
         let valid = match field.as_str() {
             "message" | "unit" => value.is_string(),
             "current" | "total" => value.as_f64().is_some_and(f64::is_finite),
-            "details" => (value.is_object() || value.is_array()) && value["codec"] != "avro-json",
+            "details" => (value.is_object() || value.is_array()) && value["codec"] != "avro-json"
+                && super::validation::payload_levels(field, value).is_ok(),
             _ => false,
         };
         if !valid {

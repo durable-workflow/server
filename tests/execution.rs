@@ -656,6 +656,8 @@ mod update_deadlocks;
 mod same_run_workflow_claims;
 #[path = "execution/nul_characters.rs"]
 mod nul_characters;
+#[path = "execution/payload_levels.rs"]
+mod payload_levels;
 #[path = "execution/local_activity_errors.rs"]
 mod local_activity_errors;
 #[path = "execution/report_columns.rs"]
@@ -1469,7 +1471,7 @@ impl TestDatabase {
         match &mut self {
             Self::Postgres { url, .. } => {
                 let _phase = PostgresPhase::begin("explicit-drop");
-                Postgres::drop_database(url).await.unwrap();
+                Postgres::force_drop_database(url).await.unwrap();
                 url.clear();
             }
             Self::MySql { url, .. } => MySql::drop_database(url).await.unwrap(),

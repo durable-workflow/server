@@ -315,7 +315,9 @@ fn heartbeats(value: Option<&Value>, attempt_path: &str, errors: &mut Errors) ->
         let mut entry = json!({"elapsed_ms": elapsed});
         if let Some(details) = fields.get("details").filter(|details| !details.is_null()) {
             let details = super::validation::object(details.clone());
-            if details.is_object() {
+            if super::validation::payload_levels("details", &details).is_err() {
+                errors.set(format!("{path}.details.blob"), crate::codec::CodecError::TooManyLevels.to_string());
+            } else if details.is_object() {
                 entry["details"] = details;
             } else {
                 errors.set(format!("{path}.details"), "Local activity heartbeat details must be an object when provided.");
@@ -1647,9 +1649,11 @@ pub(super) fn prepared_fields(descriptor: &Value) -> Option<PreparedFields> {
     if !errors.0.is_empty() {
         return None;
     }
+    let arguments = arguments?;
+    crate::codec::check_levels(&arguments).ok()?;
     Some(PreparedFields {
         activity_type,
-        arguments: arguments?,
+        arguments,
         payload_codec: codec.unwrap_or_else(|| "avro".to_owned()),
         retry_policy: policy,
         timeouts: [start, close, heartbeat],

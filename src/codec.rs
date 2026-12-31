@@ -11,6 +11,7 @@ pub(crate) mod formal_vectors;
 #[cfg(test)]
 mod property_tests;
 pub use avro_json::AvroJsonError;
+mod nesting;
 mod ordered;
 mod protected;
 pub(crate) use protected::{PROTECTED_PREFIX_LEN, protected_frame, protected_prefix, validate_protected};
@@ -109,11 +110,22 @@ pub enum CodecError {
     Truncated,
     #[error("invalid_payload_framing: invalid Value record or branch")]
     InvalidValue,
+    #[error("payload_nesting_limit: lists and maps may nest at most 1,024 levels")]
+    TooManyLevels,
     #[error("non_finite_float: Avro Value doubles must be finite")]
     NonFiniteDouble,
     #[error("payload_envelope_unsupported: malformed ProtectedValue frame")]
     UnsupportedProtectedEnvelope,
 }
+
+/// Refuses a payload with too many levels, for a caller that stores it without
+/// decoding it. What isn't a payload at all is for its reader to refuse.
+pub(crate) fn check_levels(blob: &str) -> Result<(), CodecError> {
+    php_base64(blob).map_or(Ok(()), |frame| nesting::check(&frame))
+}
+
+/// Before the datum: the marker and the writer schema's fingerprint.
+const HEADER_LEN: usize = 10;
 
 /// The writer schema fingerprint of a Value single-object frame.
 const VALUE_FINGERPRINT: [u8; 8] = [0xe2, 0xa3, 0x3d, 0xff, 0x55, 0x80, 0x22, 0x37];
@@ -153,6 +165,10 @@ pub fn ingress_diagnosis(blob: &str, error: &CodecError) -> String {
             CodecError::Truncated => (
                 "invalid_payload_framing: truncated Avro Value datum.".to_owned(),
                 "Provide one complete Avro Value datum after the single-object fingerprint.",
+            ),
+            CodecError::TooManyLevels => (
+                format!("{error}."),
+                "Send a flatter value.",
             ),
             CodecError::InvalidValue => (
                 "invalid_payload_framing: datum is not a durable_workflow.protocol.Value record.".to_owned(),
@@ -206,6 +222,7 @@ impl ValueCodec {
 
     pub fn decode(&self, blob: &str) -> Result<Value, CodecError> {
         let bytes = php_base64(blob)?;
+        nesting::check(&bytes)?;
         let mut input = CompleteInput {
             remaining: bytes.as_slice(),
             truncated: false,
