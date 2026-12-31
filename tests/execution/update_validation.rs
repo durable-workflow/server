@@ -266,7 +266,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["errors"], json!({"failure":["The failure field is required."],"failure.message":["The failure.message field is required."]}));
     let (status, body) = complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1,
-        "failure":{"message":"too small","validation_errors":{"v":["too small"]}}})).await;
+        "failure":{"message":"too small","type":"TooSmall","validation_errors":{"v":["too small"]}}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["outcome"], "rejected");
     assert_eq!(body["reason"], "update_validator_rejected");
@@ -280,6 +280,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
         ("update_status", json!("rejected")),
         ("command_status", json!("rejected")),
         ("message", json!("too small")),
+        ("failure_type", json!("TooSmall")),
         ("validation_errors", json!({"v":["too small"]})),
         ("update_validation_attempt", json!(1)),
         ("update_id", json!(id)),
@@ -287,6 +288,12 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     ] {
         assert_eq!(rejected[field], expected, "{field}: {rejected}");
     }
+    // A later read and the run's description name the same type.
+    let (status, read) = request(&app, "GET", &format!("/api/workflows/validated/updates/{id}"), Value::Null).await;
+    assert_eq!((status, &read["failure_type"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("TooSmall")), "{read}");
+    let (_, run) = request(&app, "GET", "/api/workflows/validated", Value::Null).await;
+    let entry = run["updates"].as_array().unwrap().iter().find(|entry| entry["id"] == json!(id)).unwrap();
+    assert_eq!(entry["failure_type"], "TooSmall", "{entry}");
     let (status, again) = complete(&app, &id, "reject", json!({"lease_owner":"validator","update_validation_attempt":1,
         "failure":{"message":"again"}})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
@@ -370,6 +377,40 @@ async fn replay_only_keeps_legacy_completion_for_untracked_validation() {
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
     assert_eq!(conflict["reason"], "request_id_conflict");
     assert_eq!(conflict["retained"], true);
+}
+
+/// A validator runs because the worker declares it. Whether the worker also
+/// describes the parameters of its queries and updates doesn't matter.
+#[tokio::test]
+async fn a_declared_validator_runs_when_a_handler_has_no_contract() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    for (worker, field, value) in [("bare-query", "queries", json!(["state"])), ("bare-update", "update_contracts", json!([]))] {
+        let mut registration = validating_registration(worker, worker, Some(json!(["approve_me"])), true);
+        registration["workflow_command_contracts"]["echo"][field] = value;
+        let (status, body) = request(&app, "POST", "/api/worker/register", registration).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        waiting_run(&app, worker, worker, worker).await;
+        let caller = send_update(&app, worker, "approve_me", update_body(3, Some("v1")));
+        let task = poll_validation(&app, worker, worker).await;
+        assert_eq!(task["update_name"], "approve_me", "{worker}: {task}");
+        let (status, body) = complete(&app, task["update_validation_task_id"].as_str().unwrap(), "approve",
+            json!({"lease_owner":worker,"update_validation_attempt":1})).await;
+        assert_eq!(status, StatusCode::OK, "{worker}: {body}");
+        let (status, body) = caller.await.unwrap();
+        assert_eq!((status, &body["update_id"]), (StatusCode::ACCEPTED, &task["update_validation_task_id"]), "{worker}: {body}");
+    }
+    // A worker that doesn't say which updates have a validator gets no
+    // update, however little else it says.
+    let mut registration = validating_registration("silent", "silent", None, true);
+    registration["workflow_command_contracts"]["echo"]["queries"] = json!(["state"]);
+    let (status, body) = request(&app, "POST", "/api/worker/register", registration).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    waiting_run(&app, "silent", "silent", "silent").await;
+    let (status, body) = request(&app, "POST", "/api/workflows/silent/update/plain", update_body(1, None)).await;
+    assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("update_validator_contract_missing")), "{body}");
+    drop(app);
+    database.remove().await;
 }
 
 #[tokio::test]

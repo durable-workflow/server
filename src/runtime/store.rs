@@ -373,6 +373,8 @@ pub(super) struct Store<DB: Backend> {
     #[cfg(debug_assertions)]
     pub(super) group_audit_pool: Arc<std::sync::OnceLock<Pool<DB>>>,
     pub(super) wake: Arc<Notify>,
+    /// Shared by every namespace's store, as its places are by namespace.
+    pub(super) query_places: Arc<super::queries::QueryPlaces>,
     /// Set when the Server is told to stop: a held poll ends empty, and no task
     /// is handed out whose result the worker couldn't deliver any more.
     stopping: Arc<AtomicBool>,
@@ -691,6 +693,7 @@ where
             #[cfg(debug_assertions)]
             group_audit_pool: Arc::default(),
             wake: Arc::new(Notify::new()),
+            query_places: Arc::default(),
             stopping: Arc::default(),
             history_wakes: Arc::default(),
             waiting_timers: Arc::default(),
@@ -755,6 +758,7 @@ where
             #[cfg(debug_assertions)]
             group_audit_pool: self.group_audit_pool.clone(),
             wake: self.wake.clone(),
+            query_places: self.query_places.clone(),
             stopping: self.stopping.clone(),
             history_wakes: self.history_wakes.clone(),
             run_summaries: self.run_summaries.clone(),
@@ -2113,15 +2117,14 @@ where
         let declared = contract["declared_signals"]
             .as_array()
             .is_some_and(|names| names.iter().any(|value| value == name));
-        // PHP's signalAdmissionForRun: only a complete durable contract can
-        // make a signal unknown. A run started before any worker declared its
-        // contract admits every signal (external_contract_unavailable), and a
-        // declared signal without a parameter contract takes its arguments
-        // as given.
-        // That goes on after its first task, because an SDK may not tell its
-        // author that a signal isn't declared (.github#986).
-        let durable = super::update_contracts::captured(&started)
-            && super::run_observation::command_contract(Some(&contract))["source"] == "durable_history";
+        // A list of signals makes the others unknown, whatever else the
+        // declaration lacks. A declared signal without a parameter contract
+        // takes its arguments as given. A run started before any worker
+        // declared its contract takes every signal, also after its first task,
+        // because an SDK may not tell its author that a signal isn't declared
+        // (.github#986).
+        let listed = super::update_contracts::captured(&started)
+            && super::run_observation::declared_signal_names(&contract).is_some();
         let parameters = super::argument_contract::handler(&contract, "declared_signal_contracts", name);
         let mut validation_errors = json!({});
         let mut rejection = if !active {
@@ -2130,7 +2133,7 @@ where
                 "run_not_active",
                 Some("rejected_not_active"),
             ))
-        } else if !declared && durable {
+        } else if !declared && listed {
             Some((
                 StatusCode::NOT_FOUND,
                 "unknown_signal",

@@ -93,6 +93,65 @@ async fn query_admission_follows_php() {
     // Closed runs of every status answer queries: query_closed_runs.rs.
 }
 
+// Server #2345: more open queries make each one slower, so the 17th waits for
+// a place instead of a refusal.
+#[tokio::test]
+async fn a_query_beyond_sixteen_waits_for_the_first_one_to_end() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    query_worker(&app, "query-worker").await;
+    start(&app, "crowded").await;
+    let task = poll(&app, "query-worker", "workflow").await;
+    let path = format!("/api/worker/workflow-tasks/{}/complete", task["task_id"].as_str().unwrap());
+    let done = request(&app, "POST", &path, completion(&task, json!([{"type":"complete_workflow","result":envelope(Payload::Long(1))}]))).await;
+    assert_eq!(done.0, StatusCode::OK, "{}", done.1);
+    let path = "/api/workflows/crowded/query/state";
+    let input = json!({"input": envelope(Payload::Array(vec![Payload::Long(1)]))});
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let (app, input) = (app.clone(), input.clone());
+        callers.spawn(async move { query(&app, path, input).await });
+    }
+    let first = await_query(&app, "query-worker").await;
+    let mut claims = vec![];
+    for _ in 1..16 {
+        claims.push(await_query(&app, "query-worker").await);
+    }
+
+    // No place ends in this caller's time.
+    let refused = query(&router(quick_queries(runtime.clone())), path, input.clone()).await;
+    assert_refusal(&refused, StatusCode::TOO_MANY_REQUESTS, "query_task_queue_full",
+        "Query task queue [test] in namespace [default] reached the configured pending limit of 16.");
+
+    let late = tokio::spawn({
+        let (app, input) = (app.clone(), input.clone());
+        async move { query(&app, path, input).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let stored = request(&app, "GET", "/api/task-queues/test", Value::Null).await.1;
+    assert_eq!(stored["admission"]["query_tasks"]["approximate_pending_count"], 0, "{stored}");
+    let answer = async |claim: &Value| {
+        let path = format!("/api/worker/query-tasks/{}/complete", claim["query_task_id"].as_str().unwrap());
+        let sent = request(&app, "POST", &path, json!({"lease_owner":"query-worker",
+            "query_task_attempt":claim["query_task_attempt"],"result":7,"result_envelope":envelope(Payload::Long(7))})).await;
+        assert_eq!(sent.0, StatusCode::OK, "{}", sent.1);
+    };
+    answer(&first).await;
+    claims.push(await_query(&app, "query-worker").await);
+    for claim in &claims {
+        answer(claim).await;
+    }
+    let late = late.await.unwrap();
+    assert_eq!(late.0, StatusCode::OK, "{}", late.1);
+    while let Some(answered) = callers.join_next().await {
+        let answered = answered.unwrap();
+        assert_eq!(answered.0, StatusCode::OK, "{}", answered.1);
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 // A worker that replays a long run can't send a heartbeat meanwhile. Its
 // answer counts as one, as for a workflow task (Server #2264).
 #[tokio::test]

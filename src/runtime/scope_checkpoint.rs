@@ -112,6 +112,16 @@ fn refused(task_id: &str, reason: &str) -> Value {
     json!({"checkpointed": false, "duplicate": false, "task_id": task_id, "reason": reason})
 }
 
+/// A checkpoint over the budget of one transaction, with the limit, the value
+/// and the message that a refused completion names.
+fn over_budget(task_id: &str, refusal: &Value) -> Value {
+    let mut answer = refused(task_id, "history_transaction_limit_exceeded");
+    for field in ["message", "limit_kind", "current_value", "configured_limit"] {
+        answer[field] = refusal[field].clone();
+    }
+    answer
+}
+
 /// Commands that cannot be part of a retained-claim prefix: one that closes
 /// the run. A local report is finished work, so a scope can open right after it
 /// (Server #2101); before a prepared local activity it stays with the
@@ -496,7 +506,7 @@ store_methods! {
                     if response["reason"] == "history_transaction_limit_exceeded" =>
                 {
                     tx.rollback().await?;
-                    return refusal("history_transaction_limit_exceeded");
+                    return Ok(over_budget(&task_id, &response));
                 }
                 Err(error) => return Err(error),
             }
@@ -504,7 +514,7 @@ store_methods! {
         if let Some(error) = tx.meter.as_ref().and_then(|meter| meter.tripped()) {
             tx.rollback().await?;
             return match error {
-                RuntimeError::Protocol { .. } => refusal("history_transaction_limit_exceeded"),
+                RuntimeError::Protocol { response, .. } => Ok(over_budget(&task_id, &response)),
                 error => Err(error),
             };
         }
