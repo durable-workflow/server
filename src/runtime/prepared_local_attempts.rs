@@ -24,6 +24,7 @@
 //! request on this server. Core hashes its own normalized arrays; native
 //! hashes its normalized descriptor, so the two values differ. No client
 //! computes or compares them.
+use super::external_resolution::PreparedCommands;
 use super::validation::{self, Rule};
 use super::local_activities::PreparedFields;
 use super::prepared_local::{Capability, refused};
@@ -126,7 +127,7 @@ struct Descriptor {
 
 /// `PortableLocalActivityPreparation::normalizeDescriptor` for contract 1, or
 /// None when Core answers `invalid_local_activity_preparation`.
-fn descriptor(raw: &Value) -> Option<Descriptor> {
+fn descriptor(raw: &Value, external: &PreparedCommands) -> Option<Descriptor> {
     let fields = raw.as_object()?;
     if raw["type"] != "record_local_activity"
         || fields.keys().any(|key| !DESCRIPTOR_KEYS.contains(&key.as_str()))
@@ -147,7 +148,7 @@ fn descriptor(raw: &Value) -> Option<Descriptor> {
     if raw["retry_policy"].as_object().is_some_and(|policy| policy.keys().any(|key| VERSIONED_RETRY_KEYS.contains(&key.as_str()))) {
         return None;
     }
-    let prepared = super::local_activities::prepared_fields(raw)?;
+    let prepared = super::local_activities::prepared_fields(raw, external)?;
     let retry_policy = super::activity_failures::local_retry_policy(raw).ok()?;
     let cancellation_cleanup = match raw.get("cancellation_cleanup") {
         None => None,
@@ -200,7 +201,12 @@ pub(super) fn group_member_shadow(raw: &Value) -> Option<Value> {
     let mut local = raw.as_object()?.clone();
     local.insert("type".into(), json!("record_local_activity"));
     let local = Value::Object(local);
-    let descriptor = descriptor(&local)?;
+    // Before its reference is verified, only the other fields count.
+    let mut readable = local.clone();
+    if readable["arguments"].get("external_payload").is_some() {
+        readable["arguments"] = json!(crate::codec::ValueCodec::new().ok()?.encode(&crate::codec::Value::Null).ok()?);
+    }
+    let descriptor = descriptor(&readable, &PreparedCommands::new())?;
     let path = local["parallel_group_path"].as_array()?;
     if !descriptor.grouped || path.iter().any(|entry| !entry.is_object()
         || entry.get("parallel_group_mode").is_some_and(|mode| mode != "all"))
@@ -225,10 +231,10 @@ pub(super) fn group_member_shadow(raw: &Value) -> Option<Value> {
 
 /// A group member's descriptor: its `prepare_local_activity` read as the
 /// local descriptor `admitGroupMember` normalizes.
-fn group_descriptor(raw: &Value) -> Option<Descriptor> {
+fn group_descriptor(raw: &Value, external: &PreparedCommands) -> Option<Descriptor> {
     let mut local = raw.as_object()?.clone();
     local.insert("type".into(), json!("record_local_activity"));
-    descriptor(&Value::Object(local)).filter(|descriptor| descriptor.grouped)
+    descriptor(&Value::Object(local), external).filter(|descriptor| descriptor.grouped)
 }
 
 /// What a group admission adds to its member's `ActivityScheduled`.
@@ -241,7 +247,7 @@ pub(super) struct GroupAdmission<'a> {
 
 /// `normalizePortableReport` for contract 1, or None when Core answers
 /// `invalid_local_activity_outcome`.
-fn report(raw: &Value) -> Option<Value> {
+fn report(raw: &Value, external: &PreparedCommands) -> Option<Value> {
     let fields = raw.as_object()?;
     let allowed: &[&str] = match raw["outcome"].as_str() {
         Some("completed") => &["outcome", "result", "payload_codec"],
@@ -253,6 +259,10 @@ fn report(raw: &Value) -> Option<Value> {
         return None;
     }
     match raw["outcome"].as_str()? {
+        "completed" if raw["result"].get("external_payload").is_some() => {
+            let result = external.get(&raw["result"]).filter(|prepared| !prepared.protected)?.stored();
+            Some(json!({"outcome": "completed", "result": result, "payload_codec": "avro"}))
+        }
         "completed" => {
             let (blob, codec) = match &raw["result"] {
                 Value::String(blob) => (blob.clone(), raw["payload_codec"].as_str().map(str::to_owned)),
@@ -552,18 +562,11 @@ store_methods! {
         Ok(matches.then(|| claim.clone()))
     }
 
-    /// POST …/local-activities/prepare.
-    pub(crate) async fn prepare_local_activity(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
-        self.admit_local_activity(task_id, body, protocol, false).await
-    }
-
-    /// POST …/local-activities/recover.
-    pub(crate) async fn recover_local_activity(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
-        self.admit_local_activity(task_id, body, protocol, true).await
-    }
-
+    /// POST …/local-activities/prepare and recover.
     /// `PreparedLocalActivityController::admit` (contract 1).
-    async fn admit_local_activity(&self, task_id: &str, body: Value, protocol: &str, recover: bool) -> Result<(StatusCode, Value)> {
+    pub(crate) async fn admit_local_activity(&self, task_id: &str, body: Value, protocol: &str, recover: bool,
+        external: PreparedCommands) -> Result<(StatusCode, Value)>
+    {
         let body = validation::request_fields(body.clone());
         if let Some(invalid) = validation(&body, if recover { RECOVER_RULES } else { PREPARE_RULES }) {
             return Ok(invalid);
@@ -619,9 +622,9 @@ store_methods! {
             return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": reason}))));
         }
         let answer = if recover {
-            self.recover_in(&mut tx, &task, &owner, task_attempt, sequence, raw).await?
+            self.recover_in(&mut tx, &task, &owner, task_attempt, sequence, raw, &external).await?
         } else {
-            self.prepare_in(&mut tx, &task, &claim, &owner, task_attempt, sequence, &worker_attempt_id, raw).await?
+            self.prepare_in(&mut tx, &task, &claim, &owner, task_attempt, sequence, &worker_attempt_id, raw, &external).await?
         };
         // A refusal that recorded an event (`expirePortableRetry`) keeps it.
         if answer["prepared"] == true || answer["recovered"] == true || answer.get("event_id").is_some() || answer["fenced"] == true {
@@ -637,12 +640,12 @@ store_methods! {
     /// then the claim's authority receipt (`PreparedLocalActivityPolicy::remember`).
     #[allow(clippy::too_many_arguments)]
     async fn prepare_in(&self, tx: &mut Transaction<'_, DB>, task: &DB::Row, claim: &Value, owner: &str, task_attempt: i64,
-        sequence: i64, worker_attempt_id: &str, raw: &Value) -> Result<Value>
+        sequence: i64, worker_attempt_id: &str, raw: &Value, external: &PreparedCommands) -> Result<Value>
     {
         if worker_attempt_id.trim().is_empty() {
             return Ok(refused_preparation("invalid_local_activity_preparation"));
         }
-        let Some(descriptor) = descriptor(raw) else {
+        let Some(descriptor) = descriptor(raw, external) else {
             return Ok(refused_preparation("invalid_local_activity_preparation"));
         };
         let task_id = DB::string(task, "id")?;
@@ -753,6 +756,7 @@ store_methods! {
             if descriptor.grouped {
                 return Ok(refused_preparation("local_activity_group_not_admitted"));
             }
+            self.claim_payload(tx, external, &raw["arguments"]).await?;
             let execution_id = self.create_prepared_execution(tx, &run, &task_id, sequence, &descriptor, cleanup.as_ref(), task_attempt, worker_attempt_id, at, None).await?;
             let execution_row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
             let attempt = self.start_prepared_attempt(tx, &run_id, task, &execution_row, worker_attempt_id, &descriptor.fingerprint, task_attempt, at).await?;
@@ -770,11 +774,11 @@ store_methods! {
     /// refusal of the whole checkpoint.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn admit_group_member(&self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, sequence: &mut i64,
-        raw: &Value, shadow: &Value, checkpoint_id: &str, batch_fingerprint: &str, task_attempt: i64)
+        raw: &Value, shadow: &Value, external: &PreparedCommands, checkpoint_id: &str, batch_fingerprint: &str, task_attempt: i64)
         -> Result<std::result::Result<Value, &'static str>>
     {
         let invalid = "invalid_local_activity_checkpoint_commands";
-        let Some(descriptor) = group_descriptor(raw) else {
+        let Some(descriptor) = group_descriptor(raw, external) else {
             return Ok(Err(invalid));
         };
         let run_id = DB::string(run, "id")?;
@@ -814,6 +818,7 @@ store_methods! {
             admission["cancellation_cleanup"] = cleanup.clone();
         }
         let group = GroupAdmission { metadata: &metadata, admission };
+        self.claim_payload(tx, external, &raw["arguments"]).await?;
         let execution_id = self.create_prepared_execution(tx, run, &task_id, at, &descriptor, cleanup.as_ref(), task_attempt, "", now(), Some(&group)).await?;
         Ok(Ok(json!({"sequence": at, "activity_execution_id": execution_id})))
     }
@@ -861,11 +866,11 @@ store_methods! {
     /// before the delivery, or once the time for the cleanup is over. None
     /// admits it.
     pub(super) async fn group_cleanup_refusal(tx: &mut Transaction<'_, DB>, run: &DB::Row,
-        members: &std::collections::BTreeMap<usize, Value>, start_sequence: i64) -> Result<Option<&'static str>>
+        members: &std::collections::BTreeMap<usize, Value>, external: &PreparedCommands, start_sequence: i64) -> Result<Option<&'static str>>
     {
         for (index, raw) in members {
             let sequence = start_sequence + i64::try_from(*index).unwrap_or(i64::MAX - start_sequence);
-            let Some(descriptor) = group_descriptor(raw) else {
+            let Some(descriptor) = group_descriptor(raw, external) else {
                 return Ok(Some("cancellation_requested"));
             };
             let scope = descriptor.cancellation_scope_id.as_deref().unwrap_or(super::cancellation_scopes::ROOT);
@@ -1419,10 +1424,10 @@ store_methods! {
     /// out, and `local_recovery` on that event is the receipt. Recovery fences
     /// publication; it does not prove the callback stopped.
     async fn recover_in(&self, tx: &mut Transaction<'_, DB>, task: &DB::Row, owner: &str, task_attempt: i64, sequence: i64,
-        raw: &Value) -> Result<Value>
+        raw: &Value, external: &PreparedCommands) -> Result<Value>
     {
         let refusal = |reason: &str| Ok(refused_recovery(reason));
-        let Some(descriptor) = descriptor(raw) else {
+        let Some(descriptor) = descriptor(raw, external) else {
             return refusal("invalid_local_activity_recovery");
         };
         if task_attempt < 1 || sequence < 1 || owner.is_empty() {
@@ -1856,7 +1861,8 @@ fn outcome_receipt(event_id: &str, event_type: &str, run_id: &str, task_id: &Val
 store_methods! {
     /// POST …/local-activities/{attempt}/control, heartbeat and outcome
     /// (`PreparedLocalActivityController::attemptOperation`, contract 1).
-    pub(crate) async fn local_activity_operation(&self, task_id: &str, attempt_id: &str, operation: Operation, body: Value) -> Result<(StatusCode, Value)>
+    pub(crate) async fn apply_local_activity_operation(&self, task_id: &str, attempt_id: &str, operation: Operation, body: Value,
+        external: PreparedCommands) -> Result<(StatusCode, Value)>
     {
         let body = validation::request_fields(body.clone());
         let rules = match operation {
@@ -1874,7 +1880,7 @@ store_methods! {
         let task_attempt = body["workflow_task_attempt"].as_i64().unwrap_or_default();
         // A failure's exception is the run codec's string of its message,
         // as a recorded local failure stores it.
-        let report = (operation == Operation::Outcome).then(|| report(&body["report"])).flatten();
+        let report = (operation == Operation::Outcome).then(|| report(&body["report"], &external)).flatten();
         let exception = match &report {
             Some(report) if report["outcome"] == "failed" => Some(
                 crate::codec::ValueCodec::new()
@@ -1915,7 +1921,11 @@ store_methods! {
                 if !current && !received {
                     json!({"recorded": false, "reason": lost})
                 } else {
-                    self.record_outcome(&mut tx, attempt_id, &owner, task_attempt, report.as_ref(), exception.as_deref()).await?
+                    let answer = self.record_outcome(&mut tx, attempt_id, &owner, task_attempt, report.as_ref(), exception.as_deref()).await?;
+                    if answer["event_type"] == "ActivityCompleted" && answer["duplicate"] == false {
+                        self.claim_payload(&mut tx, &external, &body["report"]["result"]).await?;
+                    }
+                    answer
                 }
             }
             Operation::Heartbeat | Operation::Control => {
@@ -2311,7 +2321,7 @@ store_methods! {
             let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
             let closed = Rows::attempt::<DB>(&Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(attempt_id).fetch_one(&mut **tx).await?)?;
             let mut payload = base(&row, &closed)?;
-            payload["result"] = json!({"codec": "avro", "blob": result});
+            payload["result"] = super::wire(result);
             payload["payload_codec"] = json!("avro");
             ("ActivityCompleted", payload)
         } else {

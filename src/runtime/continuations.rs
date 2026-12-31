@@ -6,7 +6,7 @@ use super::transaction::Transaction;
 use super::{
     Result,
     backend::Backend,
-    envelope, external_resolution::PreparedExternal, refuse,
+    external_resolution::PreparedCommands, refuse,
     store::{Store, id, now, reject_fields},
     wire,
 };
@@ -102,7 +102,7 @@ pub(super) fn validate_target_build(command: &Value, protocol: Option<&str>) -> 
 pub(super) fn validate(
     command: &Value,
     protocol: Option<&str>,
-    protected_arguments: bool,
+    external: &PreparedCommands,
 ) -> Result<()> {
     validate_target_build(command, protocol)?;
     reject_fields(command, &["type", "arguments", "workflow_type", "queue", "target_build"])?;
@@ -111,8 +111,8 @@ pub(super) fn validate(
             super::text(command, field)?;
         }
     }
-    if !protected_arguments && command.get("arguments").is_some_and(|value| !value.is_null()) {
-        envelope(command, "arguments")?;
+    if command.get("arguments").is_some_and(|value| !value.is_null()) {
+        external.stored(command, "arguments")?;
     }
     Ok(())
 }
@@ -477,7 +477,7 @@ where
         command: &Value,
         sequence: i64,
         build: &ContinuedBuild,
-        prepared: Option<&PreparedExternal>,
+        external: &PreparedCommands,
     ) -> Result<String> {
         let old = DB::string(run, "id")?;
         let workflow = DB::string(run, "workflow_instance_id")?;
@@ -531,11 +531,8 @@ where
                     .ok_or_else(|| refuse(StatusCode::CONFLICT, "invalid_stored_run_timeout"))
             })
             .transpose()?;
-        let arguments = if let Some(prepared) = prepared {
-            self.claim_external_in(tx, &prepared.reference, &prepared.uri).await?;
-            prepared.stored()
-        } else if command.get("arguments").is_some_and(|value| !value.is_null()) {
-            envelope(command, "arguments")?
+        let arguments = if command.get("arguments").is_some_and(|value| !value.is_null()) {
+            self.take_payload(tx, external, command, "arguments").await?
         } else {
             DB::string(run, "arguments")?
         };

@@ -23,6 +23,22 @@ pub(super) const FIELDS: &[(&str, &[&str])] = &[
     (super::external_signals::COMMAND, &["arguments"]),
 ];
 
+/// Whether a payload may be a protected frame, which only the SDKs can open.
+fn may_be_protected(kind: &str, field: &str) -> bool {
+    matches!((kind, field),
+        ("complete_workflow" | "complete_update" | "record_side_effect", "result")
+        | ("schedule_activity" | "start_child_workflow" | "continue_as_new", "arguments"))
+}
+
+/// The command's payloads that may be a reference, each with whether it may
+/// hold a protected frame: all of [`FIELDS`] but a memo, which stays inline,
+/// and a service call's request, which has a preparation of its own.
+pub(super) fn by_reference(command: &Value) -> impl Iterator<Item = (&Value, bool)> {
+    FIELDS.iter()
+        .filter(|(kind, _)| command["type"] == *kind && !matches!(*kind, "upsert_memo" | "start_service_operation"))
+        .flat_map(|(kind, fields)| fields.iter().map(|field| (&command[*field], may_be_protected(kind, field))))
+}
+
 /// Fields the normalizer accepts only as a string or an envelope.
 const STRICT: &[(&str, &str)] = &[("complete_workflow", "result"), ("schedule_activity", "arguments")];
 
@@ -72,9 +88,7 @@ pub(super) fn checks(body: &Value) -> Vec<Check> {
         for field in *fields {
             let path = format!("commands.{index}.{field}");
             let strict = STRICT.contains(&(kind, *field));
-            let allow_protected = matches!((kind, *field),
-                ("complete_workflow" | "complete_update" | "record_side_effect", "result")
-                | ("schedule_activity" | "start_child_workflow" | "continue_as_new", "arguments"));
+            let allow_protected = may_be_protected(kind, field);
             let not_payload = || {
                 Check::Refuse(invalid(
                     &path,

@@ -728,6 +728,9 @@ fn text<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"))
 }
 
+/// The bytes one inline payload may have.
+const PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+
 /// This is transport validation only. Strict datum validation, external
 /// references and streamed payload budgets remain required ingress gates.
 fn envelope(body: &Value, field: &str) -> Result<String> {
@@ -742,7 +745,7 @@ fn envelope(body: &Value, field: &str) -> Result<String> {
         .as_str()
         .filter(|s| {
             !s.is_empty()
-                && s.len() <= 2 * 1024 * 1024
+                && s.len() <= PAYLOAD_BYTES
                 && !s.starts_with(external_resolution::STORED_PREFIX)
         })
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_payload_envelope"))?;
@@ -754,7 +757,7 @@ fn envelope(body: &Value, field: &str) -> Result<String> {
 /// envelope is accepted too, as PHP's payload resolver does.
 fn side_effect_result(
     command: &Value,
-    external: Option<&external_resolution::PreparedExternal>,
+    external: &external_resolution::PreparedCommands,
 ) -> Result<String> {
     let codec = &command["payload_codec"];
     if !codec.is_null() && codec != "avro" {
@@ -762,17 +765,14 @@ fn side_effect_result(
     }
     // A verified reference is stored as the reference, protected or not
     // (Server #1802).
-    if let Some(prepared) = external {
-        return Ok(prepared.stored());
-    }
     match &command["result"] {
         Value::String(blob)
-            if !blob.is_empty() && blob.len() <= 2 * 1024 * 1024 && !blob.starts_with(external_resolution::STORED_PREFIX) =>
+            if !blob.is_empty() && blob.len() <= PAYLOAD_BYTES && !blob.starts_with(external_resolution::STORED_PREFIX) =>
         {
             Ok(blob.clone())
         }
         Value::String(_) => Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_payload_envelope")),
-        _ => envelope(command, "result"),
+        _ => external.stored(command, "result"),
     }
 }
 

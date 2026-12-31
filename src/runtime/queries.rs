@@ -36,7 +36,6 @@ const SWEEP_PAGES: usize = 2;
 const BOOKKEEPING_EXPIRATION: i64 = i64::MAX / 2;
 const SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub(super) const ARGUMENT_BYTES: usize = 64 * 1024;
-pub(super) const RESULT_BYTES: usize = 256 * 1024;
 
 #[cfg(test)]
 pub(super) fn coordinated_query_poll_future_sizes<DB: super::backend::Backend>() -> (usize, usize)
@@ -2092,7 +2091,7 @@ where
                 None
             };
             let plain_bytes = plain.as_ref().map(serde_json::to_vec).transpose()?.map_or(0, |bytes| bytes.len());
-            if supplied.as_ref().map_or(0, String::len) + plain_bytes > RESULT_BYTES {
+            if supplied.as_ref().map_or(0, String::len) + plain_bytes > super::payload_limits::RESULT_BYTES {
                 return Err(refuse(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "query_result_exceeds_budget",

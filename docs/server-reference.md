@@ -944,6 +944,10 @@ completion. Explicit malformed, null, zero, negative or non-integer values
 refuse completion planning before upload or submission; ordinary routes ignore
 this unused field.
 
+`limits.max_update_result_bytes` (262,144) bounds the encoded result a workflow
+completes an update with, whether it is inline or a reference. A larger result
+refuses the completion.
+
 A completion over that cap returns HTTP 413 with `reason: payload_too_large`,
 `limit_kind: workflow_task_completion_bytes` and the actual byte `limit`, before
 any workflow state changes. The server discards at most 64 MiB of remaining

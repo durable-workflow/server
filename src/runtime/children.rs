@@ -6,7 +6,7 @@ use super::transaction::Transaction;
 use super::{
     Result,
     backend::Backend,
-    envelope, external_resolution::PreparedExternal, refuse,
+    external_resolution::PreparedCommands, refuse,
     store::{Store, id, now},
     text, wire,
 };
@@ -59,7 +59,7 @@ fn requested_id(command: &Value) -> Result<Option<&str>> {
     })
 }
 
-pub(super) fn validate_child(command: &Value, protected_arguments: bool) -> Result<()> {
+pub(super) fn validate_child(command: &Value, external: &PreparedCommands) -> Result<()> {
     super::selections::fields(
         command,
         &[
@@ -104,9 +104,7 @@ pub(super) fn validate_child(command: &Value, protected_arguments: bool) -> Resu
         ));
     }
     policies(command)?;
-    if !protected_arguments {
-        envelope(command, "arguments")?;
-    }
+    external.stored(command, "arguments")?;
     // A deadline or backoff too far away for a timestamp is refused, as a
     // timer delay or an activity backoff is.
     let now = now();
@@ -294,13 +292,13 @@ where
 
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_child(
+        &self,
         tx: &mut Transaction<'_, DB>,
         parent: &DB::Row,
         task: &DB::Row,
         command: &Value,
         sequence: i64,
-        stale_after: i64,
-        prepared: Option<&PreparedExternal>,
+        external: &PreparedCommands,
     ) -> Result<StartedChild> {
         let task_id = &DB::string(task, "id")?;
         let parent_run = DB::string(parent, "id")?;
@@ -353,14 +351,9 @@ where
             if let Some(_message) = super::timeout_cleanup::admission_error(allowance, execution_timeout, run_timeout) {
                 return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_child_timeout_cleanup"));
             }
-            Self::assert_timeout_cleanup_worker(tx, namespace.as_deref().unwrap_or("default"), &queue, stale_after).await?;
+            Self::assert_timeout_cleanup_worker(tx, namespace.as_deref().unwrap_or("default"), &queue, self.worker_stale_after_seconds).await?;
         }
-        let arguments = if let Some(prepared) = prepared {
-            Self::claim_external_for(tx, namespace.as_deref().unwrap_or("default"), &prepared.reference, &prepared.uri).await?;
-            prepared.stored()
-        } else {
-            envelope(command, "arguments")?
-        };
+        let arguments = self.take_payload(tx, external, command, "arguments").await?;
         let inserted = Self::query("INSERT INTO workflow_instances(id,namespace,workflow_type,workflow_class,current_run_id,run_count,started_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8)")
             .bind(&child_instance).bind(namespace.as_deref()).bind(workflow_type).bind(workflow_type).bind(&child_run).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).bind(DB::bind_time(started_at)).execute(&mut **tx).await;
         match inserted {
