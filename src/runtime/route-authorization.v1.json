@@ -993,6 +993,14 @@
       "lease_proof": "registration_token"
     },
     {
+      "method": "POST",
+      "path": "/api/worker/query-tasks/{task_id}/history",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
       "method": "GET",
       "path": "/api/worker/query-tasks/{task_id}/status",
       "roles": [
@@ -1053,6 +1061,14 @@
     {
       "method": "POST",
       "path": "/api/worker/update-validation-tasks/{task_id}/approve",
+      "roles": [
+        "worker"
+      ],
+      "lease_proof": "registration_token"
+    },
+    {
+      "method": "POST",
+      "path": "/api/worker/update-validation-tasks/{task_id}/history",
       "roles": [
         "worker"
       ],

@@ -1,5 +1,5 @@
 //! Runtime database selection without duplicating durable transitions.
-use super::{Result, mysql::MySqlStorage, postgres::PostgresStorage, refuse, sqlite, store::Store};
+use super::{Result, mysql::MySqlStorage, postgres::PostgresStorage, refuse, replay_history::PageRequest, sqlite, store::Store};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{MySql, Postgres, Sqlite, mysql::MySqlConnectOptions, postgres::PgConnectOptions};
@@ -668,10 +668,7 @@ impl Runtime {
     }
     /// The configured history page sizes (DW_HISTORY_PAGE_SIZE_DEFAULT and _MAX).
     pub(super) fn history_pages(&self) -> super::history_pages::HistoryPages {
-        super::history_pages::HistoryPages {
-            default: self.queries.history_page_size_default,
-            max: self.queries.history_page_size_max,
-        }
+        self.queries.history_pages()
     }
     /// The wait of a workflow or activity poll that names none
     /// (DW_WORKER_POLL_TIMEOUT).
@@ -2160,6 +2157,7 @@ impl Runtime {
             None | Some(Value::Null) => self.worker_poll_wait(),
             Some(value) => value.as_i64().and_then(|value| u64::try_from(value).ok()).unwrap_or(0),
         };
+        let request = PageRequest::read(&body, self.history_pages())?;
         let worker_id = super::text(&body, "worker_id")?;
         let task_queue = super::text(&body, "task_queue")?;
         let leased = match &*self.storage {
@@ -2168,7 +2166,7 @@ impl Runtime {
             Storage::MySql(store) => store.update_validation_poll(worker_id, task_queue, timeout, protocol).await?,
         };
         let task = match leased {
-            Some(claim) => Some(self.update_validation_task(&claim.task_id, claim.attempt).await?),
+            Some(claim) => Some(self.update_validation_task(&claim.task_id, claim.attempt, request, protocol).await?),
             None => None,
         };
         let status = if task.is_some() { "leased" } else { "empty" };
@@ -2184,12 +2182,29 @@ impl Runtime {
             Storage::MySql(store) => store.complete_update_validation(task_id, &body, failure.as_ref()).await,
         }
     }
-    /// A leased validation task as a worker receives it.
-    async fn update_validation_task(&self, task_id: &str, attempt: i64) -> Result<Value> {
+    /// `POST /worker/update-validation-tasks/{taskId}/history`.
+    pub(crate) async fn update_validation_history(&self, task_id: &str, body: Value, protocol: &str) -> Result<(StatusCode, Value)> {
+        let pages = self.history_pages();
         match &*self.storage {
-            Storage::Sqlite(store) => store.update_validation_payload(task_id, attempt).await,
-            Storage::Postgres(store) => store.update_validation_payload(task_id, attempt).await,
-            Storage::MySql(store) => store.update_validation_payload(task_id, attempt).await,
+            Storage::Sqlite(store) => store.update_validation_history(task_id, &body, pages, protocol).await,
+            Storage::Postgres(store) => store.update_validation_history(task_id, &body, pages, protocol).await,
+            Storage::MySql(store) => store.update_validation_history(task_id, &body, pages, protocol).await,
+        }
+    }
+    /// `POST /worker/query-tasks/{taskId}/history`.
+    pub(crate) async fn query_history(&self, task_id: &str, body: Value, protocol: &str) -> Result<Value> {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.query_history(task_id, &body, &self.queries, protocol).await,
+            Storage::Postgres(store) => store.query_history(task_id, &body, &self.queries, protocol).await,
+            Storage::MySql(store) => store.query_history(task_id, &body, &self.queries, protocol).await,
+        }
+    }
+    /// A leased validation task as a worker receives it.
+    async fn update_validation_task(&self, task_id: &str, attempt: i64, request: PageRequest, protocol: &str) -> Result<Value> {
+        match &*self.storage {
+            Storage::Sqlite(store) => store.update_validation_payload(task_id, attempt, request, protocol).await,
+            Storage::Postgres(store) => store.update_validation_payload(task_id, attempt, request, protocol).await,
+            Storage::MySql(store) => store.update_validation_payload(task_id, attempt, request, protocol).await,
         }
     }
     pub(super) async fn project_trace_origin(&self, answer: &mut Value, registration: &str) {
@@ -2260,6 +2275,7 @@ impl Runtime {
                 .and_then(|seconds| u64::try_from(seconds).ok())
                 .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_poll_timeout"))?,
         };
+        let request = PageRequest::read(&body, pages)?;
         let kinds = &kinds;
         let leased = super::poll_liveness::poll(&self.storage, body, timeout, |body| async move {
             // A repeat waits only for the rest of the poll's time.
@@ -2273,14 +2289,7 @@ impl Runtime {
         match leased {
             super::update_validation::Leased::Workflow(answer) => mark(answer),
             super::update_validation::Leased::Validation(task_id, attempt) => {
-                let mut task = self.update_validation_task(&task_id, attempt).await?;
-                if super::sdk_behavior_flags::snapshot_contains_activation(&task["history_events"])
-                    && protocol_version != super::workflow_turns::PROTOCOL_VERSION
-                {
-                    return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
-                }
-                // The multiplexed poll's history paging field.
-                task["next_history_page_token"] = Value::Null;
+                let task = self.update_validation_task(&task_id, attempt, request, protocol_version).await?;
                 Ok(json!({"task":task,"poll_status":"leased","server_capabilities":super::store::capabilities_slot()}))
             }
         }

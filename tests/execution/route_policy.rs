@@ -102,7 +102,7 @@ fn lease_proofs_are_declared_only_on_worker_routes() {
             assert_eq!(row["roles"], serde_json::json!(["worker"]), "{}", row["path"]);
         }
     }
-    assert_eq!(proven, 34, "reviewed lease-proof route count changed");
+    assert_eq!(proven, 36, "reviewed lease-proof route count changed");
 }
 
 /// Every `/api/worker/*` route without `registration_token` proof must be in

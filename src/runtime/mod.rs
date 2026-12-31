@@ -273,6 +273,7 @@ mod history_wait_tests;
 mod stack_budget_tests;
 mod run_snapshot;
 mod replay_census;
+mod replay_history;
 mod schema;
 pub mod schema_upgrade;
 mod search_attribute_upserts;

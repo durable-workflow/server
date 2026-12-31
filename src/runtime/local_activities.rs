@@ -13,6 +13,7 @@
 //! the normalizer reordered and is refused as unordered. Native does not
 //! reproduce that defect; the record-local-activity fixture bounds it.
 use super::external_resolution::PreparedCommands;
+use super::sticky_execution::MINIMUM_PROTOCOL_VERSION;
 use super::validation::failure;
 use super::store::{id, now};
 use super::transaction::Transaction;
@@ -25,8 +26,6 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 pub(super) const COMMAND: &str = "record_local_activity";
-/// `WorkerProtocolVersion::PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION`.
-pub(super) const MINIMUM_PROTOCOL_VERSION: &str = "1.18";
 const MAX_ATTEMPTS: i64 = 100;
 const MAX_HEARTBEATS_PER_ATTEMPT: usize = 1000;
 const MAX_HEARTBEATS: usize = 1000;

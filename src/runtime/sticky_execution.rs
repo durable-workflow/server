@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 /// The worker capability that opts in to sticky execution.
 pub(super) const CAPABILITY: &str = "sticky_execution";
+/// `WorkerProtocolVersion::PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION`.
+pub(super) const MINIMUM_PROTOCOL_VERSION: &str = "1.18";
 pub(super) const STICKY_HIT_EXPECTED: &str = "sticky_hit_expected";
 pub(super) const COLD_REPLAY: &str = "cold_replay";
 pub(super) const FORCED_COLD_REPLAY: &str = "forced_cold_replay";
@@ -24,7 +26,7 @@ pub(super) fn describe() -> Value {
         "feature": "sticky_execution",
         "supported": true,
         "worker_capability": "sticky_execution",
-        "minimum_worker_protocol_version": super::local_activities::MINIMUM_PROTOCOL_VERSION,
+        "minimum_worker_protocol_version": MINIMUM_PROTOCOL_VERSION,
         "kind": "v2_replay_optimization",
         "correctness_fallback": "cold_replay",
         "routing_identity": "worker_id",

@@ -1554,7 +1554,6 @@ Every query failure has the query response shape (`workflow_id`, `run_id`,
 | 409 | `query_worker_unavailable` | No active worker on the task queue accepts query tasks. The request first waits up to `DW_QUERY_TASK_TIMEOUT` for one to register. Start or register a query-capable worker. |
 | 409 | `query_worker_incompatible` | Query-capable workers exist, but none advertise the workflow type, the run's build compatibility or its recorded definition fingerprint. Refused at once. Deploy a compatible worker. |
 | 429 | `query_task_queue_full` | The task queue already holds 1024 pending queries. Retry later. |
-| 413 | `query_snapshot_exceeds_budget` | The run's history is larger than one query snapshot. |
 | 409 | worker-supplied, default `query_rejected` | The worker failed the query; `message` carries its explanation. |
 | 504 | `query_task_not_claimed` | No compatible worker claimed the query before its deadline, for example because every worker was busy. If the route disappeared meanwhile, the route's 409 reason is returned instead. Safe to retry. |
 | 504 | `query_worker_execution_timeout` | A worker claimed the query but did not answer before the deadline, for example during a long replay. The message names the worker. Retry, or raise `DW_QUERY_TASK_TIMEOUT` for runs with long histories. |
@@ -1566,6 +1565,20 @@ The query deadline is `DW_QUERY_TASK_TIMEOUT`: by default
 default 30-second worker poll. A worker's lease on a query task is
 `DW_QUERY_TASK_LEASE_TIMEOUT` and never extends that deadline. A timed-out
 query is not resumed; submit it again as a new query.
+
+A query and an update validation replay the run up to `last_history_sequence`,
+which stays the same even if the run goes on. The worker reads that history as
+it reads a workflow task's:
+
+- The task brings the first page. `POST /api/worker/query-tasks/{id}/history`
+  and `POST /api/worker/update-validation-tasks/{id}/history` bring the others,
+  until `next_history_page_token` is `null`.
+- A worker with `sticky_history_suffix` that still has the run gets only the
+  events after `history_after_sequence`.
+- Each page starts a validation's lease again
+  (`DW_UPDATE_VALIDATION_LEASE_TIMEOUT`). A query's lease and deadline stay.
+- A worker whose last event isn't `last_history_sequence` reports a failure. It
+  never answers from a part of the history.
 
 A signal or update `request_id` is a durable command key on the workflow
 instance (native Server 3.9.0 and later, advertised as
@@ -3874,7 +3887,7 @@ a setting, restart or replace every Server process that uses it.
 | `DW_EXTERNAL_PAYLOAD_NAMESPACE_OVERRIDES` | `{}` | JSON object with a namespace's own limits, such as `{"billing":{"max_bytes":1073741824,"max_objects":10000}}`. |
 | `DW_STORAGE_ADMISSION_FILE`, `DW_STORAGE_ADMISSION_SOURCE`, `DW_STORAGE_ADMISSION_MAX_AGE_SECONDS` | (unset), (unset), `15` | Stop new work before the disk is full. See [storage admission](storage-admission.md). |
 | `DW_UPDATE_VALIDATION_TIMEOUT` | `10` | Seconds an update waits for a worker to validate it. |
-| `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` | `5` | Seconds a worker has to answer a validation task it claimed. |
+| `DW_UPDATE_VALIDATION_LEASE_TIMEOUT` | `5` | Seconds a worker has to answer a validation task it claimed, or to read its next page of history. |
 | `DW_NATIVE_DB_STATEMENT_CACHE_CAPACITY` | `200` | Prepared statements kept on each MySQL, MariaDB or PostgreSQL connection, from 0 to 4095. See [prepared statements](database.md#prepared-statements). |
 | `DW_NATIVE_POLL_SWEEP_INTERVAL_MS`, `DW_NATIVE_POLL_SWEEP_BATCH_SIZE` | `1000`, `256` | How often expired poll answers are deleted, and how many at a time. |
 | `DW_MAX_PENDING_ACTIVITIES` | `2000` | Advertised as `limits.max_pending_activities` in cluster discovery. The per-run cap native enforces is `DW_V2_LIMIT_PENDING_ACTIVITIES`. |

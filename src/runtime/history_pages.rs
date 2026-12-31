@@ -110,6 +110,22 @@ pub(super) fn compress(payload: &mut Value, encoding: Option<&'static str>) -> R
     Ok(())
 }
 
+/// The token of the page after `sequence`.
+pub(super) fn encode_cursor(sequence: i64) -> String {
+    STANDARD.encode(sequence.to_string())
+}
+
+/// The event after which a page starts. A token that isn't one starts the
+/// history again.
+pub(super) fn decode_cursor(token: Option<&str>) -> i64 {
+    token
+        .and_then(|v| STANDARD.decode(v).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|n| *n >= 0)
+        .unwrap_or(0)
+}
+
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "142"
+  version: "143"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -1369,6 +1369,29 @@ paths:
         "503": { $ref: "#/components/responses/WorkerServiceUnavailable" }
         "4XX": { $ref: "#/components/responses/WorkerError" }
         "5XX": { $ref: "#/components/responses/WorkerError" }
+  /worker/update-validation-tasks/{taskId}/history:
+    post:
+      operationId: getUpdateValidationTaskHistoryPage
+      tags: [update-validation-tasks]
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - $ref: "#/components/parameters/TaskIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateValidationTaskHistoryRequest" }
+      responses:
+        "200":
+          description: Another page of the history the validation replays. The validation's lease starts again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UpdateValidationTaskHistoryPage" }
+        "404": { $ref: "#/components/responses/UpdateValidationTaskCompletionFailure" }
+        "409": { $ref: "#/components/responses/WorkerError" }
+        "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
   /worker/update-validation-tasks/{taskId}/approve:
     post:
       operationId: approveUpdateValidationTask
@@ -1446,6 +1469,29 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/QueryTaskAuthorityStatus" }
+        "404": { $ref: "#/components/responses/WorkerError" }
+        "409": { $ref: "#/components/responses/WorkerError" }
+        "422": { $ref: "#/components/responses/WorkerError" }
+        "4XX": { $ref: "#/components/responses/WorkerError" }
+        "5XX": { $ref: "#/components/responses/WorkerError" }
+  /worker/query-tasks/{queryTaskId}/history:
+    post:
+      operationId: getQueryTaskHistoryPage
+      tags: [query-tasks]
+      parameters:
+        - $ref: "#/components/parameters/WorkerProtocolVersionHeader"
+        - { name: queryTaskId, in: path, required: true, schema: { type: string, minLength: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/QueryTaskHistoryRequest" }
+      responses:
+        "200":
+          description: Another page of the history the query replays. The query's lease and deadline stay.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueryTaskHistoryPage" }
         "404": { $ref: "#/components/responses/WorkerError" }
         "409": { $ref: "#/components/responses/WorkerError" }
         "422": { $ref: "#/components/responses/WorkerError" }
@@ -2977,6 +3023,8 @@ components:
       properties:
         worker_id: { type: string, minLength: 1 }
         task_queue: { type: string, minLength: 1 }
+        history_page_size: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+        accept_history_encoding: { type: [string, "null"], maxLength: 64 }
         build_id: { type: [string, "null"] }
         poll_request_id:
           type: [string, "null"]
@@ -3197,6 +3245,8 @@ components:
       properties:
         worker_id: { type: string, minLength: 1 }
         task_queue: { type: string, minLength: 1 }
+        history_page_size: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+        accept_history_encoding: { type: [string, "null"], maxLength: 64 }
         timeout_seconds: { type: integer, minimum: 0, maximum: 60 }
     WorkflowTaskPollResponse:
       oneOf:
@@ -4246,6 +4296,10 @@ components:
         - task_queue
         - lease_owner
         - lease_expires_at
+        - last_history_sequence
+        - history_events
+        - next_history_page_token
+        - sticky_replay_mode
       properties:
         task_kind: { type: string, const: update_validation }
         update_validation_task_id: { type: string, minLength: 1 }
@@ -4261,6 +4315,26 @@ components:
         task_queue: { type: string, minLength: 1 }
         lease_owner: { type: string, minLength: 1 }
         lease_expires_at: { type: string, format: date-time }
+        last_history_sequence:
+          type: integer
+          minimum: 0
+          description: >-
+            The end of the history this task replays. It stays the same, even
+            if the run goes on. A worker reads until next_history_page_token
+            is null. If its last event isn't this one, it reports a failure.
+        history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
+        history_events_compressed: { type: string }
+        history_events_encoding: { type: string, enum: [gzip, deflate] }
+        next_history_page_token: { type: [string, "null"], description: Null on the last page. }
+        sticky_replay_mode: { type: string, enum: [sticky_hit_expected, cold_replay, forced_cold_replay] }
+        history_after_sequence:
+          type: integer
+          minimum: 0
+          description: >-
+            Only for a worker that takes sticky_history_suffix. The first page
+            starts after this event, which the worker still has. A page read
+            without a token starts at the first event.
+        history_last_sequence: { type: integer, minimum: 0 }
         replay_clock:
           oneOf:
             - { type: "null" }
@@ -4378,6 +4452,7 @@ components:
             response_discriminator: { type: string, const: task.task_kind }
             poll_request_id_binding: { type: string, const: normalized_task_kind_set }
             poll_request_id_conflict_reason: { type: string, const: poll_request_task_kinds_conflict }
+        history_endpoint: { type: string, const: "/worker/update-validation-tasks/{taskId}/history" }
         completion:
           type: object
           additionalProperties: true
@@ -4530,6 +4605,61 @@ components:
           description: The token from the previous page. Absent or null reads from the first page.
         history_page_size: { type: [integer, "null"], minimum: 1 }
         accept_history_encoding: { type: [string, "null"] }
+    QueryTaskHistoryRequest:
+      type: object
+      additionalProperties: true
+      required: [lease_owner, query_task_attempt]
+      properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
+        lease_owner: { type: string, minLength: 1 }
+        query_task_attempt: { type: integer, minimum: 1 }
+        next_history_page_token:
+          type: [string, "null"]
+          minLength: 1
+          description: The token from the previous page. Absent or null reads from the first event.
+        history_page_size: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+        accept_history_encoding: { type: [string, "null"], maxLength: 64 }
+    QueryTaskHistoryPage:
+      allOf:
+        - $ref: "#/components/schemas/WorkerEnvelope"
+        - type: object
+          required: [query_task_id, query_task_attempt, history_events, next_history_page_token]
+          properties:
+            query_task_id: { type: string, minLength: 1 }
+            query_task_attempt: { type: integer, minimum: 1 }
+            history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
+            history_events_compressed: { type: string }
+            history_events_encoding: { type: string, enum: [gzip, deflate] }
+            next_history_page_token: { type: [string, "null"], description: Null on the last page. }
+    UpdateValidationTaskHistoryRequest:
+      type: object
+      additionalProperties: true
+      required: [lease_owner, update_validation_attempt]
+      properties:
+        registration_token:
+          $ref: "#/components/schemas/LeaseRegistrationToken"
+        lease_owner: { type: string, minLength: 1 }
+        update_validation_attempt: { type: integer, minimum: 1 }
+        next_history_page_token:
+          type: [string, "null"]
+          minLength: 1
+          description: The token from the previous page. Absent or null reads from the first event.
+        history_page_size: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+        accept_history_encoding: { type: [string, "null"], maxLength: 64 }
+    UpdateValidationTaskHistoryPage:
+      allOf:
+        - $ref: "#/components/schemas/WorkerEnvelope"
+        - type: object
+          required: [update_validation_task_id, update_validation_attempt, history_events, next_history_page_token, lease_expires_at]
+          properties:
+            update_validation_task_id: { type: string, minLength: 1 }
+            update_validation_attempt: { type: integer, minimum: 1 }
+            lease_expires_at: { type: string, format: date-time }
+            history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
+            history_events_compressed: { type: string }
+            history_events_encoding: { type: string, enum: [gzip, deflate] }
+            next_history_page_token: { type: [string, "null"], description: Null on the last page. }
     ActivityTaskStatusRequest:
       type: object
       additionalProperties: true
@@ -5124,7 +5254,7 @@ components:
       pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'
     QueryTask:
       type: object
-      required: [query_task_id, query_task_attempt, lease_owner, lease_expires_at, query_admitted_at, query_deadline_at, server_time]
+      required: [query_task_id, query_task_attempt, lease_owner, lease_expires_at, query_admitted_at, query_deadline_at, server_time, last_history_sequence, history_events, next_history_page_token, sticky_replay_mode]
       description: >
         The original admission and deadline are fixed. Queueing, configuration
         drift, cached delivery and redelivery cannot reset them. Lease expiry is
@@ -5140,6 +5270,26 @@ components:
         query_deadline_at: { $ref: "#/components/schemas/QueryAuthorityTimestamp" }
         lease_expires_at: { $ref: "#/components/schemas/QueryAuthorityTimestamp" }
         server_time: { $ref: "#/components/schemas/QueryAuthorityTimestamp" }
+        last_history_sequence:
+          type: integer
+          minimum: 0
+          description: >-
+            The end of the history this task replays. It stays the same, even
+            if the run goes on. A worker reads until next_history_page_token
+            is null. If its last event isn't this one, it reports a failure.
+        history_events: { type: array, items: { $ref: "#/components/schemas/WorkerHistoryEvent" } }
+        history_events_compressed: { type: string }
+        history_events_encoding: { type: string, enum: [gzip, deflate] }
+        next_history_page_token: { type: [string, "null"], description: Null on the last page. }
+        sticky_replay_mode: { type: string, enum: [sticky_hit_expected, cold_replay, forced_cold_replay] }
+        history_after_sequence:
+          type: integer
+          minimum: 0
+          description: >-
+            Only for a worker that takes sticky_history_suffix. The first page
+            starts after this event, which the worker still has. A page read
+            without a token starts at the first event.
+        history_last_sequence: { type: integer, minimum: 0 }
         replay_clock:
           oneOf:
             - { type: "null" }

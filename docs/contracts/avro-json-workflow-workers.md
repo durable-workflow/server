@@ -72,6 +72,8 @@ again before it returns the response, as the activity-poll contract does.
 | `POST /api/worker/activity-tasks/{task_id}/continuation/complete` (v1 and v2) | `continuation_tail.history_events[*]`, and on a decline the carried `workflow_poll.answer.task` |
 | `POST /api/worker/query-tasks/poll` | `workflow_arguments`, `query_arguments`, `history_events[*]` |
 | `POST /api/worker/update-validation-tasks/poll` | `workflow_arguments`, `update_arguments`, `history_events[*]` |
+| `POST /api/worker/query-tasks/{task_id}/history` | `history_events[*]` |
+| `POST /api/worker/update-validation-tasks/{task_id}/history` | `history_events[*]` |
 
 Within a history event, the members projected are exactly the ones
 `history_presentation::payload` presents as `{"codec":"avro","blob":…}`

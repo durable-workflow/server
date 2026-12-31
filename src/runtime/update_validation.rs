@@ -12,7 +12,7 @@ use super::transaction::Transaction;
 use super::validation::{self, Rule, Rules};
 use super::workflow_poll_requests::WorkflowPollRequest;
 use super::workflow_turns::{self, UNSUPPORTED_PATCH};
-use super::{Result, backend::Backend, refuse, store::{Store, id, now}, text, wire};
+use super::{Result, backend::Backend, history_pages::HistoryPages, refuse, replay_history::{Extent, PageRequest}, store::{Store, id, now}, text, wire};
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
@@ -56,6 +56,7 @@ pub(super) fn capability() -> Value {
             "task_kinds":["workflow","update_validation"],"default_task_kinds":["workflow"],
             "response_discriminator":"task.task_kind","poll_request_id_binding":"normalized_task_kind_set",
             "poll_request_id_conflict_reason":"poll_request_task_kinds_conflict"},
+        "history_endpoint":"/worker/update-validation-tasks/{taskId}/history",
         "completion":{"approve_endpoint":"/worker/update-validation-tasks/{taskId}/approve",
             "reject_endpoint":"/worker/update-validation-tasks/{taskId}/reject",
             "fence_fields":["lease_owner","update_validation_attempt"],
@@ -606,7 +607,7 @@ where
             .bind(reason).bind(message).bind(DB::bind_time(at)).bind(DB::optional_time(held)).bind(DB::bind_time(at)).bind(task_id)
             .execute(&mut *tx)
             .await?;
-        if held.is_none() && self.workflow_turn_mode.negotiates() {
+        if held.is_none() {
             Self::delete_validation_replay_state(&mut tx, task_id).await?;
         }
         tx.commit().await?;
@@ -758,9 +759,10 @@ where
         let flag_fixture = self.workflow_turn_mode.reads_sdk_behavior_flags();
         match self.validation_replay_mode(&mut *connection, row, &run_id, flag_protocol).await? {
             None => Ok(None),
-            // An untracked validation has no turn snapshot. Its completion
-            // continues to use the legacy lease owner and attempt.
-            Some(false) => Ok(Some(ValidationReplay::Legacy)),
+            Some(false) => {
+                let state = Self::validation_replay_state(connection, &DB::string(task, "id")?).await?;
+                Ok(Some(ValidationReplay { turns: None, state, flag_reader: false }))
+            }
             Some(true) => {
                 let Some(token) = DB::optional_string(row, "incarnation_token")? else { return Ok(None); };
                 let digest = super::worker_sessions::incarnation_digest(&token);
@@ -771,37 +773,41 @@ where
                 }
                 let manifest = DB::optional_document_row(row, "capability_manifest")?.unwrap_or(Value::Null);
                 let flag_reader = flag_fixture && flag_protocol && super::sdk_behavior_flags::reader_supported(&manifest);
-                Ok(Some(ValidationReplay::Snapshot { digest, state, flag_reader }))
+                Ok(Some(ValidationReplay { turns: Some(digest), state, flag_reader }))
             }
         }
     }
 
+    /// Fixes what this claim's worker replays: the end of the history, the
+    /// event after which the worker needs it, and the run's turns.
     async fn freeze_validation_replay(
-        &self, connection: &mut DB::Connection, task_id: &str, run_id: &str, replay: ValidationReplay,
+        &self, connection: &mut DB::Connection, worker: &DB::Row, task_id: &str, run_id: &str, replay: ValidationReplay,
     ) -> Result<bool> {
-        let ValidationReplay::Snapshot { digest, state, flag_reader } = replay else {
-            return Ok(true);
-        };
-        let run = Self::query("SELECT status,last_history_sequence FROM workflow_runs WHERE id=$1")
+        let ValidationReplay { turns, state, flag_reader } = replay;
+        let run = Self::query("SELECT id,status,last_history_sequence,sticky_worker_id,sticky_until FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut *connection).await?;
         let cutoff = DB::number(&run, "last_history_sequence")?;
-        let requires_flag_reader = self.workflow_turn_mode.reads_sdk_behavior_flags()
-            && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, cutoff).await?;
-        if requires_flag_reader && !flag_reader {
-            return Ok(false);
+        let mut snapshot = json!({"run_status":DB::string(&run, "status")?});
+        if let Some(digest) = turns {
+            let requires_flag_reader = self.workflow_turn_mode.reads_sdk_behavior_flags()
+                && Self::has_sdk_behavior_activation_through(&mut *connection, run_id, cutoff).await?;
+            if requires_flag_reader && !flag_reader {
+                return Ok(false);
+            }
+            let projection = Self::workflow_turn_projection_through(&mut *connection, run_id, cutoff).await?;
+            if requires_flag_reader && projection.turns.is_empty() {
+                return Ok(false);
+            }
+            snapshot["incarnation"] = json!(digest);
+            snapshot["workflow_task_turns"] = json!(projection.turns);
+            snapshot["workflow_task_turn_inputs"] = json!(projection.inputs);
+            if requires_flag_reader {
+                snapshot["sdk_behavior_flags_reader_required"] = json!(true);
+            }
         }
+        Self::fix_replay_extent(connection, worker, &run, cutoff, now(), &mut snapshot).await?;
         let existing = state.is_some();
         let mut state = state.unwrap_or_else(|| json!({}));
-        let mut snapshot = json!({"incarnation":digest,"last_history_sequence":cutoff,"run_status":DB::string(&run, "status")?});
-        let projection = Self::workflow_turn_projection_through(&mut *connection, run_id, cutoff).await?;
-        if requires_flag_reader && projection.turns.is_empty() {
-            return Ok(false);
-        }
-        snapshot["workflow_task_turns"] = json!(projection.turns);
-        snapshot["workflow_task_turn_inputs"] = json!(projection.inputs);
-        if requires_flag_reader {
-            snapshot["sdk_behavior_flags_reader_required"] = json!(true);
-        }
         state["snapshot"] = snapshot;
         Self::store_validation_replay_state(connection, task_id, &state, existing).await?;
         Ok(true)
@@ -867,7 +873,7 @@ where
             let attempt = DB::number(&task, "attempt_count")?;
             let task_id = DB::string(&task, "id")?;
             let run_id = DB::string(&task, "workflow_run_id")?;
-            if !self.freeze_validation_replay(tx, &task_id, &run_id, replay).await? {
+            if !self.freeze_validation_replay(tx, &row, &task_id, &run_id, replay).await? {
                 continue;
             }
             let attempt = attempt.saturating_add(1);
@@ -884,76 +890,47 @@ where
         Ok(None)
     }
 
-    /// `taskPayload`: the task with the run's history.
-    pub(super) async fn update_validation_payload(&self, task_id: &str, attempt: i64) -> Result<Value> {
-        let projected = self.workflow_turn_mode.negotiates();
-        if projected {
-            let mut tx = self.begin_repeatable_read().await?;
-            let task = self.update_validation_payload_in(&mut tx, task_id, attempt, projected).await?;
-            tx.commit().await?;
-            return Ok(task);
-        }
-        self.update_validation_payload_in(&mut *self.pool.acquire().await?, task_id, attempt, projected).await
-    }
-
-    async fn update_validation_payload_in(
-        &self, connection: &mut DB::Connection, task_id: &str, attempt: i64, projected: bool,
+    /// `taskPayload`: a leased validation task with the first page of the
+    /// history it replays.
+    pub(super) async fn update_validation_payload(
+        &self, task_id: &str, attempt: i64, request: PageRequest, protocol: &str,
     ) -> Result<Value> {
+        let mut tx = self.begin_repeatable_read().await?;
+        let connection = &mut *tx;
         let task = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1")
             .bind(task_id)
             .fetch_one(&mut *connection)
             .await?;
-        if projected && (DB::number(&task, "attempt_count")? != attempt || DB::string(&task, "status")? != "leased") {
+        if DB::number(&task, "attempt_count")? != attempt {
             return Err(refuse(StatusCode::CONFLICT, "stale_update_validation_completion"));
         }
         let run_id = DB::string(&task, "workflow_run_id")?;
-        let state = if projected { Self::validation_replay_state(&mut *connection, task_id).await? } else { None };
-        let snapshot = state.as_ref().map(|state| &state["snapshot"]).filter(|snapshot| snapshot.is_object());
-        let history_cut = snapshot.and_then(|snapshot| snapshot["last_history_sequence"].as_i64());
-        // .github#215: the key is always present; null means no proved start.
-        let mut payload = json!({"replay_clock":null});
-        if let Some(run) = Self::query("SELECT id,workflow_instance_id,started_at,workflow_class,arguments,status,last_history_sequence FROM workflow_runs WHERE id=$1")
-            .bind(&run_id)
-            .fetch_optional(&mut *connection)
-            .await?
-        {
-            // `workflowReplayPayload`: the whole history, unpaged, through the
-            // sequence the payload names. Each event names the task's
-            // namespace, as on a workflow task (Server #1920).
-            let through = match history_cut {
-                Some(cut) => cut,
-                None => DB::optional_number(&run, "last_history_sequence")?.unwrap_or(0),
-            };
-            let namespace = DB::string(&task, "namespace")?;
-            let mut history = Vec::new();
-            let mut after = 0;
-            loop {
-                let (page, next) =
-                    Self::task_history_page_through(connection, &run_id, after, 1000, through, Some(&namespace)).await?;
-                after = page.last().and_then(|event| event["sequence"].as_i64()).unwrap_or(after);
-                history.extend(page);
-                if next.is_none() {
-                    break;
-                }
-            }
-            // A consumed signal's late `workflow_sequence`, once this history
-            // holds its application, as a query's (Server #1922).
-            Self::with_applied_signal_sequences(connection, &run_id, &mut history).await?;
-            payload = json!({"workflow_class":DB::optional_string(&run, "workflow_class")?,
-                "workflow_arguments":DB::optional_string(&run, "arguments")?.as_deref().map(wire),
-                "run_status":DB::string(&run, "status")?,
-                "last_history_sequence":through,
-                "history_events":history});
-            if let Some(snapshot) = snapshot {
-                for field in ["run_status", "workflow_task_turns", "workflow_task_turn_inputs"] {
-                    if let Some(value) = snapshot.get(field) {
-                        payload[field] = value.clone();
-                    }
-                }
-            }
-            // .github#215: the run's entry instant, as its workflow tasks carry it.
-            payload["replay_clock"] = Self::replay_clock(&mut *connection, &run).await?.unwrap_or(Value::Null);
+        let state = Self::validation_replay_state(&mut *connection, task_id).await?;
+        // A verdict or a new claim may have ended this lease since.
+        let snapshot = state.as_ref().map(|state| &state["snapshot"]).filter(|snapshot| snapshot.is_object())
+            .ok_or_else(|| refuse(StatusCode::CONFLICT, "stale_update_validation_completion"))?;
+        if snapshot["sdk_behavior_flags_reader_required"] == true && protocol != workflow_turns::PROTOCOL_VERSION {
+            return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
         }
+        let run = Self::query("SELECT id,workflow_instance_id,started_at,workflow_class,arguments FROM workflow_runs WHERE id=$1")
+            .bind(&run_id)
+            .fetch_one(&mut *connection)
+            .await?;
+        // .github#215: the run's entry instant, as its workflow tasks carry
+        // it. The key is always present; null means no proved start.
+        let mut payload = json!({"workflow_class":DB::optional_string(&run, "workflow_class")?,
+            "workflow_arguments":DB::optional_string(&run, "arguments")?.as_deref().map(wire),
+            "replay_clock":Self::replay_clock(&mut *connection, &run).await?});
+        for field in ["run_status", "workflow_task_turns", "workflow_task_turn_inputs", "last_history_sequence",
+            "sticky_replay_mode", "history_after_sequence", "history_last_sequence"]
+        {
+            if let Some(value) = snapshot.get(field) {
+                payload[field] = value.clone();
+            }
+        }
+        let namespace = DB::string(&task, "namespace")?;
+        let extent = Self::validation_extent(snapshot, &run_id, &namespace, snapshot["history_after_sequence"].as_i64().unwrap_or(0));
+        Self::write_replay_page(&mut *connection, extent, request, &mut payload).await?;
         let arguments = DB::string(&task, "arguments")?;
         if super::updates::protected_update_arguments(&arguments) {
             let started = Self::started_payload(connection, &run_id).await?;
@@ -986,7 +963,142 @@ where
             "lease_owner":DB::optional_string(&task, "lease_owner")?,
             "lease_expires_at":super::task_queues::json_time(DB::optional_instant(&task, "lease_expires_at")?)});
         payload.as_object_mut().expect("payload").extend(fields.as_object().expect("fields").clone());
+        tx.commit().await?;
         Ok(payload)
+    }
+
+    fn validation_extent<'a>(snapshot: &Value, run_id: &'a str, namespace: &'a str, after: i64) -> Extent<'a> {
+        Extent { run_id, namespace, after, through: snapshot["last_history_sequence"].as_i64().unwrap_or(0) }
+    }
+
+    /// `guardCompletion`: why `owner` doesn't hold this validation at
+    /// `attempt`, if it doesn't.
+    async fn validation_refusal(
+        &self, tx: &mut Transaction<'_, DB>, task: &DB::Row, owner: &str, attempt: i64,
+    ) -> Result<Option<(&'static str, &'static str)>> {
+        let status = DB::string(task, "status")?;
+        let held = DB::optional_string(task, "lease_owner")?.as_deref() == Some(owner);
+        let current = DB::number(task, "attempt_count")? == attempt;
+        const STALE: (&str, &str) = ("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt.");
+        let expires = DB::optional_instant(task, "lease_expires_at")?;
+        // Past the caller's wait, the worker keeps its lease (Server #2345).
+        if TERMINAL.contains(&status.as_str()) && !(status == "timed_out" && expires.is_some()) {
+            return Ok(Some(if current && held {
+                ("duplicate_update_validation_completion", "The update validation task already has a terminal result.")
+            } else {
+                STALE
+            }));
+        }
+        if status == "pending" {
+            return Ok(Some(("update_validation_task_not_leased", "Update validation task is not leased.")));
+        }
+        if !held {
+            return Ok(Some(("update_validation_lease_owner_mismatch", "Update validation lease is owned by another worker.")));
+        }
+        if !current {
+            return Ok(Some(STALE));
+        }
+        let worker = Self::query("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
+            .bind(self.namespace.as_ref())
+            .bind(owner)
+            .fetch_optional(&mut **tx)
+            .await?;
+        let protected = super::updates::protected_update_arguments(&DB::string(task, "arguments")?);
+        let fresh = match worker {
+            Some(worker) => {
+                let worker = self.registration(&worker)?;
+                worker.fresh && (!protected || worker.capable && Self::validator_matches_task(&worker, task)?)
+            }
+            None => false,
+        };
+        Ok(if !fresh {
+            Some(("update_validator_worker_lost", "The validator worker is no longer active."))
+        } else if expires.is_none_or(|expires| expires <= now()) {
+            Some(("update_validation_lease_expired", "Update validation task lease has expired."))
+        } else {
+            None
+        })
+    }
+
+    /// The incarnation of `owner`'s registration, proved by the request's
+    /// registration token.
+    async fn proved_incarnation(&self, tx: &mut Transaction<'_, DB>, owner: &str, body: &Value) -> Result<String> {
+        let lost = || refuse(StatusCode::CONFLICT, "worker_registration_lost_authority");
+        let row = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
+            .bind(self.namespace.as_ref()).bind(owner).fetch_optional(&mut **tx).await?.ok_or_else(lost)?;
+        let token = DB::optional_string(&row, "incarnation_token")?.ok_or_else(lost)?;
+        if !self.registration(&row)?.fresh || !body["registration_token"].as_str()
+            .is_some_and(|supplied| super::constant_time::eq_str(&token, supplied))
+        {
+            return Err(lost());
+        }
+        Ok(super::worker_sessions::incarnation_digest(&token))
+    }
+
+    /// `POST /worker/update-validation-tasks/{taskId}/history`: another page
+    /// for the worker that holds the validation. Its lease starts again.
+    pub(super) async fn update_validation_history(
+        &self, task_id: &str, body: &Value, pages: HistoryPages, protocol: &str,
+    ) -> Result<(StatusCode, Value)> {
+        let request = PageRequest::read(body, pages)?;
+        let owner = text(body, "lease_owner")?;
+        let attempt = body["update_validation_attempt"].as_i64()
+            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"))?;
+        let mut tx = self.begin_read().await?;
+        let task = match self.validation_row(&mut tx, task_id).await? {
+            Ok(task) => task,
+            Err(refusal) => return Ok(refusal),
+        };
+        if let Some(refusal) = self.validation_refusal(&mut tx, &task, owner, attempt).await? {
+            return Ok(refused(task_id, refusal, StatusCode::CONFLICT, Some(DB::number(&task, "attempt_count")?)));
+        }
+        Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
+        let stale = || refuse(StatusCode::CONFLICT, "stale_update_validation_completion");
+        let state = Self::validation_replay_state(&mut *tx, task_id).await?.unwrap_or_default();
+        let snapshot = &state["snapshot"];
+        if !snapshot.is_object() {
+            return Err(stale());
+        }
+        if let Some(incarnation) = snapshot["incarnation"].as_str()
+            && self.proved_incarnation(&mut tx, owner, body).await? != incarnation
+        {
+            return Err(refuse(StatusCode::CONFLICT, "worker_registration_lost_authority"));
+        }
+        if snapshot["sdk_behavior_flags_reader_required"] == true && protocol != workflow_turns::PROTOCOL_VERSION {
+            return Err(refuse(StatusCode::CONFLICT, "workflow_task_turns_required"));
+        }
+        let mut answer = json!({"update_validation_task_id":task_id,"update_validation_attempt":attempt});
+        let after = super::history_pages::decode_cursor(body["next_history_page_token"].as_str());
+        if after == 0 {
+            for field in ["workflow_task_turns", "workflow_task_turn_inputs"] {
+                if let Some(value) = snapshot.get(field) {
+                    answer[field] = value.clone();
+                }
+            }
+        }
+        let run_id = DB::string(&task, "workflow_run_id")?;
+        let namespace = DB::string(&task, "namespace")?;
+        Self::write_replay_page(&mut *tx, Self::validation_extent(snapshot, &run_id, &namespace, after), request, &mut answer).await?;
+        tx.commit().await?;
+        // Reading the page took part of the lease. It is still this worker's
+        // unless the validation ended or went to another claim meanwhile.
+        let expires = now() + chrono::Duration::seconds(timeouts().1);
+        let renewed = Self::query("UPDATE workflow_update_validation_tasks SET lease_expires_at=$1 WHERE id=$2 AND lease_owner=$3 AND attempt_count=$4 AND status IN ('leased','timed_out') AND lease_expires_at IS NOT NULL")
+            .bind(DB::bind_time(expires)).bind(task_id).bind(owner).bind(attempt).execute(&self.pool).await?;
+        if DB::affected(renewed) == 0 {
+            return Err(stale());
+        }
+        answer["lease_expires_at"] = json!(super::task_queues::json_time(Some(expires)));
+        Ok((StatusCode::OK, answer))
+    }
+
+    /// This namespace's validation task, or the refusal without one.
+    async fn validation_row(
+        &self, tx: &mut Transaction<'_, DB>, task_id: &str,
+    ) -> Result<std::result::Result<DB::Row, (StatusCode, Value)>> {
+        Ok(Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1 AND namespace=$2")
+            .bind(task_id).bind(self.namespace.as_ref()).fetch_optional(&mut **tx).await?
+            .ok_or_else(|| refused(task_id, ("update_validation_task_not_found", "Update validation task not found."), StatusCode::NOT_FOUND, None)))
     }
 
     /// `guardCompletion`, then `approve` or `reject`.
@@ -1001,44 +1113,23 @@ where
         }
         let report = patch_release.then(|| workflow_turns::unsupported_patch_report(body)).transpose()?;
         let mut tx = self.begin().await?;
-        let task = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1")
-            .bind(task_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .filter(|task| DB::string(task, "namespace").ok().as_deref() == Some(self.namespace.as_ref()));
-        let refusal = |reason: &str, message: &str, status: StatusCode, current: Option<i64>| {
-            let mut body = json!({"update_validation_task_id":task_id,"update_id":task_id});
-            if let Some(current) = current {
-                body["update_validation_attempt"] = json!(current);
+        let task = match self.validation_row(&mut tx, task_id).await? {
+            Ok(task) => task,
+            Err(refusal) => {
+                tx.commit().await?;
+                return Ok(refusal);
             }
-            body["outcome"] = json!("rejected");
-            body["reason"] = json!(reason);
-            body["error"] = json!(message);
-            body["status"] = json!(status.as_u16());
-            Ok((status, body))
-        };
-        let Some(task) = task else {
-            tx.commit().await?;
-            return refusal("update_validation_task_not_found", "Update validation task not found.", StatusCode::NOT_FOUND, None);
         };
         let status = DB::string(&task, "status")?;
         let current = DB::number(&task, "attempt_count")?;
-        let lease_owner = DB::optional_string(&task, "lease_owner")?;
-        let replay = if negotiated { Self::validation_replay_state(&mut tx, task_id).await? } else { None };
+        let replay = Self::validation_replay_state(&mut tx, task_id).await?;
         let snapshot = replay.as_ref().map(|state| &state["snapshot"]).filter(|snapshot| snapshot.is_object());
         let released = || json!({"update_validation_task_id":task_id,"update_id":task_id,
             "update_validation_attempt":attempt,"outcome":"released","recorded":true,"reason":UNSUPPORTED_PATCH,"status":200});
         let lost = || refuse(StatusCode::CONFLICT, "worker_registration_lost_authority");
-        let registration = if report.is_some() || snapshot.is_some() {
-            let row = Self::query(super::worker_poll_fence::FENCE_REGISTRATION)
-                .bind(self.namespace.as_ref()).bind(owner).fetch_optional(&mut *tx).await?.ok_or_else(lost)?;
-            let token = DB::optional_string(&row, "incarnation_token")?.ok_or_else(lost)?;
-            if !self.registration(&row)?.fresh || !body["registration_token"].as_str()
-                .is_some_and(|supplied| super::constant_time::eq_str(&token, supplied))
-            {
-                return Err(lost());
-            }
-            Some(super::worker_sessions::incarnation_digest(&token))
+        let incarnation = snapshot.and_then(|snapshot| snapshot["incarnation"].as_str());
+        let registration = if report.is_some() || incarnation.is_some() {
+            Some(self.proved_incarnation(&mut tx, owner, body).await?)
         } else { None };
         let release = report.map(|(change_id, version, _)| {
             json!({"incarnation":registration,"attempt":attempt,"change_id":change_id,"recorded_version":version})
@@ -1048,50 +1139,12 @@ where
         }) {
             return Ok((StatusCode::OK, released()));
         }
-        // Past the caller's wait, the worker keeps its lease (Server #2345).
-        let late = status == "timed_out" && DB::optional_instant(&task, "lease_expires_at")?.is_some();
-        let guard = if !late && TERMINAL.contains(&status.as_str()) {
-            Some(if current != attempt || lease_owner.as_deref() != Some(owner) {
-                ("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt.")
-            } else {
-                ("duplicate_update_validation_completion", "The update validation task already has a terminal result.")
-            })
-        } else if status == "pending" {
-            Some(("update_validation_task_not_leased", "Update validation task is not leased."))
-        } else if lease_owner.as_deref() != Some(owner) {
-            Some(("update_validation_lease_owner_mismatch", "Update validation lease is owned by another worker."))
-        } else if current != attempt {
-            Some(("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt."))
-        } else {
-            let worker = Self::query("SELECT * FROM workflow_worker_registrations WHERE namespace=$1 AND worker_id=$2")
-                .bind(self.namespace.as_ref())
-                .bind(owner)
-                .fetch_optional(&mut *tx)
-                .await?;
-            let protected = super::updates::protected_update_arguments(&DB::string(&task, "arguments")?);
-            let fresh = match worker {
-                Some(worker) => {
-                    let worker = self.registration(&worker)?;
-                    worker.fresh && (!protected || worker.capable && Self::validator_matches_task(&worker, &task)?)
-                }
-                None => false,
-            };
-            if !fresh {
-                Some(("update_validator_worker_lost", "The validator worker is no longer active."))
-            } else if DB::optional_instant(&task, "lease_expires_at")?.is_none_or(|expires| expires <= now()) {
-                Some(("update_validation_lease_expired", "Update validation task lease has expired."))
-            } else {
-                None
-            }
-        };
-        if let Some((reason, message)) = guard {
+        if let Some(refusal) = self.validation_refusal(&mut tx, &task, owner, attempt).await? {
             tx.commit().await?;
-            return refusal(reason, message, StatusCode::CONFLICT, Some(current));
+            return Ok(refused(task_id, refusal, StatusCode::CONFLICT, Some(current)));
         }
         Self::verify_lease_credential(&mut tx, self.namespace.as_ref(), owner, body).await?;
-        if let Some(snapshot) = snapshot
-            && snapshot["incarnation"].as_str() != registration.as_deref()
-        {
+        if incarnation.is_some() && incarnation != registration.as_deref() {
             return Err(lost());
         }
         let at = now();
@@ -1110,7 +1163,7 @@ where
             state["refusals"][owner] = release.expect("a patch report provides a release receipt");
             Self::store_validation_replay_state(&mut tx, task_id, &state, true).await?;
             Self::query("UPDATE workflow_update_validation_tasks SET status=$1,lease_owner=NULL,lease_expires_at=NULL,updated_at=$2 WHERE id=$3")
-                .bind(if late { "timed_out" } else { "pending" }).bind(DB::bind_time(at)).bind(task_id).execute(&mut *tx).await?;
+                .bind(if status == "timed_out" { "timed_out" } else { "pending" }).bind(DB::bind_time(at)).bind(task_id).execute(&mut *tx).await?;
             tx.commit().await?;
             self.wake.notify_waiters();
             return Ok((StatusCode::OK, released()));
@@ -1164,6 +1217,18 @@ where
         self.wake.notify_waiters();
         Ok((StatusCode::OK, answer))
     }
+}
+
+fn refused(task_id: &str, (reason, message): (&str, &str), status: StatusCode, attempt: Option<i64>) -> (StatusCode, Value) {
+    let mut body = json!({"update_validation_task_id":task_id,"update_id":task_id});
+    if let Some(attempt) = attempt {
+        body["update_validation_attempt"] = json!(attempt);
+    }
+    body["outcome"] = json!("rejected");
+    body["reason"] = json!(reason);
+    body["error"] = json!(message);
+    body["status"] = json!(status.as_u16());
+    (status, body)
 }
 
 const POLL_RULES: &Rules = &[
@@ -1220,9 +1285,11 @@ pub(super) struct ValidationClaim {
     expires: chrono::DateTime<chrono::Utc>,
 }
 
-enum ValidationReplay {
-    Legacy,
-    Snapshot { digest: String, state: Option<Value>, flag_reader: bool },
+struct ValidationReplay {
+    /// The worker's incarnation, for a run with workflow turns.
+    turns: Option<String>,
+    state: Option<Value>,
+    flag_reader: bool,
 }
 
 /// What a multiplexed poll leased.

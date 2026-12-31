@@ -241,7 +241,7 @@ pub(super) fn classify(method: &Method, path: &str) -> Admission {
     let segments: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     match segments.as_slice() {
         // Reads served over POST.
-        ["", "api", "worker", "workflow-tasks", _, "history"]
+        ["", "api", "worker", "workflow-tasks" | "query-tasks" | "update-validation-tasks", _, "history"]
         | ["", "api", "worker", "activity-tasks", _, "status" | "continuation"]
         | ["", "api", "worker", "activity-tasks", _, "continuation", "history"] => Admission::Always,
         ["", "api", "worker", "workflow-tasks" | "activity-tasks" | "query-tasks" | "update-validation-tasks", "poll"] => Admission::Poll,
@@ -462,6 +462,8 @@ mod tests {
         for (method, path, expected) in [
             (Method::GET, "/api/workflows/a", Admission::Always),
             (Method::POST, "/api/worker/workflow-tasks/t/history", Admission::Always),
+            (Method::POST, "/api/worker/query-tasks/t/history", Admission::Always),
+            (Method::POST, "/api/worker/update-validation-tasks/t/history", Admission::Always),
             (Method::POST, "/api/worker/activity-tasks/t/continuation/history", Admission::Always),
             (Method::POST, "/api/worker/workflow-tasks/poll", Admission::Poll),
             (Method::POST, "/api/worker/activity-tasks/poll", Admission::Poll),

@@ -511,54 +511,6 @@ fn page_signal_ids(events: &[Value]) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// A consumed signal's record and what its application wrote: its command,
-/// and the instance stream position its `MessageCursorAdvanced` reached.
-/// Shared by every backend (Server #1922).
-pub(super) const SIGNAL_APPLICATION_SQL: &str = "SELECT s.workflow_sequence,s.workflow_command_id,s.workflow_instance_id,c.message_sequence FROM workflow_signal_records s LEFT JOIN workflow_commands c ON c.id=s.workflow_command_id AND c.workflow_instance_id=s.workflow_instance_id WHERE s.id=$1 AND s.workflow_run_id=$2 AND s.workflow_sequence IS NOT NULL";
-
-/// The signal applications a delivered history holds (Server #1922). Native
-/// applies a signal in one transaction. That transaction always advances the
-/// instance message cursor to the signal's position. It also records
-/// `SignalApplied` when a signal wait or the run's contract took the signal,
-/// and `ConditionWaitSatisfied` when an unmarked condition wait did. A marked
-/// condition wait leaves only the cursor advance.
-#[derive(Default)]
-struct SignalApplications {
-    commands: std::collections::HashSet<String>,
-    signals: std::collections::HashSet<String>,
-    cursors: std::collections::HashSet<(String, i64)>,
-}
-
-impl SignalApplications {
-    fn read(events: &[Value]) -> Self {
-        let mut applications = Self::default();
-        let text = |value: &Value| value.as_str().filter(|text| !text.is_empty()).map(str::to_owned);
-        for event in events {
-            let payload = &event["payload"];
-            match event["event_type"].as_str() {
-                Some("SignalApplied") => {
-                    applications.commands.extend([text(&event["workflow_command_id"]), text(&payload["workflow_command_id"])].into_iter().flatten());
-                    applications.signals.extend(text(&payload["signal_id"]));
-                }
-                Some("ConditionWaitSatisfied") => applications.signals.extend(text(&payload["workflow_signal_id"])),
-                Some("MessageCursorAdvanced") => {
-                    if let (Some(stream), Some(position)) = (text(&payload["stream_key"]), payload["new_position"].as_i64()) {
-                        applications.cursors.insert((stream, position));
-                    }
-                }
-                _ => {}
-            }
-        }
-        applications
-    }
-
-    fn holds(&self, signal_id: &str, command_id: &str, instance: Option<&str>, position: Option<i64>) -> bool {
-        self.signals.contains(signal_id)
-            || self.commands.contains(command_id)
-            || instance.zip(position).is_some_and(|(instance, position)| self.cursors.contains(&(format!("instance:{instance}"), position)))
-    }
-}
-
 /// Sets each `SignalReceived` event's late `workflow_sequence` from
 /// `sequences`, keyed by signal ID, unless the event already carries one.
 fn fill_signal_sequences(events: &mut [Value], sequences: &std::collections::HashMap<String, i64>) {
@@ -574,34 +526,10 @@ fn fill_signal_sequences(events: &mut [Value], sequences: &std::collections::Has
 
 #[cfg(test)]
 #[test]
-fn a_delivered_history_holds_a_signals_application_only_by_its_own_evidence() {
-    let applications = SignalApplications::read(&[
-        json!({"event_type":"SignalApplied","workflow_command_id":"command-a","payload":{"signal_id":"signal-a"}}),
-        json!({"event_type":"SignalApplied","workflow_command_id":null,"payload":{"workflow_command_id":"command-b"}}),
-        json!({"event_type":"ConditionWaitSatisfied","payload":{"workflow_signal_id":"signal-c"}}),
-        json!({"event_type":"MessageCursorAdvanced","payload":{"stream_key":"instance:run-d","new_position":4}}),
-        // Neither names a signal's application.
-        json!({"event_type":"SignalReceived","workflow_command_id":"command-e","payload":{"signal_id":"signal-e"}}),
-        json!({"event_type":"ConditionWaitOpened","payload":{"workflow_signal_id":"signal-f"}}),
-    ]);
-    assert!(applications.holds("signal-a", "other", None, None));
-    assert!(applications.holds("other", "command-a", None, None));
-    assert!(applications.holds("other", "command-b", None, None));
-    assert!(applications.holds("signal-c", "other", None, None));
-    assert!(applications.holds("other", "other", Some("run-d"), Some(4)));
-    assert!(!applications.holds("other", "other", Some("run-d"), Some(5)));
-    assert!(!applications.holds("other", "other", Some("run-x"), Some(4)));
-    assert!(!applications.holds("other", "other", Some("run-d"), None));
-    assert!(!applications.holds("signal-e", "command-e", None, None));
-    assert!(!applications.holds("signal-f", "other", None, None));
-}
-
-#[cfg(test)]
-#[test]
 fn mysql_converts_the_signal_application_statement() {
     // Server #1922: each position once, in ascending order.
-    let statement = <sqlx::MySql as super::backend::Backend>::statement(SIGNAL_APPLICATION_SQL);
-    assert_eq!(statement.matches('?').count(), 2, "{statement}");
+    let statement = <sqlx::MySql as super::backend::Backend>::statement(super::replay_history::APPLIED_SIGNAL_SQL);
+    assert_eq!(statement.matches('?').count(), 3, "{statement}");
     assert!(!statement.contains('$'), "{statement}");
 }
 
@@ -4466,20 +4394,8 @@ where
                     // Server #1017: a worker that takes history suffixes and is
                     // expected to hit its cache gets only the events after the
                     // boundary it reported with its previous completion of the run.
-                    let capabilities = DB::optional_document_row(&worker, "capabilities")?;
-                    let suffix_worker = super::sticky_execution::takes_suffixes(capabilities.as_ref())
-                        && super::sticky_execution::registration_supports(capabilities.as_ref(),
-                            DB::optional_document_row(&worker, "capability_manifest")?.as_ref(), "sticky_execution");
-                    let after = if suffix_worker && sticky_mode == Some(super::sticky_execution::STICKY_HIT_EXPECTED) {
-                        Self::query("SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' AND lease_owner=$2 AND id<>$3 ORDER BY id DESC LIMIT 1")
-                            .bind(&run_id).bind(worker_id).bind(&task_id).fetch_optional(&mut **tx).await?
-                            .map(|row| DB::optional_document_row(&row, "payload")).transpose()?.flatten()
-                            .and_then(|payload| payload[super::sticky_execution::CACHED_THROUGH_KEY].as_i64())
-                            .filter(|through| (1..=last).contains(through))
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
+                    let kept = Self::kept_through(&mut **tx, &worker, &run_id, &task_id, sticky_mode, last).await?;
+                    let after = kept.unwrap_or(0);
                     if let Some((_, snapshot, key)) = tracked {
                         let cursor = super::workflow_turns::HistoryCursor::new(&task_id, attempt, snapshot, after);
                         Self::write_workflow_turn_history_page(&mut **tx, &run_id, self.namespace.as_ref(), cursor, page, &key, &mut claim).await?;
@@ -4491,7 +4407,7 @@ where
                         claim["next_history_page_token"] = json!(next);
                         Self::workflow_history_budget(tx, &run_id, last).await?.write_task(&mut claim);
                     }
-                    if suffix_worker {
+                    if kept.is_some() {
                         claim["history_after_sequence"] = json!(after);
                         claim["history_last_sequence"] = json!(last);
                     }
@@ -4754,7 +4670,7 @@ where
             }
             snapshot.write_budget(tx.history_budget, &mut response);
         } else {
-            let after = super::http::decode_cursor(token.as_str());
+            let after = super::history_pages::decode_cursor(token.as_str());
             let (mut events, next) = Self::history_page_connection(&mut tx, &run_id, after, size).await?;
             Self::present_task_history(&mut tx, &run_id, &namespace, &mut events).await?;
             response["history_events"] = json!(events);
@@ -7930,28 +7846,16 @@ where
     }
 
     /// Query and update-validation task history: the late member only where
-    /// `events`, the whole history the task delivers, hold the signal's
-    /// application. A query with a history cutoff therefore never sees a
-    /// signal applied after its cutoff (Server #1922). Published PHP's
-    /// `WorkflowQueryTaskBroker::historyEventsWithSignalArgumentEnvelopes`
-    /// read the record without that gate.
+    /// the signal's application is in the history through `through`. A query
+    /// with a history cutoff therefore never sees a signal applied after its
+    /// cutoff (Server #1922).
     pub(super) async fn with_applied_signal_sequences(
-        connection: &mut DB::Connection, run_id: &str, events: &mut [Value],
+        connection: &mut DB::Connection, run_id: &str, events: &mut [Value], through: i64,
     ) -> Result<()> {
-        if !events.iter().any(|event| event["event_type"] == "SignalReceived") {
-            return Ok(());
-        }
-        let applications = SignalApplications::read(events);
         let mut sequences = std::collections::HashMap::new();
         for id in page_signal_ids(events) {
-            let Some(row) = Self::query(SIGNAL_APPLICATION_SQL).bind(id.as_str()).bind(run_id)
-                .fetch_optional(&mut *connection).await?
-            else {
-                continue;
-            };
-            let instance = DB::optional_string(&row, "workflow_instance_id")?;
-            if applications.holds(&id, &DB::string(&row, "workflow_command_id")?, instance.as_deref(),
-                DB::optional_number(&row, "message_sequence")?)
+            if let Some(row) = Self::query(super::replay_history::APPLIED_SIGNAL_SQL)
+                .bind(id.as_str()).bind(run_id).bind(through).fetch_optional(&mut *connection).await?
             {
                 sequences.insert(id, DB::number(&row, "workflow_sequence")?);
             }
@@ -7976,7 +7880,6 @@ where
         page_size: i64,
         known_total: Option<i64>,
     ) -> Result<(Vec<Value>, Option<String>)> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         // A workflow claim already read this run under the transition lock.
         // No intervening history write is allowed before its first page.
         let observed_total = if known_total.is_none() || cfg!(debug_assertions) {
@@ -7992,7 +7895,7 @@ where
             None => observed_total.expect("an unknown history total was read"),
         };
         let (events, next) = Self::history_page_through(connection, run_id, after_sequence, page_size, total).await?;
-        Ok((events, next.map(|sequence| STANDARD.encode(sequence.to_string()))))
+        Ok((events, next.map(super::history_pages::encode_cursor)))
     }
 
     pub(super) async fn history_page_through(

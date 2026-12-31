@@ -52,7 +52,8 @@ registration's `registration_token` in the JSON body of each request whose
 answer can carry payloads:
 
 - the workflow-task, query-task and update-validation polls;
-- `…/workflow-tasks/{id}/history`;
+- `…/workflow-tasks/{id}/history`, `…/query-tasks/{id}/history` and
+  `…/update-validation-tasks/{id}/history`;
 - `…/workflow-tasks/{id}/complete`, `…/activity-tasks/{id}/complete` and
   `…/activity-tasks/{id}/continuation/complete`, for their carried workflow
   poll and `continuation_tail`;
@@ -162,8 +163,7 @@ read. The worker follows the token as it would for any other page.
 The page falls back to binary only when one event does not fit alone, or
 after eight shorter reads. It also falls back when it is the sticky suffix of
 a workflow-turn history, because no history request can name that start.
-Continuation v1 history, the v2 tail, query tasks and update-validation tasks
-are not paged, so they fall back whole.
+Continuation v1 history and the v2 tail are not paged, so they fall back whole.
 
 Conversion runs before history compression. A worker that accepts `gzip` or
 `deflate` receives a `history_events_compressed` page whose events are Avro

@@ -296,7 +296,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     let pending = send_update(&app, "validated", "approve_me", update_body(3, Some("r1")));
     let task = poll_validation(&app, "validator", "vq").await;
     let id = task["update_validation_task_id"].as_str().unwrap().to_owned();
-    assert!(task.get("next_history_page_token").is_none(), "{task}");
+    assert_eq!(task.get("next_history_page_token"), Some(&Value::Null), "{task}");
     let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"someone","update_validation_attempt":1})).await;
     assert_eq!((status, body["reason"].clone()), (StatusCode::CONFLICT, json!("update_validation_lease_owner_mismatch")));
     let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"validator","update_validation_attempt":2})).await;

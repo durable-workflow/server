@@ -292,6 +292,8 @@ mod child_cascade;
 mod completion_open_work;
 #[path = "execution/query_open_tasks.rs"]
 mod query_open_tasks;
+#[path = "execution/replay_history.rs"]
+mod replay_history;
 #[path = "execution/retry_message_tasks.rs"]
 mod retry_message_tasks;
 #[path = "execution/update_admission.rs"]
