@@ -435,7 +435,9 @@ where
             "Active validator workers do not register every parallel group policy this workflow run's history records.", true)))
     }
 
-    /// `findOrCreateTask`: one task per run, update name and request id.
+    /// `findOrCreateTask`: one task per run, update name and request id. A
+    /// retry after a timeout (Server #2345) waits for the worker that still
+    /// holds the task, else puts it up for a new attempt.
     async fn validation_task(&self, request: &ValidationRequest<'_>, input_hash: &str) -> Result<DB::Row> {
         let key = sha256(&[self.namespace.as_ref(), request.run_id, request.name, request.request_id].join("\0"));
         let mut tx = self.begin().await?;
@@ -443,12 +445,27 @@ where
             .bind(&key)
             .fetch_optional(&mut *tx)
             .await?;
+        let at = now();
         if let Some(existing) = existing {
+            if DB::string(&existing, "status")? != "timed_out" || DB::string(&existing, "input_hash")? != input_hash {
+                tx.commit().await?;
+                return Ok(existing);
+            }
+            let held = DB::optional_instant(&existing, "lease_expires_at")?.filter(|expires| *expires > at);
+            let owner = DB::optional_string(&existing, "lease_owner")?.filter(|_| held.is_some());
+            Self::query("UPDATE workflow_update_validation_tasks SET status=$1,lease_owner=$2,lease_expires_at=$3,rejection_reason=NULL,rejection_message=NULL,timed_out_at=NULL,updated_at=$4 WHERE idempotency_key=$5")
+                .bind(if held.is_some() { "leased" } else { "pending" })
+                .bind(owner.as_deref()).bind(DB::optional_time(held)).bind(DB::bind_time(at)).bind(&key)
+                .execute(&mut *tx)
+                .await?;
+            let row = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE idempotency_key=$1")
+                .bind(&key)
+                .fetch_one(&mut *tx)
+                .await?;
             tx.commit().await?;
-            return Ok(existing);
+            return Ok(row);
         }
         let task_id = id();
-        let at = now();
         Self::query("INSERT INTO workflow_update_validation_tasks(id,idempotency_key,namespace,workflow_instance_id,workflow_run_id,workflow_type,task_queue,compatibility,update_name,request_id,input_hash,payload_codec,arguments,command_context,status,attempt_count,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'avro',$12,$13,'pending',0,$14,$15)")
             .bind(&task_id).bind(&key).bind(self.namespace.as_ref()).bind(request.workflow_id).bind(request.run_id)
             .bind(request.workflow_type).bind(request.task_queue).bind(request.compatibility)
@@ -523,7 +540,8 @@ where
         }
         let message = DB::optional_string(task, "rejection_message")?.unwrap_or_else(|| "Synchronous update validation failed.".into());
         let errors = validation_errors(&DB::optional_document_row(task, "validation_errors")?.unwrap_or(Value::Null));
-        let mut failure = broker_failure(request.workflow_id, request.run_id, request.name, &reason, &message, errors.clone(), &task_id, false);
+        let mut failure = broker_failure(request.workflow_id, request.run_id, request.name, &reason, &message, errors.clone(), &task_id,
+            status == "timed_out");
         failure["failure_type"] = json!(DB::optional_string(task, "failure_type")?);
         failure["update_validation_attempt"] = json!(DB::number(task, "attempt_count")?);
         if status == "rejected" && (reason == VALIDATOR_REJECTED || request.protected && reason == "invalid_update_arguments") {
@@ -551,7 +569,9 @@ where
         Ok(())
     }
 
-    /// `markTimedOut`: the reason names what was still missing.
+    /// `markTimedOut`: the reason names what was still missing. Only the
+    /// caller's wait ends here: a worker that still holds the task keeps its
+    /// lease, and its verdict waits for a retry (Server #2345).
     async fn time_out_validation(&self, task_id: &str) -> Result<()> {
         let mut tx = self.begin().await?;
         let task = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1")
@@ -587,11 +607,12 @@ where
             ("update_validation_execution_timeout", TIMEOUT_MESSAGE)
         };
         let at = now();
-        Self::query("UPDATE workflow_update_validation_tasks SET status='timed_out',rejection_reason=$1,rejection_message=$2,timed_out_at=$3,lease_expires_at=NULL,updated_at=$4 WHERE id=$5")
-            .bind(reason).bind(message).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id)
+        let held = DB::optional_instant(&task, "lease_expires_at")?.filter(|expires| status == "leased" && !lost && *expires > at);
+        Self::query("UPDATE workflow_update_validation_tasks SET status='timed_out',rejection_reason=$1,rejection_message=$2,timed_out_at=$3,lease_expires_at=$4,updated_at=$5 WHERE id=$6")
+            .bind(reason).bind(message).bind(DB::bind_time(at)).bind(DB::optional_time(held)).bind(DB::bind_time(at)).bind(task_id)
             .execute(&mut *tx)
             .await?;
-        if self.workflow_turn_mode.negotiates() {
+        if held.is_none() && self.workflow_turn_mode.negotiates() {
             Self::delete_validation_replay_state(&mut tx, task_id).await?;
         }
         tx.commit().await?;
@@ -869,7 +890,7 @@ where
         Ok(None)
     }
 
-    /// `taskPayload` without the separate export used by the legacy route.
+    /// `taskPayload`: the task with the run's history.
     pub(super) async fn update_validation_payload(&self, task_id: &str, attempt: i64) -> Result<Value> {
         let projected = self.workflow_turn_mode.negotiates();
         if projected {
@@ -1033,13 +1054,15 @@ where
         }) {
             return Ok((StatusCode::OK, released()));
         }
-        let guard = if TERMINAL.contains(&status.as_str()) {
+        // Past the caller's wait, the worker keeps its lease (Server #2345).
+        let late = status == "timed_out" && DB::optional_instant(&task, "lease_expires_at")?.is_some();
+        let guard = if !late && TERMINAL.contains(&status.as_str()) {
             Some(if current != attempt || lease_owner.as_deref() != Some(owner) {
                 ("stale_update_validation_completion", "Update validation completion belongs to a stale delivery attempt.")
             } else {
                 ("duplicate_update_validation_completion", "The update validation task already has a terminal result.")
             })
-        } else if status != "leased" {
+        } else if status == "pending" {
             Some(("update_validation_task_not_leased", "Update validation task is not leased."))
         } else if lease_owner.as_deref() != Some(owner) {
             Some(("update_validation_lease_owner_mismatch", "Update validation lease is owned by another worker."))
@@ -1096,8 +1119,8 @@ where
             }
             state["refusals"][owner] = release.expect("a patch report provides a release receipt");
             Self::store_validation_replay_state(&mut tx, task_id, &state, true).await?;
-            Self::query("UPDATE workflow_update_validation_tasks SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(at)).bind(task_id).execute(&mut *tx).await?;
+            Self::query("UPDATE workflow_update_validation_tasks SET status=$1,lease_owner=NULL,lease_expires_at=NULL,updated_at=$2 WHERE id=$3")
+                .bind(if late { "timed_out" } else { "pending" }).bind(DB::bind_time(at)).bind(task_id).execute(&mut *tx).await?;
             tx.commit().await?;
             self.wake.notify_waiters();
             return Ok((StatusCode::OK, released()));
@@ -1105,7 +1128,7 @@ where
         let mut answer = json!({"update_validation_task_id":task_id,"update_id":task_id,"update_validation_attempt":attempt});
         match failure {
             None => {
-                Self::query("UPDATE workflow_update_validation_tasks SET status='approved',approved_at=$1,lease_expires_at=NULL,updated_at=$2 WHERE id=$3")
+                Self::query("UPDATE workflow_update_validation_tasks SET status='approved',approved_at=$1,rejection_reason=NULL,rejection_message=NULL,lease_expires_at=NULL,updated_at=$2 WHERE id=$3")
                     .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id)
                     .execute(&mut *tx)
                     .await?;
