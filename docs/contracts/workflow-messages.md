@@ -91,8 +91,11 @@ can come in that time, or be open already. The worker runs its handler as usual:
 
 - **The handler cancels no scope.** The worker completes its task with the answer alone. The
   workflow goes on when the delivery succeeds.
-- **The handler cancels another scope.** The Server can't record that before the delivery and
-  refuses it with `409 operation_cancellation_delivery_reserved`. So the worker leaves the
+- **The handler cancels another scope,** and the delivery is prepared at a step that is already in
+  the history. The Server takes the request, as at any other time.
+- **The handler cancels another scope,** and the delivery is prepared at a step that isn't in the
+  history yet. The request would need the number of that step, so the Server refuses it with
+  `409 operation_cancellation_delivery_reserved` until the delivery succeeds. The worker leaves the
   update open. It completes its task with the answers to the other updates. If there are none, it
   acknowledges that the workflow waits. It doesn't keep the task, because the child may need the
   same worker.
