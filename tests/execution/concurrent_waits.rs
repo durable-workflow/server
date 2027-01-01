@@ -451,7 +451,6 @@ async fn a_wait_cancellation_without_an_id_cancels_nothing() {
     let (status, body) = finish_task(&app, &task, json!([{"type":"open_signal_wait","signal_name":"go"}])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     append_event(&database, &run, "SignalWaitCancelled", json!({"signal_name":"go","sequence":1})).await;
-    database.execute("UPDATE workflow_run_waits SET payload=NULL").await;
     signal(&app, "idless-cancel", "go").await;
     let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let opened = ids(&history, "SignalWaitOpened")[0].clone();
