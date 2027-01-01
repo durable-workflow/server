@@ -158,12 +158,13 @@ store_methods! {
         let input = crate::codec::ValueCodec::new().unwrap()
             .encode(&crate::codec::Value::Array(vec![])).unwrap();
         let cases = [
-            ("terminal",vec![json!({"type":"complete_workflow","result":{"codec":"avro","blob":input}})],"completed",0_usize),
+            ("terminal",vec![json!({"type":"complete_workflow","result":{"codec":"avro","blob":input}})],false,"completed",0_usize),
             ("activity",vec![json!({"type":"schedule_activity","activity_type":"waiting-status",
-                "arguments":{"codec":"avro","blob":input}})],"waiting",1),
-            ("side-effect",vec![json!({"type":"record_side_effect","result":{"codec":"avro","blob":input}})],"waiting",1),
+                "arguments":{"codec":"avro","blob":input}})],false,"waiting",1),
+            ("side-effect",vec![json!({"type":"record_side_effect","result":{"codec":"avro","blob":input}})],false,"waiting",1),
+            ("already-waiting",vec![json!({"type":"record_side_effect","result":{"codec":"avro","blob":input}})],true,"waiting",1),
         ];
-        for (name,commands,expected,updates) in cases {
+        for (name,commands,waiting,expected,updates) in cases {
             // A run that has only recorded something gets its next task at
             // once (Server #2225), so each case has a queue of its own.
             let (queue, worker) = (format!("waiting-status-{name}"), format!("waiting-status-worker-{name}"));
@@ -177,6 +178,10 @@ store_methods! {
             let task = self.poll(json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":0}),
                 "workflow","1.20").await.unwrap()["task"].clone();
             assert_eq!(task["run_id"],run_id);
+            if waiting {
+                Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1")
+                    .bind(run_id).execute(&self.pool).await.unwrap();
+            }
             let (answer,count) = super::sql_counts::measure(self.complete_or_checkpoint(
                 task["task_id"].as_str().unwrap(),json!({"lease_owner":worker,
                     "workflow_task_attempt":task["workflow_task_attempt"],"commands":commands}),
@@ -186,8 +191,8 @@ store_methods! {
             let answer = answer.unwrap();
             assert_eq!(answer["recorded"],true);
             assert_eq!(answer["run_status"],expected);
-            assert_eq!(count.count_prefix("UPDATE workflow_runs SET status='waiting'"),updates,
-                "a completion that leaves its run waiting writes that once: {name}");
+            assert_eq!(count.count_prefix("UPDATE workflow_runs SET status='waiting',seen_through="),updates,
+                "a completion that leaves its run waiting writes what the workflow knew: {name}");
             if name == "activity" {
                 assert_eq!(count.count_prefix("SELECT a.sequence,a.activity_type,r.workflow_instance_id"), 0,
                     "the wait projection must reuse the stored activity's scheduling snapshot");

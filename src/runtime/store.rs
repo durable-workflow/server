@@ -5507,8 +5507,6 @@ where
             resolved_waits: &super::condition_waits::resolved_waits(commands),
             worker: worker.as_ref(),
         };
-        // A signal that arrived after the worker read history holds the end of
-        // the run back, and gets a turn first.
         let order = (0..commands.len())
             .filter(|index| !is_terminal(&commands[*index]))
             .chain((0..commands.len()).filter(|index| is_terminal(&commands[*index])));
@@ -5524,7 +5522,9 @@ where
                 sequence += 1;
                 if !continues {
                     Box::pin(Self::finish_root_cancellation(&mut tx, &run, Some(&task), Some("A cancelled workflow can't continue as new."), None)).await?;
-                } else if Self::waiting_signal(&mut tx, &run_id).await?.is_none() {
+                } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
+                    Self::mark_run_waiting(&mut tx, &run_id).await?;
+                } else {
                     let build = continued_build.as_ref().expect("resolved continue-as-new build");
                     created.push(Box::pin(self.continue_run(&mut tx, &run, &task, command, sequence, build, &external)).await?);
                 }
@@ -5532,10 +5532,23 @@ where
                 Box::pin(self.apply_non_terminal(&mut tx, &apply, index, command, &mut sequence, &mut created))
                     .await
                     .map_err(|error| super::search_attribute_upserts::with_memo_commands(commands, error))?;
+                // The completion leaves the run waiting on what it scheduled
+                // or opened. A prefix checkpoint changes no run status:
+                // Core's markRunWaiting runs only at completion.
+                if matches!(
+                    command["type"].as_str(),
+                    Some("schedule_activity" | "start_timer" | "open_condition_wait" | "open_signal_wait")
+                ) {
+                    Self::mark_run_waiting(&mut tx, &run_id).await?;
+                }
             } else {
                 if too_late.is_none() && Self::cancellation_request(&run)?.is_some() {
                     Box::pin(Self::finish_root_cancellation(&mut tx, &run, Some(&task), None, None)).await?;
-                } else if Self::waiting_signal(&mut tx, &run_id).await?.is_none() {
+                } else if Self::waiting_signal(&mut tx, &run_id).await?.is_some() {
+                    // A signal arrived after the worker read history: give it
+                    // a turn before the close (Server 2.10.0).
+                    Self::mark_run_waiting(&mut tx, &run_id).await?;
+                } else {
                     // Core settles the run's open activities and timers before
                     // the terminal event (Server #1193, workflow#1117); open
                     // children follow their parent-close policies.
@@ -5643,7 +5656,8 @@ where
         if Self::open_run_status(&run_status) {
             let held = commands.iter().any(is_terminal);
             let known = if held { DB::number(&run, super::claims::SEEN_THROUGH)? } else { given };
-            Self::leave_run_waiting(&mut tx, &run_id, known).await?;
+            Self::query("UPDATE workflow_runs SET status='waiting',seen_through=$1 WHERE id=$2")
+                .bind(known).bind(&run_id).execute(&mut *tx).await?;
             run_status = "waiting".into();
         }
         if let Some(worker) = &worker {

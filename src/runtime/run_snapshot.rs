@@ -24,14 +24,14 @@
 //!   determined by what they write, so the entry is patched in place:
 //!   - the history sequence allocator sets `last_history_sequence`, which
 //!     also comes from `Transaction::history_sequences`;
-//!   - [`RUN_WAITING_SQL`] sets `status` and `seen_through`;
+//!   - [`RUN_WAITING_SQL`] sets `status`;
 //!   - [`RUN_STICKY_SQL`] sets `sticky_worker_id` and `sticky_until`.
 //!
 //!   Where the backend patches rows ([`Backend::PATCHES_ROWS`]: MySQL,
 //!   MariaDB and PostgreSQL), the cached row is replaced by a copy holding
 //!   the written values and is still served whole. On SQLite a cached row
-//!   whose counter differs is never served whole, and the other two writes
-//!   drop the run's entry.
+//!   whose counter or status differs is never served whole, and a sticky
+//!   write drops the run's entry.
 //! - **Savepoints.** A continuation savepoint restores the snapshot with the
 //!   transaction's other caches; a rolled-back poll claim clears it.
 //! - **Checked.** In debug and test builds every hit also performs the real
@@ -51,8 +51,8 @@ use std::sync::{
 /// The full run row every snapshot entry holds.
 pub(super) const RUN_ROW_SQL: &str = "SELECT * FROM workflow_runs WHERE id=$1";
 /// The one status write whose result is patched into the snapshot. It is
-/// executed only by [`Store::leave_run_waiting`].
-pub(super) const RUN_WAITING_SQL: &str = "UPDATE workflow_runs SET status='waiting',seen_through=$1 WHERE id=$2";
+/// executed only by [`Store::mark_run_waiting`].
+pub(super) const RUN_WAITING_SQL: &str = "UPDATE workflow_runs SET status='waiting' WHERE id=$1";
 /// The sticky affinity write, patched into the snapshot. It is executed only
 /// by [`Store::record_run_sticky`].
 pub(super) const RUN_STICKY_SQL: &str = "UPDATE workflow_runs SET sticky_worker_id=$1,sticky_until=$2 WHERE id=$3";
@@ -218,12 +218,24 @@ fn writes(kind: usize) -> u64 {
     WRITES[kind].load(Ordering::SeqCst)
 }
 
+struct RunEntry<R> {
+    row: Arc<R>,
+    /// The status this transaction wrote after reading `row`.
+    status: Option<&'static str>,
+}
+
+impl<R> Clone for RunEntry<R> {
+    fn clone(&self) -> Self {
+        Self { row: self.row.clone(), status: self.status }
+    }
+}
+
 /// One transaction's snapshot.
 pub(super) struct Snapshot<DB: Backend> {
     enabled: bool,
     /// The write count of each kind that its entries were read at.
     seen: [u64; KINDS],
-    runs: BTreeMap<String, Arc<DB::Row>>,
+    runs: BTreeMap<String, RunEntry<DB::Row>>,
     /// `FENCE_REGISTRATION`'s answer by namespace and worker.
     registrations: BTreeMap<(String, String), Option<Arc<DB::Row>>>,
     /// Runs with no SDK behavior flag activation at all: a probe through the
@@ -294,7 +306,7 @@ impl<DB: Backend> Snapshot<DB> {
         true
     }
 
-    fn run(&mut self, run_id: &str) -> Option<Arc<DB::Row>> {
+    fn run(&mut self, run_id: &str) -> Option<RunEntry<DB::Row>> {
         if !self.current(RUNS) {
             return None;
         }
@@ -303,7 +315,7 @@ impl<DB: Backend> Snapshot<DB> {
 
     fn seed_run(&mut self, run_id: &str, row: Arc<DB::Row>, before: u64) {
         if self.admit(RUNS, before) {
-            self.runs.insert(run_id.to_owned(), row);
+            self.runs.insert(run_id.to_owned(), RunEntry { row, status: None });
         }
     }
 
@@ -316,9 +328,9 @@ impl<DB: Backend> Snapshot<DB> {
         if !DB::PATCHES_ROWS {
             return false;
         }
-        match DB::patch_column(entry, column, value) {
+        match DB::patch_column(&entry.row, column, value) {
             Some(row) => {
-                *entry = Arc::new(row);
+                entry.row = Arc::new(row);
                 true
             }
             None => false,
@@ -333,15 +345,20 @@ impl<DB: Backend> Snapshot<DB> {
         }
     }
 
-    /// [`RUN_WAITING_SQL`] ran for `run_id`. A row that cannot be patched
-    /// is dropped.
-    fn run_left_waiting(&mut self, run_id: &str, seen_through: i64) {
-        if self.current(RUNS)
-            && !(self.patch_run(run_id, "status", ColumnValue::Text(Some("waiting")))
-                && self.patch_run(run_id, "seen_through", ColumnValue::Integer(seen_through)))
-        {
-            self.runs.remove(run_id);
+    /// [`RUN_WAITING_SQL`] ran for `run_id`.
+    fn run_waiting(&mut self, run_id: &str) -> Result<()> {
+        if !self.current(RUNS) {
+            return Ok(());
         }
+        if let Some(entry) = self.runs.get(run_id) {
+            let stale = entry.status.is_none() && DB::string(&entry.row, "status")? != "waiting";
+            if stale && !self.patch_run(run_id, "status", ColumnValue::Text(Some("waiting"))) {
+                if let Some(entry) = self.runs.get_mut(run_id) {
+                    entry.status = Some("waiting");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [`RUN_STICKY_SQL`] ran for `run_id`. A row that cannot be patched is
@@ -447,24 +464,31 @@ store_methods! {
             return Ok(None);
         };
         // A row is served whole only while every column is current.
+        if entry.status.is_some() {
+            return Ok(None);
+        }
         if let Some(remembered) = tx.history_sequences.get(run_id)
-            && DB::number(&entry, "last_history_sequence").ok() != Some(*remembered)
+            && DB::number(&entry.row, "last_history_sequence").ok() != Some(*remembered)
         {
             return Ok(None);
         }
         if cfg!(debug_assertions) {
             let real = Self::shadow_query(RUN_ROW_SQL).bind(run_id).fetch_optional(&mut **tx).await?;
-            assert_same("run row", Some(row_values::<DB>(&entry)), real.as_ref().map(row_values::<DB>));
+            assert_same("run row", Some(row_values::<DB>(&entry.row)), real.as_ref().map(row_values::<DB>));
         }
-        Ok(Some(entry))
+        Ok(Some(entry.row))
     }
 
-    /// A run's status. A cached row answers it. Otherwise `seed` reads the
-    /// whole row into the snapshot, and without it the narrow read runs.
+    /// A run's status. A cached row answers it, with this transaction's own
+    /// status write applied. Otherwise `seed` reads the whole row into the
+    /// snapshot, and without it the original narrow read runs.
     pub(super) async fn transition_run_status(tx: &mut Transaction<'_, DB>, run_id: &str, seed: bool) -> Result<String> {
         const STATUS: &str = "SELECT status FROM workflow_runs WHERE id=$1";
         if let Some(entry) = tx.snapshot.run(run_id) {
-            let status = DB::string(&entry, "status")?;
+            let status = match entry.status {
+                Some(status) => status.to_owned(),
+                None => DB::string(&entry.row, "status")?,
+            };
             if cfg!(debug_assertions) {
                 let real = Self::shadow_query(STATUS).bind(run_id).fetch_optional(&mut **tx).await?;
                 assert_same("run status", Some(&status), real.map(|row| DB::string(&row, "status")).transpose()?.as_ref());
@@ -479,19 +503,19 @@ store_methods! {
         DB::string(&row, "status")
     }
 
-    /// A narrow read of run columns that no known write changes (neither `status`,
-    /// `seen_through` nor `last_history_sequence`), answered by a cached row.
+    /// A narrow read of run columns that no known write changes (neither
+    /// `status` nor `last_history_sequence`), answered by a cached row.
     pub(super) async fn run_columns(tx: &mut Transaction<'_, DB>, run_id: &str, narrow: &'static str) -> Result<Arc<DB::Row>> {
-        let patchable = narrow.contains("status") || narrow.contains("seen_through") || narrow.contains("last_history_sequence") || narrow.contains('*');
+        let patchable = narrow.contains("status") || narrow.contains("last_history_sequence") || narrow.contains('*');
         debug_assert!(!patchable, "{narrow} reads a column a known write changes");
         if !patchable && let Some(entry) = tx.snapshot.run(run_id) {
             if cfg!(debug_assertions) {
                 let real = Self::shadow_query(narrow).bind(run_id).fetch_optional(&mut **tx).await?;
                 let real = real.ok_or_else(|| super::refuse(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "run_snapshot_row_missing"))?;
-                let (real, cached) = same_columns::<DB>(&real, &entry);
+                let (real, cached) = same_columns::<DB>(&real, &entry.row);
                 assert_same(narrow, cached, real);
             }
-            return Ok(entry);
+            return Ok(entry.row);
         }
         Ok(Arc::new(Self::query(narrow).bind(run_id).fetch_one(&mut **tx).await?))
     }
@@ -514,13 +538,10 @@ store_methods! {
         DB::number(&row, "last_history_sequence")
     }
 
-    /// [`RUN_WAITING_SQL`]: the run waits, and its workflow knows the
-    /// history up to `seen_through`. Messages that come now carry that
-    /// (`docs/contracts/workflow-messages.md`). Patched into the snapshot.
-    pub(super) async fn leave_run_waiting(tx: &mut Transaction<'_, DB>, run_id: &str, seen_through: i64) -> Result<()> {
-        Self::query(RUN_WAITING_SQL).bind(seen_through).bind(run_id).execute(&mut **tx).await?;
-        tx.snapshot.run_left_waiting(run_id, seen_through);
-        Ok(())
+    /// [`RUN_WAITING_SQL`], patched into the snapshot.
+    pub(super) async fn mark_run_waiting(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
+        Self::query(RUN_WAITING_SQL).bind(run_id).execute(&mut **tx).await?;
+        tx.snapshot.run_waiting(run_id)
     }
 
     /// [`RUN_STICKY_SQL`]: the run keeps `owner`'s affinity until `until`,
@@ -606,7 +627,7 @@ store_methods! {
         // remembered is current; otherwise a current cached row's is.
         let last = match tx.history_sequences.get(run_id).copied() {
             Some(remembered) => Some(remembered),
-            None => tx.snapshot.run(run_id).and_then(|entry| DB::number(&entry, "last_history_sequence").ok()),
+            None => tx.snapshot.run(run_id).and_then(|entry| DB::number(&entry.row, "last_history_sequence").ok()),
         };
         let before = writes(ACTIVATIONS);
         let found = Self::has_sdk_behavior_activation_through(&mut **tx, run_id, cutoff).await?;

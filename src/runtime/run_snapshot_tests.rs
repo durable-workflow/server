@@ -41,9 +41,9 @@ store_methods! {
         // backend patches rows, so is the row, which the debug check compares
         // with a fresh read; elsewhere the row is read again.
         let reread = usize::from(!DB::PATCHES_ROWS);
-        Self::leave_run_waiting(&mut tx, run_id, 2).await.unwrap();
+        Self::mark_run_waiting(&mut tx, run_id).await.unwrap();
         let (read, counts) = super::sql_counts::measure(Self::transition_run_status(&mut tx, run_id, false)).await;
-        assert_eq!((read.unwrap().as_str(), counts.total()), ("waiting", reread));
+        assert_eq!((read.unwrap().as_str(), counts.total()), ("waiting", 0));
         let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
         assert_eq!((status(&row.unwrap()).as_str(), counts.count(RUN_ROW_SQL)), ("waiting", reread));
 
@@ -90,7 +90,7 @@ store_methods! {
         // status is undone with the database's. A write inside it drops the
         // restored entries, which are then read again.
         let saved = tx.continuation_savepoint().await.unwrap();
-        Self::leave_run_waiting(&mut tx, run_id, 2).await.unwrap();
+        Self::mark_run_waiting(&mut tx, run_id).await.unwrap();
         tx.rollback_continuation(saved).await.unwrap();
         let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
         assert_eq!((status(&row.unwrap()), counts.total()), ("waiting".to_owned(), 0));
@@ -345,8 +345,8 @@ fn every_cached_table_write_is_observed() {
     // Known writes run only where the snapshot is patched for them.
     for (path, source) in &files {
         if path != "runtime/run_snapshot.rs" {
-            assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_WAITING_SQL)), "{path}: use Store::leave_run_waiting");
-            assert!(!source.contains("RUN_WAITING_SQL"), "{path}: use Store::leave_run_waiting");
+            assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_WAITING_SQL)), "{path}: use Store::mark_run_waiting");
+            assert!(!source.contains("RUN_WAITING_SQL"), "{path}: use Store::mark_run_waiting");
             assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_STICKY_SQL)), "{path}: use Store::record_run_sticky");
             assert!(!source.contains("RUN_STICKY_SQL"), "{path}: use Store::record_run_sticky");
         }
