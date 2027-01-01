@@ -133,17 +133,8 @@ async fn wait_for(app: &Router, run: &Value, event_type: &str) -> Value {
     }
 }
 
-/// A waiting acknowledgment, so a later member's close cannot coalesce into
-/// the wakeup the test already consumed.
-async fn acknowledge_waiting(app: &Router, task: &Value) {
-    let (status, body) = request(app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
-        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
-            "failure": {"type": "WorkflowTaskWaitingForHistory", "message": "waiting on the mixed barrier"}})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-}
-
 #[tokio::test]
-async fn activity_timer_and_child_wake_the_parent_once_after_every_member_across_a_cold_reopen() {
+async fn one_ready_task_brings_the_ends_of_an_activity_a_timer_and_a_child_across_a_cold_reopen() {
     let database = TestDatabase::new().await;
     let first = database.open().await.unwrap();
     let app = router(first.clone());
@@ -161,12 +152,11 @@ async fn activity_timer_and_child_wake_the_parent_once_after_every_member_across
         assert_eq!(scheduled[0]["payload"]["parallel_group_path"], commands[index]["parallel_group_path"], "{event_type}");
         assert_eq!(scheduled[0]["payload"]["parallel_group_id"], "parallel-calls:1:3");
     }
-    // The fired timer alone does not wake the parent.
-    assert_eq!(ready_parent_tasks(&database, &run).await, 0);
+    assert_eq!(ready_parent_tasks(&database, &run).await, 1);
     let task = poll(&app, "parent-worker", "activity").await;
     let completed = complete_activity(&app, &task).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
-    assert_eq!(ready_parent_tasks(&database, &run).await, 0);
+    assert_eq!(ready_parent_tasks(&database, &run).await, 1);
     drop(app);
     first.close().await;
 
@@ -205,7 +195,7 @@ async fn a_failed_child_member_wakes_at_once_and_so_does_a_later_activity_succes
     assert_eq!(ready_parent_tasks(&database, &run).await, 1);
     let resumed = poll(&app, "parent-worker", "workflow").await;
     assert_eq!(events(&resumed["history_events"], "ChildRunFailed").len(), 1);
-    acknowledge_waiting(&app, &resumed).await;
+    still_waiting(&app, &resumed).await;
     let task = poll(&app, "parent-worker", "activity").await;
     let completed = complete_activity(&app, &task).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
@@ -215,7 +205,7 @@ async fn a_failed_child_member_wakes_at_once_and_so_does_a_later_activity_succes
 }
 
 #[tokio::test]
-async fn settle_waits_for_every_outcome_after_a_child_failure() {
+async fn each_outcome_of_a_settle_group_wakes_the_parent() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -226,7 +216,7 @@ async fn settle_waits_for_every_outcome_after_a_child_failure() {
     assert_eq!(admitted.0, StatusCode::OK, "{}", admitted.1);
     let child_task = child_poll(&app).await;
     assert_eq!(finish_task(&app, &child_task, fail_child()).await.0, StatusCode::OK);
-    assert_eq!(ready_parent_tasks(&database, &run).await, 0, "settle waits for the open activity");
+    still_waiting(&app, &poll(&app, "parent-worker", "workflow").await).await;
     let task = poll(&app, "parent-worker", "activity").await;
     let failed = fail_activity(&app, &task).await;
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
@@ -311,7 +301,7 @@ async fn a_child_only_barrier_nested_in_a_mixed_group_is_admitted_and_duplicate_
     let second = child_poll(&app).await;
     assert_eq!(finish_task(&app, &first, done(2)).await.0, StatusCode::OK);
     assert_eq!(finish_task(&app, &second, done(3)).await.0, StatusCode::OK);
-    assert_eq!(ready_parent_tasks(&database, &run).await, 0, "the activity member is still open");
+    assert_eq!(ready_parent_tasks(&database, &run).await, 1);
     let task = poll(&app, "parent-worker", "activity").await;
     assert_eq!(complete_activity(&app, &task).await.0, StatusCode::OK);
     assert_eq!(ready_parent_tasks(&database, &run).await, 1);
@@ -377,7 +367,7 @@ async fn nested_child_only_barriers_work_across_policies_outcomes_and_cold_reope
     let c1 = child_poll(&app).await;
     let c2 = child_poll(&app).await;
     assert_eq!(finish_task(&app, &c1, done(1)).await.0, StatusCode::OK);
-    assert_eq!(ready_parent_tasks(&database, &run).await, 0);
+    assert_eq!(ready_parent_tasks(&database, &run).await, 1);
     drop(app);
     first.close().await;
 
@@ -385,7 +375,7 @@ async fn nested_child_only_barriers_work_across_policies_outcomes_and_cold_reope
     let app = router(second.clone());
     let c3 = child_poll(&app).await;
     assert_eq!(finish_task(&app, &c2, done(2)).await.0, StatusCode::OK);
-    assert_eq!(ready_parent_tasks(&database, &run).await, 0);
+    assert_eq!(ready_parent_tasks(&database, &run).await, 1);
     assert_eq!(finish_task(&app, &c3, done(3)).await.0, StatusCode::OK);
     assert_eq!(ready_parent_tasks(&database, &run).await, 1);
     let resumed = poll(&app, "parent-worker", "workflow").await;
@@ -434,29 +424,21 @@ async fn nested_child_only_barriers_work_across_policies_outcomes_and_cold_reope
             assert_eq!(cooperative_finish(&app, &c2, fail_child()).await.0, StatusCode::OK, "{name}");
         }
 
-        if policy == "settle" {
-            assert_eq!(ready_parent_tasks(&database, &run).await, 0, "{name}: settle waits for remaining children");
-            assert_eq!(cooperative_finish(&app, &c1, done(1)).await.0, StatusCode::OK, "{name}");
-            assert_eq!(ready_parent_tasks(&database, &run).await, 0, "{name}: settle still waits for third child");
-            assert_eq!(cooperative_finish(&app, &c3, done(3)).await.0, StatusCode::OK, "{name}");
-            assert_eq!(ready_parent_tasks(&database, &run).await, 1, "{name}: settle wakes once all three end");
-        } else {
-            assert_eq!(ready_parent_tasks(&database, &run).await, 1, "{name}: wakes immediately on first error");
-            if policy == "cancel_remaining" {
-                let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-                let requests = events(&history, "ChildCancellationRequested");
-                assert_eq!(requests.len(), 2, "{name}: both outer and inner siblings must be cancelled: {history}");
-                for req in &requests {
-                    assert_eq!(req["payload"]["parallel_group_policy"], "cancel_remaining", "{name}: {req}");
-                }
+        if policy == "cancel_remaining" {
+            let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+            let requests = events(&history, "ChildCancellationRequested");
+            assert_eq!(requests.len(), 2, "{name}: both outer and inner siblings must be cancelled: {history}");
+            for req in &requests {
+                assert_eq!(req["payload"]["parallel_group_policy"], "cancel_remaining", "{name}: {req}");
             }
-            let resumed = cooperative_poll(&app, "cooperative-parent", "test", "workflow").await;
-            acknowledge_waiting(&app, &resumed).await;
-            // The workflow may wait for a later sibling by itself.
-            if policy == "propagate" {
-                assert_eq!(cooperative_finish(&app, &c1, done(1)).await.0, StatusCode::OK, "{name}");
-                assert_eq!(cooperative_finish(&app, &c3, done(3)).await.0, StatusCode::OK, "{name}");
-                assert!(cooperative_poll(&app, "cooperative-parent", "test", "workflow").await.is_object(), "{name}");
+        }
+        let resumed = cooperative_poll(&app, "cooperative-parent", "test", "workflow").await;
+        still_waiting(&app, &resumed).await;
+        if policy != "cancel_remaining" {
+            for (child, value) in [(&c1, 1), (&c3, 3)] {
+                assert_eq!(cooperative_finish(&app, child, done(value)).await.0, StatusCode::OK, "{name}");
+                let resumed = cooperative_poll(&app, "cooperative-parent", "test", "workflow").await;
+                still_waiting(&app, &resumed).await;
             }
         }
         runtime.close().await;

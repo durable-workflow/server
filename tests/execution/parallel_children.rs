@@ -111,7 +111,7 @@ fn check_paths(history: &Value, commands: &Value) {
 }
 
 #[tokio::test]
-async fn flat_children_keep_original_ids_out_of_order_results_and_one_cold_barrier_wakeup() {
+async fn flat_children_keep_original_ids_and_out_of_order_results_across_cold_nodes() {
     let database = TestDatabase::new().await;
     let first = database.open().await.unwrap();
     let app = router(first.clone());
@@ -163,11 +163,11 @@ async fn flat_children_keep_original_ids_out_of_order_results_and_one_cold_barri
             .0,
         StatusCode::OK
     );
-    assert!(poll(&app_a, "parent-worker", "workflow").await.is_null());
+    still_waiting(&app_a, &poll(&app_a, "parent-worker", "workflow").await).await;
     assert_eq!(parent_tasks(&database, &run, "ready").await, 0);
     observed(&app_a, &run, 2).await;
-    // Competing nodes close the remaining members. The parent transition lock
-    // must make exactly one ready resume observe the complete barrier.
+    // Competing nodes end the remaining members. The parent transition lock
+    // must make exactly one ready task bring both ends.
     let (a, b) = tokio::join!(
         finish_task(&app_a, &tasks[0], done(9007199254740993)),
         finish_task(&app_b, &tasks[1], done(9007199254740994))
@@ -430,9 +430,9 @@ async fn retried_and_continued_members_keep_the_original_call_path_and_barrier()
             json!([{"type":"continue_as_new"}])
         };
         assert_eq!(finish_task(&app, &member, next).await.0, StatusCode::OK);
-        assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow' AND status='ready' AND ready_origin_at=available_at").await, 1,
-            "The replacement child admission keeps its exact eligibility origin.");
-        assert!(poll(&app, "parent-worker", "workflow").await.is_null());
+        assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_tasks WHERE task_type='workflow' AND status='ready' AND ready_origin_at=available_at").await, 2,
+            "The parent's task and the replacement child's keep their exact eligibility origin.");
+        still_waiting(&app, &poll(&app, "parent-worker", "workflow").await).await;
         check_paths(
             &run_history(&app, &run["workflow_id"], &run["run_id"]).await,
             &commands,
@@ -502,37 +502,6 @@ async fn one_and_full_batch_child_barriers_have_bounded_wait_inventory() {
         runtime.close().await;
         database.remove().await;
     }
-}
-
-#[tokio::test]
-async fn stale_open_wait_does_not_hold_a_completed_child_barrier() {
-    let database = TestDatabase::new().await;
-    let runtime = database.open().await.unwrap();
-    let app = router(runtime.clone());
-    workers(&app).await;
-    let run = start(&app, "stale-child-wait").await;
-    let initial = poll(&app, "parent-worker", "workflow").await;
-    let admitted = finish_task(&app, &initial, children(2)).await;
-    assert_eq!(admitted.0, StatusCode::OK, "{}", admitted.1);
-
-    let first = child_poll(&app).await;
-    let closed = finish_task(&app, &first, done(1)).await;
-    assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
-    assert_eq!(parent_tasks(&database, &run, "ready").await, 0);
-    database.execute("UPDATE workflow_run_waits SET status='open' WHERE kind='child' AND source_status='completed'").await;
-
-    let second = child_poll(&app).await;
-    let closed = finish_task(&app, &second, done(2)).await;
-    assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
-    assert_eq!(parent_tasks(&database, &run, "ready").await, 1);
-    let resume = poll(&app, "parent-worker", "workflow").await;
-    assert_eq!(resume["run_id"], run["run_id"]);
-    let completed = finish_task(&app, &resume, done(3)).await;
-    assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
-    assert!(poll(&app, "parent-worker", "workflow").await.is_null());
-
-    runtime.close().await;
-    database.remove().await;
 }
 
 #[tokio::test]

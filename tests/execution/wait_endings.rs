@@ -451,10 +451,10 @@ impl<'a> Case<'a> {
                 self.fire(at.unwrap_or(self.base + index as i64)).await;
             }
         }
-        // A group goes on with its last member only.
+        // Each end wakes the workflow, and the last one lets it go on.
         match (self.stands, self.arrives) {
             (AllWithStep | Nested, Arrives::Timer | Arrives::Child | Arrives::Activity) => {
-                self.no_task().await?;
+                self.turn().await?;
                 self.signal().await;
             }
             (Nested, Arrives::Limit) => {

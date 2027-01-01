@@ -1991,7 +1991,7 @@ is refused again backs off for longer.
 Native Server accepts condition waits as members of an `all` group. Each
 condition resolves when its predicate succeeds or its timeout expires. A
 signal can reevaluate an open condition and reopen it at the same group
-position if its predicate is still false. The barrier releases after all
+position if its predicate is still false. The group is done when all
 members have resolved.
 
 Native Server returns `grouped_condition_waits` version 1 at registration to

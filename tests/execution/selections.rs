@@ -496,7 +496,11 @@ async fn recover_selected_child(nested: bool) {
         json!([{"type":"complete_workflow","result":envelope(Payload::Long(7))}])).await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     if nested {
-        assert!(poll(&app, "selection-parent-worker", "workflow").await.is_null());
+        let woken = poll(&app, "selection-parent-worker", "workflow").await;
+        let (status, acknowledged) = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", woken["task_id"].as_str().unwrap()),
+            json!({"lease_owner": woken["lease_owner"], "workflow_task_attempt": woken["workflow_task_attempt"],
+                "failure": {"type": "WorkflowTaskWaitingForHistory", "message": "Waiting for the original child.", "selection_handle": handle}})).await;
+        assert_eq!(status, StatusCode::OK, "{acknowledged}");
         let summary = observe_selection(&database, &app, &started).await;
         assert_eq!(summary["liveness_state"], "waiting_for_child");
         let second = poll(&app, "selection-child-worker", "workflow").await;
@@ -575,7 +579,7 @@ async fn selected_child_group_wins_only_when_its_last_child_finishes() {
             json!([{"type":"complete_workflow","result":envelope(Payload::Long(value))}])).await;
         assert_eq!(status, StatusCode::OK, "{completed}");
         if value == 4 {
-            assert!(poll(&app, "selection-parent-worker", "workflow").await.is_null());
+            still_waiting(&app, &poll(&app, "selection-parent-worker", "workflow").await).await;
             let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;
             assert!(history.as_array().unwrap().iter().all(|event| event["event_type"] != "SelectionResolved"));
         }

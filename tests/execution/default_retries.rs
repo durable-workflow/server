@@ -276,14 +276,15 @@ fn member(mut command: Value, index: usize) -> Value {
 }
 
 #[tokio::test]
-async fn a_group_waits_for_a_member_that_is_retried() {
+async fn a_retry_of_a_group_member_does_not_wake_the_workflow() {
     let mut other = act(json!({}));
     other["activity_type"] = json!("other");
     let case = Case::with("group", json!([member(act(json!({})), 0), member(other, 1)])).await;
     let (mut done, mut failures) = (0, 0);
     while done < 2 {
         let task = case.claim().await;
-        if task["activity_type"] == "act" && failures < 12 {
+        let fails = task["activity_type"] == "act" && failures < 12;
+        if fails {
             case.fail(&task, json!({})).await;
             failures += 1;
         } else {
@@ -291,7 +292,11 @@ async fn a_group_waits_for_a_member_that_is_retried() {
             done += 1;
         }
         if done < 2 {
-            assert_eq!(poll(&case.app, "worker", "workflow").await, Value::Null, "after {failures} failures");
+            let woken = poll(&case.app, "worker", "workflow").await;
+            assert_eq!(woken.is_null(), fails, "after {failures} failures: {woken}");
+            if !fails {
+                still_waiting(&case.app, &woken).await;
+            }
         }
     }
     assert!(poll(&case.app, "worker", "workflow").await["task_id"].is_string());
