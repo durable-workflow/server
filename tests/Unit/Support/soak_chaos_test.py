@@ -215,6 +215,20 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
         runner.client = Mock(metrics=SOAK.SoakMetrics(started_by_shape={"fanout": 3, "update-race": 2}, completed_by_shape={"fanout": 1}))
         self.assertEqual(runner._check_shapes(), ["none of the 2 update-race runs completed"])
 
+    def test_an_activity_waits_for_a_cancellation_that_comes_late(self) -> None:
+        clock = [0.0]
+        runner = SOAK.SoakRunner.__new__(SOAK.SoakRunner)
+        runner.stop_workers = Mock(is_set=Mock(return_value=False))
+        runner.record_trace = False
+        runner._get_token = lambda _worker: "token"
+        runner.client = Mock(call=lambda *_args, **_options: (200, {"status": "cancelled" if clock[0] > 40 else "running"}))
+        with (
+            patch.object(SOAK.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(SOAK.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+        ):
+            self.assertTrue(runner._wait_for_cancellation("run", "worker", "token", "task", "attempt"))
+        self.assertGreater(clock[0], 40)
+
     def test_every_applied_update_gets_its_answer(self) -> None:
         def updates(kind: str, *ids: str) -> list[dict[str, object]]:
             return [{"event_type": kind, "payload": {"update_id": update_id}} for update_id in ids]
