@@ -641,16 +641,6 @@ fn after(seconds: i64) -> DateTime<Utc> {
     now() + chrono::Duration::seconds(seconds)
 }
 
-/// As PHP's `ActivityTaskController::poll` (since 2.11.0): an activity poll
-/// answer carries `server_time`, the clock its lease expiry is measured
-/// against. Published SDKs refuse a claimed activity without it.
-pub(super) fn activity_server_time(kind: &str, mut answer: Value) -> Value {
-    if kind == "activity" {
-        answer["server_time"] = json!(super::activity_lease_renewal::micros(now()));
-    }
-    answer
-}
-
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -2951,7 +2941,7 @@ where
             && let Some(fence) = fence.as_ref()
             && let Some(task) = Box::pin(self.replay_activity_poll_read_only_on(admission.get(), &body, fence, true)).await?
         {
-            return Ok(activity_server_time(kind, json!({"task":task,"poll_status":"leased","server_capabilities":capabilities_slot()})));
+            return Ok(json!({"task":task,"poll_status":"leased","server_capabilities":capabilities_slot()}));
         }
         // A workflow poll's request ID replays its last deliverable answer,
         // after the registration checks that come first in PHP.
@@ -3005,8 +2995,7 @@ where
             // Register the notification before probing.
             let wake = self.wake.notified();
             if self.stopping() {
-                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
-                    .map(|answer| activity_server_time(kind, answer));
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
             }
             let first_probe = std::mem::take(&mut first);
             let first_activity_fence = fence.as_ref().filter(|_| first_probe && can_probe_activity_first
@@ -3041,8 +3030,7 @@ where
                                 super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::WorkflowReadSlot).await;
                             }
                             let Some(connection) = self.probe_reads(first_probe, deadline).await? else {
-                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
-                                    .map(|answer| activity_server_time(kind, answer));
+                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
                             };
                             let reads = reads.insert(connection);
                             let (holds, row) = Box::pin(self.worker_poll_fence_check(reads.get(), fence, worker_id)).await?;
@@ -3054,8 +3042,7 @@ where
                     let ready = if current && !first_probe {
                         if reads.is_none() {
                             let Some(connection) = self.probe_connection_by(deadline).await? else {
-                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
-                                    .map(|answer| activity_server_time(kind, answer));
+                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
                             };
                             reads = Some(connection);
                         }
@@ -3107,18 +3094,16 @@ where
                     super::history_pages::compress(&mut task, encoding)?;
                     let mut answer = leased_answer(task);
                     answer["server_capabilities"] = capabilities_slot();
-                    return Ok(activity_server_time(kind, answer));
+                    return Ok(answer);
                 }
                 Ok(PollProbe::Nothing) => {}
             }
             if tokio::time::Instant::now() >= deadline {
-                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
-                    .map(|answer| activity_server_time(kind, answer));
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
             }
             let changed = if cross_kind.is_some() {
                 let Some(mut reads) = self.probe_connection_by(deadline).await? else {
-                    return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
-                        .map(|answer| activity_server_time(kind, answer));
+                    return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
                 };
                 let changed = Box::pin(self.poll_queue_changed(reads.get(), &body, kind, &mut cross_kind)).await;
                 reads.finish().await;
@@ -3127,8 +3112,7 @@ where
                 false
             };
             if changed && tokio::time::Instant::now() < deadline {
-                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "task_queue_changed", encoding)).await
-                    .map(|answer| activity_server_time(kind, answer));
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "task_queue_changed", encoding)).await;
             }
             // `LongPoller::until`: only a poll that would wait takes a wait
             // slot, and answers 429 when none is free (Server #982).

@@ -880,8 +880,8 @@ pub(super) async fn finish_answer(mut response: Response, worker: bool, header: 
 /// unsized bodies pass through unchanged rather than being buffered.
 const WORKER_ENVELOPE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// PHP's `WorkerProtocol::json`: every worker-plane JSON object answer
-/// carries `protocol_version` and `server_capabilities`, each set only when
+/// Every worker-plane JSON object answer carries `protocol_version`,
+/// `server_capabilities` and `server_time`, each set only when
 /// the handler left it out or null (`??=`), so a non-null value is never
 /// changed (server#1001). A missing member is appended before the body's
 /// closing brace, as PHP appends it, and the other bytes are kept; numbers
@@ -912,7 +912,7 @@ async fn worker_protocol_envelope(response: Response) -> Response {
 }
 
 /// The body with each missing or null envelope member set, or `None` when it
-/// is not a UTF-8 JSON object or already has both members.
+/// is not a UTF-8 JSON object or already has all of them.
 fn complete_worker_envelope(bytes: &[u8]) -> Option<Vec<u8>> {
     // A body that is not UTF-8 is not JSON; it passes through unchanged.
     let text = std::str::from_utf8(bytes).ok()?;
@@ -920,9 +920,11 @@ fn complete_worker_envelope(bytes: &[u8]) -> Option<Vec<u8>> {
     let ObjectMembers(members) = serde_json::from_str(text).ok()?;
     // Each value is made only when it is set; the capabilities are a slot
     // the digest layer writes (#1916).
-    let envelope: [(&str, fn() -> Value); 2] = [
+    let envelope: [(&str, fn() -> Value); 3] = [
         ("protocol_version", || json!(super::WORKER_PROTOCOL_VERSION)),
         ("server_capabilities", capabilities_slot),
+        // A lease or a deadline lasts from here, not by the worker's clock.
+        ("server_time", || json!(super::activity_lease_renewal::micros(super::store::now()))),
     ];
     // As in PHP's decoded array, the last of duplicate names is the value.
     let value = |name: &str| {
@@ -3327,8 +3329,7 @@ async fn strict_activity_poll(
         let whole = remaining.as_secs();
         tokio::time::sleep(remaining - std::time::Duration::from_secs(whole)).await;
         if whole == 0 {
-            let mut empty = super::store::activity_server_time("activity",
-                json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities_slot()}));
+            let mut empty = json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities_slot()});
             empty["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
             return Ok(Json(empty).into_response());
         }
@@ -4220,6 +4221,8 @@ mod worker_envelope_tests {
         let body: Value = serde_json::from_str(&completed).unwrap();
         assert_eq!(body["protocol_version"], super::super::WORKER_PROTOCOL_VERSION);
         assert_eq!(body["server_capabilities"], capabilities());
+        let time = chrono::DateTime::parse_from_rfc3339(body["server_time"].as_str().unwrap()).unwrap();
+        assert!((chrono::Utc::now() - time.to_utc()).num_seconds().abs() < 60, "{body}");
         // The original members keep their exact bytes and order.
         assert!(completed.starts_with(r#"{"task":null,"poll_status":"empty","protocol_version":"#));
         // A handler's own server_capabilities is kept; only the version is added.
@@ -4235,7 +4238,7 @@ mod worker_envelope_tests {
 
     #[test]
     fn complete_bodies_and_non_objects_are_left_alone() {
-        assert_eq!(complete(r#"{"protocol_version":"1.20","server_capabilities":{}}"#), None);
+        assert_eq!(complete(r#"{"protocol_version":"1.20","server_capabilities":{},"server_time":"t"}"#), None);
         for body in [r#"[1,2]"#, r#""text""#, "42", "null", "{not json", ""] {
             assert_eq!(complete(body), None, "{body}");
         }
@@ -4268,11 +4271,11 @@ mod worker_envelope_tests {
         assert!(completed.starts_with(r#"{"big":123456789012345678901234567890,"protocol_version":"1.20","#), "{completed}");
         // A non-null value, even a falsy one, is never replaced.
         for value in [r#""""#, "false", "0", "{}", "[]"] {
-            let body = format!(r#"{{"protocol_version":{value},"server_capabilities":{value}}}"#);
+            let body = format!(r#"{{"protocol_version":{value},"server_capabilities":{value},"server_time":{value}}}"#);
             assert_eq!(complete(&body), None, "{body}");
         }
         // The last of duplicate names decides, as in PHP's decoded array.
-        assert_eq!(complete(r#"{"protocol_version":null,"protocol_version":"1.7","server_capabilities":{}}"#), None);
+        assert_eq!(complete(r#"{"protocol_version":null,"protocol_version":"1.7","server_capabilities":{},"server_time":"t"}"#), None);
         let completed = complete(r#"{"protocol_version":"1.7","protocol_version":null,"server_capabilities":{}}"#).unwrap();
         assert!(!completed.contains("1.7"), "{completed}");
     }
