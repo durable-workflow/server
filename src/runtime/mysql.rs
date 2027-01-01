@@ -302,10 +302,15 @@ fn changes() -> impl Iterator<Item = &'static str> {
     STEP.lines().filter_map(|line| line.strip_suffix(';'))
 }
 
-/// The columns that the step drops, as [`parts`] names them.
-fn dropped_columns() -> Vec<String> {
+/// The columns that the step drops, each as [`parts`] names it and as it names
+/// the check of its JSON, which goes with the column. MySQL lists that check as
+/// a constraint of the table, and MariaDB in the column's own line.
+fn dropped_columns() -> Vec<(String, String)> {
     changes().filter_map(|change| change.strip_prefix("ALTER TABLE ")?.split_once(' ')).flat_map(|(table, parts)| {
-        parts.split(',').filter_map(move |part| Some(format!("{table}: {} ", part.strip_prefix("DROP COLUMN ")?)))
+        parts.split(',').filter_map(move |part| {
+            let column = part.strip_prefix("DROP COLUMN ")?;
+            Some((format!("{table}: {column} "), format!(" CHECK (json_valid({column}))")))
+        })
     }).collect()
 }
 
@@ -336,7 +341,10 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     previous.recorded(&applied(connection).await?)?;
     let dropped = dropped_columns();
     let mut actual = parts(&tables(connection, flavor).await?);
-    actual.retain(|part| !dropped.iter().any(|column| part.name.starts_with(column)));
+    actual.retain(|part| !dropped.iter().any(|(column, check)| {
+        let table = column.split_once(' ').map_or("", |(table, _)| table);
+        part.name.starts_with(column) || part.name.starts_with(&format!("{table} CONSTRAINT ")) && part.name.ends_with(check)
+    }));
     compare(&parts(&flavor.tables()), &actual)?;
     Ok(resumed)
 }
@@ -1728,7 +1736,10 @@ mod tests {
                     let (table, parts) = change.strip_prefix("ALTER TABLE ").unwrap().split_once(' ').unwrap();
                     let parts: Vec<String> = parts.split(',').map(|part| match part.strip_prefix("DROP INDEX ") {
                         Some(index) => format!("ADD INDEX {index} (created_at)"),
-                        None => format!("ADD COLUMN {} varchar(26)", part.strip_prefix("DROP COLUMN ").unwrap()),
+                        None => {
+                            let column = part.strip_prefix("DROP COLUMN ").unwrap();
+                            format!("ADD COLUMN {column} text CHECK (json_valid({column}))")
+                        }
                     }).collect();
                     vec![format!("ALTER TABLE {table} {}", parts.join(","))]
                 }
