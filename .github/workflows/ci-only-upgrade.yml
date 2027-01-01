@@ -1,0 +1,51 @@
+name: Upgrade from 3.84.0 to the candidate of 3.85.0
+on:
+  push:
+    branches: [general/ci-only-rc-385-upgrade]
+permissions:
+  actions: read
+  contents: read
+  packages: read
+jobs:
+  upgrade:
+    name: Upgrade (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, pgsql, mysql, mariadb]
+    env:
+      NATIVE_RUST_IMAGE: general-srv374-385:rc2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+          run-id: 53137951860
+          github-token: ${{ github.token }}
+      - name: Load the candidate and take its executable
+        run: |
+          set -euo pipefail
+          docker load -i "$RUNNER_TEMP/image/image.tar.gz"
+          [ "$(docker image inspect "$NATIVE_RUST_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = 2ce47be68a4fc67b0643996a0fd0275e0608d651 ]
+          id=$(docker create "$NATIVE_RUST_IMAGE")
+          docker cp "$id:/usr/local/bin/durable-workflow-server" ./server-under-test
+          docker rm "$id"
+      - name: Upgrade
+        env:
+          DATABASE: ${{ matrix.database }}
+        run: |
+          set -euo pipefail
+          # The candidate's image is here already and in no registry.
+          sed -i 's/str(pull), os.environ\["NATIVE_RUST_IMAGE"\], DATABASE/str(pull), DATABASE/' scripts/ci/schema_upgrade.py
+          SERVER_BIN=$PWD/server-under-test python3 scripts/ci/schema_upgrade.py "$DATABASE"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: upgrade-${{ matrix.database }}
+          path: upgrade-evidence
+          if-no-files-found: ignore
