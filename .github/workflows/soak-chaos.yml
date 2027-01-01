@@ -1,9 +1,6 @@
 name: Multi-Replica Chaos Soak
 
 on:
-  schedule:
-    # Weekly Sunday morning opt-in run when DW_SOAK_CHAOS_ENABLED=true.
-    - cron: "17 7 * * 0"
   workflow_dispatch:
     inputs:
       server_ref:
@@ -67,9 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: perf-soak
     if: >-
-      github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'schedule' && vars.DW_SOAK_CHAOS_ENABLED == 'true'))
+      github.repository == 'durable-workflow/server' && github.ref == 'refs/heads/main'
     timeout-minutes: 120
 
     steps:
