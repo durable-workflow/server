@@ -1,5 +1,4 @@
 //! Bounded two-member selection, with a durable first committed winner.
-use super::all_groups::GroupState;
 use super::transaction::Transaction;
 use super::{Result, backend::Backend, memo_limits::COMMAND_BATCH_SIZE, refuse, store::Store};
 use axum::http::StatusCode;
@@ -536,7 +535,7 @@ where
             let group = metadata(payload, "child")?;
             // The last child of a group ends it.
             if (*kind == "ChildRunCompleted" || super::all_groups::settles(&group))
-                && (ends[index + 1..].iter().any(|(later, ..)| *later != "TimerFired") || Self::group_state(tx, run_id, &group).await? != GroupState::Closed)
+                && (ends[index + 1..].iter().any(|(later, ..)| *later != "TimerFired") || !Self::selected_children_ended(tx, run_id, &group).await?)
             {
                 continue;
             }
@@ -573,14 +572,25 @@ where
         Ok(true)
     }
 
-    /// Wakes the workflow after a member's close, or returns `None` when
-    /// published PHP's `ParallelChildGroup::shouldWakeParentOnClosure` would
-    /// not: a successful close inside an all-of group waits until every
-    /// member of every enclosing group has closed successfully, as long as the
-    /// workflow waits for the group. A failed
-    /// member wakes it at once, except inside a `settle` group (.github#232),
-    /// which waits until every member has an outcome. Selections resolve
-    /// their own winner.
+    /// Whether the children that this race counts as one member have all
+    /// completed, or have any outcome if they settle.
+    pub(super) async fn selected_children_ended(tx: &mut Transaction<'_, DB>, run_id: &str, metadata: &Value) -> Result<bool> {
+        let Some(entry) = selection(metadata).filter(|entry| entry["selection_member_kind"] == "group") else {
+            return Ok(true);
+        };
+        let base = entry["selection_member_base_sequence"].as_i64().ok_or_else(unqualified)?;
+        let size = entry["selection_member_size"].as_i64().ok_or_else(unqualified)?;
+        let settles = super::all_groups::settles(metadata);
+        let ended = Self::query("SELECT status FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence>=$2 AND sequence<$3")
+            .bind(run_id).bind(base).bind(base + size).fetch_all(&mut **tx).await?.iter()
+            .map(|call| DB::string(call, "status")).collect::<Result<Vec<_>>>()?.iter()
+            .filter(|status| *status == "completed" || settles && matches!(status.as_str(), "failed" | "cancelled" | "terminated")).count();
+        Ok(ended as i64 == size)
+    }
+
+    /// Wakes the workflow after a member's end, whatever the other members do:
+    /// it can wait for this one by itself, and the Server doesn't know that
+    /// (#2391).
     pub(super) async fn selection_resume(
         tx: &mut Transaction<'_, DB>,
         run_id: &str,
@@ -590,13 +600,6 @@ where
         successful: bool,
     ) -> Result<Option<String>> {
         Self::cancel_remaining_siblings(tx, run_id, metadata, successful).await?;
-        if metadata.get("parallel_group_id").is_some()
-            && (successful || super::all_groups::settles(metadata))
-            && !is_selection(metadata)
-            && Self::group_state(tx, run_id, metadata).await? == GroupState::Open
-        {
-            return Ok(None);
-        }
         let grouped_activity = if super::all_groups::records_member_wake(metadata, "activity")
             && Self::group_wakes_enabled(tx, run_id).await?
         {

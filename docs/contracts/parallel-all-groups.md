@@ -21,13 +21,11 @@ normalization must not flatten away the worker's replay structure.
 Each activity/timer retains its own durable identity, original arguments, attempt,
 queue, deadlines and full group path throughout scheduling and resolution.
 An all-group emits no `SelectionResolved`: its worker evaluates the barrier from
-actual member outcomes. As in published PHP
-(`ParallelChildGroup::shouldWakeParentOn*Closure`, and Server's
-`ServiceModeParallelChildBarrierContractTest`), a member that closes
-successfully resumes the worker only once every member of every enclosing group
-has closed successfully. A member that fails or times out resumes it at once,
-and the group's later successful closures do not resume it again. Ready wakeups
-may coalesce, while a later completion must retain a wakeup when an earlier worker
+actual member outcomes. Every member's end resumes the worker, whatever its
+outcome, the group's policy and the state of the other members: the workflow can
+wait for one member by itself while the group is open or after it has failed
+(#2389, #2391), and the Server doesn't know for which. Ready wakeups may
+coalesce, while a later completion must retain a wakeup when an earlier worker
 snapshot is leased. A waiting acknowledgment must not discard that later work.
 The workflow cannot complete while any durable member is still pending.
 
@@ -64,12 +62,8 @@ barriers, of a mixed group (`parallel-calls`, kind `mixed`), or of a child-only
 barrier nested in mixed groups. Every frame on its path is distinct, and a
 child-only group cannot enclose a mixed group; any other shape, a
 committed-start handle (`await: started`) and a cancellation scope on a grouped
-child stay refused with `development_parallel_group_unqualified`. A child
-member follows
-the barrier rules above: a completed child resumes the parent only once every
-member of every enclosing group has closed successfully, a failed, cancelled or
-terminated child resumes it at once (after every outcome under `settle`), and
-`cancel_remaining` requests cancellation of an open child sibling whose
+child stay refused with `development_parallel_group_unqualified`. Every end of a
+child member resumes the parent, as above, and `cancel_remaining` requests cancellation of an open child sibling whose
 `cancellation_policy` is `try_cancel`.
 
 Cancellation of a run at a group (Server #2049). A cancellation is delivered at a
@@ -78,8 +72,7 @@ scope. It ends everything there that is still open, whatever its kind: timers,
 activities, child workflows, and condition and signal waits with their time
 limits. A race that ends this way has no winner, and history has no
 `SelectionResolved` for it. A member with the `cancellation_policy`
-`wait_cancellation_completed` holds the delivery until it has ended. A child
-workflow's end then wakes the workflow at once, also if the child completed. The
+`wait_cancellation_completed` holds the delivery until it has ended. The
 delivery is refused with `cancellation_delivery_not_eligible` if the group was
 decided before the cancellation was requested. Steps outside the group stay open
 until the run closes.

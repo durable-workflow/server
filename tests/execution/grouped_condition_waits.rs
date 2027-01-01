@@ -63,7 +63,7 @@ async fn only_replay_capable_workers_receive_grouped_condition_support() {
 }
 
 #[tokio::test]
-async fn a_mixed_group_records_the_condition_member_and_waits_for_it() {
+async fn a_mixed_group_records_the_condition_member() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "grouped", json!(["echo"]), json!([])).await;
@@ -86,10 +86,10 @@ async fn a_mixed_group_records_the_condition_member_and_waits_for_it() {
     let plain = scheduled.iter().find(|event| event["payload"].get("timer_kind").is_none()).unwrap();
     assert_eq!(group_of(&plain["payload"]), group("parallel-calls:1:2", "mixed", 1, 2, 1), "{plain}");
 
-    // The timer member fires; the open condition member holds the barrier.
+    // The timer's end wakes the workflow, which goes on waiting for the condition.
     wait_for(&app, &started, |history| events(history, "TimerFired").iter()
         .any(|event| event["payload"].get("timer_kind").is_none())).await;
-    assert!(poll(&app, "grouped", "workflow").await.is_null(), "no wake while the condition member is open");
+    still_waiting(&app, &poll(&app, "grouped", "workflow").await).await;
 
     // The condition that a signal made true ends with its group.
     let (status, body) = request(&app, "POST", "/api/workflows/grouped-mixed/signal/approve", json!([])).await;
@@ -105,7 +105,7 @@ async fn a_mixed_group_records_the_condition_member_and_waits_for_it() {
 }
 
 #[tokio::test]
-async fn a_condition_group_wakes_only_after_every_member_times_out() {
+async fn each_timeout_in_a_condition_group_wakes_the_workflow() {
     let database = TestDatabase::new().await;
     let app = router(database.open().await.unwrap());
     register(&app, "grouped", json!(["echo"]), json!([])).await;
@@ -120,13 +120,13 @@ async fn a_condition_group_wakes_only_after_every_member_times_out() {
 
     let fired = |history: &Value| events(history, "TimerFired").len();
     wait_for(&app, &started, |history| fired(history) == 1).await;
-    assert!(poll(&app, "grouped", "workflow").await.is_null(), "one member is still open");
+    still_waiting(&app, &poll(&app, "grouped", "workflow").await).await;
     let history = wait_for(&app, &started, |history| fired(history) == 2).await;
     for event in events(&history, "TimerFired") {
         assert_eq!(event["payload"]["parallel_group_kind"], "condition", "{event}");
     }
     let resumed = poll(&app, "grouped", "workflow").await;
-    assert!(resumed["task_id"].is_string(), "the group wakes once every member closed: {resumed}");
+    assert!(resumed["task_id"].is_string(), "{resumed}");
 }
 
 #[tokio::test]
