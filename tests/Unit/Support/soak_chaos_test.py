@@ -198,7 +198,7 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
 
     def test_tasks_of_an_absent_worker_must_not_hold_up_the_others(self) -> None:
         def record(shape: str) -> object:
-            return SOAK.RunRecord(workflow_id=shape, shape=shape, started_at=0.0, initial_run_id="r", expected_status="completed")
+            return SOAK.RunRecord(workflow_id=shape, shape=shape, initial_run_id="r", expected_status="completed")
 
         runner = SOAK.SoakRunner.__new__(SOAK.SoakRunner)
         runner.absent_tasks = 2
@@ -426,9 +426,9 @@ class VultrSoakControllerTests(unittest.TestCase):
                     "workflows_started": 50,
                     "workflows_completed": 50,
                     "audited_runs": 72,
-                    "latency_p50_seconds": 0.4,
-                    "latency_p95_seconds": 1.1,
-                    "latency_p99_seconds": 1.8,
+                    "first_task_p50_seconds": 0.4,
+                    "first_task_p99_seconds": 1.1,
+                    "first_task_max_seconds": 1.8,
                     "peak_server_memory_mb": {"a": 48.2, "b": 44.1},
                     "chaos": {"server_restarts": 4, "worker_rotations": 20, "duplicate_probes": 60, "conflict_probes": 12},
                     "violation_count": 0,

@@ -304,12 +304,12 @@ def _format_backend_row(res: dict[str, Any]) -> str:
     chaos = res.get("chaos") or {}
     peaks = res.get("peak_server_memory_mb") or {}
     peak_val = f"{max(peaks.values()):.1f}" if peaks else "n/a"
-    p50 = res.get("latency_p50_seconds")
-    p95 = res.get("latency_p95_seconds")
-    p99 = res.get("latency_p99_seconds")
+    p50 = res.get("first_task_p50_seconds")
+    p99 = res.get("first_task_p99_seconds")
+    longest = res.get("first_task_max_seconds")
     lat = (
-        f"{p50:.2f} / {p95:.2f} / {p99:.2f}"
-        if all(isinstance(v, (int, float)) for v in (p50, p95, p99))
+        f"{p50:.2f} / {p99:.2f} / {longest:.2f}"
+        if all(isinstance(v, (int, float)) for v in (p50, p99, longest))
         else "n/a"
     )
     verdict = "PASS" if res.get("passed") else "FAIL"
@@ -331,7 +331,7 @@ def format_markdown_summary(results: list[dict[str, Any]], meta: dict[str, Any])
         f"- **Plan / Region:** `{meta.get('plan')}` / `{meta.get('region')}`",
         f"- **Duration per backend:** `{meta.get('duration_seconds')}s` (drain `{meta.get('drain_seconds')}s`, concurrency `{meta.get('concurrency')}`)",
         "",
-        "| Backend | Replicas | Passed | Started / Completed | Audited Runs | p50 / p95 / p99 (s) | Peak Mem (MiB) | Restarts | Rotations | Dup / Conflict Probes | Violations |",
+        "| Backend | Replicas | Passed | Started / Completed | Audited Runs | First task p50 / p99 / max (s) | Peak Mem (MiB) | Restarts | Rotations | Dup / Conflict Probes | Violations |",
         "| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         *(_format_backend_row(res) for res in results),
     ]
