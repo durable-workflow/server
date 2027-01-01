@@ -1016,13 +1016,14 @@ mod tests {
             r#"{"a":[2,-1,0.1,true,null],"b":1.0,"d":{"10":[],"2":1.0e+25,"\u00e9":1.8446744073709552e+19},"e":{},"k":"\u03bb/x\u2028\n"}"#);
         // Longer than one piece, with a border inside a list.
         let long = json!({"small": value, "large": ["x".repeat(70_000), "é".repeat(20_000)], "many": vec![&value; 2_000]});
+        let key = super::super::store::id();
         for value in [&value, &long] {
-            let mut digests = Digests::new(Some(&Signing { key: "k".into(), key_id: None }));
+            let mut digests = Digests::new(Some(&Signing { key: key.as_str().into(), key_id: None }));
             digests.add(value);
             let (checksum, signature) = digests.finish();
             let text = canonical_json(value);
             assert_eq!(checksum, hex(&Sha256::digest(text.as_bytes())));
-            let mut mac = Hmac::<Sha256>::new_from_slice(b"k").unwrap();
+            let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
             mac.update(text.as_bytes());
             assert_eq!(signature.unwrap(), hex(&mac.finalize().into_bytes()));
         }
