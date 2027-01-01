@@ -219,7 +219,7 @@ impl Projection {
         let group_wakes_enabled = first_group_authoring.is_some() || unmarked_fixture_import;
 
         let bad_input = || invalid("turns.invalid_input_reference", "Each committed input must identify one outcome in its applying turn's history.");
-        let bad_wake = || invalid("turns.invalid_group_wake", "Each pending group wake must identify a closing outcome on its ready workflow task.");
+        let bad_wake = || invalid("turns.invalid_group_wake", "Each pending group wake must identify an outcome of a complete group on its ready workflow task.");
         let pending_wakes: Option<Vec<PortableGroupWakes>> = bundle.get("workflow_task_group_wakes").cloned()
             .map(serde_json::from_value).transpose().map_err(|_| bad_wake())?;
         if pending_wakes.as_ref().is_some_and(|wakes| !group_wakes_enabled || wakes.is_empty() || bundle["history_complete"] == true) {

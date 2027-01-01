@@ -25,7 +25,7 @@ fn report() -> Value {
     json!({"type":"ServerError","message":"POST /complete failed with status 422"})
 }
 
-fn charged(id: &str) -> Value {
+pub(super) fn charged(id: &str) -> Value {
     let mut command = local(id, "x");
     command["outcome"] = json!("completed");
     for field in ["message", "exception_type"] {

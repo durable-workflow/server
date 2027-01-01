@@ -1,7 +1,6 @@
 //! Sequential child outcomes and abandoned-parent cleanup retain the original call.
 //! A retried child keeps the call under a new link (`child_retries`).
 //! Flat child-only all groups keep their path on every physical child link.
-use super::all_groups::GroupState;
 use super::schedule_storage::iso8601;
 use super::transaction::Transaction;
 use super::{
@@ -685,19 +684,10 @@ where
         if !cancelled {
             Self::cancel_remaining_siblings(tx, &parent_run, &parallel, matches!(resolution, ChildResolution::Completed(_))).await?;
         }
-        // Record the outcome even while the all barrier remains closed. The
-        // last successful member observes every committed call under the same
-        // parent transition lock; any failed member wakes the parent at once,
-        // except in a `settle` group, which waits for every outcome.
-        let group = if !cancelled && (matches!(resolution, ChildResolution::Completed(_)) || super::all_groups::settles(&parallel)) {
-            Self::group_state(tx, &parent_run, &parallel).await?
-        } else {
-            GroupState::Closed
-        };
-        if group == GroupState::Open {
-            return Ok(());
-        }
-        if !cancelled && group == GroupState::Closed && super::selections::is_selection(&parallel) {
+        if !cancelled && super::selections::is_selection(&parallel)
+            && (!matches!(resolution, ChildResolution::Completed(_)) && !super::all_groups::settles(&parallel)
+                || Self::selected_children_ended(tx, &parent_run, &parallel).await?)
+        {
             let first_child_run = if link_id == call_id {
                 child_run.clone()
             } else {

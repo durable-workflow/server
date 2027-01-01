@@ -18,13 +18,13 @@ pub(super) use super::step_outcomes::GROUP_POLICY as POLICY;
 /// The explicit policies native records and runs. A known policy outside
 /// this list is refused at admission, before any write, until its runtime
 /// behavior is implemented here; it is never recorded as a legacy group.
-/// `propagate` keeps the fail-fast wake. `settle` wakes the workflow once
-/// every member has an outcome, whatever it is. `cancel_remaining`
-/// cancels open siblings before waking for the first failure.
+/// With `propagate` the first failure ends the group, and with `settle` the
+/// last outcome, whatever it is. `cancel_remaining` cancels open siblings
+/// before waking for the first failure.
 pub(super) const ADMITTED_POLICIES: &[&str] = &["propagate", "cancel_remaining", "settle"];
 
-/// Whether a member's path contains a `settle` group: its failure does not
-/// wake the workflow until every member of that group has an outcome.
+/// Whether a member's path contains a `settle` group: its failure doesn't end
+/// that group.
 pub(super) fn settles(metadata: &Value) -> bool {
     metadata["parallel_group_path"].as_array()
         .is_some_and(|path| path.iter().any(|group| group[POLICY] == "settle"))
@@ -343,137 +343,6 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GroupState {
-    /// The workflow waits for more members.
-    Open,
-    Closed,
-    /// A failure or a cancellation has ended the group for the workflow while
-    /// members were open. The workflow can go on waiting for one of them by
-    /// itself, so the end of each has to wake it.
-    Left,
-}
-
-impl<DB: Backend> Store<DB>
-where
-    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
-    DB::Arguments: IntoArguments<DB>,
-    for<'q> &'q str: Encode<'q, DB> + Type<DB>,
-    for<'q> Option<&'q str>: Encode<'q, DB>,
-    for<'q> Option<DB::EncodedDocument>: Encode<'q, DB>,
-    for<'q> String: Encode<'q, DB> + Type<DB>,
-    for<'q> i64: Encode<'q, DB> + Type<DB>,
-    for<'r> i64: Decode<'r, DB>,
-    usize: ColumnIndex<DB::Row>,
-{
-    /// `groupCompletedSuccessfully` for each all-of group on a member's path:
-    /// Every authored member has completed. A retried child or a reopened
-    /// condition retains its original position in the barrier. A `settle`
-    /// group (.github#232) closes once every member has any outcome; a
-    /// retrying member has none yet. An outer group's steps include those of
-    /// its inner groups.
-    pub(super) async fn group_state(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        metadata: &Value,
-    ) -> Result<GroupState> {
-        let Some(path) = metadata["parallel_group_path"].as_array() else {
-            return Ok(GroupState::Closed);
-        };
-        let mut waits = None;
-        for group in path.iter().filter(|group| group["parallel_group_mode"] != "select") {
-            let (Some(base), Some(size)) = (
-                group["parallel_group_base_sequence"].as_i64(),
-                group["parallel_group_size"].as_i64(),
-            ) else {
-                return Ok(GroupState::Closed);
-            };
-            let last = base + size - 1;
-            let settled = group[POLICY] == "settle";
-            if group["parallel_group_kind"] == "child" {
-                // Use the open-wait index to get a hint, then confirm the
-                // authored sequence and status against the authoritative call.
-                let pending = Self::query(
-                    "SELECT 1 FROM (
-                        SELECT workflow_run_id,sequence FROM workflow_run_waits
-                        WHERE workflow_run_id=$1 AND status='open' AND kind='child' LIMIT 1
-                    ) w JOIN workflow_child_calls c
-                    ON c.parent_workflow_run_id=w.workflow_run_id AND c.sequence=w.sequence
-                    WHERE c.sequence>=$2 AND c.sequence<=$3
-                    AND c.status IN ('scheduled','started') LIMIT 1",
-                )
-                .bind(run_id)
-                .bind(base)
-                .bind(last)
-                .fetch_optional(&mut **tx)
-                .await?;
-                if pending.is_some() {
-                    let failed = !settled && Self::query("SELECT 1 FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND status IN ('failed','cancelled','terminated') AND sequence>=$2 AND sequence<=$3 LIMIT 1")
-                        .bind(run_id).bind(base).bind(last).fetch_optional(&mut **tx).await?.is_some();
-                    return Self::unclosed(tx, run_id, base..=last, failed).await;
-                }
-            }
-            let mut closed = std::collections::BTreeSet::new();
-            let mut failed = false;
-            for (sql, done, outcome) in [
-                (
-                    "SELECT sequence,status FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
-                    "fired",
-                    &["fired", "cancelled"][..],
-                ),
-                (
-                    "SELECT sequence,status FROM activity_executions WHERE workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
-                    "completed",
-                    &["completed", "failed", "cancelled"][..],
-                ),
-                (
-                    "SELECT sequence,status FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
-                    "completed",
-                    &["completed", "failed", "cancelled", "terminated"][..],
-                ),
-            ] {
-                for row in Self::query(sql).bind(run_id).bind(base).bind(last).fetch_all(&mut **tx).await? {
-                    let status = DB::string(&row, "status")?;
-                    if status == done || settled && outcome.contains(&status.as_str()) {
-                        closed.insert(DB::number(&row, "sequence")?);
-                    } else if !settled && done == "completed" {
-                        // A condition that came true has cancelled its timer.
-                        failed |= outcome.contains(&status.as_str());
-                    }
-                }
-            }
-            if closed.len() < size as usize && matches!(group["parallel_group_kind"].as_str(), Some("condition" | "mixed")) {
-                if waits.is_none() {
-                    waits = Some(Self::waits(tx, run_id).await?);
-                }
-                let history = waits.as_ref().unwrap();
-                let mut positions = std::collections::BTreeSet::new();
-                for wait in history.conditions.iter().rev() {
-                    let Some(opening) = history.condition_opening(&wait.id) else { continue };
-                    let Some(member) = opening.payload["parallel_group_path"]
-                        .as_array()
-                        .and_then(|path| path.iter().find(|member| member["parallel_group_id"] == group["parallel_group_id"]))
-                    else { continue };
-                    if let Some(index) = member["parallel_group_index"].as_i64().filter(|index| (0..size).contains(index)) {
-                        let position = base + index;
-                        if positions.insert(position) && (wait.completed() || settled && !wait.is_open()) {
-                            closed.insert(position);
-                        }
-                    }
-                }
-            }
-            if (base..=last).any(|sequence| !closed.contains(&sequence)) {
-                return Self::unclosed(tx, run_id, base..=last, failed).await;
-            }
-        }
-        Ok(GroupState::Closed)
-    }
-
-    async fn unclosed(tx: &mut Transaction<'_, DB>, run_id: &str, steps: std::ops::RangeInclusive<i64>, failed: bool) -> Result<GroupState> {
-        Ok(if failed || Self::cancellation_delivered_within(tx, run_id, steps).await? { GroupState::Left } else { GroupState::Open })
-    }
-}
-
 #[derive(Clone, Default)]
 #[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct AllHistory {
@@ -496,7 +365,6 @@ struct Group {
     indices: BTreeSet<usize>,
     members: BTreeMap<String, Member>,
     terminal_count: usize,
-    completed_activities: usize,
     failed: bool,
 }
 
@@ -511,8 +379,8 @@ struct Member {
 }
 
 impl AllHistory {
-    /// Rebuild the authored barriers and identify events that can wake them.
-    /// A child cancellation qualifies only at the first terminal error.
+    /// Rebuild the authored groups and identify the ends that a turn records as
+    /// its inputs: each completion, and the first terminal error.
     pub(super) fn group_wake(&mut self, event: &str, payload: &Value) -> Result<bool> {
         let kind = match event {
             "ActivityScheduled" | "ActivityCompleted" | "ActivityFailed" | "ActivityCancelled" | "ActivityTimedOut" => "activity",
@@ -528,7 +396,7 @@ impl AllHistory {
         }
         let closes = metadata["parallel_group_path"].as_array().unwrap().iter().all(|frame| {
             self.groups.get(frame["parallel_group_id"].as_str().unwrap()).is_some_and(|group| match event {
-                "ActivityCompleted" => group.completed_activities + 1 == group.size,
+                "ActivityCompleted" => group.members.len() == group.size,
                 "ActivityFailed" | "ActivityTimedOut" | "ChildRunCancelled" => group.members.len() == group.size && !group.failed,
                 _ => false,
             })
@@ -643,7 +511,6 @@ impl AllHistory {
                 indices: BTreeSet::new(),
                 members: BTreeMap::new(),
                 terminal_count: 0,
-                completed_activities: 0,
                 failed: false,
             });
             if group.size != size
@@ -698,7 +565,6 @@ impl AllHistory {
             group.failed |= matches!(event, "ActivityFailed" | "ActivityTimedOut"
                 | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated");
             group.terminal_count += 1;
-            group.completed_activities += usize::from(event == "ActivityCompleted");
             if group.terminal_count == size {
                 self.groups.remove(&group_id);
             }

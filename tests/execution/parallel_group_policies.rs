@@ -472,7 +472,7 @@ async fn every_event_of_a_mixed_group_with_a_condition_member_keeps_the_policy()
             "result": envelope(Payload::Null)})).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
     wait_for_history(&app, &run, |history| has(history, "TimerFired", Some("member"))).await;
-    assert!(poll(&app, "policy-worker", "workflow").await.is_null(), "the open condition holds the barrier");
+    still_waiting(&app, &poll(&app, "policy-worker", "workflow").await).await;
     let (status, body) = request(&app, "POST", "/api/workflows/mixed-policy/signal/approve", json!([])).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let resumed = poll(&app, "policy-worker", "workflow").await;
@@ -677,6 +677,7 @@ async fn contract_held_poll_vector_leaves_the_explicit_run_to_the_replacement() 
     register_policies(&app, "activity-worker", None).await;
     let (first, second) = (poll(&app, "activity-worker", "activity").await, poll(&app, "activity-worker", "activity").await);
     assert_eq!(complete_activity(&app, &first).await.0, StatusCode::OK);
+    still_waiting(&app, &poll(&app, "fenced", "workflow").await).await;
     // Registration times are whole seconds; let the replacement differ.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let held = {
@@ -755,13 +756,11 @@ fn outcomes(history: &Value) -> Vec<(String, i64)> {
         .collect()
 }
 
-// .github#232 `settle`: a member failure does not wake the workflow. It
-// wakes once, when the last member has an outcome, and the replayed history
-// holds every member's result or failure. A cold reopen in between changes
-// nothing, and the recorded policy routes the run away from a worker
-// without `settle`.
+// .github#232 `settle`: the replayed history holds every member's result or
+// failure. A cold reopen in between changes nothing, and the recorded policy
+// routes the run away from a worker without `settle`.
 #[tokio::test]
-async fn settle_wakes_once_every_member_has_an_outcome() {
+async fn a_settle_group_keeps_every_outcome_across_a_cold_reopen() {
     let database = TestDatabase::new().await;
     let first = database.open().await.unwrap();
     let app = router(first.clone());
@@ -783,19 +782,19 @@ async fn settle_wakes_once_every_member_has_an_outcome() {
     }
     let failed = fail_activity(&app, &members[1]).await;
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
-    assert_eq!(failed.1["next_task_id"], Value::Null, "a settle failure does not wake: {}", failed.1);
-    assert!(poll(&app, "settle-worker", "workflow").await.is_null());
+    let woken = poll(&app, "settle-worker", "workflow").await;
+    assert_eq!(woken["task_id"], failed.1["next_task_id"], "{}", failed.1);
+    still_waiting(&app, &woken).await;
     let completed = complete_activity(&app, &members[0]).await;
-    assert_eq!(completed.1["next_task_id"], Value::Null, "{}", completed.1);
+    assert!(completed.1["next_task_id"].is_string(), "{}", completed.1);
     drop(app);
     first.close().await;
 
     let second = database.open().await.unwrap();
     let app = router(second.clone());
-    assert!(poll(&app, "settle-worker", "workflow").await.is_null(), "still waiting after a cold reopen");
     let last = fail_activity(&app, &members[2]).await;
     assert_eq!(last.0, StatusCode::OK, "{}", last.1);
-    assert!(last.1["next_task_id"].is_string(), "the last outcome wakes: {}", last.1);
+    assert_eq!(last.1["next_task_id"], completed.1["next_task_id"], "one ready task brings both outcomes: {}", last.1);
     // A propagate-only worker cannot take the settle run's task.
     register_policies(&app, "propagate-worker", Some(&["propagate"])).await;
     assert!(poll(&app, "propagate-worker", "workflow").await.is_null());
@@ -827,10 +826,10 @@ async fn cooperative_group_finish(app: &Router, task: &Value, commands: Value) -
 }
 
 // .github#232: the initiating failure settles every cancellable sibling in
-// authored order, then wakes the parent. Replay keeps this boundary after a
+// authored order, in one transition with the wake-up of the parent. Replay keeps this boundary after a
 // restart, even when an abandoned sibling reports another outcome.
 #[tokio::test]
-async fn cancel_remaining_records_open_siblings_before_the_only_wake() {
+async fn cancel_remaining_records_open_siblings_with_the_failure() {
     let database = TestDatabase::new().await;
     let first = database.open().await.unwrap();
     let app = router(first.clone());
@@ -875,7 +874,8 @@ async fn cancel_remaining_records_open_siblings_before_the_only_wake() {
         panic!("expected five ordered activity leases");
     };
     let completed = complete_activity(&app, finished).await;
-    assert_eq!((completed.0, &completed.1["next_task_id"]), (StatusCode::OK, &Value::Null));
+    assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
+    still_waiting(&app, &cooperative_group_poll(&app, worker, "test", "workflow").await).await;
     let retry = fail_retryable(&app, retrying).await;
     assert_eq!(retry.0, StatusCode::OK, "{}", retry.1);
     let retry_task = retry.1["next_task_id"].as_str().expect("a retry task was scheduled");
@@ -1094,9 +1094,9 @@ async fn cancel_remaining_rolls_back_failure_and_siblings_when_a_cancellation_ca
 }
 
 
-// A retried member has no outcome yet: the group waits for its last attempt.
+// A retried member has no outcome yet, so it doesn't wake the workflow.
 #[tokio::test]
-async fn settle_waits_for_a_retrying_member() {
+async fn a_retry_in_a_settle_group_is_no_outcome() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -1110,8 +1110,9 @@ async fn settle_waits_for_a_retrying_member() {
     let (retried, sibling) = (poll(&app, "settle-worker", "activity").await, poll(&app, "settle-worker", "activity").await);
     let failed = fail_retryable(&app, &retried).await;
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
-    assert_eq!(complete_activity(&app, &sibling).await.1["next_task_id"], Value::Null, "the retry is still open");
-    assert!(poll(&app, "settle-worker", "workflow").await.is_null());
+    assert!(poll(&app, "settle-worker", "workflow").await.is_null(), "a retry isn't an outcome");
+    assert!(complete_activity(&app, &sibling).await.1["next_task_id"].is_string());
+    still_waiting(&app, &poll(&app, "settle-worker", "workflow").await).await;
     let (status, attempt) = request(&app, "POST", "/api/worker/activity-tasks/poll",
         json!({"worker_id": "settle-worker", "task_queue": "test", "timeout_seconds": 5})).await;
     assert_eq!(status, StatusCode::OK, "{attempt}");
@@ -1123,32 +1124,9 @@ async fn settle_waits_for_a_retrying_member() {
     database.remove().await;
 }
 
-// The same shape with `propagate` wakes at the first failure, so `settle`'s
-// wait is the policy's doing.
+// Children, and an activity beside a timer.
 #[tokio::test]
-async fn propagate_wakes_at_the_first_failure_where_settle_waits() {
-    for (policy, wakes_at_failure) in [("propagate", true), ("settle", false)] {
-        let database = TestDatabase::new().await;
-        let runtime = database.open().await.unwrap();
-        let app = router(runtime.clone());
-        register_policies(&app, "worker", Some(&["propagate", "settle"])).await;
-        start(&app, "compare").await;
-        let initial = poll(&app, "worker", "workflow").await;
-        assert_eq!(finish_task(&app, &initial, group(&[Some(policy), Some(policy)])).await.0, StatusCode::OK);
-        let (first, second) = (poll(&app, "worker", "activity").await, poll(&app, "worker", "activity").await);
-        let failed = fail_activity(&app, &second).await;
-        assert_eq!(failed.1["next_task_id"].is_string(), wakes_at_failure, "{policy}: {}", failed.1);
-        let completed = complete_activity(&app, &first).await;
-        assert!(completed.1["next_task_id"].is_string(), "{policy}: {}", completed.1);
-        runtime.close().await;
-        database.remove().await;
-    }
-}
-
-// A child group: a failed child leaves the parent asleep until its sibling
-// completes, and a mixed group with a timer waits for the timer.
-#[tokio::test]
-async fn settle_child_and_timer_members_wait_for_every_outcome() {
+async fn each_outcome_of_a_settle_group_wakes_the_workflow() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -1179,7 +1157,7 @@ async fn settle_child_and_timer_members_wait_for_every_outcome() {
     };
     let (failing, completing) = (child_poll().await, child_poll().await);
     assert_eq!(finish_task(&app, &failing, json!([{"type": "fail_workflow", "message": "child failed"}])).await.0, StatusCode::OK);
-    assert!(poll(&app, "settle-worker", "workflow").await.is_null(), "a failed settle child does not wake the parent");
+    still_waiting(&app, &poll(&app, "settle-worker", "workflow").await).await;
     assert_eq!(finish_task(&app, &completing, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await.0,
         StatusCode::OK);
     let resumed = poll(&app, "settle-worker", "workflow").await;
@@ -1205,11 +1183,12 @@ async fn settle_child_and_timer_members_wait_for_every_outcome() {
         "arguments": envelope(Payload::Array(vec![]))})), member(1, json!({"type": "start_timer", "delay_seconds": 1}))]);
     assert_eq!(finish_task(&app, &task, commands).await.0, StatusCode::OK);
     let activity = poll(&app, "settle-worker", "activity").await;
-    assert_eq!(fail_activity(&app, &activity).await.1["next_task_id"], Value::Null, "the timer is still open");
+    assert!(fail_activity(&app, &activity).await.1["next_task_id"].is_string());
+    still_waiting(&app, &poll(&app, "settle-worker", "workflow").await).await;
     let history = wait_for_history(&app, &timer_run, |history| has(history, "TimerFired", None)).await;
     assert_policy_on_every_group_event(&history, "settle");
     let resumed = poll(&app, "settle-worker", "workflow").await;
-    assert!(resumed["task_id"].is_string(), "the timer's fire is the last outcome: {resumed}");
+    assert!(resumed["task_id"].is_string(), "{resumed}");
     runtime.close().await;
     database.remove().await;
 }
@@ -1480,18 +1459,17 @@ async fn end_child_after_cancellation(members: &[&str], scoped: bool) {
     database.remove().await;
 }
 
-/// A workflow can go on waiting for one member after its group has ended, by a
-/// failure or by a cancellation. TypeScript documents that. The end of this
+/// A workflow can wait for one member by itself, while its group is open and
+/// after a failure or a cancellation has ended the group for it. The end of this
 /// member then has to wake it, whatever the other members do.
 #[tokio::test]
-async fn a_member_is_awaited_alone_after_its_group() {
+async fn a_member_is_awaited_by_itself() {
     let mut asleep = Vec::new();
     for policy in [None, Some("propagate"), Some("cancel_remaining"), Some("settle")] {
         for awaited in ["activity", "child"] {
-            for cancelled in [false, true] {
-                // A settled group doesn't end with a failure.
-                if (cancelled || policy != Some("settle")) && !member_alone_wakes(policy, awaited, cancelled).await {
-                    asleep.push((policy, awaited, cancelled));
+            for group in ["open", "failed", "cancelled"] {
+                if !member_alone_wakes(policy, awaited, group).await {
+                    asleep.push((policy, awaited, group));
                 }
             }
         }
@@ -1499,8 +1477,37 @@ async fn a_member_is_awaited_alone_after_its_group() {
     assert!(asleep.is_empty(), "the workflow sleeps on after the member's end: {asleep:?}");
 }
 
-async fn member_alone_wakes(policy: Option<&str>, awaited: &str, cancelled: bool) -> bool {
-    let case = format!("{policy:?}, {awaited}, cancelled: {cancelled}");
+/// The worker that has the run's task doesn't see an end that arrives in the
+/// meantime, so this end has to lead to another task.
+#[tokio::test]
+async fn a_member_that_ends_during_a_task_leads_to_another_one() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    register(&app, "worker", json!(["echo"]), json!(["echo_activity"])).await;
+    start(&app, "during-a-task").await;
+    let initial = poll(&app, "worker", "workflow").await;
+    assert_eq!(finish_task(&app, &initial, group(&[None, None, None])).await.0, StatusCode::OK);
+    let mut members = Vec::new();
+    for _ in 0..3 {
+        members.push(poll(&app, "worker", "activity").await);
+    }
+    assert_eq!(complete_activity(&app, &members[0]).await.0, StatusCode::OK);
+    let task = poll(&app, "worker", "workflow").await;
+    assert_eq!(outcomes(&task["history_events"]).len(), 1, "{task}");
+    assert_eq!(complete_activity(&app, &members[1]).await.0, StatusCode::OK);
+    still_waiting(&app, &task).await;
+    let next = poll(&app, "worker", "workflow").await;
+    assert_ne!(next["task_id"], task["task_id"]);
+    assert_eq!(outcomes(&next["history_events"]).len(), 2, "{next}");
+    still_waiting(&app, &next).await;
+    assert!(poll(&app, "worker", "workflow").await.is_null(), "nothing else has ended");
+    runtime.close().await;
+    database.remove().await;
+}
+
+async fn member_alone_wakes(policy: Option<&str>, awaited: &str, group: &str) -> bool {
+    let case = format!("{policy:?}, {awaited}, {group}");
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -1535,7 +1542,7 @@ async fn member_alone_wakes(policy: Option<&str>, awaited: &str, cancelled: bool
     assert_eq!(admitted.0, StatusCode::OK, "{case}: {}", admitted.1);
     let failing = cooperative_group_poll(&app, "parent", "test", "activity").await;
 
-    let task = if cancelled {
+    let task = if group == "cancelled" {
         let (status, requested) = request(&app, "POST", "/api/workflows/member-alone/cancel", json!({"cleanup_timeout_seconds": 300})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{case}: {requested}");
         let task = cooperative_group_poll(&app, "parent", "test", "workflow").await;
@@ -1543,17 +1550,21 @@ async fn member_alone_wakes(policy: Option<&str>, awaited: &str, cancelled: bool
             json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
                 "request_id": requested["cancellation_request"]["request_id"], "sequence": 1, "call_kind": "parallel", "sequence_span": 3}), "1.20").await;
         assert_eq!(status, StatusCode::OK, "{case}: {body}");
-        task
-    } else {
+        Some(task)
+    } else if group == "failed" {
         let failed = fail_activity(&app, &failing).await;
         assert_eq!(failed.0, StatusCode::OK, "{case}: {}", failed.1);
-        cooperative_group_poll(&app, "parent", "test", "workflow").await
+        Some(cooperative_group_poll(&app, "parent", "test", "workflow").await)
+    } else {
+        None
     };
     // The workflow catches what ended the group and waits for the member.
-    let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
-        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
-            "failure": {"type": "WorkflowTaskWaitingForHistory", "message": "Workflow task waiting for scheduled history."}}), "1.20").await;
-    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    if let Some(task) = task {
+        let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+            json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
+                "failure": {"type": "WorkflowTaskWaitingForHistory", "message": "Workflow task waiting for scheduled history."}}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    }
     assert!(cooperative_group_poll(&app, "parent", "test", "workflow").await.is_null(), "{case}: nothing has ended yet");
 
     if awaited == "activity" {
