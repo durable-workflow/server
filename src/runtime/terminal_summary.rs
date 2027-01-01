@@ -16,6 +16,11 @@ macro_rules! summary_projection_sql {
     };
 }
 pub(super) const SUMMARY_UPSERT_SQL: &str = summary_projection_sql!("INSERT", " ON CONFLICT(id) DO UPDATE SET workflow_instance_id=excluded.workflow_instance_id,run_number=excluded.run_number,is_current_run=excluded.is_current_run,engine_source=excluded.engine_source,projection_schema_version=excluded.projection_schema_version,class=excluded.class,workflow_type=excluded.workflow_type,namespace=excluded.namespace,compatibility=excluded.compatibility,declared_entry_mode=excluded.declared_entry_mode,declared_contract_source=excluded.declared_contract_source,business_key=excluded.business_key,visibility_labels=excluded.visibility_labels,status=excluded.status,status_bucket=excluded.status_bucket,closed_reason=excluded.closed_reason,connection=excluded.connection,queue=excluded.queue,started_at=excluded.started_at,sort_timestamp=excluded.sort_timestamp,sort_key=excluded.sort_key,closed_at=excluded.closed_at,archived_at=excluded.archived_at,archive_command_id=excluded.archive_command_id,archive_reason=excluded.archive_reason,duration_ms=excluded.duration_ms,liveness_state=excluded.liveness_state,liveness_reason=excluded.liveness_reason,repair_blocked_reason=excluded.repair_blocked_reason,repair_attention=excluded.repair_attention,task_problem=excluded.task_problem,exception_count=excluded.exception_count,history_event_count=excluded.history_event_count,history_size_bytes=excluded.history_size_bytes,history_fan_out=excluded.history_fan_out,continue_as_new_recommended=excluded.continue_as_new_recommended,history_budget_pressure=excluded.history_budget_pressure,created_at=excluded.created_at,updated_at=excluded.updated_at,wait_kind=excluded.wait_kind,wait_reason=excluded.wait_reason,wait_started_at=excluded.wait_started_at,wait_deadline_at=excluded.wait_deadline_at,open_wait_id=excluded.open_wait_id,resume_source_kind=excluded.resume_source_kind,resume_source_id=excluded.resume_source_id,next_task_at=excluded.next_task_at,next_task_id=excluded.next_task_id,next_task_type=excluded.next_task_type,next_task_status=excluded.next_task_status,next_task_lease_expires_at=excluded.next_task_lease_expires_at");
+/// The same for a stored summary whose indexed columns stay as they are, which
+/// is most of the time. SQLite rewrites an index when a statement names one of
+/// its columns, even with the same value (Server #2366). If this changes no
+/// row, [`SUMMARY_UPSERT_SQL`] follows.
+pub(super) const SQLITE_UNINDEXED_SUMMARY_SQL: &str = summary_projection_sql!("INSERT", " ON CONFLICT(id) DO UPDATE SET run_number=excluded.run_number,is_current_run=excluded.is_current_run,engine_source=excluded.engine_source,projection_schema_version=excluded.projection_schema_version,class=excluded.class,compatibility=excluded.compatibility,declared_entry_mode=excluded.declared_entry_mode,declared_contract_source=excluded.declared_contract_source,business_key=excluded.business_key,visibility_labels=excluded.visibility_labels,closed_reason=excluded.closed_reason,connection=excluded.connection,started_at=excluded.started_at,sort_key=excluded.sort_key,archived_at=excluded.archived_at,archive_command_id=excluded.archive_command_id,archive_reason=excluded.archive_reason,duration_ms=excluded.duration_ms,liveness_state=excluded.liveness_state,liveness_reason=excluded.liveness_reason,repair_blocked_reason=excluded.repair_blocked_reason,repair_attention=excluded.repair_attention,task_problem=excluded.task_problem,exception_count=excluded.exception_count,history_event_count=excluded.history_event_count,history_size_bytes=excluded.history_size_bytes,history_fan_out=excluded.history_fan_out,continue_as_new_recommended=excluded.continue_as_new_recommended,history_budget_pressure=excluded.history_budget_pressure,created_at=excluded.created_at,updated_at=excluded.updated_at,wait_kind=excluded.wait_kind,wait_reason=excluded.wait_reason,wait_started_at=excluded.wait_started_at,wait_deadline_at=excluded.wait_deadline_at,open_wait_id=excluded.open_wait_id,resume_source_kind=excluded.resume_source_kind,resume_source_id=excluded.resume_source_id,next_task_at=excluded.next_task_at,next_task_id=excluded.next_task_id,next_task_type=excluded.next_task_type,next_task_status=excluded.next_task_status,next_task_lease_expires_at=excluded.next_task_lease_expires_at WHERE workflow_run_summaries.workflow_instance_id IS excluded.workflow_instance_id AND workflow_run_summaries.workflow_type IS excluded.workflow_type AND workflow_run_summaries.namespace IS excluded.namespace AND workflow_run_summaries.status IS excluded.status AND workflow_run_summaries.status_bucket IS excluded.status_bucket AND workflow_run_summaries.queue IS excluded.queue AND workflow_run_summaries.sort_timestamp IS excluded.sort_timestamp AND workflow_run_summaries.closed_at IS excluded.closed_at");
 /// MySQL and MariaDB update the existing summary row in place. `REPLACE`
 /// deleted and reinserted it on every projection: every secondary index
 /// entry was rewritten, both delete and insert checkpoint triggers fired, and
@@ -117,21 +122,28 @@ where
             gate.resume.notified().await;
         }
         let wait = active.as_ref().and_then(|summary| summary.wait.as_ref());
-        let written = Self::query(DB::SUMMARY_UPSERT_SQL)
-            .bind(history.entry_mode.as_deref()).bind(history.contract_source.as_deref().unwrap_or("unavailable")).bind(DB::optional_time(sort_time)).bind(sort_key.as_deref()).bind(duration).bind(state).bind(reason).bind(repair_blocked)
-            .bind(i64::from(active.as_ref().is_some_and(|summary| summary.repair_blocked == Some("unsupported_history"))))
-            .bind(i64::from(active.as_ref().is_some_and(|summary| summary.problem)))
-            .bind(exceptions).bind(history.count).bind(history.bytes).bind(history.fan_out).bind(pressure).bind(pressure)
-            .bind(wait.map(|w| w.kind)).bind(wait.map(|w| w.reason.as_str()))
-            .bind(DB::optional_time(wait.and_then(|w| w.started_at))).bind(DB::optional_time(wait.and_then(|w| w.deadline_at)))
-            .bind(wait.map(|w| w.id.as_str())).bind(wait.map(|w| w.source_kind)).bind(wait.and_then(|w| w.source_id.as_deref()))
-            .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.available_at)))
-            .bind(active.as_ref().and_then(|summary| summary.task_id.as_deref()))
-            .bind(active.as_ref().and_then(|summary| summary.task_type.as_deref()))
-            .bind(active.as_ref().and_then(|summary| summary.task_status.as_deref()))
-            .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.lease_expires_at)))
-            .bind(run_id).execute(&mut **tx).await?;
-        if DB::affected(written) == 0 {
+        let mut written = 0;
+        for sql in DB::SUMMARY_WRITES {
+            let result = Self::query(sql)
+                .bind(history.entry_mode.as_deref()).bind(history.contract_source.as_deref().unwrap_or("unavailable")).bind(DB::optional_time(sort_time)).bind(sort_key.as_deref()).bind(duration).bind(state).bind(reason.as_str()).bind(repair_blocked)
+                .bind(i64::from(active.as_ref().is_some_and(|summary| summary.repair_blocked == Some("unsupported_history"))))
+                .bind(i64::from(active.as_ref().is_some_and(|summary| summary.problem)))
+                .bind(exceptions).bind(history.count).bind(history.bytes).bind(history.fan_out).bind(pressure).bind(pressure)
+                .bind(wait.map(|w| w.kind)).bind(wait.map(|w| w.reason.as_str()))
+                .bind(DB::optional_time(wait.and_then(|w| w.started_at))).bind(DB::optional_time(wait.and_then(|w| w.deadline_at)))
+                .bind(wait.map(|w| w.id.as_str())).bind(wait.map(|w| w.source_kind)).bind(wait.and_then(|w| w.source_id.as_deref()))
+                .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.available_at)))
+                .bind(active.as_ref().and_then(|summary| summary.task_id.as_deref()))
+                .bind(active.as_ref().and_then(|summary| summary.task_type.as_deref()))
+                .bind(active.as_ref().and_then(|summary| summary.task_status.as_deref()))
+                .bind(DB::optional_time(active.as_ref().and_then(|summary| summary.lease_expires_at)))
+                .bind(run_id).execute(&mut **tx).await?;
+            written = DB::affected(result);
+            if written != 0 {
+                break;
+            }
+        }
+        if written == 0 {
             // Retention can delete the run after it was read above.
             if Self::scalar("SELECT COUNT(*) FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await? == 0 {
                 return Self::delete_run_summary(tx, run_id).await;
@@ -178,6 +190,12 @@ where
         Ok(Some(DB::string(&row,"snapshot")?))
     }
 
+    /// How often a statement that writes a summary ran.
+    #[cfg(test)]
+    pub(super) fn summary_writes(counts: &super::sql_counts::Counts) -> usize {
+        DB::SUMMARY_WRITES.iter().map(|sql| counts.count(sql)).sum()
+    }
+
     #[cfg(test)]
     pub(super) async fn qualify_summary_projection_absence(&self, run_id: &str, workflow_id: &str) {
         // The run's summary as its last transition left it, also when that
@@ -193,7 +211,7 @@ where
         result.unwrap();
         assert_eq!(Self::projection_snapshot(&mut tx,run_id).await.unwrap(),before);
         assert_eq!(counts.count(delete),0);
-        assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL),0);
+        assert_eq!(Self::summary_writes(&counts),0);
         tx.rollback().await.unwrap();
         for missing in ["history","run"] {
             let mut tx = self.begin().await.unwrap();
@@ -216,7 +234,7 @@ where
             result.unwrap();
             assert!(Self::projection_snapshot(&mut tx,run_id).await.unwrap().is_none(),"{missing}");
             assert_eq!(counts.count(delete),1,"{missing}");
-            assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL),0,"{missing}");
+            assert_eq!(Self::summary_writes(&counts),0,"{missing}");
             tx.rollback().await.unwrap();
             let mut restored = self.begin().await.unwrap();
             assert_eq!(Self::projection_snapshot(&mut restored,run_id).await.unwrap(),before,

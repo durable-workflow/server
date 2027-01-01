@@ -531,7 +531,7 @@ store_methods! {
         let before = Self::projection_snapshot(&mut tx, run_id).await.unwrap();
         let (projected, counts) = super::sql_counts::measure(Self::project_run_summary(&mut tx, run_id)).await;
         projected.unwrap();
-        assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL), 1);
+        assert_eq!(Self::summary_writes(&counts), 1);
         assert_eq!(Self::projection_snapshot(&mut tx, run_id).await.unwrap(), before, "an unchanged run keeps its stored row");
         tx.rollback().await.unwrap();
     }
@@ -618,4 +618,30 @@ async fn sqlite_poll_cache_writes_use_one_statement_and_rollback() {
     store.qualify_summary_history_pages().await;
     store.qualify_resumed_summaries().await;
     store.close().await;
+}
+
+/// The statement for a summary whose indexed columns are unchanged must know
+/// every indexed column, and must leave the indexes alone (Server #2366).
+#[tokio::test]
+async fn sqlite_leaves_the_indexes_of_an_unchanged_summary_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = &super::sqlite::open(directory.path().join("summary.sqlite").to_str().unwrap()).await.unwrap();
+    let sql = super::terminal_summary::SQLITE_UNINDEXED_SUMMARY_SQL;
+    let (_, update) = sql.split_once("DO UPDATE SET ").unwrap();
+    let (set, unchanged) = update.split_once(" WHERE ").unwrap();
+    let special: Vec<String> = sqlx::query_scalar("SELECT i.name FROM pragma_index_list('workflow_run_summaries') i WHERE i.partial<>0 OR EXISTS (SELECT 1 FROM pragma_index_info(i.name) c WHERE c.name IS NULL)")
+        .fetch_all(pool).await.unwrap();
+    assert!(special.is_empty(), "the statement knows neither the condition of a partial index nor an expression: {special:?}");
+    let indexed: Vec<String> = sqlx::query_scalar("SELECT DISTINCT c.name FROM pragma_index_list('workflow_run_summaries') i, pragma_index_info(i.name) c WHERE c.name<>'id'")
+        .fetch_all(pool).await.unwrap();
+    assert!(!indexed.is_empty());
+    for column in &indexed {
+        assert!(unchanged.contains(&format!("workflow_run_summaries.{column} IS excluded.{column}")), "{column}");
+        assert!(!set.split(',').any(|part| part.starts_with(&format!("{column}="))), "{column}");
+    }
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('workflow_run_summaries') WHERE name<>'id'")
+        .fetch_all(pool).await.unwrap();
+    for column in columns.iter().filter(|column| !indexed.contains(column)) {
+        assert!(set.split(',').any(|part| part == format!("{column}=excluded.{column}")), "{column}");
+    }
 }
