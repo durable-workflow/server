@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -970,14 +971,18 @@ class SoakRunner:
         return self._register_worker(worker_id) or ""
 
     def _fetch_history(self, workflow_id: str, run_id: str) -> list[dict[str, Any]]:
-        status, body = self._call_retry_transient(
-            "GET",
-            f"/api/workflows/{workflow_id}/runs/{run_id}/history",
-            attempts=10,
-        )
-        if status == 200 and isinstance(body, dict):
-            return list(body.get("events") or [])
-        return []
+        path = f"/api/workflows/{workflow_id}/runs/{run_id}/history"
+        events: list[dict[str, Any]] = []
+        query = ""
+        while True:
+            status, body = self._call_retry_transient("GET", path + query, attempts=10)
+            if status != 200 or not isinstance(body, dict):
+                return []
+            events.extend(body.get("events") or [])
+            token = body.get("next_page_token")
+            if not token:
+                return events
+            query = "?" + urllib.parse.urlencode({"next_page_token": token})
 
     def _workflow_step(self, worker_id: str, rng: _DeterministicRng) -> bool:
         token = self._get_token(worker_id)

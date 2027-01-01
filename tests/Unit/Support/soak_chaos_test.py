@@ -186,6 +186,16 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
             ["http://127.0.0.1:18081/api/health", "http://127.0.0.1:18082/api/health"],
         )
 
+    def test_a_history_is_read_to_its_last_page(self) -> None:
+        class Client:
+            def call(self, method: str, path: str, payload: object, worker: bool = False) -> tuple[int, dict]:
+                page = 2 if path.endswith("?next_page_token=a%2Bb") else 1
+                return 200, {"events": [{"sequence": page}], "next_page_token": "a+b" if page == 1 else None}
+
+        runner = SOAK.SoakRunner.__new__(SOAK.SoakRunner)
+        runner.client = Client()
+        self.assertEqual(runner._fetch_history("w", "r"), [{"sequence": 1}, {"sequence": 2}])
+
     def test_record_run_trace_formats_history_and_attempts(self) -> None:
         metrics = SOAK.SoakMetrics()
         client = SOAK.ServerClient("http://127.0.0.1:18081", "tok", "default", metrics)
