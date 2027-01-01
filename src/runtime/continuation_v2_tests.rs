@@ -239,12 +239,10 @@ store_methods! {
         let (_, long) = self.measured_v2_step("v2-counts-long", 300).await;
         // Shared maintenance outside the v2 path: every transition's commit
         // projects the run summary from its history in 16-event pages (from
-        // what the stored summary holds once the run is long), a
-        // wait-position pass moves waits that opened in the same millisecond,
+        // what the stored summary holds once the run is long),
         // and two sweeps throttled to one per interval drop expired poll
         // answers and poll receipts, whenever a slow step crosses an interval.
-        let shared = [DB::SUMMARY_HISTORY_SQL, super::terminal_summary::STORED_HISTORY_SQL, DB::WAIT_POSITION_MOVES, DB::WORKFLOW_POLL_EXPIRED, DB::POLL_RECEIPT_CLEANUP_SQL,
-            "UPDATE workflow_run_waits SET position=$1 WHERE id=$2 AND workflow_run_id=$3"];
+        let shared = [DB::SUMMARY_HISTORY_SQL, super::terminal_summary::STORED_HISTORY_SQL, DB::WORKFLOW_POLL_EXPIRED, DB::POLL_RECEIPT_CLEANUP_SQL];
         let entries = |counts: &super::sql_counts::Counts| counts.entries().into_iter()
             .filter(|(sql, _)| !shared.contains(sql))
             .map(|(sql, count)| format!("{count} {}", &sql[..sql.len().min(160)])).collect::<Vec<_>>();

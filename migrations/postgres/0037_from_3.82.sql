@@ -89,4 +89,9 @@ CREATE INDEX dw_workflow_tasks_type ON public.workflow_tasks USING btree (namesp
 UPDATE public.workflow_tasks SET type=COALESCE(CASE task_type WHEN 'workflow' THEN (SELECT r.workflow_type FROM public.workflow_runs r WHERE r.id=workflow_run_id) ELSE (SELECT a.activity_type FROM public.activity_executions a WHERE a.id=payload->>'activity_execution_id') END,''),compatibility=COALESCE(NULLIF(compatibility,''),(SELECT NULLIF(r.compatibility,'') FROM public.workflow_runs r WHERE r.id=workflow_run_id)),available_at=COALESCE(available_at,created_at) WHERE status IN ('ready','leased') AND task_type IN ('workflow','activity');
 UPDATE public.workflow_tasks SET last_claim_error='The Server can''t tell which type this task has, so no worker gets it.',last_claim_failed_at=now() AT TIME ZONE 'utc' WHERE type='' AND status IN ('ready','leased') AND task_type IN ('workflow','activity');
 
+-- The order of the waits is the order of their times (#2392).
+DROP INDEX public.workflow_run_waits_run_status_position_index;
+ALTER TABLE public.workflow_run_waits DROP COLUMN "position";
+CREATE INDEX workflow_run_waits_run_status_index ON public.workflow_run_waits USING btree (workflow_run_id, status);
+
 UPDATE public.dw_server_schema SET version=37 WHERE engine='rust-development';

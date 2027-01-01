@@ -16,7 +16,7 @@ pub(super) const WAITS: &[(&str, Column)] = &[
     ("command_status", Text), ("command_outcome", Text), ("history_authority", Text),
 ];
 /// `WorkflowRunWait::scopeInDisplayOrder`.
-pub(super) const WAITS_SQL: &str = "SELECT w.*,CASE WHEN w.task_backed THEN 1 ELSE 0 END AS task_backed_flag,CASE WHEN w.external_only THEN 1 ELSE 0 END AS external_only_flag FROM workflow_run_waits w WHERE w.workflow_run_id=$1 ORDER BY CASE w.status WHEN 'open' THEN 0 WHEN 'resolved' THEN 1 WHEN 'cancelled' THEN 2 ELSE 99 END,w.position,w.wait_id";
+pub(super) const WAITS_SQL: &str = "SELECT w.*,CASE WHEN w.task_backed THEN 1 ELSE 0 END AS task_backed_flag,CASE WHEN w.external_only THEN 1 ELSE 0 END AS external_only_flag FROM workflow_run_waits w WHERE w.workflow_run_id=$1 ORDER BY CASE w.status WHEN 'open' THEN 0 WHEN 'resolved' THEN 1 WHEN 'cancelled' THEN 2 ELSE 99 END,w.opened_at,w.wait_id";
 
 fn string(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())

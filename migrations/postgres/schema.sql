@@ -720,7 +720,6 @@ CREATE TABLE public.workflow_run_waits (
     workflow_run_id character varying(26) NOT NULL,
     workflow_instance_id character varying(191) NOT NULL,
     wait_id character varying(191) NOT NULL,
-    "position" integer NOT NULL,
     kind character varying(255) NOT NULL,
     sequence integer,
     status character varying(255) NOT NULL,
@@ -1675,7 +1674,7 @@ CREATE INDEX workflow_run_waits_kind_index ON public.workflow_run_waits USING bt
 
 CREATE INDEX workflow_run_waits_resume_source_id_index ON public.workflow_run_waits USING btree (resume_source_id);
 
-CREATE INDEX workflow_run_waits_run_status_position_index ON public.workflow_run_waits USING btree (workflow_run_id, status, "position");
+CREATE INDEX workflow_run_waits_run_status_index ON public.workflow_run_waits USING btree (workflow_run_id, status);
 
 CREATE INDEX workflow_run_waits_sequence_index ON public.workflow_run_waits USING btree (sequence);
 

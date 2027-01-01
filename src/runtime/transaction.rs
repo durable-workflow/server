@@ -111,7 +111,6 @@ pub(super) struct Transaction<'a, DB: Backend> {
     pub(super) run_tags: BTreeMap<String,RunTags>,
     summaries: std::collections::BTreeSet<String>,
     /// Runs whose waits may need another order.
-    moved_waits: std::collections::BTreeSet<String>,
     pub(super) history_budget: super::history_budget::Config,
     /// How long this store leases a workflow task.
     pub(super) workflow_task_lease_seconds: i64,
@@ -198,7 +197,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             inner,
             run_tags: BTreeMap::new(),
             summaries: std::collections::BTreeSet::new(),
-            moved_waits: std::collections::BTreeSet::new(),
             history_budget,
             workflow_task_lease_seconds: 60,
             workflow_turn_enrollment,
@@ -276,11 +274,6 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
 
     pub(super) fn summary_changed(&mut self, run_id: &str) {
         self.summaries.insert(run_id.to_owned());
-    }
-
-    /// A wait of the run opened, or the time it counts from changed.
-    pub(super) fn waits_moved(&mut self, run_id: &str) {
-        self.moved_waits.insert(run_id.to_owned());
     }
 
     /// Rows the next statement will write, charged to a metered completion.
@@ -494,12 +487,9 @@ where
         let changed_runs = std::mem::take(&mut self.summaries);
         let deferred = self.summary_projector.take();
         for run_id in &changed_runs {
-            if self.moved_waits.remove(run_id) {
-                Store::<DB>::order_waits(&mut self, run_id).await?;
-            }
             if deferred.is_some() {
-                // Server #1683: wait order stays with the transition; the
-                // summary becomes one outbox row, projected after COMMIT.
+                // Server #1683: the summary becomes one outbox row, projected
+                // after COMMIT.
                 Store::<DB>::defer_run_summary(&mut self, run_id).await?;
                 continue;
             }

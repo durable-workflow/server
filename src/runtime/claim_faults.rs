@@ -83,7 +83,6 @@ const OTHERS: &[&str] = &[
     "task_queue_mismatch",
     "update_closure_requires_terminal_run",
     "validation_failed",
-    "wait_position_not_applied",
     "worker_registration_identity_unavailable",
     "worker_registration_lost_authority",
 ];

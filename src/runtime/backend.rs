@@ -387,7 +387,6 @@ pub(super) trait Backend: Database {
     const ACTIVITY_METADATA_SCAN: &str = "SELECT sequence,event_type,CASE WHEN CAST(octet_length(CAST(payload AS TEXT)) AS BIGINT)<=8388608 THEN payload ELSE NULL END AS payload,CAST(octet_length(CAST(payload AS TEXT)) AS BIGINT) AS payload_bytes,workflow_task_id,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') ORDER BY sequence";
     // Waits whose stored position differs from their chronological ordinal
     // over every retained wait of the run, as Workflow #941's projector stores.
-    const WAIT_POSITION_MOVES: &str = "WITH clocks AS (SELECT id,wait_id,position,opened_at,EXTRACT(EPOCH FROM opened_at) AS seconds FROM workflow_run_waits WHERE workflow_run_id=$1), ordinals AS (SELECT id,position,ROW_NUMBER() OVER (ORDER BY CASE WHEN opened_at IS NULL THEN 1 ELSE 0 END,ROUND((CASE WHEN seconds<0 THEN 2*FLOOR(seconds)-seconds ELSE seconds END)*1000),wait_id)-1 AS ordinal FROM clocks) SELECT id,ordinal FROM ordinals WHERE position IS DISTINCT FROM ordinal ORDER BY ordinal LIMIT 100";
     /// The statements that write a run's summary, until one changes a row.
     const SUMMARY_WRITES: &'static [&'static str] = &[super::terminal_summary::SUMMARY_UPSERT_SQL];
     const SUMMARY_HISTORY_SQL: &str = "SELECT id,sequence,event_type,CAST(payload AS TEXT) AS payload_json FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 16";
@@ -609,28 +608,6 @@ impl Backend for Sqlite {
     const DATABASE_UTC_CLOCK: &str = "SELECT strftime('%Y-%m-%d %H:%M:%f','now') AS database_time";
     const BACKUP_HOLD_ROW: &str = "SELECT owner,acquired_at,expires_at FROM runtime_external_payload_backup_hold WHERE id=1";
     const BACKUP_HOLD_SAVE: &str = "UPDATE runtime_external_payload_backup_hold SET owner=$1,acquired_at=$2,expires_at=$3 WHERE id=1";
-    // Carbon's millisecond comparison rounds at half a millisecond. Parse only
-    // whole UTC seconds with SQLite's clock functions and round integer
-    // microseconds explicitly; SQLite's fractional-date rounding differs at ties.
-    // Preserve Carbon's signed U.u decimal key for pre-epoch dates as well.
-    const WAIT_POSITION_MOVES: &str = r#"
-WITH utc_waits AS (
-    SELECT id,wait_id,position,opened_at,
-        replace(replace(replace(opened_at,'T',' '),'Z',''),'+00:00','') AS utc_opened
-    FROM workflow_run_waits WHERE workflow_run_id=$1
-), clocks AS (
-    SELECT *,unixepoch(substr(utc_opened,1,19))*1000000
-        +(CASE WHEN unixepoch(substr(utc_opened,1,19))<0 THEN -1 ELSE 1 END)
-        *CAST(CASE WHEN substr(utc_opened,20,1)='.'
-            THEN substr(substr(utc_opened,21)||'000000',1,6) ELSE '000000' END AS INTEGER) AS micros
-    FROM utc_waits
-), ordinals AS (
-    SELECT id,position,ROW_NUMBER() OVER (ORDER BY CASE WHEN opened_at IS NULL THEN 1 ELSE 0 END,
-        CASE WHEN micros<0 THEN (micros-500)/1000 ELSE (micros+500)/1000 END,wait_id)-1 AS ordinal
-    FROM clocks
-)
-SELECT id,ordinal FROM ordinals WHERE position IS NOT ordinal ORDER BY ordinal LIMIT 100
-"#;
     const UNSTORED_FAILURES_SQL: &str = "SELECT COUNT(DISTINCT json_extract(payload,'$.failure_id')) FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ChildRunFailed','ChildRunCancelled','ChildRunTerminated',$2,$3) AND json_extract(payload,'$.failure_id')<>'' AND (event_type LIKE 'ChildRun%' OR json_extract(payload,'$.reused_from_run_id') IS NOT NULL)";
     const OBSERVATION_FAILURE_EVENT: &str = "SELECT id,sequence,event_type,recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND json_extract(payload,'$.failure_id') COLLATE BINARY=$2 AND event_type IN ('ActivityFailed','ActivityTimedOut','ChildRunFailed','ChildRunCancelled','ChildRunTerminated','WorkflowFailed','WorkflowTimedOut','WorkflowCancelled','WorkflowTerminated','UpdateCompleted') ORDER BY sequence DESC LIMIT 1";
     const TIMEOUT_CLEANUP_DUE: &str = "SELECT r.id FROM workflow_runs r JOIN workflow_history_events e ON e.workflow_run_id=r.id AND e.event_type='WorkflowStarted' WHERE r.status IN ('pending','running','waiting') AND r.cancellation_request_command_id IS NULL AND (r.execution_deadline_at IS NOT NULL OR r.run_deadline_at IS NOT NULL) AND (json_extract(e.payload,'$.timeout_cleanup.work_deadlines.execution')<=$1 OR json_extract(e.payload,'$.timeout_cleanup.work_deadlines.run')<=$2) ORDER BY r.id LIMIT $3";
@@ -994,7 +971,6 @@ impl Backend for MySql {
     // The run-and-sequence index keeps MySQL from sorting whole payload rows.
     const ACTIVITY_METADATA_SCAN: &str = "SELECT sequence,event_type,CASE WHEN CAST(octet_length(CAST(payload AS CHAR CHARACTER SET utf8mb4)) AS SIGNED)<=8388608 THEN payload ELSE NULL END AS payload,CAST(octet_length(CAST(payload AS CHAR CHARACTER SET utf8mb4)) AS SIGNED) AS payload_bytes,workflow_task_id,recorded_at FROM workflow_history_events FORCE INDEX (workflow_history_events_workflow_run_id_sequence_unique) WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') ORDER BY sequence";
     const PHP_CONNECTION: &str = "mysql";
-    const WAIT_POSITION_MOVES: &str = "WITH clocks AS (SELECT id,wait_id,position,opened_at,TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',opened_at) AS micros FROM workflow_run_waits WHERE workflow_run_id=?), ordinals AS (SELECT id,position,CAST(ROW_NUMBER() OVER (ORDER BY CASE WHEN opened_at IS NULL THEN 1 ELSE 0 END,ROUND((CASE WHEN micros<0 THEN 2*FLOOR(micros/1000000)*1000000-micros ELSE micros END)/1000),wait_id) AS SIGNED)-1 AS ordinal FROM clocks) SELECT id,ordinal FROM ordinals WHERE NOT (position <=> ordinal) ORDER BY ordinal LIMIT 100";
     // The run-and-sequence index keeps MySQL from sorting whole rows: a
     // filesort of one large payload exceeds the default sort buffer and
     // fails the transaction ("Out of sort memory").

@@ -67,8 +67,8 @@ Every write transition calls `Store::begin()` or `Store::begin_on()`
 | PostgreSQL | `BEGIN; SELECT pg_advisory_xact_lock(4924501473315676163)` | `backend.rs:824-832` |
 | SQLite | `BEGIN IMMEDIATE` | `backend.rs:698-703` |
 
-`Transaction::commit` (`transaction.rs:286-317`) runs `order_waits` and
-`project_run_summary` for every changed run, still under both locks. It then
+`Transaction::commit` (`transaction.rs:286-317`) runs `project_run_summary`
+for every changed run, still under both locks. It then
 releases the process FIFO before the database commit on MySQL and PostgreSQL
 (`COMMIT_HANDOFF`, `backend.rs:743`, `backend.rs:876`). The database lock is
 held through the commit, so on MySQL both fsyncs of the binlog two-phase
@@ -186,7 +186,7 @@ only" means no constraint or compare-and-set backs it today.
 | R6 | Per-run command counters: `last_command_sequence`; child-call sequence as `MAX(sequence)+1` | `store.rs:16`, `1069`, `1094`, `1680`, `1940`; `updates.rs:826`, `1136` | Non-unique index only (activities and timers have unique (run, sequence)) | Instance |
 | R7 | Per-instance counters: `last_message_sequence`, `run_count` | `store.rs:1462`, `1500`, `1945`; `updates.rs:831`, `1141`; `continuations.rs:518` | `run_count` has `UNIQUE (workflow_instance_id, run_number)`; message sequence is lock only | Instance |
 | R8 | Request-ID deduplication returns the stored answer, not an error | `store.rs:1823-1850` | `UNIQUE (workflow_instance_id, command_type, request_id)`. A race returns a unique violation, and a legacy key and a token key for one request do not collide. | Instance |
-| R9 | Commit-time projection: wait order, run summary, barrier fast path | `transaction.rs:290-317`; `wait_projection.rs:24-56`; `terminal_summary.rs:56-205`, `432-440`; `child_summary.rs:16-30`, `396-416`; triggers `mysql_checkpoint_catalog.rs:101`, `252-284` | Generation counters are **per run** (primary key `run_id`), not a global hot row; the fast path fails closed | Instance (all touched runs) |
+| R9 | Commit-time projection: run summary, barrier fast path | `transaction.rs:290-317`; `wait_projection.rs:24-56`; `terminal_summary.rs:56-205`, `432-440`; `child_summary.rs:16-30`, `396-416`; triggers `mysql_checkpoint_catalog.rs:101`, `252-284` | Generation counters are **per run** (primary key `run_id`), not a global hot row; the fast path fails closed | Instance (all touched runs) |
 | R10 | **Workflow-ID reservation.** One instance per workflow ID across all namespaces (`workflow_instances` primary key is `id` alone), with `workflow_id_reserved_in_namespace` rather than a raw key error | `store.rs:832-838`, `909`; `children.rs:422`; `signal_with_start.rs:205-289`; `waterline_import.rs:1041-1053` | Primary key, but only `children.rs:422` maps the violation | Workflow ID (must cover rows that do not exist yet) |
 | R11 | Redrive and import judge the instance under one serial view ("Write transitions are serialized, so this judgement holds") | `redrive.rs:133-152`, `277-340`; `workflow_import.rs:1423-1424`, `1700-1711`, `2050-2093` | Lock only | Instance (plus linked instances for import) |
 | R12 | Timer, cooperative-deadline and timeout-cleanup firing see each run's current state when they fire | `store.rs:6460-6475` (50 timers, one transaction); `cooperative.rs:21`, `1388-1400`; `timeout_cleanup.rs:488-508` | Lock only | One transaction per run. Note: `expire_cooperative_deadlines` reads its batch once and `finish_root_cancellation` (`cooperative.rs:1251-1271`) does not re-check status, which looks like a latent double close if a parent earlier in the batch closes a child later in it. Unverified. |
@@ -212,7 +212,7 @@ and 11 cross-instance, which is **51 entries**. Three of them hide more than
 one invariant:
 
 - **R4** covers both lease fencing and heartbeat fencing.
-- **R9** covers wait order, the run summary and the barrier fast path, which
+- **R9** covers the run summary and the barrier fast path, which
   checks a generation counter.
 - **X1** covers the parent write and the all-groups barrier.
 
