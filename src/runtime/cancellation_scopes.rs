@@ -2560,9 +2560,12 @@ store_methods! {
         if let Some(invalid) = call_boundary(&events, next, request.sequence, known, boundary) {
             return Err(no(invalid));
         }
-        let operation_start = boundary.operation_sequence.unwrap_or(boundary.sequence);
-        let operation_span = if boundary.operation_sequence.is_none() { boundary.span } else { boundary.operation_span };
-        if !recorded_before(&scopes, scope_id, operation_start) || !matches_membership(&events, &scopes, scope_id, operation_start, operation_span) {
+        // A workflow can wait here for a step that it started elsewhere. That step
+        // isn't among the members that the preparation freezes, so it goes on.
+        let started_here = boundary.operation_sequence.is_none();
+        if started_here && !(recorded_before(&scopes, scope_id, boundary.sequence)
+            && matches_membership(&events, &scopes, scope_id, boundary.sequence, boundary.span))
+        {
             return Err(no("cancellation_scope_delivery_membership_mismatch"));
         }
         let preparation = if preparing { None } else { prepared(&events, &scopes, scope_id)?.cloned() };

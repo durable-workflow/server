@@ -254,6 +254,8 @@ mod group_cancellation;
 mod scope_groups;
 #[path = "execution/scope_waits.rs"]
 mod scope_waits;
+#[path = "execution/scope_outer_steps.rs"]
+mod scope_outer_steps;
 #[path = "execution/sdk_behavior_flags.rs"]
 mod sdk_behavior_flags;
 #[path = "execution/child_policies.rs"]

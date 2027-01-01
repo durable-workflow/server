@@ -265,7 +265,11 @@ then `deliver` at the same boundary.
   `selection_handle` boundary sits at the next authored sequence and names
   an `operation_sequence` and `operation_sequence_span` already authored
   below it. A span of one must not have resolved before the request; a
-  wider span is checked as a `parallel` boundary.
+  wider span is checked as a `parallel` boundary. The step may belong to
+  the run or to any other scope. If the cancellation doesn't reach that
+  scope, the step goes on and keeps its own outcome. At every other kind,
+  a recorded step has to belong to the cancelled scope or to an unshielded
+  one inside it.
 - **Preparation** (`CancellationScopeDeliveryPrepared`,
   `…-preparation/v5`) freezes `activity_members`, `timer_members`,
   `wait_members`, `child_members` and the unshielded `descendant_members`.
