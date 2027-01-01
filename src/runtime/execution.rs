@@ -40,6 +40,10 @@ mod query_codec_tests;
 mod transition_codec_tests;
 
 #[cfg(test)]
+#[path = "event_time_tests.rs"]
+mod event_time_tests;
+
+#[cfg(test)]
 #[path = "continuation_atomic_tests.rs"]
 pub(super) mod continuation_atomic_tests;
 

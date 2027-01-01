@@ -4027,14 +4027,11 @@ where
             // checked against what ended a wait meanwhile.
             if kind == "workflow" {
                 let last = DB::number(&run, "last_history_sequence")?;
-                // Workflow time never goes back, also with another Server's
-                // clock behind the one that recorded the last event.
-                let recorded = Self::query("SELECT recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2")
-                    .bind(&run_id).bind(last).fetch_optional(&mut **tx).await?
-                    .map(|row| DB::optional_instant(&row, "recorded_at")).transpose()?.flatten();
+                let started = Self::event_time(tx, &run_id, leased_at).await?;
+                Self::record_run_handed_out(tx, &run_id, started).await?;
                 let claim = &mut task_payload[super::cooperative::CLAIM_KEY];
                 claim[super::cooperative::CLAIM_HISTORY_CUT] = json!(last);
-                claim[super::cooperative::CLAIM_STARTED_AT] = json!(super::cooperative::timestamp(recorded.map_or_else(now, |at| at.max(now()))));
+                claim[super::cooperative::CLAIM_STARTED_AT] = json!(super::cooperative::timestamp(started));
             }
             // Server #2033: the registration this attempt belongs to. Its token
             // still reports the attempt after the worker registers again.

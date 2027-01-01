@@ -6,12 +6,13 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Server #1683: the full run reads a v2 step still makes with the run
 /// snapshot on. Where the backend patches rows, the step reads its run once:
-/// its history, status and sticky writes are patched into the cached row.
-/// Elsewhere it reads the run again after each made the row stale.
+/// its history, status and sticky writes and the time it hands a task out at
+/// are patched into the cached row. Elsewhere it reads the run again after each
+/// made the row stale.
 /// With `DW_ASYNC_RUN_SUMMARY` the commit's projection, the last reread,
 /// moves to the projector.
 const fn run_rows<DB: super::backend::Backend>(deferred: bool) -> usize {
-    if DB::PATCHES_ROWS { 1 } else if deferred { 3 } else { 4 }
+    if DB::PATCHES_ROWS { 1 } else if deferred { 4 } else { 5 }
 }
 /// And its registration reads, incarnation token included.
 const REGISTRATIONS: usize = 1;

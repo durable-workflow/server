@@ -255,6 +255,9 @@ async fn a_cleanups_deadline_comes_after_its_request() {
         }
         let history = timeout_cleanup::wait_for(&app, workflow, &run, requested).await;
         assert!(in_order(&history) >= 1, "{history}");
+        // The next run's task is the only one.
+        let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({})).await;
+        assert!(status.is_success() || workflow == "limit", "{body}");
     }
     runtime.close().await;
     database.remove().await;

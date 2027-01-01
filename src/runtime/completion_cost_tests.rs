@@ -20,7 +20,7 @@ fn racer(base: usize, index: usize, group: &str, kind: &str, mut command: Value)
     command
 }
 
-fn commands(kind: &str, count: usize) -> Vec<Value> {
+pub(super) fn commands(kind: &str, count: usize) -> Vec<Value> {
     let activity = || json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))});
     (0..count).flat_map(|index| {
         let open = json!({"type": "open_condition_wait", "condition_key": "k",
@@ -52,7 +52,7 @@ fn commands(kind: &str, count: usize) -> Vec<Value> {
     }).collect()
 }
 
-async fn runtime(directory: &tempfile::TempDir) -> Runtime {
+pub(super) async fn runtime(directory: &tempfile::TempDir) -> Runtime {
     let runtime = Runtime::open(directory.path().join("cost.sqlite").to_str().unwrap(), "test-token".into()).await.unwrap();
     runtime.register(json!({"worker_id": "w", "task_queue": "test", "runtime": "php", "supported_workflow_types": ["echo"], "supported_activity_types": ["act"],
         "workflow_command_contracts": {"echo": {"signals": ["go"], "signal_contracts": [{"name": "go", "parameters": []}]}}})).await.unwrap();
@@ -70,7 +70,7 @@ async fn poll(runtime: &Runtime) -> Value {
     runtime.poll(json!({"worker_id": "w", "task_queue": "test", "timeout_seconds": 0}), "workflow", "1.20").await.unwrap()["task"].clone()
 }
 
-async fn complete(runtime: &Runtime, task: &Value, commands: Vec<Value>) {
+pub(super) async fn complete(runtime: &Runtime, task: &Value, commands: Vec<Value>) {
     runtime.complete_workflow(task["task_id"].as_str().unwrap(), json!({"lease_owner": task["lease_owner"],
         "workflow_task_attempt": task["workflow_task_attempt"], "commands": commands}), None, Some("1.20")).await.unwrap();
 }
