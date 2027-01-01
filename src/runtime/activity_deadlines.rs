@@ -183,6 +183,15 @@ pub(super) enum LeaseLoss<'a> {
     Revoked { namespace: &'a str, owner: &'a str, registration_token: Option<&'a str> },
 }
 
+/// The pass over expired activity leases.
+const LEASE_PASS: &str = "activity_leases";
+/// Another replica settled the lease, or its worker renewed it, after the pass
+/// had read it. The same task can be handed out and lost again at once, so the
+/// pass doesn't leave it out for a while.
+const LEASE_NOT_DUE: &str = "activity_lease_not_due";
+/// The same for a deadline, whose activity may have its next attempt by now.
+const NO_DEADLINE: &str = "no_deadline_expired";
+
 /// What enforcing one execution's deadline did.
 pub(super) enum Enforcement {
     Enforced { retried: bool },
@@ -275,7 +284,9 @@ where
             .await?
             .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect::<Result<Vec<_>>>()?;
         for activity in self.failed_rows.select(PASS, candidates, SWEEP) {
-            if let Some(Enforcement::Skipped(_)) = self.failed_rows.settle(PASS, &activity, self.enforce_activity_deadline(&activity.id).await)? {
+            if let Some(Enforcement::Skipped(reason)) = self.failed_rows.settle(PASS, &activity, self.enforce_activity_deadline(&activity.id).await)?
+                && reason != NO_DEADLINE
+            {
                 self.failed_rows.went_on(PASS, &activity.id, false);
             }
         }
@@ -314,7 +325,7 @@ where
             return Ok(Skipped(reason));
         }
         let Some(kind) = self.expired_deadline(&activity, now())? else {
-            return Ok(Skipped("no_deadline_expired"));
+            return Ok(Skipped(NO_DEADLINE));
         };
         let run = match Self::activity_run(&mut tx, &run_id, &activity).await {
             // The run closes in a moment. The sweep comes back to it then.
@@ -372,13 +383,22 @@ where
     /// pass settles each expired activity lease. Native's scheduler settles
     /// them on its own ticks instead.
     pub(super) async fn expire_activity_leases(&self) -> Result<()> {
+        let due = self.activity_leases_due().await?;
+        self.settle_activity_leases(due).await
+    }
+
+    pub(super) async fn activity_leases_due(&self) -> Result<Vec<super::background_rows::Due>> {
         const DUE: &str = "SELECT id,workflow_run_id FROM workflow_tasks WHERE status='leased' AND task_type='activity' AND lease_expires_at IS NOT NULL AND lease_expires_at<=$1 ORDER BY lease_expires_at,id LIMIT $2";
-        const PASS: &str = "activity_leases";
-        let candidates = Self::query(DUE).bind(DB::bind_time(self.deaf.judged())).bind(self.failed_rows.limit(PASS, SWEEP)).fetch_all(&self.pool).await?
-            .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect::<Result<Vec<_>>>()?;
-        for task in self.failed_rows.select(PASS, candidates, SWEEP) {
-            if let Some(Enforcement::Skipped(_)) = self.failed_rows.settle(PASS, &task, self.enforce_lease_expiry(&task.id).await)? {
-                self.failed_rows.went_on(PASS, &task.id, false);
+        Self::query(DUE).bind(DB::bind_time(self.deaf.judged())).bind(self.failed_rows.limit(LEASE_PASS, SWEEP)).fetch_all(&self.pool).await?
+            .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect()
+    }
+
+    pub(super) async fn settle_activity_leases(&self, due: Vec<super::background_rows::Due>) -> Result<()> {
+        for task in self.failed_rows.select(LEASE_PASS, due, SWEEP) {
+            if let Some(Enforcement::Skipped(reason)) = self.failed_rows.settle(LEASE_PASS, &task, self.enforce_lease_expiry(&task.id).await)?
+                && reason != LEASE_NOT_DUE
+            {
+                self.failed_rows.went_on(LEASE_PASS, &task.id, false);
             }
         }
         Ok(())
@@ -411,6 +431,12 @@ where
     ) -> Result<Enforcement> {
         use Enforcement::Skipped;
         let task = Self::query("SELECT * FROM workflow_tasks WHERE id=$1").bind(task_id).fetch_optional(&mut **tx).await?;
+        if matches!(loss, LeaseLoss::Expired)
+            && let Some(task) = &task
+            && !(DB::string(task, "status")? == "leased" && DB::optional_instant(task, "lease_expires_at")?.is_some_and(|expiry| expiry <= now()))
+        {
+            return Ok(Skipped(LEASE_NOT_DUE));
+        }
         if let Some(task) = task.as_ref()
             && DB::string(task, "task_type")? == "activity"
             && DB::string(task, "status")? == "leased"
@@ -421,7 +447,7 @@ where
             {
                 let at = now();
                 let owned = match loss {
-                    LeaseLoss::Expired => DB::optional_instant(task, "lease_expires_at")?.is_some_and(|expiry| expiry <= at),
+                    LeaseLoss::Expired => true,
                     LeaseLoss::Revoked { namespace, owner, registration_token } =>
                         DB::string(task, "namespace")? == namespace
                         && DB::optional_string(task, "lease_owner")?.as_deref() == Some(owner)
@@ -493,11 +519,10 @@ where
             }
             None => false,
         };
-        // `leaseLossMetadata`: an expiry needs the lease to have expired; a
-        // revocation needs the departing owner, in its namespace, with the
-        // attempt still running.
+        // `leaseLossMetadata`: a revocation needs the departing owner, in its
+        // namespace, with the attempt still running.
         let authorized = match loss {
-            LeaseLoss::Expired => expires.is_some_and(|expires| at >= expires),
+            LeaseLoss::Expired => true,
             LeaseLoss::Revoked { namespace, owner: departing, .. } => {
                 DB::optional_string(&run, "namespace")?.as_deref() == Some(namespace)
                     && DB::optional_string(&task, "namespace")?.as_deref() == Some(namespace)
@@ -510,7 +535,7 @@ where
         };
         let Some(expires) = expires.filter(|_| original && authorized) else {
             return Ok(Skipped(match loss {
-                LeaseLoss::Expired => "original_lease_not_expired",
+                LeaseLoss::Expired => "original_lease_changed",
                 LeaseLoss::Revoked { .. } => "lease_owner_mismatch",
             }));
         };
