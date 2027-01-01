@@ -147,3 +147,44 @@ async fn a_deadlocked_validator_approved_admission_rolls_back_and_its_retry_admi
     runtime.close().await;
     database.remove().await;
 }
+
+/// A test's own statement that the database ends to resolve a deadlock runs
+/// again. The Server isn't involved.
+#[tokio::test]
+async fn a_tests_own_statement_runs_again_after_a_deadlock() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    database.execute("CREATE TABLE dw_test_pair (id INT PRIMARY KEY, n INT)").await;
+    database.execute("INSERT INTO dw_test_pair (id,n) VALUES (2,0),(1,0)").await;
+    // Row 1 is locked. The statement takes row 2 and waits for row 1, and then
+    // the one that holds row 1 asks for row 2.
+    macro_rules! deadlock {
+        ($connection:expr, $waiting:literal, $statement:literal) => {{
+            let mut holder = $connection;
+            for sql in ["BEGIN", "UPDATE dw_test_pair SET n=n+10 WHERE id=1", "INSERT INTO dw_test_pair (id,n) SELECT 100+ROW_NUMBER() OVER (),0 FROM information_schema.columns LIMIT 500"] {
+                sqlx::raw_sql(sql).execute(&mut holder).await.unwrap();
+            }
+            let statement = database.execute($statement);
+            let closes = async {
+                while sqlx::query_scalar::<_, i64>($waiting).fetch_one(&mut holder).await.unwrap() == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                sqlx::raw_sql("UPDATE dw_test_pair SET n=n+10 WHERE id=2").execute(&mut holder).await.unwrap();
+                sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+            };
+            tokio::join!(statement, closes);
+        }};
+    }
+    match &database {
+        TestDatabase::Sqlite(_) => return,
+        TestDatabase::Postgres { options, .. } => deadlock!(sqlx::PgConnection::connect_with(options).await.unwrap(),
+            "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+            "UPDATE dw_test_pair SET n=n+1 WHERE id<100"),
+        TestDatabase::MySql { options, .. } => deadlock!(sqlx::MySqlConnection::connect_with(options).await.unwrap(),
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB=DATABASE() AND ID<>CONNECTION_ID() AND INFO LIKE 'UPDATE dw_test_pair%'",
+            "UPDATE dw_test_pair SET n=n+1 WHERE id<100 ORDER BY id DESC"),
+    }
+    assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM dw_test_pair WHERE id<100 AND n=11").await, 2);
+    runtime.close().await;
+    database.remove().await;
+}
