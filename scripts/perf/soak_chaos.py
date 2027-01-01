@@ -55,9 +55,9 @@ TERMINAL_EVENTS = frozenset({
 ABSENT_SHAPE = "absent"
 ABSENT_WORKER = "soak-absent-worker"
 
-# How long the first task of a run may take. If a replica is killed while it hands
-# the task out, the run waits for the end of the lease.
-FIRST_TASK_SECONDS = 90.0
+# How long a workflow task may take to reach a worker. If a replica is killed while
+# it hands the task out, the run waits for the end of the lease.
+WORKFLOW_TASK_SECONDS = 90.0
 
 ALL_SHAPES = (
     "fanout",
@@ -1293,7 +1293,7 @@ class SoakRunner:
         reg_epoch: int = 0,
     ) -> bool:
         """Waits until cooperative cancel closes the run; returns False if token rotated."""
-        wait_until = time.monotonic() + 12.0
+        wait_until = time.monotonic() + WORKFLOW_TASK_SECONDS
         last_hb = time.monotonic()
         while time.monotonic() < wait_until and not self.stop_workers.is_set():
             st_w, desc_w = self.client.call("GET", f"/api/workflows/{wf_id}")
@@ -1621,7 +1621,7 @@ class SoakRunner:
             # The cancellation is meant for a run with two open activities. On a
             # small machine the workers can be some seconds behind.
             waiting_since = time.monotonic()
-            while time.monotonic() - waiting_since < FIRST_TASK_SECONDS:
+            while time.monotonic() - waiting_since < WORKFLOW_TASK_SECONDS:
                 evs = self._fetch_history(wf_id, rec.initial_run_id)
                 if sum(1 for e in evs if e.get("event_type") == "ActivityScheduled") >= 2:
                     break
