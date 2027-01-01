@@ -431,7 +431,8 @@ where
             Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
                 .bind(position).bind(run_id).execute(&mut **tx).await?;
         }
-        let last: i64 = Self::scalar("SELECT last_history_sequence FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        let last = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        let last = DB::number(&last, "last_history_sequence")?;
         place_messages(&mut reused, last + 1);
         for step in reused {
             if !step.lifecycle.is_empty() {

@@ -1460,9 +1460,9 @@ store_methods! {
 
     /// [`super::claims::given_history`] of a request about a local activity.
     async fn given(tx: &mut Transaction<'_, DB>, task: &DB::Row, body: &Value) -> Result<i64> {
-        let last = Self::scalar("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+        let last = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(DB::string(task, "workflow_run_id")?).fetch_one(&mut **tx).await?;
-        super::claims::given_history(&DB::document_row(task, "payload")?, body, last)
+        super::claims::given_history(&DB::document_row(task, "payload")?, body, DB::number(&last, "last_history_sequence")?)
     }
 
     /// `recordTimeoutOutcome` for a due deadline, else
