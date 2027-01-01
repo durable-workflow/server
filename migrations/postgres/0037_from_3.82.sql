@@ -79,4 +79,14 @@ ALTER TABLE public.workflow_services DROP COLUMN boundary_policy;
 ALTER TABLE public.workflow_update_validation_tasks DROP COLUMN workflow_definition_fingerprint, DROP COLUMN approved_at;
 ALTER TABLE public.workflow_worker_build_id_rollouts DROP COLUMN required_compatibility, DROP COLUMN recorded_fingerprint, DROP COLUMN compatibility_policy;
 
+-- A poll looks up each type that the worker supports at its own place in the index (#2384).
+ALTER TABLE public.workflow_tasks ADD COLUMN type character varying(255) DEFAULT ''::character varying NOT NULL;
+DROP INDEX public.dw_workflow_tasks_poll;
+DROP INDEX public.workflow_tasks_fairness_class_index;
+DROP INDEX public.workflow_tasks_namespace_index;
+DROP INDEX public.dw_workflow_tasks_scoped_dispatch;
+CREATE INDEX dw_workflow_tasks_type ON public.workflow_tasks USING btree (namespace, queue, task_type, type, compatibility, priority, available_at, id) WHERE status='ready';
+UPDATE public.workflow_tasks SET type=COALESCE(CASE task_type WHEN 'workflow' THEN (SELECT r.workflow_type FROM public.workflow_runs r WHERE r.id=workflow_run_id) ELSE (SELECT a.activity_type FROM public.activity_executions a WHERE a.id=payload->>'activity_execution_id') END,''),compatibility=COALESCE(NULLIF(compatibility,''),(SELECT NULLIF(r.compatibility,'') FROM public.workflow_runs r WHERE r.id=workflow_run_id)),available_at=COALESCE(available_at,created_at) WHERE status IN ('ready','leased') AND task_type IN ('workflow','activity');
+UPDATE public.workflow_tasks SET last_claim_error='The Server can''t tell which type this task has, so no worker gets it.',last_claim_failed_at=now() AT TIME ZONE 'utc' WHERE type='' AND status IN ('ready','leased') AND task_type IN ('workflow','activity');
+
 UPDATE public.dw_server_schema SET version=37 WHERE engine='rust-development';

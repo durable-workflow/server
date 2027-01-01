@@ -82,9 +82,9 @@ async fn busy_activity_slots_require_due_ready_activity_work() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0]["task_kind"], "activity");
     assert_eq!(findings[0]["task_type"], "act");
-    database.set_availability("activity",Some(chrono::Utc::now() + chrono::Duration::hours(1))).await;
+    database.set_availability("activity",chrono::Utc::now() + chrono::Duration::hours(1)).await;
     assert!(busy(&app,"waiting-activity-slots").await.is_empty());
-    database.set_availability("activity",None).await;
+    database.set_availability("activity",chrono::Utc::now() - chrono::Duration::hours(1)).await;
     assert_eq!(busy(&app,"waiting-activity-slots").await.len(), 1);
     let task = poll(&app,"worker","activity").await;
     assert_eq!(task["workflow_id"], "waiting-activity-slots");

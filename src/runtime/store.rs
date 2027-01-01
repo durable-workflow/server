@@ -1,6 +1,8 @@
 //! One durable execution state machine for typed database adapters.
 use super::activity_registrations::Reporter;
+use super::priority_fairness::FAIRNESS_BATCH;
 use super::signal_payloads::{PreparedControlArguments, PreparedSignal};
+use super::task_candidates::{Candidates, FIRST_PRIORITY, LAST_PRIORITY, Lanes, PAGE, Place, Wanted};
 use super::transaction::{ClaimTarget, RunTags, Transaction};
 use super::{Result, backend::Backend, envelope, refuse, side_effect_result, text, wire};
 use axum::http::StatusCode;
@@ -161,15 +163,6 @@ const MESSAGE_STREAM_SIGNAL: &str = super::message_streams::INTERNAL_SIGNAL;
 // at the run's cooperative close keeps its own lifetime (Server #971). Its
 // eligibility admits only that activity, and such a run normally has no
 // other open task.
-macro_rules! task_candidates_sql {
-    ($tables:literal, $limit:literal) => {
-        concat!("SELECT t.*,r.workflow_type ", $tables, " ON r.id=t.workflow_run_id WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type=$3 AND t.status IN ('ready','leased') AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) AND (t.status='ready' OR (t.status='leased' AND t.task_type='workflow' AND t.lease_expires_at<=$4)) AND (t.available_at IS NULL OR t.available_at<=$5) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6) AND (t.task_type<>'workflow' OR NOT EXISTS (SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' AND o.id<>t.id AND o.lease_expires_at>$7)) ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit)
-    };
-}
-#[cfg(test)]
-pub(super) use task_candidates_sql;
-pub(super) const TASK_CANDIDATES_SQL: &str = task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "100");
-pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = task_candidates_sql!("FROM workflow_tasks t JOIN workflow_runs r", "10");
 pub(super) const POLL_RECEIPT_CLEANUP_SQL: &str = "DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (SELECT namespace,worker_id,kind,request_id FROM (SELECT p.namespace,p.worker_id,p.kind,p.request_id FROM dw_poll_receipts p JOIN workflow_tasks t ON t.id=p.task_id WHERE p.expires_at<=$1 AND (t.status!='leased' OR t.lease_expires_at<=$2) ORDER BY p.expires_at LIMIT $3) AS expired)";
 pub(super) const WORKER_REGISTRATION_SQL: &str = "INSERT INTO workflow_worker_registrations(namespace,worker_id,task_queue,runtime,sdk_version,build_id,supported_workflow_types,supported_activity_types,capabilities,capability_manifest,last_heartbeat_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(worker_id,namespace) DO UPDATE SET task_queue=excluded.task_queue,runtime=excluded.runtime,sdk_version=excluded.sdk_version,build_id=excluded.build_id,supported_workflow_types=excluded.supported_workflow_types,supported_activity_types=excluded.supported_activity_types,capabilities=excluded.capabilities,capability_manifest=excluded.capability_manifest,last_heartbeat_at=excluded.last_heartbeat_at,updated_at=excluded.updated_at";
 /// A registration's build id as the pollers compare it: trimmed, and none
@@ -179,6 +172,10 @@ pub(super) fn worker_build<DB: Backend>(row: &DB::Row) -> Result<Option<String>>
         .map(|build| build.trim().to_owned())
         .filter(|build| !build.is_empty()))
 }
+fn supported_types(kind: &str) -> &'static str {
+    if kind == "workflow" { "supported_workflow_types" } else { "supported_activity_types" }
+}
+
 /// What one probe of a workflow or activity poll found.
 enum PollProbe {
     /// The poll's request ID already had a task. This is what it answers now.
@@ -387,6 +384,8 @@ pub(super) struct Store<DB: Backend> {
     pub(super) waiting_timers: Arc<std::sync::Mutex<super::background_rows::Waiting>>,
     /// What the maintenance loop leaves out for a while because it failed.
     pub(super) failed_rows: Arc<super::background_rows::Failed>,
+    /// Where claims that had to skip many tasks go on.
+    places: super::task_candidates::Places,
     pub(super) namespace: Arc<str>,
     pub(super) memo_codec: Arc<Semaphore>,
     pub(super) memo_size_limit: Option<usize>,
@@ -696,6 +695,7 @@ where
             history_wakes: Arc::default(),
             waiting_timers: Arc::default(),
             failed_rows: Arc::default(),
+            places: Default::default(),
             run_summaries: Arc::new(super::async_run_summary::RunSummaries::new(
                 DB::ASYNC_SUMMARY_BEGIN.is_some() && super::async_run_summary::requested(),
             )),
@@ -762,6 +762,7 @@ where
             run_summaries: self.run_summaries.clone(),
             waiting_timers: self.waiting_timers.clone(),
             failed_rows: self.failed_rows.clone(),
+            places: self.places.clone(),
             namespace: namespace.into(),
             memo_codec: self.memo_codec.clone(),
             memo_size_limit: self.memo_size_limit,
@@ -3197,7 +3198,7 @@ where
             Some(row) => Some(row),
             None => {
                 read = Self::query(
-                    "SELECT task_queue,build_id FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
+                    "SELECT task_queue,build_id,supported_workflow_types,supported_activity_types FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2",
                 )
                 .bind(worker_id)
                 .bind(self.namespace.as_ref())
@@ -3206,8 +3207,8 @@ where
                 read.as_ref()
             }
         };
-        let build = match registration {
-            Some(row) if DB::string(row, "task_queue")? == queue => worker_build::<DB>(row)?,
+        let (build, types) = match registration {
+            Some(row) if DB::string(row, "task_queue")? == queue => (worker_build::<DB>(row)?, DB::document_row(row, supported_types(kind))?),
             _ => return Ok(true),
         };
         // A concurrent poll with the same request ID may have had a task
@@ -3233,11 +3234,8 @@ where
         if kind == "activity" && Self::activity_dispatch_paused(&mut *connection, self.namespace.as_ref(), queue).await? {
             return Ok(false);
         }
-        let at = now();
-        Ok(self.task_candidate_query(queue, kind, build.as_deref(), at, at, true)
-            .fetch_optional(&mut *connection)
-            .await?
-            .is_some())
+        let wanted = self.wanted_tasks(queue, kind, &types, build.as_deref(), now());
+        Ok(!Self::candidates(connection, &wanted, FAIRNESS_BATCH, None).await?.tasks.is_empty())
     }
 
     /// Server #1282: whether another workflow task of the run holds a live
@@ -3263,50 +3261,32 @@ where
         Ok(false)
     }
 
-    pub(super) fn task_candidate_query(
-        &self, queue: &str, kind: &str, build: Option<&str>, lease_at: DateTime<Utc>, ready_at: DateTime<Utc>, first: bool,
-    ) -> sqlx::query::Query<'static, DB, DB::Arguments> {
-        let mut query = Self::query(if first { DB::FIRST_TASK_CANDIDATES_SQL } else { DB::TASK_CANDIDATES_SQL });
-        // MySQL's positional protocol needs the same values for both ranges.
-        for _ in 0..DB::TASK_CANDIDATE_BIND_SETS {
-            query = query.bind(self.namespace.as_ref()).bind(queue).bind(kind)
-                .bind(DB::bind_time(lease_at)).bind(DB::bind_time(ready_at)).bind(build).bind(DB::bind_time(lease_at));
-        }
-        query
+    pub(super) fn wanted_tasks<'a>(
+        &'a self, queue: &'a str, kind: &'a str, types: &'a Value, build: Option<&'a str>, at: DateTime<Utc>,
+    ) -> Wanted<'a> {
+        Wanted { namespace: self.namespace.as_ref(), queue, kind, types: Wanted::types(types), build, at }
     }
 
-    /// Published PHP's poll order (`claimReadyTask`): its bridge returns the
-    /// candidates of supported workflow types a batch at a time, and the
-    /// poll tries each batch in `TaskFairnessScheduler` order. Native keeps
-    /// the same batches and order. An activity's type is read with its
-    /// execution, so its batches keep every candidate.
-    fn fairness_batches(candidates: Vec<DB::Row>, kind: &str, types: &Value) -> Result<Vec<DB::Row>> {
-        let mut eligible = Vec::with_capacity(candidates.len());
-        for task in candidates {
-            if kind == "workflow" {
-                let workflow_type = DB::string(&task, "workflow_type")?;
-                if !types.as_array().is_some_and(|list| list.iter().any(|v| v.as_str() == Some(workflow_type.as_str()))) {
-                    continue;
-                }
-            }
-            eligible.push(task);
+    /// The first `limit` wanted tasks behind `after`.
+    pub(super) async fn candidates(
+        connection: &mut DB::Connection, wanted: &Wanted<'_>, limit: usize, after: Option<&Place>,
+    ) -> Result<Candidates<DB>> {
+        let mut lanes = Lanes::default();
+        for types in wanted.portions() {
+            #[cfg(test)]
+            super::sql_counts::record(super::task_candidates::PROBE);
+            let found = wanted.probe::<DB>(&types, after).query::<DB>().fetch_all(&mut *connection).await?;
+            wanted.found::<DB>(&types, &found, &mut lanes)?;
         }
-        let mut ordered = Vec::with_capacity(eligible.len());
-        let mut remaining = eligible.into_iter();
-        loop {
-            let batch: Vec<DB::Row> = remaining.by_ref().take(super::priority_fairness::FAIRNESS_BATCH).collect();
-            if batch.is_empty() {
-                break;
-            }
-            let keys = batch.iter()
-                .map(|task| Ok((DB::optional_number(task, "priority")?, DB::optional_string(task, "fairness_key")?, DB::optional_number(task, "fairness_weight")?)))
-                .collect::<Result<Vec<_>>>()?;
-            let mut slots: Vec<Option<DB::Row>> = batch.into_iter().map(Some).collect();
-            for index in super::priority_fairness::fairness_order(&keys) {
-                ordered.extend(slots[index].take());
-            }
+        let statements = wanted.statements::<DB>(&lanes, limit, after);
+        let count = statements.len();
+        let mut rows = Vec::new();
+        for statement in statements {
+            #[cfg(test)]
+            super::sql_counts::record(if limit == FAIRNESS_BATCH { super::task_candidates::FIRST_READ } else { super::task_candidates::NEXT_READ });
+            rows.extend(statement.query::<DB>().fetch_all(&mut *connection).await?);
         }
-        Ok(ordered)
+        Candidates::of(rows, count, limit)
     }
 
     /// Sets a task aside that can't be handed out. Returns whether the poll
@@ -3814,40 +3794,25 @@ where
         }
         let types: Value = DB::document_row(
             &worker,
-            if kind == "workflow" {
-                "supported_workflow_types"
-            } else {
-                "supported_activity_types"
-            },
+            supported_types(kind),
         )?;
         let build = worker_build::<DB>(&worker)?;
-        let lease_at = now();
-        let ready_at = now();
+        let at = now();
         // A completion that carries a poll can only take the ready task it
         // names. Its other claims read a page of candidates.
+        let wanted = self.wanted_tasks(queue, kind, &types, build.as_deref(), at);
         let first = match tx.claim_only.clone() {
             Some(target) => {
-                Self::query("SELECT t.*,r.workflow_type FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND t.namespace=$2 AND t.queue=$3 AND t.task_type=$4 AND t.status='ready' AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) AND (t.available_at IS NULL OR t.available_at<=$5) AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6)")
+                let task = Self::query("SELECT t.*,r.workflow_type FROM workflow_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE t.id=$1 AND t.namespace=$2 AND t.queue=$3 AND t.task_type=$4 AND t.status='ready' AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) AND t.available_at<=$5 AND (t.compatibility IS NULL OR t.compatibility=$6)")
                     .bind(&target.task_id).bind(self.namespace.as_ref()).bind(queue).bind(kind)
-                    .bind(DB::bind_time(ready_at)).bind(build.as_deref()).fetch_optional(&mut **tx).await?
-                    .into_iter().collect()
+                    .bind(DB::bind_time(at)).bind(build.as_deref()).fetch_optional(&mut **tx).await?;
+                Candidates { tasks: task.into_iter().collect(), last: None }
             }
-            None => self.task_candidate_query(queue, kind, build.as_deref(), lease_at, ready_at, true)
-                .fetch_all(&mut **tx).await?,
+            None => Self::candidates(tx, &wanted, FAIRNESS_BATCH, None).await?,
         };
-        let first_is_full = tx.claim_only.is_none() && first.len() == super::priority_fairness::FAIRNESS_BATCH;
-        let mut candidates = Self::fairness_batches(first, kind, &types)?;
-        // Unsupported workflow types are removed before fairness batching.
-        // A short eligible prefix cannot decide the first complete batch.
-        let mut full_read = first_is_full && candidates.len() < super::priority_fairness::FAIRNESS_BATCH;
-        if full_read {
-            let full = self.task_candidate_query(queue, kind, build.as_deref(), lease_at, ready_at, false)
-                .fetch_all(&mut **tx).await?;
-            candidates = Self::fairness_batches(full, kind, &types)?;
-        }
         // What the hand-out reads of the worker is read before a task is chosen.
         // Otherwise an unreadable registration would look like a fault of the task.
-        if !candidates.is_empty() {
+        if !first.tasks.is_empty() {
             DB::number(&worker, "id")?;
             for field in ["capabilities", "capability_manifest"] {
                 DB::optional_document_row(&worker, field)?;
@@ -3856,31 +3821,29 @@ where
                 DB::optional_instant(&worker, field)?;
             }
         }
-        let mut candidates = candidates.into_iter();
-        let mut tried = std::collections::HashSet::new();
+        // Behind the first batch, the claim goes on where the last one of this
+        // worker gave up.
+        let places_key = [self.namespace.to_string(), worker_id.to_owned(), kind.to_owned()];
+        let mut behind = first.last.map(|last| self.places.of(&places_key).map_or(last.clone(), |place| place.max(last)));
+        let mut page_end = None;
+        let mut candidates = first.tasks.into_iter();
         loop {
             tx.handing_out = None;
-            let task = match candidates.next() {
-                Some(task) => task,
-                None if first_is_full && !full_read => {
-                    full_read = true;
-                    let full = self.task_candidate_query(queue, kind, build.as_deref(), lease_at, ready_at, false)
-                        .fetch_all(&mut **tx).await?;
-                    // Reorder the original full page before dropping tried IDs,
-                    // so later fairness batches retain their original boundaries.
-                    let mut remaining = Vec::new();
-                    for task in Self::fairness_batches(full, kind, &types)? {
-                        if !tried.contains(&DB::string(&task, "id")?) { remaining.push(task); }
-                    }
-                    candidates = remaining.into_iter();
+            let Some(task) = candidates.next() else {
+                if let Some(place) = behind.take() {
+                    let page = Self::candidates(tx, &wanted, PAGE, Some(&place)).await?;
+                    candidates = page.tasks.into_iter();
+                    page_end = Some(page.last);
                     continue;
                 }
-                None => break,
+                if let Some(end) = page_end {
+                    self.places.set(places_key, end);
+                }
+                break;
             };
             let candidate = DB::string(&task, "id")?;
             tx.handing_out = Some(super::claim_faults::HandOut {
-                short_lived: None, task_id: candidate.clone(), run_id: DB::string(&task, "workflow_run_id")? });
-            tried.insert(candidate);
+                short_lived: None, task_id: candidate, run_id: DB::string(&task, "workflow_run_id")? });
             // Unsupported stored timestamp shapes fail before leasing work.
             // Takeover preflight must validate all records, including rows
             // that are not eligible for this poll's queue/type/deadline.
@@ -3895,7 +3858,7 @@ where
             // transition lock every node shares. Candidate pages are fenced in
             // SQL. A scoped claim selects its task by id, so it checks here.
             if kind == "workflow" && tx.claim_only.is_some()
-                && Self::same_run_lease_held(&mut **tx, &run_id, &DB::string(&task, "id")?, lease_at).await?
+                && Self::same_run_lease_held(&mut **tx, &run_id, &DB::string(&task, "id")?, at).await?
             {
                 continue;
             }
@@ -7043,7 +7006,7 @@ where
 
     async fn run_tags(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<RunTags> {
         if let Some(tags) = tx.run_tags.get(run_id) { return Ok(tags.clone()); }
-        let row = Self::query("SELECT namespace,priority,fairness_key,fairness_weight,compatibility FROM workflow_runs WHERE id=$1")
+        let row = Self::query("SELECT namespace,workflow_type,priority,fairness_key,fairness_weight,compatibility FROM workflow_runs WHERE id=$1")
             .bind(run_id).fetch_one(&mut **tx).await?;
         let tags = RunTags::from_row::<DB>(&row)?;
         tx.run_tags.insert(run_id.to_owned(),tags.clone());
@@ -7133,12 +7096,15 @@ where
         let created = now();
         let dispatched_at = dispatched.then_some(created);
         let fairness_key = tags.fairness_key.as_deref();
-        Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,last_dispatched_at,last_dispatch_attempt_at,priority,fairness_key,fairness_weight,compatibility,ready_origin_at) VALUES ($1,$2,$3,'ready',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
+        Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,last_dispatched_at,last_dispatch_attempt_at,priority,fairness_key,fairness_weight,compatibility,ready_origin_at,type) VALUES ($1,$2,$3,'ready',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,(SELECT activity_type FROM activity_executions WHERE id=$18)))")
         .bind(&task_id).bind(run_id).bind(kind).bind(DB::document(&payload)).bind(queue).bind(DB::bind_time(created)).bind(namespace)
         .bind(DB::bind_time(created)).bind(DB::bind_time(created)).bind(DB::optional_time(dispatched_at)).bind(DB::optional_time(dispatched_at))
-        .bind(tags.priority).bind(fairness_key).bind(tags.fairness_weight)
-        .bind(tags.compatibility.as_deref())
+        .bind(tags.priority.clamp(FIRST_PRIORITY, LAST_PRIORITY)).bind(fairness_key).bind(tags.fairness_weight)
+        .bind(tags.compatibility.as_deref().filter(|build| !build.is_empty()))
         .bind(DB::optional_time(matches!(kind, "workflow" | "activity").then_some(created)))
+        // Without its type, no poll would ever find the task. So an activity that doesn't exist fails here.
+        .bind(match kind { "workflow" => Some(tags.workflow_type.as_str()), "activity" => None, _ => Some("") })
+        .bind(if kind == "activity" { payload["activity_execution_id"].as_str() } else { None })
         .execute(&mut **tx).await?;
         Ok(task_id)
     }

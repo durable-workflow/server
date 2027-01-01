@@ -92,7 +92,7 @@ async fn close_parent(app: &Router, database: &TestDatabase, parent: &str, close
             json!({"input":envelope(Payload::Array(vec![Payload::Long(1)])),"wait_for":"accepted"})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     } else {
-        database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight) SELECT '01ZZZZZZZZZZZZZZZZZZZZZZZZ',id,'workflow','ready','{{}}',queue,created_at,namespace,created_at,created_at,priority,fairness_key,fairness_weight FROM workflow_runs WHERE workflow_instance_id='{parent}'"))).await;
+        database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight,type) SELECT '01ZZZZZZZZZZZZZZZZZZZZZZZZ',id,'workflow','ready','{{}}',queue,created_at,namespace,created_at,created_at,priority,fairness_key,fairness_weight,workflow_type FROM workflow_runs WHERE workflow_instance_id='{parent}'"))).await;
     }
     let task = poll(app, "parent-worker", "workflow").await;
     assert!(!task.is_null(), "the update gives the parent a workflow task");

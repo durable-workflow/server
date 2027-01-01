@@ -603,11 +603,25 @@ where
             .is_some())
     }
 
+    /// The IDs of the waiting tasks that this worker has a validator for. How
+    /// many there are is limited by the callers, who all wait for an answer.
     async fn validation_claim_candidates(
-        &self, tx: &mut Transaction<'_, DB>, queue: &str, at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<DB::Row>> {
-        Ok(Self::query("SELECT * FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) ORDER BY created_at,id LIMIT 25")
-            .bind(self.namespace.as_ref()).bind(queue).bind(DB::bind_time(at)).fetch_all(&mut **tx).await?)
+        &self, connection: &mut DB::Connection, worker: &Registration, queue: &str, at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<String>> {
+        if worker.workflow_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sql = super::sql_text::Sql::new("SELECT id,workflow_type,update_name,compatibility FROM workflow_update_validation_tasks WHERE namespace=", DB::NAME == "MySQL");
+        sql.text(self.namespace.as_ref()).push(" AND task_queue=").text(queue).push(" AND workflow_type IN ").list(&worker.workflow_types);
+        sql.push(" AND (status='pending' OR (status='leased' AND lease_expires_at<=").time(at).push(")) ORDER BY created_at,id");
+        let mut ids = Vec::new();
+        for task in sql.query::<DB>().fetch_all(connection).await? {
+            let (workflow_type, name, build) = (DB::string(&task, "workflow_type")?, DB::string(&task, "update_name")?, DB::optional_string(&task, "compatibility")?);
+            if [false, true].iter().any(|protected| worker.serves(&workflow_type, &name, build.as_deref(), *protected)) {
+                ids.push(DB::string(&task, "id")?);
+            }
+        }
+        Ok(ids)
     }
 
     fn validator_matches_task(worker: &Registration, task: &DB::Row) -> Result<bool> {
@@ -778,18 +792,19 @@ where
             return Ok(None);
         }
         let at = now();
-        let tasks = self.validation_claim_candidates(tx, task_queue, at).await?;
+        let tasks = self.validation_claim_candidates(tx, &worker, task_queue, at).await?;
         // Server #1598 (W3): a strict worker is offered only a validation
         // whose history and arguments it can read as Avro JSON.
         let Ok(strict) = self.strict_workflow_claim(DB::optional_document_row(&row, "capabilities")?.as_ref()) else {
             return Ok(None);
         };
-        for task in tasks {
-            tx.handing_out = Some(super::claim_faults::HandOut {
-                short_lived: Some(VALIDATIONS), task_id: DB::string(&task, "id")?, run_id: DB::string(&task, "workflow_run_id")? });
-            if self.failed_rows.skips(VALIDATIONS, &DB::string(&task, "id")?) {
+        for task_id in tasks {
+            if self.failed_rows.skips(VALIDATIONS, &task_id) {
                 continue;
             }
+            let task = Self::query("SELECT * FROM workflow_update_validation_tasks WHERE id=$1").bind(&task_id).fetch_one(&mut **tx).await?;
+            tx.handing_out = Some(super::claim_faults::HandOut {
+                short_lived: Some(VALIDATIONS), task_id: task_id.clone(), run_id: DB::string(&task, "workflow_run_id")? });
             let Some(replay) = self.validation_candidate_replay(tx, &worker, &row, &task, protocol).await? else {
                 continue;
             };
@@ -810,7 +825,6 @@ where
                 }
             }
             let attempt = DB::number(&task, "attempt_count")?;
-            let task_id = DB::string(&task, "id")?;
             let run_id = DB::string(&task, "workflow_run_id")?;
             if !self.freeze_validation_replay(tx, &row, &task_id, &run_id, replay).await? {
                 continue;

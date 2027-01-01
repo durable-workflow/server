@@ -61,6 +61,7 @@ impl MemberEffects {
 #[derive(Clone)]
 pub(super) struct RunTags {
     pub(super) namespace: String,
+    pub(super) workflow_type: String,
     pub(super) priority: i64,
     pub(super) fairness_key: Option<String>,
     pub(super) fairness_weight: i64,
@@ -69,7 +70,7 @@ pub(super) struct RunTags {
 
 impl RunTags {
     pub(super) fn from_row<DB: Backend>(row: &DB::Row) -> Result<Self> {
-        Ok(Self { namespace: DB::string(row,"namespace")?, priority: DB::number(row,"priority")?,
+        Ok(Self { namespace: DB::string(row,"namespace")?, workflow_type: DB::string(row,"workflow_type")?, priority: DB::number(row,"priority")?,
             fairness_key: DB::optional_string(row,"fairness_key")?,
             fairness_weight: DB::number(row,"fairness_weight")?,
             compatibility: DB::optional_string(row,"compatibility")? })

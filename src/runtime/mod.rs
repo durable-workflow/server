@@ -244,9 +244,7 @@ mod service_call_recovery_tests;
 #[cfg(test)]
 mod sqlite_namespace_plan_tests;
 #[cfg(test)]
-mod mysql_candidate_tests;
-#[cfg(test)]
-mod postgres_candidate_tests;
+mod task_candidates_tests;
 #[cfg(test)]
 mod completion_cost_tests;
 #[cfg(test)]
@@ -257,6 +255,7 @@ mod transition_queue_tests;
 mod commit_handoff_tests;
 #[cfg(test)]
 mod sql_counts;
+mod sql_text;
 #[cfg(test)]
 mod poll_write_tests;
 #[cfg(test)]
@@ -290,6 +289,7 @@ mod storage_faults;
 mod store;
 mod system_metrics;
 mod system_health;
+mod task_candidates;
 mod task_failures;
 mod task_attention;
 mod task_repair;

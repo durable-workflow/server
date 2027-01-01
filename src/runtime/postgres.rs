@@ -21,40 +21,6 @@ const STEP: &str = include_str!("../../migrations/postgres/0037_from_3.82.sql");
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Rows = Vec<(String, String, Json<Value>)>;
 
-macro_rules! status_candidates {
-    ($status:literal, $limit:literal) => {
-        concat!("(SELECT t.*,r.workflow_type FROM workflow_tasks t ",
-            "JOIN LATERAL (SELECT r.workflow_type FROM workflow_runs r ",
-            "WHERE r.id=t.workflow_run_id AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) ",
-            "AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6) LIMIT 1) r ON true ",
-            "WHERE t.namespace COLLATE \"C\"=$1 AND t.queue COLLATE \"C\"=$2 AND t.task_type COLLATE \"C\"=$3 AND t.status COLLATE \"C\"='", $status, "' ",
-            "AND (t.status='ready' OR (t.task_type='workflow' AND t.lease_expires_at<=$4)) ",
-            "AND (t.available_at IS NULL OR t.available_at<=$5) ",
-            "AND (t.task_type<>'workflow' OR NOT EXISTS (",
-            "SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' ",
-            "AND o.id<>t.id AND o.lease_expires_at>$7)) ",
-            "ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit, ")")
-    };
-}
-
-macro_rules! postgres_task_candidates_sql {
-    ($limit:literal) => {
-        concat!("SELECT * FROM (", status_candidates!("ready", $limit),
-            " UNION ALL ", status_candidates!("leased", $limit),
-            ") AS candidates ORDER BY priority,available_at,id LIMIT ", $limit)
-    };
-}
-
-// The disjoint ranges keep their first 100 fully filtered candidates. LATERAL
-// keeps each fully filtered run lookup correlated, including before the tables
-// have statistics. Keep compatibility under its LIMIT rather than estimating a
-// second filter on the joined relation.
-// Opaque scope keys use byte equality, matching the retained deterministic
-// default collation, through the dedicated C-collated index. Their collation
-// does not change the priority/availability/id ordering.
-pub(super) const TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!("100");
-pub(super) const FIRST_TASK_CANDIDATES_SQL: &str = postgres_task_candidates_sql!("10");
-
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
     MIGRATOR.get_or_init(|| {
@@ -942,14 +908,14 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the existing disposable postgres source suite"]
-    async fn qualification_candidates_keep_index_order_without_run_scans() {
+    async fn qualification_wanted_tasks_are_read_by_their_type() {
         tokio::time::timeout(Duration::from_secs(60), async {
             let db = Database::new().await;
             let store = super::super::store::Store::new(PostgresStorage::open(db.options.clone()).await.unwrap().into_pool());
-            store.qualify_postgres_candidate_ranges().await;
+            store.qualify_task_candidates().await;
             store.close().await;
             db.remove().await;
-        }).await.expect("bounded PostgreSQL ordered candidate qualification");
+        }).await.expect("the reads end");
     }
 
     #[tokio::test]
@@ -1334,7 +1300,7 @@ mod tests {
                 "native_schema_catalog_mismatch",
             ),
             (
-                "DROP INDEX dw_workflow_tasks_poll",
+                "DROP INDEX dw_workflow_tasks_type",
                 "native_schema_catalog_mismatch",
             ),
             (
@@ -1481,11 +1447,11 @@ mod tests {
         PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("
-            {}
+            {}{}
             INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')",
-            super::super::schema_upgrade::undone(STEP), PREVIOUS.checksum, version=PREVIOUS.version)))
+            super::super::schema_upgrade::undone(STEP), super::super::task_candidates_tests::LOST_ACTIVITIES, PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection
     }
@@ -1505,6 +1471,8 @@ mod tests {
         PostgresStorage::check(db.options.clone()).await.unwrap();
         let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut connection).await.unwrap();
         assert_eq!(kept, ["from before"]);
+        let tasks: Vec<String> = sqlx::query_scalar(super::super::task_candidates_tests::TASKS_AFTER).fetch_all(&mut connection).await.unwrap();
+        assert_eq!(tasks, super::super::task_candidates_tests::TASKS_EXPECTED);
         assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), VERSION, "a second run only checks");
         connection.close().await.unwrap();
         db.remove().await;

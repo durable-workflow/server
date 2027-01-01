@@ -247,9 +247,15 @@ pub(super) fn undone(step: &str) -> String {
         } else if let Some(index) = statement.strip_prefix("DROP INDEX ") {
             let (schema, name) = index.split_at(index.find('.').map_or(0, |dot| dot + 1));
             undone += &format!("CREATE INDEX {name} ON {schema}workflow_runs (created_at);");
+        } else if let Some(index) = statement.strip_prefix("CREATE INDEX ") {
+            // An index goes before its column.
+            undone.insert_str(0, &format!("DROP INDEX {};", index.split(' ').next().unwrap()));
         } else if let Some((table, columns)) = statement.strip_prefix("ALTER TABLE ").and_then(|rest| rest.split_once(' ')) {
             for column in columns.split(", ") {
-                undone += &format!("ALTER TABLE {table} ADD COLUMN {} text;", column.strip_prefix("DROP COLUMN ").unwrap());
+                undone += &match column.strip_prefix("ADD COLUMN ") {
+                    Some(added) => format!("ALTER TABLE {table} DROP COLUMN {};", added.split(' ').next().unwrap()),
+                    None => format!("ALTER TABLE {table} ADD COLUMN {} text;", column.strip_prefix("DROP COLUMN ").unwrap()),
+                };
             }
         }
     }

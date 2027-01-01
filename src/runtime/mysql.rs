@@ -302,21 +302,24 @@ fn changes() -> impl Iterator<Item = &'static str> {
     STEP.lines().filter_map(|line| line.strip_suffix(';'))
 }
 
-/// The columns that the step drops, each as [`parts`] names it and as it names
-/// the check of its JSON, which goes with the column. MySQL lists that check as
-/// a constraint of the table, and MariaDB in the column's own line.
-fn dropped_columns() -> Vec<(String, String)> {
+/// What the step adds or drops in a table, each as [`parts`] names it, and for a
+/// column the check of its JSON, which goes with it. MySQL lists that check as a
+/// constraint of the table, and MariaDB in the column's own line.
+fn changed_parts() -> Vec<(String, String)> {
     changes().filter_map(|change| change.strip_prefix("ALTER TABLE ")?.split_once(' ')).flat_map(|(table, parts)| {
         parts.split(',').filter_map(move |part| {
-            let column = part.strip_prefix("DROP COLUMN ")?;
+            if let Some(key) = part.strip_prefix("ADD KEY ") {
+                return Some((format!("{table}: KEY {} ", key.split(' ').next()?), String::new()));
+            }
+            let column = part.strip_prefix("DROP COLUMN ").or_else(|| part.strip_prefix("ADD COLUMN ")?.split(' ').next())?;
             Some((format!("{table}: {column} "), format!(" CHECK (json_valid({column}))")))
         })
     }).collect()
 }
 
-/// Error 1091: the index or column is gone, so an interrupted upgrade has
-/// changed this table.
-const ALREADY_DROPPED: u16 = 1091;
+/// The index or column is gone, or the column is there already. So an
+/// interrupted upgrade has changed this table.
+const ALREADY_CHANGED: [u16; 2] = [1091, 1060];
 
 /// Moves the marker from one state of the previous schema to another.
 async fn mark(connection: &mut MySqlConnection, flavor: Flavor, from: &str, to: &str) -> Result<()> {
@@ -339,13 +342,16 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     }
     previous.recorded(&[(previous.version, true, markers[0].2.clone())])?;
     previous.recorded(&applied(connection).await?)?;
-    let dropped = dropped_columns();
-    let mut actual = parts(&tables(connection, flavor).await?);
-    actual.retain(|part| !dropped.iter().any(|(column, check)| {
-        let table = column.split_once(' ').map_or("", |(table, _)| table);
-        part.name.starts_with(column) || part.name.starts_with(&format!("{table} CONSTRAINT ")) && part.name.ends_with(check)
-    }));
-    compare(&parts(&flavor.tables()), &actual)?;
+    let changed = changed_parts();
+    let unchanged = |tables: &Tables| {
+        let mut parts = parts(tables);
+        parts.retain(|part| !changed.iter().any(|(name, check)| {
+            let table = name.split_once(' ').map_or("", |(table, _)| table);
+            part.name.starts_with(name) || !check.is_empty() && part.name.starts_with(&format!("{table} CONSTRAINT ")) && part.name.ends_with(check)
+        }));
+        parts
+    };
+    compare(&unchanged(&flavor.tables()), &unchanged(&tables(connection, flavor).await?))?;
     Ok(resumed)
 }
 
@@ -354,7 +360,7 @@ async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: b
     for statement in changes() {
         match connection.execute(statement).await {
             Ok(_) => changed = true,
-            Err(error) if database_error(&error) == Some(ALREADY_DROPPED) => {}
+            Err(error) if database_error(&error).is_some_and(|number| ALREADY_CHANGED.contains(&number)) => {}
             Err(error) if missing_right(&error) => {
                 // Nothing has changed yet, so the former version still runs.
                 if !changed {
@@ -974,14 +980,14 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the existing disposable mysql source suite"]
-    async fn qualification_mysql_candidates_use_ordered_status_ranges() {
+    async fn qualification_wanted_tasks_are_read_by_their_type() {
         tokio::time::timeout(Duration::from_secs(60), async {
             let db = Database::new().await;
             let store = super::super::store::Store::new(MySqlStorage::open(db.options.clone()).await.unwrap().into_pool());
-            store.qualify_mysql_candidate_ranges().await;
+            store.qualify_task_candidates().await;
             store.close().await;
             db.remove().await;
-        }).await.expect("bounded MySQL ordered candidate qualification");
+        }).await.expect("the reads end");
     }
 
     #[tokio::test]
@@ -1456,7 +1462,7 @@ mod tests {
                 "native_schema_catalog_mismatch",
             ),
             (
-                "ALTER TABLE workflow_tasks DROP INDEX dw_workflow_tasks_poll",
+                "ALTER TABLE workflow_tasks DROP INDEX dw_workflow_tasks_type",
                 "native_schema_catalog_mismatch",
             ),
             (
@@ -1728,17 +1734,21 @@ mod tests {
         let mut connection = db.connection().await;
         let flavor = Flavor::detect(&mut connection).await.unwrap();
         let previous = flavor.previous();
-        // Everything that the step drops, with simpler definitions.
+        // Everything that the step drops, with simpler definitions, and nothing that it adds.
         for change in changes() {
             let statements = match change.strip_prefix("DROP TABLE IF EXISTS ") {
                 Some(names) => names.split(',').map(|name| format!("CREATE TABLE {name} (id bigint PRIMARY KEY)")).collect(),
                 None => {
-                    let (table, parts) = change.strip_prefix("ALTER TABLE ").unwrap().split_once(' ').unwrap();
-                    let parts: Vec<String> = parts.split(',').map(|part| match part.strip_prefix("DROP INDEX ") {
-                        Some(index) => format!("ADD INDEX {index} (created_at)"),
-                        None => {
-                            let column = part.strip_prefix("DROP COLUMN ").unwrap();
-                            format!("ADD COLUMN {column} text CHECK (json_valid({column}))")
+                    let Some((table, parts)) = change.strip_prefix("ALTER TABLE ").and_then(|rest| rest.split_once(' ')) else { continue };
+                    let parts: Vec<String> = parts.split(',').filter_map(|part| {
+                        let (kind, rest) = part.split_at(part.match_indices(' ').nth(1)?.0 + 1);
+                        let name = rest.split(' ').next()?;
+                        match kind {
+                            "DROP INDEX " => Some(format!("ADD INDEX {name} (created_at)")),
+                            "DROP COLUMN " => Some(format!("ADD COLUMN {name} text CHECK (json_valid({name}))")),
+                            "ADD KEY " => Some(format!("DROP INDEX {name}")),
+                            "ADD COLUMN " => Some(format!("DROP COLUMN {name}")),
+                            _ => None,
                         }
                     }).collect();
                     vec![format!("ALTER TABLE {table} {}", parts.join(","))]
@@ -1747,6 +1757,9 @@ mod tests {
             for statement in statements {
                 connection.execute(AssertSqlSafe(statement)).await.unwrap();
             }
+        }
+        for statement in super::super::task_candidates_tests::LOST_ACTIVITIES.split_terminator(';') {
+            connection.execute(statement).await.unwrap();
         }
         for statement in [
             "INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before')".to_owned(),
@@ -1769,6 +1782,8 @@ mod tests {
         MySqlStorage::check(db.options.clone()).await.unwrap();
         let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut *connection).await.unwrap();
         assert_eq!(kept, ["from before"]);
+        let tasks: Vec<String> = sqlx::query_scalar(super::super::task_candidates_tests::TASKS_AFTER).fetch_all(&mut *connection).await.unwrap();
+        assert_eq!(tasks, super::super::task_candidates_tests::TASKS_EXPECTED);
         assert_eq!(upgrade(db.options.clone()).await.unwrap().1, VERSION, "a second run only checks");
     }
 

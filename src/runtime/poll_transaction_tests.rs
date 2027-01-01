@@ -147,7 +147,7 @@ store_methods! {
             assert!(payload.get(super::cooperative::CLAIM_KEY).is_none());
             Self::query("UPDATE workflow_runs SET last_history_sequence=$1 WHERE id=$2")
                 .bind(original).bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
-            Self::query("UPDATE workflow_tasks SET available_at=NULL WHERE workflow_run_id=$1")
+            Self::query("UPDATE workflow_tasks SET available_at=created_at WHERE workflow_run_id=$1")
                 .bind(started["run_id"].as_str().unwrap()).execute(&self.pool).await.unwrap();
             let retried = self.count_poll(&name, multiplexed).await;
             assert_eq!(retried["task"]["workflow_task_attempt"], 1);
@@ -193,8 +193,9 @@ store_methods! {
         // The fenced turns do not hide another run's ready task.
         let other = self.start(json!({"workflow_id":"same-run-fence-other","workflow_type":"counted","task_queue":"fenced","input":input()}),
             BTreeMap::new(), None, None).await.unwrap();
-        let at = super::store::now();
-        let first = self.task_candidate_query("fenced","workflow",None,at,at,true).fetch_all(&self.pool).await.unwrap();
+        let types = json!(["counted"]);
+        let wanted = self.wanted_tasks("fenced", "workflow", &types, None, super::store::now());
+        let first = Self::candidates(&mut self.pool.acquire().await.unwrap(), &wanted, super::priority_fairness::FAIRNESS_BATCH, None).await.unwrap().tasks;
         assert_eq!(first.iter().map(|row| DB::string(row,"workflow_run_id").unwrap()).collect::<Vec<_>>(),
             vec![other["run_id"].as_str().unwrap().to_owned()]);
         let claimed = self.poll(body.clone(), "workflow", "1.20").await.unwrap();
@@ -218,14 +219,12 @@ store_methods! {
             runs.push(started["run_id"].as_str().unwrap().to_owned());
         }
         let at = super::store::now();
-        let first = self.task_candidate_query("counted","workflow",None,at,at,true)
-            .fetch_all(&self.pool).await.unwrap();
-        let full = self.task_candidate_query("counted","workflow",None,at,at,false)
-            .fetch_all(&self.pool).await.unwrap();
+        let types = json!(["counted"]);
+        let wanted = self.wanted_tasks("counted", "workflow", &types, None, at);
+        let batch = Self::candidates(&mut self.pool.acquire().await.unwrap(), &wanted, super::priority_fairness::FAIRNESS_BATCH, None).await.unwrap();
+        assert!(batch.last.is_some(), "two more are behind it");
+        let first = batch.tasks;
         assert_eq!(first.len(),super::priority_fairness::FAIRNESS_BATCH);
-        assert_eq!(full.len(),12);
-        let ids = |rows: &[DB::Row]| rows.iter().map(|row| DB::string(row,"id").unwrap()).collect::<Vec<_>>();
-        assert_eq!(ids(&first),ids(&full[..first.len()]));
 
         let candidate = &first[0];
         let run_id = DB::string(candidate, "workflow_run_id").unwrap();
@@ -236,7 +235,6 @@ store_methods! {
         let worker = Self::query("SELECT * FROM workflow_worker_registrations WHERE worker_id=$1 AND namespace=$2")
             .bind("count-worker").bind(self.namespace.as_ref()).fetch_one(&mut *connection).await.unwrap();
         let payload = DB::document_row(candidate, "payload").unwrap();
-        let types = DB::document_row(&worker, "supported_workflow_types").unwrap();
         self.count_reset();
         assert!(self.task_eligibility(
             &mut connection, candidate, &payload, &run, &worker, &types, "workflow", "counted", "1.20", false,
@@ -254,14 +252,13 @@ store_methods! {
 
         let (answer, statements) = super::sql_counts::measure(self.count_poll("first-batch-poll",false)).await;
         assert_eq!(answer["task"]["task_id"], task_id);
-        assert_eq!(statements.count(DB::FIRST_TASK_CANDIDATES_SQL),1);
-        assert_eq!(statements.count(DB::TASK_CANDIDATES_SQL),0,"a claimable first batch must avoid the full page");
+        assert_eq!(statements.count(super::task_candidates::FIRST_READ),1);
+        assert_eq!(statements.count(super::task_candidates::NEXT_READ),0,"a claimable first batch must avoid the full page");
         for run in runs {
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
                 .bind(run).execute(&self.pool).await.unwrap();
         }
-        // The raw first batch contains ten unsupported workflow types. It
-        // must not hide the supported candidate at the end of the full page.
+        // Tasks of another type are in front. They aren't even read.
         let mut runs = Vec::new();
         let mut expected = Value::Null;
         for index in 0..=10 {
@@ -278,8 +275,8 @@ store_methods! {
         }
         let (answer, statements) = super::sql_counts::measure(self.count_poll("unsupported-first-batch",false)).await;
         assert_eq!(answer["task"]["run_id"],expected);
-        assert_eq!(statements.count(DB::FIRST_TASK_CANDIDATES_SQL),1);
-        assert_eq!(statements.count(DB::TASK_CANDIDATES_SQL),1,"an incomplete eligible prefix must read the full page");
+        assert_eq!(statements.count(super::task_candidates::FIRST_READ),1);
+        assert_eq!(statements.count(super::task_candidates::NEXT_READ),0);
         for run in runs {
             Self::query("UPDATE workflow_tasks SET status='completed' WHERE workflow_run_id=$1")
                 .bind(run).execute(&self.pool).await.unwrap();

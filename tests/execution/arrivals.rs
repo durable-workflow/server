@@ -420,8 +420,8 @@ async fn a_worker_of_the_previous_release_gets_no_workflow_task() {
 /// task, so a second one is written by hand, as an earlier release could leave it.
 async fn add_task(lab: &Lab, id: &str, kind: &str) {
     lab.database.execute(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight) \
-         SELECT '01ZZZZZZZZZZZZZZZZZZZZZZZ{id}',id,'workflow','ready','{{\"resume_source_kind\":\"{kind}\"}}',queue,created_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight \
+        "INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight,type) \
+         SELECT '01ZZZZZZZZZZZZZZZZZZZZZZZ{id}',id,'workflow','ready','{{\"resume_source_kind\":\"{kind}\"}}',queue,created_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight,workflow_type \
          FROM workflow_runs WHERE id='{}'", lab.run["run_id"].as_str().unwrap()))).await;
 }
 

@@ -131,6 +131,8 @@ mod lease_credentials;
 mod formal_leases;
 #[path = "execution/formal_lease_extended.rs"]
 mod formal_lease_extended;
+#[path = "execution/foreign_tasks.rs"]
+mod foreign_tasks;
 #[path = "execution/formal_history.rs"]
 mod formal_history;
 #[path = "execution/formal_receipts.rs"]
@@ -1526,7 +1528,7 @@ impl TestDatabase {
         }
     }
 
-    async fn set_availability(&self, kind: &str, value: Option<chrono::DateTime<chrono::Utc>>) {
+    async fn set_availability(&self, kind: &str, value: chrono::DateTime<chrono::Utc>) {
         match self {
             Self::Sqlite(dir) => {
                 let pool = sqlx::SqlitePool::connect(&format!(
@@ -1536,7 +1538,7 @@ impl TestDatabase {
                 .await
                 .unwrap();
                 sqlx::query("UPDATE workflow_tasks SET available_at=$1 WHERE task_type=$2")
-                    .bind(value.map(|instant| instant.to_rfc3339()))
+                    .bind(value.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
                     .bind(kind)
                     .execute(&pool)
                     .await
@@ -1549,7 +1551,7 @@ impl TestDatabase {
                     .await
                     .unwrap();
                 sqlx::query("UPDATE workflow_tasks SET available_at=$1 WHERE task_type=$2")
-                    .bind(value.map(|instant| instant.naive_utc()))
+                    .bind(value.naive_utc())
                     .bind(kind)
                     .execute(&pool)
                     .await
@@ -4009,17 +4011,17 @@ async fn durable_timer_survives_restart_and_two_nodes_fire_once_without_polling(
 }
 
 #[tokio::test]
-async fn null_task_availability_is_ready_but_future_work_remains_waiting() {
+async fn a_task_of_tomorrow_remains_waiting() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
-    let started = start(&app, "null-availability").await;
+    let started = start(&app, "task-of-tomorrow").await;
     register(&app, "worker", json!(["echo"]), json!(["activity-echo"])).await;
 
     let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
-    database.set_availability("workflow", Some(tomorrow)).await;
+    database.set_availability("workflow", tomorrow).await;
     assert!(poll(&app, "worker", "workflow").await.is_null());
-    database.set_availability("workflow", None).await;
+    database.set_availability("workflow", tomorrow - chrono::Duration::days(2)).await;
     let task = poll(&app, "worker", "workflow").await;
     assert_eq!(task["run_id"], started["run_id"]);
     assert_eq!(task["workflow_task_attempt"], 1);
@@ -4036,9 +4038,9 @@ async fn null_task_availability_is_ready_but_future_work_remains_waiting() {
         StatusCode::OK
     );
 
-    database.set_availability("activity", Some(tomorrow)).await;
+    database.set_availability("activity", tomorrow).await;
     assert!(poll(&app, "worker", "activity").await.is_null());
-    database.set_availability("activity", None).await;
+    database.set_availability("activity", tomorrow - chrono::Duration::days(2)).await;
     let activity = poll(&app, "worker", "activity").await;
     assert_eq!(activity["run_id"], started["run_id"]);
     assert_eq!(activity["attempt_number"], 1);
@@ -4093,7 +4095,7 @@ async fn null_task_availability_is_ready_but_future_work_remains_waiting() {
         ]
     );
     let (status, described) =
-        request(&app, "GET", "/api/workflows/null-availability", json!({})).await;
+        request(&app, "GET", "/api/workflows/task-of-tomorrow", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(described["status"], "completed");
     assert_eq!(described["run_id"], started["run_id"]);
@@ -4102,7 +4104,7 @@ async fn null_task_availability_is_ready_but_future_work_remains_waiting() {
         &app,
         "GET",
         &format!(
-            "/api/workflows/null-availability/runs/{}/history",
+            "/api/workflows/task-of-tomorrow/runs/{}/history",
             started["run_id"].as_str().unwrap()
         ),
         json!({}),

@@ -31,6 +31,14 @@ impl Waiting {
         self.0.insert(id.to_owned(), (since, at + pause));
     }
 
+    /// The rows that waited here come after all others.
+    fn choose<T>(&self, rows: &mut Vec<T>, batch: usize, id: impl Fn(&T) -> &str) {
+        let at = Instant::now();
+        rows.retain(|row| !self.skips(id(row), at));
+        rows.sort_by_key(|row| self.0.contains_key(id(row)));
+        rows.truncate(batch);
+    }
+
     pub(super) fn retain(&mut self, due: &[Due]) {
         let due: HashSet<&str> = due.iter().map(|row| row.id.as_str()).collect();
         self.0.retain(|id, _| due.contains(id.as_str()));
@@ -79,10 +87,32 @@ impl Failed {
         if due.len() < batch + waiting.len() {
             waiting.retain(&due);
         }
-        let at = Instant::now();
-        due.retain(|row| !waiting.skips(&row.id, at));
-        due.truncate(batch);
+        waiting.choose(&mut due, batch, |row| &row.id);
         due
+    }
+
+    /// The rows of `pages` to handle now. Each page was read with its own limit.
+    pub(super) fn select_pages(&self, pass: &'static str, pages: Vec<Vec<String>>, batch: usize) -> Vec<Vec<String>> {
+        let mut passes = self.passes();
+        let Some(waiting) = passes.get_mut(pass) else { return pages };
+        if pages.iter().all(|page| page.len() < batch + waiting.len()) {
+            waiting.retain(&pages.iter().flatten().cloned().map(Due::run).collect::<Vec<_>>());
+        }
+        pages.into_iter().map(|mut page| {
+            waiting.choose(&mut page, batch, |id| id);
+            page
+        }).collect()
+    }
+
+    /// Notes whether a pass got on with a row. If not, it is left out for a
+    /// while, so that it doesn't keep the ones behind it waiting.
+    pub(super) fn went_on(&self, pass: &'static str, id: &str, went_on: bool) {
+        let mut passes = self.passes();
+        if !went_on {
+            passes.entry(pass).or_default().wait(id, Instant::now());
+        } else if let Some(waiting) = passes.get_mut(pass) {
+            waiting.0.remove(id);
+        }
     }
 
     /// The outcome for one row. A failure of its own is logged and leaves the
