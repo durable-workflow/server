@@ -154,7 +154,7 @@ where
                 .any(|member| path.iter().any(|entry| entry["parallel_group_id"] == member["parallel_group_id"]));
         }
         let metadata = Value::Object(group.clone());
-        if closed_meanwhile && Self::all_groups_closed(tx, run_id, &metadata).await? {
+        if closed_meanwhile {
             Self::selection_resume(tx, run_id, &DB::string(task, "queue")?, json!({}), &metadata, true).await?;
         }
         Ok(())

@@ -190,7 +190,7 @@ async fn activity_timer_and_child_wake_the_parent_once_after_every_member_across
 }
 
 #[tokio::test]
-async fn a_failed_child_member_wakes_at_once_and_a_later_activity_success_does_not_wake_again() {
+async fn a_failed_child_member_wakes_at_once_and_so_does_a_later_activity_success() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -209,7 +209,7 @@ async fn a_failed_child_member_wakes_at_once_and_a_later_activity_success_does_n
     let task = poll(&app, "parent-worker", "activity").await;
     let completed = complete_activity(&app, &task).await;
     assert_eq!(completed.0, StatusCode::OK, "{}", completed.1);
-    assert!(poll(&app, "parent-worker", "workflow").await.is_null());
+    assert!(poll(&app, "parent-worker", "workflow").await.is_object(), "the workflow may wait for the activity by itself");
     runtime.close().await;
     database.remove().await;
 }
@@ -452,11 +452,11 @@ async fn nested_child_only_barriers_work_across_policies_outcomes_and_cold_reope
             }
             let resumed = cooperative_poll(&app, "cooperative-parent", "test", "workflow").await;
             acknowledge_waiting(&app, &resumed).await;
-            // Completing a later sibling does not wake the parent again.
+            // The workflow may wait for a later sibling by itself.
             if policy == "propagate" {
                 assert_eq!(cooperative_finish(&app, &c1, done(1)).await.0, StatusCode::OK, "{name}");
                 assert_eq!(cooperative_finish(&app, &c3, done(3)).await.0, StatusCode::OK, "{name}");
-                assert!(cooperative_poll(&app, "cooperative-parent", "test", "workflow").await.is_null(), "{name}");
+                assert!(cooperative_poll(&app, "cooperative-parent", "test", "workflow").await.is_object(), "{name}");
             }
         }
         runtime.close().await;

@@ -608,6 +608,19 @@ where
         Ok(last.map(|payload| payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(i64::MAX)))
     }
 
+    /// Whether the workflow got a cancellation while it waited at one of these steps.
+    pub(super) async fn cancellation_delivered_within(tx: &mut Transaction<'_, DB>, run_id: &str, steps: std::ops::RangeInclusive<i64>) -> Result<bool> {
+        for delivery in Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('CooperativeCancellationDelivered','CancellationScopeDelivered')")
+            .bind(run_id).fetch_all(&mut **tx).await?
+        {
+            let delivery = DB::document_row(&delivery, "payload")?;
+            if steps.clone().any(|sequence| delivered_at(&delivery, sequence)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The run's waits, derived from its history. The transaction keeps them
     /// for each run and forgets them when it rolls back to a savepoint, with the
     /// rows that it then discards, and when a recorded payload is updated.

@@ -343,19 +343,142 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupState {
+    /// The workflow waits for more members.
+    Open,
+    Closed,
+    /// A failure or a cancellation has ended the group for the workflow while
+    /// members were open. The workflow can go on waiting for one of them by
+    /// itself, so the end of each has to wake it.
+    Left,
+}
+
+impl<DB: Backend> Store<DB>
+where
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    DB::Arguments: IntoArguments<DB>,
+    for<'q> &'q str: Encode<'q, DB> + Type<DB>,
+    for<'q> Option<&'q str>: Encode<'q, DB>,
+    for<'q> Option<DB::EncodedDocument>: Encode<'q, DB>,
+    for<'q> String: Encode<'q, DB> + Type<DB>,
+    for<'q> i64: Encode<'q, DB> + Type<DB>,
+    for<'r> i64: Decode<'r, DB>,
+    usize: ColumnIndex<DB::Row>,
+{
+    /// `groupCompletedSuccessfully` for each all-of group on a member's path:
+    /// Every authored member has completed. A retried child or a reopened
+    /// condition retains its original position in the barrier. A `settle`
+    /// group (.github#232) closes once every member has any outcome; a
+    /// retrying member has none yet. An outer group's steps include those of
+    /// its inner groups.
+    pub(super) async fn group_state(
+        tx: &mut Transaction<'_, DB>,
+        run_id: &str,
+        metadata: &Value,
+    ) -> Result<GroupState> {
+        let Some(path) = metadata["parallel_group_path"].as_array() else {
+            return Ok(GroupState::Closed);
+        };
+        let mut waits = None;
+        for group in path.iter().filter(|group| group["parallel_group_mode"] != "select") {
+            let (Some(base), Some(size)) = (
+                group["parallel_group_base_sequence"].as_i64(),
+                group["parallel_group_size"].as_i64(),
+            ) else {
+                return Ok(GroupState::Closed);
+            };
+            let last = base + size - 1;
+            let settled = group[POLICY] == "settle";
+            if group["parallel_group_kind"] == "child" {
+                // Use the open-wait index to get a hint, then confirm the
+                // authored sequence and status against the authoritative call.
+                let pending = Self::query(
+                    "SELECT 1 FROM (
+                        SELECT workflow_run_id,sequence FROM workflow_run_waits
+                        WHERE workflow_run_id=$1 AND status='open' AND kind='child'
+                        ORDER BY position LIMIT 1
+                    ) w JOIN workflow_child_calls c
+                    ON c.parent_workflow_run_id=w.workflow_run_id AND c.sequence=w.sequence
+                    WHERE c.sequence>=$2 AND c.sequence<=$3
+                    AND c.status IN ('scheduled','started') LIMIT 1",
+                )
+                .bind(run_id)
+                .bind(base)
+                .bind(last)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if pending.is_some() {
+                    let failed = !settled && Self::query("SELECT 1 FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND status IN ('failed','cancelled','terminated') AND sequence>=$2 AND sequence<=$3 LIMIT 1")
+                        .bind(run_id).bind(base).bind(last).fetch_optional(&mut **tx).await?.is_some();
+                    return Self::unclosed(tx, run_id, base..=last, failed).await;
+                }
+            }
+            let mut closed = std::collections::BTreeSet::new();
+            let mut failed = false;
+            for (sql, done, outcome) in [
+                (
+                    "SELECT sequence,status FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
+                    "fired",
+                    &["fired", "cancelled"][..],
+                ),
+                (
+                    "SELECT sequence,status FROM activity_executions WHERE workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
+                    "completed",
+                    &["completed", "failed", "cancelled"][..],
+                ),
+                (
+                    "SELECT sequence,status FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
+                    "completed",
+                    &["completed", "failed", "cancelled", "terminated"][..],
+                ),
+            ] {
+                for row in Self::query(sql).bind(run_id).bind(base).bind(last).fetch_all(&mut **tx).await? {
+                    let status = DB::string(&row, "status")?;
+                    if status == done || settled && outcome.contains(&status.as_str()) {
+                        closed.insert(DB::number(&row, "sequence")?);
+                    } else if !settled && done == "completed" {
+                        // A condition that came true has cancelled its timer.
+                        failed |= outcome.contains(&status.as_str());
+                    }
+                }
+            }
+            if closed.len() < size as usize && matches!(group["parallel_group_kind"].as_str(), Some("condition" | "mixed")) {
+                if waits.is_none() {
+                    waits = Some(Self::waits(tx, run_id).await?);
+                }
+                let history = waits.as_ref().unwrap();
+                let mut positions = std::collections::BTreeSet::new();
+                for wait in history.conditions.iter().rev() {
+                    let Some(opening) = history.condition_opening(&wait.id) else { continue };
+                    let Some(member) = opening.payload["parallel_group_path"]
+                        .as_array()
+                        .and_then(|path| path.iter().find(|member| member["parallel_group_id"] == group["parallel_group_id"]))
+                    else { continue };
+                    if let Some(index) = member["parallel_group_index"].as_i64().filter(|index| (0..size).contains(index)) {
+                        let position = base + index;
+                        if positions.insert(position) && (wait.completed() || settled && !wait.is_open()) {
+                            closed.insert(position);
+                        }
+                    }
+                }
+            }
+            if (base..=last).any(|sequence| !closed.contains(&sequence)) {
+                return Self::unclosed(tx, run_id, base..=last, failed).await;
+            }
+        }
+        Ok(GroupState::Closed)
+    }
+
+    async fn unclosed(tx: &mut Transaction<'_, DB>, run_id: &str, steps: std::ops::RangeInclusive<i64>, failed: bool) -> Result<GroupState> {
+        Ok(if failed || Self::cancellation_delivered_within(tx, run_id, steps).await? { GroupState::Left } else { GroupState::Open })
+    }
+}
+
 #[derive(Clone, Default)]
 #[cfg_attr(debug_assertions, derive(PartialEq, Debug))]
 pub(super) struct AllHistory {
     groups: BTreeMap<String, Group>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum CancelRemainingPlan {
-    FirstFailure {
-        failed_member_index: usize,
-        siblings: Vec<CancellationSibling>,
-    },
-    LateOutcome,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -417,29 +540,18 @@ impl AllHistory {
         Ok(closes)
     }
 
-    /// Read the group immediately before the reported outcome. The earliest
-    /// failure owns the enclosing uniform group, including any inner group.
-    pub(super) fn cancel_remaining_plan(
-        &self,
-        metadata: &Value,
-        failed: bool,
-    ) -> Result<Option<CancelRemainingPlan>> {
-        let Some(entry) = cancel_remaining_frame(metadata) else {
-            return Ok(None);
-        };
-        let incomplete = cancellation_history_incomplete;
-        let group_id = entry["parallel_group_id"].as_str().ok_or_else(incomplete)?;
-        let group = self.groups.get(group_id).ok_or_else(incomplete)?;
-        if group.members.len() != group.size {
-            return Err(incomplete());
-        }
+    /// The index of this failed member, and the siblings that end with it. None
+    /// if the group has failed before: read it as it was immediately before the
+    /// failure. The earliest failure owns the enclosing uniform group, including
+    /// any inner group.
+    pub(super) fn cancel_remaining_plan(&self, metadata: &Value) -> Option<(usize, Vec<CancellationSibling>)> {
+        let entry = cancel_remaining_frame(metadata)?;
+        let group_id = entry["parallel_group_id"].as_str()?;
+        let group = self.groups.get(group_id)?;
         if group.failed {
-            return Ok(Some(CancelRemainingPlan::LateOutcome));
+            return None;
         }
-        if !failed {
-            return Ok(None);
-        }
-        let failed_member_index = group_index(entry).ok_or_else(incomplete)?;
+        let failed_member_index = group_index(entry)?;
         let mut siblings = Vec::new();
         for (identity, member) in &group.members {
             if member.terminal || !member.can_cancel {
@@ -448,8 +560,7 @@ impl AllHistory {
             let index = member.metadata["parallel_group_path"]
                 .as_array()
                 .and_then(|path| path.iter().find(|entry| entry["parallel_group_id"] == group_id))
-                .and_then(group_index)
-                .ok_or_else(incomplete)?;
+                .and_then(group_index)?;
             if index != failed_member_index {
                 siblings.push(CancellationSibling {
                     index,
@@ -461,7 +572,7 @@ impl AllHistory {
             }
         }
         siblings.sort_unstable_by_key(|sibling| sibling.index);
-        Ok(Some(CancelRemainingPlan::FirstFailure { failed_member_index, siblings }))
+        Some((failed_member_index, siblings))
     }
 
     pub(super) fn apply(&mut self, event: &str, payload: &Value) -> bool {
@@ -601,10 +712,6 @@ pub(super) fn cancel_remaining_frame(metadata: &Value) -> Option<&Value> {
     metadata["parallel_group_path"].as_array()?.first().filter(|entry| entry[POLICY] == "cancel_remaining")
 }
 
-pub(super) fn cancellation_history_incomplete() -> super::RuntimeError {
-    refuse(StatusCode::CONFLICT, "parallel_group_cancellation_history_incomplete")
-}
-
 fn group_index(entry: &Value) -> Option<usize> {
     entry["parallel_group_index"].as_u64().and_then(|index| usize::try_from(index).ok())
 }
@@ -638,9 +745,7 @@ mod tests {
                 let sequence = &event["sequence"];
                 let payload = &event["payload"];
                 if sequence == &expected["failure_event_sequence"] {
-                    let plan = history.cancel_remaining_plan(payload, true).unwrap();
-                    let Some(CancelRemainingPlan::FirstFailure { failed_member_index, siblings }) = plan
-                    else {
+                    let Some((failed_member_index, siblings)) = history.cancel_remaining_plan(payload) else {
                         panic!("expected the first failure in {}", case["id"]);
                     };
                     assert_eq!(json!(failed_member_index), expected["failure_member_index"], "{}", case["id"]);
@@ -651,12 +756,7 @@ mod tests {
                     checked += 1;
                 }
                 if expected["late_sibling_event_sequences"].as_array().is_some_and(|late| late.contains(sequence)) {
-                    assert_eq!(
-                        history.cancel_remaining_plan(payload, false).unwrap(),
-                        Some(CancelRemainingPlan::LateOutcome),
-                        "{}",
-                        case["id"],
-                    );
+                    assert_eq!(history.cancel_remaining_plan(payload), None, "{}", case["id"]);
                 }
                 assert!(history.apply(event["event_type"].as_str().unwrap(), payload), "{event}");
             }

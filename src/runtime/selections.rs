@@ -1,4 +1,5 @@
 //! Bounded two-member selection, with a durable first committed winner.
+use super::all_groups::GroupState;
 use super::transaction::Transaction;
 use super::{Result, backend::Backend, memo_limits::COMMAND_BATCH_SIZE, refuse, store::Store};
 use axum::http::StatusCode;
@@ -535,7 +536,7 @@ where
             let group = metadata(payload, "child")?;
             // The last child of a group ends it.
             if (*kind == "ChildRunCompleted" || super::all_groups::settles(&group))
-                && (ends[index + 1..].iter().any(|(later, ..)| *later != "TimerFired") || !Self::all_groups_closed(tx, run_id, &group).await?)
+                && (ends[index + 1..].iter().any(|(later, ..)| *later != "TimerFired") || Self::group_state(tx, run_id, &group).await? != GroupState::Closed)
             {
                 continue;
             }
@@ -575,7 +576,8 @@ where
     /// Wakes the workflow after a member's close, or returns `None` when
     /// published PHP's `ParallelChildGroup::shouldWakeParentOnClosure` would
     /// not: a successful close inside an all-of group waits until every
-    /// member of every enclosing group has closed successfully. A failed
+    /// member of every enclosing group has closed successfully, as long as the
+    /// workflow waits for the group. A failed
     /// member wakes it at once, except inside a `settle` group (.github#232),
     /// which waits until every member has an outcome. Selections resolve
     /// their own winner.
@@ -587,13 +589,11 @@ where
         metadata: &Value,
         successful: bool,
     ) -> Result<Option<String>> {
-        if Self::cancel_remaining_siblings(tx, run_id, metadata, successful).await? {
-            return Ok(None);
-        }
+        Self::cancel_remaining_siblings(tx, run_id, metadata, successful).await?;
         if metadata.get("parallel_group_id").is_some()
             && (successful || super::all_groups::settles(metadata))
             && !is_selection(metadata)
-            && !Self::all_groups_closed(tx, run_id, metadata).await?
+            && Self::group_state(tx, run_id, metadata).await? == GroupState::Open
         {
             return Ok(None);
         }
@@ -629,102 +629,5 @@ where
             }
         }
         Self::create_task(tx, run_id, queue, "workflow", payload).await.map(Some)
-    }
-
-    /// `groupCompletedSuccessfully` for each all-of group on a member's path:
-    /// Every authored member has completed. A retried child or a reopened
-    /// condition retains its original position in the barrier. A `settle`
-    /// group (.github#232) closes once every member has any outcome; a
-    /// retrying member has none yet.
-    pub(super) async fn all_groups_closed(
-        tx: &mut Transaction<'_, DB>,
-        run_id: &str,
-        metadata: &Value,
-    ) -> Result<bool> {
-        let Some(path) = metadata["parallel_group_path"].as_array() else {
-            return Ok(true);
-        };
-        let mut waits = None;
-        for group in path.iter().filter(|group| group["parallel_group_mode"] != "select") {
-            let (Some(base), Some(size)) = (
-                group["parallel_group_base_sequence"].as_i64(),
-                group["parallel_group_size"].as_i64(),
-            ) else {
-                return Ok(true);
-            };
-            let last = base + size - 1;
-            let settled = group[super::all_groups::POLICY] == "settle";
-            if group["parallel_group_kind"] == "child" {
-                // Use the open-wait index to get a hint, then confirm the
-                // authored sequence and status against the authoritative call.
-                let pending = Self::query(
-                    "SELECT 1 FROM (
-                        SELECT workflow_run_id,sequence FROM workflow_run_waits
-                        WHERE workflow_run_id=$1 AND status='open' AND kind='child'
-                        ORDER BY position LIMIT 1
-                    ) w JOIN workflow_child_calls c
-                    ON c.parent_workflow_run_id=w.workflow_run_id AND c.sequence=w.sequence
-                    WHERE c.sequence>=$2 AND c.sequence<=$3
-                    AND c.status IN ('scheduled','started') LIMIT 1",
-                )
-                .bind(run_id)
-                .bind(base)
-                .bind(last)
-                .fetch_optional(&mut **tx)
-                .await?;
-                if pending.is_some() {
-                    return Ok(false);
-                }
-            }
-            let mut closed = std::collections::BTreeSet::new();
-            for (sql, done, outcome) in [
-                (
-                    "SELECT sequence,status FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
-                    "fired",
-                    &["fired", "cancelled"][..],
-                ),
-                (
-                    "SELECT sequence,status FROM activity_executions WHERE workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
-                    "completed",
-                    &["completed", "failed", "cancelled"][..],
-                ),
-                (
-                    "SELECT sequence,status FROM workflow_child_calls WHERE parent_workflow_run_id=$1 AND sequence>=$2 AND sequence<=$3",
-                    "completed",
-                    &["completed", "failed", "cancelled", "terminated"][..],
-                ),
-            ] {
-                for row in Self::query(sql).bind(run_id).bind(base).bind(last).fetch_all(&mut **tx).await? {
-                    let status = DB::string(&row, "status")?;
-                    if status == done || settled && outcome.contains(&status.as_str()) {
-                        closed.insert(DB::number(&row, "sequence")?);
-                    }
-                }
-            }
-            if closed.len() < size as usize && matches!(group["parallel_group_kind"].as_str(), Some("condition" | "mixed")) {
-                if waits.is_none() {
-                    waits = Some(Self::waits(tx, run_id).await?);
-                }
-                let history = waits.as_ref().unwrap();
-                let mut positions = std::collections::BTreeSet::new();
-                for wait in history.conditions.iter().rev() {
-                    let Some(opening) = history.condition_opening(&wait.id) else { continue };
-                    let Some(member) = opening.payload["parallel_group_path"]
-                        .as_array()
-                        .and_then(|path| path.iter().find(|member| member["parallel_group_id"] == group["parallel_group_id"]))
-                    else { continue };
-                    if let Some(index) = member["parallel_group_index"].as_i64().filter(|index| (0..size).contains(index)) {
-                        let position = base + index;
-                        if positions.insert(position) && (wait.completed() || settled && !wait.is_open()) {
-                            closed.insert(position);
-                        }
-                    }
-                }
-            }
-            if (base..=last).any(|sequence| !closed.contains(&sequence)) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 }

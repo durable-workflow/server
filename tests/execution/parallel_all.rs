@@ -1809,7 +1809,7 @@ async fn immediate_root_cancellation_retains_each_nested_member_and_original_tim
 }
 
 #[tokio::test]
-async fn member_timeout_wakes_once_and_keeps_the_other_original_timer() {
+async fn member_timeout_wakes_at_once_and_keeps_the_other_original_timer() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -1861,11 +1861,10 @@ async fn member_timeout_wakes_once_and_keeps_the_other_original_timer() {
         json!({"lease_owner":replay["lease_owner"],"workflow_task_attempt":replay["workflow_task_attempt"],
             "failure":{"type":"WorkflowTaskWaitingForHistory","message":"original all timer is still pending"}})).await;
     assert_eq!(waiting.0, StatusCode::OK, "{}", waiting.1);
-    // The member's timeout already woke the workflow. Published PHP's barrier
-    // never reopens for the group's later successful closures, so the
-    // original timer fires without another workflow task.
+    // The member's timeout already woke the workflow. It can still wait for
+    // the timer by itself, so the timer wakes it too.
     let fired = wait_for_timer(&app, &run).await;
-    assert!(poll(&app, "expiry-all", "workflow").await.is_null());
+    assert!(poll(&app, "expiry-all", "workflow").await.is_object());
     no_selection(&fired);
     observe(&database, &app, &run).await;
     runtime.close().await;
