@@ -55,6 +55,10 @@ TERMINAL_EVENTS = frozenset({
 ABSENT_SHAPE = "absent"
 ABSENT_WORKER = "soak-absent-worker"
 
+# How long the first task of a run may take. If a replica is killed while it hands
+# the task out, the run waits for the end of the lease.
+FIRST_TASK_SECONDS = 90.0
+
 ALL_SHAPES = (
     "fanout",
     "timer-signal",
@@ -383,10 +387,8 @@ def audit_run_history(
 class RunRecord:
     workflow_id: str
     shape: str
-    started_at: float
     initial_run_id: str
     expected_status: str
-    closed_at: float | None = None
 
 
 @dataclass
@@ -394,7 +396,7 @@ class SoakMetrics:
     lock: threading.Lock = field(default_factory=threading.Lock)
     started_by_shape: dict[str, int] = field(default_factory=dict)
     completed_by_shape: dict[str, int] = field(default_factory=dict)
-    latencies: list[float] = field(default_factory=list)
+    first_task_waits: list[float] = field(default_factory=list)
     worker_rotations: int = 0
     duplicate_probes: int = 0
     conflict_probes: int = 0
@@ -1586,7 +1588,6 @@ class SoakRunner:
         wf_id = f"soak-{self.seed}-{shape}-{idx}"
         wf_type = f"soak-{shape}"
         inp = [0] if shape == "continue-chain" else [idx]
-        t0 = time.monotonic()
         status, body = self.client.call(
             "POST",
             "/api/workflows",
@@ -1602,7 +1603,6 @@ class SoakRunner:
         rec = RunRecord(
             workflow_id=wf_id,
             shape=shape,
-            started_at=t0,
             initial_run_id=str(body["run_id"]),
             expected_status="cancelled" if shape == "cancel-abandon" else "completed",
         )
@@ -1618,12 +1618,16 @@ class SoakRunner:
         elif shape == "update-race":
             self._send_keyed_updates_with_probes(wf_id)
         elif shape == "cancel-abandon":
-            # Wait for the initial workflow task to schedule both activities.
-            for _ in range(80):
+            # The cancellation is meant for a run with two open activities. On a
+            # small machine the workers can be some seconds behind.
+            waiting_since = time.monotonic()
+            while time.monotonic() - waiting_since < FIRST_TASK_SECONDS:
                 evs = self._fetch_history(wf_id, rec.initial_run_id)
                 if sum(1 for e in evs if e.get("event_type") == "ActivityScheduled") >= 2:
                     break
                 time.sleep(0.05)
+            with self.client.metrics.lock:
+                self.client.metrics.first_task_waits.append(time.monotonic() - waiting_since)
             self._call_retry_transient(
                 "POST",
                 f"/api/workflows/{wf_id}/cancel",
@@ -1751,13 +1755,10 @@ class SoakRunner:
             still_pending: list[RunRecord] = []
             for rec in pending:
                 if self._is_record_drained(rec):
-                    rec.closed_at = time.monotonic()
                     with self.client.metrics.lock:
                         self.client.metrics.completed_by_shape[rec.shape] = (
                             self.client.metrics.completed_by_shape.get(rec.shape, 0) + 1
                         )
-                        if rec.shape != ABSENT_SHAPE:
-                            self.client.metrics.latencies.append(rec.closed_at - rec.started_at)
                 else:
                     still_pending.append(rec)
             pending = still_pending
@@ -1976,9 +1977,9 @@ class SoakRunner:
             "audited_runs": audited_runs,
             "started_by_shape": dict(self.client.metrics.started_by_shape),
             "completed_by_shape": dict(self.client.metrics.completed_by_shape),
-            "latency_p50_seconds": percentile(self.client.metrics.latencies, 0.50),
-            "latency_p95_seconds": percentile(self.client.metrics.latencies, 0.95),
-            "latency_p99_seconds": percentile(self.client.metrics.latencies, 0.99),
+            "first_task_p50_seconds": percentile(self.client.metrics.first_task_waits, 0.50),
+            "first_task_p99_seconds": percentile(self.client.metrics.first_task_waits, 0.99),
+            "first_task_max_seconds": percentile(self.client.metrics.first_task_waits, 1.0),
             "peak_server_memory_mb": dict(self.client.metrics.peak_memory_mb),
             "chaos": {
                 "worker_rotations": self.client.metrics.worker_rotations,
