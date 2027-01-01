@@ -465,16 +465,17 @@ store_methods! {
         };
         let run_id = DB::string(run, "id")?;
         let at = Self::event_time(tx, &run_id, at).await?;
+        let deadline = super::scope_cleanup_time::after(at, hard);
         let instance = DB::string(run, "workflow_instance_id")?;
         let request_id = id();
         let timestamp = super::cooperative::timestamp;
         let context = json!({"schema": "durable-workflow.cancellation-context/v1", "request_id": request_id,
             "root_request_id": request_id, "root_workflow_instance_id": instance, "root_workflow_run_id": run_id,
             "parent_request_id": null, "reason": REASON, "requester": {"type": "system", "id": "timeout_cleanup"},
-            "source": "system", "requested_at": timestamp(at), "cleanup_deadline_at": timestamp(hard),
+            "source": "system", "requested_at": timestamp(at), "cleanup_deadline_at": timestamp(deadline),
             "lineage": [{"request_id": request_id, "workflow_instance_id": instance, "workflow_run_id": run_id}],
             "cause": CAUSE_TIMEOUT});
-        let blob = super::cooperative::encode_command_now(json!({"reason": REASON, "cleanup_deadline_at": timestamp(hard),
+        let blob = super::cooperative::encode_command_now(json!({"reason": REASON, "cleanup_deadline_at": timestamp(deadline),
             "cancellation": context}))?;
         let sequence = DB::number(run, "last_command_sequence")?
             .checked_add(1)
@@ -486,14 +487,14 @@ store_methods! {
             .bind(DB::string(run, "workflow_type")?).bind(DB::string(run, "workflow_class")?).bind(&blob).bind(sequence)
             .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
         Self::query("UPDATE workflow_runs SET cancellation_request_command_id=$1,cancellation_requested_at=$2,cancellation_deadline_at=$3,last_progress_at=$4,last_command_sequence=$5 WHERE id=$6")
-            .bind(&request_id).bind(DB::bind_time(at)).bind(DB::bind_time(hard)).bind(DB::bind_time(at)).bind(sequence).bind(&run_id)
+            .bind(&request_id).bind(DB::bind_time(at)).bind(DB::bind_time(deadline)).bind(DB::bind_time(at)).bind(sequence).bind(&run_id)
             .execute(&mut **tx).await?;
         Self::append(tx, &run_id, "WorkflowTimeoutCleanupStarted", json!({"workflow_command_id": request_id,
-            "timeout_kind": kind, "work_deadline_at": iso(work), "cleanup_deadline_at": iso(hard),
+            "timeout_kind": kind, "work_deadline_at": iso(work), "cleanup_deadline_at": iso(deadline),
             "hard_deadline_at": iso(hard), "detected_at": iso(at)}), None, Some(&request_id)).await?;
         Self::announce_cancellation(tx, &run_id, &DB::string(run, "queue")?, &request_id, json!({"workflow_command_id": request_id,
             "workflow_instance_id": instance, "workflow_run_id": run_id, "command_type": "request_cancellation",
-            "reason": REASON, "cleanup_deadline_at": timestamp(hard), "cancellation": context})).await?;
+            "reason": REASON, "cleanup_deadline_at": timestamp(deadline), "cancellation": context})).await?;
         Ok(true)
     }
 

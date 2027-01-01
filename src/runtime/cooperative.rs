@@ -1911,6 +1911,7 @@ where
         let at = Self::event_time(tx, run_id, now()).await?;
         // An opted-in run's hard deadline caps every cleanup budget.
         let deadline = Self::timeout_cleanup_capped_deadline(tx, &run, at + chrono::Duration::seconds(budget)).await?;
+        let deadline = super::scope_cleanup_time::after(at, deadline);
         // The authenticated request's context; a direct call records the
         // legacy administrator.
         let command_context = context.unwrap_or_else(|| json!({"caller":{"type":"server","label":"Standalone Server"},

@@ -9,7 +9,11 @@ use chrono::{DateTime, Duration, Utc};
 
 /// The last event of each open run moves two seconds into the future.
 async fn ahead(database: &TestDatabase) {
-    let at = (Utc::now() + Duration::seconds(2)).format("%Y-%m-%d %H:%M:%S%.6f");
+    ahead_by(database, 2).await;
+}
+
+async fn ahead_by(database: &TestDatabase, seconds: i64) {
+    let at = (Utc::now() + Duration::seconds(seconds)).format("%Y-%m-%d %H:%M:%S%.6f");
     for sql in [
         format!("UPDATE workflow_history_events SET recorded_at='{at}' WHERE recorded_at<'{at}' AND EXISTS (SELECT 1 FROM workflow_runs r \
             WHERE r.id=workflow_history_events.workflow_run_id AND r.closed_at IS NULL AND r.last_history_sequence=workflow_history_events.sequence)"),
@@ -40,6 +44,7 @@ fn in_order(history: &Value) -> usize {
         for context in [&payload["cancellation"], &payload["cancellation"]["root_context"]] {
             if context["requested_at"].is_string() {
                 no_earlier(&event["timestamp"], &context["requested_at"], event);
+                assert!(time(&context["cleanup_deadline_at"]) > time(&context["requested_at"]), "no time for the cleanup: {event}");
             }
         }
         if event["event_type"] == "TimerScheduled" {
@@ -214,6 +219,43 @@ async fn a_timeouts_cleanup_comes_after_the_steps_of_a_faster_clock() {
     ahead(&database).await;
     completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
     assert!(in_order(&run_history(&app, &json!("timed-out"), &run).await) >= 3);
+    runtime.close().await;
+    database.remove().await;
+}
+
+// The run's last event is later than its time limit, which this Server's clock
+// hasn't reached. So a request has less than no time left for a cleanup.
+#[tokio::test]
+async fn a_cleanups_deadline_comes_after_its_request() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    timeout_cleanup::cleanup_worker(&app, "cleanup-worker", true).await;
+    for (workflow, requested) in [("limit", "WorkflowTimeoutCleanupStarted"), ("run", "CooperativeCancellationRequested"), ("scope", "CancellationScopeRequested")] {
+        let run = timeout_cleanup::start_opted_in(&app, workflow).await["run_id"].clone();
+        let task = claim(&app, &run).await;
+        let scope = if workflow == "scope" { opens(&app, &task, 1, "root", false).await } else { String::new() };
+        ahead_by(&database, 3600).await;
+        match workflow {
+            "limit" => {
+                completes(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+                timeout_cleanup::wait_for(&app, workflow, &run, requested).await;
+                let task = turn(&app, &run).await;
+                timeout_cleanup::deliver(&app, &task).await;
+                completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+            }
+            "run" => {
+                completes(&app, &task, json!([{"type":"start_timer","delay_seconds":3600}])).await;
+                cancel(&app, &database, workflow).await;
+            }
+            _ => {
+                completes(&app, &task, json!([{"type":"request_scope_cancellation","scope_id":scope,"reason":"stop","cleanup_timeout_seconds":300},
+                    {"type":"start_timer","delay_seconds":3600}])).await;
+            }
+        }
+        let history = timeout_cleanup::wait_for(&app, workflow, &run, requested).await;
+        assert!(in_order(&history) >= 1, "{history}");
+    }
     runtime.close().await;
     database.remove().await;
 }
