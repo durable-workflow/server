@@ -74,7 +74,11 @@ def _run(
     if extra_env:
         env = dict(os.environ)
         env.update(extra_env)
-    return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, env=env)
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+    if check and done.returncode != 0:
+        print(done.stderr[-4000:], file=sys.stderr)
+        done.check_returncode()
+    return done
 
 
 def _docker_rm(containers: list[str], network: str | None) -> None:
