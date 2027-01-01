@@ -1637,8 +1637,8 @@ store_methods! {
             });
             let queue = DB::optional_string(run, "queue")?.unwrap_or_default();
             let retry_task = Self::create_task(tx, &run_id, &queue, "workflow", retry_payload).await?;
-            Self::query("UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2,compatibility=$3 WHERE id=$4")
-                .bind(DB::bind_time(available)).bind(DB::bind_time(available)).bind(DB::optional_string(run, "compatibility")?.as_deref())
+            Self::query("UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2 WHERE id=$3")
+                .bind(DB::bind_time(available)).bind(DB::bind_time(available))
                 .bind(&retry_task).execute(&mut **tx).await?;
             let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
             let mut payload = base(&row)?;
@@ -2354,8 +2354,8 @@ store_methods! {
                 });
                 let queue = DB::optional_string(&run, "queue")?.unwrap_or_default();
                 let retry_task = Self::create_task(tx, &run_id, &queue, "workflow", retry_payload).await?;
-                Self::query("UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2,compatibility=$3 WHERE id=$4")
-                    .bind(DB::bind_time(available)).bind(DB::bind_time(available)).bind(DB::optional_string(&run, "compatibility")?.as_deref())
+                Self::query("UPDATE workflow_tasks SET available_at=$1,ready_origin_at=$2 WHERE id=$3")
+                    .bind(DB::bind_time(available)).bind(DB::bind_time(available))
                     .bind(&retry_task).execute(&mut **tx).await?;
                 let closed = Rows::attempt::<DB>(&Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(attempt_id).fetch_one(&mut **tx).await?)?;
                 let mut payload = base(&row, &closed)?;

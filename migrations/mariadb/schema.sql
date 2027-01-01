@@ -269,14 +269,11 @@ CREATE TABLE IF NOT EXISTS `workflow_tasks` (
   `lost_lease_count` bigint(20) NOT NULL DEFAULT 0,
   `last_lease_lost_at` datetime(6) DEFAULT NULL,
   `blocked_since` datetime(6) DEFAULT NULL,
+  `type` varchar(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
   PRIMARY KEY (`id`),
   KEY `workflow_tasks_status_available_at_index` (`status`,`available_at`),
-  KEY `workflow_tasks_namespace_index` (`namespace`),
-  KEY `workflow_tasks_namespace_queue_status_idx` (`namespace`,`queue`,`status`),
-  KEY `workflow_tasks_fairness_class_index` (`queue`,`status`,`fairness_key`),
-  KEY `dw_workflow_tasks_poll` (`namespace`(64),`queue`(64),`task_type`(16),`status`(16),`available_at`),
-  KEY `dw_workflow_tasks_scoped_dispatch` (`namespace`,`queue`,`task_type`(16),`status`(16),`priority`,`available_at`,`id`),
-  KEY `dw_workflow_tasks_run_fence` (`workflow_run_id`,`task_type`,`status`)
+  KEY `dw_workflow_tasks_run_fence` (`workflow_run_id`,`task_type`,`status`),
+  KEY `dw_workflow_tasks_type` (`namespace`,`queue`,`task_type`(16),`status`(16),`type`(64),`compatibility`(64),`priority`,`available_at`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `dw_poll_receipts` (

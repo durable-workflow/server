@@ -75,7 +75,7 @@ CREATE TABLE "workflow_signal_records" ("id" varchar not null, "workflow_command
 
 CREATE TABLE "workflow_task_poll_cursors" ("namespace" varchar not null, "task_queue" varchar not null, "next_task_kind" varchar not null, "created_at" datetime, "updated_at" datetime, primary key ("namespace", "task_queue"));
 
-CREATE TABLE "workflow_tasks" ("id" varchar not null, "workflow_run_id" varchar not null, "namespace" varchar, "task_type" varchar not null, "status" varchar not null, "compatibility" varchar, "payload" text, "connection" varchar, "queue" varchar, "sticky_worker_id" varchar, "sticky_until" datetime, "sticky_replay_mode" varchar, "sticky_claimed_at" datetime, "available_at" datetime, "leased_at" datetime, "lease_owner" varchar, "lease_expires_at" datetime, "attempt_count" integer not null default '0', "last_dispatch_attempt_at" datetime, "last_dispatched_at" datetime, "last_dispatch_error" text, "last_claim_failed_at" datetime, "last_claim_error" text, "repair_count" integer not null default '0', "repair_available_at" datetime, "last_error" text, "created_at" datetime, "updated_at" datetime, "priority" integer not null default '5', "fairness_key" varchar, "fairness_weight" integer not null default '1', ready_origin_at DATETIME, lost_lease_count INTEGER NOT NULL DEFAULT 0, last_lease_lost_at DATETIME, blocked_since DATETIME, primary key ("id"));
+CREATE TABLE "workflow_tasks" ("id" varchar not null, "workflow_run_id" varchar not null, "namespace" varchar, "task_type" varchar not null, "status" varchar not null, "compatibility" varchar, "payload" text, "connection" varchar, "queue" varchar, "sticky_worker_id" varchar, "sticky_until" datetime, "sticky_replay_mode" varchar, "sticky_claimed_at" datetime, "available_at" datetime, "leased_at" datetime, "lease_owner" varchar, "lease_expires_at" datetime, "attempt_count" integer not null default '0', "last_dispatch_attempt_at" datetime, "last_dispatched_at" datetime, "last_dispatch_error" text, "last_claim_failed_at" datetime, "last_claim_error" text, "repair_count" integer not null default '0', "repair_available_at" datetime, "last_error" text, "created_at" datetime, "updated_at" datetime, "priority" integer not null default '5', "fairness_key" varchar, "fairness_weight" integer not null default '1', ready_origin_at DATETIME, lost_lease_count INTEGER NOT NULL DEFAULT 0, last_lease_lost_at DATETIME, blocked_since DATETIME, type varchar NOT NULL DEFAULT '', primary key ("id"));
 
 CREATE TABLE "workflow_update_validation_tasks" ("id" varchar not null, "idempotency_key" varchar not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "workflow_run_id" varchar not null, "workflow_type" varchar not null, "task_queue" varchar not null, "compatibility" varchar, "update_name" varchar not null, "request_id" varchar not null, "input_hash" varchar not null, "payload_codec" varchar not null, "arguments" text not null, "command_context" text, "status" varchar not null, "attempt_count" integer not null default '0', "lease_owner" varchar, "lease_expires_at" datetime, "rejection_reason" varchar, "rejection_message" text, "failure_type" varchar, "validation_errors" text, "rejected_at" datetime, "failed_at" datetime, "timed_out_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
@@ -660,10 +660,6 @@ CREATE INDEX "workflow_signal_records_workflow_instance_id_index" on "workflow_s
 CREATE INDEX "workflow_signal_records_workflow_run_id_index" on "workflow_signal_records" ("workflow_run_id");
 
 
-CREATE INDEX "workflow_tasks_fairness_class_index" on "workflow_tasks" ("queue", "status", "fairness_key");
-
-CREATE INDEX "workflow_tasks_namespace_queue_status_idx" on "workflow_tasks" ("namespace", "queue", "status");
-
 CREATE INDEX "workflow_tasks_status_available_at_index" on "workflow_tasks" ("status", "available_at");
 
 CREATE INDEX "workflow_update_validation_poll_index" on "workflow_update_validation_tasks" ("namespace", "task_queue", "status", "created_at");
@@ -721,7 +717,7 @@ CREATE UNIQUE INDEX "workflow_worker_sessions_namespace_session_id_unique" on "w
 
 CREATE INDEX "workflow_worker_sessions_namespace_status_index" on "workflow_worker_sessions" ("namespace", "status");
 
-CREATE INDEX dw_workflow_tasks_poll ON workflow_tasks(namespace, queue, task_type, status, available_at);
+CREATE INDEX dw_workflow_tasks_type ON workflow_tasks(namespace, queue, task_type, status, type, compatibility, priority, available_at, id);
 
 CREATE INDEX dw_worker_incarnation_authority ON dw_worker_registration_incarnations(namespace,worker_id,status);
 

@@ -152,6 +152,10 @@ const COMMAND_OUTCOMES: &[&str] = &[
 ];
 const SIGNAL_STATUSES: &[&str] = &["received", "applied", "rejected"];
 const UPDATE_STATUSES: &[&str] = &["accepted", "rejected", "completed", "failed"];
+fn type_of_activity(activity: &Php) -> &str {
+    text(activity.get("activity_type")).or_else(|| text(activity.get("activity_class"))).unwrap_or("imported-activity")
+}
+
 const TASK_TYPES: &[&str] = &["workflow", "activity", "timer"];
 const TASK_STATUSES: &[&str] = &["ready", "leased", "cancelled", "completed", "failed"];
 const ACTIVITY_STATUSES: &[&str] = &["pending", "running", "cancelled", "completed", "failed"];
@@ -2183,6 +2187,7 @@ store_methods! {
             rows[row("workflow_updates")] += 1;
         }
 
+        let activity_type = |id: &str| list(bundle.get("activities")).into_iter().find(|activity| text(activity.get("id")) == Some(id)).map(type_of_activity);
         for task in list(bundle.get("tasks")) {
             let (Some(kind), Some(status)) = (enumerated(TASK_TYPES, task.get("type")), enumerated(TASK_STATUSES, task.get("status"))) else {
                 continue;
@@ -2211,16 +2216,25 @@ store_methods! {
                     }
                 }
             }
-            Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,payload,connection,queue,compatibility,available_at,leased_at,lease_owner,lease_expires_at,attempt_count,repair_count,last_dispatch_attempt_at,last_dispatched_at,last_dispatch_error,last_claim_failed_at,last_claim_error,repair_available_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)")
+            let task_type = match kind {
+                "workflow" => Some(summary.workflow_type.as_str()),
+                "activity" => payload["activity_execution_id"].as_str().and_then(activity_type),
+                _ => Some(""),
+            };
+            let Some(task_type) = task_type.or((!matches!(status, "ready" | "leased")).then_some("")) else {
+                return Err(format!("Task {} is for an activity that the bundle doesn't have.", text(task.get("id")).unwrap_or("without an ID")));
+            };
+            Self::query("INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,payload,connection,queue,compatibility,available_at,leased_at,lease_owner,lease_expires_at,attempt_count,repair_count,last_dispatch_attempt_at,last_dispatched_at,last_dispatch_error,last_claim_failed_at,last_claim_error,repair_available_at,created_at,updated_at,type) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)")
                 .bind(text(task.get("id")).map_or_else(id, str::to_owned)).bind(run_id).bind(namespace).bind(kind).bind(status)
                 .bind(DB::document(&payload)).bind(text(task.get("connection"))).bind(text(task.get("queue")))
-                .bind(text(task.get("compatibility"))).bind(DB::optional_time(wall(available))).bind(DB::optional_time(wall(leased)))
+                .bind(text(task.get("compatibility")).or(field("compatibility"))).bind(DB::bind_time(available.unwrap_or(created).wall)).bind(DB::optional_time(wall(leased)))
                 .bind(text(task.get("lease_owner"))).bind(DB::optional_time(wall(lease_expires)))
                 .bind(int(task.get("attempt_count")).unwrap_or(0)).bind(int(task.get("repair_count")).unwrap_or(0))
                 .bind(DB::optional_time(wall(dispatch_attempt))).bind(DB::optional_time(wall(dispatched)))
                 .bind(text(task.get("last_dispatch_error"))).bind(DB::optional_time(wall(claim_failed)))
                 .bind(text(task.get("last_claim_error"))).bind(DB::optional_time(wall(repair_available)))
                 .bind(DB::bind_time(created.wall)).bind(DB::bind_time(updated.wall))
+                .bind(task_type)
                 .execute(&mut **tx).await.map_err(db)?;
             rows[row("workflow_tasks")] += 1;
         }
@@ -2235,7 +2249,7 @@ store_methods! {
             let closed = time(activity.get("closed_at"))?;
             let heartbeat = time(activity.get("last_heartbeat_at"))?;
             let class = text(activity.get("activity_class")).or_else(|| text(activity.get("activity_type"))).unwrap_or("imported-activity");
-            let kind = text(activity.get("activity_type")).or_else(|| text(activity.get("activity_class"))).unwrap_or("imported-activity");
+            let kind = type_of_activity(activity);
             let arguments = payload_row_value(activity.get("arguments"))?;
             let result = payload_row_value(activity.get("result"))?;
             let row_created = created.unwrap_or_else(stamp_now);

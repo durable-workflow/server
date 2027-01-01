@@ -22,11 +22,11 @@ use super::Result;
 use super::validation::{self, Rule, Rules};
 use super::operator_metrics::{REDISPATCH_AFTER_SECONDS, scope_rows, whole_second};
 use super::repair_candidates::{ScopeRow, normalized};
+use super::sql_text::Sql;
 use super::store::now;
 use super::transaction::Transaction;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
-use sqlx::AssertSqlSafe;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -129,58 +129,7 @@ fn scope_values(value: Option<&str>) -> Vec<String> {
     values
 }
 
-enum Bind {
-    Text(String),
-    Time(DateTime<Utc>),
-}
-
-/// A statement built from fixed SQL text, with every value bound and numbered
-/// for the backend.
-pub(super) struct Sql {
-    text: String,
-    binds: Vec<Bind>,
-    mysql: bool,
-}
-
 impl Sql {
-    pub(super) fn new(text: &str, mysql: bool) -> Self {
-        Self { text: text.to_owned(), binds: Vec::new(), mysql }
-    }
-
-    pub(super) fn push(&mut self, text: &str) -> &mut Self {
-        self.text.push_str(text);
-        self
-    }
-
-    fn bind(&mut self, value: Bind) -> &mut Self {
-        self.binds.push(value);
-        if self.mysql {
-            self.text.push('?');
-        } else {
-            self.text.push_str(&format!("${}", self.binds.len()));
-        }
-        self
-    }
-
-    fn text(&mut self, value: &str) -> &mut Self {
-        self.bind(Bind::Text(value.to_owned()))
-    }
-
-    fn time(&mut self, value: DateTime<Utc>) -> &mut Self {
-        self.bind(Bind::Time(value))
-    }
-
-    fn list(&mut self, values: &[String]) -> &mut Self {
-        self.push("(");
-        for (index, value) in values.iter().enumerate() {
-            if index > 0 {
-                self.push(",");
-            }
-            self.text(value);
-        }
-        self.push(")")
-    }
-
     /// `RequestedTaskScope::applyValue` for one column: `default` matches a
     /// null, empty or `default` value, and the default queue connection also
     /// matches the default.
@@ -225,11 +174,11 @@ impl Sql {
     }
 
     /// `existingTaskQuery`'s repairable tasks: a due ready task whose dispatch
-    /// failed, whose claim failed, or whose dispatch and availability are
-    /// overdue, and a leased task whose lease expired. "Now" binds in whole
+    /// failed, whose claim failed, or, with `overdue`, one that nobody took for
+    /// a while, and a leased task whose lease expired. "Now" binds in whole
     /// seconds, as Laravel binds a Carbon value; the redispatch cutoff binds
     /// with microseconds, as PHP formats it.
-    fn repairable(&mut self, at: DateTime<Utc>) -> &mut Self {
+    fn repairable(&mut self, at: DateTime<Utc>, overdue: bool) -> &mut Self {
         let bound = whole_second(at);
         let cutoff = at - Duration::seconds(REDISPATCH_AFTER_SECONDS);
         self.push("((status='ready' AND (available_at IS NULL OR available_at<=").time(bound).push(") AND ((");
@@ -239,17 +188,21 @@ impl Sql {
         self.push(" OR (last_claim_failed_at IS NOT NULL AND last_claim_error IS NOT NULL AND last_claim_error<>'' ");
         self.push("AND ((repair_available_at IS NOT NULL AND repair_available_at<=").time(bound);
         self.push(") OR (repair_available_at IS NULL AND last_claim_failed_at<=").time(cutoff).push(")))");
-        self.push(" OR ((available_at IS NULL OR available_at<=").time(cutoff).push(") ");
-        self.push("AND (last_dispatch_attempt_at IS NULL OR last_dispatch_error IS NULL OR last_dispatch_error='' ");
-        self.push("OR (last_dispatched_at IS NOT NULL AND last_dispatch_attempt_at<=last_dispatched_at)) ");
-        self.push("AND (last_claim_failed_at IS NULL OR last_claim_error IS NULL OR last_claim_error='') ");
-        self.push("AND (last_dispatched_at<=").time(cutoff).push(" OR (last_dispatched_at IS NULL AND created_at<=").time(cutoff);
-        self.push("))))) OR (status='leased' AND lease_expires_at IS NOT NULL AND lease_expires_at<=").time(bound).push("))")
+        if overdue {
+            self.push(" OR ((available_at IS NULL OR available_at<=").time(cutoff).push(") ");
+            self.push("AND (last_dispatch_attempt_at IS NULL OR last_dispatch_error IS NULL OR last_dispatch_error='' ");
+            self.push("OR (last_dispatched_at IS NOT NULL AND last_dispatch_attempt_at<=last_dispatched_at)) ");
+            self.push("AND (last_claim_failed_at IS NULL OR last_claim_error IS NULL OR last_claim_error='') ");
+            self.push("AND (last_dispatched_at<=").time(cutoff).push(" OR (last_dispatched_at IS NULL AND created_at<=").time(cutoff).push(")))");
+        }
+        self.push(")) OR (status='leased' AND lease_expires_at IS NOT NULL AND lease_expires_at<=").time(bound).push("))")
     }
 
-    /// `existingTaskQuery` with the pass's run, instance and scope filters.
+    /// `existingTaskQuery` with the pass's run, instance and scope filters. The
+    /// Server's own pass leaves a task alone that only waits for a worker: a
+    /// poll finds it without any help (Server #2383).
     fn repairable_tasks(&mut self, request: &PassRequest, at: DateTime<Utc>) -> &mut Self {
-        self.repairable(at);
+        self.repairable(at, !request.respect_throttle);
         if !request.run_ids.is_empty() {
             self.push(" AND workflow_run_id IN ").list(&request.run_ids);
         }
@@ -273,7 +226,8 @@ impl Sql {
 }
 
 /// `roundRobinCandidates`: one id from each scope in turn, up to the limit.
-fn round_robin(mut buckets: Vec<VecDeque<String>>, limit: usize) -> Vec<String> {
+fn round_robin(buckets: Vec<Vec<String>>, limit: usize) -> Vec<String> {
+    let mut buckets: Vec<VecDeque<String>> = buckets.into_iter().map(Into::into).collect();
     let mut selected = Vec::new();
     while selected.len() < limit {
         let mut progressed = false;
@@ -304,16 +258,26 @@ pub(super) enum Recovered {
     ExpireLease,
 }
 
+/// The pass's scans, for the rows that it leaves out for a while.
+const TASKS: &str = "repair_tasks";
+const RUNS: &str = "repair_runs";
+const DEADLINES: &str = "repair_deadlines";
+const CALLS: &str = "repair_service_calls";
+const ACTIVITIES: &str = "repair_activities";
+
 store_methods! {
+    /// How many rows to read. The Server's own pass reads past the ones that it
+    /// leaves out. A requested pass looks at every row and reports on it.
+    fn scan_limit(&self, request: &PassRequest, pass: &'static str) -> i64 {
+        if request.respect_throttle { self.failed_rows.limit(pass, SCAN_LIMIT) } else { SCAN_LIMIT as i64 }
+    }
+
+    fn not_left_out(&self, request: &PassRequest, pass: &'static str, pages: Vec<Vec<String>>) -> Vec<Vec<String>> {
+        if request.respect_throttle { self.failed_rows.select_pages(pass, pages, SCAN_LIMIT) } else { pages }
+    }
+
     async fn rows(&self, sql: Sql) -> Result<Vec<DB::Row>> {
-        let mut query = sqlx::query::<DB>(AssertSqlSafe(sql.text));
-        for bind in sql.binds {
-            query = match bind {
-                Bind::Text(text) => query.bind(text),
-                Bind::Time(time) => query.bind(DB::bind_time(time)),
-            };
-        }
-        Ok(query.fetch_all(&self.pool).await?)
+        Ok(sql.query::<DB>().fetch_all(&self.pool).await?)
     }
 
     async fn ids(&self, sql: Sql) -> Result<Vec<String>> {
@@ -342,13 +306,10 @@ store_methods! {
         for scope in normalized(&scopes) {
             let mut sql = Sql::new("SELECT id FROM workflow_tasks WHERE ", DB::NAME == "MySQL");
             sql.repairable_tasks(request, at).scope(scope);
-            sql.push(&format!(" ORDER BY available_at,created_at,id LIMIT {SCAN_LIMIT}"));
-            let ids = self.ids(sql).await?;
-            if !ids.is_empty() {
-                buckets.push(ids.into());
-            }
+            sql.push(&format!(" ORDER BY available_at,created_at,id LIMIT {}", self.scan_limit(request, TASKS)));
+            buckets.push(self.ids(sql).await?);
         }
-        Ok(round_robin(buckets, SCAN_LIMIT))
+        Ok(round_robin(self.not_left_out(request, TASKS, buckets), SCAN_LIMIT))
     }
 
     /// `TaskRepairCandidates::runIds`: each scope's runs that need a task, by
@@ -359,13 +320,10 @@ store_methods! {
         for scope in normalized(&scopes) {
             let mut sql = Sql::new("SELECT id FROM workflow_run_summaries WHERE ", DB::NAME == "MySQL");
             sql.missing_task_runs(request).scope(scope);
-            sql.push(&format!(" ORDER BY wait_started_at,started_at,id LIMIT {SCAN_LIMIT}"));
-            let ids = self.ids(sql).await?;
-            if !ids.is_empty() {
-                buckets.push(ids.into());
-            }
+            sql.push(&format!(" ORDER BY wait_started_at,started_at,id LIMIT {}", self.scan_limit(request, RUNS)));
+            buckets.push(self.ids(sql).await?);
         }
-        Ok(round_robin(buckets, SCAN_LIMIT))
+        Ok(round_robin(self.not_left_out(request, RUNS, buckets), SCAN_LIMIT))
     }
 
     /// `deadlineExpiredRunIds`: open runs past their execution or run
@@ -373,13 +331,14 @@ store_methods! {
     /// cancellation cleanup deadline. Native also selects a waiting run past
     /// its scope recovery horizon with no open workflow task (Server #1991).
     async fn deadline_expired_run_ids(&self, request: &PassRequest, at: DateTime<Utc>) -> Result<Vec<String>> {
-        self.ids(deadline_expired_runs_sql(request, at, DB::NAME == "MySQL")).await
+        let ids = self.ids(deadline_expired_runs_sql(request, at, self.scan_limit(request, DEADLINES), DB::NAME == "MySQL")).await?;
+        Ok(self.not_left_out(request, DEADLINES, vec![ids]).remove(0))
     }
 }
 
 /// The deadline-expired run scan. Its open-status filter seeks
 /// `dw_workflow_runs_status_deadline` (server#1256).
-pub(super) fn deadline_expired_runs_sql(request: &PassRequest, at: DateTime<Utc>, mysql: bool) -> Sql {
+pub(super) fn deadline_expired_runs_sql(request: &PassRequest, at: DateTime<Utc>, limit: i64, mysql: bool) -> Sql {
     let mut sql = Sql::new("SELECT id FROM workflow_runs WHERE status IN ('pending','running','waiting') AND ((execution_deadline_at IS NOT NULL AND execution_deadline_at<=", mysql);
     sql.time(at).push(") OR (run_deadline_at IS NOT NULL AND run_deadline_at<=").time(at);
     sql.push(") OR (cancellation_request_command_id IS NOT NULL AND cancellation_deadline_at IS NOT NULL AND cancellation_deadline_at<=").time(at);
@@ -393,7 +352,7 @@ pub(super) fn deadline_expired_runs_sql(request: &PassRequest, at: DateTime<Utc>
         sql.push(" AND workflow_instance_id=").text(instance);
     }
     sql.requested("connection", request.connection.as_deref()).requested("queue", request.queue.as_deref());
-    sql.push(&format!(" ORDER BY id LIMIT {SCAN_LIMIT}"));
+    sql.push(&format!(" ORDER BY id LIMIT {limit}"));
     sql
 }
 
@@ -428,14 +387,16 @@ store_methods! {
             }
             sql.push("(c.caller_workflow_run_id IS NULL AND c.linked_workflow_run_id IS NULL))");
         }
-        sql.push(&format!(" ORDER BY d.call_deadline_at,c.id LIMIT {SCAN_LIMIT}"));
-        self.ids(sql).await
+        sql.push(&format!(" ORDER BY d.call_deadline_at,c.id LIMIT {}", self.scan_limit(request, CALLS)));
+        let ids = self.ids(sql).await?;
+        Ok(self.not_left_out(request, CALLS, vec![ids]).remove(0))
     }
 
     /// `ActivityTimeoutEnforcer::expiredExecutionIds` within the requested
     /// connections and queues.
     async fn scoped_expired_activity_ids(&self, request: &PassRequest, at: DateTime<Utc>) -> Result<Vec<String>> {
-        self.ids(expired_activities_sql(request, at, DB::NAME == "MySQL")).await
+        let ids = self.ids(expired_activities_sql(request, at, self.scan_limit(request, ACTIVITIES), DB::NAME == "MySQL")).await?;
+        Ok(self.not_left_out(request, ACTIVITIES, vec![ids]).remove(0))
     }
 
     /// The pass's scans with `prefix` (an EXPLAIN form) before each statement.
@@ -443,8 +404,8 @@ store_methods! {
     pub(super) async fn maintenance_scan_rows(&self, prefix: &str, at: DateTime<Utc>) -> Vec<Vec<DB::Row>> {
         let request = PassRequest::default();
         let mut plans = Vec::new();
-        for mut sql in [deadline_expired_runs_sql(&request, at, DB::NAME == "MySQL"), expired_activities_sql(&request, at, DB::NAME == "MySQL")] {
-            sql.text.insert_str(0, prefix);
+        for mut sql in [deadline_expired_runs_sql(&request, at, 25, DB::NAME == "MySQL"), expired_activities_sql(&request, at, 25, DB::NAME == "MySQL")] {
+            sql.prefix(prefix);
             plans.push(self.rows(sql).await.unwrap());
         }
         plans
@@ -453,13 +414,13 @@ store_methods! {
 
 /// `ActivityTimeoutEnforcer::expiredExecutionIds`. Its open-status filter
 /// seeks `dw_activity_executions_status` (server#1256).
-pub(super) fn expired_activities_sql(request: &PassRequest, at: DateTime<Utc>, mysql: bool) -> Sql {
+pub(super) fn expired_activities_sql(request: &PassRequest, at: DateTime<Utc>, limit: i64, mysql: bool) -> Sql {
     let mut sql = Sql::new("SELECT id FROM activity_executions WHERE status IN ('pending','running') AND ((status='pending' AND schedule_deadline_at IS NOT NULL AND schedule_deadline_at<=", mysql);
     sql.time(at).push(") OR (status='running' AND close_deadline_at IS NOT NULL AND close_deadline_at<=").time(at);
     sql.push(") OR (schedule_to_close_deadline_at IS NOT NULL AND schedule_to_close_deadline_at<=").time(at);
     sql.push(") OR (status='running' AND heartbeat_deadline_at IS NOT NULL AND heartbeat_deadline_at<=").time(at).push("))");
     sql.requested("connection", request.connection.as_deref()).requested("queue", request.queue.as_deref());
-    sql.push(&format!(" ORDER BY id LIMIT {SCAN_LIMIT}"));
+    sql.push(&format!(" ORDER BY id LIMIT {limit}"));
     sql
 }
 
@@ -490,7 +451,9 @@ store_methods! {
         report.insert("selected_missing_task_candidates".into(), json!(missing.len()));
         report.insert("selected_total_candidates".into(), json!(existing.len() + missing.len()));
         for task_id in &existing {
-            let message = match self.recover_candidate_task(task_id).await {
+            let outcome = self.recover_candidate_task(task_id).await;
+            self.failed_rows.went_on(TASKS, task_id, matches!(outcome, Ok(Recovered::Task)));
+            let message = match outcome {
                 Ok(Recovered::Task) => {
                     bump(&mut report, "repaired_existing_tasks");
                     bump(&mut report, "dispatched_tasks");
@@ -503,7 +466,9 @@ store_methods! {
             record_failure(&mut report, "existing_task_failures", "candidate_id", task_id, message);
         }
         for run_id in &missing {
-            let message = match self.recover_missing_run(run_id).await {
+            let outcome = self.recover_missing_run(run_id).await;
+            self.failed_rows.went_on(RUNS, run_id, matches!(outcome, Ok(Recovered::Task)));
+            let message = match outcome {
                 Ok(Recovered::Task) => {
                     bump(&mut report, "repaired_missing_tasks");
                     bump(&mut report, "dispatched_tasks");
@@ -517,7 +482,9 @@ store_methods! {
         let deadlines = self.deadline_expired_run_ids(request, now()).await?;
         report.insert("deadline_expired_candidates".into(), json!(deadlines.len()));
         for run_id in &deadlines {
-            match self.deadline_expired_task(run_id).await {
+            let outcome = self.deadline_expired_task(run_id).await;
+            self.failed_rows.went_on(DEADLINES, run_id, matches!(outcome, Ok((true, _) | (_, true))));
+            match outcome {
                 Ok((created, enforced)) => {
                     if created {
                         bump(&mut report, "deadline_expired_tasks_created");
@@ -533,7 +500,9 @@ store_methods! {
         let calls = self.expired_service_call_ids(request, now()).await?;
         report.insert("service_call_timeout_candidates".into(), json!(calls.len()));
         for call_id in &calls {
-            match self.expire_service_call(call_id).await {
+            let outcome = self.expire_service_call(call_id).await;
+            self.failed_rows.went_on(CALLS, call_id, matches!(outcome, Ok(true)));
+            match outcome {
                 Ok(true) => bump(&mut report, "service_call_timeouts_enforced"),
                 Ok(false) => {}
                 Err(error) => record_failure(&mut report, "service_call_timeout_failures", "call_id", call_id, error.safe_reason()),
@@ -542,7 +511,9 @@ store_methods! {
         let activities = self.scoped_expired_activity_ids(request, self.deaf.judged()).await?;
         report.insert("activity_timeout_candidates".into(), json!(activities.len()));
         for activity_id in &activities {
-            match self.enforce_activity_deadline(activity_id).await {
+            let outcome = self.enforce_activity_deadline(activity_id).await;
+            self.failed_rows.went_on(ACTIVITIES, activity_id, matches!(outcome, Ok(super::activity_deadlines::Enforcement::Enforced { .. })));
+            match outcome {
                 Ok(super::activity_deadlines::Enforcement::Enforced { .. }) => {
                     // Native always opens the next task: the retry, or the
                     // workflow task that sees the timeout.
@@ -865,7 +836,7 @@ mod tests {
 
     #[test]
     fn round_robin_takes_one_from_each_scope_in_turn() {
-        let bucket = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<VecDeque<_>>();
+        let bucket = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
         let buckets = vec![bucket(&["a1", "a2", "a3"]), bucket(&["b1"]), bucket(&["c1", "c2"])];
         assert_eq!(round_robin(buckets, 5), ["a1", "b1", "c1", "a2", "c2"]);
     }
@@ -874,13 +845,13 @@ mod tests {
     fn requested_scopes_match_php() {
         let mut sql = Sql::new("", false);
         sql.requested("queue", Some(" a , default, a ,b"));
-        assert_eq!(sql.text, " AND (queue IS NULL OR queue='' OR queue='default' OR queue IN ($1,$2))");
+        assert_eq!(sql.as_str(), " AND (queue IS NULL OR queue='' OR queue='default' OR queue IN ($1,$2))");
         let mut sql = Sql::new("", true);
         sql.requested("connection", Some("redis"));
-        assert_eq!(sql.text, " AND (connection IN (?))");
+        assert_eq!(sql.as_str(), " AND (connection IN (?))");
         let mut sql = Sql::new("", false);
         sql.requested("connection", Some(" , "));
-        assert_eq!(sql.text, "");
+        assert_eq!(sql.as_str(), "");
     }
 
     #[test]

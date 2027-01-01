@@ -430,8 +430,8 @@ async fn a_leased_task_does_not_replace_the_start_turn() {
     // live worker, so its lease is not recovered as abandoned.
     update_worker(&app, "elsewhere").await;
     database.execute(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,payload,queue,lease_owner,lease_expires_at,attempt_count,available_at,created_at,updated_at) \
-         SELECT '01M6FZZZZZZZZZZZZZZZZZZZZZ',workflow_run_id,namespace,'workflow','leased',payload,queue,'elsewhere','2037-01-01 00:00:00',1,available_at,created_at,updated_at \
+        "INSERT INTO workflow_tasks(id,workflow_run_id,namespace,task_type,status,payload,queue,lease_owner,lease_expires_at,attempt_count,available_at,created_at,updated_at,type) \
+         SELECT '01M6FZZZZZZZZZZZZZZZZZZZZZ',workflow_run_id,namespace,'workflow','leased',payload,queue,'elsewhere','2037-01-01 00:00:00',1,available_at,created_at,updated_at,type \
          FROM workflow_tasks WHERE id='{}'", first["task_id"].as_str().unwrap()))).await;
     let (status, body) = finish_task(&app, &first, json!([child(Some("started"))])).await;
     assert_eq!(status, StatusCode::OK, "{body}");

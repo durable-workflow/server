@@ -219,6 +219,39 @@ async fn repair_pass_creates_deadline_tasks_settles_leases_and_reports_failures(
     assert_eq!(invalid["errors"]["queue"], json!(["The queue field must not be greater than 128 characters."]));
 }
 
+/// The Server's own pass takes 25 rows at a time. Tasks that it can't repair
+/// don't hold up the ones behind them, and it leaves a task alone that only
+/// waits for a worker (Server #2383).
+#[tokio::test]
+async fn the_maintenance_loop_gets_past_tasks_that_it_cannot_repair() {
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let most = match &database {
+        TestDatabase::Sqlite(_) => i64::MAX,
+        TestDatabase::Postgres { .. } => i64::from(i32::MAX),
+        TestDatabase::MySql { .. } => i64::from(u32::MAX),
+    };
+    for index in 0..27 {
+        started_on(&app, &format!("task-{index}"), "repair-l").await;
+    }
+    let of = |id: &str| format!("workflow_run_id=(SELECT current_run_id FROM workflow_instances WHERE id='{id}')");
+    execute(&database, format!("UPDATE workflow_tasks SET created_at={LONG_AGO},available_at={LONG_AGO},last_dispatched_at={LONG_AGO}")).await;
+    execute(&database, format!("UPDATE workflow_tasks SET last_claim_failed_at={LONG_AGO},last_claim_error='broken',repair_count={most}")).await;
+    execute(&database, format!("UPDATE workflow_tasks SET repair_count=0,available_at='2021-01-01 00:00:00' WHERE {}", of("task-26"))).await;
+    execute(&database, format!("UPDATE workflow_tasks SET repair_count=0,last_claim_failed_at=NULL,last_claim_error=NULL WHERE {}", of("task-0"))).await;
+    runtime.set_maintenance_repair(true);
+    // The loop's throttle is five seconds; the second turn gets there.
+    let repaired = format!("SELECT COUNT(*) FROM workflow_tasks WHERE repair_count=1 AND {}", of("task-26"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while count(&database, repaired.clone()).await == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "25 broken tasks hold up the one behind them");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(count(&database, format!("SELECT COUNT(*) FROM workflow_tasks WHERE repair_count=0 AND last_dispatched_at={LONG_AGO} AND {}", of("task-0"))).await, 1);
+    runtime.close().await;
+}
+
 // PHP's scheduler container runs the repair pass every few seconds; native's
 // ticker does the same when it takes that role. An idle run past its
 // execution deadline gets the workflow task that closes it without anyone

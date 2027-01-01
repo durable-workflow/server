@@ -37,32 +37,6 @@ macro_rules! search_attribute_redrive_copy {
     };
 }
 
-macro_rules! sqlite_task_candidates_sql {
-    ($limit:literal) => {
-        concat!(r#"
-WITH utc_tasks AS (
-    SELECT t.*,
-        replace(replace(replace(t.available_at,'T',' '),'Z',''),'+00:00','') AS _dw_available_utc,
-        replace(replace(replace(t.lease_expires_at,'T',' '),'Z',''),'+00:00','') AS _dw_lease_utc
-    FROM workflow_tasks t WHERE t.namespace=$1 AND t.queue=$2 AND t.task_type=$3 AND t.status IN ('ready','leased')
-), ordered_tasks AS (
-    SELECT *,
-        rtrim(rtrim(CASE WHEN length(_dw_available_utc)=19 THEN _dw_available_utc||'.0' ELSE _dw_available_utc END,'0'),'.') AS _dw_available_order,
-        rtrim(rtrim(CASE WHEN length(_dw_lease_utc)=19 THEN _dw_lease_utc||'.0' ELSE _dw_lease_utc END,'0'),'.') AS _dw_lease_order
-    FROM utc_tasks
-)
-SELECT t.*,r.workflow_type FROM ordered_tasks t JOIN workflow_runs r ON r.id=t.workflow_run_id
-WHERE (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity'))
-    AND (t.status='ready' OR (t.status='leased' AND t.task_type='workflow' AND t._dw_lease_order<=rtrim(rtrim($4,'0'),'.')))
-    AND (t.available_at IS NULL OR t._dw_available_order<=rtrim(rtrim($5,'0'),'.'))
-    AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=$6)
-    AND (t.task_type<>'workflow' OR NOT EXISTS (
-        SELECT 1 FROM workflow_tasks o WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' AND o.id<>t.id
-            AND rtrim(rtrim(CASE WHEN length(replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00',''))=19 THEN replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00','')||'.0' ELSE replace(replace(replace(o.lease_expires_at,'T',' '),'Z',''),'+00:00','') END,'0'),'.')>rtrim(rtrim($7,'0'),'.')))
-ORDER BY t.priority,t._dw_available_order,t.id LIMIT "#, $limit, "\n")
-    };
-}
-
 /// How long a pre-checkout ping waits for the database (Server #1355).
 pub(super) const CHECKOUT_PING_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -438,9 +412,12 @@ pub(super) trait Backend: Database {
     const ACTIVITY_RESULT_EVENT_SQL: &str = concat!("SELECT id,sequence,event_type,payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type IN ('ActivityScheduled','ActivityStarted','ActivityHeartbeatRecorded','ActivityRetryScheduled','ActivityCompleted','ActivityFailed','ActivityTimedOut','ActivityCancelled') AND (", json_with_nul!("payload"), "->>'activity_execution_id'=$2 OR ", json_with_nul!("payload"), "->'activity'->>'id'=$3) ORDER BY sequence DESC LIMIT 1");
     const EXTERNAL_PAYLOAD_BYTES: &str = "SELECT CAST(COALESCE(SUM(size_bytes),0) AS BIGINT) FROM runtime_external_payloads WHERE namespace=$1";
     const WORKER_REGISTRATION_SQL: &str = super::store::WORKER_REGISTRATION_SQL;
-    const TASK_CANDIDATES_SQL: &str = super::store::TASK_CANDIDATES_SQL;
-    const TASK_CANDIDATE_BIND_SETS: usize = 1;
-    const FIRST_TASK_CANDIDATES_SQL: &str = super::store::FIRST_TASK_CANDIDATES_SQL;
+    /// The tasks by the index that leads with what a poll asks for, and the join
+    /// of their runs, without its condition.
+    const TASKS_BY_TYPE: &str = "workflow_tasks t";
+    /// The run is looked up by its ID alone. PostgreSQL could otherwise start from
+    /// the runs' status, when its statistics know no open run.
+    const WITH_RUNS: &str = " JOIN LATERAL (SELECT r.id,r.status,r.workflow_type FROM workflow_runs r WHERE r.id=t.workflow_run_id OFFSET 0) r";
     const POLL_WAKE_TASKS_SQL: &str = super::cross_kind_poll::TASKS_SQL;
     const POLL_RECEIPT_CLEANUP_SQL: &str = super::store::POLL_RECEIPT_CLEANUP_SQL;
     const TIMER_TASK_SQL: &str;
@@ -609,6 +586,10 @@ fn sqlite_instant(value: String) -> Result<DateTime<Utc>> {
 
 impl Backend for Sqlite {
     const SUMMARY_WRITES: &'static [&'static str] = &[super::terminal_summary::SQLITE_UNINDEXED_SUMMARY_SQL, super::terminal_summary::SUMMARY_UPSERT_SQL];
+    // SQLite has no statistics, and without them it takes another index. A CROSS
+    // JOIN keeps the order of the tables.
+    const TASKS_BY_TYPE: &str = "workflow_tasks t INDEXED BY dw_workflow_tasks_type";
+    const WITH_RUNS: &str = " CROSS JOIN workflow_runs r";
     const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE id=$1 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<$2 RETURNING last_history_sequence";
     const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+$1 WHERE id=$2 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<=$3 RETURNING last_history_sequence";
     type EncodedInteger = Option<i64>;
@@ -720,8 +701,6 @@ ORDER BY t.available_order,t.id LIMIT 100
     // Normalize only the two supported UTC storage shapes. Removing trailing
     // fractional zeros preserves exact decimal ordering, including earlier
     // native precision; SQLite's floating-point date functions are avoided.
-    const TASK_CANDIDATES_SQL: &str = sqlite_task_candidates_sql!("100");
-    const FIRST_TASK_CANDIDATES_SQL: &str = sqlite_task_candidates_sql!("10");
     const POLL_RECEIPT_CLEANUP_SQL: &str = r#"
 DELETE FROM dw_poll_receipts WHERE (namespace,worker_id,kind,request_id) IN (
     SELECT p.namespace,p.worker_id,p.kind,p.request_id
@@ -833,8 +812,6 @@ impl Backend for Postgres {
     const COMMIT_HANDOFF: bool = true;
     const ASYNC_SUMMARY_BEGIN: Option<&'static str> = Some("BEGIN ISOLATION LEVEL READ COMMITTED");
     const HISTORY_SEQUENCE_MAX: i64 = i32::MAX as i64;
-    const TASK_CANDIDATES_SQL: &str = super::postgres::TASK_CANDIDATES_SQL;
-    const FIRST_TASK_CANDIDATES_SQL: &str = super::postgres::FIRST_TASK_CANDIDATES_SQL;
     type EncodedInteger = Option<i64>;
     type EncodedFloat = Option<f64>;
     type EncodedFlag = Option<bool>;
@@ -934,34 +911,6 @@ impl Backend for Postgres {
     }
 }
 
-// Equality on the dispatch index's status prefix preserves each range's
-// order. The outer sort sees at most two bounded candidate pages. The
-// same-run fence probe reads only the run's leased workflow tasks through
-// dw_workflow_tasks_run_fence (Server #1327). MySQL 8.0 otherwise probes
-// through the run index or the global status index.
-macro_rules! mysql_status_candidates {
-    ($status:literal, $namespace:literal, $queue:literal, $kind:literal, $lease_at:literal, $ready_at:literal, $build:literal, $fence_at:literal, $limit:literal) => {
-        concat!("(SELECT t.*,r.workflow_type FROM workflow_tasks t FORCE INDEX (dw_workflow_tasks_scoped_dispatch) STRAIGHT_JOIN workflow_runs r FORCE INDEX (PRIMARY) ON r.id=t.workflow_run_id ",
-            "WHERE t.namespace=", $namespace, " AND t.queue=", $queue, " AND t.task_type=", $kind, " AND t.status='", $status, "' ",
-            "AND (r.status IN ('pending','running','waiting') OR (r.status='cancelled' AND t.task_type='activity')) ",
-            "AND (t.status='ready' OR (t.task_type='workflow' AND t.lease_expires_at<=", $lease_at, ")) ",
-            "AND (t.available_at IS NULL OR t.available_at<=", $ready_at, ") ",
-            "AND (COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,'')) IS NULL OR COALESCE(NULLIF(t.compatibility,''),NULLIF(r.compatibility,''))=", $build, ") ",
-            "AND (t.task_type<>'workflow' OR NOT EXISTS (",
-            "SELECT 1 FROM workflow_tasks o FORCE INDEX (dw_workflow_tasks_run_fence) WHERE o.workflow_run_id=t.workflow_run_id AND o.task_type='workflow' AND o.status='leased' AND o.id<>t.id ",
-            "AND o.lease_expires_at>", $fence_at, ")) ",
-            "ORDER BY t.priority,t.available_at,t.id LIMIT ", $limit, ")")
-    };
-}
-
-macro_rules! mysql_task_candidates_sql {
-    ($limit:literal) => {
-        concat!("SELECT * FROM (", mysql_status_candidates!("ready", "$1", "$2", "$3", "$4", "$5", "$6", "$7", $limit),
-            " UNION ALL ", mysql_status_candidates!("leased", "$8", "$9", "$10", "$11", "$12", "$13", "$14", $limit),
-            ") AS candidates ORDER BY priority,available_at,id LIMIT ", $limit)
-    };
-}
-
 impl Backend for MySql {
     fn lift_statement_reply_bound(connection: &mut Self::Connection) {
         connection.set_reply_timeout(None);
@@ -1000,14 +949,13 @@ impl Backend for MySql {
     fn advanced_history_sequence(result: &Self::QueryResult) -> Option<i64> {
         i64::try_from(result.last_insert_id()).ok()
     }
-    const TASK_CANDIDATES_SQL: &str = mysql_task_candidates_sql!("100");
-    const FIRST_TASK_CANDIDATES_SQL: &str = mysql_task_candidates_sql!("10");
-    const TASK_CANDIDATE_BIND_SETS: usize = 2;
+    const TASKS_BY_TYPE: &str = "workflow_tasks t FORCE INDEX (dw_workflow_tasks_type)";
+    const WITH_RUNS: &str = " STRAIGHT_JOIN workflow_runs r FORCE INDEX (PRIMARY)";
     // The wake query can otherwise start from a run and range-check every
     // task in its queue, even with the explicit live-status predicate. Keep
     // the task status range first, then look up each candidate's run by PK.
     // All filters, ordering, limits and bound values use the common templates.
-    const POLL_WAKE_TASKS_SQL: &str = super::cross_kind_poll::poll_wake_tasks_sql!("FROM workflow_tasks t FORCE INDEX (dw_workflow_tasks_poll) STRAIGHT_JOIN workflow_runs r");
+    const POLL_WAKE_TASKS_SQL: &str = super::cross_kind_poll::poll_wake_tasks_sql!("FROM workflow_tasks t FORCE INDEX (dw_workflow_tasks_type) STRAIGHT_JOIN workflow_runs r");
     type EncodedInteger = Option<i64>;
     // MariaDB's Laravel driver may store the owner as its uuid type.
     const DATABASE_UTC_CLOCK: &str = "SELECT UTC_TIMESTAMP(6) AS database_time";
@@ -1320,19 +1268,8 @@ mod timestamp_tests {
         let _ = MySql::statement("SELECT '$[*]' WHERE a=$2");
     }
 
-    #[test]
-    fn mysql_status_candidate_template_keeps_positions_unique_across_both_ranges() {
-        // Convert the actual production template. Reusing $1 in the second
-        // range must fail the existing adapter assertion before any query.
-        for sql in [MySql::TASK_CANDIDATES_SQL, MySql::FIRST_TASK_CANDIDATES_SQL] {
-            let statement = MySql::statement(sql);
-            assert_eq!(statement.matches('?').count(), 14);
-        }
-        assert_eq!(MySql::TASK_CANDIDATE_BIND_SETS, 2);
-    }
-
     #[tokio::test]
-    async fn sqlite_php_and_native_deadlines_keep_microsecond_claim_and_receipt_fences() {
+    async fn sqlite_receipts_end_at_their_microsecond() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = super::super::Runtime::open(
             directory.path().join("time.sqlite").to_str().unwrap(),
@@ -1345,9 +1282,8 @@ mod timestamp_tests {
         let clock = DateTime::parse_from_rfc3339("2026-01-02T03:04:05.123456Z")
             .unwrap()
             .with_timezone(&Utc);
-        // Values and decisions come from UTC deadline ordering. Execute the
-        // actual compiled claim/cleanup queries with a fixed bound clock; no
-        // float-based SQLite date conversion may round a microsecond fence.
+        // Runs the cleanup's own statement with a fixed clock. No conversion to
+        // a float may round a microsecond.
         for (value, ready) in [
             ("2026-01-02 03:04:05.123455", true),
             ("2026-01-02 03:04:05.123456", true),
@@ -1362,44 +1298,7 @@ mod timestamp_tests {
             ("2026-01-02 03:04:05", true),
             ("2026-01-02T03:04:06Z", false),
         ] {
-            sqlx::query(
-                "UPDATE workflow_tasks SET status='ready',available_at=$1,lease_expires_at=NULL",
-            )
-            .bind(value)
-            .execute(pool)
-            .await
-            .unwrap();
-            let available = sqlx::query(Sqlite::TASK_CANDIDATES_SQL)
-                .bind("default")
-                .bind("test")
-                .bind("workflow")
-                .bind(Sqlite::bind_time(clock))
-                .bind(Sqlite::bind_time(clock))
-                .bind(None::<&str>)
-                .bind(Sqlite::bind_time(clock))
-                .fetch_all(pool)
-                .await
-                .unwrap();
-            assert_eq!(available.len(), usize::from(ready), "availability {value}");
-            sqlx::query(
-                "UPDATE workflow_tasks SET status='leased',available_at=NULL,lease_expires_at=$1",
-            )
-            .bind(value)
-            .execute(pool)
-            .await
-            .unwrap();
-            let expired = sqlx::query(Sqlite::TASK_CANDIDATES_SQL)
-                .bind("default")
-                .bind("test")
-                .bind("workflow")
-                .bind(Sqlite::bind_time(clock))
-                .bind(Sqlite::bind_time(clock))
-                .bind(None::<&str>)
-                .bind(Sqlite::bind_time(clock))
-                .fetch_all(pool)
-                .await
-                .unwrap();
-            assert_eq!(expired.len(), usize::from(ready), "lease {value}");
+            sqlx::query("UPDATE workflow_tasks SET status='leased',lease_expires_at=$1").bind(value).execute(pool).await.unwrap();
             sqlx::query("INSERT INTO dw_poll_receipts(namespace,worker_id,kind,request_id,task_id,attempt,response,expires_at) SELECT 'default','worker','workflow','receipt',id,1,'{}',$1 FROM workflow_tasks")
                 .bind(value).execute(pool).await.unwrap();
             sqlx::query(Sqlite::POLL_RECEIPT_CLEANUP_SQL)

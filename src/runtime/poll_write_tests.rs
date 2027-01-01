@@ -468,14 +468,14 @@ store_methods! {
         let run_id = run["run_id"].as_str().unwrap();
         Self::query("UPDATE workflow_runs SET priority=7,fairness_key=' raw λ ',fairness_weight=3,compatibility=' build ' WHERE id=$1")
             .bind(run_id).execute(&self.pool).await.unwrap();
-        let read = "SELECT namespace,priority,fairness_key,fairness_weight,compatibility FROM workflow_runs WHERE id=$1";
+        let read = "SELECT namespace,workflow_type,priority,fairness_key,fairness_weight,compatibility FROM workflow_runs WHERE id=$1";
         let mut tx = self.begin().await.unwrap();
         Self::active_run(&mut tx,run_id).await.unwrap();
         let (task,count) = super::sql_counts::measure(Self::create_task(&mut tx,run_id,"run-tags","workflow",json!({"own":"payload"}))).await;
         let task = task.unwrap();
         assert_eq!(count.count(read),0,"the authoritative active-run row supplies its tags");
         assert_eq!(count.total(),1,"only the original INSERT remains");
-        let row = Self::query("SELECT namespace,priority,fairness_key,fairness_weight,compatibility,payload FROM workflow_tasks WHERE id=$1")
+        let row = Self::query("SELECT namespace,type AS workflow_type,priority,fairness_key,fairness_weight,compatibility,payload FROM workflow_tasks WHERE id=$1")
             .bind(&task).fetch_one(&mut *tx).await.unwrap();
         assert_eq!(DB::string(&row,"namespace").unwrap(),self.namespace.as_ref());
         assert_eq!(DB::number(&row,"priority").unwrap(),7);
@@ -487,12 +487,12 @@ store_methods! {
         Self::query("UPDATE workflow_runs SET priority=19 WHERE id=$1").bind(run_id).execute(&mut *tx).await.unwrap();
         Self::active_run(&mut tx,run_id).await.unwrap();
         assert_eq!(tx.run_tags[run_id].priority,19);
-        let discarded = Self::create_task(&mut tx,run_id,"run-tags","activity",json!({})).await.unwrap();
+        let discarded = Self::create_task(&mut tx,run_id,"run-tags","workflow",json!({})).await.unwrap();
         tx.rollback_poll_claim(saved).await.unwrap();
         assert!(tx.run_tags.is_empty(),"a rolled-back view cannot remain cached");
         assert!(Self::query("SELECT id FROM workflow_tasks WHERE id=$1").bind(discarded)
             .fetch_optional(&mut *tx).await.unwrap().is_none());
-        let (task,count) = super::sql_counts::measure(Self::create_task(&mut tx,run_id,"run-tags","activity",json!({}))).await;
+        let (task,count) = super::sql_counts::measure(Self::create_task(&mut tx,run_id,"run-tags","workflow",json!({}))).await;
         let task = task.unwrap();
         assert_eq!(count.count(read),1,"rollback must force the original row read");
         let row = Self::query("SELECT priority FROM workflow_tasks WHERE id=$1").bind(task)
@@ -501,14 +501,14 @@ store_methods! {
         let (_,count) = super::sql_counts::measure(Self::create_task(&mut tx,foreign["run_id"].as_str().unwrap(),"run-tags","workflow",json!({}))).await;
         assert_eq!(count.count(read),1,"another run cannot consume these tags");
         tx.rollback().await.unwrap();
-        Self::query("UPDATE workflow_runs SET priority=13 WHERE id=$1").bind(run_id).execute(&self.pool).await.unwrap();
+        Self::query("UPDATE workflow_runs SET priority=3 WHERE id=$1").bind(run_id).execute(&self.pool).await.unwrap();
         let mut tx = self.begin().await.unwrap();
         let (task,count) = super::sql_counts::measure(Self::create_task(&mut tx,run_id,"run-tags","workflow",json!({}))).await;
         let task = task.unwrap();
         assert_eq!(count.count(read),1,"a fresh transaction starts with no cached view");
         let row = Self::query("SELECT priority FROM workflow_tasks WHERE id=$1").bind(task)
             .fetch_one(&mut *tx).await.unwrap();
-        assert_eq!(DB::number(&row,"priority").unwrap(),13);
+        assert_eq!(DB::number(&row,"priority").unwrap(),3);
         assert!(Self::create_task(&mut tx,"missing-run-tags","run-tags","workflow",json!({})).await.is_err());
         tx.rollback().await.unwrap();
         if DB::PHP_CONNECTION == "sqlite" {

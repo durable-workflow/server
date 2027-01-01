@@ -1036,7 +1036,8 @@ CREATE TABLE public.workflow_tasks (
     ready_origin_at timestamp(6) without time zone,
     lost_lease_count bigint DEFAULT 0 NOT NULL,
     last_lease_lost_at timestamp(6) without time zone,
-    blocked_since timestamp(6) without time zone
+    blocked_since timestamp(6) without time zone,
+    type character varying(255) DEFAULT ''::character varying NOT NULL
 );
 
 CREATE TABLE public.workflow_update_validation_tasks (
@@ -1722,10 +1723,6 @@ CREATE INDEX workflow_signal_records_workflow_instance_id_index ON public.workfl
 
 CREATE INDEX workflow_signal_records_workflow_run_id_index ON public.workflow_signal_records USING btree (workflow_run_id);
 
-CREATE INDEX workflow_tasks_fairness_class_index ON public.workflow_tasks USING btree (queue, status, fairness_key);
-
-CREATE INDEX workflow_tasks_namespace_index ON public.workflow_tasks USING btree (namespace);
-
 CREATE INDEX workflow_tasks_namespace_queue_status_idx ON public.workflow_tasks USING btree (namespace, queue, status);
 
 CREATE INDEX workflow_tasks_status_available_at_index ON public.workflow_tasks USING btree (status, available_at);
@@ -1766,7 +1763,7 @@ CREATE INDEX workflow_worker_sessions_namespace_queue_status_index ON public.wor
 
 CREATE INDEX workflow_worker_sessions_namespace_status_index ON public.workflow_worker_sessions USING btree (namespace, status);
 
-CREATE INDEX dw_workflow_tasks_poll ON public.workflow_tasks USING btree (namespace, queue, task_type, status, available_at);
+CREATE INDEX dw_workflow_tasks_type ON public.workflow_tasks USING btree (namespace, queue, task_type, type, compatibility, priority, available_at, id) WHERE ((status)::text = 'ready'::text);
 
 CREATE INDEX dw_worker_incarnation_authority ON public.dw_worker_registration_incarnations USING btree (namespace, worker_id, status);
 
@@ -1785,8 +1782,6 @@ CREATE INDEX dw_external_payload_deletions_due ON public.dw_external_payload_del
 CREATE INDEX dw_query_cache_expiration ON public.dw_query_cache USING btree (expiration, key);
 
 CREATE INDEX dw_poll_receipts_expiration ON public.dw_poll_receipts USING btree (expires_at);
-
-CREATE INDEX dw_workflow_tasks_scoped_dispatch ON public.workflow_tasks USING btree (namespace COLLATE "C", queue COLLATE "C", task_type COLLATE "C", status COLLATE "C", priority, available_at, id);
 
 CREATE INDEX dw_run_command_contracts_namespace ON public.dw_run_command_contracts USING btree (namespace);
 

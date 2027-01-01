@@ -6,6 +6,7 @@ use super::transaction::Transaction;
 use super::{
     Result, RuntimeError,
     backend::Backend,
+    background_rows::Due,
     refuse, schedules,
     store::{Store, now},
 };
@@ -31,6 +32,11 @@ enum Decision {
     Terminate { workflow: String },
     Done(Trigger),
 }
+
+/// The passes that start buffered and due schedules, and how many at once.
+const BUFFERED: &str = "buffered_schedules";
+const SCHEDULES: &str = "schedules";
+const BATCH: usize = 100;
 
 const BUFFER_FULL: &str = "Previous workflow is still running and buffer is at capacity.";
 
@@ -651,25 +657,30 @@ where
     /// then evaluate due schedules, in every namespace.
     pub(crate) async fn fire_due_schedules(&self) -> Result<()> {
         // A bounded read probe avoids the global transition lock on idle ticks.
-        let buffered = Self::query("SELECT id FROM workflow_schedules WHERE status='active' AND buffered_actions IS NOT NULL ORDER BY updated_at,id LIMIT 100")
-            .fetch_all(&self.pool).await?;
-        for candidate in buffered {
-            let key = DB::string(&candidate, "id")?;
-            if let Err(error) = self.drain_one(&key).await {
-                self.settle_failed_admission(&key, error).await?;
-            }
+        // A buffered action waits for the schedule's last run. That can take
+        // long, so such a schedule isn't even read (Server #2384).
+        let due = |rows: Vec<DB::Row>| rows.iter().map(|row| Ok(Due { id: DB::string(row, "id")?, run_id: None })).collect::<Result<Vec<_>>>();
+        let buffered = Self::query("SELECT s.id FROM workflow_schedules s WHERE s.status='active' AND s.buffered_actions IS NOT NULL AND NOT EXISTS (SELECT 1 FROM workflow_instances i JOIN workflow_runs r ON r.id=i.current_run_id WHERE i.id=s.latest_workflow_instance_id AND r.status IN ('pending','running','waiting')) ORDER BY s.updated_at,s.id LIMIT $1")
+            .bind(self.failed_rows.limit(BUFFERED, BATCH)).fetch_all(&self.pool).await?;
+        for schedule in self.failed_rows.select(BUFFERED, due(buffered)?, BATCH) {
+            let drained = match self.drain_one(&schedule.id).await {
+                Ok(()) => true,
+                Err(error) => self.settle_failed_admission(&schedule.id, error).await?,
+            };
+            self.failed_rows.went_on(BUFFERED, &schedule.id, drained);
         }
-        let due = Self::query("SELECT id,next_fire_at FROM workflow_schedules WHERE status='active' AND next_fire_at IS NOT NULL AND next_fire_at<=$1 ORDER BY next_fire_at,id LIMIT 100")
-            .bind(DB::bind_time(now())).fetch_all(&self.pool).await?;
-        for candidate in due {
-            let key = DB::string(&candidate, "id")?;
-            let occurrence = DB::optional_instant(&candidate, "next_fire_at")?;
+        let rows = Self::query("SELECT id,next_fire_at FROM workflow_schedules WHERE status='active' AND next_fire_at IS NOT NULL AND next_fire_at<=$1 ORDER BY next_fire_at,id LIMIT $2")
+            .bind(DB::bind_time(now())).bind(self.failed_rows.limit(SCHEDULES, BATCH)).fetch_all(&self.pool).await?;
+        let occurrences = rows.iter().map(|row| Ok((DB::string(row, "id")?, DB::optional_instant(row, "next_fire_at")?))).collect::<Result<std::collections::HashMap<_, _>>>()?;
+        for schedule in self.failed_rows.select(SCHEDULES, due(rows)?, BATCH) {
+            let key = schedule.id;
+            let occurrence = occurrences[&key];
             match self
                 .trigger_detailed(&key, None, None, occurrence, "scheduled")
                 .await
             {
                 Ok(_) => self.wake.notify_waiters(),
-                Err(error) => self.settle_failed_admission(&key, error).await?,
+                Err(error) => { self.settle_failed_admission(&key, error).await?; }
             }
         }
         Ok(())
@@ -682,7 +693,7 @@ where
     /// failure is recorded, which moves the schedule to its next occurrence,
     /// and the batch goes on. One schedule that always fails can then stop
     /// neither the other schedules, the repair pass nor readiness.
-    async fn settle_failed_admission(&self, key: &str, error: RuntimeError) -> Result<()> {
+    async fn settle_failed_admission(&self, key: &str, error: RuntimeError) -> Result<bool> {
         if super::storage_faults::transient_reason(&error).is_some() {
             return Err(error);
         }
@@ -692,7 +703,7 @@ where
         let reason = error.safe_reason();
         // If that can't be recorded either, the occurrence is retried and the
         // batch goes on. Only a storage failure ends the tick.
-        self.failed_rows.settle("schedules", &super::background_rows::Due { id: key.to_owned(), run_id: None }, self.record_failure(key, &reason).await).map(|_| ())
+        Ok(self.failed_rows.settle(SCHEDULES, &Due { id: key.to_owned(), run_id: None }, self.record_failure(key, &reason).await)?.is_some())
     }
 
     /// One buffered action of the tick's first phase.

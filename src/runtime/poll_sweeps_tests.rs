@@ -5,9 +5,7 @@ use sqlx::AssertSqlSafe;
 use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
 
 fn status_index(line: &str) -> bool {
-    ["dw_workflow_tasks_poll", "workflow_tasks_namespace_queue_status_idx",
-        "workflow_tasks_fairness_class_index",
-        "workflow_tasks_status_available_at_index", "dw_workflow_tasks_scoped_dispatch"].iter().any(|name| line.contains(name))
+    ["dw_workflow_tasks_type", "workflow_tasks_namespace_queue_status_idx", "workflow_tasks_status_available_at_index"].iter().any(|name| line.contains(name))
 }
 
 /// The same-run fence probe (Server #1282) on its own index (Server #1327).
@@ -43,20 +41,6 @@ fn mysql_live_status_seek(plan: &serde_json::Value) -> bool {
         serde_json::Value::Object(fields) => fields.values().any(mysql_live_status_seek),
         serde_json::Value::Array(values) => values.iter().any(mysql_live_status_seek),
         _ => false,
-    }
-}
-
-/// The index each MySQL fence probe (`o`) reads.
-fn mysql_fence_keys(plan: &serde_json::Value, keys: &mut Vec<String>) {
-    match plan {
-        serde_json::Value::Object(fields) => {
-            if fields.get("table_name").and_then(serde_json::Value::as_str) == Some("o") {
-                keys.push(fields.get("key").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned());
-            }
-            for child in fields.values() { mysql_fence_keys(child, keys); }
-        }
-        serde_json::Value::Array(values) => for value in values { mysql_fence_keys(value, keys); },
-        _ => {}
     }
 }
 
@@ -234,34 +218,21 @@ store_methods! {
         assert_eq!(replay["task"], leased["task"]);
     }
 
-    async fn poll_work_candidates(&self, sql: &str, wake: bool) -> Vec<String> {
+    async fn poll_wake_tasks(&self) -> usize {
         let at = now();
-        let sets = if !wake && sql == DB::statement(DB::TASK_CANDIDATES_SQL).as_ref() { DB::TASK_CANDIDATE_BIND_SETS } else { 1 };
-        let mut query = sqlx::query::<DB>(AssertSqlSafe(sql));
-        for _ in 0..sets {
-            query = query.bind(self.namespace.as_ref()).bind("bounds").bind(if wake {"activity"} else {"workflow"})
-                .bind(DB::bind_time(at)).bind(DB::bind_time(at));
-            if !wake { query = query.bind(None::<&str>).bind(DB::bind_time(at)); }
-        }
-        let rows = query.fetch_all(&self.pool).await.unwrap();
-        rows.iter().map(|row| DB::string(row, "id").unwrap()).collect()
+        Self::query(DB::POLL_WAKE_TASKS_SQL).bind(self.namespace.as_ref()).bind("bounds").bind("activity")
+            .bind(DB::bind_time(at)).bind(DB::bind_time(at)).fetch_all(&self.pool).await.unwrap().len()
     }
 
-    async fn poll_work_plan(&self, sql: &'static str, wake: bool) -> Vec<String> {
+    async fn poll_wake_plan(&self) -> Vec<String> {
         let explain = match DB::NAME {
             "SQLite" => "EXPLAIN QUERY PLAN ",
             "MySQL" => "EXPLAIN FORMAT=JSON ",
             _ => "EXPLAIN ",
         };
-        let mut query = sqlx::query::<DB>(AssertSqlSafe(format!("{explain}{}", DB::statement(sql))));
-        let lease_at = now();
-        let ready_at = now();
-        let sets = if wake { 1 } else { DB::TASK_CANDIDATE_BIND_SETS };
-        for _ in 0..sets {
-            query = query.bind(self.namespace.as_ref()).bind("bounds").bind(if wake {"activity"} else {"workflow"})
-                .bind(DB::bind_time(lease_at)).bind(DB::bind_time(ready_at));
-            if !wake { query = query.bind(None::<&str>).bind(DB::bind_time(lease_at)); }
-        }
+        let at = now();
+        let query = sqlx::query::<DB>(AssertSqlSafe(format!("{explain}{}", DB::statement(DB::POLL_WAKE_TASKS_SQL))))
+            .bind(self.namespace.as_ref()).bind("bounds").bind("activity").bind(DB::bind_time(at)).bind(DB::bind_time(at));
         let rows = query.fetch_all(&self.pool).await.unwrap();
         let mut plan = Vec::new();
         for row in rows {
@@ -289,63 +260,20 @@ store_methods! {
                 }
                 tx.commit().await.unwrap();
             }
-            for (sql, wake) in [(DB::TASK_CANDIDATES_SQL, false),(DB::POLL_WAKE_TASKS_SQL,true)] {
-                let compiled = DB::statement(sql);
-                let predecessor = if matches!(DB::NAME, "MySQL" | "PostgreSQL") && !wake {
-                    DB::statement(super::store::TASK_CANDIDATES_SQL)
-                } else { compiled.clone() };
-                let predecessor = predecessor.replace(" AND t.status IN ('ready','leased')", "")
-                    .replace(" FORCE INDEX (dw_workflow_tasks_poll) STRAIGHT_JOIN ", " JOIN ");
-                let expected = self.poll_work_candidates(&predecessor, wake).await;
-                let actual = self.poll_work_candidates(&compiled, wake).await;
-                assert_eq!(actual, expected, "{size} tasks / wake={wake}");
-                assert_eq!(actual.len(), if size == 1 {1} else {100});
-                let mut samples = Vec::new();
-                for _ in 0..5 {
-                    let start = Instant::now();
-                    self.poll_work_candidates(&predecessor, wake).await;
-                    let old = start.elapsed().as_nanos();
-                    let start = Instant::now();
-                    self.poll_work_candidates(&compiled, wake).await;
-                    samples.push((old, start.elapsed().as_nanos()));
-                }
-                println!("poll_sql_source_samples backend={} tasks={size} wake={wake} old_new_ns={samples:?}", DB::NAME);
-                if size == 1 { continue; }
-                let raw = self.poll_work_plan(sql, wake).await;
-                println!("poll_query_plan backend={} wake={wake} statistics=before_explicit_refresh: {raw:?}", DB::NAME);
-                // The disposable fixture was bulk-loaded in one transaction.
-                // Refresh its statistics, never production planner settings.
-                Self::query(if DB::NAME == "MySQL" { "ANALYZE TABLE workflow_tasks" } else { "ANALYZE workflow_tasks" })
-                    .execute(&self.pool).await.unwrap();
-                let plan = self.poll_work_plan(sql, wake).await;
-                println!("poll_query_plan backend={} wake={wake} statistics=after_explicit_refresh: {plan:?}", DB::NAME);
-                // Inspect actual status key use. Bitmap alternatives may be
-                // cheaper than the widest poll index; scope/run-only walks
-                // still fail this control.
-                match DB::NAME {
-                    "SQLite" => assert!(plan.iter().any(|line| status_index(line) && line.contains("status=?")), "{plan:?}"),
-                    "PostgreSQL" => assert!(postgres_live_status_seek(&plan), "{plan:?}"),
-                    "MySQL" => assert!(plan.iter().any(|line| mysql_live_status_seek(&serde_json::from_str(line).unwrap())), "{plan:?}"),
-                    _ => unreachable!(),
-                }
-                assert!(!plan.iter().any(|line| line.contains("Seq Scan on workflow_tasks") || line == "SCAN t"), "{plan:?}");
-                if !wake {
-                    // The fence probe never walks every task of the run.
-                    match DB::NAME {
-                        "SQLite" => {
-                            let probe = format!("INDEX {FENCE_INDEX} (workflow_run_id=? AND task_type=? AND status=?)");
-                            assert!(plan.iter().any(|line| line.starts_with("SEARCH o USING ") && line.ends_with(&probe)), "{plan:?}");
-                            assert!(!plan.iter().any(|line| line == "SCAN o"), "{plan:?}");
-                        }
-                        "PostgreSQL" => {}
-                        _ => {
-                            let mut keys = Vec::new();
-                            for line in &plan { mysql_fence_keys(&serde_json::from_str(line).unwrap(), &mut keys); }
-                            assert!(!keys.is_empty() && keys.iter().all(|key| key == FENCE_INDEX), "{plan:?}");
-                        }
-                    }
-                }
+            assert_eq!(self.poll_wake_tasks().await, if size == 1 { 1 } else { 100 }, "{size} tasks");
+            if size == 1 { continue; }
+            // The fixture was loaded in one transaction. Refresh its statistics,
+            // never the planner's settings.
+            Self::query(if DB::NAME == "MySQL" { "ANALYZE TABLE workflow_tasks" } else { "ANALYZE workflow_tasks" })
+                .execute(&self.pool).await.unwrap();
+            let plan = self.poll_wake_plan().await;
+            match DB::NAME {
+                "SQLite" => assert!(plan.iter().any(|line| status_index(line) && line.contains("status=?")), "{plan:?}"),
+                "PostgreSQL" => assert!(postgres_live_status_seek(&plan), "{plan:?}"),
+                "MySQL" => assert!(plan.iter().any(|line| mysql_live_status_seek(&serde_json::from_str(line).unwrap())), "{plan:?}"),
+                _ => unreachable!(),
             }
+            assert!(!plan.iter().any(|line| line.contains("Seq Scan on workflow_tasks") || line == "SCAN t"), "{plan:?}");
         }
     }
 }

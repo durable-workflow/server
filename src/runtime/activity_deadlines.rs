@@ -275,7 +275,9 @@ where
             .await?
             .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect::<Result<Vec<_>>>()?;
         for activity in self.failed_rows.select(PASS, candidates, SWEEP) {
-            self.failed_rows.settle(PASS, &activity, self.enforce_activity_deadline(&activity.id).await)?;
+            if let Some(Enforcement::Skipped(_)) = self.failed_rows.settle(PASS, &activity, self.enforce_activity_deadline(&activity.id).await)? {
+                self.failed_rows.went_on(PASS, &activity.id, false);
+            }
         }
         Ok(())
     }
@@ -375,7 +377,9 @@ where
         let candidates = Self::query(DUE).bind(DB::bind_time(self.deaf.judged())).bind(self.failed_rows.limit(PASS, SWEEP)).fetch_all(&self.pool).await?
             .iter().map(|row| Ok(super::background_rows::Due { id: DB::string(row, "id")?, run_id: DB::optional_string(row, "workflow_run_id")? })).collect::<Result<Vec<_>>>()?;
         for task in self.failed_rows.select(PASS, candidates, SWEEP) {
-            self.failed_rows.settle(PASS, &task, self.enforce_lease_expiry(&task.id).await)?;
+            if let Some(Enforcement::Skipped(_)) = self.failed_rows.settle(PASS, &task, self.enforce_lease_expiry(&task.id).await)? {
+                self.failed_rows.went_on(PASS, &task.id, false);
+            }
         }
         Ok(())
     }
@@ -681,10 +685,7 @@ where
                 .bind(DB::optional_time(deadline(&policy,"schedule_to_start_timeout",available)?)).bind(activity_id).execute(&mut **tx).await?;
             let retry = if local {
                 let retry_payload = local_task(json!({"retry_after_attempt_id":current,"retry_after_attempt":count,"retry_backoff_seconds":backoff,"retry_reason":"timeout","timeout_kind":kind}));
-                let retry = Self::create_task(tx,&run_id,&DB::optional_string(run,"queue")?.unwrap_or_default(),"workflow",retry_payload).await?;
-                Self::query("UPDATE workflow_tasks SET compatibility=$1 WHERE id=$2")
-                    .bind(DB::optional_string(run, "compatibility")?.as_deref()).bind(&retry).execute(&mut **tx).await?;
-                retry
+                Self::create_task(tx,&run_id,&DB::optional_string(run,"queue")?.unwrap_or_default(),"workflow",retry_payload).await?
             } else {
                 let mut retry_payload = json!({"activity_execution_id":activity_id,"retry_of_task_id":task_id,"retry_after_attempt_id":current,"retry_after_attempt":count,"retry_backoff_seconds":backoff,"max_attempts":max,"retry_policy":policy,"timeout_kind":kind});
                 lease_fields(&mut retry_payload, true);

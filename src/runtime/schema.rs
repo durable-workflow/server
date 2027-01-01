@@ -470,10 +470,10 @@ mod tests {
         ).await.unwrap();
         bootstrap(&mut connection).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
-            {}
+            {}{}
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=X'{}';",
-            super::super::schema_upgrade::undone(STEP), PREVIOUS.checksum, version=PREVIOUS.version)))
+            super::super::schema_upgrade::undone(STEP), super::super::task_candidates_tests::LOST_ACTIVITIES, PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection.close().await.unwrap();
     }
@@ -540,6 +540,8 @@ mod tests {
             for runtime in [one, two, three] {
                 let runtime = runtime.unwrap();
                 assert_eq!(sqlx::query_scalar::<_, String>(KEPT).fetch_all(runtime.sqlite_pool()).await.unwrap(), ["from before"]);
+                let tasks: Vec<String> = sqlx::query_scalar(super::super::task_candidates_tests::TASKS_AFTER).fetch_all(runtime.sqlite_pool()).await.unwrap();
+                assert_eq!(tasks, super::super::task_candidates_tests::TASKS_EXPECTED);
                 runtime.close().await;
             }
         }

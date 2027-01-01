@@ -145,7 +145,7 @@ async fn text(database: &TestDatabase, column: &str, from: &str) -> String {
 async fn give_task(database: &TestDatabase, run: &Value) {
     let task = format!("01ZZZZZZZZZZZZZZZZZZZZZ{:03}", TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let run = run.as_str().unwrap();
-    database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight) SELECT '{task}',id,'workflow','ready','{{}}',queue,created_at,namespace,created_at,created_at,priority,fairness_key,fairness_weight FROM workflow_runs WHERE id='{run}'"))).await;
+    database.execute(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_tasks(id,workflow_run_id,task_type,status,payload,queue,available_at,namespace,created_at,updated_at,priority,fairness_key,fairness_weight,type) SELECT '{task}',id,'workflow','ready','{{}}',queue,created_at,namespace,created_at,created_at,priority,fairness_key,fairness_weight,workflow_type FROM workflow_runs WHERE id='{run}'"))).await;
 }
 
 async fn current(app: &Router, workflow: &str) -> Value {
