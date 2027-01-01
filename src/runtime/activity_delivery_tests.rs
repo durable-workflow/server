@@ -348,6 +348,29 @@ store_methods! {
         }
     }
 
+    /// Two replicas read the same expired reservation. The second one finds it
+    /// settled, and still takes the next one that is lost.
+    async fn qualify_a_reservation_settled_elsewhere(&self, other: &Self) {
+        let case = self.delivery_test_case("settled-elsewhere").await;
+        let lose = || async {
+            Self::query("UPDATE workflow_tasks SET lease_expires_at=$1 WHERE id=$2")
+                .bind(DB::bind_time(now() - chrono::Duration::hours(1))).bind(case.task_id())
+                .execute(&self.pool).await.unwrap();
+        };
+        lose().await;
+        let due = self.activity_leases_due().await.unwrap();
+        assert!(due.iter().any(|row| row.id == case.task_id()));
+        other.expire_activity_leases().await.unwrap();
+        self.settle_activity_leases(due).await.unwrap();
+        assert_eq!(self.delivery_test_state(&case).await, ("ready".to_owned(), 0));
+
+        let again = self.poll(poll("original", &case.name, "again"), "activity", "1.20").await.unwrap();
+        assert_eq!(again["task"]["task_id"], case.task["task_id"]);
+        lose().await;
+        self.expire_activity_leases().await.unwrap();
+        assert_eq!(self.delivery_test_state(&case).await, ("ready".to_owned(), 0));
+    }
+
     pub(super) async fn qualify_activity_deliveries(&self, peer: &Self) {
         let first = self.in_namespace("delivery-history");
         let second = peer.in_namespace("delivery-history");
@@ -361,6 +384,9 @@ store_methods! {
         let first = self.in_namespace("delivery-reservation-lease");
         let second = peer.in_namespace("delivery-reservation-lease");
         first.qualify_reservation_lease_expiry(&second).await;
+        let first = self.in_namespace("delivery-settled-elsewhere");
+        let second = peer.in_namespace("delivery-settled-elsewhere");
+        first.qualify_a_reservation_settled_elsewhere(&second).await;
     }
 }
 
