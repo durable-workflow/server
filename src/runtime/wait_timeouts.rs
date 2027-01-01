@@ -173,7 +173,9 @@ where
         else {
             return Ok(None);
         };
-        let inline = seconds == 0;
+        // In a selection the other member may not be recorded yet, so this wait
+        // ends like any other whose time is up.
+        let inline = seconds == 0 && wait["parallel_group_mode"] != "select";
         let run_id = DB::string(run, "id")?;
         let timer_id = id();
         let sequence = wait["sequence"]

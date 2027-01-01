@@ -260,6 +260,18 @@ pub(super) fn fields(command: &Value, ordinary: &[&str]) -> Result<()> {
     super::store::reject_fields(command, &allowed)
 }
 
+/// What a command is as the member of a group or a selection.
+pub(super) fn member_kind(command: &Value) -> Option<&'static str> {
+    Some(match command["type"].as_str()? {
+        "schedule_activity" => "activity",
+        "start_timer" => "timer",
+        "start_child_workflow" => "child",
+        "open_condition_wait" => "condition",
+        "open_signal_wait" => "signal",
+        _ => return None,
+    })
+}
+
 /// A selection must arrive in one atomic batch.
 pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
     super::all_groups::validate_batch(commands)?;
@@ -268,43 +280,11 @@ pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
         if !present(command) {
             continue;
         }
+        let kind = member_kind(command).ok_or_else(unqualified)?;
         if !is_selection(command) {
-            let kind = match command["type"].as_str() {
-                Some("schedule_activity") => "activity",
-                Some("start_timer") => "timer",
-                Some("start_child_workflow") => "child",
-                Some("open_condition_wait") => "condition",
-                _ => return Err(unqualified()),
-            };
             metadata(command, kind)?;
             continue;
         }
-        let kind = match command["type"].as_str() {
-            Some("schedule_activity") => "activity",
-            Some("start_child_workflow") => "child",
-            Some("open_signal_wait")
-                if command.get("timeout_seconds").is_none_or(|timeout| {
-                    timeout.is_null() || timeout.as_i64().is_some_and(|seconds| seconds > 0)
-                }) =>
-            {
-                "signal"
-            }
-            Some("open_condition_wait")
-                if command.get("timeout_seconds").is_none_or(|timeout| {
-                    timeout.is_null() || timeout.as_i64().is_some_and(|seconds| seconds > 0)
-                }) =>
-            {
-                "condition"
-            }
-            Some("start_timer")
-                if command["delay_seconds"]
-                    .as_i64()
-                    .is_some_and(|delay| delay > 0) =>
-            {
-                "timer"
-            }
-            _ => return Err(unqualified()),
-        };
         let leaf = metadata(command, kind)?;
         let group = selection(&leaf).unwrap()["parallel_group_id"].as_str().unwrap();
         groups.entry(group.to_owned()).or_default().push((offset, leaf));
