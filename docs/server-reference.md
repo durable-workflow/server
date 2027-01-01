@@ -2378,8 +2378,9 @@ group and condition, two signals, and (since Server #1808) child and timer,
 group and timer, and timer and condition. A group is an `all()` group of
 children. Any other pair is refused with `422
 development_selection_shape_unqualified`. A worker that finds no list
-assumes the first six. A timer that loses to a child, a group or a
-condition can be cancelled with `cancel_selection_operation` as above.
+assumes the first six. A timer or a time limit of 0 seconds ends at once. A
+timer that loses to a child, a group or a condition can be cancelled with
+`cancel_selection_operation` as above.
 
 Start-boundary command ordering is part of the worker replay contract. When a
 signal or update is accepted after the run is persisted but before the first

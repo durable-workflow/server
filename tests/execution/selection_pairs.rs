@@ -120,6 +120,52 @@ async fn the_new_pairs_are_advertised_and_other_pairs_stay_refused() {
     database.remove().await;
 }
 
+/// The time that is left until a deadline can be just 0. A timer or a time limit
+/// of 0 seconds then ends at once and wins, in every pair and in either order.
+/// Its end comes behind both members in history.
+#[tokio::test]
+async fn a_member_without_time_left_wins_at_once() {
+    let database = TestDatabase::new().await;
+    let (runtime, app) = pair_app(&database).await;
+    let activity = json!({"type": "schedule_activity", "activity_type": "echo_activity", "arguments": envelope(Payload::Array(vec![]))});
+    let signal = |name: &str| json!({"type": "open_signal_wait", "signal_name": name});
+    let limited = |mut wait: Value, seconds: i64| {
+        wait["timeout_seconds"] = json!(seconds);
+        wait
+    };
+    for (index, (kind, group, short, others)) in [
+        ("timer", "mixed", timer_command(0), vec![(activity, "activity"), (child_command(), "child"), (condition_command(), "condition")]),
+        ("condition", "mixed", limited(condition_command(), 0), vec![(child_command(), "child"), (timer_command(600), "timer")]),
+        ("signal", "signal", limited(signal("go"), 0), vec![(signal("stop"), "signal")]),
+        ("signal", "mixed", limited(signal("go"), 0), vec![(child_command(), "child")]),
+    ].into_iter().enumerate() {
+        for (other, other_kind) in others {
+            for position in [0, 1] {
+                let case = format!("no-time-{index}-{other_kind}-{position}");
+                let mut members = [(short.clone(), "short", kind), (other.clone(), "other", other_kind)];
+                members.rotate_right(position);
+                let started = start(&app, &case).await;
+                let task = poll(&app, PARENT, "workflow").await;
+                let (status, body) = finish_task(&app, &task, selection_pair(1, group, members)).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                let history = wait_for(&app, &started, "SelectionResolved").await;
+                let winner = &events_of(&history, "SelectionResolved")[0];
+                assert_eq!((&winner["payload"]["operation_kind"], &winner["payload"]["resolution_event_type"], &winner["payload"]["member_index"]),
+                    (&json!(kind), &json!("TimerFired"), &json!(position)), "{case}: {winner}");
+                let recorded = history.as_array().unwrap().iter().filter(|event| event["payload"]["selection_member_kind"] == other_kind)
+                    .all(|event| event["sequence"].as_i64() < winner["sequence"].as_i64());
+                assert!(recorded, "{case}: {history}");
+                let next = poll(&app, PARENT, "workflow").await;
+                assert_eq!(events_of(&next["history_events"], "SelectionResolved").len(), 1, "{case}: {next}");
+                let (status, body) = finish_task(&app, &next, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            }
+        }
+    }
+    runtime.close().await;
+    database.remove().await;
+}
+
 #[tokio::test]
 async fn a_timer_can_win_a_selection_while_the_child_keeps_running() {
     let database = TestDatabase::new().await;
