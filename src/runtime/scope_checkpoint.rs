@@ -249,6 +249,26 @@ store_methods! {
         Ok(Some(self.task_row(tx, &task_id).await?))
     }
 
+    /// Hands the task out again because a wait that these commands name ended
+    /// after the claim. The workflow goes another way from that wait on, so of
+    /// the commands only the finished local activities before it are kept.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn release_behind_condition(
+        &self, tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, attempt: &Value, commands: &[Value], ended: i64,
+        recorded: &super::store::RecordedCommands<'_>,
+    ) -> Result<Value> {
+        let run_id = DB::string(run, "id")?;
+        let mut passed = commands;
+        while let Some(resolved) = passed.iter().rposition(|command| command["type"] == super::condition_waits::RESOLVE)
+            && Self::condition_ended_since_claim(tx, &run_id, task, passed).await?.is_some()
+        {
+            passed = &passed[..resolved];
+        }
+        let kept = self.record_finished_local_activities(tx, run, task, attempt, passed, recorded).await?;
+        Self::release_behind_resolution(tx, &run_id, kept.as_ref().unwrap_or(task), attempt, ended, super::condition_waits::ENDED,
+            "A condition wait ended after the history this task was delivered. The task is delivered again with that end.").await
+    }
+
     /// Records the commands of a refused request up to the last finished local
     /// activity, so that none runs again. The claim ends with that: the worker
     /// still has these commands and could send them once more. The next one
@@ -439,6 +459,14 @@ store_methods! {
         if sequence + 1 != checkpoint.start_sequence {
             tx.rollback().await?;
             return refusal(&format!("{name}_checkpoint_sequence_mismatch"));
+        }
+        if let Some(ended) = Self::condition_ended_since_claim(&mut tx, &run_id, &task, commands).await? {
+            let mut answer = Box::pin(self.release_behind_condition(&mut tx, &run, &task, &body["workflow_task_attempt"], commands, ended, recorded)).await?;
+            tx.commit().await?;
+            self.wake.notify_waiters();
+            answer["checkpointed"] = json!(false);
+            answer["duplicate"] = json!(false);
+            return Ok(answer);
         }
         let members: Vec<&Value> = commands.iter().collect();
         let (scope_refusal, _) = Box::pin(Self::cancellation_scope_completion_refusal(&mut tx, &run_id, &members, Some(sequence))).await?;

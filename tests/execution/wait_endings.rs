@@ -770,28 +770,49 @@ async fn only_an_open_condition_ends_and_only_once() {
 
 /// The time limit of a condition passes while a worker holds the task of an
 /// activity, and that worker finds the condition true. The limit came first,
-/// so the worker gets its task again with the limit in its history.
+/// so the worker gets its task again with the limit in its history. The local
+/// activity that it has run by then isn't lost. A checkpoint gets the same
+/// answer as a completion (Server #2393).
 #[tokio::test]
 async fn a_limit_that_passes_meanwhile_ends_the_wait() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     workers(&app).await;
-    let mut case = Case::new(&app, &database, "limit-meanwhile", AllWithStep, false, Arrives::Activity).await;
-    case.members[0].limited = true;
-    let first = case.claim().await.unwrap();
-    case.complete(&first, vec![case.command(0), case.command(1),
-        json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))})]).await.unwrap();
-    case.activity_ends().await;
-    case.activity_ends().await;
-    let held = case.claim().await.unwrap();
-    case.fire(1).await;
-    let history = case.history().await;
-    let refused = case.complete(&held, vec![resolve(&json!(1))]).await.unwrap_err();
-    assert!(refused.contains("409 \"condition_wait_ended\""), "{refused}");
-    assert_eq!(case.history().await, history);
-    let again = case.claim().await.unwrap();
-    assert!(limit_passed(&again["history_events"], "a"), "{again}");
+    for route in ["complete", "cancellation-scopes/checkpoint"] {
+        for ran in [false, true] {
+            let label = format!("limit-{}-{ran}", &route[..3]);
+            let mut case = Case::new(&app, &database, &label, AllWithStep, false, Arrives::Activity).await;
+            case.members[0].limited = true;
+            let first = case.claim().await.unwrap();
+            case.complete(&first, vec![case.command(0), case.command(1),
+                json!({"type": "schedule_activity", "activity_type": "act", "arguments": envelope(Payload::Array(vec![]))})]).await.unwrap();
+            case.activity_ends().await;
+            case.activity_ends().await;
+            let held = case.claim().await.unwrap();
+            case.fire(1).await;
+            let history = case.history().await;
+            let mut commands = vec![resolve(&json!(1))];
+            if ran {
+                commands.insert(0, refused_commands::charged(&label));
+            }
+            let (status, refused) = worker_call(&app, &held, route,
+                json!({"checkpoint_id": "before-a-scope", "start_sequence": 4, "commands": commands})).await;
+            assert_eq!((status, &refused["reason"], &refused["task_status"]),
+                (StatusCode::CONFLICT, &json!("condition_wait_ended"), &json!("ready")), "{label}: {refused}");
+            let again = case.claim().await.unwrap();
+            assert!(limit_passed(&again["history_events"], "a"), "{label}: {again}");
+            if ran {
+                let kept = of(&again["history_events"], "ActivityCompleted").len() - of(&history, "ActivityCompleted").len();
+                assert_eq!(kept, 1, "{label}: {again}");
+            } else {
+                assert_eq!(case.history().await, history, "{label}");
+            }
+            // The next worker goes on from there, and nothing counts as a failed try.
+            assert_eq!(again["workflow_task_attempt"], json!(held["workflow_task_attempt"].as_i64().unwrap() + 1), "{label}: {again}");
+            case.complete(&again, vec![json!({"type": "complete_workflow", "result": envelope(Payload::Null)})]).await.unwrap();
+        }
+    }
     runtime.close().await;
     database.remove().await;
 }

@@ -4890,16 +4890,7 @@ where
             }
             if let Some(ended) = Self::condition_ended_since_claim(tx, &run_id, task, commands).await? {
                 refused(super::condition_waits::ENDED)?;
-                // The workflow goes another way from that wait on.
-                let mut passed = commands;
-                while let Some(resolved) = passed.iter().rposition(|command| command["type"] == super::condition_waits::RESOLVE)
-                    && Self::condition_ended_since_claim(tx, &run_id, task, passed).await?.is_some()
-                {
-                    passed = &passed[..resolved];
-                }
-                let kept = self.record_finished_local_activities(tx, run, task, attempt, passed, recorded).await?;
-                return Self::release_behind_resolution(tx, &run_id, kept.as_ref().unwrap_or(task), attempt, ended, super::condition_waits::ENDED,
-                    "A condition wait ended after the history this task was delivered. The task is delivered again with that end.").await.map(Some);
+                return self.release_behind_condition(tx, run, task, attempt, commands, ended, recorded).await.map(Some);
             }
             Ok(None)
         })
