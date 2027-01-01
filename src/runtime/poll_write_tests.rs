@@ -198,12 +198,11 @@ store_methods! {
             if name == "activity" {
                 assert_eq!(count.count_prefix("SELECT a.sequence,a.activity_type,r.workflow_instance_id"), 0,
                     "the wait projection must reuse the stored activity's scheduling snapshot");
-                let wait = Self::query("SELECT w.workflow_instance_id,w.position,w.sequence,w.target_type,w.task_id,w.task_status,a.sequence AS activity_sequence,a.activity_type FROM workflow_run_waits w JOIN activity_executions a ON a.id=w.resume_source_id AND a.workflow_run_id=w.workflow_run_id WHERE w.workflow_run_id=$1 AND w.kind='activity'")
+                let wait = Self::query("SELECT w.workflow_instance_id,w.sequence,w.target_type,w.task_id,w.task_status,a.sequence AS activity_sequence,a.activity_type FROM workflow_run_waits w JOIN activity_executions a ON a.id=w.resume_source_id AND a.workflow_run_id=w.workflow_run_id WHERE w.workflow_run_id=$1 AND w.kind='activity'")
                     .bind(run_id).fetch_one(&self.pool).await.unwrap();
                 let sequence = DB::number(&wait, "activity_sequence").unwrap();
                 assert_eq!(DB::string(&wait, "workflow_instance_id").unwrap(), "waiting-status-activity");
                 assert_eq!(DB::number(&wait, "sequence").unwrap(), sequence);
-                assert_eq!(DB::number(&wait, "position").unwrap(), sequence - 1);
                 assert_eq!(DB::string(&wait, "target_type").unwrap(), DB::string(&wait, "activity_type").unwrap());
                 assert_eq!(DB::string(&wait, "task_id").unwrap(), answer["created_task_ids"][0]);
                 assert_eq!(DB::string(&wait, "task_status").unwrap(), "ready");
@@ -584,7 +583,7 @@ store_methods! {
         for kind in ["other", "condition", "signal", "timer", "activity", "child", "update"] {
             for (status, source) in [("open", "pending"), ("resolved", "timed_out"), ("resolved", "completed")] {
                 let mut tx = self.begin().await.unwrap();
-                Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,position,kind,status,source_status) VALUES ($1,$2,$3,'control',0,$4,$5,$6)")
+                Self::query("INSERT INTO workflow_run_waits(id,workflow_run_id,workflow_instance_id,wait_id,kind,status,source_status) VALUES ($1,$2,$3,'control',$4,$5,$6)")
                     .bind(super::store::id()).bind(run_id).bind(run["workflow_id"].as_str().unwrap())
                     .bind(kind).bind(status).bind(source).execute(&mut *tx).await.unwrap();
                 Self::query("DELETE FROM workflow_run_summaries WHERE id=$1").bind(run_id).execute(&mut *tx).await.unwrap();

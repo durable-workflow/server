@@ -84,7 +84,7 @@ fn complete() -> Value {
 
 // Inspect persisted resolutions as well as the public current-wait filter.
 async fn stored(database: &TestDatabase) -> Vec<(String, String, String, String, String)> {
-    let query = "SELECT wait_id,status,source_status,summary,resume_source_kind FROM workflow_run_waits WHERE kind='condition' ORDER BY position,wait_id";
+    let query = "SELECT wait_id,status,source_status,summary,resume_source_kind FROM workflow_run_waits WHERE kind='condition' ORDER BY opened_at,wait_id";
     macro_rules! rows {
         ($pool:expr) => {{
             let pool = $pool;

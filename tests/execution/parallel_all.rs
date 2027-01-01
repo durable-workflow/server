@@ -1226,7 +1226,7 @@ async fn seed_wait_clock(
 }
 
 #[tokio::test]
-async fn current_wait_order_uses_published_millisecond_ties_and_original_ids() {
+async fn current_waits_are_listed_in_the_order_of_their_times() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -1280,7 +1280,8 @@ async fn current_wait_order_uses_published_millisecond_ties_and_original_ids() {
         .unwrap()
         .1;
     seed_wait_clock(&database, &clocks, &activity, sequence).await;
-    // The start of another activity orders the waits again. It counts from now.
+    members = [1, 0, 3, 2].map(|index| members[index].clone()).to_vec();
+    // The wait for an activity that has started counts from its start.
     let started = poll(&app, "clock-all", "activity").await;
     let started = members.iter().position(|(id, _)| Some(id.as_str()) == started["activity_execution_id"].as_str()).unwrap();
     let last = members.remove(started);
@@ -1942,7 +1943,7 @@ async fn sqlite_projection_failure_rolls_back_the_entire_group_and_original_leas
     let run = start(&app, "rollback-all").await;
     let task = poll(&app, "rollback-all", "workflow").await;
     let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
-    database.execute("CREATE TRIGGER all_wait_fault BEFORE INSERT ON workflow_run_waits WHEN NEW.kind='activity' AND NEW.position=1 BEGIN SELECT RAISE(ABORT,'all wait projection fault'); END").await;
+    database.execute("CREATE TRIGGER all_wait_fault BEFORE INSERT ON workflow_run_waits WHEN NEW.kind='activity' AND NEW.sequence=2 BEGIN SELECT RAISE(ABORT,'all wait projection fault'); END").await;
     assert_eq!(
         finish_task(&app, &task, all_activities(3)).await.0,
         StatusCode::SERVICE_UNAVAILABLE

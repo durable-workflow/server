@@ -25,14 +25,13 @@ summary, out of the locked section.
   `src/runtime/async_run_summary_tests.rs`.
 
 ## What moves, and what stays
-`Transaction::commit` currently runs, for each changed run and under the writer lock:
-- `order_waits`;
-- the barrier fast path, or `project_run_summary`.
+`Transaction::commit` currently runs, for each changed run and under the writer lock,
+the barrier fast path or `project_run_summary`.
 
 The projection is about 7 statements (3.8 ms) per v2 continuation and about 7.5% of all hold time.
 
 With `DW_ASYNC_RUN_SUMMARY=1` on MySQL, MariaDB or PostgreSQL:
-- **Stays in the transition:** all authoritative state, and `order_waits`. Keeping it is conservative: the check costs one statement when nothing moved, and the wait positions stay committed with the waits.
+- **Stays in the transition:** all authoritative state, including the waits.
 - **Replaces the projection:** one `INSERT INTO dw_run_summary_outbox(run_id)` per changed run, in the same transaction. The outbox id is an auto-increment sequence, and it is the run's **summary version**.
 - **After `COMMIT`:** the changed runs go to an in-process projector.
 - **Projector:** a single background task on the maintenance connection, so it never takes request or probe connections. It drains the queue in batches, one database transaction per batch, outside the writer lock. It recomputes each run's summary with the existing `project_run_summary`, so the stored row is byte-identical to the inline one.

@@ -24,7 +24,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2] / "src/runtime"
-STARTS = ["claim_next", "claim_update_validation_in", "claim_query_in", "project_run_summary", "order_waits", "write_local_activities"]
+STARTS = ["claim_next", "claim_update_validation_in", "claim_query_in", "project_run_summary", "write_local_activities"]
 COMPLETIONS = ["complete_or_checkpoint", "complete_or_checkpoint_in", "checked", "check_completion_fields"]
 CHOSEN = "tx.handing_out = Some"
 # It lets no refusal out: the worker gets it with its own delivery (Server #2300).

@@ -396,8 +396,7 @@ where
                 let pending = Self::query(
                     "SELECT 1 FROM (
                         SELECT workflow_run_id,sequence FROM workflow_run_waits
-                        WHERE workflow_run_id=$1 AND status='open' AND kind='child'
-                        ORDER BY position LIMIT 1
+                        WHERE workflow_run_id=$1 AND status='open' AND kind='child' LIMIT 1
                     ) w JOIN workflow_child_calls c
                     ON c.parent_workflow_run_id=w.workflow_run_id AND c.sequence=w.sequence
                     WHERE c.sequence>=$2 AND c.sequence<=$3
