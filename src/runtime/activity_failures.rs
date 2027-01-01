@@ -462,9 +462,10 @@ where
             });
         let terminal = non_retryable || activity_attempts::exhausted(&policy, count);
         let backoff = activity_attempts::wait_after(&policy, count);
-        let closed_at = now();
+        let at = now();
+        let closed_at = Self::event_time(&mut tx, &run_id, at).await?;
         let available = chrono::Duration::try_seconds(backoff)
-            .and_then(|duration| closed_at.checked_add_signed(duration))
+            .and_then(|duration| at.checked_add_signed(duration))
             .ok_or_else(|| {
                 refuse(
                     StatusCode::UNPROCESSABLE_ENTITY,

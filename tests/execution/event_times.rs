@@ -62,6 +62,27 @@ fn in_order(history: &Value) -> usize {
     compared
 }
 
+/// Each time in a payload that came into the run after `since`. These times come
+/// from the event, whose run is an hour ahead. Only a lease, and when a retry
+/// is due, go by this Server's own clock.
+fn of_its_event(history: &Value, since: DateTime<Utc>) {
+    fn visit(name: &str, value: &Value, event: &Value, since: DateTime<Utc>) {
+        match value {
+            Value::Object(fields) => fields.iter().for_each(|(name, value)| visit(name, value, event, since)),
+            Value::Array(values) => values.iter().for_each(|value| visit(name, value, event, since)),
+            Value::String(text) => {
+                let Ok(at) = DateTime::parse_from_rfc3339(text) else { return };
+                let own = name.ends_with("deadline_at") || ["leased_at", "lease_expires_at", "available_at", "retry_available_at"].contains(&name);
+                assert!(own || at.to_utc() <= since || at.to_utc() > since + Duration::minutes(50), "{name} has this Server's time: {event}");
+            }
+            _ => {}
+        }
+    }
+    for event in history.as_array().unwrap() {
+        visit("payload", &event["payload"], event, since);
+    }
+}
+
 /// The workflow's next task, whose timer may still have to fire.
 async fn turn(app: &Router, run: &Value) -> Value {
     for _ in 0..200 {
@@ -259,6 +280,79 @@ async fn a_cleanups_deadline_comes_after_its_request() {
         let (status, body) = request(&app, "POST", &format!("/api/workflows/{workflow}/terminate"), json!({})).await;
         assert!(status.is_success() || workflow == "limit", "{body}");
     }
+    runtime.close().await;
+    database.remove().await;
+}
+
+// What happened to an activity, a timer or a wait has one time, in the event
+// itself and in its payload. Go compares `cancelled_at` with what came before.
+#[tokio::test]
+async fn a_payload_has_the_time_of_its_event() {
+    use prepared_local_activities::{descriptor, operate, prepare};
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let registered = request_protocol(&app, "POST", "/api/worker/register",
+        json!({"worker_id":"cleanup-worker","task_queue":"test","runtime":"python","supported_workflow_types":["echo"],
+            "supported_activity_types":["clean"],"capabilities":["cooperative_cancellation","prepared_local_activities","local_activities"]}), "1.20").await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    let retried = json!({"max_attempts":2,"backoff_seconds":[0]});
+    let run = start(&app, "times").await["run_id"].clone();
+    let task = claim(&app, &run).await;
+    ahead_by(&database, 3600).await;
+    let since = Utc::now();
+
+    let local = || descriptor(json!({"retry_policy":retried}));
+    let (status, first) = prepare(&app, &task, 1, "first", local()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, body) = operate(&app, &task, &first["activity_attempt_id"], "heartbeat", json!({"progress":{"message":"half"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = operate(&app, &task, &first["activity_attempt_id"], "outcome", json!({"report":{"outcome":"failed","message":"again"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = claim(&app, &run).await;
+    let (status, second) = prepare(&app, &task, 1, "second", local()).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let (status, body) = operate(&app, &task, &second["activity_attempt_id"], "outcome",
+        json!({"report":{"outcome":"completed","result":envelope(Payload::Long(1))}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut scheduled = clean();
+    scheduled["retry_policy"] = retried;
+    completes(&app, &task, json!([scheduled])).await;
+    let activity = cooperative_poll(&app, "activity").await;
+    let attempt = |activity: &Value, extra: Value| {
+        let mut body = json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    for (route, extra) in [("heartbeat", json!({"message":"half"})), ("fail", json!({"failure":{"type":"Boom","message":"again"}}))] {
+        let (status, body) = request(&app, "POST", &format!("/api/worker/activity-tasks/{}/{route}", activity["task_id"].as_str().unwrap()),
+            attempt(&activity, extra)).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+    }
+    redrive::complete_activity(&app, &cooperative_poll(&app, "activity").await).await;
+
+    let task = claim(&app, &run).await;
+    let scope = opens(&app, &task, 3, "root", false).await;
+    completes(&app, &task, json!([{"type":"start_timer","delay_seconds":3600,"cancellation_scope_id":scope}])).await;
+    let request_id = cancel(&app, &database, "times").await;
+    let task = claim(&app, &run).await;
+    let history = run_history(&app, &json!("times"), &run).await;
+    let asked = steps_before_cancellation::payloads(&history, "CancellationScopeRequested")[0]["request_id"].clone();
+    for route in ["prepare", "deliver"] {
+        let (status, body) = steps_before_cancellation::call(&app, &task, &format!("cancellation-scopes/{route}"),
+            json!({"scope_id":scope,"request_id":asked,"sequence":4,"call_kind":"timer"})).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+    }
+    delivers(&app, &task, &request_id, 5).await;
+    completes(&app, &task, json!([clean()])).await;
+    let (status, body) = request(&app, "POST", "/api/workflows/times/terminate", json!({})).await;
+    assert!(status.is_success(), "{body}");
+    let history = run_history(&app, &json!("times"), &run).await;
+    for kind in ["ActivityHeartbeatRecorded", "ActivityRetryScheduled", "ActivityCompleted", "TimerCancelled", "ActivityCancelled", "WorkflowTerminated"] {
+        assert!(history.as_array().unwrap().iter().any(|event| event["event_type"] == kind), "{kind}: {history}");
+    }
+    of_its_event(&history, since);
     runtime.close().await;
     database.remove().await;
 }

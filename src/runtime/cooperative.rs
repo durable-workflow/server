@@ -1165,8 +1165,9 @@ where
         };
         let activity_id = DB::string(&activity, "id")?;
         let attempt_id = DB::optional_string(&activity, "current_attempt_id")?;
+        let ended = Self::event_time(tx, run_id, at).await?;
         Self::query("UPDATE activity_executions SET status='cancelled',closed_at=COALESCE(closed_at,$1) WHERE id=$2")
-            .bind(DB::bind_time(at)).bind(&activity_id).execute(&mut **tx).await?;
+            .bind(DB::bind_time(ended)).bind(&activity_id).execute(&mut **tx).await?;
         let mut attempt_snapshot = Value::Null;
         let mut task_id = None;
         let local = DB::optional_document_row(&activity, "activity_options")?
@@ -1176,7 +1177,7 @@ where
             let waits = DB::optional_document_row(&activity, "activity_options")?
                 .is_some_and(|options| options["cancellation_policy"] == "wait_cancellation_completed");
             Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=CASE WHEN $1=1 THEN COALESCE(lease_expires_at,$2) ELSE NULL END,closed_at=COALESCE(closed_at,$3) WHERE id=$4 AND activity_execution_id=$5 AND workflow_run_id=$6 AND status='running'")
-                .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
+                .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(ended)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
             let attempt = Self::query("SELECT * FROM activity_attempts WHERE id=$1 AND activity_execution_id=$2 AND workflow_run_id=$3")
                 .bind(attempt_id).bind(&activity_id).bind(run_id).fetch_one(&mut **tx).await?;
             let mut live = DB::string(&attempt, "workflow_task_id")?;

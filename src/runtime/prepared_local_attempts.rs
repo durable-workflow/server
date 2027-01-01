@@ -993,6 +993,7 @@ store_methods! {
     {
         let run_id = DB::string(run, "id")?;
         let execution_id = id();
+        let scheduled = Self::event_time(tx, &run_id, at).await?;
         let mut schedule_to_close = descriptor.fields.timeouts[1]
             .and_then(chrono::Duration::try_seconds)
             .and_then(|timeout| at.checked_add_signed(timeout));
@@ -1020,7 +1021,7 @@ store_methods! {
             .bind(&descriptor.fields.payload_codec).bind(&descriptor.fields.arguments)
             .bind(DB::optional_string(run, "connection")?.as_deref()).bind(DB::optional_string(run, "queue")?.as_deref())
             .bind(descriptor.retry_policy.as_ref().map(DB::document)).bind(DB::document(&options))
-            .bind(DB::optional_time(schedule_to_close)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
+            .bind(DB::optional_time(schedule_to_close)).bind(DB::bind_time(scheduled)).bind(DB::bind_time(scheduled))
             .bind(DB::optional_document(&path))
             .execute(&mut **tx).await?;
         let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
@@ -1066,6 +1067,7 @@ store_methods! {
         let execution_id = DB::string(execution, "id")?;
         let task_id = DB::string(task, "id")?;
         let attempt_id = id();
+        let started = Self::event_time(tx, run_id, at).await?;
         let number = DB::number(execution, "attempt_count")? + 1;
         let policy = DB::optional_document_row(execution, "retry_policy")?.unwrap_or(Value::Null);
         // `PortableLocalActivityCleanup::bound`: cleanup never outlives its
@@ -1076,13 +1078,13 @@ store_methods! {
         let lease = DB::optional_instant(task, "lease_expires_at")?.map(|lease| cleanup.map_or(lease, |cleanup| lease.min(cleanup)));
         tx.charge_rows(1)?;
         Self::query("UPDATE activity_executions SET status='running',attempt_count=$1,current_attempt_id=$2,started_at=$3,last_heartbeat_at=$4,close_deadline_at=$5,heartbeat_deadline_at=$6,updated_at=$7 WHERE id=$8")
-            .bind(number).bind(&attempt_id).bind(DB::bind_time(at)).bind(DB::bind_time(at))
-            .bind(DB::optional_time(close)).bind(DB::optional_time(heartbeat)).bind(DB::bind_time(at)).bind(&execution_id)
+            .bind(number).bind(&attempt_id).bind(DB::bind_time(started)).bind(DB::bind_time(started))
+            .bind(DB::optional_time(close)).bind(DB::optional_time(heartbeat)).bind(DB::bind_time(started)).bind(&execution_id)
             .execute(&mut **tx).await?;
         Self::query("INSERT INTO activity_attempts(id,workflow_run_id,activity_execution_id,workflow_task_id,worker_attempt_id,attempt_number,status,lease_owner,started_at,last_heartbeat_at,lease_expires_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,'running',$7,$8,$9,$10,$11,$12)")
             .bind(&attempt_id).bind(run_id).bind(&execution_id).bind(&task_id).bind(worker_attempt_id).bind(number)
-            .bind(DB::optional_string(task, "lease_owner")?.as_deref()).bind(DB::bind_time(at)).bind(DB::bind_time(at))
-            .bind(DB::optional_time(lease)).bind(DB::bind_time(at)).bind(DB::bind_time(at))
+            .bind(DB::optional_string(task, "lease_owner")?.as_deref()).bind(DB::bind_time(started)).bind(DB::bind_time(started))
+            .bind(DB::optional_time(lease)).bind(DB::bind_time(started)).bind(DB::bind_time(started))
             .execute(&mut **tx).await?;
         let execution = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
         let attempt = Rows::attempt::<DB>(&Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(&attempt_id).fetch_one(&mut **tx).await?)?;
@@ -1435,7 +1437,7 @@ store_methods! {
         }
         // `recoverPortableAttempt`.
         Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
-            .bind(DB::bind_time(at)).bind(&attempt_id).execute(&mut **tx).await?;
+            .bind(DB::bind_time(Self::event_time(tx, &run_id, at).await?)).bind(&attempt_id).execute(&mut **tx).await?;
         let kind = local_timeout_kind::<DB>(&execution_row, at)?;
         Self::settle_local(tx, &run, &task_id, &execution_row, &attempt_id, kind, Some(("local_recovery", recovery)), at).await?;
         let Some((event_id, event_type, payload, event_task, recorded_at)) =
@@ -1456,9 +1458,10 @@ store_methods! {
         attempt_id: &str, kind: Option<&'static str>, metadata: Option<(&str, Value)>, at: DateTime<Utc>) -> Result<(String, String)>
     {
         let run_id = DB::string(run, "id")?;
+        let ended = Self::event_time(tx, &run_id, at).await?;
         if metadata.as_ref().is_none_or(|(key, _)| *key != "local_recovery") {
             Self::query("UPDATE activity_attempts SET status='failed',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
-                .bind(DB::bind_time(at)).bind(attempt_id).execute(&mut **tx).await?;
+                .bind(DB::bind_time(ended)).bind(attempt_id).execute(&mut **tx).await?;
         }
         let execution = Rows::execution::<DB>(execution_row)?;
         let execution_id = DB::string(execution_row, "id")?;
@@ -1546,10 +1549,10 @@ store_methods! {
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,FALSE,FALSE,'',$6,'',0,'',$7,$8)")
                 .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(propagation).bind(category)
                 .bind(super::report_columns::text(&message).as_ref())
-                .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
+                .bind(DB::bind_time(ended)).bind(DB::bind_time(ended)).execute(&mut **tx).await?;
             let stored_exception = if kind.is_some() { None } else { Some(exception.as_str()) };
             Self::query("UPDATE activity_executions SET status='failed',exception=COALESCE($1,exception),closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
-                .bind(stored_exception).bind(DB::bind_time(at)).bind(&execution_id).execute(&mut **tx).await?;
+                .bind(stored_exception).bind(DB::bind_time(ended)).bind(&execution_id).execute(&mut **tx).await?;
             let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
             let mut payload = base(&row)?;
             payload["attempt_number"] = json!(count);
@@ -2030,18 +2033,19 @@ store_methods! {
         let mut heartbeat_event = Value::Null;
         if let Some(Some(progress)) = heartbeat {
             let policy = rows.execution["retry_policy"].clone();
+            let beat = Self::event_time(tx, &run_id, at).await?;
             let deadline = bound_by_cleanup(super::activity_deadlines::deadline(&policy, "heartbeat_timeout", at)?,
                 cleanup_deadline(&rows.execution["activity_options"], at));
             Self::query("UPDATE activity_executions SET last_heartbeat_at=$1,heartbeat_deadline_at=$2 WHERE id=$3")
-                .bind(DB::bind_time(at)).bind(DB::optional_time(deadline)).bind(rows.execution["id"].as_str().unwrap_or_default())
+                .bind(DB::bind_time(beat)).bind(DB::optional_time(deadline)).bind(rows.execution["id"].as_str().unwrap_or_default())
                 .execute(&mut **tx).await?;
             Self::query("UPDATE activity_attempts SET last_heartbeat_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(at)).bind(attempt_id).execute(&mut **tx).await?;
+                .bind(DB::bind_time(beat)).bind(attempt_id).execute(&mut **tx).await?;
             let execution = Self::query("SELECT * FROM activity_executions WHERE id=$1")
                 .bind(rows.execution["id"].as_str().unwrap_or_default()).fetch_one(&mut **tx).await?;
             rows.execution = Rows::execution::<DB>(&execution)?;
             let mut snapshot = attempt_snapshot(&rows.attempt);
-            snapshot["last_heartbeat_at"] = json!(iso(at));
+            snapshot["last_heartbeat_at"] = json!(iso(beat));
             let mut payload = local_event(json!({
                 "activity_execution_id": rows.execution["id"],
                 "activity_attempt_id": attempt_id,
@@ -2049,7 +2053,7 @@ store_methods! {
                 "activity_type": rows.execution["activity_type"],
                 "sequence": rows.execution["sequence"],
                 "attempt_number": rows.attempt["attempt_number"],
-                "heartbeat_at": iso(at),
+                "heartbeat_at": iso(beat),
                 "activity": Self::local_snapshot(&execution)?,
                 "activity_attempt": snapshot,
             }));
@@ -2166,6 +2170,7 @@ store_methods! {
         if report["outcome"] == "timed_out" {
             return refusal("local_activity_timeout_not_due");
         }
+        let ended = Self::event_time(tx, &run_id, at).await?;
         let execution_id = execution["id"].as_str().unwrap_or_default().to_owned();
         let base = |row: &DB::Row, attempt: &Value| -> Result<Value> {
             let mut payload = local_event(json!({
@@ -2185,12 +2190,12 @@ store_methods! {
         };
         let close_attempt = |status: &'static str| {
             Self::query("UPDATE activity_attempts SET status=$1,lease_expires_at=NULL,closed_at=$2 WHERE id=$3")
-                .bind(status).bind(DB::bind_time(at)).bind(attempt_id)
+                .bind(status).bind(DB::bind_time(ended)).bind(attempt_id)
         };
         let (event_type, payload) = if report["outcome"] == "completed" {
             let result = report["result"].as_str().unwrap_or_default();
             Self::query("UPDATE activity_executions SET status='completed',result=$1,payload_codec='avro',exception=NULL,closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
-                .bind(result).bind(DB::bind_time(at)).bind(&execution_id).execute(&mut **tx).await?;
+                .bind(result).bind(DB::bind_time(ended)).bind(&execution_id).execute(&mut **tx).await?;
             close_attempt("completed").execute(&mut **tx).await?;
             let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
             let closed = Rows::attempt::<DB>(&Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(attempt_id).fetch_one(&mut **tx).await?)?;
@@ -2257,9 +2262,9 @@ store_methods! {
                 Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,non_retryable,handled,exception_class,message,file,line,trace_preview,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,'activity','activity',CASE WHEN $4='true' THEN TRUE ELSE FALSE END,FALSE,'',$5,'',0,'',$6,$7)")
                     .bind(&failure_id).bind(&run_id).bind(&execution_id).bind(if non_retryable { "true" } else { "false" })
                     .bind(super::report_columns::text(message.as_str().unwrap_or_default()).as_ref())
-                    .bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
+                    .bind(DB::bind_time(ended)).bind(DB::bind_time(ended)).execute(&mut **tx).await?;
                 Self::query("UPDATE activity_executions SET status='failed',exception=$1,closed_at=$2,close_deadline_at=NULL,heartbeat_deadline_at=NULL WHERE id=$3")
-                    .bind(exception).bind(DB::bind_time(at)).bind(&execution_id).execute(&mut **tx).await?;
+                    .bind(exception).bind(DB::bind_time(ended)).bind(&execution_id).execute(&mut **tx).await?;
                 let row = Self::query("SELECT * FROM activity_executions WHERE id=$1").bind(&execution_id).fetch_one(&mut **tx).await?;
                 let closed = Rows::attempt::<DB>(&Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(attempt_id).fetch_one(&mut **tx).await?)?;
                 let mut payload = base(&row, &closed)?;

@@ -412,7 +412,8 @@ where
             .transpose()?
             .unwrap_or(Value::Null);
         let mut payload = json!({"timer_id":timer_id,"sequence":DB::number(timer,"sequence")?,
-            "delay_seconds":DB::number(timer,"delay_seconds")?,"fire_at":DB::instant(timer,"fire_at")?,"cancelled_at":at});
+            "delay_seconds":DB::number(timer,"delay_seconds")?,"fire_at":DB::instant(timer,"fire_at")?,
+            "cancelled_at":Self::event_time(tx, run_id, at).await?});
         for key in ["sequence", "delay_seconds"] {
             if let Some(value) = scheduled[key].as_i64() {
                 payload[key] = json!(value);
@@ -453,6 +454,7 @@ where
         at: chrono::DateTime<chrono::Utc>,
         cancellation_reason: Option<&str>,
     ) -> Result<()> {
+        let at = Self::event_time(tx, run_id, at).await?;
         for activity in activities {
             let activity_id = DB::string(&activity, "id")?;
             let attempt_id = DB::optional_string(&activity, "current_attempt_id")?;

@@ -327,6 +327,7 @@ where
             }
         }
         let at = now();
+        let beat = Self::event_time(&mut tx, &run_id, at).await?;
         let expires = self.renewed_activity_lease(&run, run_closed, Some(&activity), &task, at)?;
         let policy = DB::optional_document_row(&activity, "retry_policy")?.unwrap_or(Value::Null);
         super::activity_deadlines::validate_policy(&policy)?;
@@ -335,13 +336,13 @@ where
         Self::query(
             "UPDATE activity_attempts SET last_heartbeat_at=$1,lease_expires_at=$2 WHERE id=$3",
         )
-        .bind(DB::bind_time(at))
+        .bind(DB::bind_time(beat))
         .bind(DB::bind_time(expires))
         .bind(attempt_id)
         .execute(&mut *tx)
         .await?;
         Self::query("UPDATE activity_executions SET last_heartbeat_at=$1,heartbeat_deadline_at=$2 WHERE id=$3")
-            .bind(DB::bind_time(at))
+            .bind(DB::bind_time(beat))
             .bind(DB::optional_time(heartbeat_deadline))
             .bind(&activity_id)
             .execute(&mut *tx)
@@ -360,14 +361,14 @@ where
                 .await?;
         }
         let mut payload = Self::activity_payload(&activity)?;
-        payload["activity"]["last_heartbeat_at"] = json!(at);
+        payload["activity"]["last_heartbeat_at"] = json!(beat);
         payload["activity_attempt_id"] = json!(attempt_id);
         payload["attempt_number"] = json!(DB::number(&attempt, "attempt_number")?);
         payload["progress"] = progress;
-        payload["heartbeat_at"] = json!(at);
+        payload["heartbeat_at"] = json!(beat);
         payload["lease_expires_at"] = json!(expires);
         payload["activity_attempt"] = json!({"id":attempt_id,"attempt_number":DB::number(&attempt,"attempt_number")?,
-            "status":"running","task_id":task_id,"lease_owner":body["lease_owner"],"last_heartbeat_at":at,
+            "status":"running","task_id":task_id,"lease_owner":body["lease_owner"],"last_heartbeat_at":beat,
             "lease_expires_at":expires,"started_at":DB::instant(&attempt,"started_at")?});
         Self::append(
             &mut tx,

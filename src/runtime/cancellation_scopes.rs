@@ -2940,7 +2940,7 @@ store_methods! {
                     return Err(no("cancellation_scope_timer_terminal_history_not_recorded"));
                 }
                 let request = accepted(&events, &reference.scope_id)?.ok_or_else(|| no("cancellation_scope_request_history_invalid"))?;
-                let at = now();
+                let at = Self::event_time(tx, run_id, now()).await?;
                 let mut payload = Self::timer_cancellation_payload(tx, run_id, &timer, at).await?;
                 payload["cancelled_at"] = json!(iso(at));
                 payload["cancellation_scope"] = json!({"schema": TIMER_SCOPE_SCHEMA, "workflow_run_id": run_id,
@@ -3031,7 +3031,7 @@ store_methods! {
                 if let Some(timer_id) = &timer_id {
                     payload.insert("timer_id".into(), json!(timer_id));
                 }
-                payload.insert("cancelled_at".into(), json!(iso(now())));
+                payload.insert("cancelled_at".into(), json!(iso(Self::event_time(tx, run_id, now()).await?)));
                 payload.insert("cancellation_scope".into(), json!({"schema": WAIT_SCOPE_SCHEMA, "workflow_run_id": run_id,
                     "scope_id": scope_id, "request_id": reference.request_id, "request_history_event_id": request.id,
                     "preparation_history_event_id": preparation.event_id, "cancellation": context,
@@ -3058,7 +3058,7 @@ store_methods! {
                     if DB::string(&row, "status")? != "pending" || !task.as_ref().is_some_and(|(_, status)| matches!(status.as_str(), "ready" | "leased")) {
                         return Err(no("cancellation_scope_timer_terminal_history_not_recorded"));
                     }
-                    let at = now();
+                    let at = Self::event_time(tx, run_id, now()).await?;
                     let mut payload = Self::timer_cancellation_payload(tx, run_id, &row, at).await?;
                     payload["cancelled_at"] = json!(iso(at));
                     payload["cancellation_scope"] = json!({"schema": TIMER_SCOPE_SCHEMA, "workflow_run_id": run_id,
@@ -3229,6 +3229,7 @@ store_methods! {
         scope: Option<(&str, Value)>,
         claim: Option<&str>,
     ) -> Result<(Value, String)> {
+        let ended = Self::event_time(tx, run_id, at).await?;
         let execution_id = DB::string(execution, "id")?;
         let running = DB::string(execution, "status")? == "running";
         // `retainWorkflowClaim`: a prepared local attempt's task is the
@@ -3251,7 +3252,7 @@ store_methods! {
             task.clone()
         };
         Self::query("UPDATE activity_executions SET status='cancelled',closed_at=COALESCE(closed_at,$1) WHERE id=$2")
-            .bind(DB::bind_time(at)).bind(&execution_id).execute(&mut **tx).await?;
+            .bind(DB::bind_time(ended)).bind(&execution_id).execute(&mut **tx).await?;
         let mut attempt_snapshot = Value::Null;
         if let Some(attempt) = attempt {
             let attempt_id = DB::string(attempt, "id")?;
@@ -3259,7 +3260,7 @@ store_methods! {
                 let waits = scope.is_some() && DB::optional_document_row(execution, "activity_options")?
                     .is_some_and(|options| options["cancellation_policy"] == "wait_cancellation_completed");
                 Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=CASE WHEN $1=1 THEN COALESCE(lease_expires_at,$2) ELSE NULL END,closed_at=COALESCE(closed_at,$3) WHERE id=$4")
-                    .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(&attempt_id).execute(&mut **tx).await?;
+                    .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(ended)).bind(&attempt_id).execute(&mut **tx).await?;
             }
             let attempt = Self::query("SELECT * FROM activity_attempts WHERE id=$1").bind(&attempt_id).fetch_one(&mut **tx).await?;
             attempt_snapshot = json!({"id": attempt_id, "activity_execution_id": execution_id, "task_id": DB::string(&attempt, "workflow_task_id")?,
@@ -3278,7 +3279,7 @@ store_methods! {
         }
         payload["activity_attempt_id"] = attempt.map(|attempt| DB::string(attempt, "id")).transpose()?.map_or(Value::Null, Value::from);
         payload["attempt_number"] = json!(DB::number(&cancelled, "attempt_count")?);
-        payload["cancelled_at"] = json!(DB::optional_instant(&cancelled, "closed_at")?.map_or_else(|| iso(at), iso));
+        payload["cancelled_at"] = json!(DB::optional_instant(&cancelled, "closed_at")?.map_or_else(|| iso(ended), iso));
         payload["activity_attempt"] = attempt_snapshot;
         if let Some((_, metadata)) = scope {
             payload["cancellation_scope"] = metadata;

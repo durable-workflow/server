@@ -6286,11 +6286,11 @@ where
             self.claim_external_in(tx, &prepared.reference, &prepared.uri)
                 .await?;
         }
-        let closed_at = now();
+        let closed_at = Self::event_time(tx, &run_id, now()).await?;
         Self::query("UPDATE activity_executions SET status='completed',result=$1,exception=NULL,closed_at=$2 WHERE id=$3")
             .bind(&result).bind(DB::bind_time(closed_at)).bind(&activity_id).execute(&mut **tx).await?;
         // The fenced row and these exact writes determine the snapshot.
-        // now() is whole milliseconds, preserved by every supported backend.
+        // Its time is whole milliseconds, preserved by every supported backend.
         let mut payload = Self::activity_payload_after(&activity, ActivityPayloadState::Completed(closed_at))?;
         let metadata = super::selections::activity_metadata(DB::optional_document_row(
             &activity,
@@ -6329,7 +6329,7 @@ where
             .await?;
         }
         Self::query("UPDATE activity_attempts SET status='completed',lease_expires_at=NULL,closed_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(now()))
+            .bind(DB::bind_time(closed_at))
             .bind(attempt_id)
             .execute(&mut **tx)
             .await?;

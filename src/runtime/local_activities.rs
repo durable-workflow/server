@@ -984,7 +984,7 @@ store_methods! {
         let codec = record.payload_codec.clone()
             .or(DB::optional_string(run, "payload_codec")?.filter(|codec| !codec.is_empty()))
             .unwrap_or_else(|| "avro".to_owned());
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         // Workflow #930: the normalizer bounds every timing field; the walk's
         // total is also checked, and its earliest timestamp must be one every
         // supported column type stores, before anything is written.
