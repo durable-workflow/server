@@ -188,7 +188,7 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
 
     def test_a_history_is_read_to_its_last_page(self) -> None:
         class Client:
-            def call(self, method: str, path: str, payload: object, worker: bool = False) -> tuple[int, dict]:
+            def call(self, method: str, path: str, payload: object, worker: bool = False, unanswered=None) -> tuple[int, dict]:
                 page = 2 if path.endswith("?next_page_token=a%2Bb") else 1
                 return 200, {"events": [{"sequence": page}], "next_page_token": "a+b" if page == 1 else None}
 
@@ -243,6 +243,34 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
             decided(UpdateApplied=updates("UpdateApplied", "a", "b"), UpdateCompleted=updates("UpdateCompleted", "a")),
             [("complete_update", "b"), ("complete_workflow", None)],
         )
+
+    def test_a_replica_without_an_answer_is_noted(self) -> None:
+        client = SOAK.ServerClient(["http://a", "http://b"], "tok", "default", SOAK.SoakMetrics())
+        client.call_url = lambda base, *_args, **_kwargs: (0, {}) if base == "http://a" else (200, {})
+        unanswered: list[int] = []
+        self.assertEqual(client.call("POST", "/complete", unanswered=lambda: unanswered.append(1)), (200, {}))
+        self.assertEqual(unanswered, [1])
+
+    def test_a_registration_on_its_way_counts_as_a_rotation(self) -> None:
+        client = SOAK.ServerClient("http://127.0.0.1:18081", "tok", "default", SOAK.SoakMetrics())
+        runner = SOAK.SoakRunner(
+            client=client, queue="q", shapes=("fanout",), duration_seconds=1.0, drain_seconds=1.0, concurrency=1,
+            worker_churn_seconds=0.0, duplicate_rate=0.0, restart_container=None, restart_interval=10.0, seed=1,
+        )
+        during: list[bool] = []
+
+        def register(*_args: object, **_kwargs: object) -> tuple[int, dict[str, str]]:
+            # The Server has applied the registration, and its answer is on the way.
+            if runner.worker_tokens:
+                during.append(runner._token_rotated("w-0", "first", runner._worker_epoch("w-0")))
+            return 200, {"registration_token": "second" if runner.worker_tokens else "first"}
+
+        client.call = register
+        runner._register_worker("w-0")
+        self.assertFalse(runner._token_rotated("w-0", "first", runner._worker_epoch("w-0")))
+        runner._register_worker("w-0")
+        self.assertEqual(during, [True])
+        self.assertFalse(runner._token_rotated("w-0", "second", runner._worker_epoch("w-0")))
 
     def test_record_run_trace_formats_history_and_attempts(self) -> None:
         metrics = SOAK.SoakMetrics()
@@ -343,7 +371,35 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
         rec.record_lease_poll("workflow", "wf:t1", "w-1", 2, abandon=False)
         rec.record_lease_action("workflow", "wf:t1", "complete", "w-1", 2, 200, {"recorded": True})
 
+        # A replica recorded the completion and was killed before it answered.
+        rec.record_lease_poll("workflow", "wf:t2", "w-0", 1, abandon=False)
+        rec.record_unanswered("wf:t2", "complete", "w-0", 1)
+        rec.record_lease_action(
+            "workflow", "wf:t2", "complete", "w-0", 1, 200, {"recorded": False, "reason": "already_completed"}
+        )
+        # A late request of the worker before doesn't release the task of the one that has it now.
+        rec.record_lease_poll("workflow", "wf:t3", "w-0", 1, abandon=False)
+        rec.record_lease_poll("workflow", "wf:t3", "w-1", 2, abandon=False)
+        rec.record_lease_action(
+            "workflow", "wf:t3", "complete", "w-0", 1, 409, {"reason": "lease_owner_mismatch"}, token_rotated=True
+        )
+        rec.record_unanswered("wf:t3", "complete", "w-1", 2)
+        rec.record_lease_action(
+            "workflow", "wf:t3", "complete", "w-1", 2, 200, {"recorded": False, "reason": "already_completed"}
+        )
+        # The same for a failure, whose next attempt starts before the repeat is refused.
+        rec.record_lease_poll("activity", "act:a5", "w-0", 1, abandon=False)
+        rec.record_unanswered("act:a5", "fail_retry", "w-0", 1)
+        rec.record_lease_poll("activity", "act:a5", "w-1", 2, abandon=False)
+        rec.record_lease_action("activity", "act:a5", "fail_retry", "w-0", 1, 409, {"reason": "stale_attempt"})
+        rec.record_lease_action("activity", "act:a5", "complete", "w-1", 2, 200, {"recorded": True})
+
         rendered = "\n".join(rec.render_lines()) + "\n"
+        self.assertIn(
+            "lease_op\tpoll\t0\t0\tdelivered\n# the answer to this one was lost\nlease_op\tcomplete\t0\t1\t1\taccepted\n"
+            "# refused: already_completed\nlease_op\tcomplete\t0\t1\t1\trefused\n",
+            rendered,
+        )
         self.assertIn("receipt_run\twf-soak-1", rendered)
         self.assertIn("receipt_op\tsignal\tk-sig\tgo\t-\taccepted\t1", rendered)
         self.assertIn("receipt_op\tsignal\tk-sig\tgo\t-\tretained\t1", rendered)

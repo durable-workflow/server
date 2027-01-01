@@ -31,7 +31,9 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -487,12 +489,16 @@ class ServerClient:
         *,
         worker: bool = False,
         timeout: float = 15.0,
+        unanswered: Callable[[], None] | None = None,
     ) -> tuple[int, Any]:
+        """Asks the next replica if one gives no usable answer, and then calls `unanswered`."""
         last_status, last_body = 0, {}
         for base in self._next_replica_order():
             last_status, last_body = self.call_url(
                 base, method, path, payload, worker=worker, timeout=timeout
             )
+            if unanswered is not None and last_status in TRANSIENT_HTTP_STATUSES:
+                unanswered()
             if last_status not in (0, 502, 503, 504):
                 return last_status, last_body
         return last_status, last_body
@@ -589,6 +595,7 @@ class _LeaseTaskRenderer:
         self.active_tok_by_attempt: dict[int, int] = {}
         self.next_token = 1
         self.current_attempt = 0
+        self.holder = 0
         self.task_status = "ready"
         self.run_closed = False
 
@@ -606,7 +613,7 @@ class _LeaseTaskRenderer:
         self.lines.append(f"lease_op\tregister\t{widx}\tregistered")
         self.worker_token[widx] = self.next_token
         self.next_token += 1
-        if self.task_status == "leased" and self.trace.kind == "workflow":
+        if self.task_status == "leased" and self.trace.kind == "workflow" and self.holder == widx:
             self.task_status = "ready"
 
     def _expire_current(self) -> None:
@@ -662,6 +669,8 @@ class _LeaseTaskRenderer:
             self.lines.append("lease_op\tadvance\t61")
         elif outcome == "refused" and reason in CLOSED_RUN_REASONS and not self.run_closed:
             self._emit_close("cancelled")
+        if outcome == "refused":
+            self.lines.append(f"# refused: {reason or 'without a reason'}")
         self.lines.append(f"lease_op\t{op}\t{widx}\t{claim_tok}\t{attempt_num}\t{outcome}")
         if outcome == "accepted":
             if op == "fail_retry":
@@ -682,15 +691,25 @@ class _LeaseTaskRenderer:
             )
             stream = [ev for _, ev in ordered]
 
+        recorded = "stale_attempt" if self.trace.kind == "activity" else "already_completed"
+        repeated = {(op, attempt) for op, _, attempt, outcome, reason, _ in stream if outcome == "refused" and reason == recorded}
+        repeated -= {(op, attempt) for op, _, attempt, outcome, _, _ in stream if outcome == "accepted"}
         for op, wid_str, attempt_num, outcome, reason, token_rotated in stream:
             if op == "close":
                 self._emit_close(reason)
+            elif op == "unanswered":
+                # A kill took the answer. If a repeat is refused as one, the Server had
+                # recorded the request. Wrong guesses show: another attempt would follow.
+                if (reason, attempt_num) in repeated and self.task_status == "leased" and attempt_num == self.current_attempt:
+                    self.lines.append("# the answer to this one was lost")
+                    self._emit_action(reason, wid_str, attempt_num, "accepted", "", False)
             elif op == "poll":
                 widx, tok = self._ensure_worker(wid_str)
                 self._sync_attempt_before_poll(attempt_num, widx)
                 self.lines.append(f"lease_op\tpoll\t{widx}\t0\t{outcome}")
                 self.current_attempt += 1
                 self.active_tok_by_attempt[attempt_num] = tok
+                self.holder = widx
                 self.task_status = "leased"
             else:
                 self._emit_action(op, wid_str, attempt_num, outcome, reason, token_rotated)
@@ -799,6 +818,12 @@ class SoakTraceRecorder:
                 self._lease_tasks[task_key] = trace
             trace.events.append((action, worker_id, attempt_num, outcome, reason, token_rotated))
 
+    def record_unanswered(self, task_key: str, action: str, worker_id: str, attempt_num: int) -> None:
+        with self._lock:
+            trace = self._lease_tasks.get(task_key)
+            if trace is not None:
+                trace.events.append(("unanswered", worker_id, attempt_num, "", action, False))
+
     def record_lease_close(self, task_key: str, mode: str = "cooperatively_cancelled") -> None:
         with self._lock:
             trace = self._lease_tasks.get(task_key)
@@ -872,7 +897,8 @@ class SoakRunner:
         self.records: list[RunRecord] = []
         self.worker_tokens_lock = threading.Lock()
         self.worker_tokens: dict[str, str] = {}
-        self.worker_reg_epoch: dict[str, int] = {}
+        self.registrations_sent: dict[str, int] = {}
+        self.registrations_answered: dict[str, int] = {}
         self.worker_last_hb: dict[str, float] = {}
         self.poll_counter_lock = threading.Lock()
         self.poll_counter = 0
@@ -888,7 +914,14 @@ class SoakRunner:
 
     def _register_worker(self, worker_id: str) -> str | None:
         with self.worker_tokens_lock:
-            self.worker_reg_epoch[worker_id] = self.worker_reg_epoch.get(worker_id, 0) + 1
+            self.registrations_sent[worker_id] = self.registrations_sent.get(worker_id, 0) + 1
+        try:
+            return self._send_registration(worker_id)
+        finally:
+            with self.worker_tokens_lock:
+                self.registrations_answered[worker_id] = self.registrations_answered.get(worker_id, 0) + 1
+
+    def _send_registration(self, worker_id: str) -> str | None:
         status, body = self.client.call(
             "POST",
             "/api/worker/register",
@@ -963,13 +996,15 @@ class SoakRunner:
 
     def _worker_epoch(self, worker_id: str) -> int:
         with self.worker_tokens_lock:
-            return self.worker_reg_epoch.get(worker_id, 0)
+            return self.registrations_answered.get(worker_id, 0)
 
     def _token_rotated(self, worker_id: str, token: str, start_epoch: int) -> bool:
+        """Whether the worker registered again since `start_epoch`. A registration on
+        its way at that time counts: the Server may have applied it before it answers."""
         with self.worker_tokens_lock:
             return (
                 self.worker_tokens.get(worker_id) != token
-                or self.worker_reg_epoch.get(worker_id, 0) != start_epoch
+                or self.registrations_sent.get(worker_id, 0) != start_epoch
             )
 
     def _get_token(self, worker_id: str) -> str:
@@ -1043,6 +1078,7 @@ class SoakRunner:
             f"/api/worker/workflow-tasks/{task_id}/complete",
             complete_payload,
             worker=True,
+            unanswered=partial(self.trace_recorder.record_unanswered, wf_task_key, "complete", worker_id, int(attempt)),
         )
         if self.record_trace:
             self.trace_recorder.record_lease_action(
@@ -1412,6 +1448,7 @@ class SoakRunner:
                     },
                 },
                 worker=True,
+                unanswered=partial(self.trace_recorder.record_unanswered, act_task_key, "fail_retry", worker_id, attempt_num),
             )
             if self.record_trace:
                 self.trace_recorder.record_lease_action(
@@ -1439,6 +1476,7 @@ class SoakRunner:
             f"/api/worker/activity-tasks/{task_id}/complete",
             complete_body,
             worker=True,
+            unanswered=partial(self.trace_recorder.record_unanswered, act_task_key, "complete", worker_id, attempt_num),
         )
         if self.record_trace:
             self.trace_recorder.record_lease_action(
@@ -1484,10 +1522,11 @@ class SoakRunner:
         *,
         worker: bool = False,
         attempts: int = 20,
+        unanswered: Callable[[], None] | None = None,
     ) -> tuple[int, Any]:
         status, body = 0, {}
         for _ in range(attempts):
-            status, body = self.client.call(method, path, payload, worker=worker)
+            status, body = self.client.call(method, path, payload, worker=worker, unanswered=unanswered)
             if status not in (0, 500, 502, 503, 504):
                 return status, body
             time.sleep(0.25)
