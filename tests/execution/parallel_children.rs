@@ -246,7 +246,7 @@ async fn flat_children_keep_original_ids_out_of_order_results_and_one_cold_barri
 }
 
 #[tokio::test]
-async fn failed_cancelled_and_terminated_members_wake_immediately_without_reopening_on_success() {
+async fn failed_cancelled_and_terminated_members_wake_immediately_and_so_does_a_later_success() {
     for close in ["fail", "cancel", "terminate"] {
         let database = TestDatabase::new().await;
         let runtime = database.open().await.unwrap();
@@ -289,22 +289,18 @@ async fn failed_cancelled_and_terminated_members_wake_immediately_without_reopen
             scheduled(&resumed["history_events"])[0]["child_call_id"]
         );
         assert!(event["payload"]["failure_id"].is_string());
-        // A waiting acknowledgment lets the successful sibling test the closed
-        // barrier without a ready task accidentally coalescing a second wakeup.
+        // The workflow may wait for the other child by itself.
         let waiting = request(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", resumed["task_id"].as_str().unwrap()),
             json!({"lease_owner":resumed["lease_owner"],"workflow_task_attempt":resumed["workflow_task_attempt"],
                 "failure":{"type":"WorkflowTaskWaitingForHistory","message":"retaining failed barrier"}})).await;
         assert_eq!(waiting.0, StatusCode::OK, "{}", waiting.1);
         assert_eq!(finish_task(&app, &second, done(42)).await.0, StatusCode::OK);
-        assert!(poll(&app, "parent-worker", "workflow").await.is_null());
         let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
         check_paths(&history, &commands);
         let summary = observation(&app, &run).await;
         assert_eq!(summary["summary_state"], "observed", "{close}: {summary}");
-        assert_eq!(
-            summary["liveness_state"], "repair_needed",
-            "{close}: {summary}"
-        );
+        assert_eq!(summary["liveness_state"], "workflow_task_ready", "{close}: {summary}");
+        assert!(poll(&app, "parent-worker", "workflow").await.is_object(), "{close}");
         runtime.close().await;
         database.remove().await;
     }

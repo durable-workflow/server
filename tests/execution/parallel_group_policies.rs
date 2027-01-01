@@ -127,12 +127,12 @@ async fn explicit_propagate_is_recorded_per_frame_and_survives_a_cold_reopen() {
     assert_eq!(slow["activity_execution_id"], scheduled[0]["payload"]["activity_execution_id"]);
     assert_eq!(fast["activity_execution_id"], scheduled[1]["payload"]["activity_execution_id"]);
     // The first recorded failure wakes the workflow without waiting for the
-    // open sibling. A later sibling result wakes nothing.
+    // open sibling. That task takes a later sibling's result along.
     let failed = fail_activity(&app, &fast).await;
     assert_eq!(failed.0, StatusCode::OK, "{}", failed.1);
     let late = complete_activity(&app, &slow).await;
     assert_eq!(late.0, StatusCode::OK, "{}", late.1);
-    assert_eq!(late.1["next_task_id"], Value::Null, "{}", late.1);
+    assert_eq!(late.1["next_task_id"], failed.1["next_task_id"], "{}", late.1);
     let resumed = poll(&app, "policy-worker", "workflow").await;
     assert!(resumed.is_object(), "the first failure wakes the workflow");
     let delivered = resumed["history_events"].as_array().unwrap();
@@ -933,10 +933,11 @@ async fn cancel_remaining_records_open_siblings_before_the_only_wake() {
         assert_eq!(consumed["payload"], recorded["payload"], "replay preserves every recorded failure and cancellation");
     }
     let late = complete_activity(&app, abandoned).await;
-    assert_eq!((late.0, &late.1["next_task_id"]), (StatusCode::OK, &Value::Null));
+    assert_eq!(late.0, StatusCode::OK);
+    assert!(late.1["next_task_id"].is_string(), "the workflow may wait for this member by itself: {}", late.1);
     let finished = cooperative_group_finish(&app, &resumed, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
     assert_eq!(finished.0, StatusCode::OK, "{}", finished.1);
-    assert!(cooperative_group_poll(&app, worker, "test", "workflow").await.is_null(), "the late result never creates a second wake");
+    assert!(cooperative_group_poll(&app, worker, "test", "workflow").await.is_null(), "the run has ended");
     second.close().await;
     database.remove().await;
 }
@@ -1138,7 +1139,7 @@ async fn propagate_wakes_at_the_first_failure_where_settle_waits() {
         let failed = fail_activity(&app, &second).await;
         assert_eq!(failed.1["next_task_id"].is_string(), wakes_at_failure, "{policy}: {}", failed.1);
         let completed = complete_activity(&app, &first).await;
-        assert_eq!(completed.1["next_task_id"].is_string(), !wakes_at_failure, "{policy}: {}", completed.1);
+        assert!(completed.1["next_task_id"].is_string(), "{policy}: {}", completed.1);
         runtime.close().await;
         database.remove().await;
     }
@@ -1374,4 +1375,202 @@ async fn cancel_scope_after_group(member: &str, how: ScopeRequest) {
     assert_eq!(status, StatusCode::OK, "{case}: {body}");
     runtime.close().await;
     database.remove().await;
+}
+
+/// The cancellation of a run or a scope ends the group that the workflow waits
+/// for. A child of the group ends later, and the members that the cancellation
+/// has ended don't stand in its way.
+#[tokio::test]
+async fn a_child_ends_after_the_cancellation_has_ended_its_group() {
+    for scoped in [false, true] {
+        for members in [&["child", "condition"][..], &["child", "timer"], &["child", "activity"], &["child", "child"],
+            // Two runs in which PHP's random programs found the fault (Server #2386).
+            &["child", "timer", "timed condition"], &["child", "timer", "timed condition", "nested child", "nested timer"]]
+        {
+            end_child_after_cancellation(members, scoped).await;
+        }
+    }
+}
+
+async fn end_child_after_cancellation(members: &[&str], scoped: bool) {
+    let case = format!("{members:?}, scoped: {scoped}");
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let declared = json!({"capabilities": [FLAG, "cooperative_cancellation"],
+        "capability_manifest": {(FLAG): {"supported": true, "version": 1, "policies": ["cancel_remaining"]}}});
+    let registered = register_declared(&app, "parent", &declared).await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "kid", "task_queue": "children",
+        "runtime": "php", "supported_workflow_types": ["child"], "supported_activity_types": [],
+        "capabilities": ["cooperative_cancellation"]}), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let call = async |task: &Value, route: &str, extra: Value| {
+        let mut body = json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap()), body, "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{case}, {route}: {body}");
+        body
+    };
+
+    let run = start(&app, "cancelled-group").await;
+    let first = cooperative_group_poll(&app, "parent", "test", "workflow").await;
+    let (scope, base) = if scoped {
+        (call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await["scope_id"].clone(), 2)
+    } else {
+        (Value::Null, 1)
+    };
+    let children = members.iter().filter(|member| member.ends_with("child")).count();
+    let kind = if children == members.len() { "child" } else { "mixed" };
+    let frame = |base: usize, size: usize, index: usize| json!({
+        "parallel_group_id": format!("parallel-{}:{base}:{size}", if kind == "child" { "children" } else { "calls" }),
+        "parallel_group_kind": kind, "parallel_group_base_sequence": base, "parallel_group_size": size,
+        "parallel_group_index": index, "parallel_group_policy": "cancel_remaining"});
+    let outer = members.iter().filter(|member| !member.starts_with("nested")).count();
+    let commands: Vec<Value> = members.iter().enumerate().map(|(index, member)| {
+        let mut command = match member.trim_start_matches("nested ") {
+            "timer" => json!({"type": "start_timer", "delay_seconds": 600}),
+            "activity" => json!({"type": "schedule_activity", "activity_type": "echo_activity", "arguments": envelope(Payload::Array(vec![]))}),
+            "condition" => json!({"type": "open_condition_wait", "condition_key": "approval"}),
+            "timed condition" => json!({"type": "open_condition_wait", "condition_key": "approval", "timeout_seconds": 600}),
+            _ => json!({"type": "start_child_workflow", "workflow_type": "child", "queue": "children",
+                "cancellation_policy": "try_cancel", "arguments": envelope(Payload::Array(vec![]))}),
+        };
+        let mut path = vec![frame(base, members.len(), index)];
+        if index >= outer {
+            path.push(frame(base + outer, members.len() - outer, index - outer));
+        }
+        command.as_object_mut().unwrap().extend(path.last().unwrap().as_object().unwrap().clone());
+        command["parallel_group_path"] = json!(path);
+        if scoped {
+            command["cancellation_scope_id"] = scope.clone();
+        }
+        command
+    }).collect();
+    call(&first, "complete", json!({"commands": commands})).await;
+
+    let (status, requested) = request(&app, "POST", "/api/workflows/cancelled-group/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{case}: {requested}");
+    let resume = cooperative_group_poll(&app, "parent", "test", "workflow").await;
+    let mut at = json!({"request_id": requested["cancellation_request"]["request_id"], "sequence": base, "call_kind": "parallel", "sequence_span": members.len()});
+    if scoped {
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let request = history.as_array().unwrap().iter().find(|event| event["event_type"] == "CancellationScopeRequested").unwrap();
+        at["request_id"] = request["payload"]["request_id"].clone();
+        at["scope_id"] = scope.clone();
+        call(&resume, "cancellation-scopes/prepare", at.clone()).await;
+        call(&resume, "cancellation-scopes/deliver", at).await;
+    } else {
+        call(&resume, "deliver-cancellation", at).await;
+    }
+    // The cleanup goes on while the children end.
+    call(&resume, "complete", json!({"commands": [{"type": "start_timer", "delay_seconds": 600}]})).await;
+    for _ in 0..children {
+        let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let kid = cooperative_group_poll(&app, "kid", "children", "workflow").await;
+        call(&kid, "complete", json!({"commands": [{"type": "fail_workflow", "message": "cancelled"}]})).await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let (old, new) = history.as_array().unwrap().split_at(before.as_array().unwrap().len());
+        assert_eq!(old, before.as_array().unwrap().as_slice(), "{case}");
+        let new: Vec<_> = new.iter().map(|event| event["event_type"].as_str().unwrap()).collect();
+        assert!(matches!(new[..], ["ChildRunCancelled" | "ChildRunFailed"]), "{case}: only the child's end is recorded: {new:?}");
+    }
+    assert!(!cooperative_group_poll(&app, "parent", "test", "workflow").await.is_null(), "{case}: the cleanup may wait for the child");
+    runtime.close().await;
+    database.remove().await;
+}
+
+/// A workflow can go on waiting for one member after its group has ended, by a
+/// failure or by a cancellation. TypeScript documents that. The end of this
+/// member then has to wake it, whatever the other members do.
+#[tokio::test]
+async fn a_member_is_awaited_alone_after_its_group() {
+    let mut asleep = Vec::new();
+    for policy in [None, Some("propagate"), Some("cancel_remaining"), Some("settle")] {
+        for awaited in ["activity", "child"] {
+            for cancelled in [false, true] {
+                // A settled group doesn't end with a failure.
+                if (cancelled || policy != Some("settle")) && !member_alone_wakes(policy, awaited, cancelled).await {
+                    asleep.push((policy, awaited, cancelled));
+                }
+            }
+        }
+    }
+    assert!(asleep.is_empty(), "the workflow sleeps on after the member's end: {asleep:?}");
+}
+
+async fn member_alone_wakes(policy: Option<&str>, awaited: &str, cancelled: bool) -> bool {
+    let case = format!("{policy:?}, {awaited}, cancelled: {cancelled}");
+    let database = TestDatabase::new().await;
+    let runtime = database.open().await.unwrap();
+    let app = router(runtime.clone());
+    let policies: Vec<_> = policy.into_iter().collect();
+    let declared = json!({"capabilities": [FLAG, "cooperative_cancellation"],
+        "capability_manifest": {(FLAG): {"supported": true, "version": 1, "policies": if policies.is_empty() { vec!["propagate"] } else { policies }}}});
+    let registered = register_declared(&app, "parent", &declared).await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{case}: {}", registered.1);
+    let (status, body) = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id": "kid", "task_queue": "children",
+        "runtime": "php", "supported_workflow_types": ["child"], "supported_activity_types": [],
+        "capabilities": ["cooperative_cancellation"]}), "1.20").await;
+    assert_eq!(status, StatusCode::CREATED, "{case}: {body}");
+
+    start(&app, "member-alone").await;
+    let first = cooperative_group_poll(&app, "parent", "test", "workflow").await;
+    let activity = |cancellation: &str| json!({"type": "schedule_activity", "activity_type": "echo_activity", "cancellation_policy": cancellation,
+        "schedule_to_close_timeout": 600, "arguments": envelope(Payload::Array(vec![]))});
+    let member = if awaited == "activity" { activity("abandon") } else {
+        json!({"type": "start_child_workflow", "workflow_type": "child", "queue": "children", "cancellation_policy": "abandon",
+            "arguments": envelope(Payload::Array(vec![]))})
+    };
+    let commands: Vec<Value> = [activity("try_cancel"), json!({"type": "start_timer", "delay_seconds": 600}), member].into_iter().enumerate()
+        .map(|(index, command)| {
+            let mut command = mixed(index as i64, 3, policy.unwrap_or_default(), command);
+            if policy.is_none() {
+                command.as_object_mut().unwrap().remove("parallel_group_policy");
+                command["parallel_group_path"][0].as_object_mut().unwrap().remove("parallel_group_policy");
+            }
+            command
+        }).collect();
+    let admitted = cooperative_group_finish(&app, &first, json!(commands)).await;
+    assert_eq!(admitted.0, StatusCode::OK, "{case}: {}", admitted.1);
+    let failing = cooperative_group_poll(&app, "parent", "test", "activity").await;
+
+    let task = if cancelled {
+        let (status, requested) = request(&app, "POST", "/api/workflows/member-alone/cancel", json!({"cleanup_timeout_seconds": 300})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{case}: {requested}");
+        let task = cooperative_group_poll(&app, "parent", "test", "workflow").await;
+        let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/deliver-cancellation", task["task_id"].as_str().unwrap()),
+            json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
+                "request_id": requested["cancellation_request"]["request_id"], "sequence": 1, "call_kind": "parallel", "sequence_span": 3}), "1.20").await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        task
+    } else {
+        let failed = fail_activity(&app, &failing).await;
+        assert_eq!(failed.0, StatusCode::OK, "{case}: {}", failed.1);
+        cooperative_group_poll(&app, "parent", "test", "workflow").await
+    };
+    // The workflow catches what ended the group and waits for the member.
+    let (status, body) = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", task["task_id"].as_str().unwrap()),
+        json!({"lease_owner": task["lease_owner"], "workflow_task_attempt": task["workflow_task_attempt"],
+            "failure": {"type": "WorkflowTaskWaitingForHistory", "message": "Workflow task waiting for scheduled history."}}), "1.20").await;
+    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    assert!(cooperative_group_poll(&app, "parent", "test", "workflow").await.is_null(), "{case}: nothing has ended yet");
+
+    if awaited == "activity" {
+        let member = cooperative_group_poll(&app, "parent", "test", "activity").await;
+        let completed = complete_activity(&app, &member).await;
+        assert_eq!(completed.0, StatusCode::OK, "{case}: {}", completed.1);
+    } else {
+        let kid = cooperative_group_poll(&app, "kid", "children", "workflow").await;
+        let completed = cooperative_group_finish(&app, &kid, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
+        assert_eq!(completed.0, StatusCode::OK, "{case}: {}", completed.1);
+    }
+    let woken = cooperative_group_poll(&app, "parent", "test", "workflow").await;
+    let end = if awaited == "activity" { "ActivityCompleted" } else { "ChildRunCompleted" };
+    if !woken.is_null() {
+        assert_eq!(woken["history_events"].as_array().unwrap().last().unwrap()["event_type"], end, "{case}");
+    }
+    runtime.close().await;
+    database.remove().await;
+    !woken.is_null()
 }
