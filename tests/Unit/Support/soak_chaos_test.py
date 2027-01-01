@@ -460,6 +460,82 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
             )
 
 
+class TraceOrderTests(unittest.TestCase):
+    """The order of a task's requests in the trace, when their answers arrive in another one."""
+
+    def setUp(self) -> None:
+        self.rec = SOAK.SoakTraceRecorder()
+        self.addCleanup(vars(SOAK.LAST_REQUEST).clear)
+
+    def at(self, began: float, ended: float) -> object:
+        SOAK.LAST_REQUEST.began, SOAK.LAST_REQUEST.ended = began, ended
+        return self.rec
+
+    def assert_trace(self, expected: list[str], fits: bool) -> None:
+        lines = self.rec.render_lines()
+        self.assertEqual([line.replace("\t", " ").removeprefix("lease_op ") for line in lines[2:]], expected)
+        lake = shutil.which("lake")
+        if lake:
+            proc = subprocess.run(
+                [lake, "exe", "trace_check", "-"],
+                cwd=ROOT / "formal",
+                input="\n".join(lines) + "\n",
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode == 0, fits, f"{proc.stdout}\n{proc.stderr}")
+
+    def completion_that_closes_the_run(self, began: float) -> None:
+        """Worker 1 completes attempt 2, and the refusal of worker 0's attempt 1 arrives at 5.0."""
+        self.at(0.0, 0.1).record_lease_poll("workflow", "wf:t", "w-0", 1)
+        self.at(1.0, 1.1).record_lease_poll("workflow", "wf:t", "w-1", 2)
+        self.at(4.0, 5.0).record_lease_action("workflow", "wf:t", "complete", "w-0", 1, 409, {"reason": "run_closed"})
+        self.at(began, 6.0).record_lease_action("workflow", "wf:t", "complete", "w-1", 2, 200, {"recorded": True})
+
+    def test_a_completion_comes_before_the_refusals_of_the_run_it_closed(self) -> None:
+        self.completion_that_closes_the_run(began=4.9)
+        self.assert_trace(
+            ["register 0 registered", "poll 0 0 delivered", "register 1 registered", "advance 61", "expire accepted",
+             "poll 1 0 delivered", "complete 1 2 2 accepted", "close cancelled accepted", "# refused: run_closed",
+             "complete 0 1 1 refused"],
+            fits=True,
+        )
+
+    def test_a_completion_that_began_after_the_run_was_closed_stays_a_fault(self) -> None:
+        self.completion_that_closes_the_run(began=5.1)
+        self.assert_trace(
+            ["register 0 registered", "poll 0 0 delivered", "register 1 registered", "advance 61", "expire accepted",
+             "poll 1 0 delivered", "close cancelled accepted", "# refused: run_closed", "complete 0 1 1 refused",
+             "complete 1 2 2 accepted"],
+            fits=False,
+        )
+
+    def failure_that_leads_to_attempt_2(self, began: float) -> None:
+        """Worker 0 fails attempt 1, and worker 1's poll returns attempt 2 at 5.0."""
+        self.at(0.0, 0.1).record_lease_poll("activity", "act:a", "w-0", 1)
+        self.at(4.0, 5.0).record_lease_poll("activity", "act:a", "w-1", 2)
+        self.at(5.1, 5.2).record_lease_action("activity", "act:a", "heartbeat", "w-1", 2, 200, {})
+        self.at(began, 6.0).record_lease_action("activity", "act:a", "fail_retry", "w-0", 1, 200, {"recorded": True})
+
+    def test_a_failure_comes_before_the_poll_of_its_retry(self) -> None:
+        self.failure_that_leads_to_attempt_2(began=4.9)
+        self.assert_trace(
+            ["register 0 registered", "poll 0 0 delivered", "fail_retry 0 1 1 accepted", "register 1 registered",
+             "poll 1 0 delivered", "heartbeat 1 2 2 accepted"],
+            fits=True,
+        )
+
+    def test_a_failure_that_began_after_the_next_attempt_stays_a_fault(self) -> None:
+        self.failure_that_leads_to_attempt_2(began=5.05)
+        self.assert_trace(
+            ["register 0 registered", "poll 0 0 delivered", "register 1 registered", "advance 61", "expire accepted",
+             "poll 1 0 delivered", "heartbeat 1 2 2 accepted", "fail_retry 0 1 1 accepted"],
+            fits=False,
+        )
+
+
 class VultrSoakControllerTests(unittest.TestCase):
     def _run_controller(self, extra_env: dict[str, str], mode: str = "soak") -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as tmp:
