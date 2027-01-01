@@ -4760,6 +4760,7 @@ where
                 "outcome":"failed","recorded":true,"reason":null,"next_task_id":next_task_id}),
             );
         }
+        let given = super::claims::given_history(&payload, &body, DB::number(&run, "last_history_sequence")?)?;
         Self::record_task_inputs(&mut tx, &run_id, task_id, &payload).await?;
         if let Some(handle) = selection_handle {
             Self::record_child_selection_await(&mut tx, &run_id, task_id, handle).await?;
@@ -4775,7 +4776,7 @@ where
         }
         Self::query("UPDATE workflow_tasks SET status='completed',lease_expires_at=NULL,payload=$1 WHERE id=$2")
             .bind(DB::document(&payload)).bind(task_id).execute(&mut *tx).await?;
-        Self::wake_after_wait(&mut tx, &run, &task, &payload).await?;
+        Self::wake_after_wait(&mut tx, &run, &task, &payload, given).await?;
         if let Some(ordinal) = turn {
             Self::advance_workflow_turn(&mut tx, &run_id, ordinal, task_id).await?;
         }
@@ -4796,12 +4797,13 @@ where
     /// The run waits after `task`, which has just ended without a command: its
     /// worker waits for history, or a local activity's retry isn't due yet.
     /// What came while the worker had the task gets the run its next one.
-    /// `payload` is what the task holds by now.
-    pub(super) async fn wake_after_wait(tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, payload: &Value) -> Result<()> {
+    /// `payload` is what the task holds by now, and `given` the last event that
+    /// the workflow knew.
+    pub(super) async fn wake_after_wait(tx: &mut Transaction<'_, DB>, run: &DB::Row, task: &DB::Row, payload: &Value, given: i64) -> Result<()> {
         let (run_id, task_id, queue) = (DB::string(run, "id")?, DB::string(task, "id")?, DB::string(run, "queue")?);
         // A run in its first task is `pending`, and its timers don't fire then.
-        Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(now())).bind(&run_id).execute(&mut **tx).await?;
+        Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1,seen_through=$2 WHERE id=$3")
+            .bind(DB::bind_time(now())).bind(given).bind(&run_id).execute(&mut **tx).await?;
         // The worker has accepted the run like one that completes a task. A run
         // that started before its worker registered learns here which signals it
         // takes, and gets the next one's task.
@@ -5358,6 +5360,7 @@ where
         let run = Self::active_run(&mut tx, &run_id)
             .await
             .map_err(|error| Self::not_recorded(&task, &body, error))?;
+        let given = super::claims::given_history(&DB::document_row(&task, "payload")?, &body, DB::number(&run, "last_history_sequence")?)?;
         // A boundary past the run's history has no tail to continue it.
         if let Some(request) = tail
             && request.after_sequence > DB::number(&run, "last_history_sequence")?
@@ -5672,11 +5675,12 @@ where
         }
         // PHP's executor leaves every run a completed task did not close
         // waiting, even when the task recorded only markers or side effects.
-        if matches!(run_status.as_str(), "pending" | "running") {
-            Self::query("UPDATE workflow_runs SET status='waiting' WHERE id=$1 AND status IN ('pending','running')")
-                .bind(&run_id)
-                .execute(&mut *tx)
-                .await?;
+        // An end that is held back counts as not reached: what the workflow
+        // knew at its last wait stays.
+        if Self::open_run_status(&run_status) {
+            let held = commands.iter().any(is_terminal);
+            let known = if held { DB::number(&run, super::claims::SEEN_THROUGH)? } else { given };
+            Self::leave_run_waiting(&mut tx, &run_id, known).await?;
             run_status = "waiting".into();
         }
         if let Some(worker) = &worker {

@@ -14,6 +14,7 @@
 //! - an update that this worker has no handler for, and what arrived after it.
 mod withdrawal;
 
+use super::claims::SEEN_THROUGH;
 use super::follow_up_census::MessageCensus;
 use super::store::now;
 use super::transaction::Transaction;
@@ -246,7 +247,7 @@ store_methods! {
                     }
                     let wait = took.waits.signal_wait(&message.name, wait_id.as_deref())
                         .map(|wait| (wait.id.clone(), wait.sequence, took.waits.signal_opening(&message.name, &wait.id)));
-                    let event = Self::apply_signal(tx, &run_id, &task_id, &message, wait_id.as_deref(), wait.as_ref()).await?;
+                    let event = Self::apply_signal(tx, run, &task_id, &message, wait_id.as_deref(), wait.as_ref()).await?;
                     if wait.is_some() {
                         // That wait has ended, and maybe others of its race.
                         takes = None;
@@ -270,9 +271,10 @@ store_methods! {
     /// `wait`: the signal wait that takes it, with its workflow sequence. A
     /// signal that a handler or a condition reads has none.
     async fn apply_signal(
-        tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, message: &Message, reserved: Option<&str>,
+        tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, message: &Message, reserved: Option<&str>,
         wait: Option<&(String, Option<i64>, Option<&super::wait_history::Opening>)>,
     ) -> Result<String> {
+        let run_id = &DB::string(run, "id")?;
         let at = Self::event_time(tx, run_id, now()).await?;
         let sequence = wait.and_then(|(_, sequence, _)| *sequence);
         Self::query("UPDATE workflow_commands SET applied_at=$1 WHERE id=$2").bind(DB::bind_time(at)).bind(&message.command_id)
@@ -280,7 +282,8 @@ store_methods! {
         Self::query("UPDATE workflow_signal_records SET status='applied',signal_wait_id=$1,workflow_sequence=$2,applied_at=$3,closed_at=$4 WHERE id=$5")
             .bind(wait.map(|(id, ..)| id.as_str()).or(reserved)).bind(DB::optional_integer(sequence)).bind(DB::bind_time(at))
             .bind(DB::bind_time(at)).bind(&message.id).execute(&mut **tx).await?;
-        let mut payload = json!({"workflow_command_id": message.command_id, "signal_id": message.id, "signal_name": message.name});
+        let mut payload = json!({"workflow_command_id": message.command_id, "signal_id": message.id, "signal_name": message.name,
+            SEEN_THROUGH: DB::number(run, SEEN_THROUGH)?});
         let Some((wait_id, _, opening)) = wait else {
             return Self::append_application(tx, run_id, task_id, "SignalApplied", payload, &message.command_id).await;
         };
@@ -311,7 +314,7 @@ store_methods! {
         Self::append_application(tx, &run_id, task_id, "UpdateApplied", json!({
             "workflow_command_id": message.command_id, "update_id": message.id,
             "workflow_instance_id": DB::string(run, "workflow_instance_id")?, "workflow_run_id": run_id,
-            "update_name": message.name, "sequence": sequence, "arguments": wire(arguments),
+            "update_name": message.name, "sequence": sequence, "arguments": wire(arguments), SEEN_THROUGH: DB::number(run, SEEN_THROUGH)?,
         }), &message.command_id).await
     }
 

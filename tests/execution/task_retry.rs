@@ -19,6 +19,7 @@ pub(super) async fn report(app: &Router, task: &Value, body: Value) -> (StatusCo
 }
 
 pub(super) async fn rows(database: &TestDatabase, sql: &'static str) -> i64 {
+    use sqlx::Row as _;
     // Counted after the projections of what the test did before it.
     summaries_settled(database).await;
     match database {
@@ -38,7 +39,9 @@ pub(super) async fn rows(database: &TestDatabase, sql: &'static str) -> i64 {
                 .connect_with(options.as_ref().clone())
                 .await
                 .unwrap();
-            let count = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            let row = sqlx::query(sql).fetch_one(&pool).await.unwrap();
+            // A count has 64 bits, a column of a table can have 32.
+            let count = row.try_get(0).unwrap_or_else(|_| row.get::<i32, _>(0).into());
             pool.close().await;
             count
         }
@@ -47,7 +50,8 @@ pub(super) async fn rows(database: &TestDatabase, sql: &'static str) -> i64 {
                 .connect_with(options.as_ref().clone())
                 .await
                 .unwrap();
-            let count = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            let row = sqlx::query(sql).fetch_one(&pool).await.unwrap();
+            let count = row.try_get(0).unwrap_or_else(|_| row.get::<u32, _>(0).into());
             pool.close().await;
             count
         }

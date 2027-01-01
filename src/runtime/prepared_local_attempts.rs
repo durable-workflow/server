@@ -633,7 +633,8 @@ store_methods! {
             return Ok((StatusCode::CONFLICT, super::cancellation_scopes::enveloped(json!({"reason": reason}))));
         }
         let answer = if recover {
-            self.recover_in(&mut tx, &task, &owner, task_attempt, sequence, raw, &external).await?
+            let given = Self::given(&mut tx, &task, &body).await?;
+            self.recover_in(&mut tx, &task, &owner, task_attempt, sequence, raw, &external, given).await?
         } else {
             self.prepare_in(&mut tx, &task, &claim, &owner, task_attempt, sequence, &worker_attempt_id, raw, &external).await?
         };
@@ -1295,7 +1296,7 @@ store_methods! {
         // records it, and the refusal names that event.
         if instant(&execution["schedule_to_close_deadline_at"]).is_some_and(|deadline| at >= deadline) {
             let previous_id = previous["id"].as_str().unwrap_or_default();
-            let (event_id, event_type) = Self::settle_local(tx, run, &task_id, execution_row, previous_id, Some("schedule_to_close"), None, at).await?;
+            let (event_id, event_type) = Self::settle_local(tx, run, &task_id, execution_row, previous_id, Some("schedule_to_close"), None, at, 0).await?;
             let mut refusal = refused_preparation("local_activity_deadline_expired");
             refusal["event_id"] = json!(event_id);
             refusal["event_type"] = json!(event_type);
@@ -1320,8 +1321,9 @@ store_methods! {
     /// attempt its lost original claim left running, as interrupted or timed
     /// out, and `local_recovery` on that event is the receipt. Recovery fences
     /// publication; it does not prove the callback stopped.
+    #[allow(clippy::too_many_arguments)]
     async fn recover_in(&self, tx: &mut Transaction<'_, DB>, task: &DB::Row, owner: &str, task_attempt: i64, sequence: i64,
-        raw: &Value, external: &PreparedCommands) -> Result<Value>
+        raw: &Value, external: &PreparedCommands, given: i64) -> Result<Value>
     {
         let refusal = |reason: &str| Ok(refused_recovery(reason));
         let Some(descriptor) = descriptor(raw, external) else {
@@ -1458,13 +1460,20 @@ store_methods! {
         Self::query("UPDATE activity_attempts SET status='expired',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE id=$2")
             .bind(DB::bind_time(Self::event_time(tx, &run_id, at).await?)).bind(&attempt_id).execute(&mut **tx).await?;
         let kind = local_timeout_kind::<DB>(&execution_row, at)?;
-        Self::settle_local(tx, &run, &task_id, &execution_row, &attempt_id, kind, Some(("local_recovery", recovery)), at).await?;
+        Self::settle_local(tx, &run, &task_id, &execution_row, &attempt_id, kind, Some(("local_recovery", recovery)), at, given).await?;
         let Some((event_id, event_type, payload, event_task, recorded_at)) =
             Self::recovery_event(tx, &run_id, &task_id, task_attempt, owner, sequence).await?
         else {
             return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "local_activity_recovery_unrecorded"));
         };
         Ok(recovery_receipt(&event_id, &event_type, &event_task, &recorded_at, &payload, false))
+    }
+
+    /// [`super::claims::given_history`] of a request about a local activity.
+    async fn given(tx: &mut Transaction<'_, DB>, task: &DB::Row, body: &Value) -> Result<i64> {
+        let last = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
+            .bind(DB::string(task, "workflow_run_id")?).fetch_one(&mut **tx).await?;
+        super::claims::given_history(&DB::document_row(task, "payload")?, body, DB::number(&last, "last_history_sequence")?)
     }
 
     /// `recordTimeoutOutcome` for a due deadline, else
@@ -1474,7 +1483,7 @@ store_methods! {
     /// expired; a reported one closes as failed.
     #[allow(clippy::too_many_arguments)]
     async fn settle_local(tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, execution_row: &DB::Row,
-        attempt_id: &str, kind: Option<&'static str>, metadata: Option<(&str, Value)>, at: DateTime<Utc>) -> Result<(String, String)>
+        attempt_id: &str, kind: Option<&'static str>, metadata: Option<(&str, Value)>, at: DateTime<Utc>, given: i64) -> Result<(String, String)>
     {
         let run_id = DB::string(run, "id")?;
         let ended = Self::event_time(tx, &run_id, at).await?;
@@ -1601,7 +1610,7 @@ store_methods! {
             .bind(&run_id).fetch_one(&mut **tx).await?;
         if let Some(task) = released {
             let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_else(|| json!({}));
-            Self::wake_after_wait(tx, run, &task, &payload).await?;
+            Self::wake_after_wait(tx, run, &task, &payload, given).await?;
         }
         Ok((DB::string(&event, "id")?, DB::string(&event, "event_type")?))
     }
@@ -1823,7 +1832,8 @@ store_methods! {
                 if !current && !received {
                     json!({"recorded": false, "reason": lost})
                 } else {
-                    let answer = self.record_outcome(&mut tx, attempt_id, &owner, task_attempt, report.as_ref(), exception.as_deref()).await?;
+                    let given = if received { 0 } else { Self::given(&mut tx, &task, &body).await? };
+                    let answer = self.record_outcome(&mut tx, attempt_id, &owner, task_attempt, report.as_ref(), exception.as_deref(), given).await?;
                     if answer["event_type"] == "ActivityCompleted" && answer["duplicate"] == false {
                         self.claim_payload(&mut tx, &external, &body["report"]["result"]).await?;
                     }
@@ -2106,7 +2116,7 @@ store_methods! {
     /// `recordPortableOutcomeForContract` (contract 1).
     #[allow(clippy::too_many_arguments)]
     async fn record_outcome(&self, tx: &mut Transaction<'_, DB>, attempt_id: &str, owner: &str, task_attempt: i64,
-        report: Option<&Value>, exception: Option<&str>) -> Result<Value>
+        report: Option<&Value>, exception: Option<&str>, given: i64) -> Result<Value>
     {
         let refusal = |reason: &str| Ok(refused_outcome(reason, attempt_id));
         let Some(report) = report else {
@@ -2194,7 +2204,7 @@ store_methods! {
             due => due,
         };
         if let Some(kind) = timed_out {
-            Self::settle_local(tx, &run, &task_id, &execution_row, attempt_id, Some(kind), Some(("local_outcome", local_outcome)), at).await?;
+            Self::settle_local(tx, &run, &task_id, &execution_row, attempt_id, Some(kind), Some(("local_outcome", local_outcome)), at, given).await?;
             return self.recorded_outcome(tx, &run_id, attempt_id).await;
         }
         if report["outcome"] == "timed_out" {
@@ -2313,7 +2323,7 @@ store_methods! {
         Self::append(tx, &run_id, event_type, payload, Some(&task_id), None).await?;
         if let Some(task) = released {
             let payload = DB::optional_document_row(&task, "payload")?.unwrap_or_else(|| json!({}));
-            Self::wake_after_wait(tx, &run, &task, &payload).await?;
+            Self::wake_after_wait(tx, &run, &task, &payload, given).await?;
         }
         tx.summary_changed(&run_id);
         self.recorded_outcome(tx, &run_id, attempt_id).await
