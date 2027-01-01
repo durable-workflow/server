@@ -41,12 +41,11 @@ async fn report(app: &Router, task: &Value, route: &str, owner: &str, attempt: i
     }
 }
 
-/// The refusal's public worker body without its capability manifest, which
-/// must be present.
+/// The refusal's public worker body without its capability manifest and its
+/// time, which must be present.
 fn public_body(refused: &(StatusCode, Value), label: &str) -> Value {
-    let (status, body) = refused;
-    assert_eq!(*status, StatusCode::CONFLICT, "{label}: {body}");
-    let mut body = body.clone();
+    let (status, mut body) = untimed(refused.clone());
+    assert_eq!(status, StatusCode::CONFLICT, "{label}: {body}");
     let fields = body.as_object_mut().unwrap();
     assert!(fields.remove("server_capabilities").is_some_and(|manifest| manifest.is_object()), "{label}: {body}");
     body

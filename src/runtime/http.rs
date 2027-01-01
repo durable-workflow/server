@@ -924,7 +924,7 @@ fn complete_worker_envelope(bytes: &[u8]) -> Option<Vec<u8>> {
         ("protocol_version", || json!(super::WORKER_PROTOCOL_VERSION)),
         ("server_capabilities", capabilities_slot),
         // A lease or a deadline lasts from here, not by the worker's clock.
-        ("server_time", || json!(super::activity_lease_renewal::micros(super::store::now()))),
+        ("server_time", super::store::server_time),
     ];
     // As in PHP's decoded array, the last of duplicate names is the value.
     let value = |name: &str| {
@@ -1240,6 +1240,7 @@ pub(super) async fn admission_error(
     let (header, version) = if worker {
         body["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
         body["server_capabilities"] = capabilities_slot();
+        body["server_time"] = super::store::server_time();
         ("x-durable-workflow-protocol-version", super::WORKER_PROTOCOL_VERSION)
     } else {
         body = super::control_plane::admission_response(request, body).await;
@@ -3329,7 +3330,8 @@ async fn strict_activity_poll(
         let whole = remaining.as_secs();
         tokio::time::sleep(remaining - std::time::Duration::from_secs(whole)).await;
         if whole == 0 {
-            let mut empty = json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities_slot()});
+            let mut empty = super::store::activity_server_time("activity",
+                json!({"task": null, "poll_status": "empty", "server_capabilities": capabilities_slot()}));
             empty["protocol_version"] = json!(super::WORKER_PROTOCOL_VERSION);
             return Ok(Json(empty).into_response());
         }

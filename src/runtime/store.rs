@@ -641,6 +641,21 @@ fn after(seconds: i64) -> DateTime<Utc> {
     now() + chrono::Duration::seconds(seconds)
 }
 
+/// As PHP's `ActivityTaskController::poll` (since 2.11.0): an activity poll
+/// answer carries `server_time`, the clock its lease expiry is measured
+/// against. Published SDKs refuse a claimed activity without it.
+pub(super) fn activity_server_time(kind: &str, mut answer: Value) -> Value {
+    if kind == "activity" {
+        answer["server_time"] = server_time();
+    }
+    answer
+}
+
+/// When the Server makes an answer, as the answer says it.
+pub(super) fn server_time() -> Value {
+    json!(super::activity_lease_renewal::micros(now()))
+}
+
 impl<DB: Backend> Store<DB>
 where
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
@@ -1511,7 +1526,7 @@ where
             ("rejected", "rejected_duplicate", Some("instance_already_started"), "StartRejected")
         };
         let command_id = id();
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let sequence = DB::number(existing, "last_command_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
@@ -2226,9 +2241,10 @@ where
         arguments: &str,
         queue: &str,
     ) -> Result<()> {
-        let accepted_at = now();
+        let at = now();
         // Rarely used and large: not a part of the caller's stack frame.
-        Box::pin(Self::settle_timers_before(tx, write.run_id, accepted_at)).await?;
+        Box::pin(Self::settle_timers_before(tx, write.run_id, at)).await?;
+        let accepted_at = Self::event_time(tx, write.run_id, at).await?;
         // `signalWaitIdForAcceptedCommand`: behind an earlier pending signal
         // of the same name the signal is buffered; otherwise it reserves the
         // latest wait of its name still open, one no received signal holds
@@ -2941,7 +2957,7 @@ where
             && let Some(fence) = fence.as_ref()
             && let Some(task) = Box::pin(self.replay_activity_poll_read_only_on(admission.get(), &body, fence, true)).await?
         {
-            return Ok(json!({"task":task,"poll_status":"leased","server_capabilities":capabilities_slot()}));
+            return Ok(activity_server_time(kind, json!({"task":task,"poll_status":"leased","server_capabilities":capabilities_slot()})));
         }
         // A workflow poll's request ID replays its last deliverable answer,
         // after the registration checks that come first in PHP.
@@ -2995,7 +3011,8 @@ where
             // Register the notification before probing.
             let wake = self.wake.notified();
             if self.stopping() {
-                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
+                    .map(|answer| activity_server_time(kind, answer));
             }
             let first_probe = std::mem::take(&mut first);
             let first_activity_fence = fence.as_ref().filter(|_| first_probe && can_probe_activity_first
@@ -3030,7 +3047,8 @@ where
                                 super::poll_pauses::stop_at(&request.id, super::poll_pauses::PollPoint::WorkflowReadSlot).await;
                             }
                             let Some(connection) = self.probe_reads(first_probe, deadline).await? else {
-                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
+                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
+                                    .map(|answer| activity_server_time(kind, answer));
                             };
                             let reads = reads.insert(connection);
                             let (holds, row) = Box::pin(self.worker_poll_fence_check(reads.get(), fence, worker_id)).await?;
@@ -3042,7 +3060,8 @@ where
                     let ready = if current && !first_probe {
                         if reads.is_none() {
                             let Some(connection) = self.probe_connection_by(deadline).await? else {
-                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
+                                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
+                                    .map(|answer| activity_server_time(kind, answer));
                             };
                             reads = Some(connection);
                         }
@@ -3094,16 +3113,18 @@ where
                     super::history_pages::compress(&mut task, encoding)?;
                     let mut answer = leased_answer(task);
                     answer["server_capabilities"] = capabilities_slot();
-                    return Ok(answer);
+                    return Ok(activity_server_time(kind, answer));
                 }
                 Ok(PollProbe::Nothing) => {}
             }
             if tokio::time::Instant::now() >= deadline {
-                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
+                    .map(|answer| activity_server_time(kind, answer));
             }
             let changed = if cross_kind.is_some() {
                 let Some(mut reads) = self.probe_connection_by(deadline).await? else {
-                    return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await;
+                    return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "empty", encoding)).await
+                        .map(|answer| activity_server_time(kind, answer));
                 };
                 let changed = Box::pin(self.poll_queue_changed(reads.get(), &body, kind, &mut cross_kind)).await;
                 reads.finish().await;
@@ -3112,7 +3133,8 @@ where
                 false
             };
             if changed && tokio::time::Instant::now() < deadline {
-                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "task_queue_changed", encoding)).await;
+                return Box::pin(self.no_task_answer(&body, poll_request.as_ref(), "task_queue_changed", encoding)).await
+                    .map(|answer| activity_server_time(kind, answer));
             }
             // `LongPoller::until`: only a poll that would wait takes a wait
             // slot, and answers 429 when none is free (Server #982).
@@ -4101,8 +4123,9 @@ where
                     claim["admission_required"] = json!(true);
                     super::activity_deadlines::AttemptDeadlines { start_to_close: None, heartbeat: None }
                 } else {
+                    let started_at = Self::event_time(tx, &run_id, now()).await?;
                     Self::start_activity_attempt(tx, &task, &activity, super::activity_deliveries::Start {
-                        attempt_id: &attempt_id, attempt, worker_id, leased_at: begins, expires, started_at: now(),
+                        attempt_id: &attempt_id, attempt, worker_id, leased_at: begins, expires, started_at,
                     }).await?
                 };
                 claim["activity_execution_id"] = json!(activity_id);
@@ -5534,7 +5557,7 @@ where
                     // the terminal event (Server #1193, workflow#1117); open
                     // children follow their parent-close policies.
                     let output = self.take_payload(&mut tx, &external, command, "result").await?;
-                    let closed_at = now();
+                    let closed_at = Self::event_time(&mut tx, &run_id, now()).await?;
                     Box::pin(Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at)).await?;
                     let mut completed = json!({"output": wire(&output), "payload_codec": "avro", "task":Self::task_snapshot(&task)?});
                     if let Some(too_late) = &too_late {
@@ -6472,6 +6495,7 @@ where
     pub(super) async fn fire_timer(tx: &mut Transaction<'_, DB>, timer: &DB::Row, fired_at: DateTime<Utc>) -> Result<()> {
         let fire_at = DB::instant(timer, "fire_at")?;
         let run_id = DB::string(timer, "workflow_run_id")?;
+        let fired_at = Self::event_time(tx, &run_id, fired_at).await?;
         let lease_seconds = tx.workflow_task_lease_seconds;
         let timer_id = DB::string(timer, "id")?;
         let task = Self::query(DB::TIMER_TASK_SQL)
@@ -7245,10 +7269,10 @@ where
         recorded_at: Option<DateTime<Utc>>,
         command_snapshot: bool,
     ) -> Result<String> {
-        if Self::record_activity_step(tx, run_id, event_type, &mut payload, task_id, recorded_at.unwrap_or_else(now)).await? {
+        let recorded_at = Self::event_time(tx, run_id, recorded_at.unwrap_or_else(now)).await?;
+        if Self::record_activity_step(tx, run_id, event_type, &mut payload, task_id, recorded_at).await? {
             return Ok(id());
         }
-        let recorded_at = Self::event_time(tx, run_id, recorded_at.unwrap_or_else(now)).await?;
         let sequence = Self::allocate_history_sequence(tx, run_id, recorded_at).await?;
         Self::record_allocated(tx, run_id, sequence, event_type, payload, task_id, command_id, recorded_at, command_snapshot).await
     }

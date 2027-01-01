@@ -1789,6 +1789,14 @@ async fn request(app: &Router, method: &str, path: &str, body: Value) -> (Status
     request_protocol(app, method, path, body, "1.20").await
 }
 
+/// A worker's answer without the time it was made at, which a repeat of the
+/// same answer doesn't share.
+fn untimed(mut answer: (StatusCode, Value)) -> (StatusCode, Value) {
+    let time = answer.1.as_object_mut().unwrap().remove("server_time").unwrap_or(Value::Null);
+    assert!(time.as_str().is_some_and(|time| chrono::DateTime::parse_from_rfc3339(time).is_ok()), "no time: {answer:?}");
+    answer
+}
+
 fn assert_poll_replay(first: &Value, repeated: &Value, message: &str) {
     let clock = |answer: &Value| {
         chrono::DateTime::parse_from_rfc3339(answer["server_time"].as_str().expect("poll observation clock")).unwrap()
@@ -4669,7 +4677,7 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
             .clone();
         assert!(delivery_id.as_str().is_some_and(|id| !id.is_empty()));
         let repeated = request_protocol(&app_b, "POST", &endpoint, delivery.clone(), "1.20").await;
-        assert_eq!(repeated, delivered);
+        assert_eq!(untimed(repeated), untimed(delivered));
         assert_eq!(
             run_history(&app_b, &workflow, &run).await,
             canonical_history

@@ -137,7 +137,7 @@ async fn activity_groups_and_selection_handles_take_one_delivery() {
         let delivered = deliver(boundary.clone()).await;
         assert_eq!(delivered.0, StatusCode::OK, "{name}: {}", delivered.1);
         assert_eq!(delivered.1["delivered"], true, "{name}");
-        assert_eq!(deliver(boundary.clone()).await.1, delivered.1, "{name}: a repeat returns the same receipt");
+        assert_eq!(untimed(deliver(boundary.clone()).await), untimed(delivered), "{name}: a repeat returns the same receipt");
         let finished = finish_task(&app, &resumed, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
         assert_eq!((finished.0, finished.1["run_status"].clone()), (StatusCode::OK, json!("cancelled")), "{name}: {}", finished.1);
         let history = run_history(&app, &started["workflow_id"], &started["run_id"]).await;

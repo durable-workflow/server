@@ -277,7 +277,7 @@ store_methods! {
         tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, message: &Message, reserved: Option<&str>,
         wait: Option<&(String, Option<i64>, Option<&super::wait_history::Opening>)>,
     ) -> Result<String> {
-        let at = now();
+        let at = Self::event_time(tx, run_id, now()).await?;
         let sequence = wait.and_then(|(_, sequence, _)| *sequence);
         Self::query("UPDATE workflow_commands SET applied_at=$1 WHERE id=$2").bind(DB::bind_time(at)).bind(&message.command_id)
             .execute(&mut **tx).await?;
@@ -304,7 +304,8 @@ store_methods! {
     async fn apply_update(
         tx: &mut Transaction<'_, DB>, run: &DB::Row, task_id: &str, message: &Message, arguments: &str, sequence: i64,
     ) -> Result<String> {
-        let (run_id, at) = (DB::string(run, "id")?, now());
+        let run_id = DB::string(run, "id")?;
+        let at = Self::event_time(tx, &run_id, now()).await?;
         Self::query("UPDATE workflow_commands SET applied_at=$1 WHERE id=$2").bind(DB::bind_time(at)).bind(&message.command_id)
             .execute(&mut **tx).await?;
         Self::query("UPDATE workflow_updates SET workflow_sequence=$1,applied_at=$2 WHERE id=$3")

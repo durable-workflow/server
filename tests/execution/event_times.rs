@@ -63,8 +63,8 @@ fn in_order(history: &Value) -> usize {
 }
 
 /// Each time in a payload that came into the run after `since`. These times come
-/// from the event, whose run is an hour ahead. Only a lease, and when a retry
-/// is due, go by this Server's own clock.
+/// from the event, whose run is an hour ahead. Only what is due goes by this
+/// Server's own clock, and when a task went into its queue.
 fn of_its_event(history: &Value, since: DateTime<Utc>) {
     fn visit(name: &str, value: &Value, event: &Value, since: DateTime<Utc>) {
         match value {
@@ -72,7 +72,7 @@ fn of_its_event(history: &Value, since: DateTime<Utc>) {
             Value::Array(values) => values.iter().for_each(|value| visit(name, value, event, since)),
             Value::String(text) => {
                 let Ok(at) = DateTime::parse_from_rfc3339(text) else { return };
-                let own = name.ends_with("deadline_at") || ["leased_at", "lease_expires_at", "available_at", "retry_available_at"].contains(&name);
+                let own = name.ends_with("deadline_at") || ["lease_expires_at", "available_at", "retry_available_at", "last_dispatched_at", "last_dispatch_attempt_at"].contains(&name);
                 assert!(own || at.to_utc() <= since || at.to_utc() > since + Duration::minutes(50), "{name} has this Server's time: {event}");
             }
             _ => {}

@@ -267,6 +267,7 @@ where
         )
         .await?;
         let timestamp = now();
+        let requested = Self::event_time(tx, &run_id, timestamp).await?;
         let command_id = id();
         let workflow_id = DB::string(&run, "workflow_instance_id")?;
         let context = json!({"metadata":{"trigger":"expired_workflow_task_lease","task_id":task_id,
@@ -276,7 +277,7 @@ where
             .bind(repair_count).bind(DB::bind_time(timestamp)).bind(&task_id).execute(&mut **tx).await?;
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,requested_workflow_run_id,resolved_workflow_run_id,command_type,source,target_scope,status,outcome,workflow_type,payload_codec,payload,command_sequence,accepted_at,applied_at,context) VALUES ($1,$2,$3,$4,$5,'repair','control_plane','run','accepted','repair_dispatched',$6,'avro',$7,$8,$9,$10,$11)")
             .bind(&command_id).bind(&workflow_id).bind(&run_id).bind(&run_id).bind(&run_id).bind(DB::string(&run,"workflow_type")?)
-            .bind(&payload).bind(command_sequence).bind(DB::bind_time(timestamp)).bind(DB::bind_time(timestamp)).bind(DB::document(&context))
+            .bind(&payload).bind(command_sequence).bind(DB::bind_time(requested)).bind(DB::bind_time(requested)).bind(DB::document(&context))
             .execute(&mut **tx).await?;
         Self::query(
             "UPDATE workflow_runs SET last_command_sequence=$1,last_progress_at=$2 WHERE id=$3",

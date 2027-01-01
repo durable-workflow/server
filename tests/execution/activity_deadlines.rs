@@ -393,7 +393,7 @@ async fn every_authored_deadline_fences_outcomes_and_resolves_once() {
                 json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"],
                     "result":envelope(Payload::Long(-1))})).await;
             assert_eq!(late.0, StatusCode::CONFLICT, "{field}: {}", late.1);
-            let mut receipt = late.1.clone();
+            let mut receipt = untimed(late).1;
             assert!(receipt.as_object_mut().unwrap().remove("server_capabilities").is_some(), "{field}: worker protocol fields");
             assert_eq!(
                 receipt,
@@ -407,7 +407,7 @@ async fn every_authored_deadline_fences_outcomes_and_resolves_once() {
                 json!({"lease_owner":activity["lease_owner"],"activity_attempt_id":activity["activity_attempt_id"],
                     "failure":{"type":"RuntimeException","message":"late","code":0}})).await;
             assert_eq!(late.0, StatusCode::CONFLICT, "{field}: {}", late.1);
-            let mut receipt = late.1.clone();
+            let mut receipt = untimed(late).1;
             assert!(receipt.as_object_mut().unwrap().remove("server_capabilities").is_some(), "{field}: worker protocol fields");
             assert_eq!(
                 receipt,

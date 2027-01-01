@@ -41,7 +41,7 @@ async fn a_repeated_activity_result_is_stale_whether_it_completed_or_failed() {
         let (status, again) = request(&app, "POST", &route(&activity, kind), body.clone()).await;
         assert_eq!(status, StatusCode::CONFLICT, "{kind}: {again}");
         let mut again = again;
-        for field in ["server_capabilities", "protocol_version"] {
+        for field in ["server_capabilities", "protocol_version", "server_time"] {
             again.as_object_mut().unwrap().remove(field);
         }
         let mut expected = json!({"task_id":activity["task_id"],"activity_attempt_id":activity["activity_attempt_id"],

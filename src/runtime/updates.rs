@@ -779,8 +779,9 @@ where
                 .await?;
                 return Ok(UpdateAdmitted::Rejected { update_id, outcome });
             }
-            let accepted_at = now();
-            Box::pin(Self::settle_timers_before(tx, &run_id, accepted_at)).await?;
+            let at = now();
+            Box::pin(Self::settle_timers_before(tx, &run_id, at)).await?;
+            let accepted_at = Self::event_time(tx, &run_id, at).await?;
             let command_id = id();
             // `WorkflowUpdateValidationObserver`: an approved update keeps
             // its validation task's id.
@@ -1075,7 +1076,7 @@ where
         let message_sequence = DB::number(instance, "last_message_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "message_sequence_exhausted"))?;
-        let rejected_at = now();
+        let rejected_at = Self::event_time(tx, &run_id, now()).await?;
         let context = context.unwrap_or_else(|| json!({"request":{"request_id":request_id},"update_name":name}));
         let key_token = intent.and(request_id).map(|key| super::command_intent::key_token("update", key));
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,source,status,outcome,workflow_type,payload_codec,payload,rejection_reason,command_sequence,message_sequence,rejected_at,context,request_id) VALUES ($1,$2,$3,$4,'update','control_plane','rejected',$5,$6,'avro',$7,$8,$9,$10,$11,$12,$13)")

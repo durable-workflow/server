@@ -275,7 +275,7 @@ where
         let command_sequence = DB::number(&run, "last_command_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let status = if closed { "rejected" } else { "accepted" };
         let rejection = if closed { Some("run_not_active") } else { None };
         let outcome = if closed { None } else { Some(command.closed()) };

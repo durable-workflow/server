@@ -948,8 +948,7 @@ async fn a_committed_staged_marker_routes_workflow_claims_to_a_compatible_worker
     assert_eq!(released["run_id"], marked["run_id"]);
     assert_eq!(released["recorded"], true);
     let (status, duplicate) = request_protocol(&app, "POST", &release_path, release.clone(), "1.24").await;
-    assert_eq!(status, StatusCode::OK, "{duplicate}");
-    assert_eq!(duplicate, released);
+    assert_eq!(untimed((status, duplicate)), untimed((StatusCode::OK, released)));
     assert_eq!(run_history(&app, &marked["workflow_id"], &marked["run_id"]).await, cut);
     const PENDING_RELEASE: &str = "SELECT status,last_error FROM workflow_tasks WHERE last_error='unsupported_workflow_patch'";
     assert_eq!(text_rows(&database, PENDING_RELEASE, PENDING_RELEASE, PENDING_RELEASE).await,
@@ -1348,14 +1347,14 @@ async fn a_heartbeat_takes_the_protocol_of_a_negotiated_turn_claim() {
     for answer in [&mut base, &mut turns] {
         answer.as_object_mut().unwrap().remove("lease_expires_at");
     }
-    assert_eq!(turns, base);
+    assert_eq!(untimed((status, turns)), untimed((status, base)));
 
     // A stale attempt is refused in the same way for both versions.
     let mut stale = fence.clone();
     stale["workflow_task_attempt"] = json!(task["workflow_task_attempt"].as_i64().unwrap() + 1);
     let base = request_protocol(&app, "POST", &path, stale.clone(), "1.20").await;
     assert_eq!(base.0, StatusCode::CONFLICT, "{}", base.1);
-    assert_eq!(request_protocol(&app, "POST", &path, stale, "1.24").await, base);
+    assert_eq!(untimed(request_protocol(&app, "POST", &path, stale, "1.24").await), untimed(base));
 
     // No other version above 1.20 is accepted, and 1.24 only with turns.
     for (app, version) in [(&app, "1.21"), (&app, "1.23"), (&app, "1.25"), (&ordinary, "1.24")] {

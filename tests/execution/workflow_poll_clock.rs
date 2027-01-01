@@ -54,7 +54,7 @@ async fn plain_and_multiplexed_workflow_polls_refresh_only_the_response_clock() 
 }
 
 #[tokio::test]
-async fn an_empty_workflow_poll_keeps_its_existing_response_shape() {
+async fn an_empty_workflow_poll_says_when_it_was_answered() {
     let database = TestDatabase::new().await;
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
@@ -63,7 +63,7 @@ async fn an_empty_workflow_poll_keeps_its_existing_response_shape() {
         json!({"worker_id":"worker","task_queue":"test","timeout_seconds":0})).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert!(answer["task"].is_null());
-    assert!(answer.get("server_time").is_none());
+    untimed((status, answer));
     runtime.close().await;
     database.remove().await;
 }

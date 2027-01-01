@@ -86,8 +86,7 @@ async fn the_run_cancellation_arrives_where_the_scope_ends() {
     assert!(["sequence_span", "operation_sequence", "operation_sequence_span"].iter().all(|field| event.get(field).is_none()), "{event}");
 
     // Once per run. The same request gets the same answer.
-    let (status, again) = exit(&app, &task, &request_id, 3).await;
-    assert_eq!((status, &again), (StatusCode::OK, &delivered));
+    assert_eq!(untimed(exit(&app, &task, &request_id, 3).await), untimed((status, delivered)));
     refused(&app, &run, &task, at(4, "cancellation_scope"), "cancellation_delivery_mismatch").await;
     refused(&app, &run, &task, at(3, "timer"), "cancellation_delivery_mismatch").await;
 

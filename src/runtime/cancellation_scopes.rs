@@ -2476,7 +2476,7 @@ store_methods! {
         let payload = DB::optional_document_row(task, "payload")?.unwrap_or_else(|| json!({}));
         let mut leased = payload.clone();
         leased[super::claims::CLAIM_KEY] = claim.clone();
-        let (attempt, at) = (DB::number(task, "attempt_count")? + 1, now());
+        let (attempt, at) = (DB::number(task, "attempt_count")? + 1, Self::event_time(tx, run_id, now()).await?);
         Self::query("UPDATE workflow_tasks SET status='leased',leased_at=$1,lease_owner=$2,lease_expires_at=$3,attempt_count=$4,payload=$5 WHERE id=$6")
             .bind(DB::bind_time(at)).bind(task_id).bind(DB::bind_time(at + chrono::Duration::seconds(tx.workflow_task_lease_seconds)))
             .bind(attempt).bind(DB::document(&leased)).bind(task_id).execute(&mut **tx).await?;

@@ -73,7 +73,7 @@ where
         let sequence = DB::number(&run, "last_command_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
-        let at = now();
+        let at = Self::event_time(&mut tx, &run_id, now()).await?;
         let (status, outcome, rejection) = if open {
             ("rejected", "rejected_run_not_closed", Some("run_not_closed"))
         } else if archived {

@@ -571,8 +571,7 @@ async fn a_selection_handle_over_a_call_waits_for_the_target_and_takes_the_deliv
         delivered["operation_sequence"].clone(), delivered["operation_sequence_span"].clone()),
         (StatusCode::OK, json!(true), json!(2), json!("selection_handle"), json!(1), json!(1)), "{delivered}");
     // A retried delivery replays the recorded one.
-    let (status, again) = deliver_handle(&app, &resumed, &root, 2, 1, 1).await;
-    assert_eq!((status, again), (StatusCode::OK, delivered.clone()));
+    assert_eq!(untimed(deliver_handle(&app, &resumed, &root, 2, 1, 1).await), untimed((status, delivered.clone())));
     let (status, body) = complete(&app, "default", &resumed, json!([{"type": "complete_workflow", "result": envelope(Payload::Null)}])).await;
     assert_eq!((status, body["run_status"].clone()), (StatusCode::OK, json!("cancelled")), "{body}");
 

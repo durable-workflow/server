@@ -228,9 +228,10 @@ store_methods! {
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
             let leased_at = DB::instant(&task, "leased_at")?;
             let expires = self.activity_lease(&run, closed, Some(&activity), leased_at, at)?;
+            let started_at = Self::event_time(&mut tx, &DB::string(&task, "workflow_run_id")?, at).await?;
             let start = Start {
                 attempt_id: request.attempt_id, attempt, worker_id: request.owner,
-                leased_at, expires, started_at: at,
+                leased_at, expires, started_at,
             };
             let deadlines = Self::start_activity_attempt(&mut tx, &task, &activity, start).await?;
             delivery.admitted = true;

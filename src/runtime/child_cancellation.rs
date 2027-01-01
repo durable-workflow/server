@@ -512,7 +512,7 @@ where
         let command_sequence = DB::number(&run, "last_command_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let context = json!({"caller": {"type": "php", "label": "PHP API"}, "auth": {"status": "not_applicable", "method": "none"}});
         Self::query("INSERT INTO workflow_commands(id,workflow_instance_id,workflow_run_id,resolved_workflow_run_id,command_type,target_scope,source,status,outcome,workflow_type,payload_codec,payload,command_sequence,accepted_at,applied_at,context) VALUES ($1,$2,$3,$4,$5,'instance','php','accepted',$6,$7,'avro',$8,$9,$10,$11,$12)")
             .bind(&command_id).bind(&instance).bind(&run_id).bind(&run_id).bind(command.command_type()).bind(command.closed())

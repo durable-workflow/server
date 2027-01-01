@@ -60,7 +60,7 @@ impl Outcome {
             Self::Leased(mut task) => {
                 if workflow { super::history_pages::compress(&mut task, encoding)?; }
                 let answer = leased_answer(task, super::store::capabilities_slot());
-                let answer = if workflow { workflow_answer(answer) } else { with_server_time(answer) };
+                let answer = if workflow { workflow_answer(answer) } else { super::store::activity_server_time("activity", answer) };
                 Some(leased(answer))
             }
         })
@@ -83,7 +83,7 @@ fn leased_answer(task: Value, capabilities: Value) -> Value {
 /// A carried activity poll's leased answer, as `Outcome::response` builds it.
 #[cfg(test)]
 pub(super) fn bench_leased_activity(task: Value, capabilities: Value) -> Value {
-    leased(with_server_time(leased_answer(task, capabilities)))
+    leased(super::store::activity_server_time("activity", leased_answer(task, capabilities)))
 }
 
 /// `{"leased": true, "answer": answer}`, without copying `answer`.
@@ -108,18 +108,12 @@ pub(super) fn without_carried_answers(answer: &Value, dropped: &[&str]) -> Value
     }
 }
 
-/// A carried answer stands inside another one, so it gets its own time.
-fn with_server_time(mut answer: Value) -> Value {
-    answer["server_time"] = json!(super::activity_lease_renewal::micros(super::store::now()));
-    answer
-}
-
 /// The normal workflow poll and a committed carrier share presentation and
 /// the response clock. Original lease, history and deadline fields stay put.
 pub(super) fn workflow_answer(mut answer: Value) -> Value {
     if let Some(task) = answer["task"].as_object_mut() {
         task.insert("task_kind".into(), json!("workflow"));
-        answer = with_server_time(answer);
+        answer["server_time"] = json!(super::activity_lease_renewal::micros(super::store::now()));
     }
     answer
 }
@@ -135,7 +129,7 @@ pub(super) fn refresh_workflow_clock(response: &mut Value) {
 /// The activity counterpart of `refresh_workflow_clock`.
 pub(super) fn refresh_activity_clock(response: &mut Value) {
     if let Some(answer) = response.get_mut("activity_poll").and_then(|poll| poll.get_mut("answer")) {
-        *answer = with_server_time(std::mem::take(answer));
+        *answer = super::store::activity_server_time("activity", std::mem::take(answer));
     }
 }
 

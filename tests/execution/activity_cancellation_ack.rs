@@ -135,13 +135,13 @@ async fn an_activity_delivery_is_refused_at_a_resolved_activity_or_another_calls
     assert_eq!(task_retry::rows(&database, undelivered).await, 1);
 
     let resolved = deliver_at(&app, &task, &request_id, 1, "activity").await;
-    assert_eq!(resolved, (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_not_eligible")));
+    assert_eq!(untimed(resolved), (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_not_eligible")));
     let timer_sequence = deliver_at(&app, &task, &request_id, 2, "activity").await;
-    assert_eq!(timer_sequence, (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_shape_mismatch")));
+    assert_eq!(untimed(timer_sequence), (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_shape_mismatch")));
     let activity_sequence = deliver_at(&app, &task, &request_id, 1, "timer").await;
-    assert_eq!(activity_sequence, (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_shape_mismatch")));
+    assert_eq!(untimed(activity_sequence), (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_shape_mismatch")));
     let beyond = deliver_at(&app, &task, &request_id, 4, "activity").await;
-    assert_eq!(beyond, (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_sequence_mismatch")));
+    assert_eq!(untimed(beyond), (StatusCode::CONFLICT, refused_delivery(&task, run_id, "cancellation_delivery_sequence_mismatch")));
 
     // Nothing was delivered or cancelled.
     assert_eq!(run_history(&app, &started["workflow_id"], run_id).await, before);
