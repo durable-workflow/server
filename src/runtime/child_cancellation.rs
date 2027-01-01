@@ -624,7 +624,9 @@ where
             .map(|at| at.with_timezone(&Utc))
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "cancellation_parent_context_unavailable"))?;
         let request_id = id();
-        let at = now();
+        // No earlier than the parent's request, which this one names.
+        let asked = parent["requested_at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        let at = Self::event_time(tx, &boundary.child_run, asked.map_or_else(now, |asked| now().max(asked.to_utc()))).await?;
         let context = descendant(parent, &request_id, &boundary.child_instance, &boundary.child_run);
         let reason = parent["reason"].as_str().map(str::to_owned);
         let blob = encode_command(json!({"reason": reason, "cleanup_deadline_at": timestamp(deadline), "cancellation": context}), codec).await?;

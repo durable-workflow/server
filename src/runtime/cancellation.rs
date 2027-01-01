@@ -566,7 +566,7 @@ where
     ) -> Result<Value> {
         let run_id = DB::string(run, "id")?;
         let task_id = DB::string(task, "id")?;
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let closing = match closing {
             Some(closing) => Some(closing),
             None => Self::hard_deadline_closing(tx, run, at).await?,
@@ -579,7 +579,7 @@ where
         // The cleanup's kind wins: cleanup may end before its hard deadline.
         let execution_timed_out = match timeout_cleanup.as_ref().and_then(|cleanup| cleanup["timeout_kind"].as_str()) {
             Some(kind) => kind == "execution",
-            None => execution_deadline.is_some_and(|deadline| deadline <= at),
+            None => execution_deadline.is_some_and(|deadline| deadline <= now()),
         };
         let (timeout_kind, mut message) = if execution_timed_out {
             ("execution_timeout", format!("Workflow execution deadline expired at {}.", iso(execution_deadline).unwrap_or_default()))

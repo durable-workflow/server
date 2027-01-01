@@ -550,8 +550,7 @@ pub(super) fn request_command(command: &Value) -> Result<ScopeCancellationReques
 /// requester: a new root at this run, its one lineage entry addressed to
 /// the scope. Its deadline is the far date: the cleanup time starts with the
 /// delivery (Server #2054).
-fn direct_context(run: &RunFacts, scope_id: &str, request_id: &str, request: &ScopeCancellationRequest) -> Value {
-    let requested_at = now();
+fn direct_context(run: &RunFacts, scope_id: &str, request_id: &str, request: &ScopeCancellationRequest, requested_at: DateTime<Utc>) -> Value {
     let deadline = iso(cleanup_time::far(requested_at, [run.execution_deadline, run.run_deadline]));
     let root = json!({"schema": "durable-workflow.cancellation-context/v1", "request_id": request_id, "root_request_id": request_id,
         "root_workflow_instance_id": run.instance, "root_workflow_run_id": run.id, "parent_request_id": null,
@@ -3568,7 +3567,7 @@ store_methods! {
         let request_id = id();
         let incoming = match (&parent, direct) {
             (Some(parent), _) => for_descendant(parent, &request_id, &facts, scope_id),
-            (None, Some(direct)) => direct_context(&facts, scope_id, &request_id, direct),
+            (None, Some(direct)) => direct_context(&facts, scope_id, &request_id, direct, Self::event_time(tx, run_id, now()).await?),
             (None, None) => return Err(no("cancellation_scope_parent_request_unavailable")),
         };
         let current = authority(&facts, &events, &scopes, scope_id)?;

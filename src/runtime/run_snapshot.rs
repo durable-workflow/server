@@ -22,8 +22,9 @@
 //!   that no write to these tables bypasses it.
 //! - **Known writes patch instead.** The new state of these writes is fully
 //!   determined by what they write, so the entry is patched in place:
-//!   - the history sequence allocator sets `last_history_sequence`, which
-//!     also comes from `Transaction::history_sequences`;
+//!   - the history sequence allocator sets `last_history_sequence` and
+//!     `last_event_at`, which also come from `Transaction::history_sequences`
+//!     and `event_times`;
 //!   - [`RUN_WAITING_SQL`] sets `status`;
 //!   - [`RUN_STICKY_SQL`] sets `sticky_worker_id` and `sticky_until`.
 //!
@@ -306,6 +307,11 @@ impl<DB: Backend> Snapshot<DB> {
         true
     }
 
+    /// The run's row, if this transaction has read it already.
+    pub(super) fn run_row(&mut self, run_id: &str) -> Option<Arc<DB::Row>> {
+        self.run(run_id).map(|entry| entry.row)
+    }
+
     fn run(&mut self, run_id: &str) -> Option<RunEntry<DB::Row>> {
         if !self.current(RUNS) {
             return None;
@@ -337,10 +343,12 @@ impl<DB: Backend> Snapshot<DB> {
         }
     }
 
-    /// The history allocator advanced `run_id`'s counter to `last`. A row
+    /// The history allocator advanced `run_id`'s counter to `last`, `at` this
+    /// time. A row
     /// that cannot be patched is not served whole while the counters differ.
-    pub(super) fn run_history_advanced(&mut self, run_id: &str, last: i64) {
+    pub(super) fn run_history_advanced(&mut self, run_id: &str, last: i64, at: chrono::DateTime<chrono::Utc>) {
         if self.current(RUNS) {
+            self.patch_run(run_id, "last_event_at", ColumnValue::Time(Some(at)));
             self.patch_run(run_id, "last_history_sequence", ColumnValue::Integer(last));
         }
     }

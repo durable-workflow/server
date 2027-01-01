@@ -12,12 +12,12 @@ use sqlx::{
 
 use super::{Result, refuse, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
 
-/// The schema of Server 3.82.0 to 3.84.0.
+/// The schema of Server 3.85.0.
 const PREVIOUS: Previous = Previous {
-    version: 36,
-    checksum: "9b8425905b1cdde9271042076ca2aa91ee9509a62d184ad90f3861f957f477662846f62c9bc8f6b32e38b94e2a85ab24",
+    version: 37,
+    checksum: "87b9ca58df80003d95bdfcd93b3f3fc20e1c62dde244a80ed2d98b96098444647d8ec3716b22c83edd25adef3ca510a4",
 };
-const STEP: &str = include_str!("../../migrations/postgres/0037_from_3.82.sql");
+const STEP: &str = include_str!("../../migrations/postgres/0038_from_3.85.sql");
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Rows = Vec<(String, String, Json<Value>)>;
 
@@ -1447,11 +1447,11 @@ mod tests {
         PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("
-            {}{}
+            {}
             INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')",
-            super::super::schema_upgrade::undone(STEP), super::super::task_candidates_tests::LOST_ACTIVITIES, PREVIOUS.checksum, version=PREVIOUS.version)))
+            super::super::schema_upgrade::undone(STEP), PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection
     }
@@ -1471,8 +1471,6 @@ mod tests {
         PostgresStorage::check(db.options.clone()).await.unwrap();
         let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut connection).await.unwrap();
         assert_eq!(kept, ["from before"]);
-        let tasks: Vec<String> = sqlx::query_scalar(super::super::task_candidates_tests::TASKS_AFTER).fetch_all(&mut connection).await.unwrap();
-        assert_eq!(tasks, super::super::task_candidates_tests::TASKS_EXPECTED);
         assert_eq!(PostgresStorage::upgrade(db.options.clone()).await.unwrap(), VERSION, "a second run only checks");
         connection.close().await.unwrap();
         db.remove().await;

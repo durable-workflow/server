@@ -354,7 +354,7 @@ store_methods! {
         tx.remembered_events = Some(Vec::new());
         Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":"remembered"}), None, None).await.unwrap();
         // A batch allocation, as local activities write, is remembered too.
-        Self::allocate_history_sequences(&mut tx, run_id, 2).await.unwrap();
+        Self::allocate_history_sequences(&mut tx, run_id, 2, super::store::now()).await.unwrap();
         assert_eq!(tx.history_sequences.get(run_id), Some(&(start + 4)));
         let remembered = tx.remembered_events.as_ref().unwrap();
         assert_eq!(remembered.len(), 1);

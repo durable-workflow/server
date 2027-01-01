@@ -327,6 +327,7 @@ store_methods! {
         if let Some(deadline) = deadline {
             value.insert("cleanup_deadline_at".into(), deadline);
         }
+        let at = Self::event_time(tx, &DB::string(run, "id")?, at).await?;
         value.insert("finished_at".into(), json!(iso(at)));
         if let Some(failure_id) = failure_id {
             value.insert("failure_id".into(), json!(failure_id));
@@ -355,6 +356,7 @@ store_methods! {
         }
         let request = DB::optional_string(run, "cancellation_request_command_id")?;
         let deadline = DB::optional_instant(run, "cancellation_deadline_at")?;
+        let at = Self::event_time(tx, &DB::string(run, "id")?, at).await?;
         Ok(Some(Closing { timeout_cleanup: None, cancellation_cleanup: Some(json!({"request_id": request, "outcome": "preempted",
             "cleanup_deadline_at": deadline.map(super::cooperative::timestamp), "finished_at": super::cooperative::timestamp(at)})) }))
     }
@@ -462,6 +464,7 @@ store_methods! {
             return Ok(false);
         };
         let run_id = DB::string(run, "id")?;
+        let at = Self::event_time(tx, &run_id, at).await?;
         let instance = DB::string(run, "workflow_instance_id")?;
         let request_id = id();
         let timestamp = super::cooperative::timestamp;

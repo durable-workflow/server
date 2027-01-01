@@ -766,8 +766,9 @@ store_methods! {
         if kind == "ActivityStarted" && !left_out.is_empty() {
             payload["attempts_not_recorded"] = json!({"first": left_out.start, "last": left_out.end - 1});
         }
-        let sequence = Self::allocate_history_sequence(tx, run_id).await?;
-        Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, None, false).await?;
+        let at = Self::event_time(tx, run_id, now()).await?;
+        let sequence = Self::allocate_history_sequence(tx, run_id, at).await?;
+        Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, at, false).await?;
         Ok(())
     }
 

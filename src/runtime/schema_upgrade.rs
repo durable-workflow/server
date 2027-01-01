@@ -1,8 +1,8 @@
 //! Brings the database of the schema before this one to this binary's: at the
 //! start of the Server, or with the command `schema-upgrade`.
 //!
-//! There is one step, from the schema of Server 3.82.0 to 3.84.0. An older
-//! database goes through `schema-upgrade` of 3.84.0 first. A database is
+//! There is one step, from the schema of Server 3.85.0. An older
+//! database goes through `schema-upgrade` of 3.85.0 first. A database is
 //! recognised by its marker and the checksum of its recorded migration, and the
 //! result is compared with the complete schema, as after a first start.
 //!
@@ -20,7 +20,7 @@ use std::{collections::BTreeSet, path::Path, time::Duration};
 use super::{Result, RuntimeError, refuse};
 
 /// This binary's schema, the same number on every database.
-pub(super) const VERSION: i64 = 37;
+pub(super) const VERSION: i64 = 38;
 /// The marker of a database in service.
 pub(super) const DEVELOPMENT_ENGINE: &str = "rust-development";
 /// The marker while a MySQL or MariaDB upgrade is under way. A change of a
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_marker_says_what_to_do_next() {
-        let previous = Previous { version: 36, checksum: "" };
+        let previous = Previous { version: 37, checksum: "" };
         let reason = |engine: &str, version| match Marker::of(&[(engine.to_owned(), version)], &previous).and_then(Marker::current) {
             Err(RuntimeError::Refused { reason, .. }) => reason,
             Ok(()) => "ok",
@@ -295,13 +295,13 @@ mod tests {
         };
         for (engine, version, expected) in [
             (DEVELOPMENT_ENGINE, VERSION, "ok"),
-            (DEVELOPMENT_ENGINE, 36, "native_schema_upgrade_required"),
-            (DEVELOPMENT_ENGINE, 35, "native_schema_too_old"),
+            (DEVELOPMENT_ENGINE, 37, "native_schema_upgrade_required"),
+            (DEVELOPMENT_ENGINE, 36, "native_schema_too_old"),
             (DEVELOPMENT_ENGINE, 7, "native_schema_too_old"),
-            (DEVELOPMENT_ENGINE, 38, "native_schema_newer_than_binary"),
-            (UPGRADING_ENGINE, 36, "native_schema_upgrade_incomplete"),
-            // Interrupted under 3.84.0 or older, which has to finish it.
-            (UPGRADING_ENGINE, 35, "native_schema_too_old"),
+            (DEVELOPMENT_ENGINE, 39, "native_schema_newer_than_binary"),
+            (UPGRADING_ENGINE, 37, "native_schema_upgrade_incomplete"),
+            // Interrupted under 3.85.0 or older, which has to finish it.
+            (UPGRADING_ENGINE, 36, "native_schema_too_old"),
             ("rust-takeover:php-2.11.8", 8, "native_schema_too_old"),
             ("rust-initializing", VERSION, "unsupported_rust_schema"),
         ] {

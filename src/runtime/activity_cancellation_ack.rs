@@ -132,13 +132,14 @@ store_methods! {
         {
             return Err(refused("activity_cancellation_not_fenced"));
         }
-        let at = now();
+        let received = now();
+        let at = Self::event_time(&mut tx, &run_id, received).await?;
         let acknowledged_at = micros(at);
         let mut payload = json!({"sequence":DB::number(activity,"sequence")?,"activity_execution_id":execution_id,
             "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancellation_event,
             "request_id":request_id,"root_request_id":context.root_request_id,"cleanup_deadline_at":micros(context.deadline),
             "callback_state":"stopped","evidence_source":"activity_worker","acknowledged_at":acknowledged_at,
-            "cleanup_ends_at":micros(context.ends),"received_after_deadline":at >= context.ends});
+            "cleanup_ends_at":micros(context.ends),"received_after_deadline":received >= context.ends});
         payload["task"] = Self::task_snapshot(task)?;
         Self::append_by_command_id(&mut tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(task_id), request_id).await?;
         Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
@@ -261,12 +262,13 @@ store_methods! {
         if Self::acknowledgement_event(tx, &run_id, &cancelled.id, attempt_id).await?.is_some() {
             return Ok(None);
         }
-        let at = now();
+        let received = now();
+        let at = Self::event_time(tx, &run_id, received).await?;
         let mut payload = json!({"sequence":DB::number(activity,"sequence")?,"activity_execution_id":execution_id,
             "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancelled.id,
             "request_id":request_id,"root_request_id":root_request_id,"cleanup_deadline_at":micros(deadline),
             "callback_state":"stopped","evidence_source":"activity_result","acknowledged_at":micros(at),
-            "cleanup_ends_at":micros(ends),"received_after_deadline":at >= ends});
+            "cleanup_ends_at":micros(ends),"received_after_deadline":received >= ends});
         payload["task"] = Self::task_snapshot(task)?;
         Self::append_by_command_id(tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(task_id), &request_id).await?;
         Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
@@ -369,13 +371,14 @@ store_methods! {
         if DB::string(&attempt, "status")? != "cancelled" || DB::string(&activity, "status")? != "cancelled" {
             return refused("activity_cancellation_not_fenced");
         }
-        let at = now();
+        let received = now();
+        let at = Self::event_time(tx, &run_id, received).await?;
         let payload = json!({"execution_mode":"local","local_activity":true,
             "sequence":DB::number(&activity,"sequence")?,"activity_execution_id":execution_id,
             "activity_attempt_id":attempt_id,"lease_owner":owner,"cancellation_history_event_id":cancellation_event,
             "request_id":request_id,"root_request_id":root_request_id,"cleanup_deadline_at":micros(deadline),
             "callback_state":"stopped","evidence_source":"workflow_worker","acknowledged_at":micros(at),
-            "cleanup_ends_at":micros(ends),"received_after_deadline":at >= ends,"workflow_task_id":task_id,"task":claim});
+            "cleanup_ends_at":micros(ends),"received_after_deadline":received >= ends,"workflow_task_id":task_id,"task":claim});
         Self::append_by_command_id(tx, &run_id, "ActivityCancellationAcknowledged", payload, Some(&task_id), request_id).await?;
         Self::query("UPDATE workflow_runs SET last_progress_at=$1 WHERE id=$2")
             .bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;

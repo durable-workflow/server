@@ -13,11 +13,12 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::BTreeSet;
 
 pub(super) fn timeout(command: &Value) -> Result<Option<(i64, DateTime<Utc>)>> {
-    timeout_for(command, "invalid_signal_timeout")
+    timeout_for(command, now(), "invalid_signal_timeout")
 }
 
 pub(super) fn timeout_for(
     command: &Value,
+    from: DateTime<Utc>,
     reason: &'static str,
 ) -> Result<Option<(i64, DateTime<Utc>)>> {
     let Some(value) = command
@@ -30,7 +31,7 @@ pub(super) fn timeout_for(
         .as_i64()
         .filter(|seconds| *seconds >= 0)
         .and_then(|seconds| chrono::Duration::try_seconds(seconds).map(|delay| (seconds, delay)))
-        .and_then(|(seconds, delay)| now().checked_add_signed(delay).map(|at| (seconds, at)))
+        .and_then(|(seconds, delay)| from.checked_add_signed(delay).map(|at| (seconds, at)))
         .map(Some)
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, reason))
 }
@@ -162,8 +163,11 @@ where
         task_id: &str,
     ) -> Result<Option<String>> {
         let direct = wait.get("signal_name").is_some();
+        let run_id = DB::string(run, "id")?;
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let Some((seconds, fire_at)) = timeout_for(
             wait,
+            at,
             if direct {
                 "invalid_signal_timeout"
             } else {
@@ -176,7 +180,6 @@ where
         // In a selection the other member may not be recorded yet, so this wait
         // ends like any other whose time is up.
         let inline = seconds == 0 && wait["parallel_group_mode"] != "select";
-        let run_id = DB::string(run, "id")?;
         let timer_id = id();
         let sequence = wait["sequence"]
             .as_i64()

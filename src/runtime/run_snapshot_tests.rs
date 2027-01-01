@@ -57,7 +57,7 @@ store_methods! {
         assert_eq!(DB::number(&row.unwrap(), "last_history_sequence").unwrap(), remembered);
         assert_eq!(counts.count(RUN_ROW_SQL), reread);
         // A batch allocation too, on a row already patched once.
-        Self::allocate_history_sequences(&mut tx, run_id, 2).await.unwrap();
+        Self::allocate_history_sequences(&mut tx, run_id, 2, super::store::now()).await.unwrap();
         let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
         assert_eq!(DB::number(&row.unwrap(), "last_history_sequence").unwrap(), remembered + 2);
         assert_eq!(counts.count(RUN_ROW_SQL), reread);
