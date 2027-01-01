@@ -198,13 +198,7 @@ pub(super) fn validate_batch(commands: &[Value]) -> Result<()> {
         {
             continue;
         }
-        let kind = match command["type"].as_str() {
-            Some("schedule_activity") => "activity",
-            Some("start_timer") => "timer",
-            Some("start_child_workflow") => "child",
-            Some("open_condition_wait") => "condition",
-            _ => return Err(invalid()),
-        };
+        let kind = super::selections::member_kind(command).ok_or_else(invalid)?;
         let metadata = super::selections::metadata(command, kind)?;
         for entry in metadata["parallel_group_path"].as_array().unwrap().iter()
             .filter(|entry| entry["parallel_group_mode"] != "select")

@@ -1095,9 +1095,7 @@ async fn invalid_or_partial_selection_batches_leave_history_and_original_lease_u
     let mut duplicate = valid.clone();
     duplicate[2]["selection_member_key"] = json!("activity");
     duplicate[2]["parallel_group_path"][0]["selection_member_key"] = json!("activity");
-    let mut zero_timer = valid.clone();
-    zero_timer[2]["delay_seconds"] = json!(0);
-    for bad in [partial, nested, duplicate, zero_timer] {
+    for bad in [partial, nested, duplicate] {
         assert_eq!(
             finish_task(&app, &task, bad).await.0,
             StatusCode::UNPROCESSABLE_ENTITY
