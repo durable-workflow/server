@@ -473,6 +473,7 @@ class ServerClient:
         timeout: float = 15.0,
     ) -> tuple[int, Any]:
         url = f"{base_url.rstrip('/')}{path}"
+        LAST_REQUEST.began = time.monotonic()
         try:
             status, body = http_json(method, url, self._headers(worker), payload, timeout_seconds=timeout)
             if status >= 500:
@@ -480,6 +481,8 @@ class ServerClient:
             return status, body
         except Exception as exc:  # noqa: BLE001
             return 0, {"error": str(exc)}
+        finally:
+            LAST_REQUEST.ended = time.monotonic()
 
     def call(
         self,
@@ -502,6 +505,15 @@ class ServerClient:
             if last_status not in (0, 502, 503, 504):
                 return last_status, last_body
         return last_status, last_body
+
+
+class _LastRequest(threading.local):
+    """When this thread's last request began and ended."""
+
+    began = ended = 0.0
+
+
+LAST_REQUEST = _LastRequest()
 
 
 TRANSIENT_HTTP_STATUSES = frozenset({0, 500, 502, 503, 504})
@@ -581,6 +593,33 @@ class _LeaseTaskTrace:
     abandon: bool
     events: list[tuple[str, str, int, str, str, bool]] = field(default_factory=list)
     # Each event tuple: (op, worker_id, attempt_num, outcome, reason, token_rotated)
+    ended: list[float] = field(default_factory=list)
+    # When the answer of each event had arrived
+
+    def add(self, event: tuple[str, str, int, str, str, bool], request: _LastRequest) -> None:
+        """Adds an event where the Server must have handled it.
+
+        Workers ask at the same time, and their answers can arrive in another order than the
+        Server gave them. An accepted request comes before what it has led to: the refusal of
+        another worker because this completion closed the run, or the poll of the next attempt.
+        That holds only if it began before the other one's answer was there. Otherwise the
+        order stays, and trace_check reports it.
+        """
+        op, _, attempt_num, outcome, _, _ = event
+        at = len(self.events)
+        if outcome == "accepted" and op != "close":
+            for index, (other, _, other_attempt, other_outcome, other_reason, _) in enumerate(self.events):
+                closed = (
+                    self.kind == "workflow"
+                    and op == "complete"
+                    and other_outcome == "refused"
+                    and other_reason in CLOSED_RUN_REASONS
+                )
+                if (closed or (other == "poll" and other_attempt > attempt_num)) and request.began < self.ended[index]:
+                    at = index
+                    break
+        self.events.insert(at, event)
+        self.ended.insert(at, request.ended)
 
 
 class _LeaseTaskRenderer:
@@ -794,7 +833,7 @@ class SoakTraceRecorder:
             if trace is None:
                 trace = _LeaseTaskTrace(kind=kind, abandon=abandon)
                 self._lease_tasks[task_key] = trace
-            trace.events.append(("poll", worker_id, attempt_num, "delivered", "", False))
+            trace.add(("poll", worker_id, attempt_num, "delivered", "", False), LAST_REQUEST)
 
     def record_lease_action(
         self,
@@ -816,19 +855,19 @@ class SoakTraceRecorder:
             if trace is None:
                 trace = _LeaseTaskTrace(kind=kind, abandon=False)
                 self._lease_tasks[task_key] = trace
-            trace.events.append((action, worker_id, attempt_num, outcome, reason, token_rotated))
+            trace.add((action, worker_id, attempt_num, outcome, reason, token_rotated), LAST_REQUEST)
 
     def record_unanswered(self, task_key: str, action: str, worker_id: str, attempt_num: int) -> None:
         with self._lock:
             trace = self._lease_tasks.get(task_key)
             if trace is not None:
-                trace.events.append(("unanswered", worker_id, attempt_num, "", action, False))
+                trace.add(("unanswered", worker_id, attempt_num, "", action, False), LAST_REQUEST)
 
     def record_lease_close(self, task_key: str, mode: str = "cooperatively_cancelled") -> None:
         with self._lock:
             trace = self._lease_tasks.get(task_key)
             if trace is not None:
-                trace.events.append(("close", "", 0, "accepted", mode, False))
+                trace.add(("close", "", 0, "accepted", mode, False), LAST_REQUEST)
 
     @staticmethod
     def _render_receipt_lines(receipt_ops: dict[str, list[tuple[str, ...]]]) -> list[str]:
