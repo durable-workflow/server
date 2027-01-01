@@ -5656,8 +5656,7 @@ where
         if Self::open_run_status(&run_status) {
             let held = commands.iter().any(is_terminal);
             let known = if held { DB::number(&run, super::claims::SEEN_THROUGH)? } else { given };
-            Self::query("UPDATE workflow_runs SET status='waiting',seen_through=$1 WHERE id=$2")
-                .bind(known).bind(&run_id).execute(&mut *tx).await?;
+            Self::leave_run_waiting(&mut tx, &run_id, known).await?;
             run_status = "waiting".into();
         }
         if let Some(worker) = &worker {

@@ -25,13 +25,14 @@
 //!   - the history sequence allocator sets `last_history_sequence`, which
 //!     also comes from `Transaction::history_sequences`;
 //!   - [`RUN_WAITING_SQL`] sets `status`;
+//!   - [`RUN_LEFT_WAITING_SQL`] sets `status` and `seen_through`;
 //!   - [`RUN_STICKY_SQL`] sets `sticky_worker_id` and `sticky_until`.
 //!
 //!   Where the backend patches rows ([`Backend::PATCHES_ROWS`]: MySQL,
 //!   MariaDB and PostgreSQL), the cached row is replaced by a copy holding
 //!   the written values and is still served whole. On SQLite a cached row
-//!   whose counter or status differs is never served whole, and a sticky
-//!   write drops the run's entry.
+//!   whose counter or status differs is never served whole, and the
+//!   other two writes drop the run's entry.
 //! - **Savepoints.** A continuation savepoint restores the snapshot with the
 //!   transaction's other caches; a rolled-back poll claim clears it.
 //! - **Checked.** In debug and test builds every hit also performs the real
@@ -50,9 +51,12 @@ use std::sync::{
 
 /// The full run row every snapshot entry holds.
 pub(super) const RUN_ROW_SQL: &str = "SELECT * FROM workflow_runs WHERE id=$1";
-/// The one status write whose result is patched into the snapshot. It is
-/// executed only by [`Store::mark_run_waiting`].
+/// The status write of one step, patched into the snapshot. It is executed
+/// only by [`Store::mark_run_waiting`].
 pub(super) const RUN_WAITING_SQL: &str = "UPDATE workflow_runs SET status='waiting' WHERE id=$1";
+/// The write at the end of a completion, patched into the snapshot. It is
+/// executed only by [`Store::leave_run_waiting`].
+pub(super) const RUN_LEFT_WAITING_SQL: &str = "UPDATE workflow_runs SET status='waiting',seen_through=$1 WHERE id=$2";
 /// The sticky affinity write, patched into the snapshot. It is executed only
 /// by [`Store::record_run_sticky`].
 pub(super) const RUN_STICKY_SQL: &str = "UPDATE workflow_runs SET sticky_worker_id=$1,sticky_until=$2 WHERE id=$3";
@@ -166,7 +170,7 @@ pub(super) fn writes_cached_table<DB: Backend>(sql: &str) -> bool {
 /// [`writes_cached_table`] applied to each cached table it names.
 pub(super) fn written_kinds<DB: Backend>(sql: &str) -> [bool; KINDS] {
     let mut kinds = [false; KINDS];
-    if sql == DB::HISTORY_ADVANCE_SQL || sql == DB::HISTORY_BATCH_ADVANCE_SQL || sql == RUN_WAITING_SQL || sql == RUN_STICKY_SQL {
+    if [DB::HISTORY_ADVANCE_SQL, DB::HISTORY_BATCH_ADVANCE_SQL, RUN_WAITING_SQL, RUN_LEFT_WAITING_SQL, RUN_STICKY_SQL].contains(&sql) {
         return kinds;
     }
     // Most statements are reads. They aren't worth taking apart.
@@ -361,6 +365,17 @@ impl<DB: Backend> Snapshot<DB> {
         Ok(())
     }
 
+    /// [`RUN_LEFT_WAITING_SQL`] ran for `run_id`. A row that cannot be
+    /// patched is dropped.
+    fn run_left_waiting(&mut self, run_id: &str, seen_through: i64) {
+        if self.current(RUNS)
+            && !(self.patch_run(run_id, "status", ColumnValue::Text(Some("waiting")))
+                && self.patch_run(run_id, "seen_through", ColumnValue::Integer(seen_through)))
+        {
+            self.runs.remove(run_id);
+        }
+    }
+
     /// [`RUN_STICKY_SQL`] ran for `run_id`. A row that cannot be patched is
     /// dropped.
     fn run_sticky(&mut self, run_id: &str, owner: Option<&str>, until: Option<chrono::DateTime<chrono::Utc>>) {
@@ -503,10 +518,10 @@ store_methods! {
         DB::string(&row, "status")
     }
 
-    /// A narrow read of run columns that no known write changes (neither
-    /// `status` nor `last_history_sequence`), answered by a cached row.
+    /// A narrow read of run columns that no known write changes (neither `status`,
+    /// `seen_through` nor `last_history_sequence`), answered by a cached row.
     pub(super) async fn run_columns(tx: &mut Transaction<'_, DB>, run_id: &str, narrow: &'static str) -> Result<Arc<DB::Row>> {
-        let patchable = narrow.contains("status") || narrow.contains("last_history_sequence") || narrow.contains('*');
+        let patchable = narrow.contains("status") || narrow.contains("seen_through") || narrow.contains("last_history_sequence") || narrow.contains('*');
         debug_assert!(!patchable, "{narrow} reads a column a known write changes");
         if !patchable && let Some(entry) = tx.snapshot.run(run_id) {
             if cfg!(debug_assertions) {
@@ -542,6 +557,15 @@ store_methods! {
     pub(super) async fn mark_run_waiting(tx: &mut Transaction<'_, DB>, run_id: &str) -> Result<()> {
         Self::query(RUN_WAITING_SQL).bind(run_id).execute(&mut **tx).await?;
         tx.snapshot.run_waiting(run_id)
+    }
+
+    /// [`RUN_LEFT_WAITING_SQL`]: the run waits, and its workflow knows the
+    /// history up to `seen_through`. Messages that come now carry that
+    /// (`docs/contracts/workflow-messages.md`). Patched into the snapshot.
+    pub(super) async fn leave_run_waiting(tx: &mut Transaction<'_, DB>, run_id: &str, seen_through: i64) -> Result<()> {
+        Self::query(RUN_LEFT_WAITING_SQL).bind(seen_through).bind(run_id).execute(&mut **tx).await?;
+        tx.snapshot.run_left_waiting(run_id, seen_through);
+        Ok(())
     }
 
     /// [`RUN_STICKY_SQL`]: the run keeps `owner`'s affinity until `until`,
