@@ -232,7 +232,7 @@ fn retrying(kind: &str, index: i64) -> Value {
 /// A lost claim leaves both members running. Recovering the first releases
 /// the claim to its retry task; recovering the second there releases that
 /// one in turn. The final claim then prepares both retries: the second's
-/// own, and the first's through the group's chain of recoveries.
+/// own, and the first's although its task has ended.
 #[tokio::test]
 async fn a_sibling_recovery_hands_the_earlier_retry_to_the_final_claim() {
     let database = TestDatabase::new().await;
@@ -268,6 +268,123 @@ async fn a_sibling_recovery_hands_the_earlier_retry_to_the_final_claim() {
     for index in 0..2 {
         let (status, retried) = prepare(&app, &last, index + 1, &format!("second-{index}"), retrying("record_local_activity", index)).await;
         assert_eq!((status, retried["attempt_number"].clone()), (StatusCode::OK, json!(2)), "member {index}: {retried}");
+    }
+}
+
+/// A member's retry task ends without the attempt, because the worker did
+/// something else in it. The run's next task starts that member's attempt.
+#[tokio::test]
+async fn a_members_retry_goes_on_after_its_task_was_completed_with_something_else() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "group-worker", json!(["cooperative_cancellation", PREPARED, GROUPS])).await;
+    start(&app, "group-retry-task").await;
+    let task = claim(&app, "group-worker").await;
+    let (status, receipt) = checkpoint_group(&app, &task, "group-1", 1,
+        json!([retrying("prepare_local_activity", 0), retrying("prepare_local_activity", 1)])).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    for (index, report) in [(0, json!({"outcome":"completed","result":envelope(Payload::Long(1))})),
+        (1, json!({"outcome":"failed","message":"boom","exception_type":"Flaky"}))]
+    {
+        let (status, prepared) = prepare(&app, &task, index + 1, &format!("first-{index}"), retrying("record_local_activity", index)).await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        let (status, ended) = prepared_local_activities::operate(&app, &task, &prepared["activity_attempt_id"], "outcome", json!({"report":report})).await;
+        assert_eq!(status, StatusCode::OK, "{ended}");
+    }
+    let own = claim(&app, "group-worker").await;
+    steps_before_cancellation::completes(&app, &own, json!([{"type":"start_timer","delay_seconds":1}])).await;
+    let mut next = Value::Null;
+    for _ in 0..3 {
+        next = claim(&app, "group-worker").await;
+        if !next.is_null() { break }
+    }
+    assert_ne!(next["task_id"], own["task_id"], "{next}");
+    let (status, second) = prepare(&app, &next, 2, "second-1", retrying("record_local_activity", 1)).await;
+    assert_eq!((status, second["attempt_number"].clone()), (StatusCode::OK, json!(2)), "{second}");
+}
+
+/// Another step ends while the first member's attempt runs, so a task comes
+/// before that member's retry is due. The second one fails in it, and its retry
+/// is due first. A worker that asks for the
+/// members in their order ends that task as a wait. Each member still has its
+/// next attempt once, when the first one's task comes.
+#[tokio::test]
+async fn a_member_that_waits_for_the_one_before_it_still_has_its_retry() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let registered = request_protocol(&app, "POST", "/api/worker/register",
+        json!({"worker_id":"group-worker","task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
+            "supported_activity_types":["a"],"capabilities":["cooperative_cancellation", PREPARED, GROUPS]}), "1.20").await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    let completed = json!({"outcome":"completed","result":envelope(Payload::Long(1))});
+    let failed = json!({"outcome":"failed","message":"boom","exception_type":"Flaky"});
+    for (workflow, first_ends) in [("first-succeeds", &completed), ("first-gives-up", &failed)] {
+        let run = start(&app, workflow).await;
+        let claims = || async {
+            for _ in 0..3 {
+                let task = claim(&app, "group-worker").await;
+                if !task.is_null() { return task }
+            }
+            panic!("{workflow}: no task");
+        };
+        let shape = |kind: &str, index: i64| {
+            let mut command = member(kind, 2, 2, index);
+            command["retry_policy"] = json!({"max_attempts":2,"backoff_seconds":[if index == 0 { 4 } else { 0 }]});
+            command
+        };
+        let call = |task: &Value, route: &str, fields: Value| {
+            let (app, mut body) = (app.clone(), json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]}));
+            body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let path = format!("/api/worker/workflow-tasks/{}/{route}", task["task_id"].as_str().unwrap());
+            async move { request_protocol(&app, "POST", &path, body, "1.20").await }
+        };
+        let asks = |task: &Value, index: i64, attempt: &str| call(task, "local-activities/prepare",
+            json!({"sequence":index + 2,"worker_attempt_id":format!("{attempt}-{index}"),"descriptor":shape("record_local_activity", index)}));
+        let ends = |task: &Value, attempt: &Value, report: &Value| call(task,
+            &format!("local-activities/{}/outcome", attempt["activity_attempt_id"].as_str().unwrap()), json!({"report":report}));
+
+        let task = claims().await;
+        let (status, body) = call(&task, "local-activities/checkpoint", json!({"checkpoint_id":"step","start_sequence":1,
+            "commands":[{"type":"schedule_activity","activity_type":"a","arguments":envelope(Payload::Array(vec![]))}]})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = checkpoint_group(&app, &task, "group-1", 2, json!([shape("prepare_local_activity", 0), shape("prepare_local_activity", 1)])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, attempt) = asks(&task, 0, "first").await;
+        let polled = request_protocol(&app, "POST", "/api/worker/activity-tasks/poll",
+            json!({"worker_id":"group-worker","task_queue":"test","timeout_seconds":2}), "1.20").await;
+        redrive::complete_activity(&app, &polled.1["task"]).await;
+        let (status, body) = ends(&task, &attempt, &failed).await;
+        assert_eq!((status, &body["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{body}");
+
+        let woken = claims().await;
+        let (_, early) = asks(&woken, 0, "second").await;
+        assert_eq!(early["reason"], "local_activity_retry_not_due", "{early}");
+        let (_, attempt) = asks(&woken, 1, "first").await;
+        let (status, body) = ends(&woken, &attempt, &failed).await;
+        assert_eq!((status, &body["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{body}");
+
+        let second = claims().await;
+        assert_eq!(body["created_task_ids"], json!([second["task_id"]]), "the second member's task");
+        let (_, early) = asks(&second, 0, "second").await;
+        assert_eq!(early["reason"], "local_activity_retry_not_due", "{early}");
+        let (status, body) = call(&second, "fail", json!({"failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let task = claims().await;
+        for (index, report) in [(0, first_ends), (1, &completed)] {
+            let (status, attempt) = asks(&task, index, "second").await;
+            assert_eq!((status, &attempt["attempt_number"]), (StatusCode::OK, &json!(2)), "{workflow}, member {index}: {attempt}");
+            let (status, body) = ends(&task, &attempt, report).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        steps_before_cancellation::completes(&app, &task, json!([{"type":"complete_workflow","result":envelope(Payload::Null)}])).await;
+        let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+        let events = history.as_array().unwrap();
+        for sequence in [2, 3] {
+            let starts = events.iter().filter(|event| event["event_type"] == "ActivityStarted" && event["payload"]["sequence"] == sequence).count();
+            assert_eq!(starts, 2, "{workflow}, sequence {sequence}: {history}");
+        }
+        assert_eq!(events.last().unwrap()["event_type"], "WorkflowCompleted", "{workflow}: {history}");
     }
 }
 

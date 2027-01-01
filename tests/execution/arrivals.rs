@@ -1019,3 +1019,67 @@ async fn an_applied_update_without_a_task_gets_one_from_a_repair() {
         lab.close().await;
     }
 }
+
+/// A local activity gets a retry with a task of its own. The worker may end that task without asking for the attempt:
+/// an update came with it whose handler cancels a scope, and that request goes with a completion. The run's next task
+/// starts the attempt, and the retry's task can't start another one.
+#[tokio::test]
+async fn a_retry_goes_on_however_its_own_task_ended() {
+    for end in ["scope", "completed", "failed", "waiting", "frozen"] {
+        let (lab, first) = Lab::first(json!(["set"])).await;
+        let (status, scope) = lab.call(&first, "cancellation-scopes/open", json!({"sequence": 1, "parent_scope_id": "root"})).await;
+        assert_eq!(status, StatusCode::OK, "{scope}");
+        let (status, body) = lab.call(&first, "local-activities/checkpoint", json!({"checkpoint_id": "step", "start_sequence": 2, "commands": activity()})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let step = lab.poll("w", "activity").await;
+        let shape = prepared_local_activities::descriptor(json!({"retry_policy": {"max_attempts": 3, "backoff_seconds": [0]}}));
+        let asks = |task: &Value, attempt: &'static str| {
+            let (lab, task, shape) = (&lab, task.clone(), shape.clone());
+            async move { lab.call(&task, "local-activities/prepare", json!({"sequence": 3, "worker_attempt_id": attempt, "descriptor": shape})).await }
+        };
+        let (status, attempt) = asks(&first, "first").await;
+        assert_eq!(status, StatusCode::OK, "{attempt}");
+        let update = if matches!(end, "scope" | "completed") { lab.update("set").await } else { Value::Null };
+        let outcome = |attempt: &Value| format!("local-activities/{}/outcome", attempt["activity_attempt_id"].as_str().unwrap());
+        let (status, body) = lab.call(&first, &outcome(&attempt), json!({"report": {"outcome": "failed", "message": "boom", "exception_type": "Flaky"}})).await;
+        assert_eq!((status, &body["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{body}");
+
+        let own = lab.claim("w").await;
+        let history = own["history_events"].as_array().unwrap();
+        let retry = history.iter().find(|event| event["event_type"] == "ActivityRetryScheduled").unwrap();
+        assert_eq!(own["task_id"], retry["payload"]["retry_task_id"], "{end}");
+        match end {
+            "scope" => {
+                lab.completes(&own, json!([{"type": "request_scope_cancellation", "scope_id": scope["scope_id"], "reason": "enough", "update_id": update}, answered(&update)])).await;
+            }
+            "completed" => {
+                lab.completes(&own, json!([answered(&update)])).await;
+                redrive::complete_activity(&lab.app, &step).await;
+            }
+            "failed" => {
+                redrive::complete_activity(&lab.app, &step).await;
+                let (status, body) = lab.call(&own, "fail", json!({"failure": {"message": "a bug"}})).await;
+                assert_eq!((status, &body["next_task_id"]), (StatusCode::OK, &Value::Null), "{body}");
+            }
+            "waiting" => {
+                assert_eq!(lab.waits(&own).await.0, StatusCode::OK);
+                redrive::complete_activity(&lab.app, &step).await;
+            }
+            _ => lab.database.execute("UPDATE workflow_tasks SET lease_expires_at='2000-01-01 00:00:00' WHERE status='leased' AND task_type='workflow'").await,
+        }
+        let next = lab.claim("w").await;
+        assert_eq!(next["task_id"] == own["task_id"], end == "frozen", "{end}");
+        let (status, body) = asks(&own, "late").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{end}, before the takeover: {body}");
+        let (status, second) = asks(&next, "second").await;
+        assert_eq!((status, &second["attempt_number"]), (StatusCode::OK, &json!(2)), "{end}: {second}");
+        let (status, body) = asks(&own, "late").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{end}, after the takeover: {body}");
+        let (status, body) = lab.call(&next, &outcome(&second), json!({"report": {"outcome": "completed", "result": envelope(Payload::Long(4))}})).await;
+        assert_eq!((status, &body["event_type"]), (StatusCode::OK, &json!("ActivityCompleted")), "{end}: {body}");
+        let history = lab.history().await;
+        let starts = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityStarted" && event["payload"]["sequence"] == 3).count();
+        assert_eq!(starts, 2, "{end}: {history}");
+        lab.close().await;
+    }
+}
