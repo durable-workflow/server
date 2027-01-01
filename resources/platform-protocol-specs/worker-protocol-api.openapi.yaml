@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: durable-workflow.v2.worker-protocol-api
-  version: "147"
+  version: "148"
   summary: Durable Workflow worker-plane HTTP+JSON API
   description: >
     Normative OpenAPI specification for the worker-plane HTTP+JSON API:
@@ -3617,6 +3617,17 @@ components:
           uniqueItems: true
           items: { type: integer, minimum: 1 }
           description: "Sorted sequences of all recorded root-scope steps the workflow awaits at this boundary (Server #2215). Must include the range named by sequence/sequence_span or operation_sequence/operation_sequence_span."
+        history_through:
+          $ref: "#/components/schemas/HistoryThrough"
+    HistoryThrough:
+      type: [integer, "null"]
+      minimum: 0
+      description: >-
+        The sequence of the last history event that the workflow's code was given in this task. A worker sends it
+        if it read history again during the task. Without it, that's the last event the task was handed out with.
+        If the task ends and leaves the run waiting, the Server keeps the number, and SignalApplied and UpdateApplied
+        carry it as seen_through. 422 invalid_history_through if it's before the event the task was handed out
+        with, or after the run's last event.
     CancellationPoint:
       type: [object, "null"]
       additionalProperties: false
@@ -3991,6 +4002,7 @@ components:
           properties:
             sequence: { type: integer, minimum: 1 }
             descriptor: { $ref: "#/components/schemas/PreparedLocalDescriptor" }
+            history_through: { $ref: "#/components/schemas/HistoryThrough" }
     PreparedLocalPrepareRequest:
       allOf:
         - $ref: "#/components/schemas/PreparedLocalRecoverRequest"
@@ -4092,6 +4104,7 @@ components:
         - type: object
           required: [report]
           properties:
+            history_through: { $ref: "#/components/schemas/HistoryThrough" }
             report:
               oneOf:
                 - type: object
@@ -4280,6 +4293,25 @@ components:
             required: [payload]
             properties:
               payload: { $ref: "#/components/schemas/SdkBehaviorFlagsActivatedHistoryPayload" }
+        - if:
+            required: [event_type]
+            properties:
+              event_type: { enum: [SignalApplied, UpdateApplied] }
+          then:
+            required: [payload]
+            properties:
+              payload: { $ref: "#/components/schemas/MessageAppliedHistoryPayload" }
+    MessageAppliedHistoryPayload:
+      type: object
+      additionalProperties: true
+      properties:
+        seen_through:
+          type: integer
+          minimum: 0
+          description: >-
+            The sequence of the last history event that the workflow's code knew when its last task left the run
+            waiting, or 0 before there is such a task. The workflow sees the message when it goes on because of
+            something behind it: docs/contracts/workflow-messages.md has the rule. Only an imported event can lack it.
     SearchAttributesUpsertedHistoryPayload:
       type: object
       additionalProperties: true
@@ -4904,6 +4936,8 @@ components:
             $ref: "#/components/schemas/WorkflowCommand"
         cancellation_point:
           $ref: "#/components/schemas/CancellationPoint"
+        history_through:
+          $ref: "#/components/schemas/HistoryThrough"
         message_stream_cursors:
           type: array
           maxItems: 100
@@ -5522,6 +5556,8 @@ components:
             workflow_task_attempt: { type: integer, minimum: 1 }
             cancellation_point:
               $ref: "#/components/schemas/CancellationPoint"
+            history_through:
+              $ref: "#/components/schemas/HistoryThrough"
             failure:
               type: object
               required: [message]

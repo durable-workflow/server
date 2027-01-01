@@ -49,12 +49,49 @@ These stay for a later task:
 A message that arrives while a worker has the run's task gets the next one. The
 Server creates it when the current one is recorded.
 
+When the run continues as new, the next run gets every signal and update that no
+task has applied, in the order in which they arrived. Any other end of the run
+rejects such a signal: history then has a `SignalRejected` with the reason
+`run_closed_before_signal_applied`. Who needs an answer sends an update.
+
 ## What the worker does
 
-The place of `SignalApplied` and `UpdateApplied` in the history says when the
-workflow saw the message: before the next step that history records. Replay runs
-the handlers there, in their order, before the workflow goes on from the step it
-waits for. In a run's first task, the workflow first runs up to its first step.
+`SignalApplied` and `UpdateApplied` carry `seen_through`: the history sequence
+of the last event that the workflow's code knew when its last task left the run
+waiting. It doesn't matter how that task ended: with a completion, with the
+acknowledgement that the workflow waits, because the delivery of a cancellation
+has to wait, or because a local activity gets a retry. Before there is such a
+task, it's 0. A task that failed or whose claim expired doesn't change it, and
+neither does a record in the middle of a task, or a completion whose end the
+Server held back because a signal had arrived.
+
+The workflow sees a message as soon as both are true:
+
+1. Replay has passed every record that the workflow's code led to and that stands
+   before the message: its steps, and also the opening of a scope or a delivered
+   cancellation.
+2. The workflow goes on because of something behind `seen_through`. That's the end
+   of a step that came from outside, or another message. In a run's first task,
+   it's the start of the run: the workflow first runs up to its first wait.
+
+At a wait that is still open, it sees all messages that are left. Handlers run
+in the order of the messages, before the workflow goes on.
+
+Some ends stand behind `seen_through` although the code had already gone on from
+them, because the worker recorded them itself: a condition that came true, a
+condition with a time limit of 0, a local activity, a delivered cancellation,
+and a step that the workflow cancelled. If they stand before the message, they
+don't count for the second point. An end behind the message always counts: the
+task that recorded it had the message already. A condition that came true counts
+as going on from the last message before its `ConditionWaitSatisfied`. For a
+race, the end of the step that won it counts, not `SelectionResolved`.
+
+A worker that reads history again during a task sends `history_through` with its
+completion, with the acknowledgement that the workflow waits, with
+`deliver-cancellation`, or with the outcome or the recovery of a local activity:
+the sequence of the last event that its code was given. `422
+invalid_history_through` says that it lies before the event the task was handed
+out with, or after the run's last one.
 
 An update that is applied and has no `UpdateCompleted` is open, and the worker
 runs its handler and answers it:

@@ -793,7 +793,8 @@ CREATE TABLE public.workflow_runs (
     cancellation_delivery_sequence integer,
     cancellation_delivered_at timestamp(6) without time zone,
     details_pruned_at timestamp(6) without time zone,
-    cancellation_scope_recovery_until timestamp(6) without time zone
+    cancellation_scope_recovery_until timestamp(6) without time zone,
+    seen_through integer DEFAULT 0 NOT NULL
 );
 
 CREATE TABLE public.workflow_schedule_history_events (
@@ -1860,4 +1861,4 @@ ALTER TABLE ONLY public.workflow_memos
 ALTER TABLE ONLY public.workflow_search_attributes
     ADD CONSTRAINT workflow_search_attributes_workflow_run_id_foreign FOREIGN KEY (workflow_run_id) REFERENCES public.workflow_runs(id) ON DELETE CASCADE;
 
-INSERT INTO public.dw_server_schema VALUES ('rust-development', 37);
+INSERT INTO public.dw_server_schema VALUES ('rust-development', 38);

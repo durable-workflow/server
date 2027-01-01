@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS `workflow_runs` (
   `cancellation_delivered_at` timestamp(6) NULL DEFAULT NULL,
   `details_pruned_at` timestamp(6) NULL DEFAULT NULL,
   `cancellation_scope_recovery_until` timestamp(6) NULL DEFAULT NULL,
+  `seen_through` int(10) unsigned NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`),
   UNIQUE KEY `workflow_runs_workflow_instance_id_run_number_unique` (`workflow_instance_id`,`run_number`),
   KEY `workflow_runs_sticky_worker_id_index` (`sticky_worker_id`),

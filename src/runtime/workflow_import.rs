@@ -2033,7 +2033,7 @@ store_methods! {
         let progress = time(summary.get("last_progress_at"))?;
         let arguments = payload_data("arguments")?;
         let output_data = payload_data("output")?;
-        Self::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_class,workflow_type,namespace,business_key,visibility_labels,status,closed_reason,compatibility,payload_codec,output_payload_codec,arguments,output,connection,queue,last_history_sequence,last_command_sequence,message_cursor_position,started_at,closed_at,archived_at,archive_command_id,archive_reason,last_progress_at,import_source,import_id,import_dedupe_key,imported_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)")
+        Self::query("INSERT INTO workflow_runs(id,workflow_instance_id,run_number,workflow_class,workflow_type,namespace,business_key,visibility_labels,status,closed_reason,compatibility,payload_codec,output_payload_codec,arguments,output,connection,queue,last_history_sequence,last_command_sequence,message_cursor_position,started_at,closed_at,archived_at,archive_command_id,archive_reason,last_progress_at,import_source,import_id,import_dedupe_key,imported_at,created_at,updated_at,seen_through) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)")
             .bind(run_id).bind(instance_id).bind(run_number).bind(summary.workflow_class.as_str()).bind(summary.workflow_type.as_str())
             .bind(namespace).bind(business_key).bind(DB::document(&visibility)).bind(summary.status.as_str())
             .bind(field("closed_reason")).bind(field("compatibility")).bind(payload_codec.as_str()).bind(output_codec.as_deref())
@@ -2044,6 +2044,7 @@ store_methods! {
             .bind(DB::bind_time(progress.unwrap_or(imported).wall)).bind(import_source(plan.revision)).bind(plan.import_id.as_str())
             .bind(text(bundle.get("dedupe_key"))).bind(DB::bind_time(imported.wall))
             .bind(DB::bind_time(started.unwrap_or(imported).wall)).bind(DB::bind_time(progress.unwrap_or(imported).wall))
+            .bind(int(summary.get("seen_through")).unwrap_or(0))
             .execute(&mut **tx).await.map_err(db)?;
         rows[row("workflow_runs")] += 1;
         // An open run keeps its cancellation request and, if already delivered,

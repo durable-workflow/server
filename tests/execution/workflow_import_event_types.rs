@@ -313,3 +313,27 @@ async fn an_import_keeps_the_error_of_a_local_activity() {
     runtime.close().await;
     database.remove().await;
 }
+
+// An open run takes along what its workflow knew when it last waited
+// (docs/contracts/workflow-messages.md).
+#[tokio::test]
+async fn a_moved_run_keeps_what_its_workflow_knew() {
+    let (database, runtime, source) = fresh().await;
+    reader(&source, "knower", json!(["echo"]), json!([])).await;
+    let run = start_on(&source, "knowing-mover").await;
+    let task = claim(&source, "knower").await;
+    let given = task["history_events"].as_array().unwrap().last().unwrap()["sequence"].as_i64().unwrap();
+    finish(&source, &task, json!([{"type":"open_signal_wait","signal_name":"approve"}])).await;
+    let bundle = exported(&source, &run).await;
+    assert_eq!(bundle["workflow"]["seen_through"], given, "{}", bundle["workflow"]);
+    let (target_database, target_runtime, target) = moved(&bundle).await;
+    reader(&target, "next", json!(["echo"]), json!([])).await;
+    let (status, body) = request(&target, "POST", "/api/workflows/knowing-mover/signal/approve", json!({"input":envelope(Payload::Array(vec![]))})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let applied = task_events(&claim(&target, "next").await, &["SignalApplied"]);
+    assert_eq!(applied[0].1["seen_through"], given, "{applied:?}");
+    for (database, runtime) in [(database, runtime), (target_database, target_runtime)] {
+        runtime.close().await;
+        database.remove().await;
+    }
+}

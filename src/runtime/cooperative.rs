@@ -666,6 +666,7 @@ where
                 "operation_sequence",
                 "operation_sequence_span",
                 "awaited",
+                "history_through",
             ],
         )?;
         let request_id = super::text(&body, "request_id")?;
@@ -705,7 +706,7 @@ where
                 "cancellation_request_mismatch",
             )));
         }
-        let known = super::claims::known_history(&DB::document_row(&task, "payload")?);
+        let known = super::claims::given_history(&DB::document_row(&task, "payload")?, &body, DB::number(&run, "last_history_sequence")?)?;
         let lease = Some(self.cancellation_lease_expiry(&run)?);
         let answer = Box::pin(Self::deliver_at(&mut tx, &run, &task, request_id, &point, known, lease, codec)).await?;
         tx.commit().await?;
@@ -862,8 +863,8 @@ where
             let task_payload = DB::optional_document_row(task, "payload")?;
             let turn = task_payload.as_ref().and_then(|payload| payload[super::workflow_turns::CLAIM_ORDINAL].as_i64());
             let at = now();
-            Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1 WHERE id=$2")
-                .bind(DB::bind_time(at)).bind(&run_id).execute(&mut **tx).await?;
+            Self::query("UPDATE workflow_runs SET status='waiting',last_progress_at=$1,seen_through=$2 WHERE id=$3")
+                .bind(DB::bind_time(at)).bind(known).bind(&run_id).execute(&mut **tx).await?;
             let reason = if let Some(wait) = waiting_for_service {
                 // The released task holds the call it waits on.
                 let mut payload = task_payload.filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -996,7 +997,7 @@ where
             let boundary = super::cancellation_scopes::Boundary::new(point.sequence, &point.call_kind, point.span, point.operation_sequence, point.operation_span);
             Box::pin(Self::deliver_to_waiting_scope(tx, run_id, &task, &payload[CLAIM_KEY], scope, boundary)).await
         } else {
-            let known = super::claims::known_history(&payload);
+            let known = DB::number(&run, super::claims::SEEN_THROUGH)?;
             Box::pin(Self::deliver_at(tx, &run, &task, request_id, &point, known, None, Arc::new(Semaphore::new(1)))).await.map(|_| ())
         };
         match delivered {

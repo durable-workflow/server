@@ -1425,7 +1425,12 @@ impl TestDatabase {
                     .unwrap();
                 // MySQL excludes CREATE TRIGGER from binary prepared
                 // statements. Test setup has no bindings and uses text SQL.
-                sqlx::raw_sql(statement).execute(&pool).await.unwrap();
+                // A running Server holds its locks in another order.
+                let statement = statement.into_sql_str();
+                while let Err(error) = sqlx::raw_sql(statement.clone()).execute(&pool).await {
+                    let deadlock = error.as_database_error().and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()).is_some_and(|error| error.number() == 1213);
+                    assert!(deadlock, "{error}");
+                }
                 pool.close().await;
             }
         }

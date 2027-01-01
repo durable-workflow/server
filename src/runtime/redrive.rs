@@ -414,7 +414,7 @@ where
     }
 
     async fn write_legacy_redrive(
-        tx: &mut Transaction<'_, DB>, source_id: &str, run_id: &str, queue: &str, reused: Vec<redrive_plan::Reused>,
+        tx: &mut Transaction<'_, DB>, source_id: &str, run_id: &str, queue: &str, mut reused: Vec<redrive_plan::Reused>,
     ) -> Result<String> {
         // Core's redrive writer copies each reused step in step
         // order. A step reused more than once keeps the time it first ran.
@@ -431,6 +431,8 @@ where
             Self::query("UPDATE workflow_runs SET message_cursor_position=$1 WHERE id=$2")
                 .bind(position).bind(run_id).execute(&mut **tx).await?;
         }
+        let last: i64 = Self::scalar("SELECT last_history_sequence FROM workflow_runs WHERE id=$1").bind(run_id).fetch_one(&mut **tx).await?;
+        place_messages(&mut reused, last + 1);
         for step in reused {
             if !step.lifecycle.is_empty() {
                 Self::write_whole_step(tx, source_id, run_id, step.lifecycle).await?;
@@ -549,10 +551,50 @@ where
     }
 }
 
+/// `seen_through` of a copied message names an event of the copies, too. The
+/// first one gets the sequence `first`.
+fn place_messages(reused: &mut [redrive_plan::Reused], first: i64) {
+    let mut places: Vec<(i64, i64)> = (1..first).map(|sequence| (sequence, sequence)).collect();
+    for step in reused.iter() {
+        let mut copied: Vec<i64> = step.lifecycle.iter().map(|event| event.sequence).collect();
+        if copied.is_empty() {
+            copied = vec![step.history_sequence; 1 + usize::from(step.scheduled_payload.is_some())];
+        }
+        places.extend(copied.into_iter().zip(places.len() as i64 + 1..));
+    }
+    for event in reused.iter_mut().flat_map(|step| &mut step.lifecycle) {
+        if let Some(seen) = event.payload.get_mut(super::claims::SEEN_THROUGH) {
+            let through = seen.as_i64().unwrap_or(0);
+            *seen = json!(places.iter().filter(|(before, _)| *before <= through).map(|(_, now)| *now).max().unwrap_or(0));
+        }
+    }
+}
+
 /// A rejected or unknown redrive for a run outside this namespace.
 pub(super) fn run_not_found(workflow_id: &str, run_id: &str) -> RuntimeError {
     RuntimeError::Protocol {
         status: StatusCode::NOT_FOUND,
         response: json!({"message":"Workflow run not found.","reason":"run_not_found","workflow_id":workflow_id,"run_id":run_id}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The source recorded a start, a failed step that isn't copied, a timer and
+    // a signal wait. The signal came when the workflow knew the timer's end.
+    #[test]
+    fn a_copied_message_names_the_copy_of_the_event_it_named() {
+        let step = |kind: &str, sequence, scheduled_payload, lifecycle| redrive_plan::Reused { kind: kind.into(), payload: json!({}),
+            recorded_at: chrono::Utc::now(), history_sequence: sequence, scheduled_payload, lifecycle };
+        let event = |sequence, payload| redrive_plan::Event { sequence, kind: "SignalApplied".into(), payload,
+            recorded_at: chrono::Utc::now(), task_id: None, command_id: None };
+        for (seen, expected) in [(0, 0), (2, 2), (5, 2), (8, 4), (9, 5), (12, 5)] {
+            let mut reused = [step("TimerFired", 8, Some(json!({})), vec![]),
+                step("SignalApplied", 9, None, vec![event(9, json!({})), event(13, json!({"seen_through": seen}))])];
+            place_messages(&mut reused, 3);
+            assert_eq!(reused[1].lifecycle[1].payload["seen_through"], expected, "{seen}");
+        }
     }
 }

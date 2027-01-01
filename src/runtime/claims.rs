@@ -1,4 +1,6 @@
 //! What a workflow task's payload keeps about its claim.
+use super::{Result, refuse};
+use axum::http::StatusCode;
 use serde_json::Value;
 
 /// The claim in the payload.
@@ -23,4 +25,21 @@ pub(super) const WAITS_FOR_UNKNOWN: &str = "waiting_for_unknown";
 /// newer ones since.
 pub(super) fn known_history(payload: &Value) -> i64 {
     payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64().unwrap_or(0)
+}
+
+/// On the run and on each application: the last history event that the workflow
+/// knew when its last task left the run waiting. An SDK needs it to place the
+/// message (`docs/contracts/workflow-messages.md`).
+pub(super) const SEEN_THROUGH: &str = "seen_through";
+
+/// The last history event that the workflow's code was given in this task: the
+/// `history_through` of a worker that read history again meanwhile, or the one
+/// that the task was handed out with. `last` is the run's last event.
+pub(super) fn given_history(payload: &Value, body: &Value, last: i64) -> Result<i64> {
+    let known = known_history(payload);
+    match body.get("history_through") {
+        None | Some(Value::Null) => Ok(known),
+        Some(through) => through.as_i64().filter(|through| (known..=last).contains(through))
+            .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_history_through")),
+    }
 }

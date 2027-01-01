@@ -13,15 +13,15 @@ schema. Patch releases never do.
 ### What an upgrade does
 
 The table `dw_server_schema` holds the version of the schema, its engine and its
-checksum, and `_sqlx_migrations` one SQLx migration. 3.85.0 has version 37 on
-every database. It upgrades the schema of 3.82.0 to 3.84.0 (version 36) in one step
-and refuses everything else. It recognizes the earlier schema by its marker and its
+checksum, and `_sqlx_migrations` one SQLx migration. 3.86.0 has version 38 on
+every database. It upgrades the schema of 3.85.0 (version 37) in one step and
+refuses everything else. It recognizes the earlier schema by its marker and its
 checksum, and on MySQL and MariaDB also by a comparison of every table.
 
 The files are in `migrations/<database>/`:
 
 - `schema.sql` creates the complete schema on an empty database;
-- `0037_from_3.82.sql` changes the schema of 3.82.0. MariaDB uses the file of MySQL.
+- `0038_from_3.85.sql` changes the schema of 3.85.0. MariaDB uses the file of MySQL.
 
 A test per database compares the result of the step with `schema.sql`, and
 `scripts/ci/schema_upgrade.py` starts the Server on a database of the previous

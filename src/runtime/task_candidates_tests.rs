@@ -4,17 +4,6 @@ use super::{QueryTaskConfig, backend::Backend, priority_fairness::FAIRNESS_BATCH
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// An open run of the previous schema with a workflow task, and two activity
-/// tasks whose activity nobody knows any more.
-pub(super) const LOST_ACTIVITIES: &str = "INSERT INTO workflow_instances(id,namespace,workflow_class,workflow_type) VALUES ('kept','default','kept','kept');
-INSERT INTO workflow_runs(id,workflow_instance_id,run_number,namespace,workflow_class,workflow_type,status,compatibility) VALUES ('kept','kept',1,'default','kept','kept','waiting','build');
-INSERT INTO workflow_tasks(id,workflow_run_id,namespace,queue,task_type,status,payload,created_at) VALUES ('workflow','kept','default','q','workflow','ready','{}','2026-12-01 00:00:00'),
-('gone','kept','default','q','activity','ready','{\"activity_execution_id\":\"gone\"}','2026-12-01 00:00:00'),('unknown','kept','default','q','activity','ready',NULL,'2026-12-01 00:00:00');";
-
-/// The tasks after the upgrade. The list of runs shows the ones with an error as needing attention.
-pub(super) const TASKS_AFTER: &str = "SELECT CONCAT(t.id,':',t.type,':',t.compatibility,':',CASE WHEN t.last_claim_failed_at IS NOT NULL AND t.last_claim_error LIKE '%no worker gets it%' THEN 'shown' ELSE 'fine' END) FROM workflow_tasks t ORDER BY t.id";
-pub(super) const TASKS_EXPECTED: [&str; 3] = ["gone::build:shown", "unknown::build:shown", "workflow:kept:build:fine"];
-
 /// Each part of the statement: by how many columns it seeks in the index, and
 /// whether it sorts.
 fn mysql_parts(plan: &Value, parts: &mut Vec<(usize, bool)>) {
