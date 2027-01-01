@@ -111,7 +111,9 @@ The contract names two distinct flows:
 
 Per-request limits:
 
-- `max_items` on subscribe: default 100, max 500.
+- `max_items` on subscribe: default 100, max 500. A window also ends
+  with the item that brings its values to 8 MiB, so it can hold fewer
+  items. Only `terminal` says that the stream is over.
 - `items` on append: max 500 per request.
 - `max_pending_items` on append: 1 to 10000.
 - `retention_seconds` on close: 1 to 2592000 (30 days).

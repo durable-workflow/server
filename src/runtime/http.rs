@@ -2068,7 +2068,7 @@ async fn history_export(
     let bundle = runtime.history_export(&workflow_id, &run_id, query.schema.as_deref(), query.schema_version.as_deref()).await.map_err(|error| {
         super::control_plane::Operation::History.refusal(error, &workflow_id, Some(&run_id))
     })?;
-    let mut response = Json(bundle).into_response();
+    let mut response = ([(axum::http::header::CONTENT_TYPE, "application/json")], bundle).into_response();
     if download {
         response.headers_mut().insert(
             axum::http::header::CONTENT_DISPOSITION,

@@ -61,7 +61,8 @@ pub(super) fn portable(mut bundle: Value, signing: Option<&Signing>) -> Value {
             body.remove(member);
         }
     }
-    let mut envelope = json!({"schema": PORTABLE_SCHEMA, "schema_version": PORTABLE_SCHEMA_VERSION, "replay_body": bundle});
+    let mut envelope = json!({"schema": PORTABLE_SCHEMA, "schema_version": PORTABLE_SCHEMA_VERSION, "replay_body": null});
+    envelope["replay_body"] = bundle;
     envelope["integrity"] = integrity(&envelope, signing);
     envelope
 }
@@ -276,26 +277,30 @@ fn payload_available(payload: &Value) -> bool {
 }
 
 /// `payloadValue`: an external reference's envelope, an inline payload, or null.
-fn payload_value(payload: &Value) -> Value {
-    if let Some(envelope) = external_envelope(payload) {
+fn payload_value(payload: Value) -> Value {
+    if let Some(envelope) = external_envelope(&payload) {
         return envelope;
     }
-    if payload_blob(payload).is_some() { payload.clone() } else { Value::Null }
+    if payload_blob(&payload).is_some() { payload } else { Value::Null }
 }
 
 /// `normalizeStoredPayloadReferences`.
-fn normalized(value: &Value) -> Value {
+fn normalize(value: &mut Value) {
     match value {
-        Value::String(blob) if !blob.is_empty() => stored_envelope(blob).unwrap_or_else(|| value.clone()),
-        Value::Array(items) => Value::Array(items.iter().map(normalized).collect()),
-        Value::Object(fields) => Value::Object(fields.iter().map(|(key, item)| (key.clone(), normalized(item))).collect()),
-        other => other.clone(),
+        Value::String(blob) if !blob.is_empty() => {
+            if let Some(envelope) = stored_envelope(blob) {
+                *value = envelope;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize),
+        Value::Object(fields) => fields.values_mut().for_each(normalize),
+        _ => {}
     }
 }
 
 /// A stored map, or an empty one.
-fn map_or_empty(value: &Value) -> Value {
-    if value.is_null() { json!({}) } else { value.clone() }
+fn map_or_empty(value: Value) -> Value {
+    if value.is_null() { json!({}) } else { value }
 }
 
 fn workflow(rows: &Rows) -> Value {
@@ -310,7 +315,7 @@ fn workflow(rows: &Rows) -> Value {
         "workflow_type": run["workflow_type"], "workflow_class": run["workflow_class"],
         "source_runtime": "standalone_server", "source_process_class": "server_http_node",
         "business_key": or(&or(&summary["business_key"], &run["business_key"]), &run["instance_business_key"]),
-        "visibility_labels": map_or_empty(&or(&or(&summary["visibility_labels"], &run["visibility_labels"]), &run["instance_visibility_labels"])),
+        "visibility_labels": map_or_empty(or(&or(&summary["visibility_labels"], &run["visibility_labels"]), &run["instance_visibility_labels"])),
         "memo": rows.memo, "memo_payload": rows.memo_payload, "search_attributes": rows.search_attributes,
         "status": status, "status_bucket": super::visibility::status_bucket(status).ok(),
         "closed_reason": or(&summary["closed_reason"], &run["closed_reason"]),
@@ -327,15 +332,18 @@ fn workflow(rows: &Rows) -> Value {
     })
 }
 
-fn payloads(run: &Value) -> Value {
+fn payloads(run: &mut Value) -> Value {
+    let (arguments, result) = (run["arguments"].take(), run["output"].take());
     let codec = text(&run["payload_codec"]).unwrap_or("avro");
-    let output = !run["output"].is_null();
-    json!({
+    let output = !result.is_null();
+    let mut payloads = json!({
         "codec": codec,
-        "arguments": {"available": !run["arguments"].is_null(), "data": payload_value(&run["arguments"])},
-        "output": {"available": output, "codec": output.then(|| text(&run["output_payload_codec"]).unwrap_or(codec)),
-            "data": payload_value(&run["output"])},
-    })
+        "arguments": {"available": !arguments.is_null(), "data": null},
+        "output": {"available": output, "codec": output.then(|| text(&run["output_payload_codec"]).unwrap_or(codec)), "data": null},
+    });
+    payloads["arguments"]["data"] = payload_value(arguments);
+    payloads["output"]["data"] = payload_value(result);
+    payloads
 }
 
 fn summary(rows: &Rows) -> Value {
@@ -348,7 +356,7 @@ fn summary(rows: &Rows) -> Value {
     ] {
         projected.insert(field.into(), summary[field].clone());
     }
-    projected.insert("visibility_labels".into(), map_or_empty(&summary["visibility_labels"]));
+    projected.insert("visibility_labels".into(), map_or_empty(summary["visibility_labels"].clone()));
     projected.insert("search_attributes".into(), rows.search_attributes.clone());
     for field in [
         "is_current_run", "started_at", "closed_at", "duration_ms", "wait_kind", "wait_reason", "wait_started_at",
@@ -372,63 +380,74 @@ fn summary(rows: &Rows) -> Value {
     Value::Object(projected)
 }
 
-fn history_event(event: &Value) -> Value {
-    json!({"id": event["id"], "sequence": event["sequence"], "type": event["event_type"],
+fn history_event(mut event: Value) -> Value {
+    let mut payload = map_or_empty(event["payload"].take());
+    normalize(&mut payload);
+    let mut view = json!({"id": event["id"], "sequence": event["sequence"], "type": event["event_type"],
         "workflow_task_id": event["workflow_task_id"], "workflow_command_id": event["workflow_command_id"],
-        "recorded_at": event["recorded_at"], "payload": normalized(&map_or_empty(&event["payload"]))})
+        "recorded_at": event["recorded_at"], "payload": null});
+    view["payload"] = payload;
+    view
 }
 
 /// `command`: native records no caller, principal or request context.
-fn command(row: &Value) -> Value {
+fn command(mut row: Value) -> Value {
     let external = row["payload"].as_str().is_some_and(|payload| stored_envelope(payload).is_some());
     let rejected = row["status"] == "rejected";
-    json!({"id": row["id"], "sequence": row["command_sequence"], "message_sequence": row["message_sequence"],
+    let mut view = json!({"id": row["id"], "sequence": row["command_sequence"], "message_sequence": row["message_sequence"],
         "type": row["command_type"], "target_scope": row["target_scope"],
         "requested_run_id": row["requested_workflow_run_id"], "resolved_run_id": row["resolved_workflow_run_id"],
         "target_name": if external { Value::Null } else { row["target_name"].clone() },
-        "payload_codec": row["payload_codec"], "payload": payload_value(&row["payload"]), "source": row["source"],
+        "payload_codec": row["payload_codec"], "payload": null, "source": row["source"],
         "context": [], "caller_label": null, "principal_type": null, "principal_id": null, "principal_label": null,
         "auth_status": null, "auth_method": null, "request_method": null, "request_path": null,
         "request_route_name": null, "request_fingerprint": null, "request_id": row["request_id"], "correlation_id": null,
         "status": row["status"], "outcome": row["outcome"],
         "reason": if rejected || !external { row["rejection_reason"].clone() } else { Value::Null },
         "rejection_reason": row["rejection_reason"], "validation_errors": {},
-        "accepted_at": row["accepted_at"], "applied_at": row["applied_at"], "rejected_at": row["rejected_at"]})
+        "accepted_at": row["accepted_at"], "applied_at": row["applied_at"], "rejected_at": row["rejected_at"]});
+    view["payload"] = payload_value(row["payload"].take());
+    view
 }
 
-fn signal(row: &Value) -> Value {
-    json!({"id": row["id"], "command_id": row["workflow_command_id"], "command_sequence": row["command_sequence"],
+fn signal(mut row: Value) -> Value {
+    let mut view = json!({"id": row["id"], "command_id": row["workflow_command_id"], "command_sequence": row["command_sequence"],
         "workflow_sequence": row["workflow_sequence"], "name": row["signal_name"], "signal_wait_id": row["signal_wait_id"],
         "target_scope": row["target_scope"], "requested_run_id": row["requested_workflow_run_id"],
         "resolved_run_id": row["resolved_workflow_run_id"], "status": row["status"], "outcome": row["outcome"],
-        "rejection_reason": row["rejection_reason"], "validation_errors": map_or_empty(&row["validation_errors"]),
+        "rejection_reason": row["rejection_reason"], "validation_errors": map_or_empty(row["validation_errors"].take()),
         "received_at": row["received_at"], "applied_at": row["applied_at"], "rejected_at": row["rejected_at"],
-        "closed_at": row["closed_at"], "payload_codec": row["payload_codec"], "arguments": payload_value(&row["arguments"])})
+        "closed_at": row["closed_at"], "payload_codec": row["payload_codec"], "arguments": null});
+    view["arguments"] = payload_value(row["arguments"].take());
+    view
 }
 
-fn update(row: &Value) -> Value {
-    json!({"id": row["id"], "command_id": row["workflow_command_id"], "command_sequence": row["command_sequence"],
+fn update(mut row: Value) -> Value {
+    let mut view = json!({"id": row["id"], "command_id": row["workflow_command_id"], "command_sequence": row["command_sequence"],
         "workflow_sequence": row["workflow_sequence"], "name": row["update_name"], "status": row["status"],
         "outcome": row["outcome"], "rejection_reason": row["rejection_reason"],
-        "validation_errors": map_or_empty(&row["validation_errors"]), "failure_id": row["failure_id"],
+        "validation_errors": map_or_empty(row["validation_errors"].take()), "failure_id": row["failure_id"],
         "accepted_at": row["accepted_at"], "applied_at": row["applied_at"], "rejected_at": row["rejected_at"],
         "closed_at": row["closed_at"], "payload_codec": row["payload_codec"],
-        "arguments": payload_value(&row["arguments"]), "result": payload_value(&row["result"])})
+        "arguments": null, "result": null});
+    view["arguments"] = payload_value(row["arguments"].take());
+    view["result"] = payload_value(row["result"].take());
+    view
 }
 
-fn task(row: &Value) -> Value {
-    let mut task = row.clone();
+fn task(mut task: Value) -> Value {
     if let Some(fields) = task.as_object_mut() {
         let kind = fields.remove("task_type").unwrap_or(Value::Null);
         fields.insert("type".into(), kind);
-        let payload = map_or_empty(&fields["payload"]);
+        let payload = map_or_empty(fields["payload"].take());
         fields.insert("payload".into(), payload);
     }
     task
 }
 
 /// `activityState` for an execution, from its typed history and row.
-fn activity(execution: &Value, events: &[Value], attempts: &[Value]) -> Value {
+fn activity(mut execution: Value, events: &[Value], attempts: &[Value]) -> Value {
+    let (arguments, result) = (execution["arguments"].take(), execution["result"].take());
     let id = &execution["id"];
     let mut types: Vec<&str> = Vec::new();
     for event in events {
@@ -459,7 +478,7 @@ fn activity(execution: &Value, events: &[Value], attempts: &[Value]) -> Value {
         })
         .collect();
     let terminal_hidden = unsupported.is_some();
-    json!({"id": id, "idempotency_key": id, "sequence": execution["sequence"], "activity_type": execution["activity_type"],
+    let mut view = json!({"id": id, "idempotency_key": id, "sequence": execution["sequence"], "activity_type": execution["activity_type"],
         "activity_class": execution["activity_class"], "execution_mode": execution["activity_options"]["execution_mode"],
         "local_activity": false, "payload_codec": execution["payload_codec"], "status": status,
         "source_status": status, "history_authority": authority, "diagnostic_only": !typed,
@@ -471,11 +490,16 @@ fn activity(execution: &Value, events: &[Value], attempts: &[Value]) -> Value {
         "parallel_group_path": or(&execution["parallel_group_path"], &json!([])),
         "connection": execution["connection"], "queue": execution["queue"], "retry_policy": execution["retry_policy"],
         "attempt_count": execution["attempt_count"].as_i64().unwrap_or(0), "current_attempt_id": execution["current_attempt_id"],
-        "current_worker_attempt_id": null, "arguments": payload_value(&execution["arguments"]),
-        "result": if terminal_hidden { Value::Null } else { payload_value(&execution["result"]) },
+        "current_worker_attempt_id": null, "arguments": null,
+        "result": null,
         "created_at": execution["created_at"], "started_at": execution["started_at"],
         "last_heartbeat_at": execution["last_heartbeat_at"], "last_heartbeat_progress": null,
-        "closed_at": if terminal_hidden { Value::Null } else { execution["closed_at"].clone() }, "attempts": attempts})
+        "closed_at": if terminal_hidden { Value::Null } else { execution["closed_at"].clone() }, "attempts": attempts});
+    view["arguments"] = payload_value(arguments);
+    if !terminal_hidden {
+        view["result"] = payload_value(result);
+    }
+    view
 }
 
 /// Timers rebuilt from their typed history, in scheduling order.
@@ -660,8 +684,8 @@ fn manifest(bundle: &Value) -> Value {
         manifest_entry("payloads.arguments.data".into(), Some(run_codec), &bundle["payloads"]["arguments"]["data"]),
         manifest_entry("payloads.output.data".into(), Some(output_codec), &bundle["payloads"]["output"]["data"]),
     ];
-    let section = |name: &str| bundle[name].as_array().cloned().unwrap_or_default();
-    for (index, event) in section("history_events").iter().enumerate() {
+    let section = |name: &str| bundle[name].as_array().into_iter().flatten().enumerate();
+    for (index, event) in section("history_events") {
         let kind = event["type"].as_str().unwrap_or_default();
         let payload = &event["payload"];
         let fields: &[&str] = match kind {
@@ -675,18 +699,18 @@ fn manifest(bundle: &Value) -> Value {
             entries.push(manifest_entry(format!("history_events.{index}.payload.{field}"), codec, &payload[*field]));
         }
     }
-    for (index, row) in section("commands").iter().enumerate() {
+    for (index, row) in section("commands") {
         entries.push(manifest_entry(format!("commands.{index}.payload"), text(&row["payload_codec"]), &row["payload"]));
     }
-    for (index, row) in section("signals").iter().enumerate() {
+    for (index, row) in section("signals") {
         entries.push(manifest_entry(format!("signals.{index}.arguments"), text(&row["payload_codec"]), &row["arguments"]));
     }
-    for (index, row) in section("updates").iter().enumerate() {
+    for (index, row) in section("updates") {
         for field in ["arguments", "result"] {
             entries.push(manifest_entry(format!("updates.{index}.{field}"), text(&row["payload_codec"]), &row[field]));
         }
     }
-    for (index, row) in section("activities").iter().enumerate() {
+    for (index, row) in section("activities") {
         let codec = text(&row["payload_codec"]).or(Some(run_codec));
         for field in ["arguments", "result"] {
             entries.push(manifest_entry(format!("activities.{index}.{field}"), codec, &row[field]));
@@ -708,26 +732,83 @@ fn codec_schemas() -> Value {
 /// unescaped, zero fractions kept, and non-ASCII text escaped. The SDKs
 /// compute the same from the file.
 fn integrity(bundle: &Value, signing: Option<&Signing>) -> Value {
-    let canonical = canonical_json(bundle);
-    let checksum = hex(&Sha256::digest(canonical.as_bytes()));
-    let signature = signing.map(|signing| {
-        let mut mac = Hmac::<Sha256>::new_from_slice(signing.key.as_bytes()).expect("HMAC takes any key length");
-        mac.update(canonical.as_bytes());
-        hex(&mac.finalize().into_bytes())
-    });
+    let mut digests = Digests::new(signing);
+    digests.add(bundle);
+    let (checksum, signature) = digests.finish();
     json!({"canonicalization": "json-recursive-ksort-v1", "checksum_algorithm": "sha256", "checksum": checksum,
         "signature_algorithm": signing.map(|_| "hmac-sha256"), "signature": signature,
         "key_id": signing.and_then(|signing| signing.key_id.clone())})
 }
 
-/// `BundleIntegrityVerifier::canonicalJson` of a bundle.
-pub(super) fn canonical_json(bundle: &Value) -> String {
-    let text = serde_json::to_vec(bundle).expect("JSON values serialize");
-    super::php_value::decode(&text).expect("serialized JSON decodes").canonical().encode(super::php_value::CANONICAL)
+/// The digests of a value's canonical JSON, computed while it is written, so
+/// the text is never in memory as a whole.
+struct Digests {
+    text: String,
+    checksum: Sha256,
+    signature: Option<Hmac<Sha256>>,
+}
+
+impl Digests {
+    fn new(signing: Option<&Signing>) -> Self {
+        let signature = signing.map(|signing| Hmac::new_from_slice(signing.key.as_bytes()).expect("HMAC takes any key length"));
+        Self { text: String::new(), checksum: Sha256::new(), signature }
+    }
+
+    fn add(&mut self, value: &Value) {
+        use super::php_value::{CANONICAL, decode, encode_string};
+        match value {
+            Value::Object(fields) => {
+                let mut fields: Vec<_> = fields.iter().collect();
+                fields.sort_unstable_by_key(|(name, _)| *name);
+                self.text.push('{');
+                for (index, (name, value)) in fields.into_iter().enumerate() {
+                    if index > 0 {
+                        self.text.push(',');
+                    }
+                    encode_string(&mut self.text, name, CANONICAL);
+                    self.text.push(':');
+                    self.add(value);
+                }
+                self.text.push('}');
+            }
+            Value::Array(items) => {
+                self.text.push('[');
+                for (index, value) in items.iter().enumerate() {
+                    if index > 0 {
+                        self.text.push(',');
+                    }
+                    self.add(value);
+                }
+                self.text.push(']');
+            }
+            Value::String(text) => encode_string(&mut self.text, text, CANONICAL),
+            Value::Number(number) => {
+                self.text.push_str(&decode(number.to_string().as_bytes()).expect("a JSON number").encode(CANONICAL));
+            }
+            Value::Bool(_) | Value::Null => self.text.push_str(&value.to_string()),
+        }
+        if self.text.len() >= 65_536 {
+            self.digest();
+        }
+    }
+
+    fn digest(&mut self) {
+        self.checksum.update(self.text.as_bytes());
+        if let Some(signature) = &mut self.signature {
+            signature.update(self.text.as_bytes());
+        }
+        self.text.clear();
+    }
+
+    fn finish(mut self) -> (String, Option<String>) {
+        self.digest();
+        (hex(&self.checksum.finalize()), self.signature.map(|signature| hex(&signature.finalize().into_bytes())))
+    }
 }
 
 /// `HistoryExport::forRun`.
-pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) -> Value {
+/// Moves the rows into the bundle, so a large history isn't in memory twice.
+pub(super) fn bundle(mut rows: Rows, exported_at: &str, signing: Option<&Signing>) -> Value {
     let run = &rows.run;
     let terminal = matches!(run["status"].as_str(), Some("completed" | "failed" | "cancelled" | "terminated"));
     // Retention cleanup deletes a pruned run's history (Core 2.17.0), so its
@@ -746,8 +827,6 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
         dedupe_key.push_str(":details-pruned:");
         dedupe_key.push_str(pruned_at);
     }
-    let activities: Vec<Value> =
-        rows.executions.iter().map(|execution| activity(execution, &rows.events, &rows.attempts)).collect();
     let timers = timers(&rows.events);
     let activity_failure_views: BTreeMap<_, _> = rows.events.iter().filter_map(|event| {
         let payload = &event["payload"];
@@ -762,30 +841,35 @@ pub(super) fn bundle(rows: &Rows, exported_at: &str, signing: Option<&Signing>) 
         view
     }).collect();
     let codec = crate::codec::ValueCodec::new().ok();
-    let timeline = super::export_timeline::timeline(rows, &timers, &failures, codec.as_ref(), super::previews::shown);
-    let waits = super::export_waits::waits(rows, &timers);
+    let timeline = super::export_timeline::timeline(&rows, &timers, &failures, codec.as_ref(), super::previews::shown);
+    let waits = super::export_waits::waits(&rows, &timers);
+    let links = json!({"projection_source": "workflow_run_lineage_entries_rebuilt",
+        "parents": rows.parents.iter().map(|row| link(row, run, true)).collect::<Vec<_>>(),
+        "children": rows.children.iter().map(|row| link(row, run, false)).collect::<Vec<_>>()});
+    let (workflow, summary) = (workflow(&rows), summary(&rows));
+    let activities = std::mem::take(&mut rows.executions).into_iter()
+        .map(|execution| activity(execution, &rows.events, &rows.attempts)).collect();
     let mut bundle = json!({
         "schema": SCHEMA, "schema_version": Revision::Legacy as i64, "exported_at": exported_at, "dedupe_key": dedupe_key,
-        "history_complete": terminal && pruned_at.is_none(), "workflow": workflow(rows), "payloads": payloads(run), "summary": summary(rows),
+        "history_complete": terminal && pruned_at.is_none(), "workflow": workflow, "payloads": null, "summary": summary,
         "selected_run": {"waits_projection_source": "workflow_run_waits",
             "timeline_projection_source": "workflow_run_timeline_entries_rebuilt",
             "timers_projection_source": "workflow_run_timer_entries_rebuilt", "timers_projection_rebuild_reasons": [],
             "lineage_projection_source": "workflow_run_lineage_entries_rebuilt"},
-        "history_events": rows.events.iter().map(history_event).collect::<Vec<_>>(),
-        "waits": waits, "timeline": timeline, "linked_intakes_scope": "selected_run", "linked_intakes": [],
-        "commands": rows.commands.iter().map(command).collect::<Vec<_>>(),
-        "signals": rows.signals.iter().map(signal).collect::<Vec<_>>(),
-        "updates": rows.updates.iter().map(update).collect::<Vec<_>>(),
-        "tasks": rows.tasks.iter().map(task).collect::<Vec<_>>(),
-        "activities": activities,
-        "timers": timers,
-        "failures": failures,
-        "links": {"projection_source": "workflow_run_lineage_entries_rebuilt",
-            "parents": rows.parents.iter().map(|row| link(row, run, true)).collect::<Vec<_>>(),
-            "children": rows.children.iter().map(|row| link(row, run, false)).collect::<Vec<_>>()},
+        "history_events": [], "waits": [], "timeline": [], "linked_intakes_scope": "selected_run", "linked_intakes": [],
+        "commands": [], "signals": [], "updates": [], "tasks": [], "activities": [], "timers": [], "failures": [], "links": links,
         "redaction": {"applied": false, "policy": null, "paths": []},
         "codec_schemas": codec_schemas(),
     });
+    bundle["payloads"] = payloads(&mut rows.run);
+    for (name, items) in [
+        ("history_events", rows.events.into_iter().map(history_event).collect()), ("waits", waits), ("timeline", timeline),
+        ("commands", rows.commands.into_iter().map(command).collect()), ("signals", rows.signals.into_iter().map(signal).collect()),
+        ("updates", rows.updates.into_iter().map(update).collect()), ("tasks", rows.tasks.into_iter().map(task).collect()),
+        ("activities", activities), ("timers", timers), ("failures", failures),
+    ] {
+        bundle[name] = Value::Array(items);
+    }
     bundle["payload_manifest"] = manifest(&bundle);
     if let Some(turns) = &rows.workflow_turns {
         bundle["schema_version"] = json!(Revision::WorkflowTurns as i64);
@@ -821,7 +905,9 @@ fn turn_projection(bundle: &Value) -> Value {
 
 /// The digest of a bundle's turns, which its deduplication key ends with.
 pub(super) fn turn_projection_digest(bundle: &Value) -> String {
-    hex(&Sha256::digest(canonical_json(&turn_projection(bundle)).as_bytes()))
+    let mut digests = Digests::new(None);
+    digests.add(&turn_projection(bundle));
+    digests.finish().0
 }
 
 #[cfg(test)]
@@ -866,7 +952,7 @@ mod tests {
             );
             assert!(entry["avro_framing"].is_null() && entry["writer_schema_fingerprint"].is_null(), "{entry}");
         }
-        assert_eq!(payload_value(&envelope), envelope);
+        assert_eq!(payload_value(envelope.clone()), envelope);
         let mut invalid = envelope;
         invalid["external_payload"]["sha256"] = json!("short");
         let entry = manifest_entry("payloads.arguments.data".into(), Some("avro"), &invalid);
@@ -874,11 +960,16 @@ mod tests {
             [&json!(false), &json!("base64-avro-single-object"), &json!("payload_unavailable")]);
     }
 
+    /// The canonical JSON as the verifier of a file writes it: in one piece.
+    fn canonical_json(bundle: &Value) -> String {
+        super::super::php_value::decode(bundle.to_string().as_bytes()).unwrap().canonical().encode(super::super::php_value::CANONICAL)
+    }
+
     #[test]
     fn integrity_covers_the_canonical_bundle() {
         let rows = Rows { run: json!({"id":"r","status":"completed","last_history_sequence":2,"updated_at":"t"}), ..Default::default() };
         let signing = Signing { key: "k".into(), key_id: Some("v1".into()) };
-        let signed = bundle(&rows, "now", Some(&signing));
+        let signed = bundle(rows, "now", Some(&signing));
         let mut unsigned = signed.clone();
         unsigned.as_object_mut().unwrap().remove("integrity");
         let canonical = canonical_json(&unsigned);
@@ -893,7 +984,7 @@ mod tests {
     fn the_portable_envelope_owns_the_framing_and_its_integrity() {
         let rows = Rows { run: json!({"id":"r","status":"completed","last_history_sequence":2,"updated_at":"t"}), ..Default::default() };
         let signing = Signing { key: "k".into(), key_id: Some("v1".into()) };
-        let envelope = portable(bundle(&rows, "now", None), Some(&signing));
+        let envelope = portable(bundle(rows, "now", None), Some(&signing));
         let outer = envelope.as_object().unwrap();
         let mut members: Vec<&str> = outer.keys().map(String::as_str).collect();
         members.sort_unstable();
@@ -919,8 +1010,21 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_is_what_the_sdks_hash() {
-        assert_eq!(canonical_json(&json!({"k": "λ/x", "b": 1.0, "a": [2, 1], "e": {}, "d": {"1": [], "0": 1e25}})),
-            r#"{"a":[2,1],"b":1.0,"d":{"0":1.0e+25,"1":[]},"e":{},"k":"\u03bb/x"}"#);
+    fn the_digests_cover_what_the_sdks_hash() {
+        let value = json!({"k": "λ/x\u{2028}\n", "b": 1.0, "a": [2, -1, 0.1, true, null], "e": {}, "d": {"10": [], "2": 1e25, "é": u64::MAX}});
+        assert_eq!(canonical_json(&value),
+            r#"{"a":[2,-1,0.1,true,null],"b":1.0,"d":{"10":[],"2":1.0e+25,"\u00e9":1.8446744073709552e+19},"e":{},"k":"\u03bb/x\u2028\n"}"#);
+        // Longer than one piece, with a border inside a list.
+        let long = json!({"small": value, "large": ["x".repeat(70_000), "é".repeat(20_000)], "many": vec![&value; 2_000]});
+        for value in [&value, &long] {
+            let mut digests = Digests::new(Some(&Signing { key: "k".into(), key_id: None }));
+            digests.add(value);
+            let (checksum, signature) = digests.finish();
+            let text = canonical_json(value);
+            assert_eq!(checksum, hex(&Sha256::digest(text.as_bytes())));
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"k").unwrap();
+            mac.update(text.as_bytes());
+            assert_eq!(signature.unwrap(), hex(&mac.finalize().into_bytes()));
+        }
     }
 }

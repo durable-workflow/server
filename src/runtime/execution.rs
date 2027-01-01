@@ -70,6 +70,7 @@ pub struct Runtime {
     pub(crate) auth_guard: Arc<super::auth_guard::AuthGuard>,
     scheduler: Arc<TimerScheduler>,
     pub(super) signal_codec: Arc<Semaphore>,
+    pub(super) exports: Arc<Semaphore>,
     // Codec work done while holding the transition lock takes this permit,
     // never `signal_codec`, so a transition never queues behind reads for
     // codec capacity.
@@ -967,6 +968,7 @@ impl Runtime {
             auth_guard: Arc::new(super::auth_guard::AuthGuard::new(super::AuthGuardSettings::default())),
             scheduler: Arc::new(TimerScheduler::new()),
             signal_codec: Arc::new(Semaphore::new(1)),
+            exports: Arc::new(Semaphore::new(2)),
             transition_codec: Arc::new(Semaphore::new(1)),
             external: Arc::new(external),
             queries: Arc::new(queries),
@@ -1088,6 +1090,7 @@ impl Runtime {
             auth_guard: self.auth_guard.clone(),
             scheduler: self.scheduler.clone(),
             signal_codec: self.signal_codec.clone(),
+            exports: self.exports.clone(),
             transition_codec: self.transition_codec.clone(),
             external: self.external.clone(),
             queries: self.queries.clone(),
@@ -2383,45 +2386,43 @@ impl Runtime {
             page: &super::activity_metadata_read::ActivityPage,
         ) -> Result<super::activity_metadata_read::ActivityPageInput>
     );
-    /// `HistoryController::export`: one run's replay bundle.
-    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, schema: Option<&str>, revision: Option<&str>) -> Result<Value> {
-        let format = super::history_export::Format::requested(schema, revision)?;
-        let bundle = self.history_bundle(workflow_id, run_id, format).await?;
-        // server#1477: a retained cause chain leaves only inside the portable
-        // envelope, which bundle readers refuse; a bundle request is refused
-        // whole rather than stripped.
-        if format != super::history_export::Format::Portable
-            && bundle["history_events"].as_array().is_some_and(|events| super::failure_causes::events_require_reader(events))
-        {
-            return Err(refuse(StatusCode::CONFLICT, super::failure_causes::ENVELOPE_REQUIRED));
-        }
-        Ok(bundle)
-    }
-    /// One run's replay bundle, signed when configured.
-    async fn history_bundle(&self, workflow_id: &str, run_id: &str, format: super::history_export::Format) -> Result<Value> {
-        use super::history_export::Format;
+    /// `HistoryController::export`: one run's replay bundle, as JSON.
+    pub(crate) async fn history_export(&self, workflow_id: &str, run_id: &str, schema: Option<&str>, revision: Option<&str>) -> Result<Vec<u8>> {
+        use super::history_export::{Format, Signing, bundle, portable};
+        let format = Format::requested(schema, revision)?;
         let revision = match format {
             Format::Bundle(revision) => Some(revision),
             Format::Portable => None,
         };
+        // An export is in memory as a whole, so only a few run at a time.
+        let exporting = self.exports.clone().acquire_owned().await.expect("the exports are never closed");
         let (mut rows, memo) = match &*self.storage {
             Storage::Sqlite(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
             Storage::Postgres(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
             Storage::MySql(store) => store.history_export_rows(workflow_id, run_id, revision).await?,
         };
+        // server#1477: a retained cause chain leaves only inside the portable
+        // envelope, which bundle readers refuse; a bundle request is refused
+        // whole rather than stripped.
+        if format != Format::Portable && super::failure_causes::events_require_reader(&rows.events) {
+            return Err(refuse(StatusCode::CONFLICT, super::failure_causes::ENVELOPE_REQUIRED));
+        }
         (rows.memo, rows.memo_payload) = super::memos::export(self.signal_codec.clone(), memo).await?;
-        let signing = crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY").map(|key| {
-            super::history_export::Signing { key, key_id: crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY_ID") }
-        });
+        let signing = crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY")
+            .map(|key| Signing { key, key_id: crate::settings::text("DW_V2_HISTORY_EXPORT_SIGNING_KEY_ID") });
         let exported_at = super::task_queues::json_time(Some(super::store::now()));
-        let exported_at = exported_at.as_str().unwrap_or_default().to_owned();
         // Decoding payload frames and hashing the bundle stay off the async workers.
-        tokio::task::spawn_blocking(move || match format {
-            Format::Bundle(_) => super::history_export::bundle(&rows, &exported_at, signing.as_ref()),
-            Format::Portable => super::history_export::portable(super::history_export::bundle(&rows, &exported_at, None), signing.as_ref()),
+        tokio::task::spawn_blocking(move || {
+            let _exporting = exporting;
+            let exported_at = exported_at.as_str().unwrap_or_default();
+            let bundle = match format {
+                Format::Bundle(_) => bundle(rows, exported_at, signing.as_ref()),
+                Format::Portable => portable(bundle(rows, exported_at, None), signing.as_ref()),
+            };
+            serde_json::to_vec(&bundle).expect("JSON values serialize")
         })
-            .await
-            .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_export_unavailable"))
+        .await
+        .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "history_export_unavailable"))
     }
     /// One page of a run's activity metadata (Server #1691).
     pub(crate) async fn activities(

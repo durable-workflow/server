@@ -180,4 +180,48 @@ mod tests {
             .expect("graceful shutdown completes")
             .unwrap();
     }
+
+    /// A client that gives up while its export waits for its turn leaves the
+    /// queue, so nothing is built for it.
+    #[tokio::test]
+    async fn an_export_whose_client_has_left_gets_no_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::runtime::Runtime::open(dir.path().join("exports.sqlite").to_str().unwrap(), "token".into()).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, crate::runtime::router(runtime.clone()), Duration::from_secs(5), std::future::pending()));
+        let export = || async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(b"GET /api/workflows/w/runs/r/history/export HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer token\r\n\
+                X-Namespace: default\r\nX-Durable-Workflow-Control-Plane-Version: 2\r\nConnection: close\r\n\r\n").await.unwrap();
+            stream
+        };
+        // A permit that is given back goes to the first in the queue. So it can
+        // be taken again only if nobody waits.
+        let take = || runtime.exports.clone().try_acquire_owned();
+        let mut held = vec![take().unwrap(), take().unwrap()];
+        let nobody_waits = |held: &mut Vec<_>| {
+            held.pop();
+            take().map(|permit| held.push(permit)).is_ok()
+        };
+
+        // As long as its client is there, the export waits for its turn.
+        let mut staying = export().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while nobody_waits(&mut held) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the export joins the queue");
+        let mut reply = String::new();
+        staying.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+
+        held.push(take().unwrap());
+        let leaving = export().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(leaving);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(nobody_waits(&mut held), "an export without a client is still in the queue");
+        runtime.close().await;
+    }
 }

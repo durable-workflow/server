@@ -197,7 +197,7 @@ impl Php {
             Self::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
             Self::Int(number) => out.push_str(&number.to_string()),
             Self::Float(number) => out.push_str(&float(*number, flags.zero_fraction)),
-            Self::Str(text) => string(out, text, flags),
+            Self::Str(text) => encode_string(out, text, flags),
             Self::Array(array) if array.is_list() => {
                 out.push('[');
                 for (index, value) in array.values().enumerate() {
@@ -214,7 +214,7 @@ impl Php {
                     if index > 0 {
                         out.push(',');
                     }
-                    string(out, &key.text(), flags);
+                    encode_string(out, &key.text(), flags);
                     out.push(':');
                     value.write(out, flags);
                 }
@@ -288,7 +288,7 @@ pub(super) fn float(value: f64, zero_fraction: bool) -> String {
     }
 }
 
-fn string(out: &mut String, text: &str, flags: Flags) {
+pub(super) fn encode_string(out: &mut String, text: &str, flags: Flags) {
     out.push('"');
     for ch in text.chars() {
         match ch {
