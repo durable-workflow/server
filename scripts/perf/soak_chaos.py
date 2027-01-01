@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,11 @@ TERMINAL_EVENTS = frozenset({
     "WorkflowTerminated",
     "WorkflowContinuedAsNew",
 })
+
+# Runs of this kind wait in the same queue for a worker that only comes when the
+# launches are over.
+ABSENT_SHAPE = "absent"
+ABSENT_WORKER = "soak-absent-worker"
 
 ALL_SHAPES = (
     "fanout",
@@ -835,8 +841,10 @@ class SoakRunner:
         seed: int,
         restart_containers: tuple[str, ...] = (),
         max_server_memory_mb: float | None = None,
+        absent_tasks: int = 0,
     ) -> None:
         self.client = client
+        self.absent_tasks = absent_tasks
         self.queue = queue
         self.shapes = shapes
         self.duration_seconds = duration_seconds
@@ -887,7 +895,7 @@ class SoakRunner:
                 "task_queue": self.queue,
                 "runtime": "python",
                 "sdk_version": "soak-chaos",
-                "supported_workflow_types": [
+                "supported_workflow_types": ["soak-absent"] if worker_id == ABSENT_WORKER else [
                     "soak-fanout",
                     "soak-timer-signal",
                     "soak-continue-chain",
@@ -970,14 +978,18 @@ class SoakRunner:
         return self._register_worker(worker_id) or ""
 
     def _fetch_history(self, workflow_id: str, run_id: str) -> list[dict[str, Any]]:
-        status, body = self._call_retry_transient(
-            "GET",
-            f"/api/workflows/{workflow_id}/runs/{run_id}/history",
-            attempts=10,
-        )
-        if status == 200 and isinstance(body, dict):
-            return list(body.get("events") or [])
-        return []
+        path = f"/api/workflows/{workflow_id}/runs/{run_id}/history"
+        events: list[dict[str, Any]] = []
+        query = ""
+        while True:
+            status, body = self._call_retry_transient("GET", path + query, attempts=10)
+            if status != 200 or not isinstance(body, dict):
+                return []
+            events.extend(body.get("events") or [])
+            token = body.get("next_page_token")
+            if not token:
+                return events
+            query = "?" + urllib.parse.urlencode({"next_page_token": token})
 
     def _workflow_step(self, worker_id: str, rng: _DeterministicRng) -> bool:
         token = self._get_token(worker_id)
@@ -1221,20 +1233,20 @@ class SoakRunner:
         return [{"type": "complete_workflow", "result": avro_envelope(None)}]
 
     @staticmethod
-    def _decide_update_race(
-        task: dict[str, Any], by_type: dict[str, list[dict[str, Any]]]
-    ) -> list[dict[str, Any]]:
-        applied = len(by_type.get("UpdateApplied", []))
-        update_id = task.get("workflow_update_id")
-        if update_id:
-            commands: list[dict[str, Any]] = [
-                {"type": "complete_update", "update_id": update_id, "result": avro_envelope(applied + 1)}
-            ]
-            if applied + 1 >= 2:
-                commands.append({"type": "complete_workflow", "result": avro_envelope(applied + 1)})
+    def _decide_update_race(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        # One task can bring several updates, and every one needs its answer
+        # before the workflow completes.
+        applied = [event["payload"]["update_id"] for event in by_type.get("UpdateApplied", [])]
+        answered = {event["payload"]["update_id"] for event in by_type.get("UpdateCompleted", [])}
+        commands: list[dict[str, Any]] = [
+            {"type": "complete_update", "update_id": update_id, "result": avro_envelope(number)}
+            for number, update_id in enumerate(applied, 1)
+            if update_id not in answered
+        ]
+        if len(applied) >= 2:
+            commands.append({"type": "complete_workflow", "result": avro_envelope(len(applied))})
+        if commands:
             return commands
-        if applied >= 2:
-            return [{"type": "complete_workflow", "result": avro_envelope(applied)}]
         if not by_type.get("SignalWaitOpened"):
             return [{"type": "open_signal_wait", "signal_name": "done"}]
         return SoakRunner._wait_command()
@@ -1264,7 +1276,7 @@ class SoakRunner:
         if wf_type == "soak-cancel-abandon":
             return self._decide_cancel_abandon(task, by_type, worker_id, token)
         if wf_type == "soak-update-race":
-            return self._decide_update_race(task, by_type)
+            return self._decide_update_race(by_type)
         return [{"type": "complete_workflow", "result": avro_envelope(None)}]
 
     def _wait_for_cancellation(
@@ -1744,7 +1756,8 @@ class SoakRunner:
                         self.client.metrics.completed_by_shape[rec.shape] = (
                             self.client.metrics.completed_by_shape.get(rec.shape, 0) + 1
                         )
-                        self.client.metrics.latencies.append(rec.closed_at - rec.started_at)
+                        if rec.shape != ABSENT_SHAPE:
+                            self.client.metrics.latencies.append(rec.closed_at - rec.started_at)
                 else:
                     still_pending.append(rec)
             pending = still_pending
@@ -1879,6 +1892,27 @@ class SoakRunner:
                 violations.append(f"{url}/api/ready returned HTTP {r_st}")
         return health_status, ready_status, replica_health, violations
 
+    def _check_absent_worker(self) -> list[str]:
+        """The tasks of the worker that is away must not keep the others from theirs."""
+        if not self.absent_tasks:
+            return []
+        others = [rec for rec in self.records if rec.shape != ABSENT_SHAPE]
+        waiting = len(self.records) - len(others)
+        if waiting < self.absent_tasks:
+            return [f"only {waiting} of {self.absent_tasks} runs for the absent worker started"]
+        if not any(self._is_record_drained(rec) for rec in others[:20]):
+            return [f"no run ended while {waiting} tasks of an absent worker waited in the queue"]
+        return []
+
+    def _check_shapes(self) -> list[str]:
+        """A shape of which no run completes is a fault of its own, and named first."""
+        metrics = self.client.metrics
+        return [
+            f"none of the {metrics.started_by_shape.get(shape, 0)} {shape} runs completed"
+            for shape in self.shapes
+            if not metrics.completed_by_shape.get(shape)
+        ]
+
     def run(self) -> dict[str, Any]:
         wf_workers = [f"soak-wf-{i}" for i in range(max(2, self.concurrency))]
         act_workers = [f"soak-act-{i}" for i in range(max(4, self.concurrency * 2))]
@@ -1887,6 +1921,8 @@ class SoakRunner:
             threads.append(threading.Thread(target=self._worker_loop, args=("workflow", wid, 100 + idx), daemon=True))
         for idx, wid in enumerate(act_workers):
             threads.append(threading.Thread(target=self._worker_loop, args=("activity", wid, 200 + idx), daemon=True))
+        for idx in range(self.absent_tasks):
+            self._launch_one(idx, ABSENT_SHAPE)
         for t in threads:
             t.start()
 
@@ -1895,6 +1931,11 @@ class SoakRunner:
         self._run_launchers()
         self.stop_launching.set()
         chaos.join(timeout=10.0)
+        starved = self._check_absent_worker()
+        if self.absent_tasks:
+            absent = threading.Thread(target=self._worker_loop, args=("workflow", ABSENT_WORKER, 300), daemon=True)
+            absent.start()
+            threads.append(absent)
 
         if self.client.metrics.server_restarts > 0:
             for wid in wf_workers + act_workers:
@@ -1906,9 +1947,11 @@ class SoakRunner:
             t.join(timeout=3.0)
 
         violations = (
-            list(self.client.metrics.unexpected_5xx)
+            self._check_shapes()
+            + list(self.client.metrics.unexpected_5xx)
             + list(self.client.metrics.registration_errors)
             + list(self.client.metrics.receipt_violations)
+            + starved
             + [self._format_undrained(rec) for rec in pending]
         )
 
@@ -1992,6 +2035,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional peak container memory ceiling in MiB for monitored server containers",
     )
+    parser.add_argument(
+        "--absent-worker-tasks",
+        type=int,
+        default=150,
+        help="Runs that wait in the same queue, before all others, for a worker that comes after the launches",
+    )
     parser.add_argument("--seed", type=int, default=1850)
     parser.add_argument(
         "--write-summary",
@@ -2048,6 +2097,7 @@ def main(argv: list[str] | None = None) -> int:
         restart_interval=args.chaos_restart_interval,
         max_server_memory_mb=args.max_server_memory_mb,
         seed=args.seed,
+        absent_tasks=max(0, args.absent_worker_tasks),
     )
     runner.record_trace = bool(trace_name)
     report = runner.run()
