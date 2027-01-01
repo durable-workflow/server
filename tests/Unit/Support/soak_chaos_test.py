@@ -196,6 +196,19 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
         runner.client = Client()
         self.assertEqual(runner._fetch_history("w", "r"), [{"sequence": 1}, {"sequence": 2}])
 
+    def test_tasks_of_an_absent_worker_must_not_hold_up_the_others(self) -> None:
+        def record(shape: str) -> object:
+            return SOAK.RunRecord(workflow_id=shape, shape=shape, started_at=0.0, initial_run_id="r", expected_status="completed")
+
+        runner = SOAK.SoakRunner.__new__(SOAK.SoakRunner)
+        runner.absent_tasks = 2
+        runner.records = [record("absent"), record("absent"), record("fanout")]
+        for ended, expected in [(True, 0), (False, 1)]:
+            with patch.object(runner, "_is_record_drained", return_value=ended):
+                self.assertEqual(len(runner._check_absent_worker()), expected)
+        runner.records.pop(0)
+        self.assertIn("only 1 of 2", runner._check_absent_worker()[0])
+
     def test_record_run_trace_formats_history_and_attempts(self) -> None:
         metrics = SOAK.SoakMetrics()
         client = SOAK.ServerClient("http://127.0.0.1:18081", "tok", "default", metrics)
