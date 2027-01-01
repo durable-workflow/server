@@ -1494,22 +1494,15 @@ fn step_stands(events: &[Event], sequence: i64, request_sequence: i64) -> Stands
     }
 }
 
-/// Where the step at `sequence` stands now ([`last_opening`](super::previous_release::last_opening)).
-pub(super) fn stands_at(events: &[Event], sequence: i64) -> i64 {
-    let openings = events.iter().filter(|event| event.kind == "ConditionWaitOpened").map(|event| &*event.payload);
-    super::previous_release::last_opening(openings, sequence)
-}
-
 /// `resolvedBeforeRequest`: the step's outcome, or a cancelled selection
 /// operation covering it, was recorded before the request. A service call that
 /// waits only for its acceptance is over with its start.
 pub(super) fn resolved_before(events: &[Event], sequence: i64, request_sequence: i64) -> bool {
-    let stands_at = stands_at(events, sequence);
     events.iter().any(|event| {
         event.sequence < request_sequence
             && (super::step_outcomes::resolves_call(&event.kind)
                 || event.kind == "ServiceCallStarted" && super::step_outcomes::resumed_at_admission(&event.payload))
-            && (event.payload["sequence"] == stands_at
+            && (event.payload["sequence"] == sequence
                 || event.kind == "SelectionOperationCancelled"
                     && event.payload["member_base_sequence"].as_i64().zip(event.payload["member_size"].as_i64())
                         .is_some_and(|(base, size)| base >= 1 && base <= sequence && size > sequence - base))

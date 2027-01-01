@@ -384,9 +384,7 @@ struct Member {
     metadata: Value,
     kind: &'static str,
     sequence: i64,
-    occurrence: Option<String>,
     terminal: bool,
-    reopenable: bool,
     can_cancel: bool,
 }
 
@@ -527,29 +525,8 @@ impl AllHistory {
             "ActivityScheduled" | "TimerScheduled" | "ChildWorkflowScheduled" | "ConditionWaitOpened"
         ) {
             let position = entry["parallel_group_base_sequence"].as_i64().unwrap() + index as i64;
-            let occurrence = super::previous_release::occurrence(payload).filter(|_| kind == "condition");
             if sequence != position {
-                let Some(occurrence) = occurrence.filter(|_| sequence > position) else { return false };
-                let Some(group) = self.groups.get_mut(&group_id) else { return false };
-                if group.size != size || group.members.contains_key(identity) {
-                    return false;
-                }
-                let Some(previous_id) = group.members.iter().find_map(|(id, member)| {
-                    (member.reopenable && member.sequence < sequence && member.metadata == *metadata
-                        && member.occurrence.as_deref() == Some(occurrence)).then(|| id.clone())
-                }) else { return false };
-                group.members.remove(&previous_id);
-                group.terminal_count -= 1;
-                group.members.insert(identity.into(), Member {
-                    metadata: metadata.clone(),
-                    kind,
-                    sequence,
-                    occurrence: Some(occurrence.to_owned()),
-                    terminal: false,
-                    reopenable: false,
-                    can_cancel: cancellable_member(kind, payload),
-                });
-                return true;
+                return false;
             }
             let group = self.groups.entry(group_id).or_insert_with(|| Group {
                 size,
@@ -571,9 +548,7 @@ impl AllHistory {
                     metadata: metadata.clone(),
                     kind,
                     sequence,
-                    occurrence: occurrence.map(str::to_owned),
                     terminal: false,
-                    reopenable: false,
                     can_cancel: cancellable_member(kind, payload),
                 },
             );
@@ -612,10 +587,9 @@ impl AllHistory {
             member.terminal = true;
             group.failed |= matches!(event, "ActivityFailed" | "ActivityTimedOut"
                 | "ChildRunFailed" | "ChildRunCancelled" | "ChildRunTerminated");
-            member.reopenable = event == "ConditionWaitSatisfied" && member.occurrence.is_some();
             group.terminal_count += 1;
             group.completed_activities += usize::from(event == "ActivityCompleted");
-            if group.terminal_count == size && !group.members.values().any(|member| member.reopenable) {
+            if group.terminal_count == size {
                 self.groups.remove(&group_id);
             }
         }
@@ -760,39 +734,6 @@ mod tests {
         let explicit = member(0, Some("propagate"));
         assert_eq!(explicit_policies(&explicit), BTreeSet::from(["propagate".to_owned()]));
         assert!(explicit_policies(&member(0, None)).is_empty());
-    }
-
-    #[test]
-    fn grouped_replacement_keeps_the_completed_barriers_original_membership() {
-        let metadata = json!({"parallel_group_id":"parallel-calls:1:2","parallel_group_kind":"mixed",
-            "parallel_group_base_sequence":1,"parallel_group_size":2,"parallel_group_index":0});
-        let mut wait = metadata.clone();
-        wait["parallel_group_path"] = json!([metadata]);
-        wait["sequence"] = json!(1);
-        wait["condition_wait_id"] = json!("first");
-        wait["condition_wait_occurrence_id"] = json!("php:condition-wait:0");
-        let mut sibling = metadata.clone();
-        sibling["parallel_group_index"] = json!(1);
-        let mut timer = sibling.clone();
-        timer["parallel_group_path"] = json!([sibling]);
-        timer["sequence"] = json!(2);
-        timer["timer_id"] = json!("sibling");
-
-        let mut history = AllHistory::default();
-        assert!(history.apply("ConditionWaitOpened", &wait));
-        assert!(history.apply("TimerScheduled", &timer));
-        assert!(history.apply("TimerFired", &timer));
-        assert!(history.apply("ConditionWaitSatisfied", &wait));
-        let mut changed = wait.clone();
-        changed["sequence"] = json!(3);
-        changed["condition_wait_id"] = json!("replacement");
-        changed["condition_wait_occurrence_id"] = json!("different");
-        assert!(!history.apply("ConditionWaitOpened", &changed));
-
-        changed["condition_wait_occurrence_id"] = wait["condition_wait_occurrence_id"].clone();
-        assert!(history.apply("ConditionWaitOpened", &changed));
-        assert!(history.groups.values().all(|group| group.members.len() == group.size));
-        assert!(history.apply("ConditionWaitSatisfied", &changed));
     }
 
     #[test]

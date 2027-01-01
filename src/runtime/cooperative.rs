@@ -1241,7 +1241,7 @@ where
         }
         held.activities.extend(Self::cancel_activity_member(tx, &run_id, request_id, sequence).await?);
         if let Some(timer) = Self::query("SELECT * FROM workflow_run_timers WHERE workflow_run_id=$1 AND sequence=$2 AND status='pending'")
-            .bind(&run_id).bind(super::cancellation_scopes::stands_at(events, sequence)).fetch_optional(&mut **tx).await?
+            .bind(&run_id).bind(sequence).fetch_optional(&mut **tx).await?
         {
             Self::cancel_root_timer(tx, run, request_id, &timer, Some(&DB::string(task, "id")?), now()).await?;
         }

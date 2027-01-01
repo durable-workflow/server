@@ -908,7 +908,7 @@ where
     /// `ScheduleController::formatListItem`.
     fn list_item(row: &DB::Row) -> Result<Value> {
         let status = DB::string(row, "status")?;
-        let action = DB::optional_document_row(row, "action")?.map(super::previous_release::schedule_action);
+        let action = DB::optional_document_row(row, "action")?;
         let skipped = last_skip::<DB>(row)?;
         let time = |field: &str| -> Result<Value> { Ok(json!(DB::optional_instant(row, field)?.map(iso8601))) };
         let mut item = json!({"schedule_id":DB::string(row,"schedule_id")?,

@@ -148,7 +148,6 @@ mod auth_guard;
 pub mod backup_hold;
 mod command_payloads;
 mod condition_waits;
-mod previous_release;
 mod completion_rules;
 mod constant_time;
 mod deployments;

@@ -95,11 +95,3 @@ limit is evaluated first, also when its task comes after the limit
 A condition can be a member of a group. If another member ends while the worker
 has the task, and the group closes with the worker's completion, the Server
 creates a task for the workflow, because that worker didn't see the other end.
-
-## Runs from Server 3.76.0
-
-There a signal that left a condition false closed its wait, and the workflow
-opened it again with the same `condition_wait_occurrence_id`. Server and SDKs
-read such histories until 3.78.0: a `ConditionWaitSatisfied` that is followed by
-an opening with the same occurrence ID is a wait that stayed open. The open one
-goes on as described here.
