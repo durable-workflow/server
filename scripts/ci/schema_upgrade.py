@@ -336,12 +336,14 @@ def finish(api):
 
 def kill_upgrade(database, build):
     """Kills a start while its upgrade waits for a table that somebody reads."""
+    newest = max((pathlib.Path(__file__).parents[2] / "migrations/mysql").glob("0*_from_*.sql"))
+    table = re.search(r"^ALTER TABLE (\w+) ", newest.read_text(encoding="utf-8"), re.MULTILINE)[1]
     reader = subprocess.Popen(["docker", "exec", "-e", f"MYSQL_PWD={PASSWORD}", database.container, *database.client(database.name),
-                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_history_events; DO SLEEP(10)"], stdout=subprocess.DEVNULL)
+                               "-e", f"BEGIN; SELECT COUNT(*) FROM {table}; DO SLEEP(10)"], stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     name = f"{SCOPE}-killed"
     docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(), *build.flags, build.image)
-    waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE workflow_history_events %'"
+    waiting = f"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE {table} %'"
     until("the upgrade waits for the table", lambda: database.rows(waiting) == [["1"]], 10)
     docker("kill", "--signal=KILL", name)
     code = docker("inspect", "--format={{.State.ExitCode}}", name).stdout.strip()
