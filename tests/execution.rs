@@ -21,8 +21,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-#[path = "execution/v1_projection.rs"]
-mod v1_projection;
 #[path = "execution/yaml_subset.rs"]
 mod yaml_subset;
 #[path = "execution/published_schemas.rs"]

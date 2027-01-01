@@ -1731,42 +1731,6 @@ where
                 .await?;
             described.as_object_mut().expect("description object").extend(fields);
         }
-        // `formatRun` for a Waterline v1 projection: no control-plane
-        // description, every action off, the stored codec and progress time,
-        // and the projection's metadata.
-        if DB::optional_string(&row, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
-            let metadata = Self::projection_metadata_in(&mut **tx, &DB::string(&row, "id")?, DB::optional_instant(&row, "imported_at")?,
-                DB::optional_string(&row, "import_dedupe_key")?).await?;
-            let failure = if stale_after.is_some() && described["status"] == "failed" {
-                Self::projected_failure_in(&mut **tx, &DB::string(&row, "id")?).await?
-            } else {
-                Value::Null
-            };
-            let fields = described.as_object_mut().expect("description object");
-            fields.insert("payload_codec".into(), json!(DB::optional_string(&row, "payload_codec")?));
-            if stale_after.is_some() {
-                fields.insert("definition_routing".into(), Value::Null);
-                fields.insert("last_progress_at".into(), super::task_queues::json_time(DB::optional_instant(&row, "last_progress_at")?));
-                if let Some(Value::Object(actions)) = fields.get_mut("actions") {
-                    actions.values_mut().for_each(|value| *value = json!(false));
-                    // A read-only projection cannot be redriven either.
-                    if actions.contains_key("redrive_blocked_reason") {
-                        actions.insert("redrive_blocked_reason".into(), json!("v1_projection_read_only"));
-                    }
-                }
-                fields.insert("migration_projection".into(), metadata);
-                fields.insert("action_blocked_reason".into(), json!("v1_projection_read_only"));
-                // `terminalFailurePayload`: a projection keeps no failure
-                // snapshots, so a failed one reports its projected activity
-                // failures only.
-                if !failure.is_null() {
-                    fields.insert("error".into(), failure["message"].clone());
-                    fields.insert("exception".into(), failure["exception"].clone());
-                    fields.insert("failures".into(), json!([]));
-                    fields.insert("failure".into(), failure);
-                }
-            }
-        }
         Ok(described)
     }
 
@@ -1786,7 +1750,7 @@ where
         // a spurious page-budget refusal.
         let (run, events, mut next) = {
             let mut snapshot = self.begin_repeatable_read().await?;
-            let run = Self::query("SELECT status,compatibility,queue,import_source,imported_at,import_dedupe_key,last_history_sequence,details_pruned_at FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
+            let run = Self::query("SELECT status,compatibility,queue,last_history_sequence,details_pruned_at FROM workflow_runs WHERE id=$1 AND workflow_instance_id=$2 AND namespace=$3")
                 .bind(run_id)
                 .bind(workflow_id)
                 .bind(self.namespace.as_ref())
@@ -1841,11 +1805,6 @@ where
         if pruned {
             body["history_complete"] = json!(false);
             body["details_state"] = json!("pruned");
-        }
-        // `LegacyV1Projection::metadataForRun` on a projected run.
-        if DB::optional_string(&run, "import_source")?.as_deref() == Some(super::v1_projection::IMPORT_SOURCE) {
-            body["migration_projection"] = self.projection_metadata(run_id, DB::optional_instant(&run, "imported_at")?,
-                DB::optional_string(&run, "import_dedupe_key")?).await?;
         }
         Ok(body)
     }
@@ -7663,7 +7622,6 @@ where
             super::history_presentation::payload(DB::document_row(&row, "payload")?, &event_type);
         let mut event = json!({"id": DB::string(&row,"id")?, "sequence": DB::number(&row,"sequence")?, "event_type": DB::string(&row,"event_type")?,
         "payload": payload,
-        // A Waterline v1 projection may hold untimed events; PHP reads them as null.
         "recorded_at": DB::optional_instant(&row,"recorded_at")?.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
         "workflow_task_id": DB::optional_string(&row,"workflow_task_id")?, "workflow_command_id": DB::optional_string(&row,"workflow_command_id")?});
         if let Some(namespace) = namespace {

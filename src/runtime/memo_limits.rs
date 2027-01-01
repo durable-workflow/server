@@ -63,7 +63,7 @@ pub struct StructuralLimits {
     pub payload_bytes: Option<usize>,
     /// History events one transaction may write
     /// (DW_V2_LIMIT_HISTORY_TRANSACTION_SIZE; Workflow #930): a workflow task
-    /// completion or a Waterline v1 projection import.
+    /// completion.
     pub history_events: Option<usize>,
     /// History bytes one transaction may write, measured as PHP measures an
     /// event (DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES). Unset, it is

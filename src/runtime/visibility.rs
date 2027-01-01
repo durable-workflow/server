@@ -351,13 +351,13 @@ where
         // request or an import (`cleanup_candidates!`).
         statement.push(",CASE WHEN r.cancellation_request_command_id IS NOT NULL OR r.import_source IS NOT NULL THEN 1 ELSE 0 END AS _dw_cleanup_open");
         if sqlite {
-            statement.push(",replace(replace(replace(COALESCE(s.sort_timestamp,r.started_at),'T',' '),'Z',''),'+00:00','') AS _dw_started_utc");
+            statement.push(",replace(replace(replace(r.started_at,'T',' '),'Z',''),'+00:00','') AS _dw_started_utc");
         }
         self.candidate_scope(&mut statement, filter, narrowing);
         if sqlite {
             statement.push(") SELECT *,rtrim(rtrim(CASE WHEN length(_dw_started_utc)=19 THEN _dw_started_utc||'.0' ELSE _dw_started_utc END,'0'),'.') AS _dw_started_order FROM runs ORDER BY _dw_started_order DESC,id DESC");
         } else {
-            statement.push(" ORDER BY COALESCE(s.sort_timestamp,r.started_at) DESC,r.id DESC");
+            statement.push(" ORDER BY r.started_at DESC,r.id DESC");
         }
         statement.push(" LIMIT ").int(limit).push(" OFFSET ").int(offset);
         statement
@@ -375,7 +375,7 @@ where
         // namespace; its CROSS JOIN, an inner join, keeps the runs first so a
         // status filter seeks the status index (Server #1683).
         statement.push(if DB::NAME == "SQLite" { " FROM workflow_runs r CROSS JOIN" } else { " FROM workflow_runs r JOIN" });
-        statement.push(" workflow_instances i ON i.id=r.workflow_instance_id LEFT JOIN workflow_run_summaries s ON s.id=r.id AND r.import_source='waterline_v1_projection' WHERE r.namespace=");
+        statement.push(" workflow_instances i ON i.id=r.workflow_instance_id WHERE r.namespace=");
         statement.text(self.namespace.as_ref()).push(" AND i.namespace=").text(self.namespace.as_ref());
         if let Some(workflow_type) = filter.workflow_type.as_deref() {
             statement.push(" AND r.workflow_type=").text(workflow_type);

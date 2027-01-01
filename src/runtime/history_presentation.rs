@@ -46,11 +46,6 @@ pub(super) fn payload(mut payload: Value, event_type: &str) -> Value {
         }
     }
     let activity_failure = event_type == "ActivityFailed";
-    let opaque_legacy = activity_failure
-        && fields
-            .get("migration_projection")
-            .and_then(|projection| projection.get("source_record"))
-            == Some(&json!("workflow_exception"));
     if let Some(Value::Object(exception)) = fields.get_mut("exception") {
         let codec = self::codec(exception, "details_payload_codec", codec.as_deref());
         wrap(exception, "details", codec.as_deref());
@@ -69,11 +64,6 @@ pub(super) fn payload(mut payload: Value, event_type: &str) -> Value {
             // Server #1477: only a list a v1 writer could have admitted.
             if let Some(causes) = exception.get("causes").filter(|causes| super::failure_causes::is_admissible(causes)) {
                 neutral.insert("causes".to_owned(), causes.clone());
-            }
-            if opaque_legacy
-                && let Some(value) = exception.get("value").filter(|value| opaque_descriptor(value))
-            {
-                neutral.insert("value".to_owned(), value.clone());
             }
             *exception = neutral;
         }
@@ -124,16 +114,6 @@ fn wrap(section: &mut Map<String, Value>, field: &str, codec: Option<&str>) {
         let envelope = json!({"codec": codec, "blob": blob});
         section.insert(field.to_owned(), envelope);
     }
-}
-
-fn opaque_descriptor(value: &Value) -> bool {
-    value["available"].is_boolean()
-        && value["encoding"] == "php-serialize"
-        && value.get("value").is_some_and(|inner| inner.is_string() || inner.is_null())
-        && value["portable"] == false
-        && value["unsupported_reason"] == "legacy_php_serialization_not_portable"
-        && value["remediation"]
-            == "Treat the preserved value as opaque; export decoded JSON from the source application if portable payload access is required."
 }
 
 #[cfg(test)]

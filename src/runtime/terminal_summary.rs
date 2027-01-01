@@ -57,19 +57,15 @@ where
         };
         let status = DB::string(&run, "status")?;
         let closed = terminal(&status);
-        // Retention and v1 projections need their separately qualified
-        // counters. Never label a partial scan as a complete stored summary.
-        // An embedded v2 import is a complete v2 history, projected as PHP's
-        // `RunSummaryProjector` projects it, from the imported rows.
-        let import_source = DB::optional_string(&run, "import_source")?;
-        let import_engine = match import_source.as_deref() {
+        // A run whose details were pruned keeps the summary that it had.
+        if DB::optional_instant(&run, "details_pruned_at")?.is_some() {
+            return Ok(());
+        }
+        let import_engine = match DB::optional_string(&run, "import_source")?.as_deref() {
             Some(super::workflow_import::IMPORT_SOURCE) => Some(super::workflow_import::ENGINE_SOURCE),
             Some(super::workflow_import::PORTABLE_IMPORT_SOURCE) => Some(super::workflow_import::PORTABLE_ENGINE_SOURCE),
             _ => None,
         };
-        if DB::optional_instant(&run, "details_pruned_at")?.is_some() || (import_source.is_some() && import_engine.is_none()) {
-            return Ok(());
-        }
         let last = DB::number(&run, "last_history_sequence")?;
         let Some(history) = Self::summary_history(tx, run_id, last).await? else {
             return Self::delete_run_summary(tx, run_id).await;
@@ -188,23 +184,17 @@ where
         // transition deferred it (`DW_ASYNC_RUN_SUMMARY`, Server #1683).
         self.run_summary_settled(run_id).await;
         let delete = "DELETE FROM workflow_run_summaries WHERE id=$1";
-        // Retention and unqualified imports keep their previous projection.
-        // They must not pass through either the writer or invalid-state delete.
-        for sql in [
-            "UPDATE workflow_runs SET details_pruned_at='2035-01-01 00:00:00' WHERE id=$1",
-            "UPDATE workflow_runs SET import_source='unqualified' WHERE id=$1",
-        ] {
-            let mut tx = self.begin().await.unwrap();
-            let before = Self::projection_snapshot(&mut tx,run_id).await.unwrap();
-            assert!(before.is_some());
-            Self::query(sql).bind(run_id).execute(&mut *tx).await.unwrap();
-            let (result,counts) = super::sql_counts::measure(Self::project_run_summary(&mut tx,run_id)).await;
-            result.unwrap();
-            assert_eq!(Self::projection_snapshot(&mut tx,run_id).await.unwrap(),before);
-            assert_eq!(counts.count(delete),0);
-            assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL),0);
-            tx.rollback().await.unwrap();
-        }
+        // A pruned run keeps its summary: neither the writer nor the delete runs.
+        let mut tx = self.begin().await.unwrap();
+        let before = Self::projection_snapshot(&mut tx,run_id).await.unwrap();
+        assert!(before.is_some());
+        Self::query("UPDATE workflow_runs SET details_pruned_at='2035-01-01 00:00:00' WHERE id=$1").bind(run_id).execute(&mut *tx).await.unwrap();
+        let (result,counts) = super::sql_counts::measure(Self::project_run_summary(&mut tx,run_id)).await;
+        result.unwrap();
+        assert_eq!(Self::projection_snapshot(&mut tx,run_id).await.unwrap(),before);
+        assert_eq!(counts.count(delete),0);
+        assert_eq!(counts.count(DB::SUMMARY_UPSERT_SQL),0);
+        tx.rollback().await.unwrap();
         for missing in ["history","run"] {
             let mut tx = self.begin().await.unwrap();
             let before = Self::projection_snapshot(&mut tx,run_id).await.unwrap();
