@@ -9,8 +9,7 @@ const FIXTURE: &str = include_str!("../Fixtures/Execution/workflow-import.json")
 const ROUTE: &str = "/api/workflows/import/embedded-v2";
 pub(super) const CREATED_AT: &str = "2026-10-24T14:45:59.849817Z";
 
-/// PHP's canonical bundle JSON (`json-recursive-ksort-v1` under
-/// `JSON_UNESCAPED_SLASHES`): maps sorted by key, an empty map as `[]`,
+/// The canonical bundle JSON (`json-recursive-ksort-v1`): maps sorted by key,
 /// and every non-ASCII character as UTF-16 escapes.
 fn canonical(value: &Value) -> String {
     fn string(text: &str) -> String {
@@ -37,7 +36,6 @@ fn canonical(value: &Value) -> String {
         out
     }
     match value {
-        Value::Object(map) if map.is_empty() => "[]".into(),
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();

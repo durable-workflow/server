@@ -25,13 +25,6 @@ const MAX_POLICY_DEPTH: u8 = 32;
 /// `ParentCloseCancellation::CLEANUP_TIMEOUT_SECONDS`.
 const PARENT_CLOSE_CLEANUP_SECONDS: i64 = 600;
 
-/// The policy a closing parent applies. A child started before 3.77.0 can hold
-/// `request_cancel`, which closed it at once. It now gets the time to clean up
-/// as well.
-fn close_policy(stored: &str) -> &str {
-    if stored == "request_cancel" { "request_cancellation" } else { stored }
-}
-
 /// Who asks a child to cancel: the command context, scope and source its
 /// request records, and the run it names when it targets one.
 struct Caller {
@@ -307,14 +300,14 @@ where
     /// of its continue-as-new chain handed to it (`ChildSupervision`).
     pub(super) async fn enforce_parent_close_policies(tx: &mut Transaction<'_, DB>, parent: &DB::Row, closed_reason: &str, depth: u8) -> Result<()> {
         let parent_run = DB::string(parent, "id")?;
-        let links = Self::query("SELECT workflow_links.* FROM workflow_links JOIN workflow_runs ON workflow_runs.id=workflow_links.child_workflow_run_id WHERE workflow_links.parent_workflow_run_id=$1 AND workflow_links.link_type='child_workflow' AND workflow_links.parent_close_policy IN ('request_cancel','terminate','request_cancellation') AND workflow_runs.status IN ('pending','running','waiting') ORDER BY workflow_links.sequence,workflow_links.id")
+        let links = Self::query("SELECT workflow_links.* FROM workflow_links JOIN workflow_runs ON workflow_runs.id=workflow_links.child_workflow_run_id WHERE workflow_links.parent_workflow_run_id=$1 AND workflow_links.link_type='child_workflow' AND workflow_links.parent_close_policy IN ('terminate','request_cancellation') AND workflow_runs.status IN ('pending','running','waiting') ORDER BY workflow_links.sequence,workflow_links.id")
             .bind(&parent_run).fetch_all(&mut **tx).await?;
         let mut targets = Vec::with_capacity(links.len());
         for link in &links {
             targets.push(PolicyTarget {
                 link_id: DB::string(link, "id")?,
                 sequence: DB::optional_number(link, "sequence")?,
-                policy: close_policy(&DB::string(link, "parent_close_policy")?).to_owned(),
+                policy: DB::string(link, "parent_close_policy")?,
                 child_instance: DB::string(link, "child_workflow_instance_id")?,
                 child_run: DB::string(link, "child_workflow_run_id")?,
                 origin_run: parent_run.clone(),
@@ -329,7 +322,7 @@ where
             targets.push(PolicyTarget {
                 link_id: child.link_id,
                 sequence: child.sequence,
-                policy: close_policy(&child.policy).to_owned(),
+                policy: child.policy.clone(),
                 child_instance: child.child_instance,
                 child_run: child.child_run,
                 origin_run: child.origin_run,

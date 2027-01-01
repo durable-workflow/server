@@ -686,7 +686,6 @@ where
                             && cleanup.get("delivery_sequence").unwrap_or(&Value::Null) == &delivery.payload["sequence"]
                     })
             }
-            // Runs closed before 3.77.0 say this of a delivery in a scope too.
             Some("not_delivered") => !expired && run.delivery_sequence.is_none(),
             Some("unavailable") => !expired,
             _ => false,
