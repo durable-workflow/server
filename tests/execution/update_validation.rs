@@ -978,40 +978,46 @@ mod terminal_races {
     async fn a_waiting_poll_takes_no_validation_once_its_repeat_had_one() {
         let database = TestDatabase::new().await;
         let app = router(database.open().await.unwrap());
-        let (worker, queue, id) = ("forgotten", "q-forgotten", "forgotten-validation");
-        validating_worker(&app, worker, queue, Some(json!(["approve_me"])), true).await;
-        for run in ["forgotten-1", "forgotten-2"] {
-            waiting_run(&app, run, queue, worker).await;
-        }
-        let poll = |id: &'static str, timeout: u64| {
-            let app = app.clone();
-            async move {
-                request(&app, "POST", "/api/worker/workflow-tasks/poll", json!({"worker_id":worker,"task_queue":queue,
-                    "timeout_seconds":timeout,"poll_request_id":id,"task_kinds":["update_validation"]})).await
+        for (route, kinds) in [("workflow-tasks", json!(["update_validation"])), ("update-validation-tasks", Value::Null)] {
+            let (worker, queue, id) = (format!("forgotten-{route}"), format!("q-{route}"), format!("forgotten-{route}"));
+            let (worker, queue) = (worker.as_str(), queue.as_str());
+            validating_worker(&app, worker, queue, Some(json!(["approve_me"])), true).await;
+            for run in [1, 2] {
+                waiting_run(&app, &format!("{id}-{run}"), queue, worker).await;
             }
-        };
-        let mut terminal = pause_workflow_poll(id, PollPoint::Terminal);
-        let forgotten = tokio::spawn(poll(id, 1));
-        (&mut terminal.reached).await.unwrap();
+            let poll = |id: &str, timeout: u64| {
+                let mut body = json!({"worker_id":worker,"task_queue":queue,"timeout_seconds":timeout,"poll_request_id":id});
+                if kinds.is_array() {
+                    body["task_kinds"] = kinds.clone();
+                }
+                let app = app.clone();
+                async move { request(&app, "POST", &format!("/api/worker/{route}/poll"), body).await }
+            };
+            let mut terminal = pause_workflow_poll(&id, PollPoint::Terminal);
+            let forgotten = tokio::spawn(poll(&id, 1));
+            (&mut terminal.reached).await.unwrap();
 
-        let first = send_update(&app, "forgotten-1", "approve_me", update_body(1, Some("f1")));
-        let (status, repeated) = poll(id, 10).await;
-        assert_eq!((status, delivery(&repeated).0), (StatusCode::OK, json!("update_validation")), "{repeated}");
-        let approved = complete(&app, delivery(&repeated).1.as_str().unwrap(), "approve", json!({"lease_owner":worker,"update_validation_attempt":1})).await;
-        assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
-        assert_eq!(first.await.unwrap().0, StatusCode::ACCEPTED);
+            let first = send_update(&app, &format!("{id}-1"), "approve_me", update_body(1, Some("f1")));
+            let (status, repeated) = poll(&id, 10).await;
+            assert_eq!((status, delivery(&repeated).0), (StatusCode::OK, json!("update_validation")), "{repeated}");
+            let (_, again) = poll(&id, 0).await;
+            assert_eq!(delivery(&again), delivery(&repeated), "its answer got lost: {again}");
+            let approved = complete(&app, delivery(&repeated).1.as_str().unwrap(), "approve", json!({"lease_owner":worker,"update_validation_attempt":1})).await;
+            assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+            assert_eq!(first.await.unwrap().0, StatusCode::ACCEPTED);
 
-        let second = send_update(&app, "forgotten-2", "approve_me", update_body(2, Some("f2")));
-        let (_, used) = poll(id, 2).await;
-        assert!(used["task"].is_null(), "nobody reads this answer: {used}");
-        terminal.release.send(()).unwrap();
-        let (_, answered) = forgotten.await.unwrap();
-        assert!(answered["task"].is_null(), "nobody reads this answer: {answered}");
-        let (status, next) = poll("forgotten-validation-next", 10).await;
-        assert_eq!((status, delivery(&next).0), (StatusCode::OK, json!("update_validation")), "{next}");
-        let approved = complete(&app, delivery(&next).1.as_str().unwrap(), "approve", json!({"lease_owner":worker,"update_validation_attempt":1})).await;
-        assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
-        assert_eq!(second.await.unwrap().0, StatusCode::ACCEPTED);
+            let second = send_update(&app, &format!("{id}-2"), "approve_me", update_body(2, Some("f2")));
+            let (_, used) = poll(&id, 2).await;
+            assert!(used["task"].is_null(), "nobody reads this answer: {used}");
+            terminal.release.send(()).unwrap();
+            let (_, answered) = forgotten.await.unwrap();
+            assert!(answered["task"].is_null(), "nobody reads this answer: {answered}");
+            let (status, next) = poll(&format!("{id}-next"), 10).await;
+            assert_eq!((status, delivery(&next).0), (StatusCode::OK, json!("update_validation")), "{next}");
+            let approved = complete(&app, delivery(&next).1.as_str().unwrap(), "approve", json!({"lease_owner":worker,"update_validation_attempt":1})).await;
+            assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+            assert_eq!(second.await.unwrap().0, StatusCode::ACCEPTED);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

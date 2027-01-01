@@ -2150,28 +2150,6 @@ impl Runtime {
             }
         }
     }
-    /// `pollUpdateValidationTasks`.
-    pub(crate) async fn poll_update_validation(&self, body: Value, protocol: &str) -> Result<Value> {
-        super::update_validation::poll_rules(&body)?;
-        let timeout = match body.get("timeout_seconds") {
-            None | Some(Value::Null) => self.worker_poll_wait(),
-            Some(value) => value.as_i64().and_then(|value| u64::try_from(value).ok()).unwrap_or(0),
-        };
-        let request = PageRequest::read(&body, self.history_pages())?;
-        let worker_id = super::text(&body, "worker_id")?;
-        let task_queue = super::text(&body, "task_queue")?;
-        let leased = match &*self.storage {
-            Storage::Sqlite(store) => store.update_validation_poll(worker_id, task_queue, timeout, protocol).await?,
-            Storage::Postgres(store) => store.update_validation_poll(worker_id, task_queue, timeout, protocol).await?,
-            Storage::MySql(store) => store.update_validation_poll(worker_id, task_queue, timeout, protocol).await?,
-        };
-        let task = match leased {
-            Some(claim) => Some(self.update_validation_task(&claim.task_id, claim.attempt, request, protocol).await?),
-            None => None,
-        };
-        let status = if task.is_some() { "leased" } else { "empty" };
-        Ok(json!({"task":task,"poll_status":status}))
-    }
     /// `POST /worker/update-validation-tasks/{taskId}/approve` and `/reject`.
     pub(crate) async fn complete_update_validation(&self, task_id: &str, body: Value, reject: bool) -> Result<(StatusCode, Value)> {
         super::update_validation::completion_rules(&body, reject)?;

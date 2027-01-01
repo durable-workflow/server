@@ -603,42 +603,6 @@ where
             .is_some())
     }
 
-    /// `claim`: the oldest claimable task this worker can validate, leased
-    /// to it for the lease timeout.
-    async fn claim_update_validation(
-        &self, worker_id: &str, task_queue: &str, protocol: &str,
-        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-    ) -> Result<Option<ValidationClaim>> {
-        let mut tries = 0;
-        loop {
-            match self.claim_update_validation_once(worker_id, task_queue, protocol, fence).await {
-                Err(super::RuntimeError::TaskFault(fault)) => {
-                    if !self.go_on_without(*fault, &mut tries, tokio::time::Instant::now()).await? {
-                        return Ok(None);
-                    }
-                }
-                claimed => return claimed,
-            }
-        }
-    }
-
-    async fn claim_update_validation_once(
-        &self, worker_id: &str, task_queue: &str, protocol: &str,
-        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-    ) -> Result<Option<ValidationClaim>> {
-        let mut tx = self.begin().await?;
-        if let Some(fence) = fence
-            && !self.worker_poll_fence_holds_in(&mut tx, fence, worker_id).await?
-        {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        let claimed = self.claim_update_validation_in(&mut tx, worker_id, task_queue, protocol).await
-            .map_err(|error| super::claim_faults::blame(tx.handing_out.take(), error))?;
-        tx.commit_hand_out().await?;
-        Ok(claimed)
-    }
-
     async fn validation_claim_candidates(
         &self, tx: &mut Transaction<'_, DB>, queue: &str, at: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<DB::Row>> {
@@ -1201,16 +1165,6 @@ fn refused(task_id: &str, (reason, message): (&str, &str), status: StatusCode, a
     (status, body)
 }
 
-const POLL_RULES: &Rules = &[
-    ("worker_id", &[Rule::Required, Rule::String]),
-    ("task_queue", &[Rule::Required, Rule::String]),
-    ("timeout_seconds", &[Rule::Nullable, Rule::Integer, Rule::Min(0), Rule::Max(60)]),
-];
-
-pub(super) fn poll_rules(body: &Value) -> Result<()> {
-    validation::validate(body, POLL_RULES)
-}
-
 const APPROVE_RULES: &Rules = &[
     ("lease_owner", &[Rule::Required, Rule::String]),
     ("update_validation_attempt", &[Rule::Required, Rule::Integer, Rule::Min(1)]),
@@ -1319,31 +1273,8 @@ where
         Ok(self.registration(&row)?.workflow_types)
     }
 
-    /// A dedicated validation poll: the registration, its capability, then
-    /// the wait for a claim.
-    pub(super) async fn update_validation_poll(
-        &self, worker_id: &str, task_queue: &str, timeout: u64, protocol: &str,
-    ) -> Result<Option<ValidationClaim>> {
-        self.validation_poller(worker_id, task_queue).await?;
-        if !self.worker_validates(worker_id).await? {
-            return Err(not_advertised());
-        }
-        let fence = if self.workflow_turn_mode.reads_sdk_behavior_flags() {
-            let mut admission = self.probe_connection().await?;
-            let result = self.admit_worker_poll_on(admission.get(), worker_id, task_queue).await?;
-            admission.finish().await;
-            match result {
-                super::worker_poll_fence::PollAdmission::Fenced(fence) => Some(fence),
-                _ => return Ok(None),
-            }
-        } else {
-            None
-        };
-        self.poll_update_validation(worker_id, task_queue, timeout, protocol, fence.as_ref()).await
-    }
-
-    /// A workflow poll that asked for validation tasks: the registration,
-    /// a workflow worker, the capability, then both kinds.
+    /// A poll that asked for validation tasks: the registration, a workflow
+    /// worker if it asked for workflow tasks too, the capability, then the wait.
     pub(super) async fn multiplexed_poll(
         &self,
         body: &Value,
@@ -1354,7 +1285,7 @@ where
     ) -> Result<Leased> {
         let worker_id = text(body, "worker_id")?;
         let types = self.validation_poller(worker_id, text(body, "task_queue")?).await?;
-        if types.is_empty() {
+        if types.is_empty() && kinds.contains(&"workflow") {
             return Ok(Leased::Workflow(json!({"task":null,"poll_status":"no_workflow_capability"})));
         }
         if !self.worker_validates(worker_id).await? {
@@ -1364,41 +1295,30 @@ where
     }
 
     /// Whether a claimable validation task waits on this queue.
-    async fn validation_waiting(&self, task_queue: &str) -> Result<bool> {
+    async fn validation_waiting(&self, connection: &mut DB::Connection, task_queue: &str) -> Result<bool> {
         Ok(Self::query("SELECT id FROM workflow_update_validation_tasks WHERE namespace=$1 AND task_queue=$2 AND (status='pending' OR (status='leased' AND lease_expires_at<=$3)) LIMIT 1")
             .bind(self.namespace.as_ref())
             .bind(task_queue)
             .bind(DB::bind_time(now()))
-            .fetch_optional(&self.pool)
+            .fetch_optional(connection)
             .await?
             .is_some())
     }
 
-    /// `poll`: claim a validation task, waiting up to `timeout` seconds.
-    async fn poll_update_validation(
-        &self, worker_id: &str, task_queue: &str, timeout: u64, protocol: &str,
-        fence: Option<&super::worker_poll_fence::WorkerPollFence>,
-    ) -> Result<Option<ValidationClaim>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
-        let mut pace = super::poll_readiness::ReadPace::new();
-        let mut first = true;
-        let mut wait_slot = None;
-        loop {
-            let probe = self.poll_capacity.probe().await;
-            let wake = self.wake.notified();
-            if (std::mem::take(&mut first) || self.validation_waiting(task_queue).await?)
-                && let Some(task_id) = self.claim_update_validation(worker_id, task_queue, protocol, fence).await?
-            {
-                return Ok(Some(task_id));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(None);
-            }
-            // PHP waits for validation tasks in the query-task pool.
-            self.poll_capacity.hold(&mut wait_slot, super::poll_capacity::Pool::QueryTask,
-                &self.namespace, task_queue, "update_validation_task")?;
-            drop(probe);
-            pace.wait(wake, deadline).await;
+    /// Whether a poll for these kinds should take the transition lock again.
+    async fn task_kinds_ready(
+        &self, connection: &mut DB::Connection, body: &Value, kinds: &[&'static str], request: Option<&WorkflowPollRequest>,
+        checked: Option<&DB::Row>,
+    ) -> Result<bool> {
+        if kinds.contains(&"update_validation") && self.validation_waiting(&mut *connection, text(body, "task_queue")?).await? {
+            return Ok(true);
+        }
+        if kinds.contains(&"workflow") {
+            return self.task_poll_ready(connection, body, "workflow", request, checked).await;
+        }
+        match request {
+            Some(request) => self.workflow_poll_answered(connection, request).await,
+            None => Ok(false),
         }
     }
 
@@ -1497,25 +1417,27 @@ where
             let probe = self.poll_capacity.probe().await;
             let wake = self.wake.notified();
             let first_probe = std::mem::take(&mut first);
-            let current = match &fence {
-                _ if first_probe && request.is_some() => true,
-                Some(fence) => {
+            let (current, ready) = match &fence {
+                Some(fence) if !first_probe => {
                     // A later probe that cannot get a read slot by the poll's
                     // deadline answers as at its deadline (Server #1355).
-                    let Some(mut reads) = self.probe_reads(first_probe, deadline).await? else {
+                    let Some(mut reads) = self.probe_reads(false, deadline).await? else {
                         return self.no_task_kinds_answer(request.as_ref(), body, "empty", encoding).await;
                     };
-                    let holds = self.worker_poll_fence_holds(reads.get(), fence, &worker_id).await;
+                    let (holds, checked) = self.worker_poll_fence_check(reads.get(), fence, &worker_id).await?;
+                    let ready = holds && self.task_kinds_ready(reads.get(), body, kinds, request.as_ref(), checked.as_ref()).await?;
                     reads.finish().await;
-                    holds?
+                    (holds, ready)
                 }
-                None => true,
+                _ => (true, true),
             };
-            let probed = if current {
+            let probed = if !current {
+                Some(Probe::Stale)
+            } else if ready {
                 self.probe_task_kinds(body, kinds, protocol_version, page, request.as_ref(), fence.as_ref(),
                     deadline + super::store::POLL_CLAIM_MARGIN).await?
             } else {
-                Some(Probe::Stale)
+                None
             };
             match probed {
                 Some(Probe::Stale) => {
@@ -1547,10 +1469,15 @@ where
                     return self.no_task_kinds_answer(request.as_ref(), body, "task_queue_changed", encoding).await;
                 }
             }
-            // A workflow poll that also takes validation tasks waits in the
-            // worker pool, as a workflow poll does.
-            self.poll_capacity.hold(&mut wait_slot, super::poll_capacity::Pool::Worker,
-                &self.namespace, &task_queue, "workflow_task")?;
+            // A poll that takes workflow tasks too waits in the worker pool, as
+            // a workflow poll does. One for validation tasks alone waits with
+            // the query polls.
+            let (pool, task_kind) = if kinds.contains(&"workflow") {
+                (super::poll_capacity::Pool::Worker, "workflow_task")
+            } else {
+                (super::poll_capacity::Pool::QueryTask, "update_validation_task")
+            };
+            self.poll_capacity.hold(&mut wait_slot, pool, &self.namespace, &task_queue, task_kind)?;
             drop(probe);
             pace.wait(wake, deadline).await;
         }
