@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts" / "perf" / "soak_chaos.py"
@@ -208,6 +208,27 @@ class MultiReplicaAndUpdateAuditTests(unittest.TestCase):
                 self.assertEqual(len(runner._check_absent_worker()), expected)
         runner.records.pop(0)
         self.assertIn("only 1 of 2", runner._check_absent_worker()[0])
+
+    def test_a_shape_without_a_completed_run_fails(self) -> None:
+        runner = SOAK.SoakRunner.__new__(SOAK.SoakRunner)
+        runner.shapes = ["fanout", "update-race"]
+        runner.client = Mock(metrics=SOAK.SoakMetrics(started_by_shape={"fanout": 3, "update-race": 2}, completed_by_shape={"fanout": 1}))
+        self.assertEqual(runner._check_shapes(), ["none of the 2 update-race runs completed"])
+
+    def test_every_applied_update_gets_its_answer(self) -> None:
+        def updates(kind: str, *ids: str) -> list[dict[str, object]]:
+            return [{"event_type": kind, "payload": {"update_id": update_id}} for update_id in ids]
+
+        def decided(**by_type: list[dict[str, object]]) -> list[tuple[object, object]]:
+            commands = SOAK.SoakRunner._decide_update_race(by_type)
+            return [(command["type"], command.get("update_id")) for command in commands]
+
+        self.assertEqual(decided(), [("open_signal_wait", None)])
+        self.assertEqual(decided(UpdateApplied=updates("UpdateApplied", "a")), [("complete_update", "a")])
+        self.assertEqual(
+            decided(UpdateApplied=updates("UpdateApplied", "a", "b"), UpdateCompleted=updates("UpdateCompleted", "a")),
+            [("complete_update", "b"), ("complete_workflow", None)],
+        )
 
     def test_record_run_trace_formats_history_and_attempts(self) -> None:
         metrics = SOAK.SoakMetrics()

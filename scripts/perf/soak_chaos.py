@@ -1233,20 +1233,20 @@ class SoakRunner:
         return [{"type": "complete_workflow", "result": avro_envelope(None)}]
 
     @staticmethod
-    def _decide_update_race(
-        task: dict[str, Any], by_type: dict[str, list[dict[str, Any]]]
-    ) -> list[dict[str, Any]]:
-        applied = len(by_type.get("UpdateApplied", []))
-        update_id = task.get("workflow_update_id")
-        if update_id:
-            commands: list[dict[str, Any]] = [
-                {"type": "complete_update", "update_id": update_id, "result": avro_envelope(applied + 1)}
-            ]
-            if applied + 1 >= 2:
-                commands.append({"type": "complete_workflow", "result": avro_envelope(applied + 1)})
+    def _decide_update_race(by_type: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        # One task can bring several updates, and every one needs its answer
+        # before the workflow completes.
+        applied = [event["payload"]["update_id"] for event in by_type.get("UpdateApplied", [])]
+        answered = {event["payload"]["update_id"] for event in by_type.get("UpdateCompleted", [])}
+        commands: list[dict[str, Any]] = [
+            {"type": "complete_update", "update_id": update_id, "result": avro_envelope(number)}
+            for number, update_id in enumerate(applied, 1)
+            if update_id not in answered
+        ]
+        if len(applied) >= 2:
+            commands.append({"type": "complete_workflow", "result": avro_envelope(len(applied))})
+        if commands:
             return commands
-        if applied >= 2:
-            return [{"type": "complete_workflow", "result": avro_envelope(applied)}]
         if not by_type.get("SignalWaitOpened"):
             return [{"type": "open_signal_wait", "signal_name": "done"}]
         return SoakRunner._wait_command()
@@ -1276,7 +1276,7 @@ class SoakRunner:
         if wf_type == "soak-cancel-abandon":
             return self._decide_cancel_abandon(task, by_type, worker_id, token)
         if wf_type == "soak-update-race":
-            return self._decide_update_race(task, by_type)
+            return self._decide_update_race(by_type)
         return [{"type": "complete_workflow", "result": avro_envelope(None)}]
 
     def _wait_for_cancellation(
@@ -1904,6 +1904,15 @@ class SoakRunner:
             return [f"no run ended while {waiting} tasks of an absent worker waited in the queue"]
         return []
 
+    def _check_shapes(self) -> list[str]:
+        """A shape of which no run completes is a fault of its own, and named first."""
+        metrics = self.client.metrics
+        return [
+            f"none of the {metrics.started_by_shape.get(shape, 0)} {shape} runs completed"
+            for shape in self.shapes
+            if not metrics.completed_by_shape.get(shape)
+        ]
+
     def run(self) -> dict[str, Any]:
         wf_workers = [f"soak-wf-{i}" for i in range(max(2, self.concurrency))]
         act_workers = [f"soak-act-{i}" for i in range(max(4, self.concurrency * 2))]
@@ -1938,7 +1947,8 @@ class SoakRunner:
             t.join(timeout=3.0)
 
         violations = (
-            list(self.client.metrics.unexpected_5xx)
+            self._check_shapes()
+            + list(self.client.metrics.unexpected_5xx)
             + list(self.client.metrics.registration_errors)
             + list(self.client.metrics.receipt_violations)
             + starved
