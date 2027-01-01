@@ -1105,8 +1105,8 @@ where
         let mut answer = json!({"update_validation_task_id":task_id,"update_id":task_id,"update_validation_attempt":attempt});
         match failure {
             None => {
-                Self::query("UPDATE workflow_update_validation_tasks SET status='approved',approved_at=$1,rejection_reason=NULL,rejection_message=NULL,lease_expires_at=NULL,updated_at=$2 WHERE id=$3")
-                    .bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(task_id)
+                Self::query("UPDATE workflow_update_validation_tasks SET status='approved',rejection_reason=NULL,rejection_message=NULL,lease_expires_at=NULL,updated_at=$1 WHERE id=$2")
+                    .bind(DB::bind_time(at)).bind(task_id)
                     .execute(&mut *tx)
                     .await?;
                 answer["outcome"] = json!("approved");

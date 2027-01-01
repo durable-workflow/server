@@ -65,7 +65,7 @@ const WRITES: &[Write] = &[
     },
     Write {
         file: "runtime/workflow_import.rs",
-        statement: "INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,workflow_task_id,workflow_command_id,recorded_at,recorded_at_utc,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        statement: "INSERT INTO workflow_history_events(id,workflow_run_id,sequence,event_type,payload,workflow_task_id,workflow_command_id,recorded_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         keeps_invariant: "Inserts the history of a run the import creates, and sets that run's \
             `last_history_sequence` to at least the largest imported sequence. No worker has cached the run.",
     },
@@ -115,13 +115,6 @@ const NAMES: &[Name] = &[
         count: 1,
         use_: "A `concat!` fragment of `RECORDED_GROUP_POLICIES`, a SELECT that reads each event through `json_with_nul!` \
             (Server #2210).",
-    },
-    Name {
-        file: "runtime/mysql.rs",
-        literal: "ALTER TABLE workflow_history_events ADD INDEX workflow_history_events_run_id_event_type_sequence_index (workflow_run_id,event_type,sequence),\
-            DROP INDEX workflow_history_events_workflow_command_id_index",
-        count: 1,
-        use_: "The upgrade to schema 36 changes the table's indexes, not its rows.",
     },
     Name {
         file: "runtime/namespace_cleanup.rs",

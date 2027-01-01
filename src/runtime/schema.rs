@@ -10,12 +10,12 @@ use tokio::sync::OnceCell;
 
 use super::{Result, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
 
-/// The schema of Server 3.77.0 to 3.81.0.
+/// The schema of Server 3.82.0 to 3.84.0.
 pub(super) const PREVIOUS: Previous = Previous {
-    version: 35,
-    checksum: "1a1399ac7aedc1f0a03636a3a884f93ac58676dbf079d84cb0b59d62ce8adc14d4280e3e286f9acab9da3ef9d056bfdb",
+    version: 36,
+    checksum: "41717385210b1ee4f643ea62eed48f4e22278475cd466a8b60efb7b73c12e14404e8ef00781eeee4c95631e86773616e",
 };
-const STEP: &str = include_str!("../../migrations/sqlite/0036_from_3.77.sql");
+const STEP: &str = include_str!("../../migrations/sqlite/0037_from_3.82.sql");
 
 fn migrator() -> &'static Migrator {
     static MIGRATOR: OnceLock<Migrator> = OnceLock::new();
@@ -470,11 +470,10 @@ mod tests {
         ).await.unwrap();
         bootstrap(&mut connection).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
-            DROP INDEX workflow_history_events_run_id_event_type_sequence_index;
-            CREATE INDEX \"workflow_history_events_workflow_command_id_index\" on \"workflow_history_events\" (\"workflow_command_id\");
+            {}
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=X'{}';",
-            PREVIOUS.checksum, version=PREVIOUS.version)))
+            super::super::schema_upgrade::undone(STEP), PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection.close().await.unwrap();
     }

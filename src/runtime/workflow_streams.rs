@@ -222,8 +222,6 @@ pub(crate) struct StreamReclaim {
     pub(crate) streams_reclaimed: i64,
     pub(crate) items_removed: i64,
     pub(crate) budget_exhausted: bool,
-    /// Why the pass stopped short of a due stream.
-    pub(crate) blocked_reason: Option<&'static str>,
 }
 
 /// One `read()` window.
@@ -323,7 +321,6 @@ where
             "item_type": DB::optional_string(row, "item_type")?,
             "content_type": DB::optional_string(row, "content_type")?,
             "payload": DB::optional_document_row(row, "payload")?.unwrap_or(Value::Null),
-            "payload_reference": DB::optional_string(row, "payload_reference")?,
             "payload_codec": DB::optional_string(row, "payload_codec")?,
             "emitted_at": carbon_json(DB::instant(row, "emitted_at")?),
         }))
@@ -559,10 +556,6 @@ where
                 };
                 if !Self::stream_expired(&row, at)? {
                     break;
-                }
-                if Self::scalar(DB::STREAM_ITEM_REFERENCES).bind(stream_id).fetch_one(&mut *tx).await? > 0 {
-                    report.blocked_reason = Some("external_payload_cleanup_unavailable");
-                    return Ok(report);
                 }
                 // The offset of the `take`th item, when that many remain.
                 let through = Self::scalar(DB::STREAM_SWEEP_BOUNDARY)

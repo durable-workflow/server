@@ -416,7 +416,7 @@ where
                 Some(binding) => Some(binding.encode().ok_or_else(super::external_storage_binding::unavailable)?),
                 None => None,
             };
-            Self::query("INSERT INTO runtime_external_payloads(id,namespace,storage_uri,storage_uri_sha256,codec,sha256,size_bytes,upload_status,retained_at,expires_at,last_fetched_at,created_at,updated_at,storage_binding) VALUES ($1,$2,$3,$4,$5,$6,$7,'writing',NULL,$8,NULL,$9,$10,$11)")
+            Self::query("INSERT INTO runtime_external_payloads(id,namespace,storage_uri,storage_uri_sha256,codec,sha256,size_bytes,upload_status,retained_at,expires_at,created_at,updated_at,storage_binding) VALUES ($1,$2,$3,$4,$5,$6,$7,'writing',NULL,$8,$9,$10,$11)")
                 .bind(&reference.reference_id).bind(self.namespace.as_ref()).bind(uri).bind(&uri_hash)
                 .bind(reference.codec).bind(&reference.sha256).bind(reference.size_bytes)
                 .bind(DB::bind_time(expires)).bind(DB::bind_time(timestamp)).bind(DB::bind_time(timestamp))
@@ -531,8 +531,8 @@ where
         {
             return Err(refuse(StatusCode::GONE, "external_payload_expired"));
         }
-        Self::query("UPDATE runtime_external_payloads SET retained_at=COALESCE(retained_at,$1),expires_at=NULL,last_fetched_at=$2,updated_at=$3 WHERE id=$4 AND namespace=$5")
-            .bind(DB::bind_time(timestamp)).bind(DB::bind_time(timestamp)).bind(DB::bind_time(timestamp))
+        Self::query("UPDATE runtime_external_payloads SET retained_at=COALESCE(retained_at,$1),expires_at=NULL,updated_at=$2 WHERE id=$3 AND namespace=$4")
+            .bind(DB::bind_time(timestamp)).bind(DB::bind_time(timestamp))
             .bind(&expected.reference_id).bind(namespace).execute(&mut **tx).await?;
         Ok(())
     }
@@ -542,16 +542,6 @@ where
     pub(super) async fn claim_external(&self, prepared: &super::external_resolution::PreparedExternal) -> Result<()> {
         let mut tx = self.begin().await?;
         self.claim_external_in(&mut tx, &prepared.reference, &prepared.uri).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub(super) async fn mark_external_fetched(&self, expected: &Reference) -> Result<()> {
-        let mut tx = self.begin().await?;
-        let timestamp = now();
-        Self::query("UPDATE runtime_external_payloads SET last_fetched_at=$1,updated_at=$2 WHERE id=$3 AND namespace=$4 AND upload_status='ready'")
-            .bind(DB::bind_time(timestamp)).bind(DB::bind_time(timestamp))
-            .bind(&expected.reference_id).bind(self.namespace.as_ref()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

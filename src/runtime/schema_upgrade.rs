@@ -1,10 +1,10 @@
 //! Brings the database of the schema before this one to this binary's: at the
 //! start of the Server, or with the command `schema-upgrade`.
 //!
-//! There is one step, from the schema of Server 3.77.0 to 3.81.0. An older
-//! database goes through `schema-upgrade` of 3.81.0 first. A database is recognised by its marker and the
-//! checksum of its recorded migration, and the result is compared with the
-//! complete schema, as after a first start.
+//! There is one step, from the schema of Server 3.82.0 to 3.84.0. An older
+//! database goes through `schema-upgrade` of 3.84.0 first. A database is
+//! recognised by its marker and the checksum of its recorded migration, and the
+//! result is compared with the complete schema, as after a first start.
 //!
 //! Only one process upgrades: it holds the lock under which the first start
 //! creates the tables, and the others wait. An older and a newer schema are
@@ -20,7 +20,7 @@ use std::{collections::BTreeSet, path::Path, time::Duration};
 use super::{Result, RuntimeError, refuse};
 
 /// This binary's schema, the same number on every database.
-pub(super) const VERSION: i64 = 36;
+pub(super) const VERSION: i64 = 37;
 /// The marker of a database in service.
 pub(super) const DEVELOPMENT_ENGINE: &str = "rust-development";
 /// The marker while a MySQL or MariaDB upgrade is under way. A change of a
@@ -235,6 +235,27 @@ pub async fn upgrade_mysql(options: MySqlConnectOptions) -> Result<Value> {
     Ok(report(backend, from))
 }
 
+/// Statements that give a database back what `step` drops, with simpler
+/// definitions. For SQLite and PostgreSQL.
+#[cfg(test)]
+pub(super) fn undone(step: &str) -> String {
+    let mut undone = String::new();
+    for statement in step.lines() {
+        let statement = statement.trim_end_matches(';');
+        if let Some(table) = statement.strip_prefix("DROP TABLE ") {
+            undone += &format!("CREATE TABLE {table} (id text);");
+        } else if let Some(index) = statement.strip_prefix("DROP INDEX ") {
+            let (schema, name) = index.split_at(index.find('.').map_or(0, |dot| dot + 1));
+            undone += &format!("CREATE INDEX {name} ON {schema}workflow_runs (created_at);");
+        } else if let Some((table, columns)) = statement.strip_prefix("ALTER TABLE ").and_then(|rest| rest.split_once(' ')) {
+            for column in columns.split(", ") {
+                undone += &format!("ALTER TABLE {table} ADD COLUMN {} text;", column.strip_prefix("DROP COLUMN ").unwrap());
+            }
+        }
+    }
+    undone
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_marker_says_what_to_do_next() {
-        let previous = Previous { version: 35, checksum: "" };
+        let previous = Previous { version: 36, checksum: "" };
         let reason = |engine: &str, version| match Marker::of(&[(engine.to_owned(), version)], &previous).and_then(Marker::current) {
             Err(RuntimeError::Refused { reason, .. }) => reason,
             Ok(()) => "ok",
@@ -268,13 +289,13 @@ mod tests {
         };
         for (engine, version, expected) in [
             (DEVELOPMENT_ENGINE, VERSION, "ok"),
-            (DEVELOPMENT_ENGINE, 35, "native_schema_upgrade_required"),
-            (DEVELOPMENT_ENGINE, 34, "native_schema_too_old"),
+            (DEVELOPMENT_ENGINE, 36, "native_schema_upgrade_required"),
+            (DEVELOPMENT_ENGINE, 35, "native_schema_too_old"),
             (DEVELOPMENT_ENGINE, 7, "native_schema_too_old"),
-            (DEVELOPMENT_ENGINE, 37, "native_schema_newer_than_binary"),
-            (UPGRADING_ENGINE, 35, "native_schema_upgrade_incomplete"),
-            // Interrupted under 3.81.0 or older, which has to finish it.
-            (UPGRADING_ENGINE, 34, "native_schema_too_old"),
+            (DEVELOPMENT_ENGINE, 38, "native_schema_newer_than_binary"),
+            (UPGRADING_ENGINE, 36, "native_schema_upgrade_incomplete"),
+            // Interrupted under 3.84.0 or older, which has to finish it.
+            (UPGRADING_ENGINE, 35, "native_schema_too_old"),
             ("rust-takeover:php-2.11.8", 8, "native_schema_too_old"),
             ("rust-initializing", VERSION, "unsupported_rust_schema"),
         ] {

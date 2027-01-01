@@ -1,13 +1,12 @@
 //! `RunWaitProjector::snapshotForRun` (Workflow 2.15.7) for a history export.
 //! Native maintains `workflow_run_waits` in the transactions that author each
 //! wait's history, so an export reads those rows in PHP's display order.
-//! PHP also stores each wait's `RunWaitView` entry as the row payload; native
-//! derives those kind-specific fields from the run's history and rows.
+//! The fields of each kind come from the run's history and rows.
 use super::history_export::{Column, Rows};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
-use Column::{Flag, Int, Json, Text, Time};
+use Column::{Flag, Int, Text, Time};
 
 pub(super) const WAITS: &[(&str, Column)] = &[
     ("wait_id", Text), ("kind", Text), ("sequence", Int), ("status", Text), ("source_status", Text), ("summary", Text),
@@ -15,7 +14,6 @@ pub(super) const WAITS: &[(&str, Column)] = &[
     ("task_backed", Flag), ("external_only", Flag), ("resume_source_kind", Text), ("resume_source_id", Text),
     ("task_id", Text), ("task_type", Text), ("task_status", Text), ("command_id", Text), ("command_sequence", Int),
     ("command_status", Text), ("command_outcome", Text), ("history_authority", Text),
-    ("history_unsupported_reason", Text), ("payload", Json),
 ];
 /// `WorkflowRunWait::scopeInDisplayOrder`.
 pub(super) const WAITS_SQL: &str = "SELECT w.*,CASE WHEN w.task_backed THEN 1 ELSE 0 END AS task_backed_flag,CASE WHEN w.external_only THEN 1 ELSE 0 END AS external_only_flag FROM workflow_run_waits w WHERE w.workflow_run_id=$1 ORDER BY CASE w.status WHEN 'open' THEN 0 WHEN 'resolved' THEN 1 WHEN 'cancelled' THEN 2 ELSE 99 END,w.position,w.wait_id";
@@ -120,9 +118,8 @@ pub(super) fn waits(rows: &Rows, timers: &[Value]) -> Vec<Value> {
         .map(|row| {
             let kind = row["kind"].as_str().unwrap_or_default();
             let wait_id = row["wait_id"].as_str().unwrap_or_default();
-            let mut entry = row["payload"].as_object().cloned().unwrap_or_default();
-            let unsupported = !row["history_unsupported_reason"].is_null();
-            let diagnostic = unsupported || row["history_authority"] == "mutable_open_fallback";
+            let mut entry = Map::new();
+            let diagnostic = row["history_authority"] == "mutable_open_fallback";
             match kind {
                 "activity" => {
                     let execution = string(&row["resume_source_id"]).and_then(|id| executions.get(id));
@@ -178,7 +175,7 @@ pub(super) fn waits(rows: &Rows, timers: &[Value]) -> Vec<Value> {
             for name in ["kind", "sequence", "status", "source_status", "summary", "opened_at", "deadline_at", "resolved_at",
                 "target_name", "target_type", "task_backed", "external_only", "resume_source_kind", "resume_source_id",
                 "task_id", "task_type", "task_status", "command_id", "command_sequence", "command_status",
-                "command_outcome", "history_authority", "history_unsupported_reason"]
+                "command_outcome", "history_authority"]
             {
                 entry.insert(name.into(), row[name].clone());
             }

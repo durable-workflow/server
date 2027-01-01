@@ -1276,7 +1276,6 @@ impl Runtime {
             retention: i64,
         ) -> Result<crate::external_payload::Reference>
     );
-    delegate!(mark_external_fetched(expected: &crate::external_payload::Reference) -> Result<()>);
     delegate!(database_live() -> bool);
     /// The arguments in a plain JSON `input`, encoded
     /// (`super::start_request::plain_arguments`). `None` for an envelope.

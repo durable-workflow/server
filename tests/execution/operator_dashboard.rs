@@ -56,6 +56,18 @@ async fn operator_dashboard_summarizes_runs_like_php() {
     let full = dashboard(&app, "/api/system/operator-dashboard").await;
     assert_eq!(full["flows"], 3);
     assert!(full["operator_metrics"].get("history_audit_evaluation").is_none());
+    // Of three workers that went silent, one signed off and the lease of another
+    // was recovered, so its registration is over. Only the third needs a look.
+    for worker in ["signed-off", "recovered"] {
+        register(&app, worker, json!(["echo"]), json!([])).await;
+    }
+    database.execute("UPDATE workflow_worker_registrations SET last_heartbeat_at='2020-01-01 00:00:00.000000'").await;
+    let attention = || async { dashboard(&app, "/api/system/operator-dashboard/bounded").await["needs_attention"].clone() };
+    assert_eq!(attention().await["alerts"][0]["count"], 3);
+    assert_eq!(request(&app, "DELETE", "/api/workers/signed-off", Value::Null).await.0, StatusCode::OK);
+    database.execute("UPDATE workflow_worker_registrations SET status='superseded' WHERE worker_id='recovered'").await;
+    let silent = attention().await;
+    assert_eq!((&silent["total_alerts"], &silent["alerts"][0]["type"], &silent["alerts"][0]["count"]), (&json!(1), &json!("stuck_workers"), &json!(1)));
 }
 
 async fn start_of_type(app: &Router, workflow: &str, workflow_type: &str) {

@@ -67,16 +67,16 @@ impl Flavor {
             (name.to_owned(), format!("CREATE TABLE `{}", &statement[..end]))
         }).collect()
     }
-    /// The schema of Server 3.77.0 to 3.81.0.
+    /// The schema of Server 3.82.0 to 3.84.0.
     fn previous(self) -> &'static Previous {
         match self {
             Self::MySql => &Previous {
-                version: 35,
-                checksum: "209a9029556454850e3fcc1deb1dde4afe6f830ba7470e6de40c8318111087865be57815a5665a851f7b280477e19a39",
+                version: 36,
+                checksum: "a8a9ea1de8fd0eb7edab308755b899dce93fe6b9ed7470f281d153566418d62e629c31b31196121277209690c2861a4b",
             },
             Self::MariaDb => &Previous {
-                version: 35,
-                checksum: "dda8307f9e4f77cf4f7e3e2c9414d08af8a9313679235a8834ba66d02bf4d5d3132569ba1359359a117101a41761b245",
+                version: 36,
+                checksum: "4ec6607f7bc0e9be85c87261876efe4392aa9d08ee94b3007c24bb3d73e2d372c97d7c7db91e29fdacd523ba26a0e4ce",
             },
         }
     }
@@ -294,16 +294,29 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
     }
 }
 
-/// Most queries ask for one kind of event of a run. Without the first index
-/// each of them reads the run's whole history. The table changes at once or
-/// not at all.
-const CHANGE: &str = "ALTER TABLE workflow_history_events ADD INDEX workflow_history_events_run_id_event_type_sequence_index (workflow_run_id,event_type,sequence),DROP INDEX workflow_history_events_workflow_command_id_index";
+/// The step from the previous schema, one statement per line. Each changes one
+/// table, at once or not at all.
+const STEP: &str = include_str!("../../migrations/mysql/0037_from_3.82.sql");
 
-/// What the database gets with the [`CHANGE`] and can't have before it.
-const NEW_INDEX: &str = "KEY `workflow_history_events_run_id_event_type_sequence_index`";
+fn changes() -> impl Iterator<Item = &'static str> {
+    STEP.lines().filter_map(|line| line.strip_suffix(';'))
+}
 
-/// Error 1091: the old index is gone, so an interrupted upgrade has made the change.
-const NO_SUCH_INDEX: u16 = 1091;
+/// The columns that the step drops, each as [`parts`] names it and as it names
+/// the check of its JSON, which goes with the column. MySQL lists that check as
+/// a constraint of the table, and MariaDB in the column's own line.
+fn dropped_columns() -> Vec<(String, String)> {
+    changes().filter_map(|change| change.strip_prefix("ALTER TABLE ")?.split_once(' ')).flat_map(|(table, parts)| {
+        parts.split(',').filter_map(move |part| {
+            let column = part.strip_prefix("DROP COLUMN ")?;
+            Some((format!("{table}: {column} "), format!(" CHECK (json_valid({column}))")))
+        })
+    }).collect()
+}
+
+/// Error 1091: the index or column is gone, so an interrupted upgrade has
+/// changed this table.
+const ALREADY_DROPPED: u16 = 1091;
 
 /// Moves the marker from one state of the previous schema to another.
 async fn mark(connection: &mut MySqlConnection, flavor: Flavor, from: &str, to: &str) -> Result<()> {
@@ -326,24 +339,33 @@ async fn recognise_previous(connection: &mut MySqlConnection, flavor: Flavor) ->
     }
     previous.recorded(&[(previous.version, true, markers[0].2.clone())])?;
     previous.recorded(&applied(connection).await?)?;
-    let mut expected = parts(&flavor.tables());
-    expected.retain(|part| !part.name.contains(NEW_INDEX));
-    compare(&expected, &parts(&tables(connection, flavor).await?))?;
+    let dropped = dropped_columns();
+    let mut actual = parts(&tables(connection, flavor).await?);
+    actual.retain(|part| !dropped.iter().any(|(column, check)| {
+        let table = column.split_once(' ').map_or("", |(table, _)| table);
+        part.name.starts_with(column) || part.name.starts_with(&format!("{table} CONSTRAINT ")) && part.name.ends_with(check)
+    }));
+    compare(&parts(&flavor.tables()), &actual)?;
     Ok(resumed)
 }
 
-/// Makes the [`CHANGE`].
-async fn change(connection: &mut MySqlConnection, flavor: Flavor) -> Result<()> {
-    match connection.execute(CHANGE).await {
-        Ok(_) => Ok(()),
-        Err(error) if database_error(&error) == Some(NO_SUCH_INDEX) => Ok(()),
-        Err(error) if missing_right(&error) => {
-            // Nothing has changed, so the former version still runs.
-            mark(connection, flavor, UPGRADING_ENGINE, DEVELOPMENT_ENGINE).await?;
-            Err(refuse(StatusCode::CONFLICT, "native_schema_upgrade_rights_required"))
+/// Makes the [`changes`].
+async fn change(connection: &mut MySqlConnection, flavor: Flavor, mut changed: bool) -> Result<()> {
+    for statement in changes() {
+        match connection.execute(statement).await {
+            Ok(_) => changed = true,
+            Err(error) if database_error(&error) == Some(ALREADY_DROPPED) => {}
+            Err(error) if missing_right(&error) => {
+                // Nothing has changed yet, so the former version still runs.
+                if !changed {
+                    mark(connection, flavor, UPGRADING_ENGINE, DEVELOPMENT_ENGINE).await?;
+                }
+                return Err(refuse(StatusCode::CONFLICT, "native_schema_upgrade_rights_required"));
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => Err(error.into()),
     }
+    Ok(())
 }
 
 /// Upgrades the previous schema to this one under the bootstrap named lock.
@@ -371,7 +393,7 @@ pub(super) async fn upgrade(connect_options: MySqlConnectOptions) -> Result<(&'s
         if !resumed {
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await?;
         }
-        change(&mut connection, flavor).await?;
+        change(&mut connection, flavor, resumed).await?;
         verify_tables(&mut connection, flavor).await?;
         let migration = flavor.migration();
         let mut tx = connection.begin().await?;
@@ -1706,8 +1728,27 @@ mod tests {
         let mut connection = db.connection().await;
         let flavor = Flavor::detect(&mut connection).await.unwrap();
         let previous = flavor.previous();
+        // Everything that the step drops, with simpler definitions.
+        for change in changes() {
+            let statements = match change.strip_prefix("DROP TABLE IF EXISTS ") {
+                Some(names) => names.split(',').map(|name| format!("CREATE TABLE {name} (id bigint PRIMARY KEY)")).collect(),
+                None => {
+                    let (table, parts) = change.strip_prefix("ALTER TABLE ").unwrap().split_once(' ').unwrap();
+                    let parts: Vec<String> = parts.split(',').map(|part| match part.strip_prefix("DROP INDEX ") {
+                        Some(index) => format!("ADD INDEX {index} (created_at)"),
+                        None => {
+                            let column = part.strip_prefix("DROP COLUMN ").unwrap();
+                            format!("ADD COLUMN {column} text CHECK (json_valid({column}))")
+                        }
+                    }).collect();
+                    vec![format!("ALTER TABLE {table} {}", parts.join(","))]
+                }
+            };
+            for statement in statements {
+                connection.execute(AssertSqlSafe(statement)).await.unwrap();
+            }
+        }
         for statement in [
-            "ALTER TABLE workflow_history_events DROP INDEX workflow_history_events_run_id_event_type_sequence_index,ADD INDEX workflow_history_events_workflow_command_id_index (workflow_command_id)".to_owned(),
             "INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before')".to_owned(),
             format!("UPDATE dw_server_schema SET version={},bootstrap_checksum=X'{}'", previous.version, previous.checksum),
             format!("UPDATE _sqlx_migrations SET version={},checksum=X'{}'", previous.version, previous.checksum),
@@ -1733,21 +1774,22 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable MySQL/MariaDB; run qualification_ explicitly"]
-    async fn qualification_schema_upgrade_goes_on_after_a_stop_before_or_after_its_change() {
-        for changed in [false, true] {
+    async fn qualification_schema_upgrade_goes_on_after_a_stop_at_any_statement() {
+        let last = changes().count();
+        for stop in [0, 1, last / 2, last] {
             let db = Database::new().await;
             let (mut connection, flavor) = previous_database(&db).await;
             refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_required");
             mark(&mut connection, flavor, DEVELOPMENT_ENGINE, UPGRADING_ENGINE).await.unwrap();
-            if changed {
-                connection.execute(CHANGE).await.unwrap();
+            for statement in changes().take(stop) {
+                connection.execute(statement).await.unwrap();
             }
             refused(MySqlStorage::open_existing(db.options.clone()).await, "native_schema_upgrade_incomplete");
             // Three Servers start at once: one goes on, the others wait.
             let open = || MySqlStorage::open(db.options.clone());
             let (one, two, three) = tokio::join!(open(), open(), open());
             for storage in [one, two, three] {
-                storage.unwrap_or_else(|error| panic!("changed {changed}: {error}")).close().await;
+                storage.unwrap_or_else(|error| panic!("stopped after {stop}: {error}")).close().await;
             }
             upgraded(&db, &mut connection).await;
             connection.close().await.unwrap();

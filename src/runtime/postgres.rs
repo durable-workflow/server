@@ -12,12 +12,12 @@ use sqlx::{
 
 use super::{Result, refuse, schema_upgrade::{Catalog, Marker, Part, Previous, VERSION}};
 
-/// The schema of Server 3.77.0 to 3.81.0.
+/// The schema of Server 3.82.0 to 3.84.0.
 const PREVIOUS: Previous = Previous {
-    version: 35,
-    checksum: "300b5ab063a878fc43dc0ce3433601e6247dce444ce86a350581be2f0bf81e62314e293c2336c3fa56db2453b729ac9a",
+    version: 36,
+    checksum: "9b8425905b1cdde9271042076ca2aa91ee9509a62d184ad90f3861f957f477662846f62c9bc8f6b32e38b94e2a85ab24",
 };
-const STEP: &str = include_str!("../../migrations/postgres/0036_from_3.77.sql");
+const STEP: &str = include_str!("../../migrations/postgres/0037_from_3.82.sql");
 pub const CATALOG_QUERY: &str = include_str!("postgres-catalog.sql");
 type Rows = Vec<(String, String, Json<Value>)>;
 
@@ -1076,12 +1076,6 @@ mod tests {
             .find(|(kind, name, _)| kind == "sequence" && name == "search_attribute_definitions_id_seq")
             .unwrap();
         assert_eq!(sequence.2.0["max"].as_i64(), Some(i64::MAX));
-        for name in [
-            "workflow_worker_compatibility_heartbeats.workflow_worker_compatibility_heartbeats_pkey",
-            "workflow_worker_compatibility_heartbeats.workflow_worker_compatibility_heartbeats_scope_unique",
-        ] {
-            assert!(identities.contains(&(&"constraint".to_owned(), &name.to_owned())));
-        }
     }
 
     #[tokio::test]
@@ -1487,12 +1481,11 @@ mod tests {
         PostgresStorage::open(db.options.clone()).await.unwrap().close().await;
         let mut connection = db.connection().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("
-            DROP INDEX public.workflow_history_events_run_id_event_type_sequence_index;
-            CREATE INDEX workflow_history_events_workflow_command_id_index ON public.workflow_history_events (workflow_command_id);
+            {}
             INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before');
             UPDATE dw_server_schema SET version={version};
             UPDATE _sqlx_migrations SET version={version},checksum=decode('{}','hex')",
-            PREVIOUS.checksum, version=PREVIOUS.version)))
+            super::super::schema_upgrade::undone(STEP), PREVIOUS.checksum, version=PREVIOUS.version)))
             .execute(&mut connection).await.unwrap();
         connection
     }

@@ -5,7 +5,6 @@ CREATE TABLE "activity_attempts" ("id" varchar not null, "workflow_run_id" varch
 
 CREATE TABLE "activity_executions" ("id" varchar not null, "workflow_run_id" varchar not null, "sequence" integer not null, "activity_class" varchar not null, "activity_type" varchar not null, "status" varchar not null, "payload_codec" varchar, "arguments" text, "result" text, "exception" text, "connection" varchar, "queue" varchar, "attempt_count" integer not null default '1', "current_attempt_id" varchar, "retry_policy" text, "parallel_group_path" text, "activity_options" text, "schedule_deadline_at" datetime, "close_deadline_at" datetime, "schedule_to_close_deadline_at" datetime, "heartbeat_deadline_at" datetime, "started_at" datetime, "closed_at" datetime, "last_heartbeat_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "migrations" ("id" integer primary key autoincrement not null, "migration" varchar not null, "batch" integer not null);
 
 CREATE TABLE "runtime_credentials" ("id" varchar not null, "name" varchar, "subject" varchar not null, "roles" text not null, "tenant" varchar not null, "claims" text, "token_prefix" varchar not null, "token_hash" varchar not null, "expires_at" datetime, "revoked_at" datetime, "rotated_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
@@ -15,67 +14,62 @@ CREATE TABLE "runtime_external_payload_cleanup_stats" ("namespace" varchar not n
 
 CREATE TABLE "runtime_external_payload_object_locks" ("bucket" integer not null, primary key ("bucket"));
 
-CREATE TABLE "runtime_external_payloads" ("id" varchar not null, "namespace" varchar not null, "storage_uri" text not null, "storage_uri_sha256" varchar not null, "codec" varchar not null, "sha256" varchar not null, "size_bytes" integer not null, "retained_at" datetime, "expires_at" datetime, "last_fetched_at" datetime, "created_at" datetime, "updated_at" datetime, "upload_status" varchar not null default 'ready', storage_binding TEXT NULL, primary key ("id"));
+CREATE TABLE "runtime_external_payloads" ("id" varchar not null, "namespace" varchar not null, "storage_uri" text not null, "storage_uri_sha256" varchar not null, "codec" varchar not null, "sha256" varchar not null, "size_bytes" integer not null, "retained_at" datetime, "expires_at" datetime, "created_at" datetime, "updated_at" datetime, "upload_status" varchar not null default 'ready', storage_binding TEXT NULL, primary key ("id"));
 
 CREATE TABLE "runtime_payload_completion_budgets" ("id" varchar not null, "namespace" varchar not null, "context" text not null, "slots" text not null, "objects" text not null, "expires_at" datetime not null, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "search_attribute_definitions" ("id" integer primary key autoincrement not null, "namespace" varchar not null, "name" varchar not null, "type" varchar not null, "created_at" datetime, "updated_at" datetime);
 
-CREATE TABLE "workflow_child_calls" ("id" integer primary key autoincrement not null, "parent_workflow_run_id" varchar not null, "parent_workflow_instance_id" varchar not null, "sequence" integer not null, "child_workflow_type" varchar not null, "child_workflow_class" varchar not null, "requested_child_id" varchar, "resolved_child_instance_id" varchar, "resolved_child_run_id" varchar, "parent_close_policy" varchar not null default 'abandon', "connection" varchar, "queue" varchar, "compatibility" varchar, "retry_policy" text, "timeout_policy" text, "cancellation_propagation" tinyint(1) not null default '0', "status" varchar not null default 'scheduled', "result_payload_reference" varchar, "failure_reference" varchar, "closed_reason" varchar, "scheduled_at" datetime not null, "started_at" datetime, "closed_at" datetime, "arguments" text, "metadata" text, "created_at" datetime, "updated_at" datetime, foreign key("parent_workflow_run_id") references "workflow_runs"("id") on delete cascade);
+CREATE TABLE "workflow_child_calls" ("id" integer primary key autoincrement not null, "parent_workflow_run_id" varchar not null, "parent_workflow_instance_id" varchar not null, "sequence" integer not null, "child_workflow_type" varchar not null, "child_workflow_class" varchar not null, "resolved_child_instance_id" varchar, "resolved_child_run_id" varchar, "parent_close_policy" varchar not null default 'abandon', "queue" varchar, "retry_policy" text, "timeout_policy" text, "status" varchar not null default 'scheduled', "closed_reason" varchar, "started_at" datetime, "closed_at" datetime, "arguments" text, "metadata" text, "created_at" datetime, "updated_at" datetime, foreign key("parent_workflow_run_id") references "workflow_runs"("id") on delete cascade);
 
-CREATE TABLE "workflow_child_projection_repairs" ("workflow_history_event_id" varchar not null, "workflow_run_id" varchar not null, "workflow_task_id" varchar not null, "history_sequence" integer not null, "failure_id" varchar, "failed_child_counted_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("workflow_history_event_id"));
 
 CREATE TABLE "workflow_commands" ("id" varchar not null, "workflow_instance_id" varchar, "workflow_run_id" varchar, "requested_workflow_run_id" varchar, "resolved_workflow_run_id" varchar, "command_type" varchar not null, "target_scope" varchar not null default 'instance', "source" varchar not null default 'php', "context" text, "request_id" varchar, "status" varchar not null, "outcome" varchar, "workflow_class" varchar, "workflow_type" varchar, "payload_codec" varchar, "payload" text, "rejection_reason" varchar, "command_sequence" integer, "message_sequence" integer, "accepted_at" datetime, "applied_at" datetime, "rejected_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_durable_stream_items" ("id" integer primary key autoincrement not null, "stream_id" integer not null, "namespace" varchar not null, "workflow_run_id" varchar not null, "stream_name" varchar not null, "offset" integer not null, "idempotency_key" varchar, "origin" varchar not null default 'workflow_command', "origin_reference" varchar, "payload" text, "payload_reference" varchar, "payload_codec" varchar, "item_type" varchar, "content_type" varchar, "emitted_at" datetime not null, "created_at" datetime, "updated_at" datetime, foreign key("stream_id") references "workflow_durable_streams"("id") on delete cascade);
+CREATE TABLE "workflow_durable_stream_items" ("id" integer primary key autoincrement not null, "stream_id" integer not null, "namespace" varchar not null, "workflow_run_id" varchar not null, "stream_name" varchar not null, "offset" integer not null, "idempotency_key" varchar, "origin" varchar not null default 'workflow_command', "origin_reference" varchar, "payload" text, "payload_codec" varchar, "item_type" varchar, "content_type" varchar, "emitted_at" datetime not null, "created_at" datetime, "updated_at" datetime, foreign key("stream_id") references "workflow_durable_streams"("id") on delete cascade);
 
-CREATE TABLE "workflow_durable_streams" ("id" integer primary key autoincrement not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "workflow_run_id" varchar not null, "stream_name" varchar not null, "status" varchar not null default 'open', "last_offset" integer not null default '-1', "total_items" integer not null default '0', "retention_seconds" integer, "opened_at" datetime, "last_appended_at" datetime, "closed_at" datetime, "error_reason" varchar, "pending_items" integer not null default '0', "metadata" text, "created_at" datetime, "updated_at" datetime);
+CREATE TABLE "workflow_durable_streams" ("id" integer primary key autoincrement not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "workflow_run_id" varchar not null, "stream_name" varchar not null, "status" varchar not null default 'open', "last_offset" integer not null default '-1', "total_items" integer not null default '0', "retention_seconds" integer, "opened_at" datetime, "last_appended_at" datetime, "closed_at" datetime, "error_reason" varchar, "pending_items" integer not null default '0', "created_at" datetime, "updated_at" datetime);
 
 CREATE TABLE "workflow_failures" ("id" varchar not null, "workflow_run_id" varchar not null, "source_kind" varchar not null, "source_id" varchar not null, "propagation_kind" varchar not null, "failure_category" varchar, "non_retryable" tinyint(1) not null default '0', "handled" tinyint(1) not null default '0', "exception_class" varchar not null, "message" text not null, "file" text not null, "line" integer, "trace_preview" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_history_events" ("id" varchar not null, "workflow_run_id" varchar not null, "sequence" integer not null, "event_type" varchar not null, "payload" text, "workflow_task_id" varchar, "workflow_command_id" varchar, "recorded_at" datetime, "created_at" datetime, "updated_at" datetime, "recorded_at_utc" datetime, primary key ("id"));
+CREATE TABLE "workflow_history_events" ("id" varchar not null, "workflow_run_id" varchar not null, "sequence" integer not null, "event_type" varchar not null, "payload" text, "workflow_task_id" varchar, "workflow_command_id" varchar, "recorded_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_inbound_stream_items" ("id" integer primary key autoincrement not null, "stream_id" integer not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "stream_name" varchar not null, "message_id" varchar not null, "position" integer not null, "payload_codec" varchar not null, "payload_blob" text not null, "payload_hash" varchar not null, "delivered_run_id" varchar, "workflow_command_id" varchar, "delivered_at" datetime, "consumed_run_id" varchar, "consumed_task_id" varchar, "consumed_at" datetime, "created_at" datetime, "updated_at" datetime, "payload_released_at" datetime, foreign key("stream_id") references "workflow_inbound_streams"("id") on delete cascade);
+CREATE TABLE "workflow_inbound_stream_items" ("id" integer primary key autoincrement not null, "stream_id" integer not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "stream_name" varchar not null, "message_id" varchar not null, "position" integer not null, "payload_codec" varchar not null, "payload_blob" text not null, "payload_hash" varchar not null, "delivered_run_id" varchar, "workflow_command_id" varchar, "delivered_at" datetime, "consumed_run_id" varchar, "consumed_at" datetime, "created_at" datetime, "updated_at" datetime, "payload_released_at" datetime, foreign key("stream_id") references "workflow_inbound_streams"("id") on delete cascade);
 
-CREATE TABLE "workflow_inbound_streams" ("id" integer primary key autoincrement not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "stream_name" varchar not null, "last_position" integer not null default '0', "cursor_position" integer not null default '0', "cursor_checkpoint_run_id" varchar, "waiting_run_id" varchar, "waiting_after_position" integer, "waiting_since" datetime, "duplicate_count" integer not null default '0', "malformed_count" integer not null default '0', "last_input_outcome" varchar, "last_input_message_id" varchar, "last_input_at" datetime, "created_at" datetime, "updated_at" datetime, "cleanup_blocked_at" datetime, "cleanup_blocked_reason" varchar, "cleanup_blocked_run_id" varchar);
+CREATE TABLE "workflow_inbound_streams" ("id" integer primary key autoincrement not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "stream_name" varchar not null, "last_position" integer not null default '0', "cursor_position" integer not null default '0', "cursor_checkpoint_run_id" varchar, "waiting_run_id" varchar, "waiting_after_position" integer, "waiting_since" datetime, "duplicate_count" integer not null default '0', "malformed_count" integer not null default '0', "last_input_outcome" varchar, "last_input_message_id" varchar, "last_input_at" datetime, "created_at" datetime, "updated_at" datetime);
 
-CREATE TABLE "workflow_instances" ("id" varchar not null, "workflow_class" varchar not null, "workflow_type" varchar not null, "namespace" varchar, "business_key" varchar, "visibility_labels" text, "memo" text, "execution_timeout_seconds" integer, "current_run_id" varchar, "run_count" integer not null default '0', "last_message_sequence" integer not null default '0', "reserved_at" datetime, "started_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
+CREATE TABLE "workflow_instances" ("id" varchar not null, "workflow_class" varchar not null, "workflow_type" varchar not null, "namespace" varchar, "business_key" varchar, "visibility_labels" text, "memo" text, "execution_timeout_seconds" integer, "current_run_id" varchar, "run_count" integer not null default '0', "last_message_sequence" integer not null default '0', "started_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_links" ("id" varchar not null, "link_type" varchar not null, "sequence" integer, "parallel_group_path" text, "parent_workflow_instance_id" varchar not null, "parent_workflow_run_id" varchar not null, "child_workflow_instance_id" varchar not null, "child_workflow_run_id" varchar not null, "is_primary_parent" tinyint(1) not null default '0', "parent_close_policy" varchar not null default 'abandon', "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_memos" ("id" integer primary key autoincrement not null, "workflow_run_id" varchar not null, "workflow_instance_id" varchar not null, "key" varchar not null, "value" text not null, "upserted_at_sequence" integer not null, "inherited_from_parent" tinyint(1) not null default '0', "created_at" datetime, "updated_at" datetime, "portable_value" text, "portable_value_sequence" integer, foreign key("workflow_run_id") references "workflow_runs"("id") on delete cascade);
 
-CREATE TABLE "workflow_messages" ("id" integer primary key autoincrement not null, "workflow_instance_id" varchar not null, "workflow_run_id" varchar, "direction" varchar not null, "channel" varchar not null, "stream_key" varchar not null, "sequence" integer not null, "source_workflow_instance_id" varchar, "source_workflow_run_id" varchar, "target_workflow_instance_id" varchar, "target_workflow_run_id" varchar, "correlation_id" varchar, "idempotency_key" varchar, "payload_reference" varchar, "consume_state" varchar not null default 'pending', "consumed_at" datetime, "consumed_by_sequence" integer, "expires_at" datetime, "delivery_attempt_count" integer not null default '0', "last_delivery_attempt_at" datetime, "last_delivery_error" text, "metadata" text, "created_at" datetime, "updated_at" datetime, foreign key("workflow_run_id") references "workflow_runs"("id") on delete cascade);
 
 CREATE TABLE "workflow_namespaces" ("id" integer primary key autoincrement not null, "name" varchar not null, "description" varchar, "retention_days" integer default '30', "status" varchar not null default ('active'), "created_at" datetime, "updated_at" datetime, "external_payload_storage" text, "retention_mode" varchar not null default 'bounded', external_payload_storage_generation INTEGER NOT NULL DEFAULT 0);
 
-CREATE TABLE "workflow_run_lineage_entries" ("id" varchar not null, "workflow_run_id" varchar not null, "workflow_instance_id" varchar not null, "direction" varchar not null, "lineage_id" varchar not null, "position" integer not null, "link_type" varchar not null, "child_call_id" varchar, "sequence" integer, "is_primary_parent" tinyint(1) not null default '0', "related_workflow_instance_id" varchar, "related_workflow_run_id" varchar, "related_run_number" integer, "related_workflow_type" varchar, "related_workflow_class" varchar, "status" varchar, "status_bucket" varchar, "closed_reason" varchar, "linked_at" datetime, "payload" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_run_summaries" ("id" varchar not null, "workflow_instance_id" varchar not null, "run_number" integer not null, "is_current_run" tinyint(1) not null default '0', "engine_source" varchar not null default 'v2', "projection_schema_version" integer, "class" varchar not null, "workflow_type" varchar not null, "namespace" varchar, "compatibility" varchar, "declared_entry_mode" varchar, "declared_contract_source" varchar, "business_key" varchar, "visibility_labels" text, "status" varchar not null, "status_bucket" varchar not null, "closed_reason" varchar, "connection" varchar, "queue" varchar, "started_at" datetime, "sort_timestamp" datetime, "sort_key" varchar, "closed_at" datetime, "archived_at" datetime, "archive_command_id" varchar, "archive_reason" varchar, "duration_ms" integer, "wait_kind" varchar, "wait_reason" text, "wait_started_at" datetime, "wait_deadline_at" datetime, "open_wait_id" varchar, "resume_source_kind" varchar, "resume_source_id" varchar, "next_task_at" datetime, "liveness_state" varchar, "liveness_reason" text, "repair_blocked_reason" varchar, "repair_attention" tinyint(1) not null default '0', "task_problem" tinyint(1) not null default '0', "next_task_id" varchar, "next_task_type" varchar, "next_task_status" varchar, "next_task_lease_expires_at" datetime, "exception_count" integer not null default '0', "history_event_count" integer not null default '0', "history_size_bytes" integer not null default '0', "continue_as_new_recommended" tinyint(1) not null default '0', "created_at" datetime, "updated_at" datetime, "history_fan_out" integer not null default '0', "history_budget_pressure" varchar not null default 'ok', primary key ("id"));
 
-CREATE TABLE "workflow_run_timeline_entries" ("id" varchar not null, "workflow_run_id" varchar not null, "workflow_instance_id" varchar not null, "history_event_id" varchar not null, "sequence" integer not null, "type" varchar not null, "kind" varchar not null, "entry_kind" varchar not null default 'point', "source_kind" varchar, "source_id" varchar, "summary" text, "recorded_at" datetime, "command_id" varchar, "command_sequence" integer, "task_id" varchar, "activity_execution_id" varchar, "timer_id" varchar, "failure_id" varchar, "payload" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_run_timer_entries" ("id" varchar not null, "workflow_run_id" varchar not null, "workflow_instance_id" varchar not null, "timer_id" varchar not null, "schema_version" integer not null default '1', "position" integer not null, "sequence" integer, "status" varchar not null, "source_status" varchar, "delay_seconds" integer, "fire_at" datetime, "fired_at" datetime, "cancelled_at" datetime, "timer_kind" varchar, "condition_wait_id" varchar, "condition_key" varchar, "condition_definition_fingerprint" varchar, "history_authority" varchar, "history_unsupported_reason" varchar, "payload" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_run_timers" ("id" varchar not null, "workflow_run_id" varchar not null, "sequence" integer not null, "status" varchar not null, "delay_seconds" integer not null, "fire_at" datetime not null, "fired_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_run_waits" ("id" varchar not null, "workflow_run_id" varchar not null, "workflow_instance_id" varchar not null, "wait_id" varchar not null, "position" integer not null, "kind" varchar not null, "sequence" integer, "status" varchar not null, "source_status" varchar, "summary" text, "opened_at" datetime, "deadline_at" datetime, "resolved_at" datetime, "target_name" varchar, "target_type" varchar, "task_backed" tinyint(1) not null default '0', "external_only" tinyint(1) not null default '0', "resume_source_kind" varchar, "resume_source_id" varchar, "task_id" varchar, "task_type" varchar, "task_status" varchar, "command_id" varchar, "command_sequence" integer, "command_status" varchar, "command_outcome" varchar, "history_authority" varchar, "history_unsupported_reason" varchar, "payload" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
+CREATE TABLE "workflow_run_waits" ("id" varchar not null, "workflow_run_id" varchar not null, "workflow_instance_id" varchar not null, "wait_id" varchar not null, "position" integer not null, "kind" varchar not null, "sequence" integer, "status" varchar not null, "source_status" varchar, "summary" text, "opened_at" datetime, "deadline_at" datetime, "resolved_at" datetime, "target_name" varchar, "target_type" varchar, "task_backed" tinyint(1) not null default '0', "external_only" tinyint(1) not null default '0', "resume_source_kind" varchar, "resume_source_id" varchar, "task_id" varchar, "task_type" varchar, "task_status" varchar, "command_id" varchar, "command_sequence" integer, "command_status" varchar, "command_outcome" varchar, "history_authority" varchar, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_runs" ("id" varchar not null, "workflow_instance_id" varchar not null, "run_number" integer not null, "workflow_class" varchar not null, "workflow_type" varchar not null, "namespace" varchar, "business_key" varchar, "visibility_labels" text, "status" varchar not null, "closed_reason" varchar, "compatibility" varchar, "payload_codec" varchar, "arguments" text, "output" text, "output_payload_codec" varchar, "connection" varchar, "queue" varchar, "sticky_worker_id" varchar, "sticky_until" datetime, "last_history_sequence" integer not null default '0', "last_command_sequence" integer not null default '0', "message_cursor_position" integer not null default '0', "run_timeout_seconds" integer, "execution_deadline_at" datetime, "run_deadline_at" datetime, "started_at" datetime, "closed_at" datetime, "archived_at" datetime, "archive_command_id" varchar, "archive_reason" varchar, "last_progress_at" datetime, "created_at" datetime, "updated_at" datetime, "import_source" varchar, "import_id" varchar, "import_dedupe_key" varchar, "import_contract_version" integer, "imported_at" datetime, "priority" integer not null default '5', "fairness_key" varchar, "fairness_weight" integer not null default '1', "cancellation_request_command_id" varchar, "cancellation_requested_at" datetime, "cancellation_deadline_at" datetime, "cancellation_delivery_sequence" integer, "cancellation_delivered_at" datetime, "details_pruned_at" datetime, "cancellation_scope_recovery_until" datetime, primary key ("id"));
+CREATE TABLE "workflow_runs" ("id" varchar not null, "workflow_instance_id" varchar not null, "run_number" integer not null, "workflow_class" varchar not null, "workflow_type" varchar not null, "namespace" varchar, "business_key" varchar, "visibility_labels" text, "status" varchar not null, "closed_reason" varchar, "compatibility" varchar, "payload_codec" varchar, "arguments" text, "output" text, "output_payload_codec" varchar, "connection" varchar, "queue" varchar, "sticky_worker_id" varchar, "sticky_until" datetime, "last_history_sequence" integer not null default '0', "last_command_sequence" integer not null default '0', "message_cursor_position" integer not null default '0', "run_timeout_seconds" integer, "execution_deadline_at" datetime, "run_deadline_at" datetime, "started_at" datetime, "closed_at" datetime, "archived_at" datetime, "archive_command_id" varchar, "archive_reason" varchar, "last_progress_at" datetime, "created_at" datetime, "updated_at" datetime, "import_source" varchar, "import_id" varchar, "import_dedupe_key" varchar, "imported_at" datetime, "priority" integer not null default '5', "fairness_key" varchar, "fairness_weight" integer not null default '1', "cancellation_request_command_id" varchar, "cancellation_requested_at" datetime, "cancellation_deadline_at" datetime, "cancellation_delivery_sequence" integer, "cancellation_delivered_at" datetime, "details_pruned_at" datetime, "cancellation_scope_recovery_until" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_schedule_history_events" ("id" varchar not null, "workflow_schedule_id" varchar not null, "schedule_id" varchar not null, "namespace" varchar, "sequence" integer not null, "event_type" varchar not null, "payload" text, "workflow_instance_id" varchar, "workflow_run_id" varchar, "recorded_at" datetime, "created_at" datetime, "updated_at" datetime, "occurrence_at_utc" varchar, primary key ("id"));
 
-CREATE TABLE "workflow_schedules" ("id" varchar not null, "schedule_id" varchar not null, "namespace" varchar, "spec" text, "action" text, "status" varchar not null default 'active', "overlap_policy" varchar not null default 'skip', "note" text, "memo" text, "search_attributes" text, "visibility_labels" text, "jitter_seconds" integer not null default '0', "max_runs" integer, "remaining_actions" integer, "fires_count" integer not null default '0', "failures_count" integer not null default '0', "recent_actions" text, "buffered_actions" text, "last_fired_at" datetime, "next_fire_at" datetime, "latest_workflow_instance_id" varchar, "connection" varchar, "queue" varchar, "paused_at" datetime, "deleted_at" datetime, "last_skip_reason" varchar, "last_skipped_at" datetime, "skipped_trigger_count" integer not null default '0', "created_at" datetime, "updated_at" datetime, dispatch_summary TEXT NULL, primary key ("id"));
+CREATE TABLE "workflow_schedules" ("id" varchar not null, "schedule_id" varchar not null, "namespace" varchar, "spec" text, "action" text, "status" varchar not null default 'active', "overlap_policy" varchar not null default 'skip', "note" text, "memo" text, "search_attributes" text, "jitter_seconds" integer not null default '0', "max_runs" integer, "remaining_actions" integer, "fires_count" integer not null default '0', "failures_count" integer not null default '0', "recent_actions" text, "buffered_actions" text, "last_fired_at" datetime, "next_fire_at" datetime, "latest_workflow_instance_id" varchar, "paused_at" datetime, "deleted_at" datetime, "last_skip_reason" varchar, "last_skipped_at" datetime, "skipped_trigger_count" integer not null default '0', "created_at" datetime, "updated_at" datetime, dispatch_summary TEXT NULL, primary key ("id"));
 
 CREATE TABLE "workflow_search_attributes" ("id" integer primary key autoincrement not null, "workflow_run_id" varchar not null, "workflow_instance_id" varchar not null, "key" varchar not null, "type" varchar not null, "value_string" text, "value_keyword" varchar, "value_int" integer, "value_float" double, "value_bool" tinyint(1), "value_datetime" datetime, "upserted_at_sequence" integer not null, "inherited_from_parent" tinyint(1) not null default '0', "created_at" datetime, "updated_at" datetime, "value_keyword_list" text, foreign key("workflow_run_id") references "workflow_runs"("id") on delete cascade);
 
 CREATE TABLE "workflow_service_calls" ("id" varchar not null, "workflow_service_endpoint_id" varchar, "workflow_service_id" varchar, "workflow_service_operation_id" varchar, "namespace" varchar, "endpoint_name" varchar not null, "service_name" varchar not null, "operation_name" varchar not null, "caller_namespace" varchar, "caller_workflow_instance_id" varchar, "caller_workflow_run_id" varchar, "target_namespace" varchar, "linked_workflow_instance_id" varchar, "linked_workflow_run_id" varchar, "linked_workflow_update_id" varchar, "status" varchar not null, "outcome" varchar, "operation_mode" varchar not null, "resolved_binding_kind" varchar, "resolved_target_reference" varchar, "payload_codec" varchar, "input_payload_reference" varchar, "output_payload_reference" varchar, "failure_payload_reference" varchar, "failure_message" text, "idempotency_key" varchar, "deadline_policy" text, "idempotency_policy" text, "cancellation_policy" text, "retry_policy" text, "boundary_policy" text, "metadata" text, "outcome_category" varchar, "outcome_reason" varchar, "outcome_message" text, "outcome_metadata" text, "policy_name" varchar, "retry_after_seconds" integer, "caller_principal_subject" varchar, "caller_principal_method" varchar, "caller_principal_roles" text, "caller_principal_tenant" varchar, "caller_principal_claims" text, "accepted_at" datetime, "started_at" datetime, "completed_at" datetime, "failed_at" datetime, "cancelled_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_service_endpoints" ("id" varchar not null, "namespace" varchar, "endpoint_name" varchar not null, "description" text, "boundary_policy" text, "metadata" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
+CREATE TABLE "workflow_service_endpoints" ("id" varchar not null, "namespace" varchar, "endpoint_name" varchar not null, "description" text, "metadata" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_service_operations" ("id" varchar not null, "workflow_service_endpoint_id" varchar not null, "workflow_service_id" varchar not null, "namespace" varchar, "operation_name" varchar not null, "description" text, "operation_mode" varchar not null, "handler_binding_kind" varchar not null, "handler_target_reference" varchar, "handler_binding" text, "deadline_policy" text, "idempotency_policy" text, "cancellation_policy" text, "retry_policy" text, "boundary_policy" text, "metadata" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_services" ("id" varchar not null, "workflow_service_endpoint_id" varchar not null, "namespace" varchar, "service_name" varchar not null, "description" text, "boundary_policy" text, "metadata" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
+CREATE TABLE "workflow_services" ("id" varchar not null, "workflow_service_endpoint_id" varchar not null, "namespace" varchar, "service_name" varchar not null, "description" text, "metadata" text, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_signal_records" ("id" varchar not null, "workflow_command_id" varchar not null, "workflow_instance_id" varchar, "workflow_run_id" varchar, "target_scope" varchar not null default 'instance', "requested_workflow_run_id" varchar, "resolved_workflow_run_id" varchar, "signal_name" varchar not null, "signal_wait_id" varchar, "status" varchar not null, "outcome" varchar, "command_sequence" integer, "workflow_sequence" integer, "payload_codec" varchar, "arguments" text, "validation_errors" text, "rejection_reason" varchar, "received_at" datetime, "applied_at" datetime, "rejected_at" datetime, "closed_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
@@ -83,13 +77,12 @@ CREATE TABLE "workflow_task_poll_cursors" ("namespace" varchar not null, "task_q
 
 CREATE TABLE "workflow_tasks" ("id" varchar not null, "workflow_run_id" varchar not null, "namespace" varchar, "task_type" varchar not null, "status" varchar not null, "compatibility" varchar, "payload" text, "connection" varchar, "queue" varchar, "sticky_worker_id" varchar, "sticky_until" datetime, "sticky_replay_mode" varchar, "sticky_claimed_at" datetime, "available_at" datetime, "leased_at" datetime, "lease_owner" varchar, "lease_expires_at" datetime, "attempt_count" integer not null default '0', "last_dispatch_attempt_at" datetime, "last_dispatched_at" datetime, "last_dispatch_error" text, "last_claim_failed_at" datetime, "last_claim_error" text, "repair_count" integer not null default '0', "repair_available_at" datetime, "last_error" text, "created_at" datetime, "updated_at" datetime, "priority" integer not null default '5', "fairness_key" varchar, "fairness_weight" integer not null default '1', ready_origin_at DATETIME, lost_lease_count INTEGER NOT NULL DEFAULT 0, last_lease_lost_at DATETIME, blocked_since DATETIME, primary key ("id"));
 
-CREATE TABLE "workflow_update_validation_tasks" ("id" varchar not null, "idempotency_key" varchar not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "workflow_run_id" varchar not null, "workflow_type" varchar not null, "task_queue" varchar not null, "compatibility" varchar, "workflow_definition_fingerprint" varchar, "update_name" varchar not null, "request_id" varchar not null, "input_hash" varchar not null, "payload_codec" varchar not null, "arguments" text not null, "command_context" text, "status" varchar not null, "attempt_count" integer not null default '0', "lease_owner" varchar, "lease_expires_at" datetime, "rejection_reason" varchar, "rejection_message" text, "failure_type" varchar, "validation_errors" text, "approved_at" datetime, "rejected_at" datetime, "failed_at" datetime, "timed_out_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
+CREATE TABLE "workflow_update_validation_tasks" ("id" varchar not null, "idempotency_key" varchar not null, "namespace" varchar not null, "workflow_instance_id" varchar not null, "workflow_run_id" varchar not null, "workflow_type" varchar not null, "task_queue" varchar not null, "compatibility" varchar, "update_name" varchar not null, "request_id" varchar not null, "input_hash" varchar not null, "payload_codec" varchar not null, "arguments" text not null, "command_context" text, "status" varchar not null, "attempt_count" integer not null default '0', "lease_owner" varchar, "lease_expires_at" datetime, "rejection_reason" varchar, "rejection_message" text, "failure_type" varchar, "validation_errors" text, "rejected_at" datetime, "failed_at" datetime, "timed_out_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
 CREATE TABLE "workflow_updates" ("id" varchar not null, "workflow_command_id" varchar not null, "workflow_instance_id" varchar, "workflow_run_id" varchar, "target_scope" varchar not null default 'instance', "requested_workflow_run_id" varchar, "resolved_workflow_run_id" varchar, "update_name" varchar not null, "status" varchar not null, "outcome" varchar, "command_sequence" integer, "workflow_sequence" integer, "payload_codec" varchar, "arguments" text, "result" text, "validation_errors" text, "rejection_reason" varchar, "failure_id" varchar, "failure_message" text, "accepted_at" datetime, "applied_at" datetime, "rejected_at" datetime, "closed_at" datetime, "created_at" datetime, "updated_at" datetime, primary key ("id"));
 
-CREATE TABLE "workflow_worker_build_id_rollouts" ("id" integer primary key autoincrement not null, "namespace" varchar not null, "task_queue" varchar not null, "build_id" varchar not null default '', "drain_intent" varchar not null default 'active', "drained_at" datetime, "created_at" datetime, "updated_at" datetime, "promoted_at" datetime, "rolled_back_at" datetime, "required_compatibility" varchar, "recorded_fingerprint" varchar, "compatibility_policy" varchar, "workflow_types" text);
+CREATE TABLE "workflow_worker_build_id_rollouts" ("id" integer primary key autoincrement not null, "namespace" varchar not null, "task_queue" varchar not null, "build_id" varchar not null default '', "drain_intent" varchar not null default 'active', "drained_at" datetime, "created_at" datetime, "updated_at" datetime, "promoted_at" datetime, "rolled_back_at" datetime, "workflow_types" text);
 
-CREATE TABLE "workflow_worker_compatibility_heartbeats" ("id" integer primary key autoincrement not null, "worker_id" varchar not null, "scope_key" varchar not null, "namespace" varchar, "host" varchar, "process_id" varchar, "connection" varchar, "queue" varchar, "supported" text not null, "recorded_at" datetime not null, "expires_at" datetime not null, "created_at" datetime, "updated_at" datetime);
 
 CREATE TABLE "workflow_worker_registrations" ("id" integer primary key autoincrement not null, "worker_id" varchar not null, "namespace" varchar not null, "task_queue" varchar not null, "runtime" varchar not null, "sdk_version" varchar, "build_id" varchar, "supported_workflow_types" text, "workflow_definition_fingerprints" text, "supported_activity_types" text, "max_concurrent_workflow_tasks" integer not null default '100', "max_concurrent_activity_tasks" integer not null default '100', "last_heartbeat_at" datetime, "status" varchar not null default 'active', "created_at" datetime, "updated_at" datetime, "capabilities" text, "max_concurrent_worker_sessions" integer not null default '10', "available_workflow_slots" integer, "available_activity_slots" integer, "available_session_slots" integer, "process_metrics" text, "heartbeat_interval_seconds" integer, "workflow_command_contracts" text, "capability_manifest" text);
 
@@ -160,7 +153,6 @@ CREATE TABLE dw_external_payload_deletions (
     storage_uri TEXT NOT NULL,
     storage_uri_sha256 TEXT NOT NULL,
     storage_policy TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
     failure_code TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -169,10 +161,8 @@ CREATE TABLE dw_external_payload_deletions (
 CREATE TABLE dw_run_command_contracts (
     workflow_run_id TEXT NOT NULL PRIMARY KEY,
     namespace TEXT NOT NULL,
-    workflow_type TEXT NOT NULL,
     contract TEXT NOT NULL,
     worker_id TEXT,
-    workflow_task_id TEXT NOT NULL,
     bound_at TEXT NOT NULL
 );
 
@@ -197,7 +187,6 @@ CREATE TABLE dw_child_supervisions (
     id TEXT NOT NULL PRIMARY KEY,
     namespace TEXT NOT NULL,
     supervising_workflow_run_id TEXT NOT NULL,
-    transferred_from_workflow_run_id TEXT NOT NULL,
     workflow_link_id TEXT NOT NULL,
     parent_workflow_instance_id TEXT NOT NULL,
     parent_workflow_run_id TEXT NOT NULL,
@@ -323,15 +312,12 @@ CREATE INDEX "activity_exec_prom_metrics_series_idx" on "activity_executions" ("
 
 CREATE UNIQUE INDEX "activity_executions_workflow_run_id_sequence_unique" on "activity_executions" ("workflow_run_id", "sequence");
 
-CREATE INDEX "child_calls_child_parent" on "workflow_child_calls" ("resolved_child_instance_id", "parent_workflow_run_id");
 
 CREATE INDEX "child_calls_parent_seq" on "workflow_child_calls" ("parent_workflow_run_id", "sequence");
 
-CREATE INDEX "runtime_credentials_expires_at_index" on "runtime_credentials" ("expires_at");
 
 CREATE INDEX "runtime_credentials_revoked_at_index" on "runtime_credentials" ("revoked_at");
 
-CREATE INDEX "runtime_credentials_tenant_index" on "runtime_credentials" ("tenant");
 
 CREATE UNIQUE INDEX "runtime_credentials_token_hash_unique" on "runtime_credentials" ("token_hash");
 
@@ -367,23 +353,17 @@ CREATE UNIQUE INDEX "wf_inbound_items_stream_position_unique" on "workflow_inbou
 
 CREATE UNIQUE INDEX "wf_inbound_streams_ns_instance_name_unique" on "workflow_inbound_streams" ("namespace", "workflow_instance_id", "stream_name");
 
-CREATE INDEX "wf_msgs_run_dir_state" on "workflow_messages" ("workflow_run_id", "direction", "consume_state");
 
-CREATE INDEX "wf_msgs_stream_seq_state" on "workflow_messages" ("stream_key", "sequence", "consume_state");
 
-CREATE UNIQUE INDEX "wf_msgs_stream_seq_unique" on "workflow_messages" ("workflow_instance_id", "stream_key", "sequence");
 
-CREATE INDEX "wf_msgs_target_state" on "workflow_messages" ("target_workflow_instance_id", "consume_state");
 
 CREATE INDEX "wf_schedule_history_event_recorded_idx" on "workflow_schedule_history_events" ("event_type", "recorded_at");
 
-CREATE INDEX "wf_schedule_history_instance_idx" on "workflow_schedule_history_events" ("workflow_instance_id");
 
 CREATE INDEX "wf_schedule_history_namespace_schedule_idx" on "workflow_schedule_history_events" ("namespace", "schedule_id");
 
 CREATE INDEX "wf_schedule_history_occurrence_idx" on "workflow_schedule_history_events" ("workflow_schedule_id", "event_type", "occurrence_at_utc");
 
-CREATE INDEX "wf_schedule_history_run_idx" on "workflow_schedule_history_events" ("workflow_run_id");
 
 CREATE INDEX "wf_schedule_history_schedule_idx" on "workflow_schedule_history_events" ("schedule_id");
 
@@ -405,13 +385,10 @@ CREATE INDEX "wf_service_calls_endpoint_idx" on "workflow_service_calls" ("workf
 
 CREATE INDEX "wf_service_calls_idempotency_idx" on "workflow_service_calls" ("idempotency_key");
 
-CREATE INDEX "wf_service_calls_linked_instance_idx" on "workflow_service_calls" ("linked_workflow_instance_id");
 
 CREATE INDEX "wf_service_calls_linked_run_idx" on "workflow_service_calls" ("linked_workflow_run_id");
 
-CREATE INDEX "wf_service_calls_linked_update_idx" on "workflow_service_calls" ("linked_workflow_update_id");
 
-CREATE INDEX "wf_service_calls_mode_idx" on "workflow_service_calls" ("operation_mode");
 
 CREATE INDEX "wf_service_calls_namespace_outcome_idx" on "workflow_service_calls" ("namespace", "outcome");
 
@@ -419,13 +396,10 @@ CREATE INDEX "wf_service_calls_namespace_status_idx" on "workflow_service_calls"
 
 CREATE INDEX "wf_service_calls_operation_idx" on "workflow_service_calls" ("workflow_service_operation_id");
 
-CREATE INDEX "wf_service_calls_outcome_category_idx" on "workflow_service_calls" ("outcome_category");
 
 CREATE INDEX "wf_service_calls_outcome_idx" on "workflow_service_calls" ("outcome");
 
-CREATE INDEX "wf_service_calls_policy_idx" on "workflow_service_calls" ("policy_name");
 
-CREATE INDEX "wf_service_calls_principal_subject_idx" on "workflow_service_calls" ("caller_principal_subject");
 
 CREATE INDEX "wf_service_calls_service_idx" on "workflow_service_calls" ("workflow_service_id");
 
@@ -439,11 +413,9 @@ CREATE INDEX "wf_service_endpoints_name_idx" on "workflow_service_endpoints" ("e
 
 CREATE UNIQUE INDEX "wf_service_endpoints_namespace_name_unique" on "workflow_service_endpoints" ("namespace", "endpoint_name");
 
-CREATE INDEX "wf_service_ops_binding_kind_idx" on "workflow_service_operations" ("handler_binding_kind");
 
 CREATE INDEX "wf_service_ops_endpoint_idx" on "workflow_service_operations" ("workflow_service_endpoint_id");
 
-CREATE INDEX "wf_service_ops_mode_idx" on "workflow_service_operations" ("operation_mode");
 
 CREATE INDEX "wf_service_ops_name_idx" on "workflow_service_operations" ("operation_name");
 
@@ -471,15 +443,12 @@ CREATE UNIQUE INDEX "workflow_build_id_rollouts_scope_unique" on "workflow_worke
 
 CREATE INDEX "workflow_child_calls_parent_workflow_instance_id_index" on "workflow_child_calls" ("parent_workflow_instance_id");
 
-CREATE INDEX "workflow_child_calls_resolved_child_run_id_index" on "workflow_child_calls" ("resolved_child_run_id");
 
 CREATE INDEX "workflow_child_calls_sequence_index" on "workflow_child_calls" ("sequence");
 
 CREATE INDEX "workflow_child_calls_status_index" on "workflow_child_calls" ("status");
 
-CREATE INDEX "workflow_child_projection_repairs_drain_idx" on "workflow_child_projection_repairs" ("workflow_run_id", "workflow_task_id", "history_sequence");
 
-CREATE INDEX "workflow_child_projection_repairs_failure_idx" on "workflow_child_projection_repairs" ("workflow_run_id", "failure_id");
 
 CREATE INDEX "workflow_commands_command_sequence_index" on "workflow_commands" ("command_sequence");
 
@@ -491,7 +460,6 @@ CREATE INDEX "workflow_commands_requested_workflow_run_id_index" on "workflow_co
 
 CREATE INDEX "workflow_commands_resolved_workflow_run_id_index" on "workflow_commands" ("resolved_workflow_run_id");
 
-CREATE INDEX "workflow_commands_source_index" on "workflow_commands" ("source");
 
 CREATE INDEX "workflow_commands_status_index" on "workflow_commands" ("status");
 
@@ -499,11 +467,8 @@ CREATE INDEX "workflow_commands_workflow_run_id_index" on "workflow_commands" ("
 
 CREATE INDEX "workflow_durable_stream_items_namespace_index" on "workflow_durable_stream_items" ("namespace");
 
-CREATE INDEX "workflow_durable_streams_status_index" on "workflow_durable_streams" ("status");
 
-CREATE INDEX "workflow_durable_streams_workflow_instance_id_index" on "workflow_durable_streams" ("workflow_instance_id");
 
-CREATE INDEX "workflow_failures_failure_category_index" on "workflow_failures" ("failure_category");
 
 CREATE INDEX "workflow_failures_source_kind_source_id_index" on "workflow_failures" ("source_kind", "source_id");
 
@@ -518,7 +483,6 @@ CREATE INDEX "workflow_history_events_workflow_task_id_index" on "workflow_histo
 
 CREATE INDEX "workflow_inbound_stream_items_consumed_run_id_index" on "workflow_inbound_stream_items" ("consumed_run_id");
 
-CREATE INDEX "workflow_inbound_stream_items_consumed_task_id_index" on "workflow_inbound_stream_items" ("consumed_task_id");
 
 CREATE INDEX "workflow_inbound_stream_items_delivered_run_id_index" on "workflow_inbound_stream_items" ("delivered_run_id");
 
@@ -528,15 +492,12 @@ CREATE INDEX "workflow_inbound_stream_items_workflow_command_id_index" on "workf
 
 CREATE INDEX "workflow_inbound_stream_items_workflow_instance_id_index" on "workflow_inbound_stream_items" ("workflow_instance_id");
 
-CREATE INDEX "workflow_inbound_streams_cleanup_blocked_run_id_index" on "workflow_inbound_streams" ("cleanup_blocked_run_id");
 
 CREATE INDEX "workflow_inbound_streams_cursor_checkpoint_run_id_index" on "workflow_inbound_streams" ("cursor_checkpoint_run_id");
 
-CREATE INDEX "workflow_inbound_streams_waiting_run_id_index" on "workflow_inbound_streams" ("waiting_run_id");
 
 CREATE INDEX "workflow_inbound_streams_workflow_instance_id_index" on "workflow_inbound_streams" ("workflow_instance_id");
 
-CREATE INDEX "workflow_instances_business_key_index" on "workflow_instances" ("business_key");
 
 CREATE INDEX "workflow_instances_current_run_id_index" on "workflow_instances" ("current_run_id");
 
@@ -556,115 +517,65 @@ CREATE INDEX "workflow_memos_instance_key" on "workflow_memos" ("workflow_instan
 
 CREATE UNIQUE INDEX "workflow_memos_run_key_unique" on "workflow_memos" ("workflow_run_id", "key");
 
-CREATE INDEX "workflow_messages_channel_index" on "workflow_messages" ("channel");
 
-CREATE INDEX "workflow_messages_consume_state_index" on "workflow_messages" ("consume_state");
 
-CREATE INDEX "workflow_messages_correlation_id_index" on "workflow_messages" ("correlation_id");
 
-CREATE INDEX "workflow_messages_direction_index" on "workflow_messages" ("direction");
 
-CREATE INDEX "workflow_messages_idempotency_key_index" on "workflow_messages" ("idempotency_key");
 
-CREATE INDEX "workflow_messages_sequence_index" on "workflow_messages" ("sequence");
 
-CREATE INDEX "workflow_messages_source_workflow_instance_id_index" on "workflow_messages" ("source_workflow_instance_id");
 
 CREATE UNIQUE INDEX "workflow_namespaces_name_unique" on "workflow_namespaces" ("name");
 
-CREATE INDEX "workflow_run_lineage_entries_child_call_id_index" on "workflow_run_lineage_entries" ("child_call_id");
 
-CREATE INDEX "workflow_run_lineage_entries_closed_reason_index" on "workflow_run_lineage_entries" ("closed_reason");
 
-CREATE INDEX "workflow_run_lineage_entries_direction_index" on "workflow_run_lineage_entries" ("direction");
 
-CREATE INDEX "workflow_run_lineage_entries_is_primary_parent_index" on "workflow_run_lineage_entries" ("is_primary_parent");
 
-CREATE INDEX "workflow_run_lineage_entries_link_type_index" on "workflow_run_lineage_entries" ("link_type");
 
-CREATE INDEX "workflow_run_lineage_entries_linked_at_index" on "workflow_run_lineage_entries" ("linked_at");
 
-CREATE INDEX "workflow_run_lineage_entries_related_workflow_instance_id_index" on "workflow_run_lineage_entries" ("related_workflow_instance_id");
 
-CREATE INDEX "workflow_run_lineage_entries_related_workflow_run_id_index" on "workflow_run_lineage_entries" ("related_workflow_run_id");
 
-CREATE INDEX "workflow_run_lineage_entries_related_workflow_type_index" on "workflow_run_lineage_entries" ("related_workflow_type");
 
-CREATE INDEX "workflow_run_lineage_entries_sequence_index" on "workflow_run_lineage_entries" ("sequence");
 
-CREATE INDEX "workflow_run_lineage_entries_status_bucket_index" on "workflow_run_lineage_entries" ("status_bucket");
 
-CREATE INDEX "workflow_run_lineage_entries_status_index" on "workflow_run_lineage_entries" ("status");
 
-CREATE INDEX "workflow_run_lineage_instance_direction_type_index" on "workflow_run_lineage_entries" ("workflow_instance_id", "direction", "link_type");
 
-CREATE UNIQUE INDEX "workflow_run_lineage_run_direction_lineage_unique" on "workflow_run_lineage_entries" ("workflow_run_id", "direction", "lineage_id");
 
-CREATE INDEX "workflow_run_lineage_run_direction_position_index" on "workflow_run_lineage_entries" ("workflow_run_id", "direction", "position");
 
 CREATE INDEX "workflow_run_summaries_status_index" on "workflow_run_summaries" ("status");
 
 CREATE INDEX "workflow_run_summaries_workflow_instance_id_index" on "workflow_run_summaries" ("workflow_instance_id");
 
-CREATE INDEX "workflow_run_timeline_entries_activity_execution_id_index" on "workflow_run_timeline_entries" ("activity_execution_id");
 
-CREATE INDEX "workflow_run_timeline_entries_command_id_index" on "workflow_run_timeline_entries" ("command_id");
 
-CREATE INDEX "workflow_run_timeline_entries_command_sequence_index" on "workflow_run_timeline_entries" ("command_sequence");
 
-CREATE INDEX "workflow_run_timeline_entries_failure_id_index" on "workflow_run_timeline_entries" ("failure_id");
 
-CREATE INDEX "workflow_run_timeline_entries_history_event_id_index" on "workflow_run_timeline_entries" ("history_event_id");
 
-CREATE INDEX "workflow_run_timeline_entries_kind_index" on "workflow_run_timeline_entries" ("kind");
 
-CREATE INDEX "workflow_run_timeline_entries_recorded_at_index" on "workflow_run_timeline_entries" ("recorded_at");
 
-CREATE INDEX "workflow_run_timeline_entries_sequence_index" on "workflow_run_timeline_entries" ("sequence");
 
-CREATE INDEX "workflow_run_timeline_entries_source_id_index" on "workflow_run_timeline_entries" ("source_id");
 
-CREATE INDEX "workflow_run_timeline_entries_source_kind_index" on "workflow_run_timeline_entries" ("source_kind");
 
-CREATE INDEX "workflow_run_timeline_entries_task_id_index" on "workflow_run_timeline_entries" ("task_id");
 
-CREATE INDEX "workflow_run_timeline_entries_timer_id_index" on "workflow_run_timeline_entries" ("timer_id");
 
-CREATE INDEX "workflow_run_timeline_entries_type_index" on "workflow_run_timeline_entries" ("type");
 
-CREATE INDEX "workflow_run_timeline_instance_kind_recorded_index" on "workflow_run_timeline_entries" ("workflow_instance_id", "kind", "recorded_at");
 
-CREATE UNIQUE INDEX "workflow_run_timeline_run_event_unique" on "workflow_run_timeline_entries" ("workflow_run_id", "history_event_id");
 
-CREATE INDEX "workflow_run_timeline_run_sequence_index" on "workflow_run_timeline_entries" ("workflow_run_id", "sequence");
 
-CREATE INDEX "workflow_run_timer_entries_condition_key_index" on "workflow_run_timer_entries" ("condition_key");
 
-CREATE INDEX "workflow_run_timer_entries_condition_wait_id_index" on "workflow_run_timer_entries" ("condition_wait_id");
 
-CREATE INDEX "workflow_run_timer_entries_history_authority_index" on "workflow_run_timer_entries" ("history_authority");
 
-CREATE INDEX "workflow_run_timer_entries_instance_kind_status_index" on "workflow_run_timer_entries" ("workflow_instance_id", "timer_kind", "status");
 
-CREATE INDEX "workflow_run_timer_entries_run_status_position_index" on "workflow_run_timer_entries" ("workflow_run_id", "status", "position");
 
-CREATE UNIQUE INDEX "workflow_run_timer_entries_run_timer_unique" on "workflow_run_timer_entries" ("workflow_run_id", "timer_id");
 
-CREATE INDEX "workflow_run_timer_entries_sequence_index" on "workflow_run_timer_entries" ("sequence");
 
-CREATE INDEX "workflow_run_timer_entries_source_status_index" on "workflow_run_timer_entries" ("source_status");
 
-CREATE INDEX "workflow_run_timer_entries_status_index" on "workflow_run_timer_entries" ("status");
 
-CREATE INDEX "workflow_run_timer_entries_timer_kind_index" on "workflow_run_timer_entries" ("timer_kind");
 
 CREATE INDEX "workflow_run_timers_status_fire_at_index" on "workflow_run_timers" ("status", "fire_at");
 
 CREATE UNIQUE INDEX "workflow_run_timers_workflow_run_id_sequence_unique" on "workflow_run_timers" ("workflow_run_id", "sequence");
 
-CREATE INDEX "workflow_run_waits_command_id_index" on "workflow_run_waits" ("command_id");
 
-CREATE INDEX "workflow_run_waits_history_authority_index" on "workflow_run_waits" ("history_authority");
 
 CREATE INDEX "workflow_run_waits_instance_kind_status_index" on "workflow_run_waits" ("workflow_instance_id", "kind", "status");
 
@@ -672,7 +583,6 @@ CREATE INDEX "workflow_run_waits_kind_index" on "workflow_run_waits" ("kind");
 
 CREATE INDEX "workflow_run_waits_resume_source_id_index" on "workflow_run_waits" ("resume_source_id");
 
-CREATE INDEX "workflow_run_waits_resume_source_kind_index" on "workflow_run_waits" ("resume_source_kind");
 
 CREATE INDEX "workflow_run_waits_run_status_position_index" on "workflow_run_waits" ("workflow_run_id", "status", "position");
 
@@ -684,27 +594,19 @@ CREATE INDEX "workflow_run_waits_source_status_index" on "workflow_run_waits" ("
 
 CREATE INDEX "workflow_run_waits_status_index" on "workflow_run_waits" ("status");
 
-CREATE INDEX "workflow_run_waits_target_name_index" on "workflow_run_waits" ("target_name");
 
-CREATE INDEX "workflow_run_waits_task_backed_index" on "workflow_run_waits" ("task_backed");
 
 CREATE INDEX "workflow_run_waits_task_id_index" on "workflow_run_waits" ("task_id");
 
-CREATE INDEX "workflow_runs_archive_command_id_index" on "workflow_runs" ("archive_command_id");
 
-CREATE INDEX "workflow_runs_archived_at_index" on "workflow_runs" ("archived_at");
 
-CREATE INDEX "workflow_runs_business_key_index" on "workflow_runs" ("business_key");
 
 CREATE INDEX "workflow_runs_cancellation_request_command_id_index" on "workflow_runs" ("cancellation_request_command_id");
 
-CREATE INDEX "workflow_runs_import_dedupe_key_index" on "workflow_runs" ("import_dedupe_key");
 
-CREATE INDEX "workflow_runs_import_id_index" on "workflow_runs" ("import_id");
 
 CREATE INDEX "workflow_runs_import_source_index" on "workflow_runs" ("import_source");
 
-CREATE INDEX "workflow_runs_imported_at_index" on "workflow_runs" ("imported_at");
 
 CREATE INDEX "workflow_runs_namespace_status_quota_idx" on "workflow_runs" ("namespace", "status");
 
@@ -722,23 +624,16 @@ CREATE UNIQUE INDEX "workflow_schedules_namespace_schedule_id_unique" on "workfl
 
 CREATE INDEX "workflow_schedules_status_next_fire_at_index" on "workflow_schedules" ("status", "next_fire_at");
 
-CREATE INDEX "workflow_search_attributes_value_bool_index" on "workflow_search_attributes" ("value_bool");
 
-CREATE INDEX "workflow_search_attributes_value_datetime_index" on "workflow_search_attributes" ("value_datetime");
 
-CREATE INDEX "workflow_search_attributes_value_float_index" on "workflow_search_attributes" ("value_float");
 
-CREATE INDEX "workflow_search_attributes_value_int_index" on "workflow_search_attributes" ("value_int");
 
-CREATE INDEX "workflow_search_attributes_value_keyword_index" on "workflow_search_attributes" ("value_keyword");
 
 CREATE INDEX "workflow_search_attrs_instance_key_type" on "workflow_search_attributes" ("workflow_instance_id", "key", "type");
 
 CREATE INDEX "workflow_search_attrs_key_bool" on "workflow_search_attributes" ("key", "value_bool");
 
-CREATE INDEX "workflow_search_attrs_key_datetime" on "workflow_search_attributes" ("key", "value_datetime");
 
-CREATE INDEX "workflow_search_attrs_key_float" on "workflow_search_attributes" ("key", "value_float");
 
 CREATE INDEX "workflow_search_attrs_key_int" on "workflow_search_attributes" ("key", "value_int");
 
@@ -748,7 +643,6 @@ CREATE UNIQUE INDEX "workflow_search_attrs_run_key_unique" on "workflow_search_a
 
 CREATE INDEX "workflow_signal_records_command_sequence_index" on "workflow_signal_records" ("command_sequence");
 
-CREATE INDEX "workflow_signal_records_outcome_index" on "workflow_signal_records" ("outcome");
 
 CREATE INDEX "workflow_signal_records_requested_workflow_run_id_index" on "workflow_signal_records" ("requested_workflow_run_id");
 
@@ -756,7 +650,6 @@ CREATE INDEX "workflow_signal_records_resolved_workflow_run_id_index" on "workfl
 
 CREATE INDEX "workflow_signal_records_signal_name_index" on "workflow_signal_records" ("signal_name");
 
-CREATE INDEX "workflow_signal_records_signal_wait_id_index" on "workflow_signal_records" ("signal_wait_id");
 
 CREATE INDEX "workflow_signal_records_status_index" on "workflow_signal_records" ("status");
 
@@ -766,7 +659,6 @@ CREATE INDEX "workflow_signal_records_workflow_instance_id_index" on "workflow_s
 
 CREATE INDEX "workflow_signal_records_workflow_run_id_index" on "workflow_signal_records" ("workflow_run_id");
 
-CREATE INDEX "workflow_signal_records_workflow_sequence_index" on "workflow_signal_records" ("workflow_sequence");
 
 CREATE INDEX "workflow_tasks_fairness_class_index" on "workflow_tasks" ("queue", "status", "fairness_key");
 
@@ -788,19 +680,14 @@ CREATE INDEX "workflow_update_validation_tasks_status_index" on "workflow_update
 
 CREATE INDEX "workflow_update_validation_tasks_task_queue_index" on "workflow_update_validation_tasks" ("task_queue");
 
-CREATE INDEX "workflow_update_validation_tasks_update_name_index" on "workflow_update_validation_tasks" ("update_name");
 
-CREATE INDEX "workflow_update_validation_tasks_workflow_instance_id_index" on "workflow_update_validation_tasks" ("workflow_instance_id");
 
 CREATE INDEX "workflow_update_validation_tasks_workflow_run_id_index" on "workflow_update_validation_tasks" ("workflow_run_id");
 
-CREATE INDEX "workflow_update_validation_tasks_workflow_type_index" on "workflow_update_validation_tasks" ("workflow_type");
 
 CREATE INDEX "workflow_updates_command_sequence_index" on "workflow_updates" ("command_sequence");
 
-CREATE INDEX "workflow_updates_failure_id_index" on "workflow_updates" ("failure_id");
 
-CREATE INDEX "workflow_updates_outcome_index" on "workflow_updates" ("outcome");
 
 CREATE INDEX "workflow_updates_requested_workflow_run_id_index" on "workflow_updates" ("requested_workflow_run_id");
 
@@ -808,7 +695,6 @@ CREATE INDEX "workflow_updates_resolved_workflow_run_id_index" on "workflow_upda
 
 CREATE INDEX "workflow_updates_status_index" on "workflow_updates" ("status");
 
-CREATE INDEX "workflow_updates_update_name_index" on "workflow_updates" ("update_name");
 
 CREATE UNIQUE INDEX "workflow_updates_workflow_command_id_unique" on "workflow_updates" ("workflow_command_id");
 
@@ -818,15 +704,10 @@ CREATE INDEX "workflow_updates_workflow_run_id_index" on "workflow_updates" ("wo
 
 CREATE INDEX "workflow_updates_workflow_sequence_index" on "workflow_updates" ("workflow_sequence");
 
-CREATE INDEX "workflow_worker_compatibility_heartbeats_connection_index" on "workflow_worker_compatibility_heartbeats" ("connection");
 
-CREATE INDEX "workflow_worker_compatibility_heartbeats_expires_at_index" on "workflow_worker_compatibility_heartbeats" ("expires_at");
 
-CREATE INDEX "workflow_worker_compatibility_heartbeats_namespace_index" on "workflow_worker_compatibility_heartbeats" ("namespace");
 
-CREATE INDEX "workflow_worker_compatibility_heartbeats_queue_index" on "workflow_worker_compatibility_heartbeats" ("queue");
 
-CREATE UNIQUE INDEX "workflow_worker_compatibility_heartbeats_scope_unique" on "workflow_worker_compatibility_heartbeats" ("worker_id", "scope_key");
 
 CREATE INDEX "workflow_worker_registrations_namespace_task_queue_status_index" on "workflow_worker_registrations" ("namespace", "task_queue", "status");
 
@@ -866,7 +747,6 @@ CREATE INDEX dw_command_intents_namespace ON dw_command_intents (namespace);
 
 CREATE UNIQUE INDEX dw_child_supervisions_run_link ON dw_child_supervisions (supervising_workflow_run_id, workflow_link_id);
 
-CREATE INDEX dw_child_supervisions_link ON dw_child_supervisions (workflow_link_id);
 
 CREATE INDEX dw_child_supervisions_child ON dw_child_supervisions (child_workflow_instance_id);
 
@@ -892,4 +772,4 @@ CREATE INDEX dw_waterline_sessions_idle_expiry ON dw_waterline_sessions (idle_ex
 
 CREATE INDEX dw_run_summary_outbox_run ON dw_run_summary_outbox (run_id, id);
 
-INSERT INTO dw_server_schema VALUES ('rust-development', 36);
+INSERT INTO dw_server_schema VALUES ('rust-development', 37);

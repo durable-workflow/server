@@ -249,14 +249,14 @@ impl Decision {
     }
 
     /// `denyAuthorization` and `denyNamespacePolicy`.
-    fn forbidden(reason: &str, message: String, axis: &str) -> Self {
+    fn forbidden(reason: &str, message: String) -> Self {
         Self {
             outcome: "rejected_forbidden",
             reason: reason.into(),
             message: Some(message),
             policy: DEFAULT_POLICY.into(),
             retry_after: None,
-            metadata: json!({"failure_reason": "policy_rejection", "forbidden_axis": axis}),
+            metadata: json!({"failure_reason": "policy_rejection", "forbidden_axis": "operation"}),
         }
     }
 
@@ -334,13 +334,8 @@ impl BoundaryRequest<'_> {
         format!("{}|{}|{}|{}", self.target_namespace, self.endpoint.row.name, self.service.row.name, self.operation.row.name)
     }
 
-    fn policies(&self) -> [Value; 3] {
-        [&self.endpoint.boundary_policy, &self.service.boundary_policy, self.operation.document("boundary_policy")].map(fields)
-    }
-
     fn effective_policy(&self) -> Value {
-        let [endpoint, service, operation] = self.policies();
-        merged(&[&endpoint, &service, &operation])
+        fields(self.operation.document("boundary_policy"))
     }
 
     /// `DefaultServiceBoundaryPolicy::evaluate` over the rules and request
@@ -350,8 +345,7 @@ impl BoundaryRequest<'_> {
         if let Some(denial) = self.authorization(&rules) {
             return denial;
         }
-        let [endpoint, service, operation] = self.policies().map(|policy| without_admission_controls(&policy));
-        let effective = merged(&[&endpoint, &service, &operation]);
+        let effective = without_admission_controls(&self.effective_policy());
         let circuit = merged(&[at(&rules, "circuit_break"), at(&effective, "circuit_break")]);
         let open_targets = list_at(&circuit, &["open_targets"]).unwrap_or_default();
         if at(&circuit, "open") == &Value::Bool(true) || open_targets.contains(&self.target_key()) {
@@ -370,17 +364,15 @@ impl BoundaryRequest<'_> {
 
     /// `checkAuthorization`.
     fn authorization(&self, rules: &Value) -> Option<Decision> {
-        if let Some(denial) = self.required_roles(at(rules, "authorization"), "operation") {
+        if let Some(denial) = self.required_roles(at(rules, "authorization")) {
             return Some(denial);
         }
-        let [endpoint, service, operation] = self.policies();
-        for (axis, policy) in [("endpoint", endpoint), ("service", service), ("operation", operation)] {
-            if let Some(denial) = self.required_roles(&policy, axis).or_else(|| self.caller_namespace_policy(&policy, axis)) {
-                return Some(denial);
-            }
+        let policy = self.effective_policy();
+        if let Some(denial) = self.required_roles(&policy).or_else(|| self.caller_namespace_policy(&policy)) {
+            return Some(denial);
         }
         let namespaces = at(rules, "namespaces");
-        if let Some(denial) = self.caller_namespace_policy(namespaces, "operation") {
+        if let Some(denial) = self.caller_namespace_policy(namespaces) {
             return Some(denial);
         }
         if at(namespaces, "cross_namespace_default").as_str().unwrap_or("allow") == "deny"
@@ -388,40 +380,40 @@ impl BoundaryRequest<'_> {
         {
             return Some(Decision::forbidden("cross_namespace_blocked",
                 format!("Cross-namespace calls from [{}] to [{}] are blocked by service-boundary policy.",
-                    self.caller_namespace, self.target_namespace), "operation"));
+                    self.caller_namespace, self.target_namespace)));
         }
         if at(rules, "default_action").as_str().unwrap_or("allow") == "deny" {
-            return Some(Decision::forbidden("default_action_denied", "Service-boundary policy default action is deny.".into(), "operation"));
+            return Some(Decision::forbidden("default_action_denied", "Service-boundary policy default action is deny.".into()));
         }
         None
     }
 
     /// `checkRequiredRoles`.
-    fn required_roles(&self, policy: &Value, axis: &str) -> Option<Decision> {
+    fn required_roles(&self, policy: &Value) -> Option<Decision> {
         let required = first_list(policy, &[&["required_roles"], &["authorization", "required_roles"]]).unwrap_or_default();
         if required.is_empty() || required.iter().any(|role| self.caller.roles.contains(role)) {
             return None;
         }
         Some(Decision::forbidden("missing_required_role",
-            format!("Caller [{}] is missing one of the required roles for service-boundary admission.", self.caller.subject), axis))
+            format!("Caller [{}] is missing one of the required roles for service-boundary admission.", self.caller.subject)))
     }
 
     /// `checkCallerNamespacePolicy`. The caller namespace is never null here.
-    fn caller_namespace_policy(&self, policy: &Value, axis: &str) -> Option<Decision> {
+    fn caller_namespace_policy(&self, policy: &Value) -> Option<Decision> {
         let caller = &self.caller_namespace;
         let deny = first_list(policy, &[&["deny_callers"], &["caller_namespaces", "deny"], &["caller_namespaces", "deny_callers"],
             &["authorization", "deny_callers"], &["authorization", "caller_namespaces", "deny"],
             &["authorization", "caller_namespaces", "deny_callers"]]).unwrap_or_default();
         if deny.contains(caller) {
             return Some(Decision::forbidden("caller_namespace_denied",
-                format!("Caller namespace [{caller}] is explicitly denied by service-boundary policy."), axis));
+                format!("Caller namespace [{caller}] is explicitly denied by service-boundary policy.")));
         }
         let allow = first_list(policy, &[&["allow_callers"], &["caller_namespaces", "allow"], &["caller_namespaces", "allow_callers"],
             &["authorization", "allow_callers"], &["authorization", "caller_namespaces", "allow"],
             &["authorization", "caller_namespaces", "allow_callers"]])?;
         (!allow.contains(caller)).then(|| Decision::forbidden("caller_namespace_not_allowed",
             format!("Caller namespace [{caller}] is not on the service-boundary allow list for target namespace [{}].",
-                self.target_namespace), axis))
+                self.target_namespace)))
     }
 
     /// `SharedServiceBoundaryPolicy::limits`, or an error for an invalid one

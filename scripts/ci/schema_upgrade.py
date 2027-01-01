@@ -10,7 +10,7 @@ completes, the others stay open: before their first task, on an activity, on a
 timer, on a signal, and blocked because the worker couldn't replay it. Then
 
 - on MySQL and MariaDB, which upgrade in several transactions, the start of this
-  build is killed (SIGKILL) while it changes the table;
+  build is killed (SIGKILL) while it changes one of the tables;
 - this build starts and upgrades the database. With a database server, the
   previous release still runs then, as in a rolling update;
 - the previous release refuses the upgraded database without changing it;
@@ -40,8 +40,8 @@ import urllib.error
 import urllib.request
 
 REGISTRY = "ghcr.io/durable-workflow/server"
-PREVIOUS = "3.80.0"
-PREVIOUS_IMAGE = f"{REGISTRY}@sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37"
+PREVIOUS = "3.84.0"
+PREVIOUS_IMAGE = f"{REGISTRY}@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573"
 DATABASES = {
     "mysql": "mirror.gcr.io/library/mysql:8.0",
     "mariadb": "mirror.gcr.io/library/mariadb:10.11",
@@ -337,12 +337,12 @@ def finish(api):
 def kill_upgrade(database, build):
     """Kills a start while its upgrade waits for a table that somebody reads."""
     reader = subprocess.Popen(["docker", "exec", "-e", f"MYSQL_PWD={PASSWORD}", database.container, *database.client(database.name),
-                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_history_events; DO SLEEP(4)"], stdout=subprocess.DEVNULL)
+                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_history_events; DO SLEEP(10)"], stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     name = f"{SCOPE}-killed"
     docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(), *build.flags, build.image)
     waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE workflow_history_events %'"
-    until("the upgrade waits for the table", lambda: database.rows(waiting) == [["1"]], 4)
+    until("the upgrade waits for the table", lambda: database.rows(waiting) == [["1"]], 10)
     docker("kill", "--signal=KILL", name)
     code = docker("inspect", "--format={{.State.ExitCode}}", name).stdout.strip()
     docker("rm", "-f", name)

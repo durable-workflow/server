@@ -308,10 +308,8 @@ async fn continue_as_new_hands_an_open_child_to_the_continued_run_which_applies_
 
         assert_eq!(supervisions(&database, &chain.child).await,
             [((s(&last), s(&chain.child_run)), (policy.to_owned(), chain.sequence.to_string()))], "{policy}");
-        // The transfer records Core's columns: where it came from and the
-        // child's original link, starting run and instance.
+        // The transfer records the child's original link, starting run and instance.
         let from = format!("FROM dw_child_supervisions WHERE supervising_workflow_run_id='{}'", s(&last));
-        assert_eq!(text(&database, "transferred_from_workflow_run_id", &from).await, s(&first));
         assert_eq!(text(&database, "workflow_link_id", &from).await, s(&chain.link));
         assert_eq!(text(&database, "parent_workflow_run_id", &from).await, s(&first));
         assert_eq!(text(&database, "parent_workflow_instance_id", &from).await, "handed-parent");

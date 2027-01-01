@@ -5933,11 +5933,11 @@ async fn existing_php_database_is_refused_without_changes() {
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", database.display()))
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE migrations (migration TEXT)")
+    sqlx::query("CREATE TABLE workflow_runs (id TEXT)")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO migrations VALUES ('php-preserved')")
+    sqlx::query("INSERT INTO workflow_runs VALUES ('php-preserved')")
         .execute(&pool)
         .await
         .unwrap();

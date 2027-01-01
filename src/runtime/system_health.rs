@@ -223,9 +223,6 @@ fn routing_check(metrics: &Value) -> Value {
     let blocked = integer(&backlog["compatibility_blocked_runs"]) > 0;
     let overdue = integer(&tasks["dispatch_overdue"]);
     let claim_failed = integer(&tasks["claim_failed"]);
-    let required = workers["required_compatibility"].as_str();
-    let supporting = integer(&workers["active_workers_supporting_required"]);
-    let fleet_supports = required.is_none() || supporting > 0;
     let signals = usize::from(blocked) + usize::from(overdue > 0) + usize::from(claim_failed > 0);
     let message = match () {
         _ if signals == 0 => {
@@ -233,9 +230,6 @@ fn routing_check(metrics: &Value) -> Value {
         }
         _ if signals > 1 => {
             "Routing health is degraded: compatibility blocks, dispatch lag, or uncleared claim failures are visible in durable state."
-        }
-        _ if blocked && !fleet_supports => {
-            "One or more runs are blocked because no active worker heartbeat advertises the required compatibility marker."
         }
         _ if blocked => {
             "One or more runs are ready but waiting for a compatible worker in the active fleet."
@@ -277,10 +271,7 @@ fn routing_check(metrics: &Value) -> Value {
     data["wake_owner"] = role["wake_owner"].clone();
     data["task_dispatch_mode"] = role["task_dispatch_mode"].clone();
     data["active_worker_scopes"] = workers["active_worker_scopes"].clone();
-    data["required_compatibility"] = workers["required_compatibility"].clone();
     data["active_workers"] = workers["active_workers"].clone();
-    data["active_workers_supporting_required"] = json!(supporting);
-    data["fleet_supports_required"] = json!(fleet_supports);
     check(
         "routing_health",
         when(signals == 0),
@@ -326,29 +317,6 @@ fn replay_blocked_check(runs: &Value) -> Value {
         json!({"replay_blocked_runs": blocked,
             "oldest_replay_blocked_at": runs["oldest_replay_blocked_at"].as_str(),
             "max_replay_blocked_age_ms": integer(&runs["max_replay_blocked_age_ms"])}),
-    )
-}
-
-fn worker_compatibility_check(workers: &Value) -> Value {
-    let required = workers["required_compatibility"].as_str();
-    let supporting = integer(&workers["active_workers_supporting_required"]);
-    let data = json!({"required_compatibility": required, "active_workers": integer(&workers["active_workers"]),
-        "active_worker_scopes": integer(&workers["active_worker_scopes"]), "active_workers_supporting_required": supporting,
-        "validation_mode": "warn"});
-    if required.is_none() || supporting > 0 {
-        let message = if required.is_none() {
-            "No current v2 compatibility marker is required."
-        } else {
-            "At least one active worker heartbeat advertises the current v2 compatibility marker."
-        };
-        return check("worker_compatibility", "ok", message, CORRECTNESS, data);
-    }
-    check(
-        "worker_compatibility",
-        "warning",
-        "No active worker heartbeat advertises the current v2 compatibility marker.",
-        CORRECTNESS,
-        data,
     )
 }
 
@@ -403,7 +371,6 @@ pub(super) fn snapshot(metrics: &Value) -> Value {
         routing_check(metrics),
         durable_resume_check(metrics),
         replay_blocked_check(&metrics["runs"]),
-        worker_compatibility_check(&metrics["workers"]),
         scheduler_check(&metrics["schedules"]),
         long_poll_check(),
     ];
@@ -437,7 +404,7 @@ mod tests {
             "projections": {"run_summaries": {"needs_rebuild": 0}, "run_waits": {"needs_rebuild": 0}},
             "history": {"history_orphan_total": 0, "events": 0}, "command_contracts": {"backfill_needed_runs": 0, "actionable_backfill_needed_runs": 0},
             "tasks": {"unhealthy": 0, "dispatch_overdue": 0, "claim_failed": 0}, "backlog": {"repair_needed_runs": 0, "compatibility_blocked_runs": 0},
-            "activities": {"timeout_overdue": 0}, "matching_role": {}, "workers": {"required_compatibility": null},
+            "activities": {"timeout_overdue": 0}, "matching_role": {},
             "runs": {}, "repair": {}, "schedules": {"missed": 0}, "structural_limits": {}})
     }
 
@@ -463,7 +430,6 @@ mod tests {
                 "routing_health",
                 "durable_resume_paths",
                 "replay_blocked_runs",
-                "worker_compatibility",
                 "scheduler_role",
                 "long_poll_wake_acceleration"
             ]
@@ -471,7 +437,7 @@ mod tests {
         assert_eq!(health["status"], "ok");
         assert_eq!(
             health["categories"],
-            json!({"correctness": {"status": "ok", "check_count": 12}, "acceleration": {"status": "ok", "check_count": 1}})
+            json!({"correctness": {"status": "ok", "check_count": 11}, "acceleration": {"status": "ok", "check_count": 1}})
         );
 
         let mut overdue = quiet();

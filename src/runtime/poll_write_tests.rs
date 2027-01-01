@@ -378,8 +378,8 @@ store_methods! {
             }
             for (value,owner,instance) in children.into_iter().map(|n| (n,run_id,run["workflow_id"].as_str().unwrap()))
                 .chain([(1000000,foreign["run_id"].as_str().unwrap(),foreign["workflow_id"].as_str().unwrap())]) {
-                Self::query("INSERT INTO workflow_child_calls(parent_workflow_run_id,parent_workflow_instance_id,sequence,child_workflow_type,child_workflow_class,scheduled_at) VALUES ($1,$2,$3,'counter','counter',$4)")
-                    .bind(owner).bind(instance).bind(value).bind(DB::bind_time(super::store::now()))
+                Self::query("INSERT INTO workflow_child_calls(parent_workflow_run_id,parent_workflow_instance_id,sequence,child_workflow_type,child_workflow_class) VALUES ($1,$2,$3,'counter','counter')")
+                    .bind(owner).bind(instance).bind(value)
                     .execute(&mut *tx).await.unwrap();
             }
             // These are stored-reader controls, not admission examples for

@@ -195,7 +195,7 @@ store_methods! {
                 assert_eq!(DB::string(&after, key).unwrap(), DB::string(&before, key).unwrap(), "validation {key}");
             }
             assert_eq!(DB::number(&after, "attempt_count").unwrap(), 1);
-            for key in ["lease_expires_at", "approved_at", "rejected_at", "failed_at", "timed_out_at", "created_at", "updated_at"] {
+            for key in ["lease_expires_at", "rejected_at", "failed_at", "timed_out_at", "created_at", "updated_at"] {
                 assert_eq!(DB::optional_instant(&after, key).unwrap(), DB::optional_instant(&before, key).unwrap(), "validation {key}");
             }
         }

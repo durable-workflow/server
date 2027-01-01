@@ -122,17 +122,16 @@ store_methods! {
             (None, None) => json!({"declared_updates": []}),
         };
         let sql = if last.is_some() {
-            "UPDATE dw_run_command_contracts SET contract=$1,worker_id=$2,workflow_task_id=$3,bound_at=$4 WHERE workflow_run_id=$5"
+            "UPDATE dw_run_command_contracts SET contract=$1,worker_id=$2,bound_at=$3 WHERE workflow_run_id=$4"
         } else {
-            "INSERT INTO dw_run_command_contracts(contract,worker_id,workflow_task_id,bound_at,workflow_run_id,namespace,workflow_type) VALUES ($1,$2,$3,$4,$5,$6,$7)"
+            "INSERT INTO dw_run_command_contracts(contract,worker_id,bound_at,workflow_run_id,namespace) VALUES ($1,$2,$3,$4,$5)"
         };
         let query = Self::query(sql)
             .bind(contract.to_string())
             .bind(worker_id.as_deref())
-            .bind(DB::string(task, "id")?)
             .bind(DB::bind_time(now()))
             .bind(&run_id);
-        let query = if last.is_some() { query } else { query.bind(namespace.as_str()).bind(workflow_type.as_str()) };
+        let query = if last.is_some() { query } else { query.bind(namespace.as_str()) };
         query.execute(&mut **tx).await?;
         Ok(())
     }

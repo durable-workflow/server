@@ -99,7 +99,6 @@ const CLEANUP: &[(&str, &str, usize)] = &[
     ),
     by_instance_or_run!("workflow_updates", "workflow_instance_id", "workflow_run_id"),
     by_instance_or_run!("workflow_signal_records", "workflow_instance_id", "workflow_run_id"),
-    by_instance_or_run!("workflow_messages", "workflow_instance_id", "workflow_run_id"),
     by_instance_or_run!("workflow_child_calls", "parent_workflow_instance_id", "parent_workflow_run_id"),
     by_instance_or_run!("workflow_links", "parent_workflow_instance_id", "parent_workflow_run_id"),
     (
@@ -125,9 +124,6 @@ const CLEANUP: &[(&str, &str, usize)] = &[
     by_run!("workflow_failures"),
     by_run!("workflow_history_events"),
     by_run_or_instance!("workflow_memos"),
-    by_run_or_instance!("workflow_run_lineage_entries"),
-    by_run_or_instance!("workflow_run_timer_entries"),
-    by_run_or_instance!("workflow_run_timeline_entries"),
     by_run_or_instance!("workflow_run_waits"),
     by_run!("workflow_run_timers"),
     by_run_or_instance!("workflow_search_attributes"),
@@ -137,7 +133,6 @@ const CLEANUP: &[(&str, &str, usize)] = &[
     by_namespace!("workflow_service_operations"),
     by_namespace!("workflow_services"),
     by_namespace!("workflow_service_endpoints"),
-    by_namespace!("workflow_worker_compatibility_heartbeats"),
     by_namespace!("workflow_worker_sessions"),
     by_namespace!("workflow_worker_build_id_rollouts"),
     by_namespace!("workflow_worker_registrations"),
@@ -317,7 +312,7 @@ store_methods! {
                 references.push(reference);
             }
         }
-        if Self::scalar(DB::NAMESPACE_STREAM_REFERENCES).bind(name).bind(name).bind(name).fetch_one(&mut **tx).await? > 0 {
+        if Self::scalar(DB::NAMESPACE_MESSAGE_REFERENCES).bind(name).fetch_one(&mut **tx).await? > 0 {
             return Err(unsettled(name));
         }
         let mut targets: Vec<(String, Reference, Value)> = Vec::new();
