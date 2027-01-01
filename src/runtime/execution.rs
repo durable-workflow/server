@@ -70,7 +70,7 @@ pub struct Runtime {
     pub(crate) auth_guard: Arc<super::auth_guard::AuthGuard>,
     scheduler: Arc<TimerScheduler>,
     pub(super) signal_codec: Arc<Semaphore>,
-    exports: Arc<Semaphore>,
+    pub(super) exports: Arc<Semaphore>,
     // Codec work done while holding the transition lock takes this permit,
     // never `signal_codec`, so a transition never queues behind reads for
     // codec capacity.
