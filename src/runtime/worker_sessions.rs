@@ -1146,7 +1146,7 @@ store_methods! {
         let matches = current.is_some_and(|current| same_token(&current, token));
         if matches {
             let last = self.last_heard(tx, worker_id).await?;
-            if self.silent(last) {
+            if self.hears_again(last) {
                 self.hear(tx, self.namespace.as_ref(), worker_id, last, now()).await?;
             }
         }

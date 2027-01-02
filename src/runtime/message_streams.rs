@@ -15,6 +15,7 @@
 //! published PHP keeps it by reference and resolves it when history crosses
 //! to a worker, which native does not do yet.
 use super::validation::{self, Rule};
+use super::claims::SEEN_THROUGH;
 use super::signal_payloads::PreparedControlArguments;
 use super::store::{SignalWrite, Store, id, now};
 use super::transaction::Transaction;
@@ -627,7 +628,8 @@ where
                 &run_id,
                 task_id,
                 "SignalApplied",
-                json!({"workflow_command_id": command_id, "signal_id": signal_id, "signal_name": INTERNAL_SIGNAL}),
+                json!({"workflow_command_id": command_id, "signal_id": signal_id, "signal_name": INTERNAL_SIGNAL,
+                    SEEN_THROUGH: DB::number(run, SEEN_THROUGH)?}),
                 &command_id,
             )
             .await?;

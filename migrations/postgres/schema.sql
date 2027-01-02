@@ -801,7 +801,8 @@ CREATE TABLE public.workflow_runs (
     cancellation_delivered_at timestamp(6) without time zone,
     details_pruned_at timestamp(6) without time zone,
     cancellation_scope_recovery_until timestamp(6) without time zone,
-    last_event_at timestamp(6) without time zone
+    last_event_at timestamp(6) without time zone,
+    seen_through integer DEFAULT 0 NOT NULL
 );
 
 CREATE TABLE public.workflow_schedule_history_events (

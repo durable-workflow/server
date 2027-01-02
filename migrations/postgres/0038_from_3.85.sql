@@ -16,4 +16,7 @@ CREATE TABLE public.dw_worker_session_runs (
 
 CREATE INDEX dw_worker_session_runs_session ON public.dw_worker_session_runs USING btree (namespace, session_id);
 
+-- What the workflow knew when its last task left the run waiting.
+ALTER TABLE public.workflow_runs ADD COLUMN seen_through integer DEFAULT 0 NOT NULL;
+
 UPDATE public.dw_server_schema SET version=38 WHERE engine='rust-development';

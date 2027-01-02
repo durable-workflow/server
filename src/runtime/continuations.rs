@@ -707,33 +707,20 @@ where
         Ok(reference)
     }
 
-    /// `ContinuedRunMessageHandoff::transferInstanceScoped`: received signals
-    /// with a declared handler and accepted updates not yet applied move to
-    /// the continued run in command order, and are recorded there again.
+    /// Received signals and accepted updates that no task has applied move to the
+    /// continued run in command order, and are recorded there again. The
+    /// messages of a stream move with the stream.
     async fn transfer_messages(
         tx: &mut Transaction<'_, DB>,
         old: &str,
         next: &str,
         workflow: &str,
     ) -> Result<()> {
-        let started = Self::query("SELECT payload FROM workflow_history_events WHERE workflow_run_id=$1 AND event_type='WorkflowStarted' ORDER BY sequence LIMIT 1")
-            .bind(old).fetch_optional(&mut **tx).await?
-            .map(|row| DB::document_row(&row, "payload"))
-            .transpose()?
-            .unwrap_or_default();
-        let started = Self::run_contract(&mut **tx, old, &started).await?;
-        let contract = super::run_observation::command_contract(Some(&started));
-        let declared: Vec<&str> = contract["signals"]
-            .as_array()
-            .map(|names| names.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
         let mut messages = Vec::new();
-        for row in Self::query("SELECT * FROM workflow_signal_records WHERE workflow_run_id=$1 AND target_scope='instance' AND status='received' AND closed_at IS NULL")
-            .bind(old).fetch_all(&mut **tx).await?
+        for row in Self::query("SELECT * FROM workflow_signal_records WHERE workflow_run_id=$1 AND target_scope='instance' AND status='received' AND closed_at IS NULL AND signal_name<>$2")
+            .bind(old).bind(super::message_streams::INTERNAL_SIGNAL).fetch_all(&mut **tx).await?
         {
-            if declared.contains(&DB::string(&row, "signal_name")?.as_str()) {
-                messages.push((true, row));
-            }
+            messages.push((true, row));
         }
         for row in Self::query("SELECT * FROM workflow_updates WHERE workflow_run_id=$1 AND target_scope='instance' AND status='accepted' AND workflow_sequence IS NULL")
             .bind(old).fetch_all(&mut **tx).await?

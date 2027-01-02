@@ -800,3 +800,58 @@ async fn a_local_prefix_is_accepted_before_a_cancellation_is_delivered() {
     let recorded = history_types(&run_history(&app, &run["workflow_id"], &run["run_id"]).await);
     assert!(recorded.ends_with(&["SideEffectRecorded".to_owned(), "VersionMarkerRecorded".to_owned()]), "{recorded:?}");
 }
+
+/// Another step ends while an attempt runs that gets a retry. The workflow may
+/// wait for that step, so a worker gets a task at once. If it doesn't, the
+/// worker acknowledges that the workflow waits, and the retry comes when due
+/// (server#2410).
+#[tokio::test]
+async fn a_task_before_the_retry_is_due_ends_as_a_wait() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let registered = request_protocol(&app, "POST", "/api/worker/register",
+        json!({"worker_id":"retry-wait","task_queue":"test","runtime":"php","supported_workflow_types":["echo"],
+            "supported_activity_types":["a"],"capabilities":["cooperative_cancellation", PREPARED]}), "1.20").await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    let run = start(&app, "retry-wait").await;
+    let first = claim(&app, "retry-wait").await;
+    let schedule = || json!({"type":"schedule_activity","activity_type":"a","arguments":envelope(Payload::Array(vec![]))});
+    let scheduled = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/complete", first["task_id"].as_str().unwrap()),
+        json!({"lease_owner":first["lease_owner"],"workflow_task_attempt":first["workflow_task_attempt"],"commands":[schedule(), schedule()]}), "1.20").await;
+    assert_eq!(scheduled.0, StatusCode::OK, "{}", scheduled.1);
+    let activity = || async {
+        let polled = request_protocol(&app, "POST", "/api/worker/activity-tasks/poll",
+            json!({"worker_id":"retry-wait","task_queue":"test","timeout_seconds":2}), "1.20").await;
+        polled.1["task"].clone()
+    };
+    let (one, other) = (activity().await, activity().await);
+    redrive::complete_activity(&app, &one).await;
+
+    let task = claim(&app, "retry-wait").await;
+    let shape = descriptor(json!({"retry_policy":{"max_attempts":2,"backoff_seconds":[3]}}));
+    let (status, prepared) = prepare(&app, &task, 3, "first", shape.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    redrive::complete_activity(&app, &other).await;
+    let (status, retried) = operate(&app, &task, &prepared["activity_attempt_id"], "outcome",
+        json!({"report":{"outcome":"failed","message":"boom","exception_type":"Flaky"}})).await;
+    assert_eq!((status, retried["event_type"].clone()), (StatusCode::OK, json!("ActivityRetryScheduled")), "{retried}");
+
+    let early = claim(&app, "retry-wait").await;
+    let (status, refused) = prepare(&app, &early, 3, "second", shape.clone()).await;
+    assert_eq!((status, refused["reason"].clone()), (StatusCode::CONFLICT, json!("local_activity_retry_not_due")), "{refused}");
+    let waited = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", early["task_id"].as_str().unwrap()),
+        json!({"lease_owner":early["lease_owner"],"workflow_task_attempt":early["workflow_task_attempt"],
+            "failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}}), "1.20").await;
+    assert_eq!((waited.0, waited.1["outcome"].clone()), (StatusCode::OK, json!("waiting_for_history")), "{}", waited.1);
+
+    let mut due = Value::Null;
+    for _ in 0..5 {
+        due = claim(&app, "retry-wait").await;
+        if !due.is_null() { break }
+    }
+    assert_eq!(due["workflow_task_attempt"], 1, "{due}");
+    let (status, second) = prepare(&app, &due, 3, "second", shape).await;
+    assert_eq!((status, second["attempt_number"].clone()), (StatusCode::OK, json!(2)), "{second}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    assert!(!history_types(&history).iter().any(|kind| kind == "WorkflowTaskFailed"), "{history}");
+}
