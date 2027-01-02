@@ -445,6 +445,41 @@ async fn a_stale_owners_workflow_task_claim_is_refused_and_recovered() {
     assert_eq!(heartbeat["reason"], "worker_registration_superseded", "{heartbeat}");
 }
 
+/// A worker that is busy or stops may send no heartbeat for longer than the
+/// Server waits for one. As long as it renews its task, nobody else gets it.
+#[tokio::test]
+async fn a_worker_that_only_renews_its_task_keeps_it() {
+    if !server_windows("worker_poll_fence::a_worker_that_only_renews_its_task_keeps_it") {
+        return;
+    }
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register_for(&app, "busy", "q").await;
+    register_for(&app, "other", "q").await;
+    start_run(&app, "q", "long").await;
+    let task = poll_for(&app, "busy", "q", 0).await["task"].clone();
+    let renew = format!("/api/worker/workflow-tasks/{}/heartbeat", task["task_id"].as_str().unwrap());
+    let claim = json!({"lease_owner":"busy","workflow_task_attempt":task["workflow_task_attempt"]});
+    let at = |age: i64| (chrono::Utc::now() - chrono::Duration::seconds(age)).format("%Y-%m-%d %H:%M:%S").to_string();
+    // The worker was frozen for 18 seconds. Then it renews every 10 seconds.
+    let mut silence = 18;
+    for _ in 0..4 {
+        let heard = at(silence);
+        database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET last_heartbeat_at='{heard}' WHERE worker_id='busy'"))).await;
+        let other = poll_for(&app, "other", "q", 0).await;
+        assert!(other["task"].is_null(), "after {silence} seconds: {other}");
+        let (status, body) = request(&app, "POST", &renew, claim.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sql = format!("SELECT worker_id,worker_id FROM workflow_worker_registrations WHERE worker_id='busy' AND last_heartbeat_at>'{heard}'");
+        silence = if text_rows(&database, &sql, &sql, &sql).await.is_empty() { silence + 10 } else { 10 };
+    }
+
+    // One that renews nothing is gone after 30 seconds, as before.
+    database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_worker_registrations SET last_heartbeat_at='{}' WHERE worker_id='busy'", at(32)))).await;
+    let taken = poll_for(&app, "other", "q", 1).await;
+    assert_eq!(taken["task"]["workflow_task_attempt"], 2, "{taken}");
+}
+
 async fn register_for(app: &Router, worker: &str, queue: &str) {
     let (status, body) = request(app, "POST", "/api/worker/register", json!({"worker_id":worker,"task_queue":queue,
         "runtime":"php","supported_workflow_types":["echo"],"supported_activity_types":["act"]})).await;
