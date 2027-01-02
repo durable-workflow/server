@@ -1,0 +1,48 @@
+name: Candidate of Server 3.86.0
+on:
+  push:
+    branches: [general/ci-only-rc-386]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # The candidate, without this commit.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          ref: 89598666a54f2d5ccb17e183a059b3487beec57e
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4
+      - id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7
+        with:
+          context: .
+          file: Dockerfile.native
+          platforms: linux/amd64
+          provenance: false
+          push: false
+          outputs: type=docker,dest=/tmp/image.tar
+          build-args: |
+            CARGO_BUILD_JOBS=4
+            DW_SERVER_VERSION=3.86.0
+          tags: general-srv374-386:rc6
+          labels: |
+            org.opencontainers.image.revision=89598666a54f2d5ccb17e183a059b3487beec57e
+            io.durable-workflow.pulls-since-3.85.0=#2412, #2414, #2417, #2418, #2420, #2421, #2422, #2405 and #2410
+      - name: Name the image
+        env:
+          MANIFEST: ${{ steps.build.outputs.digest }}
+          CONFIG: ${{ steps.build.outputs.imageid }}
+        run: |
+          git log -1 --format='commit %H %s'
+          echo "manifest $MANIFEST"
+          echo "config $CONFIG"
+      - run: gzip -1 /tmp/image.tar
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: image
+          path: /tmp/image.tar.gz
+          retention-days: 14
