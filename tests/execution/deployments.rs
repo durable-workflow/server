@@ -13,6 +13,22 @@ async fn pin_of(app: &Router, workflow: &str) -> Value {
     request(app, "GET", &format!("/api/workflows/{workflow}"), Value::Null).await.1["compatibility"].clone()
 }
 
+// Times of promotions are whole seconds, and another Server's clock can be
+// ahead. New runs still get the build that was promoted last.
+#[tokio::test]
+async fn the_build_promoted_last_is_the_one_for_new_runs() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register_build(&app, "v1-worker", "v1").await;
+    register_build(&app, "v2-worker", "v2").await;
+    for (run, build) in ["v2", "v1", "v2", "v1"].into_iter().enumerate() {
+        let (status, promoted) = request(&app, "POST", &format!("{QUEUE}/promote"), json!({"build_id": build})).await;
+        assert_eq!((status, &promoted["new_start_selected"]), (StatusCode::OK, &json!(true)), "{promoted}");
+        start(&app, &format!("run-{run}")).await;
+        assert_eq!(pin_of(&app, &format!("run-{run}")).await, build);
+    }
+}
+
 // Published PHP 2.11.1's build-id lifecycle: promotion pins new starts, a
 // drained build's workers are refused polls, a queue whose workers all drain
 // refuses starts, and each refusal names its blockage.

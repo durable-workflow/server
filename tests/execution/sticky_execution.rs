@@ -163,6 +163,32 @@ async fn a_suffix_worker_gets_only_the_events_after_its_cached_boundary() {
     assert_eq!(second["history_last_sequence"], json!(suffix.last().unwrap()), "{second}");
 }
 
+// Server #2431: another Server's clock can give the older of two tasks the
+// higher ID. The worker then got history again that it had kept.
+#[tokio::test]
+async fn the_boundary_of_the_last_task_counts_and_not_of_the_highest_id() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    suffix_worker(&app, "suffix-a").await;
+    start(&app, "suffix").await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let task = poll(&app, "suffix-a", "workflow").await;
+        let last = task["history_last_sequence"].clone();
+        let mut sticky = claim(&task, "suffix-a", 300);
+        sticky["history_last_sequence"] = last.clone();
+        let (status, body) = complete_sticky(&app, &task, sticky).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tasks.push((task, last));
+        signal(&app, "suffix").await;
+    }
+    assert!(tasks[0].1.as_i64() < tasks[1].1.as_i64());
+    two_clocks::from_two_servers(&database, &tasks[0].0).await;
+    let third = poll(&app, "suffix-a", "workflow").await;
+    assert_eq!(third["sticky_replay_mode"], "sticky_hit_expected", "{third}");
+    assert_eq!(third["history_after_sequence"], tasks[1].1, "{third}");
+}
+
 #[tokio::test]
 async fn only_suffix_workers_report_or_receive_a_boundary() {
     let database = TestDatabase::new().await;

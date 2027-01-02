@@ -607,7 +607,11 @@ where
                     .filter(|worker| worker.heartbeated && cohort.admits(worker.build_id.as_deref()))
                     .filter_map(|worker| worker.workflow_types.as_array())
                     .flatten().filter_map(Value::as_str).collect();
-                let at = second();
+                // New runs get the build that was promoted last. So this one is later than the
+                // others, also within one second, or if another Server's clock is ahead.
+                let others = Self::rollouts(tx, namespace, task_queue).await?.into_iter()
+                    .filter(|other| other.key != key(build)).filter_map(|other| other.promoted_at).max();
+                let at = others.map_or_else(second, |last| second().max(last + chrono::Duration::seconds(1)));
                 let rollout = Self::upsert(tx, namespace, task_queue, build, |row| {
                     row.drain_intent = ACTIVE.to_owned();
                     row.drained_at = None;

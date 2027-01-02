@@ -35,6 +35,16 @@ pub(super) fn order_of_claims(payload: Option<&Value>) -> i64 {
     payload.and_then(|payload| payload[CLAIM_KEY][CLAIM_HISTORY_CUT].as_i64()).unwrap_or(i64::MAX)
 }
 
+/// The latest of a run's tasks that were handed out at the same time, with its payload.
+pub(super) fn last_claim<T>(tasks: Vec<T>, payload: impl Fn(&T) -> Result<Option<Value>>) -> Result<Option<(T, Option<Value>)>> {
+    let tasks: Vec<_> = tasks.into_iter().map(|task| payload(&task).map(|payload| (task, payload))).collect::<Result<_>>()?;
+    Ok(tasks.into_iter().max_by_key(|(_, payload)| order_of_claims(payload.as_ref())))
+}
+
+/// More than one at the same time: see [`last_claim`].
+pub(super) const LAST_FINISHED_SQL: &str = "SELECT payload FROM workflow_tasks WHERE workflow_run_id=$1 AND task_type='workflow' AND status='completed' \
+    AND leased_at=(SELECT MAX(leased_at) FROM workflow_tasks WHERE workflow_run_id=$2 AND task_type='workflow' AND status='completed')";
+
 /// On the run and on each application: the last history event that the workflow
 /// knew when its last task left the run waiting. An SDK needs it to place the
 /// message (`docs/contracts/workflow-messages.md`).
