@@ -1,6 +1,6 @@
 # SQLx MySQL driver patches
 
-This directory contains the official `sqlx-mysql` 0.9.0 crate with seven scoped
+This directory contains the official `sqlx-mysql` 0.9.0 crate with eight scoped
 patches. Its published archive has
 SHA-256
 `90b8020fe17c5f2c245bfa2505d7ef59c5604839527c740266ad2214acebea27` and VCS
@@ -64,6 +64,18 @@ All upstream source is retained. The source-code changes are in
 The packaged license-reference files are replaced with the full MIT and
 Apache license texts from the same upstream commit. This file records the
 patch; no upstream release is represented as containing it.
+
+## A command in several segments goes out at once
+
+A command with a large value leaves in several TCP segments. Nagle's algorithm
+held the last one until the server's delayed acknowledgement, so each such
+statement took about 40 ms. `MySqlConnection::establish` now opens the TCP
+connection itself and sets `TCP_NODELAY` on it. This adds `tokio` with its
+`net` feature to the crate's dependencies; SQLx's own `connect_tcp` offers no
+way to set the option.
+
+`qualification_a_large_value_is_written_at_once` fails with the published
+driver and passes with this change.
 
 ## Protocol failures during connection setup are tagged
 
