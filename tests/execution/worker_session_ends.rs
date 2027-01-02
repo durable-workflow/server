@@ -386,6 +386,32 @@ async fn a_running_activity_keeps_its_session() {
     assert_eq!(renew(&app, worker, "busy").await.1, "session_not_active");
 }
 
+/// An abandoned activity outlasts its workflow. A closed session's ID isn't
+/// free before it has ended, so it never meets the next session of that ID.
+#[tokio::test]
+async fn a_running_activity_keeps_the_id_of_its_closed_session() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let worker = "cleanup-worker";
+    register(&app, worker, 1).await;
+    let session = json!({"session_id":"busy"});
+    let cancelled = abandoned_activities::abandon_then_cancel(&app, "abandons", json!({"worker_session":session}), false, true).await;
+    assert_eq!(close(&app, worker, "busy", Value::Null).await.0, StatusCode::OK);
+    let create = || request(&app, "POST", "/api/worker/sessions", json!({"worker_id":worker,"session_id":"busy"}));
+    assert_eq!(create().await.1["reason"], "session_closed", "its activity still runs");
+    complete(&app, &cancelled.abandoned).await;
+
+    // The next session has all its places, and nothing of the old activity reaches it.
+    use_once(&app, worker, "next", &session).await;
+    let before = request(&app, "GET", "/api/worker-sessions/busy", Value::Null).await.1;
+    let (status, late) = request(&app, "POST", &format!("/api/worker/activity-tasks/{}/heartbeat", cancelled.abandoned["task_id"].as_str().unwrap()),
+        json!({"lease_owner":cancelled.abandoned["lease_owner"],"activity_attempt_id":cancelled.abandoned["activity_attempt_id"]})).await;
+    assert_ne!((status, &late["heartbeat_recorded"]), (StatusCode::OK, &json!(true)), "{late}");
+    assert_eq!(request(&app, "GET", "/api/worker-sessions/busy", Value::Null).await.1, before);
+    step(&app, worker, &session).await;
+    assert_eq!(poll(&app, worker, "activity").await["worker_session"]["status"], "active");
+}
+
 /// A worker that stops sends no heartbeat any more, but it finishes its
 /// activity. As long as it renews the session, nobody else gets that one.
 #[tokio::test]
