@@ -378,8 +378,8 @@ pub(super) trait Backend: Database {
     }
     const HISTORY_SEQUENCE_MAX: i64 = i64::MAX;
     const HISTORY_ADVANCE_RETURNS_ROW: bool = true;
-    const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE id=$1 AND last_history_sequence>=0 AND last_history_sequence<$2 RETURNING last_history_sequence";
-    const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+$1 WHERE id=$2 AND last_history_sequence>=0 AND last_history_sequence<=$3 RETURNING last_history_sequence";
+    const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1,last_event_at=$1 WHERE id=$2 AND last_history_sequence>=0 AND last_history_sequence<$3 RETURNING last_history_sequence";
+    const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+$1,last_event_at=$2 WHERE id=$3 AND last_history_sequence>=0 AND last_history_sequence<=$4 RETURNING last_history_sequence";
     // A run's activity history in sequence order, read as a stream so one
     // event at a time is decoded (Server #1691), with each payload's stored
     // size for the listing page's 8 MiB budget. A payload over that budget
@@ -589,8 +589,8 @@ impl Backend for Sqlite {
     // JOIN keeps the order of the tables.
     const TASKS_BY_TYPE: &str = "workflow_tasks t INDEXED BY dw_workflow_tasks_type";
     const WITH_RUNS: &str = " CROSS JOIN workflow_runs r";
-    const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1 WHERE id=$1 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<$2 RETURNING last_history_sequence";
-    const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+$1 WHERE id=$2 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<=$3 RETURNING last_history_sequence";
+    const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+1,last_event_at=$1 WHERE id=$2 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<$3 RETURNING last_history_sequence";
+    const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=last_history_sequence+$1,last_event_at=$2 WHERE id=$3 AND typeof(last_history_sequence)='integer' AND last_history_sequence>=0 AND last_history_sequence<=$4 RETURNING last_history_sequence";
     type EncodedInteger = Option<i64>;
     type EncodedFloat = Option<f64>;
     type EncodedFlag = Option<bool>;
@@ -921,8 +921,8 @@ impl Backend for MySql {
     const RELEASES_SAVEPOINTS: bool = false;
     const HISTORY_SEQUENCE_MAX: i64 = u32::MAX as i64;
     const HISTORY_ADVANCE_RETURNS_ROW: bool = false;
-    const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=LAST_INSERT_ID(last_history_sequence+1) WHERE id=$1 AND last_history_sequence>=0 AND last_history_sequence<$2";
-    const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=LAST_INSERT_ID(last_history_sequence+$1) WHERE id=$2 AND last_history_sequence>=0 AND last_history_sequence<=$3";
+    const HISTORY_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=LAST_INSERT_ID(last_history_sequence+1),last_event_at=$1 WHERE id=$2 AND last_history_sequence>=0 AND last_history_sequence<$3";
+    const HISTORY_BATCH_ADVANCE_SQL: &str = "UPDATE workflow_runs SET last_history_sequence=LAST_INSERT_ID(last_history_sequence+$1),last_event_at=$2 WHERE id=$3 AND last_history_sequence>=0 AND last_history_sequence<=$4";
     fn advanced_history_sequence(result: &Self::QueryResult) -> Option<i64> {
         i64::try_from(result.last_insert_id()).ok()
     }

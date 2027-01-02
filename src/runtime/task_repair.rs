@@ -762,7 +762,7 @@ where
             .filter(|count| *count <= DB::REPAIR_COUNTER_MAX)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
         let outcome = if repair.task.is_some() { "repair_dispatched" } else { "repair_not_needed" };
-        let timestamp = now();
+        let timestamp = Self::event_time(tx, &run_id, now()).await?;
         let command_id = id();
         // Generic repair keeps its original instance target. An explicit retry
         // repair also records the requested run and the caller's request key.

@@ -22,16 +22,18 @@
 //!   that no write to these tables bypasses it.
 //! - **Known writes patch instead.** The new state of these writes is fully
 //!   determined by what they write, so the entry is patched in place:
-//!   - the history sequence allocator sets `last_history_sequence`, which
-//!     also comes from `Transaction::history_sequences`;
+//!   - the history sequence allocator sets `last_history_sequence` and
+//!     `last_event_at`, which also come from `Transaction::history_sequences`
+//!     and `event_times`;
 //!   - [`RUN_WAITING_SQL`] sets `status`;
-//!   - [`RUN_STICKY_SQL`] sets `sticky_worker_id` and `sticky_until`.
+//!   - [`RUN_STICKY_SQL`] sets `sticky_worker_id` and `sticky_until`;
+//!   - [`RUN_HANDED_OUT_SQL`] sets `last_event_at`.
 //!
 //!   Where the backend patches rows ([`Backend::PATCHES_ROWS`]: MySQL,
 //!   MariaDB and PostgreSQL), the cached row is replaced by a copy holding
 //!   the written values and is still served whole. On SQLite a cached row
-//!   whose counter or status differs is never served whole, and a sticky
-//!   write drops the run's entry.
+//!   whose counter, status or last time differs is never served whole, and a
+//!   sticky write drops the run's entry.
 //! - **Savepoints.** A continuation savepoint restores the snapshot with the
 //!   transaction's other caches; a rolled-back poll claim clears it.
 //! - **Checked.** In debug and test builds every hit also performs the real
@@ -56,6 +58,9 @@ pub(super) const RUN_WAITING_SQL: &str = "UPDATE workflow_runs SET status='waiti
 /// The sticky affinity write, patched into the snapshot. It is executed only
 /// by [`Store::record_run_sticky`].
 pub(super) const RUN_STICKY_SQL: &str = "UPDATE workflow_runs SET sticky_worker_id=$1,sticky_until=$2 WHERE id=$3";
+/// The time a workflow task was handed out at, patched into the snapshot. It is
+/// executed only by [`Store::record_run_handed_out`].
+pub(super) const RUN_HANDED_OUT_SQL: &str = "UPDATE workflow_runs SET last_event_at=$1 WHERE id=$2";
 
 /// A value a known write stores, for [`Backend::patch_column`].
 #[derive(Clone, Copy, Debug)]
@@ -166,7 +171,9 @@ pub(super) fn writes_cached_table<DB: Backend>(sql: &str) -> bool {
 /// [`writes_cached_table`] applied to each cached table it names.
 pub(super) fn written_kinds<DB: Backend>(sql: &str) -> [bool; KINDS] {
     let mut kinds = [false; KINDS];
-    if sql == DB::HISTORY_ADVANCE_SQL || sql == DB::HISTORY_BATCH_ADVANCE_SQL || sql == RUN_WAITING_SQL || sql == RUN_STICKY_SQL {
+    if sql == DB::HISTORY_ADVANCE_SQL || sql == DB::HISTORY_BATCH_ADVANCE_SQL || sql == RUN_WAITING_SQL || sql == RUN_STICKY_SQL
+        || sql == RUN_HANDED_OUT_SQL
+    {
         return kinds;
     }
     // Most statements are reads. They aren't worth taking apart.
@@ -222,11 +229,14 @@ struct RunEntry<R> {
     row: Arc<R>,
     /// The status this transaction wrote after reading `row`.
     status: Option<&'static str>,
+    /// This transaction handed out a task after reading `row`, whose
+    /// `last_event_at` is older.
+    handed_out: bool,
 }
 
 impl<R> Clone for RunEntry<R> {
     fn clone(&self) -> Self {
-        Self { row: self.row.clone(), status: self.status }
+        Self { row: self.row.clone(), status: self.status, handed_out: self.handed_out }
     }
 }
 
@@ -306,6 +316,11 @@ impl<DB: Backend> Snapshot<DB> {
         true
     }
 
+    /// The run's row, if this transaction has read it already.
+    pub(super) fn run_row(&mut self, run_id: &str) -> Option<Arc<DB::Row>> {
+        self.run(run_id).map(|entry| entry.row)
+    }
+
     fn run(&mut self, run_id: &str) -> Option<RunEntry<DB::Row>> {
         if !self.current(RUNS) {
             return None;
@@ -315,7 +330,7 @@ impl<DB: Backend> Snapshot<DB> {
 
     fn seed_run(&mut self, run_id: &str, row: Arc<DB::Row>, before: u64) {
         if self.admit(RUNS, before) {
-            self.runs.insert(run_id.to_owned(), RunEntry { row, status: None });
+            self.runs.insert(run_id.to_owned(), RunEntry { row, status: None, handed_out: false });
         }
     }
 
@@ -337,10 +352,12 @@ impl<DB: Backend> Snapshot<DB> {
         }
     }
 
-    /// The history allocator advanced `run_id`'s counter to `last`. A row
+    /// The history allocator advanced `run_id`'s counter to `last`, `at` this
+    /// time. A row
     /// that cannot be patched is not served whole while the counters differ.
-    pub(super) fn run_history_advanced(&mut self, run_id: &str, last: i64) {
+    pub(super) fn run_history_advanced(&mut self, run_id: &str, last: i64, at: chrono::DateTime<chrono::Utc>) {
         if self.current(RUNS) {
+            self.patch_run(run_id, "last_event_at", ColumnValue::Time(Some(at)));
             self.patch_run(run_id, "last_history_sequence", ColumnValue::Integer(last));
         }
     }
@@ -369,6 +386,15 @@ impl<DB: Backend> Snapshot<DB> {
                 && self.patch_run(run_id, "sticky_until", ColumnValue::Time(until)))
         {
             self.runs.remove(run_id);
+        }
+    }
+
+    /// [`RUN_HANDED_OUT_SQL`] ran for `run_id`.
+    fn run_handed_out(&mut self, run_id: &str, at: chrono::DateTime<chrono::Utc>) {
+        if self.current(RUNS) && !self.patch_run(run_id, "last_event_at", ColumnValue::Time(Some(at)))
+            && let Some(entry) = self.runs.get_mut(run_id)
+        {
+            entry.handed_out = true;
         }
     }
 
@@ -464,7 +490,7 @@ store_methods! {
             return Ok(None);
         };
         // A row is served whole only while every column is current.
-        if entry.status.is_some() {
+        if entry.status.is_some() || entry.handed_out {
             return Ok(None);
         }
         if let Some(remembered) = tx.history_sequences.get(run_id)
@@ -551,6 +577,15 @@ store_methods! {
     ) -> Result<()> {
         Self::query(RUN_STICKY_SQL).bind(owner).bind(DB::optional_time(until)).bind(run_id).execute(&mut **tx).await?;
         tx.snapshot.run_sticky(run_id, owner, until);
+        Ok(())
+    }
+
+    /// [`RUN_HANDED_OUT_SQL`]: when a workflow task of the run is handed out.
+    /// The workflow goes on with this time, so no later event is older.
+    /// Patched into the snapshot.
+    pub(super) async fn record_run_handed_out(tx: &mut Transaction<'_, DB>, run_id: &str, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        Self::query(RUN_HANDED_OUT_SQL).bind(DB::bind_time(at)).bind(run_id).execute(&mut **tx).await?;
+        tx.snapshot.run_handed_out(run_id, at);
         Ok(())
     }
 

@@ -57,7 +57,7 @@ store_methods! {
         assert_eq!(DB::number(&row.unwrap(), "last_history_sequence").unwrap(), remembered);
         assert_eq!(counts.count(RUN_ROW_SQL), reread);
         // A batch allocation too, on a row already patched once.
-        Self::allocate_history_sequences(&mut tx, run_id, 2).await.unwrap();
+        Self::allocate_history_sequences(&mut tx, run_id, 2, super::store::now()).await.unwrap();
         let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
         assert_eq!(DB::number(&row.unwrap(), "last_history_sequence").unwrap(), remembered + 2);
         assert_eq!(counts.count(RUN_ROW_SQL), reread);
@@ -73,6 +73,13 @@ store_methods! {
             assert_eq!(DB::optional_instant(&row, "sticky_until").unwrap(), until);
             assert_eq!(counts.count(RUN_ROW_SQL), reread);
         }
+
+        // So does the time at which a task was handed out.
+        let at = super::store::now();
+        Self::record_run_handed_out(&mut tx, run_id, at).await.unwrap();
+        let (row, counts) = super::sql_counts::measure(Self::run_row(&mut tx, run_id)).await;
+        assert_eq!(DB::optional_instant(&row.unwrap(), "last_event_at").unwrap().map(super::cooperative::timestamp), Some(super::cooperative::timestamp(at)));
+        assert_eq!(counts.count(RUN_ROW_SQL), reread);
 
         // A registration write drops registrations, not run rows.
         Self::query("UPDATE workflow_worker_registrations SET process_metrics=$1 WHERE namespace=$2 AND worker_id=$3")
@@ -227,6 +234,7 @@ fn writes_to_cached_tables_are_recognized() {
         "UPDATE workflow_runs_archive SET x=1",
         run_snapshot::RUN_WAITING_SQL,
         run_snapshot::RUN_STICKY_SQL,
+        run_snapshot::RUN_HANDED_OUT_SQL,
     ] {
         assert!(!writes(sql), "{sql}");
     }
@@ -349,6 +357,7 @@ fn every_cached_table_write_is_observed() {
             assert!(!source.contains("RUN_WAITING_SQL"), "{path}: use Store::mark_run_waiting");
             assert!(!source.contains(&format!("\"{}\"", run_snapshot::RUN_STICKY_SQL)), "{path}: use Store::record_run_sticky");
             assert!(!source.contains("RUN_STICKY_SQL"), "{path}: use Store::record_run_sticky");
+            assert!(!source.contains("RUN_HANDED_OUT_SQL"), "{path}: use Store::record_run_handed_out");
         }
         if !matches!(path.as_str(), "runtime/run_snapshot.rs" | "runtime/backend.rs" | "runtime/store.rs") {
             assert!(!source.contains("HISTORY_ADVANCE_SQL") && !source.contains("HISTORY_BATCH_ADVANCE_SQL"),

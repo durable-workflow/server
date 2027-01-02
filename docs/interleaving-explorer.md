@@ -197,7 +197,8 @@ search. A test also checks that the nightly jobs together run every scenario.
   execution on a networked backend creates and migrates its own database.
   That takes about 0.85 s on PostgreSQL and about 10 s on MySQL, against
   0.19 s on SQLite. For that reason PostgreSQL explores 25% of the SQLite
-  budget, and MySQL and MariaDB 5% each. Lines about MariaDB in a job's log say
+  budget, and MySQL and MariaDB 5% each. The MariaDB job explores two Servers,
+  whose clocks are three seconds apart. Lines about MariaDB in a job's log say
   `mysql`, because both use the same driver. The scenarios are split over parallel jobs so that each
   stays well below the time limit of five hours.
 
@@ -208,6 +209,7 @@ search. A test also checks that the nightly jobs together run every scenario.
 | `DW_EXPLORER_SEED` | changes the walk seeds |
 | `DW_EXPLORER_STATES`, `DW_EXPLORER_WALKS` | set one budget for every scenario |
 | `DW_EXPLORER_SCALE` | scales every budget, as a percentage |
+| `DW_EXPLORER_CLOCKS` | explores two Servers on one database: `3000` gives the one that hands out tasks a clock 3 seconds ahead of the one that gets everything else |
 | `DW_EXPLORER_SKIP` | turns invariants off by name, to look past a known finding |
 | `DW_EXPLORER_KEEP` | keeps each SQLite database and prints where it is |
 

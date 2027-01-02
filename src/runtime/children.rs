@@ -628,6 +628,7 @@ where
         {
             return Ok(());
         }
+        let closed_at = Self::event_time(tx, &parent_run, closed_at).await?;
         let (status, event_type) = match resolution {
             ChildResolution::Completed(_) => ("completed", "ChildRunCompleted"),
             ChildResolution::Cancelled(_) => ("cancelled", "ChildRunCancelled"),

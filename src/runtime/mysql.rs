@@ -67,16 +67,16 @@ impl Flavor {
             (name.to_owned(), format!("CREATE TABLE `{}", &statement[..end]))
         }).collect()
     }
-    /// The schema of Server 3.82.0 to 3.84.0.
+    /// The schema of Server 3.85.0.
     fn previous(self) -> &'static Previous {
         match self {
             Self::MySql => &Previous {
-                version: 36,
-                checksum: "a8a9ea1de8fd0eb7edab308755b899dce93fe6b9ed7470f281d153566418d62e629c31b31196121277209690c2861a4b",
+                version: 37,
+                checksum: "d1ee50fe705243fd181d48b6bbbf5fc817e0bc342c280b24a02782b338c519ccad7276c5294993f56991115532199264",
             },
             Self::MariaDb => &Previous {
-                version: 36,
-                checksum: "4ec6607f7bc0e9be85c87261876efe4392aa9d08ee94b3007c24bb3d73e2d372c97d7c7db91e29fdacd523ba26a0e4ce",
+                version: 37,
+                checksum: "e783dcfafabc3c4c721bd497afe169b442c0019021671fa8894f2b5e65dd0ee0aa877a9c1d4e293595792adbbdc909d7",
             },
         }
     }
@@ -296,7 +296,7 @@ async fn preflight(connection: &mut MySqlConnection, flavor: Flavor) -> Result<(
 
 /// The step from the previous schema, one statement per line. Each changes one
 /// table, at once or not at all.
-const STEP: &str = include_str!("../../migrations/mysql/0037_from_3.82.sql");
+const STEP: &str = include_str!("../../migrations/mysql/0038_from_3.85.sql");
 
 fn changes() -> impl Iterator<Item = &'static str> {
     STEP.lines().filter_map(|line| line.strip_suffix(';'))
@@ -1758,9 +1758,6 @@ mod tests {
                 connection.execute(AssertSqlSafe(statement)).await.unwrap();
             }
         }
-        for statement in super::super::task_candidates_tests::LOST_ACTIVITIES.split_terminator(';') {
-            connection.execute(statement).await.unwrap();
-        }
         for statement in [
             "INSERT INTO workflow_namespaces(name,description) VALUES ('kept','from before')".to_owned(),
             format!("UPDATE dw_server_schema SET version={},bootstrap_checksum=X'{}'", previous.version, previous.checksum),
@@ -1782,8 +1779,6 @@ mod tests {
         MySqlStorage::check(db.options.clone()).await.unwrap();
         let kept: Vec<String> = sqlx::query_scalar("SELECT description FROM workflow_namespaces WHERE name='kept'").fetch_all(&mut *connection).await.unwrap();
         assert_eq!(kept, ["from before"]);
-        let tasks: Vec<String> = sqlx::query_scalar(super::super::task_candidates_tests::TASKS_AFTER).fetch_all(&mut *connection).await.unwrap();
-        assert_eq!(tasks, super::super::task_candidates_tests::TASKS_EXPECTED);
         assert_eq!(upgrade(db.options.clone()).await.unwrap().1, VERSION, "a second run only checks");
     }
 

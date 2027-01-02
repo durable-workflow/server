@@ -6,12 +6,13 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Server #1683: the full run reads a v2 step still makes with the run
 /// snapshot on. Where the backend patches rows, the step reads its run once:
-/// its history, status and sticky writes are patched into the cached row.
-/// Elsewhere it reads the run again after each made the row stale.
+/// its history, status and sticky writes and the time it hands a task out at
+/// are patched into the cached row. Elsewhere it reads the run again after each
+/// made the row stale.
 /// With `DW_ASYNC_RUN_SUMMARY` the commit's projection, the last reread,
 /// moves to the projector.
 const fn run_rows<DB: super::backend::Backend>(deferred: bool) -> usize {
-    if DB::PATCHES_ROWS { 1 } else if deferred { 3 } else { 4 }
+    if DB::PATCHES_ROWS { 1 } else if deferred { 4 } else { 5 }
 }
 /// And its registration reads, incarnation token included.
 const REGISTRATIONS: usize = 1;
@@ -354,7 +355,7 @@ store_methods! {
         tx.remembered_events = Some(Vec::new());
         Self::append(&mut tx, run_id, "SideEffectRecorded", json!({"result":"remembered"}), None, None).await.unwrap();
         // A batch allocation, as local activities write, is remembered too.
-        Self::allocate_history_sequences(&mut tx, run_id, 2).await.unwrap();
+        Self::allocate_history_sequences(&mut tx, run_id, 2, super::store::now()).await.unwrap();
         assert_eq!(tx.history_sequences.get(run_id), Some(&(start + 4)));
         let remembered = tx.remembered_events.as_ref().unwrap();
         assert_eq!(remembered.len(), 1);

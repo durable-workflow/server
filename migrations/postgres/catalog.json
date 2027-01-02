@@ -527,6 +527,7 @@
   ["column", "workflow_runs.import_source", {"type": "character varying(64)", "default": null, "identity": "", "not_null": false, "collation": "default", "generated": ""}],
   ["column", "workflow_runs.imported_at", {"type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_runs.last_command_sequence", {"type": "integer", "default": "0", "identity": "", "not_null": true, "collation": null, "generated": ""}],
+  ["column", "workflow_runs.last_event_at", {"type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_runs.last_history_sequence", {"type": "integer", "default": "0", "identity": "", "not_null": true, "collation": null, "generated": ""}],
   ["column", "workflow_runs.last_progress_at", {"type": "timestamp(6) without time zone", "default": null, "identity": "", "not_null": false, "collation": null, "generated": ""}],
   ["column", "workflow_runs.message_cursor_position", {"type": "integer", "default": "0", "identity": "", "not_null": true, "collation": null, "generated": ""}],

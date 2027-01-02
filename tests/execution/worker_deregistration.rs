@@ -408,8 +408,8 @@ async fn completed_receipt_survives_restart_and_preserves_replacement_original_l
     let runtime = database.open().await.unwrap();
     let app = router(runtime.clone());
     assert_eq!(
-        deregister(&app, worker, &original).await,
-        receipt,
+        untimed(deregister(&app, worker, &original).await),
+        untimed(receipt.clone()),
         "replay completed token before inspecting replacement"
     );
     assert_eq!(
@@ -679,7 +679,7 @@ async fn independent_nodes_commit_one_shutdown_receipt_and_one_original_repair()
         deregister(&b, "concurrent-worker", &registration)
     );
     assert_eq!(left.0, StatusCode::OK, "{}", left.1);
-    assert_eq!(right, left);
+    assert_eq!(untimed(right), untimed(left.clone()));
     assert_eq!(left.1["recovered_workflow_task_count"], 1);
     let history = run_history(&a, &root["workflow_id"], &root["run_id"]).await;
     assert_eq!(history.as_array().unwrap().len(), 3);

@@ -130,7 +130,7 @@ async fn a_timer_delivery_at_a_timed_waits_timeout_is_a_shape_mismatch() {
     let root = cooperative_poll(&app, "workflow").await;
     let before = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
     let wrong = deliver_at(&app, &root, &request_id, 1, "timer").await;
-    assert_eq!(wrong, (StatusCode::CONFLICT, refused_delivery(&root, &run["run_id"], "cancellation_delivery_shape_mismatch")));
+    assert_eq!(untimed(wrong), (StatusCode::CONFLICT, refused_delivery(&root, &run["run_id"], "cancellation_delivery_shape_mismatch")));
     assert_eq!(run_history(&app, &run["workflow_id"], &run["run_id"]).await, before);
     assert_eq!(task_retry::rows(&database, "SELECT COUNT(*) FROM workflow_run_timers WHERE status='pending'").await, 1);
     let delivered = deliver_at(&app, &root, &request_id, 1, "condition").await;

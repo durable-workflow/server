@@ -462,9 +462,10 @@ where
             });
         let terminal = non_retryable || activity_attempts::exhausted(&policy, count);
         let backoff = activity_attempts::wait_after(&policy, count);
-        let closed_at = now();
+        let at = now();
+        let closed_at = Self::event_time(&mut tx, &run_id, at).await?;
         let available = chrono::Duration::try_seconds(backoff)
-            .and_then(|duration| closed_at.checked_add_signed(duration))
+            .and_then(|duration| at.checked_add_signed(duration))
             .ok_or_else(|| {
                 refuse(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -766,8 +767,9 @@ store_methods! {
         if kind == "ActivityStarted" && !left_out.is_empty() {
             payload["attempts_not_recorded"] = json!({"first": left_out.start, "last": left_out.end - 1});
         }
-        let sequence = Self::allocate_history_sequence(tx, run_id).await?;
-        Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, None, false).await?;
+        let at = Self::event_time(tx, run_id, now()).await?;
+        let sequence = Self::allocate_history_sequence(tx, run_id, at).await?;
+        Self::record_allocated(tx, run_id, sequence, &kind, payload, task.as_deref(), None, at, false).await?;
         Ok(())
     }
 

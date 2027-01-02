@@ -18,7 +18,7 @@ async fn late(app: &Router, task: &Value, action: &str) -> (StatusCode, Value) {
             json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"]})
         }
     };
-    let (status, mut response) = request(app, "POST", &path, body).await;
+    let (status, mut response) = untimed(request(app, "POST", &path, body).await);
     assert_eq!(status, StatusCode::CONFLICT, "{action}: {response}");
     assert_eq!(response["protocol_version"], "1.20", "{action}");
     let object = response.as_object_mut().unwrap();

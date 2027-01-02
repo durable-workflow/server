@@ -984,7 +984,7 @@ store_methods! {
         let codec = record.payload_codec.clone()
             .or(DB::optional_string(run, "payload_codec")?.filter(|codec| !codec.is_empty()))
             .unwrap_or_else(|| "avro".to_owned());
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         // Workflow #930: the normalizer bounds every timing field; the walk's
         // total is also checked, and its earliest timestamp must be one every
         // supported column type stores, before anything is written.
@@ -1077,7 +1077,7 @@ store_methods! {
             }
             payload
         };
-        Self::hold_event(tx, &run_id, &task_id, "ActivityScheduled", event(scheduled_activity, json!({})))?;
+        Self::hold_event(tx, &run_id, &task_id, "ActivityScheduled", event(scheduled_activity, json!({}))).await?;
         let mut emitted: Option<DateTime<Utc>> = None;
         for (position, attempt) in attempts.iter().enumerate() {
             let worker_attempt_id = attempt.report.get("attempt_id").and_then(Value::as_str);
@@ -1105,7 +1105,7 @@ store_methods! {
             }
             let started = json!({"activity_attempt_id": attempt.id, "worker_attempt_id": attempt.worker_id(),
                 "attempt_number": attempt.number(), "activity_attempt": running_attempt});
-            Self::hold_event(tx, &run_id, &task_id, "ActivityStarted", event(running_activity.clone(), started.clone()))?;
+            Self::hold_event(tx, &run_id, &task_id, "ActivityStarted", event(running_activity.clone(), started.clone())).await?;
             for heartbeat in attempt.heartbeats() {
                 let heartbeat_at = checked_add(attempt.started_at, Duration::try_milliseconds(milliseconds(heartbeat.get("elapsed_ms"))))?;
                 if emitted.is_none_or(|latest| heartbeat_at > latest) {
@@ -1120,7 +1120,7 @@ store_methods! {
                 if let Some(details) = heartbeat.get("details") {
                     fields["progress"] = details.clone();
                 }
-                Self::hold_event(tx, &run_id, &task_id, "ActivityHeartbeatRecorded", event(activity, fields))?;
+                Self::hold_event(tx, &run_id, &task_id, "ActivityHeartbeatRecorded", event(activity, fields)).await?;
             }
             if position + 1 < attempts.len() {
                 let mut activity = running_activity.clone();
@@ -1138,7 +1138,7 @@ store_methods! {
                     "exception_type": report.get("exception_type").cloned().unwrap_or(Value::Null),
                     "retry_reason": report.get("retry_reason").cloned().unwrap_or_else(|| json!("failure")),
                     "retry_backoff_seconds": report.get("backoff_seconds").cloned().unwrap_or_else(|| json!(0))});
-                Self::hold_event(tx, &run_id, &task_id, "ActivityRetryScheduled", event(activity, retry))?;
+                Self::hold_event(tx, &run_id, &task_id, "ActivityRetryScheduled", event(activity, retry)).await?;
             }
         }
         let mut terminal = json!({"activity_attempt_id": last.id, "worker_attempt_id": last.worker_id(), "attempt_number": last.number(),
@@ -1187,14 +1187,14 @@ store_methods! {
                 }
             }
         }
-        Self::hold_event(tx, &run_id, &task_id, event_type, event(terminal_activity, terminal))
+        Self::hold_event(tx, &run_id, &task_id, event_type, event(terminal_activity, terminal)).await
     }
 
     /// Charges an event as `Store::record` does and holds it for
     /// `write_local_activities`. Each event carries its task's snapshot and
     /// no command, and closes nothing.
-    fn hold_event(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, event_type: &'static str, payload: Value) -> Result<()> {
-        let recorded_at = now();
+    async fn hold_event(tx: &mut Transaction<'_, DB>, run_id: &str, task_id: &str, event_type: &'static str, payload: Value) -> Result<()> {
+        let recorded_at = Self::event_time(tx, run_id, now()).await?;
         tx.charge_event(event_type, &payload)?;
         tx.local_writes.events.push(Event { id: id(), run_id: run_id.to_owned(), task_id: task_id.to_owned(), event_type, payload, recorded_at });
         Ok(())
@@ -1243,7 +1243,7 @@ store_methods! {
         }
         for events in writes.events.chunk_by(|left, right| left.run_id == right.run_id) {
             let run_id = events[0].run_id.as_str();
-            let sequences = Self::allocate_history_sequences(tx, run_id, events.len()).await?;
+            let sequences = Self::allocate_history_sequences(tx, run_id, events.len(), events[events.len() - 1].recorded_at).await?;
             let mut offset = 0;
             for rows in bounded_rows(events, HISTORY_INSERT, Event::bound_bytes) {
                 let sequences = &sequences[offset..offset + rows.len()];

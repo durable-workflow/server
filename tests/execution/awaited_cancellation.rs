@@ -336,7 +336,7 @@ async fn awaited_cancels_non_adjacent_steps_group_beside_plain_step_and_checks_r
     // Same request again returns the first answer.
     let retry = deliver(&app, &resumed, body).await;
     assert_eq!(retry.0, StatusCode::OK, "{}", retry.1);
-    assert_eq!(retry.1, delivered.1);
+    assert_eq!(untimed(retry), untimed(delivered));
 
     // Different `awaited` or omitted `awaited` returns cancellation_delivery_mismatch.
     let diff = deliver(

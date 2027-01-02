@@ -36,7 +36,7 @@ async fn a_pending_count_past_its_limit_refuses_the_whole_completion() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {body}");
         // The worker envelope PHP's WorkerProtocol::json adds (server#1001),
         // then the refusal's own members exactly.
-        let mut body = body;
+        let (_, mut body) = untimed((status, body));
         let members = body.as_object_mut().unwrap();
         assert_eq!(members.remove("protocol_version"), Some(json!("1.20")), "{kind}");
         assert!(members.remove("server_capabilities").is_some_and(|capabilities| capabilities.is_object()), "{kind}");

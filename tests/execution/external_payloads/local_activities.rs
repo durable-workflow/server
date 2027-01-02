@@ -161,8 +161,7 @@ async fn an_unresolvable_local_activity_reference_refuses_the_completion() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{expected}");
         assert_eq!(expected["reason"], "external_payload_not_found", "{expected}");
         for command in [local(&external(reference), &inline("result")), local(&inline("arguments"), &external(reference))] {
-            let (status, body) = complete(&app, &task, json!([command, wait])).await;
-            assert_eq!((status, &body), (StatusCode::NOT_FOUND, &expected));
+            assert_eq!(untimed(complete(&app, &task, json!([command, wait])).await), untimed((status, expected.clone())));
         }
     }
     assert_eq!(unclaimed(&database).await, 2, "a refused completion claims nothing");

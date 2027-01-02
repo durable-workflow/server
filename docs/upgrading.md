@@ -6,12 +6,11 @@ on.
 
 | Your database comes from | Steps |
 | --- | --- |
-| 3.82.0 or later | [Start the new version](#upgrade-the-database) |
-| 3.77.0 to 3.81.0 | [Start 3.84.0 once first](#from-3810-or-older) |
-| 3.76.0 | [Start 3.81.0 and 3.84.0 once first](#from-3810-or-older) |
-| 3.59.0 to 3.75.1 | [Start 3.76.0, 3.81.0 and 3.84.0 once first](#from-3810-or-older) |
-| 3.0.0 to 3.58.x | [`schema-upgrade` with 3.75.1, then 3.76.0, 3.81.0 and 3.84.0](#from-358-or-older) |
-| the PHP Server (2.x) | [The takeover with 3.75.1, then 3.76.0, 3.81.0 and 3.84.0](#from-the-php-server) |
+| 3.85.0 or later | [Start the new version](#upgrade-the-database) |
+| 3.82.0 to 3.84.0 | [Start 3.85.0 once first](#from-3840-or-older) |
+| 3.59.0 to 3.81.0 | [Start several versions, one after the other](#from-3840-or-older) |
+| 3.0.0 to 3.58.x | [`schema-upgrade` with 3.75.1 first](#from-358-or-older) |
+| the PHP Server (2.x) | [The takeover with 3.75.1 first](#from-the-php-server) |
 
 The Server refuses a database that is too old without changing it, and its
 message names the next command.
@@ -60,7 +59,7 @@ directory as well.
 
 ```bash
 docker run --rm -v <database-volume>:/from:ro -v "$PWD":/to --user 0 \
-  --entrypoint sh durableworkflow/server:3.84.0 -c 'cp /from/database.sqlite* /to/'
+  --entrypoint sh durableworkflow/server:3.85.0 -c 'cp /from/database.sqlite* /to/'
 ```
 
 **MySQL:**
@@ -102,22 +101,22 @@ The command `schema-check` of the image that you will start checks a restored
 database without changing it. See
 [Back up and restore a self-hosted Server](self-hosted-backup-and-restore.md).
 
-## From 3.81.0 or older
+## From 3.84.0 or older
 
-This version knows only the tables of 3.82.0 to 3.84.0. It refuses an older
-database, and that of a PHP Server, with `native_schema_too_old`, and doesn't
-change it.
+This version knows only the tables of 3.85.0. It refuses an older database,
+and that of a PHP Server, with `native_schema_too_old`, and doesn't change it.
 
 1. Stop every Server and make a backup.
 2. Start these images once, one after the other, or run the command
    `schema-upgrade` of each:
    - `durableworkflow/server:3.76.0`, if the database comes from 3.75.1 or older;
    - `durableworkflow/server:3.81.0`, if it comes from 3.76.0 or older;
-   - `durableworkflow/server:3.84.0`.
+   - `durableworkflow/server:3.84.0`, if it comes from 3.81.0 or older;
+   - `durableworkflow/server:3.85.0`.
 
    ```bash
    docker run --rm --network "$NETWORK" -e DB_CONNECTION=pgsql -e DB_HOST \
-     -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD durableworkflow/server:3.84.0 schema-upgrade
+     -e DB_DATABASE -e DB_USERNAME -e DB_PASSWORD durableworkflow/server:3.85.0 schema-upgrade
    ```
 
 3. Start the new version.
@@ -125,7 +124,7 @@ change it.
 ## From 3.58 or older
 
 Run `schema-upgrade` with the image `durableworkflow/server:3.75.1` first, then
-go on as [from 3.75.1](#from-3810-or-older).
+go on as [from 3.75.1](#from-3840-or-older).
 
 On MySQL with binary logging, 3.75.1 can print a warning about triggers that it
 may not create. That's fine here.
@@ -139,7 +138,7 @@ database over, with every open run:
    [guide for the PHP Server](https://github.com/durable-workflow/server/blob/3.75.1/docs/rust-server-upgrade-takeover.md)
    up to and including `upgrade-takeover`, with the image
    `durableworkflow/server:3.75.1` for each of its commands.
-2. Don't start 3.75.1. Go on as [from 3.75.1](#from-3810-or-older).
+2. Don't start 3.75.1. Go on as [from 3.75.1](#from-3840-or-older).
 
 What the Server does differently from the PHP Server is listed in the same
 guide, under
@@ -150,7 +149,7 @@ guide, under
 | Reason | What to do |
 | --- | --- |
 | `native_schema_upgrade_required` | Only the commands `schema-check` and `backup-hold` say so. Start the Server once |
-| `native_schema_too_old` | [Start 3.84.0 once first](#from-3810-or-older) |
+| `native_schema_too_old` | [Start 3.85.0 once first](#from-3840-or-older) |
 | `native_schema_upgrade_incomplete` | Start the new version again. It goes on where it stopped |
 | `native_schema_upgrade_rights_required` | Give the database user the rights `ALTER`, `INDEX` and `DROP` on the database, and start again |
 | `native_initialization_busy` | Another Server creates or upgrades the tables. Wait until it has finished |

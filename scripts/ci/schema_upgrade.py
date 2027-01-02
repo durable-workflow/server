@@ -40,8 +40,8 @@ import urllib.error
 import urllib.request
 
 REGISTRY = "ghcr.io/durable-workflow/server"
-PREVIOUS = "3.84.0"
-PREVIOUS_IMAGE = f"{REGISTRY}@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573"
+PREVIOUS = "3.85.0"
+PREVIOUS_IMAGE = f"{REGISTRY}@sha256:1df02e93f5171a67b9c6a707f1ab5f455d5b7b5e55c32e024d614cd8dbb1dd6e"
 DATABASES = {
     "mysql": "mirror.gcr.io/library/mysql:8.0",
     "mariadb": "mirror.gcr.io/library/mariadb:10.11",
@@ -336,12 +336,14 @@ def finish(api):
 
 def kill_upgrade(database, build):
     """Kills a start while its upgrade waits for a table that somebody reads."""
+    newest = max((pathlib.Path(__file__).parents[2] / "migrations/mysql").glob("0*_from_*.sql"))
+    table = re.search(r"^ALTER TABLE (\w+) ", newest.read_text(encoding="utf-8"), re.MULTILINE)[1]
     reader = subprocess.Popen(["docker", "exec", "-e", f"MYSQL_PWD={PASSWORD}", database.container, *database.client(database.name),
-                               "-e", "BEGIN; SELECT COUNT(*) FROM workflow_history_events; DO SLEEP(10)"], stdout=subprocess.DEVNULL)
+                               "-e", f"BEGIN; SELECT COUNT(*) FROM {table}; DO SLEEP(10)"], stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     name = f"{SCOPE}-killed"
     docker("run", "-d", "--name", name, "--network", SCOPE, *database.flags(), *build.flags, build.image)
-    waiting = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE workflow_history_events %'"
+    waiting = f"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE LIKE 'Waiting for table metadata lock%' AND INFO LIKE 'ALTER TABLE {table} %'"
     until("the upgrade waits for the table", lambda: database.rows(waiting) == [["1"]], 10)
     docker("kill", "--signal=KILL", name)
     code = docker("inspect", "--format={{.State.ExitCode}}", name).stdout.strip()

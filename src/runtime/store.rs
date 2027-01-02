@@ -646,9 +646,14 @@ fn after(seconds: i64) -> DateTime<Utc> {
 /// against. Published SDKs refuse a claimed activity without it.
 pub(super) fn activity_server_time(kind: &str, mut answer: Value) -> Value {
     if kind == "activity" {
-        answer["server_time"] = json!(super::activity_lease_renewal::micros(now()));
+        answer["server_time"] = server_time();
     }
     answer
+}
+
+/// When the Server makes an answer, as the answer says it.
+pub(super) fn server_time() -> Value {
+    json!(super::activity_lease_renewal::micros(now()))
 }
 
 impl<DB: Backend> Store<DB>
@@ -1521,7 +1526,7 @@ where
             ("rejected", "rejected_duplicate", Some("instance_already_started"), "StartRejected")
         };
         let command_id = id();
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let sequence = DB::number(existing, "last_command_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
@@ -2236,9 +2241,10 @@ where
         arguments: &str,
         queue: &str,
     ) -> Result<()> {
-        let accepted_at = now();
+        let at = now();
         // Rarely used and large: not a part of the caller's stack frame.
-        Box::pin(Self::settle_timers_before(tx, write.run_id, accepted_at)).await?;
+        Box::pin(Self::settle_timers_before(tx, write.run_id, at)).await?;
+        let accepted_at = Self::event_time(tx, write.run_id, at).await?;
         // `signalWaitIdForAcceptedCommand`: behind an earlier pending signal
         // of the same name the signal is buffered; otherwise it reserves the
         // latest wait of its name still open, one no received signal holds
@@ -3918,16 +3924,20 @@ where
             let attempt = DB::number(&task, "attempt_count")?
                 .checked_add(1)
                 .ok_or_else(|| refuse(StatusCode::CONFLICT, "task_attempt_exhausted"))?;
-            let expires = if kind == "activity" {
-                self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), now(), now())?
-            } else {
-                self.cancellation_lease_expiry(&run)?
-            };
-            let ready_origin = super::ready_age::origin::<DB>(&task, kind);
             #[cfg(not(test))]
             let leased_at = now();
             #[cfg(test)]
             let leased_at = self.test_claim_at.unwrap_or_else(now);
+            // What the run has recorded came before this lease. Whatever comes
+            // after it is later, also if a Server with a slower clock records it.
+            let begins = Self::event_time(tx, &run_id, leased_at).await?;
+            tx.event_times.insert(run_id.clone(), begins + chrono::Duration::milliseconds(1));
+            let expires = if kind == "activity" {
+                self.activity_lease(&run, cancellation.is_none(), activity.as_ref(), begins, now())?
+            } else {
+                self.cancellation_lease_expiry(&run)?
+            };
+            let ready_origin = super::ready_age::origin::<DB>(&task, kind);
             // Read after validating the offer digest and before binding the
             // claim: a payload an importer stored empty is a list or null.
             if matches!(kind, "workflow" | "activity") && !task_payload.is_object() {
@@ -4025,14 +4035,11 @@ where
             // checked against what ended a wait meanwhile.
             if kind == "workflow" {
                 let last = DB::number(&run, "last_history_sequence")?;
-                // Workflow time never goes back, also with another Server's
-                // clock behind the one that recorded the last event.
-                let recorded = Self::query("SELECT recorded_at FROM workflow_history_events WHERE workflow_run_id=$1 AND sequence=$2")
-                    .bind(&run_id).bind(last).fetch_optional(&mut **tx).await?
-                    .map(|row| DB::optional_instant(&row, "recorded_at")).transpose()?.flatten();
+                let started = Self::event_time(tx, &run_id, leased_at).await?;
+                Self::record_run_handed_out(tx, &run_id, started).await?;
                 let claim = &mut task_payload[super::cooperative::CLAIM_KEY];
                 claim[super::cooperative::CLAIM_HISTORY_CUT] = json!(last);
-                claim[super::cooperative::CLAIM_STARTED_AT] = json!(super::cooperative::timestamp(recorded.map_or_else(now, |at| at.max(now()))));
+                claim[super::cooperative::CLAIM_STARTED_AT] = json!(super::cooperative::timestamp(started));
             }
             // Server #2033: the registration this attempt belongs to. Its token
             // still reports the attempt after the worker registers again.
@@ -4084,7 +4091,7 @@ where
                 Self::record_workflow_lease_loss(tx, &task_id, leased_at).await?;
             }
             Self::query("UPDATE workflow_tasks SET ready_origin_at=CASE WHEN status='leased' AND task_type='workflow' THEN $1 ELSE ready_origin_at END,status='leased',lease_owner=$2,lease_expires_at=$3,attempt_count=$4,leased_at=$5,payload=$6,sticky_worker_id=$7,sticky_until=$8,sticky_replay_mode=$9,sticky_claimed_at=$10,last_claim_failed_at=NULL,last_claim_error=NULL WHERE id=$11")
-                .bind(DB::optional_time(ready_origin)).bind(worker_id).bind(DB::bind_time(expires)).bind(count).bind(DB::bind_time(leased_at))
+                .bind(DB::optional_time(ready_origin)).bind(worker_id).bind(DB::bind_time(expires)).bind(count).bind(DB::bind_time(begins))
                 .bind(DB::document(&task_payload)).bind(sticky_worker.as_deref()).bind(DB::optional_time(sticky_until)).bind(sticky_mode)
                 .bind(DB::optional_time(sticky_mode.map(|_| leased_at))).bind(&task_id).execute(&mut **tx).await?;
             // The workflow's turn after its cancellation holds its updates.
@@ -4118,8 +4125,9 @@ where
                     claim["admission_required"] = json!(true);
                     super::activity_deadlines::AttemptDeadlines { start_to_close: None, heartbeat: None }
                 } else {
+                    let started_at = Self::event_time(tx, &run_id, now()).await?;
                     Self::start_activity_attempt(tx, &task, &activity, super::activity_deliveries::Start {
-                        attempt_id: &attempt_id, attempt, worker_id, leased_at, expires, started_at: now(),
+                        attempt_id: &attempt_id, attempt, worker_id, leased_at: begins, expires, started_at,
                     }).await?
                 };
                 claim["activity_execution_id"] = json!(activity_id);
@@ -5072,7 +5080,7 @@ where
                 }
                 "start_timer" => {
                     super::selections::fields(command, &["type", "delay_seconds"])?;
-                    timer_deadline(command)?;
+                    timer_deadline(command, now())?;
                 }
                 super::selection_cancellation::COMMAND => {
                     super::selection_cancellation::validate(command)?;
@@ -5113,7 +5121,7 @@ where
                     )?;
                     // `normalizeOpenConditionWaitCommand`: the key and the
                     // definition fingerprint are optional strings, of any form.
-                    super::wait_timeouts::timeout_for(command, "invalid_condition_timeout")?;
+                    super::wait_timeouts::timeout_for(command, now(), "invalid_condition_timeout")?;
                 }
                 super::external_signals::COMMAND => {
                     super::external_signals::validate(command, &external)?;
@@ -5478,10 +5486,11 @@ where
         // before a successor can claim the committed history. Later errors
         // roll this back along with the rest of the completion.
         let activation = if let Some(ordinal) = flag_writer {
-            let position = Self::allocate_history_sequence(&mut tx, &run_id).await?;
+            let at = Self::event_time(&mut tx, &run_id, now()).await?;
+            let position = Self::allocate_history_sequence(&mut tx, &run_id, at).await?;
             let payload = json!({"schema_version":1,"turn_sequence":ordinal,
                 "effective_history_sequence":position,"added_sdk_behavior_flags":sdk_flags});
-            Self::record_allocated(&mut tx, &run_id, position, flags::ACTIVATED, payload.clone(), Some(task_id), None, None, false).await?;
+            Self::record_allocated(&mut tx, &run_id, position, flags::ACTIVATED, payload.clone(), Some(task_id), None, at, false).await?;
             Some(payload)
         } else {
             None
@@ -5550,7 +5559,7 @@ where
                     // the terminal event (Server #1193, workflow#1117); open
                     // children follow their parent-close policies.
                     let output = self.take_payload(&mut tx, &external, command, "result").await?;
-                    let closed_at = now();
+                    let closed_at = Self::event_time(&mut tx, &run_id, now()).await?;
                     Box::pin(Self::settle_closing_open_work(&mut tx, &run_id, task_id, closed_at)).await?;
                     let mut completed = json!({"output": wire(&output), "payload_codec": "avro", "task":Self::task_snapshot(&task)?});
                     if let Some(too_late) = &too_late {
@@ -5890,7 +5899,7 @@ where
             let mut payload = Self::scheduled_activity_payload(&activity)?;
             Self::mark_group_input_authoring(tx, run_id, &DB::document_row(&task, "payload")?, &mut payload, "activity").await?;
             payload["task"] = Self::task_snapshot(&task)?;
-            let recorded_at = now();
+            let recorded_at = Self::event_time(tx, &run_id, now()).await?;
             Self::append_at(
                 tx,
                 &run_id,
@@ -5928,8 +5937,8 @@ where
             super::selections::check_sequence(&metadata, sequence)?;
             let timer_id = id();
             let delay = command["delay_seconds"].as_i64().unwrap();
-            let fire_at = timer_deadline(command)?;
-            let scheduled_at = now();
+            let scheduled_at = Self::event_time(tx, &run_id, now()).await?;
+            let fire_at = timer_deadline(command, scheduled_at)?;
             Self::query("INSERT INTO workflow_run_timers(id,workflow_run_id,sequence,status,delay_seconds,fire_at) VALUES ($1,$2,$3,'pending',$4,$5)")
                 .bind(&timer_id).bind(&run_id).bind(sequence).bind(delay).bind(DB::bind_time(fire_at)).execute(&mut **tx).await?;
             // PHP records the fire time with `toJSON` (microseconds); a
@@ -6302,11 +6311,11 @@ where
             self.claim_external_in(tx, &prepared.reference, &prepared.uri)
                 .await?;
         }
-        let closed_at = now();
+        let closed_at = Self::event_time(tx, &run_id, now()).await?;
         Self::query("UPDATE activity_executions SET status='completed',result=$1,exception=NULL,closed_at=$2 WHERE id=$3")
             .bind(&result).bind(DB::bind_time(closed_at)).bind(&activity_id).execute(&mut **tx).await?;
         // The fenced row and these exact writes determine the snapshot.
-        // now() is whole milliseconds, preserved by every supported backend.
+        // Its time is whole milliseconds, preserved by every supported backend.
         let mut payload = Self::activity_payload_after(&activity, ActivityPayloadState::Completed(closed_at))?;
         let metadata = super::selections::activity_metadata(DB::optional_document_row(
             &activity,
@@ -6345,7 +6354,7 @@ where
             .await?;
         }
         Self::query("UPDATE activity_attempts SET status='completed',lease_expires_at=NULL,closed_at=$1 WHERE id=$2")
-            .bind(DB::bind_time(now()))
+            .bind(DB::bind_time(closed_at))
             .bind(attempt_id)
             .execute(&mut **tx)
             .await?;
@@ -6488,6 +6497,7 @@ where
     pub(super) async fn fire_timer(tx: &mut Transaction<'_, DB>, timer: &DB::Row, fired_at: DateTime<Utc>) -> Result<()> {
         let fire_at = DB::instant(timer, "fire_at")?;
         let run_id = DB::string(timer, "workflow_run_id")?;
+        let fired_at = Self::event_time(tx, &run_id, fired_at).await?;
         let lease_seconds = tx.workflow_task_lease_seconds;
         let timer_id = DB::string(timer, "id")?;
         let task = Self::query(DB::TIMER_TASK_SQL)
@@ -7158,29 +7168,29 @@ where
     }
 
     pub(super) async fn allocate_history_sequences(
-        tx: &mut Transaction<'_, DB>, run_id: &str, count: usize,
+        tx: &mut Transaction<'_, DB>, run_id: &str, count: usize, at: DateTime<Utc>,
     ) -> Result<Vec<i64>> {
-        let sequences = Self::advance_history_sequences(tx, run_id, count).await?;
+        let sequences = Self::advance_history_sequences(tx, run_id, count, at).await?;
         if let Some(last) = sequences.last() {
-            tx.remember_history_sequence(run_id, *last);
+            tx.remember_history_sequence(run_id, *last, at);
         }
         Ok(sequences)
     }
 
     async fn advance_history_sequences(
-        tx: &mut Transaction<'_, DB>, run_id: &str, count: usize,
+        tx: &mut Transaction<'_, DB>, run_id: &str, count: usize, at: DateTime<Utc>,
     ) -> Result<Vec<i64>> {
         if count == 0 { return Ok(Vec::new()); }
         let count_i64 = i64::try_from(count)
             .map_err(|_| refuse(StatusCode::CONFLICT, "history_sequence_exhausted"))?;
         if let Some(maximum) = DB::HISTORY_SEQUENCE_MAX.checked_sub(count_i64).filter(|value| *value >= 0) {
             let last = if DB::HISTORY_ADVANCE_RETURNS_ROW {
-                Self::query(DB::HISTORY_BATCH_ADVANCE_SQL).bind(count_i64).bind(run_id).bind(maximum)
+                Self::query(DB::HISTORY_BATCH_ADVANCE_SQL).bind(count_i64).bind(DB::bind_time(at)).bind(run_id).bind(maximum)
                     .fetch_optional(&mut **tx).await?
                     .map(|row| DB::number(&row, "last_history_sequence")).transpose()?
             } else {
                 let result = Self::query(DB::HISTORY_BATCH_ADVANCE_SQL)
-                    .bind(count_i64).bind(run_id).bind(maximum).execute(&mut **tx).await?;
+                    .bind(count_i64).bind(DB::bind_time(at)).bind(run_id).bind(maximum).execute(&mut **tx).await?;
                 let last = DB::advanced_history_sequence(&result);
                 if DB::affected(result) == 1 {
                     Some(last.filter(|value| *value >= count_i64)
@@ -7195,31 +7205,31 @@ where
         // missing, noncanonical or exhausted counter. No partial batch commits.
         let mut sequences = Vec::with_capacity(count);
         for _ in 0..count {
-            sequences.push(Self::allocate_history_sequence(tx, run_id).await?);
+            sequences.push(Self::allocate_history_sequence(tx, run_id, at).await?);
         }
         Ok(sequences)
     }
 
     pub(super) async fn allocate_history_sequence(
-        tx: &mut Transaction<'_, DB>, run_id: &str,
+        tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>,
     ) -> Result<i64> {
-        let sequence = Self::advance_history_sequence(tx, run_id).await?;
-        tx.remember_history_sequence(run_id, sequence);
+        let sequence = Self::advance_history_sequence(tx, run_id, at).await?;
+        tx.remember_history_sequence(run_id, sequence, at);
         Ok(sequence)
     }
 
     async fn advance_history_sequence(
-        tx: &mut Transaction<'_, DB>, run_id: &str,
+        tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>,
     ) -> Result<i64> {
         if DB::HISTORY_ADVANCE_RETURNS_ROW {
             if let Some(row) = Self::query(DB::HISTORY_ADVANCE_SQL)
-                .bind(run_id).bind(DB::HISTORY_SEQUENCE_MAX).fetch_optional(&mut **tx).await?
+                .bind(DB::bind_time(at)).bind(run_id).bind(DB::HISTORY_SEQUENCE_MAX).fetch_optional(&mut **tx).await?
             {
                 return DB::number(&row, "last_history_sequence");
             }
         } else {
             let result = Self::query(DB::HISTORY_ADVANCE_SQL)
-                .bind(run_id).bind(DB::HISTORY_SEQUENCE_MAX).execute(&mut **tx).await?;
+                .bind(DB::bind_time(at)).bind(run_id).bind(DB::HISTORY_SEQUENCE_MAX).execute(&mut **tx).await?;
             let sequence = DB::advanced_history_sequence(&result);
             if DB::affected(result) == 1 {
                 return sequence.filter(|sequence| *sequence > 0).ok_or_else(||
@@ -7228,11 +7238,11 @@ where
         }
         // Missing, exhausted or noncanonical stored counters take the original
         // typed read/write path, preserving its refusal and overflow behavior.
-        Self::allocate_history_sequence_fallback(tx, run_id).await
+        Self::allocate_history_sequence_fallback(tx, run_id, at).await
     }
 
     pub(super) async fn allocate_history_sequence_fallback(
-        tx: &mut Transaction<'_, DB>, run_id: &str,
+        tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>,
     ) -> Result<i64> {
         let row = Self::query("SELECT last_history_sequence FROM workflow_runs WHERE id=$1")
             .bind(run_id)
@@ -7241,8 +7251,9 @@ where
         let sequence = DB::number(&row, "last_history_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "history_sequence_exhausted"))?;
-        Self::query("UPDATE workflow_runs SET last_history_sequence=$1 WHERE id=$2")
+        Self::query("UPDATE workflow_runs SET last_history_sequence=$1,last_event_at=$2 WHERE id=$3")
             .bind(sequence)
+            .bind(DB::bind_time(at))
             .bind(run_id)
             .execute(&mut **tx)
             .await?;
@@ -7260,11 +7271,39 @@ where
         recorded_at: Option<DateTime<Utc>>,
         command_snapshot: bool,
     ) -> Result<String> {
-        if Self::record_activity_step(tx, run_id, event_type, &mut payload, task_id, recorded_at.unwrap_or_else(now)).await? {
+        let recorded_at = Self::event_time(tx, run_id, recorded_at.unwrap_or_else(now)).await?;
+        if Self::record_activity_step(tx, run_id, event_type, &mut payload, task_id, recorded_at).await? {
             return Ok(id());
         }
-        let sequence = Self::allocate_history_sequence(tx, run_id).await?;
+        let sequence = Self::allocate_history_sequence(tx, run_id, recorded_at).await?;
         Self::record_allocated(tx, run_id, sequence, event_type, payload, task_id, command_id, recorded_at, command_snapshot).await
+    }
+
+    /// When an event that the run records `at` this time happened: no earlier
+    /// than the run's last one, which a Server with a faster clock may have
+    /// written. Whatever history says about time comes from here. Leases and
+    /// time limits don't: nobody's time is over because another clock is fast.
+    pub(super) async fn event_time(tx: &mut Transaction<'_, DB>, run_id: &str, at: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let last = match tx.event_times.get(run_id) {
+            Some(last) => Some(*last),
+            None => {
+                let last = match tx.snapshot.run_row(run_id) {
+                    Some(row) => DB::optional_instant(&row, "last_event_at")?,
+                    None => match Self::query("SELECT last_event_at FROM workflow_runs WHERE id=$1").bind(run_id).fetch_optional(&mut **tx).await? {
+                        Some(row) => DB::optional_instant(&row, "last_event_at")?,
+                        None => None,
+                    },
+                };
+                if let Some(last) = last {
+                    super::clock::compare(run_id, last);
+                }
+                last
+            }
+        };
+        let at = last.map_or(at, |last| last.max(at));
+        // What the run records next may name this time.
+        tx.event_times.insert(run_id.to_owned(), at);
+        Ok(at)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7276,10 +7315,9 @@ where
         payload: Value,
         task_id: Option<&str>,
         command_id: Option<&str>,
-        recorded_at: Option<DateTime<Utc>>,
+        recorded_at: DateTime<Utc>,
         command_snapshot: bool,
     ) -> Result<String> {
-        let recorded_at = recorded_at.unwrap_or_else(now);
         let mut payload = payload;
         // `WorkflowHistoryEvent::record`: an event PHP records with its task
         // model carries that task's snapshot.
@@ -8017,12 +8055,12 @@ fn is_terminal(command: &Value) -> bool {
     )
 }
 
-fn timer_deadline(command: &Value) -> Result<DateTime<Utc>> {
+fn timer_deadline(command: &Value, from: DateTime<Utc>) -> Result<DateTime<Utc>> {
     command["delay_seconds"]
         .as_i64()
         .filter(|delay| *delay >= 0)
         .and_then(chrono::Duration::try_seconds)
-        .and_then(|delay| now().checked_add_signed(delay))
+        .and_then(|delay| from.checked_add_signed(delay))
         .ok_or_else(|| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_timer_delay"))
 }
 

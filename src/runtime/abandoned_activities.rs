@@ -119,7 +119,7 @@ store_methods! {
             return Ok(false);
         }
         let activity_id = DB::string(activity, "id")?;
-        let at = now();
+        let at = Self::event_time(tx, run_id, now()).await?;
         Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=NULL,closed_at=COALESCE(closed_at,$1) WHERE activity_execution_id=$2 AND status='running'")
             .bind(DB::bind_time(at)).bind(&activity_id).execute(&mut **tx).await?;
         if let Some(task) = Self::query(DB::ACTIVITY_OPEN_TASK_SQL).bind(run_id).bind(&activity_id).fetch_optional(&mut **tx).await? {

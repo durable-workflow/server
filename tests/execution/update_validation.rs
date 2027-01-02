@@ -186,7 +186,7 @@ async fn staged_validators_replay_their_claim_cut_and_release_for_a_compatible_w
     let (status, released) = complete(&app, id, "reject", release.clone()).await;
     assert_eq!(status, StatusCode::OK, "{released}");
     assert_eq!(released["outcome"], "released");
-    assert_eq!(complete(&app, id, "reject", release).await, (StatusCode::OK, released));
+    assert_eq!(untimed(complete(&app, id, "reject", release).await), untimed((status, released)));
     assert!(!pending.is_finished());
     assert_eq!(run_history(&app, &started["workflow_id"], &started["run_id"]).await, history);
 
@@ -311,7 +311,7 @@ async fn validators_approve_and_reject_updates_before_acceptance() {
     let (status, body) = complete(&app, &id, "approve", json!({"lease_owner":"validator","update_validation_attempt":1})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"update_validation_task_id":id,"update_id":id,"update_validation_attempt":1,"outcome":"approved",
-        "status":200,"protocol_version":body["protocol_version"],"server_capabilities":body["server_capabilities"]}));
+        "status":200,"protocol_version":body["protocol_version"],"server_capabilities":body["server_capabilities"],"server_time":body["server_time"]}));
     let (status, approved) = pending.await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED, "{approved}");
     assert_eq!(approved["update_id"], json!(id));

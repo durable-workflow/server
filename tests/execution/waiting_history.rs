@@ -63,7 +63,7 @@ async fn waiting_reports_preserve_original_activity_and_history_across_restart()
         assert_eq!(prefix.as_array().unwrap().len(), 5);
         assert_eq!(prefix[4]["event_type"], "TimerFired");
         let body = waiting(&replay, failure);
-        let (status, mut acknowledgement) = report(&app, &replay, body.clone()).await;
+        let (status, mut acknowledgement) = untimed(report(&app, &replay, body.clone()).await);
         assert_eq!(status, StatusCode::OK, "{acknowledgement}");
         // Every worker response carries PHP's worker envelope.
         assert_eq!(acknowledgement["protocol_version"], "1.20", "{acknowledgement}");

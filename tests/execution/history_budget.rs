@@ -267,8 +267,8 @@ async fn history_budget_profile_child() {
         duplicate.1["recorded"] = json!(false);
         duplicate.1["reason"] = json!("already_completed");
         assert_eq!(
-            namespaces::scoped(&app, namespace, "POST", &path, body).await,
-            duplicate
+            untimed(namespaces::scoped(&app, namespace, "POST", &path, body).await),
+            untimed(duplicate)
         );
         let observation = run_observation_active_summaries::observe(&app, namespace, run).await;
         let budget = stored(&database, run).await;

@@ -153,10 +153,10 @@ store_methods! {
             Self::query("UPDATE workflow_runs SET last_history_sequence=$1 WHERE id=$2")
                 .bind(value).bind(run_id).execute(&self.pool).await.unwrap();
             let mut original = self.begin().await.unwrap();
-            let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original, run_id).await);
+            let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original, run_id, super::store::now()).await);
             original.rollback().await.unwrap();
             let mut candidate = self.begin().await.unwrap();
-            let (result, statements) = super::sql_counts::measure(Self::allocate_history_sequence(&mut candidate, run_id)).await;
+            let (result, statements) = super::sql_counts::measure(Self::allocate_history_sequence(&mut candidate, run_id, super::store::now())).await;
             assert_eq!(allocation_outcome(result), expected, "stored counter {value}");
             assert_eq!(statements.count(DB::HISTORY_ADVANCE_SQL), 1);
             assert_eq!(statements.count("SELECT last_history_sequence FROM workflow_runs WHERE id=$1"), usize::from(value == maximum),
@@ -169,10 +169,10 @@ store_methods! {
         // A missing run still produces the original RowNotFound refusal.
         let missing = "00000000000000000000000000";
         let mut original = self.begin().await.unwrap();
-        let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original, missing).await);
+        let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original, missing, super::store::now()).await);
         original.rollback().await.unwrap();
         let mut candidate = self.begin().await.unwrap();
-        assert_eq!(allocation_outcome(Self::allocate_history_sequence(&mut candidate, missing).await), expected);
+        assert_eq!(allocation_outcome(Self::allocate_history_sequence(&mut candidate, missing, super::store::now()).await), expected);
         candidate.rollback().await.unwrap();
 
         // Do not repair or skip a noncanonical stored counter through coercion.
@@ -180,7 +180,7 @@ store_methods! {
             Self::query("UPDATE workflow_runs SET last_history_sequence=-1 WHERE id=$1")
                 .bind(run_id).execute(&self.pool).await.unwrap();
             let mut transaction = self.begin().await.unwrap();
-            assert_eq!(Self::allocate_history_sequence(&mut transaction, run_id).await.unwrap(), 0);
+            assert_eq!(Self::allocate_history_sequence(&mut transaction, run_id, super::store::now()).await.unwrap(), 0);
             transaction.rollback().await.unwrap();
         }
         if DB::NAME == "SQLite" {
@@ -190,10 +190,10 @@ store_methods! {
             ] {
                 Self::query(statement).bind(run_id).execute(&self.pool).await.unwrap();
                 let mut original = self.begin().await.unwrap();
-                let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original, run_id).await);
+                let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original, run_id, super::store::now()).await);
                 original.rollback().await.unwrap();
                 let mut candidate = self.begin().await.unwrap();
-                let (result, statements) = super::sql_counts::measure(Self::allocate_history_sequence(&mut candidate, run_id)).await;
+                let (result, statements) = super::sql_counts::measure(Self::allocate_history_sequence(&mut candidate, run_id, super::store::now())).await;
                 assert_eq!(allocation_outcome(result), expected);
                 assert_eq!(statements.count("SELECT last_history_sequence FROM workflow_runs WHERE id=$1"), 1);
                 candidate.rollback().await.unwrap();
@@ -220,13 +220,13 @@ store_methods! {
             let mut original = self.begin().await.unwrap();
             let expected: super::Result<Vec<i64>> = async {
                 let mut values = Vec::new();
-                for _ in 0..3 { values.push(Self::allocate_history_sequence_fallback(&mut original,run_id).await?); }
+                for _ in 0..3 { values.push(Self::allocate_history_sequence_fallback(&mut original,run_id, super::store::now()).await?); }
                 Ok(values)
             }.await;
             let expected = batch_allocation_outcome(expected);
             original.rollback().await.unwrap();
             let mut candidate = self.begin().await.unwrap();
-            let (answer,statements) = super::sql_counts::measure(Self::allocate_history_sequences(&mut candidate,run_id,3)).await;
+            let (answer,statements) = super::sql_counts::measure(Self::allocate_history_sequences(&mut candidate,run_id,3, super::store::now())).await;
             assert_eq!(batch_allocation_outcome(answer),expected,"batch at {value}");
             assert_eq!(statements.count(DB::HISTORY_BATCH_ADVANCE_SQL),1);
             if value <= maximum-3 {
@@ -239,11 +239,11 @@ store_methods! {
         }
         let missing = "00000000000000000000000000";
         let mut original = self.begin().await.unwrap();
-        let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original,missing).await).unwrap_err();
+        let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original,missing, super::store::now()).await).unwrap_err();
         original.rollback().await.unwrap();
         let mut candidate = self.begin().await.unwrap();
-        assert_eq!(batch_allocation_outcome(Self::allocate_history_sequences(&mut candidate,missing,3).await).unwrap_err(),expected);
-        let (empty,statements) = super::sql_counts::measure(Self::allocate_history_sequences(&mut candidate,missing,0)).await;
+        assert_eq!(batch_allocation_outcome(Self::allocate_history_sequences(&mut candidate,missing,3, super::store::now()).await).unwrap_err(),expected);
+        let (empty,statements) = super::sql_counts::measure(Self::allocate_history_sequences(&mut candidate,missing,0, super::store::now())).await;
         assert!(empty.unwrap().is_empty());
         assert_eq!(statements.total(),0);
         candidate.rollback().await.unwrap();
@@ -251,7 +251,7 @@ store_methods! {
             Self::query("UPDATE workflow_runs SET last_history_sequence=-1 WHERE id=$1")
                 .bind(run_id).execute(&self.pool).await.unwrap();
             let mut candidate = self.begin().await.unwrap();
-            assert_eq!(Self::allocate_history_sequences(&mut candidate,run_id,3).await.unwrap(),vec![0,1,2]);
+            assert_eq!(Self::allocate_history_sequences(&mut candidate,run_id,3, super::store::now()).await.unwrap(),vec![0,1,2]);
             candidate.rollback().await.unwrap();
         }
         if DB::NAME == "SQLite" {
@@ -259,10 +259,10 @@ store_methods! {
                 "UPDATE workflow_runs SET last_history_sequence='not-an-integer' WHERE id=$1"] {
                 Self::query(sql).bind(run_id).execute(&self.pool).await.unwrap();
                 let mut original = self.begin().await.unwrap();
-                let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original,run_id).await).unwrap_err();
+                let expected = allocation_outcome(Self::allocate_history_sequence_fallback(&mut original,run_id, super::store::now()).await).unwrap_err();
                 original.rollback().await.unwrap();
                 let mut candidate = self.begin().await.unwrap();
-                assert_eq!(batch_allocation_outcome(Self::allocate_history_sequences(&mut candidate,run_id,3).await).unwrap_err(),expected);
+                assert_eq!(batch_allocation_outcome(Self::allocate_history_sequences(&mut candidate,run_id,3, super::store::now()).await).unwrap_err(),expected);
                 candidate.rollback().await.unwrap();
             }
         }

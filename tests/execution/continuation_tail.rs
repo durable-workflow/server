@@ -312,7 +312,7 @@ async fn without_the_member_the_completion_answers_as_before() {
     assert_eq!(status, StatusCode::OK, "{done}");
     let keys: std::collections::BTreeSet<&str> = done.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["activity_poll", "created_task_ids", "outcome", "protocol_version", "reason", "recorded", "run_id",
-        "run_status", "server_capabilities", "task_id", "workflow_task_attempt"].into_iter().collect());
+        "run_status", "server_capabilities", "server_time", "task_id", "workflow_task_attempt"].into_iter().collect());
     // The carrier claims from the queue as before: the older activity.
     let leased = done["activity_poll"]["answer"]["task"].clone();
     assert_eq!(leased["task_id"], json!(queued), "{done}");

@@ -323,6 +323,69 @@ async fn an_expired_prepared_attempt_retries_and_times_out_on_workflow_tasks() {
     assert_eq!((timed_out["payload"]["execution_mode"].clone(), timed_out["payload"]["local_activity"].clone()), (json!("local"), json!(true)), "{timed_out}");
 }
 
+/// A worker stops an attempt when a Server tells it that a limit is over. The
+/// Server that gets the report takes it, also if its own clock is behind.
+#[tokio::test]
+async fn a_timeout_that_a_faster_server_saw_is_taken() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "slow-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-early-timeout").await;
+    let task = claim(&app, "slow-worker").await;
+    let (status, first) = prepare(&app, &task, 1, "first",
+        descriptor(json!({"start_to_close_timeout":30,"schedule_to_close_timeout":60}))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let report = json!({"report":{"outcome":"timed_out"}});
+    let (status, taken) = operate(&app, &task, &first["activity_attempt_id"], "outcome", report.clone()).await;
+    assert_eq!((status, &taken["recorded"], &taken["event_type"]), (StatusCode::OK, &json!(true), &json!("ActivityTimedOut")), "{taken}");
+    let (status, again) = operate(&app, &task, &first["activity_attempt_id"], "outcome", report).await;
+    assert_eq!((status, &again["event_id"]), (StatusCode::OK, &taken["event_id"]), "{again}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let ended: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityTimedOut").collect();
+    assert_eq!((ended.len(), &ended[0]["payload"]["timeout_kind"]), (1, &json!("start_to_close")), "{history}");
+}
+
+/// A retry is due when a Server hands its task out, also for the Server that
+/// admits the attempt and whose clock is behind. The task doesn't come again.
+#[tokio::test]
+async fn a_retry_that_a_faster_server_handed_out_is_due() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    let registered = request_protocol(&app, "POST", "/api/worker/register", json!({"worker_id":"slow-worker","task_queue":"test","runtime":"php",
+        "supported_workflow_types":["echo"],"supported_activity_types":[],"capabilities":["cooperative_cancellation", PREPARED],
+        "workflow_command_contracts":{"echo":{"signals":["go"],"signal_contracts":[{"name":"go","parameters":[]}]}}}), "1.20").await;
+    assert_eq!(registered.0, StatusCode::CREATED, "{}", registered.1);
+    let shape = || descriptor(json!({"retry_policy":{"max_attempts":2,"backoff_seconds":[30]}}));
+    // The worker asks in the retry's own task, or it ends that one first.
+    for (workflow, waits_first) in [("early-retry", false), ("early-retry-later", true)] {
+        let run = start(&app, workflow).await;
+        let task = claim(&app, "slow-worker").await;
+        let (_, first) = prepare(&app, &task, 1, "first", shape()).await;
+        let (status, retried) = operate(&app, &task, &first["activity_attempt_id"], "outcome",
+            json!({"report":{"outcome":"failed","message":"boom","exception_type":"Flaky"}})).await;
+        assert_eq!((status, &retried["event_type"]), (StatusCode::OK, &json!("ActivityRetryScheduled")), "{retried}");
+        // For the faster Server, the pause is over.
+        database.execute(sqlx::AssertSqlSafe(format!("UPDATE workflow_tasks SET available_at='2000-01-01 00:00:00.000000' WHERE workflow_run_id='{}' AND status='ready'",
+            run["run_id"].as_str().unwrap()))).await;
+        let mut due = claim(&app, "slow-worker").await;
+        if waits_first {
+            let waited = request_protocol(&app, "POST", &format!("/api/worker/workflow-tasks/{}/fail", due["task_id"].as_str().unwrap()),
+                json!({"lease_owner":due["lease_owner"],"workflow_task_attempt":due["workflow_task_attempt"],
+                    "failure":{"type":"WorkflowTaskWaitingForHistory","message":"waiting"}}), "1.20").await;
+            assert_eq!(waited.0, StatusCode::OK, "{}", waited.1);
+            // Something else wakes the run.
+            let signalled = request(&app, "POST", &format!("/api/workflows/{workflow}/signal/go"), json!({"input":envelope(Payload::Array(vec![]))})).await;
+            assert_eq!(signalled.0, StatusCode::ACCEPTED, "{}", signalled.1);
+            due = claim(&app, "slow-worker").await;
+        }
+        let (status, second) = prepare(&app, &due, 1, "second", shape()).await;
+        assert_eq!((status, &second["attempt_number"]), (StatusCode::OK, &json!(2)), "{second}");
+        let (status, ended) = operate(&app, &due, &second["activity_attempt_id"], "outcome",
+            json!({"report":{"outcome":"completed","result":envelope(Payload::Null)}})).await;
+        assert_eq!(status, StatusCode::OK, "{ended}");
+    }
+}
+
 async fn recover(app: &Router, task: &Value, sequence: i64, descriptor: Value) -> (StatusCode, Value) {
     request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/recover", task["task_id"].as_str().unwrap()),
         json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":sequence,"descriptor":descriptor}),

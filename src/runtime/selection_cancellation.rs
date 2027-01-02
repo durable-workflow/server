@@ -142,7 +142,7 @@ store_methods! {
         if !member.lost_to(&winner) {
             return Err(mismatch());
         }
-        let at = now();
+        let at = Self::event_time(tx, run_id, now()).await?;
         let identity;
         if member.kind == "activity" {
             let execution = Self::query("SELECT * FROM activity_executions WHERE workflow_run_id=$1 AND sequence=$2")

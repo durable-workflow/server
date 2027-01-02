@@ -1,5 +1,6 @@
 //! Commit derived run summaries after all authoritative mutations in a transition.
 use super::{Result, backend::Backend, store::{Store, TransitionPermit}};
+use chrono::{DateTime, Utc};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::{
     collections::BTreeMap,
@@ -147,6 +148,8 @@ pub(super) struct Transaction<'a, DB: Backend> {
     /// Server #1181: each run's last history sequence this transaction
     /// allocated. Every history write goes through the allocator.
     pub(super) history_sequences: BTreeMap<String, i64>,
+    /// The time of each run's last event, as far as this transaction knows it.
+    pub(super) event_times: BTreeMap<String, DateTime<Utc>>,
     /// Server #1181: while set, every event `Store::record` writes, as
     /// stored, so a v2 continuation's nested meter charges them without
     /// reading them back.
@@ -213,6 +216,7 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
             strict: None,
             strict_declined_runs: Vec::new(),
             history_sequences: BTreeMap::new(),
+            event_times: BTreeMap::new(),
             remembered_events: None,
             fresh_lease_owner: None,
             snapshot,
@@ -266,10 +270,11 @@ impl<'a, DB: Backend> Transaction<'a, DB> {
     }
 
     /// The allocator's newest sequence for `run_id` in this transaction,
-    /// which is also the run's stored counter (Server #1683).
-    pub(super) fn remember_history_sequence(&mut self, run_id: &str, sequence: i64) {
+    /// which is also the run's stored counter (Server #1683), and its time.
+    pub(super) fn remember_history_sequence(&mut self, run_id: &str, sequence: i64, at: DateTime<Utc>) {
         self.history_sequences.insert(run_id.to_owned(), sequence);
-        self.snapshot.run_history_advanced(run_id, sequence);
+        self.event_times.insert(run_id.to_owned(), at);
+        self.snapshot.run_history_advanced(run_id, sequence, at);
     }
 
     pub(super) fn summary_changed(&mut self, run_id: &str) {

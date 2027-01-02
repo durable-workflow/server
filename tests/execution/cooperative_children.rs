@@ -221,7 +221,7 @@ async fn worker_terminal(fail: bool, rollback: bool) {
     assert_eq!(wrong.1["reason"], "cancellation_delivery_shape_mismatch");
     let delivery = deliver(&app, &root, &pending, 1, "child").await;
     assert_eq!(delivery.0, StatusCode::OK, "{}", delivery.1);
-    assert_eq!(deliver(&app, &root, &pending, 1, "child").await, delivery);
+    assert_eq!(untimed(deliver(&app, &root, &pending, 1, "child").await), untimed(delivery));
     let commands = if fail {
         json!([{"type":"fail_workflow","message":"cleanup failure"}])
     } else {

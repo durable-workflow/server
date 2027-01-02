@@ -30,6 +30,11 @@ const AUDIT_SCHEMA_ALLOWANCES: bool = true;
 
 #[path = "execution/one_cancel.rs"]
 mod one_cancel;
+#[path = "execution/event_times.rs"]
+mod event_times;
+#[cfg(debug_assertions)]
+#[path = "execution/two_clocks.rs"]
+mod two_clocks;
 #[path = "execution/late_cancellations.rs"]
 mod late_cancellations;
 #[path = "execution/long_histories.rs"]
@@ -1785,6 +1790,14 @@ fn envelope(value: Payload) -> Value {
 
 async fn request(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     request_protocol(app, method, path, body, "1.20").await
+}
+
+/// A worker's answer without the time it was made at, which a repeat of the
+/// same answer doesn't share.
+fn untimed(mut answer: (StatusCode, Value)) -> (StatusCode, Value) {
+    let time = answer.1.as_object_mut().unwrap().remove("server_time").unwrap_or(Value::Null);
+    assert!(time.as_str().is_some_and(|time| chrono::DateTime::parse_from_rfc3339(time).is_ok()), "no time: {answer:?}");
+    answer
 }
 
 fn assert_poll_replay(first: &Value, repeated: &Value, message: &str) {
@@ -4667,7 +4680,7 @@ async fn cooperative_delivery_cleanup_and_original_deadline_survive_fresh_runtim
             .clone();
         assert!(delivery_id.as_str().is_some_and(|id| !id.is_empty()));
         let repeated = request_protocol(&app_b, "POST", &endpoint, delivery.clone(), "1.20").await;
-        assert_eq!(repeated, delivered);
+        assert_eq!(untimed(repeated), untimed(delivered));
         assert_eq!(
             run_history(&app_b, &workflow, &run).await,
             canonical_history
@@ -5429,7 +5442,7 @@ async fn reported_activity_failure_commits_one_persistent_retry_and_fences_old_o
     conflicting["failure"]["message"] = json!("different");
     let refused = request(&app_b, "POST", &fail_path, conflicting).await;
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
-    let mut receipt = refused.1.clone();
+    let mut receipt = untimed(refused).1;
     assert!(receipt.as_object_mut().unwrap().remove("server_capabilities").is_some(), "worker protocol fields");
     assert_eq!(
         receipt,
@@ -5480,7 +5493,7 @@ async fn reported_activity_failure_commits_one_persistent_retry_and_fences_old_o
     // stale receipt PHP returns to that attempt's owner.
     let refused = request(&app_b, "POST", &old_complete_path, old_complete.clone()).await;
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
-    let mut receipt = refused.1.clone();
+    let mut receipt = untimed(refused).1;
     assert!(receipt.as_object_mut().unwrap().remove("server_capabilities").is_some(), "worker protocol fields");
     assert_eq!(
         receipt,

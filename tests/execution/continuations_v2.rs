@@ -169,7 +169,7 @@ async fn an_accepted_continuation_returns_its_tail_and_the_next_one_continues_fr
     assert_eq!(status, StatusCode::OK, "{done}");
     let keys: std::collections::BTreeSet<&str> = done.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["activity_attempt_id", "activity_poll", "continuation", "continuation_tail", "next_task_id", "outcome",
-        "protocol_version", "reason", "recorded", "server_capabilities", "task_id"].into_iter().collect());
+        "protocol_version", "reason", "recorded", "server_capabilities", "server_time", "task_id"].into_iter().collect());
     assert_eq!(done["recorded"], true, "{done}");
     // The v1 descriptor is unchanged for released SDKs; v2 is its own member.
     let commands = json!(["schedule_activity", "start_timer", "complete_workflow", "record_version_marker"]);

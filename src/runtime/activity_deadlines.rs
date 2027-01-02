@@ -544,7 +544,7 @@ where
         let mut lease = json!({"failure_reason": if revoked { "worker_deregistered" } else { "lease_expired" },
             "lease_expires_at": micros(expires), "lease_owner": owner});
         if revoked {
-            lease["lease_revoked_at"] = json!(micros(at));
+            lease["lease_revoked_at"] = json!(micros(Self::event_time(tx, &DB::string(&run, "id")?, at).await?));
         }
         // An expired deadline settles as that timeout, without lease metadata.
         let retried = match deadline {
@@ -671,10 +671,11 @@ where
             .map(|task| DB::string(task, "id"))
             .transpose()?;
         let at = now();
+        let ended = Self::event_time(tx, &run_id, at).await?;
         if let Some(attempt_id) = current.as_deref() {
             let status = if lease.is_some() { "expired" } else { "failed" };
             Self::query("UPDATE activity_attempts SET status=$1,lease_expires_at=NULL,closed_at=COALESCE(closed_at,$2) WHERE id=$3 AND status='running'")
-                .bind(status).bind(DB::bind_time(at)).bind(attempt_id).execute(&mut **tx).await?;
+                .bind(status).bind(DB::bind_time(ended)).bind(attempt_id).execute(&mut **tx).await?;
         }
         if let Some(task_id) = task_id.as_deref() {
             // A lost lease keeps its reason on the closed task, as PHP does.
@@ -763,13 +764,13 @@ where
             Self::query(
                 "UPDATE activity_executions SET status='failed',closed_at=$1 WHERE id=$2",
             )
-            .bind(DB::bind_time(at))
+            .bind(DB::bind_time(ended))
             .bind(activity_id)
             .execute(&mut **tx)
             .await?;
             Self::query("INSERT INTO workflow_failures(id,workflow_run_id,source_kind,source_id,propagation_kind,failure_category,exception_class,message,non_retryable,handled,file,line,created_at,updated_at) VALUES ($1,$2,'activity_execution',$3,$4,$5,'',$6,CASE WHEN $7='true' THEN TRUE ELSE FALSE END,FALSE,'',0,$8,$9)")
                 .bind(&failure_id).bind(&run_id).bind(activity_id).bind(propagation).bind(category).bind(super::report_columns::text(&message).as_ref())
-                .bind(if non_retryable { "true" } else { "false" }).bind(DB::bind_time(at)).bind(DB::bind_time(at)).execute(&mut **tx).await?;
+                .bind(if non_retryable { "true" } else { "false" }).bind(DB::bind_time(ended)).bind(DB::bind_time(ended)).execute(&mut **tx).await?;
             let updated = Self::query("SELECT * FROM activity_executions WHERE id=$1")
                 .bind(activity_id)
                 .fetch_one(&mut **tx)

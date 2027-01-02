@@ -15,7 +15,7 @@ fn types(history: &Value) -> Vec<String> {
 
 /// A worker that delivers the typed timeout interruption, or one that only
 /// supports ordinary cooperative cancellation.
-async fn cleanup_worker(app: &Router, worker: &str, capable: bool) {
+pub(super) async fn cleanup_worker(app: &Router, worker: &str, capable: bool) {
     let mut capabilities = vec!["cooperative_cancellation"];
     let mut manifest = json!({
         "local_activities": {"supported": false, "minimum_protocol_version": "1.18"},
@@ -40,7 +40,7 @@ async fn start_with(app: &Router, workflow: &str, extra: Value) -> (StatusCode, 
     request(app, "POST", "/api/workflows", body).await
 }
 
-async fn start_opted_in(app: &Router, workflow: &str) -> Value {
+pub(super) async fn start_opted_in(app: &Router, workflow: &str) -> Value {
     let (status, started) = start_with(app, workflow, json!({"execution_timeout_seconds": EXECUTION,
         "timeout_cleanup_seconds": ALLOWANCE})).await;
     assert_eq!(status, StatusCode::CREATED, "{started}");
@@ -60,7 +60,7 @@ async fn cleanup_finish(app: &Router, task: &Value, commands: Value) -> (StatusC
 }
 
 /// Waits for the background idle wake, never for a worker.
-async fn wait_for(app: &Router, workflow: &str, run: &Value, kind: &str) -> Value {
+pub(super) async fn wait_for(app: &Router, workflow: &str, run: &Value, kind: &str) -> Value {
     for _ in 0..200 {
         let history = run_history(app, &json!(workflow), run).await;
         if !events_of(&history, kind).is_empty() {
@@ -84,7 +84,7 @@ async fn idle_in_cleanup(app: &Router, workflow: &str) -> (Value, Value) {
     (run, history)
 }
 
-async fn deliver(app: &Router, task: &Value) {
+pub(super) async fn deliver(app: &Router, task: &Value) {
     let request_id = task["cancellation_request"]["request_id"].clone();
     assert!(request_id.is_string(), "{task}");
     let (status, body) = request_protocol(app, "POST",

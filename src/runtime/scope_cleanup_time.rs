@@ -28,7 +28,15 @@ pub(super) fn accepted_by(body: &Value) -> bool {
 /// The date a request records at `at`: the run's own deadline, if that is
 /// earlier than the far date.
 pub(super) fn far(at: DateTime<Utc>, run: [Option<DateTime<Utc>>; 2]) -> DateTime<Utc> {
-    run.into_iter().flatten().fold(at + Duration::days(FAR_DAYS), DateTime::min)
+    after(at, run.into_iter().flatten().fold(at + Duration::days(FAR_DAYS), DateTime::min))
+}
+
+/// A cleanup's `deadline` in a request of `at`. If a Server with a faster
+/// clock wrote the run's last event, `at` can be later than the run's time
+/// limit, and the SDKs refuse a deadline that isn't after its request. The run
+/// still ends at its limit.
+pub(super) fn after(at: DateTime<Utc>, deadline: DateTime<Utc>) -> DateTime<Utc> {
+    if deadline > at { deadline } else { at + Duration::seconds(1) }
 }
 
 /// The cleanup time of a recorded request. A request from an older Server, or

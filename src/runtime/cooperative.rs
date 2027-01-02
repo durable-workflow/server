@@ -900,7 +900,7 @@ where
                 "sequence":null,"call_kind":null,"sequence_span":null,"operation_sequence":null,
                 "operation_sequence_span":null,"reason":reason,"claim_released":true}));
         }
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         Self::lease_cleanup(tx, task_id, lease).await?;
         let mut payload = json!({"workflow_command_id":request_id,"workflow_run_id":run_id,"sequence":sequence,"call_kind":call_kind,
             "cancellation":requested["cancellation"],"task":{"id":task_id,"type":"workflow","status":DB::string(task,"status")?,
@@ -1165,8 +1165,9 @@ where
         };
         let activity_id = DB::string(&activity, "id")?;
         let attempt_id = DB::optional_string(&activity, "current_attempt_id")?;
+        let ended = Self::event_time(tx, run_id, at).await?;
         Self::query("UPDATE activity_executions SET status='cancelled',closed_at=COALESCE(closed_at,$1) WHERE id=$2")
-            .bind(DB::bind_time(at)).bind(&activity_id).execute(&mut **tx).await?;
+            .bind(DB::bind_time(ended)).bind(&activity_id).execute(&mut **tx).await?;
         let mut attempt_snapshot = Value::Null;
         let mut task_id = None;
         let local = DB::optional_document_row(&activity, "activity_options")?
@@ -1176,7 +1177,7 @@ where
             let waits = DB::optional_document_row(&activity, "activity_options")?
                 .is_some_and(|options| options["cancellation_policy"] == "wait_cancellation_completed");
             Self::query("UPDATE activity_attempts SET status='cancelled',lease_expires_at=CASE WHEN $1=1 THEN COALESCE(lease_expires_at,$2) ELSE NULL END,closed_at=COALESCE(closed_at,$3) WHERE id=$4 AND activity_execution_id=$5 AND workflow_run_id=$6 AND status='running'")
-                .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(at)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
+                .bind(i64::from(waits)).bind(DB::bind_time(at)).bind(DB::bind_time(ended)).bind(attempt_id).bind(&activity_id).bind(run_id).execute(&mut **tx).await?;
             let attempt = Self::query("SELECT * FROM activity_attempts WHERE id=$1 AND activity_execution_id=$2 AND workflow_run_id=$3")
                 .bind(attempt_id).bind(&activity_id).bind(run_id).fetch_one(&mut **tx).await?;
             let mut live = DB::string(&attempt, "workflow_task_id")?;
@@ -1518,8 +1519,8 @@ where
         }
         // An error before the workflow got the cancellation isn't its cleanup's.
         let failure = failure.filter(|_| delivery_id.is_some());
-        let at = now();
-        let expired = at >= deadline;
+        let expired = now() >= deadline;
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let outcome = if expired {
             "deadline_expired"
         } else if delivery_id.is_some() {
@@ -1908,9 +1909,10 @@ where
             ));
         }
         let request_id = id();
-        let at = now();
+        let at = Self::event_time(tx, run_id, now()).await?;
         // An opted-in run's hard deadline caps every cleanup budget.
         let deadline = Self::timeout_cleanup_capped_deadline(tx, &run, at + chrono::Duration::seconds(budget)).await?;
+        let deadline = super::scope_cleanup_time::after(at, deadline);
         // The authenticated request's context; a direct call records the
         // legacy administrator.
         let command_context = context.unwrap_or_else(|| json!({"caller":{"type":"server","label":"Standalone Server"},
@@ -2044,18 +2046,19 @@ store_methods! {
                     ends = (at, evidence);
                 }
             }
-            let at = now();
-            if at < ends.0 {
+            let received = now();
+            if received < ends.0 {
                 next = Some(next.map_or(ends.0, |next| next.min(ends.0)));
                 continue;
             }
+            let at = Self::event_time(tx, run_id, received).await?;
             let task_id = DB::string(&wait, "workflow_task_id")?;
             let mut payload = json!({"sequence":DB::number(&wait,"sequence")?,"activity_execution_id":execution,
                 "activity_attempt_id":attempt,"lease_owner":DB::optional_string(&wait,"lease_owner")?,
                 "cancellation_history_event_id":cancelled.id,"request_id":request_id,"root_request_id":root_request_id,
                 "cleanup_deadline_at":requested_end,"callback_state":"stopped","evidence_source":ends.1,
                 "wait_ended_at":timestamp(ends.0),"acknowledged_at":timestamp(at),
-                "cleanup_ends_at":timestamp(cleanup_ends),"received_after_deadline":at >= cleanup_ends});
+                "cleanup_ends_at":timestamp(cleanup_ends),"received_after_deadline":received >= cleanup_ends});
             payload["task"] = cancelled.payload["task"].clone();
             if cancelled.payload["local_activity"] == true {
                 // As in the worker's own receipt: the claim that ran it.

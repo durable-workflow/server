@@ -275,7 +275,7 @@ where
         let command_sequence = DB::number(&run, "last_command_sequence")?
             .checked_add(1)
             .ok_or_else(|| refuse(StatusCode::CONFLICT, "command_sequence_exhausted"))?;
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let status = if closed { "rejected" } else { "accepted" };
         let rejection = if closed { Some("run_not_active") } else { None };
         let outcome = if closed { None } else { Some(command.closed()) };
@@ -412,7 +412,8 @@ where
             .transpose()?
             .unwrap_or(Value::Null);
         let mut payload = json!({"timer_id":timer_id,"sequence":DB::number(timer,"sequence")?,
-            "delay_seconds":DB::number(timer,"delay_seconds")?,"fire_at":DB::instant(timer,"fire_at")?,"cancelled_at":at});
+            "delay_seconds":DB::number(timer,"delay_seconds")?,"fire_at":DB::instant(timer,"fire_at")?,
+            "cancelled_at":Self::event_time(tx, run_id, at).await?});
         for key in ["sequence", "delay_seconds"] {
             if let Some(value) = scheduled[key].as_i64() {
                 payload[key] = json!(value);
@@ -453,6 +454,7 @@ where
         at: chrono::DateTime<chrono::Utc>,
         cancellation_reason: Option<&str>,
     ) -> Result<()> {
+        let at = Self::event_time(tx, run_id, at).await?;
         for activity in activities {
             let activity_id = DB::string(&activity, "id")?;
             let attempt_id = DB::optional_string(&activity, "current_attempt_id")?;
@@ -566,7 +568,7 @@ where
     ) -> Result<Value> {
         let run_id = DB::string(run, "id")?;
         let task_id = DB::string(task, "id")?;
-        let at = now();
+        let at = Self::event_time(tx, &run_id, now()).await?;
         let closing = match closing {
             Some(closing) => Some(closing),
             None => Self::hard_deadline_closing(tx, run, at).await?,
@@ -579,7 +581,7 @@ where
         // The cleanup's kind wins: cleanup may end before its hard deadline.
         let execution_timed_out = match timeout_cleanup.as_ref().and_then(|cleanup| cleanup["timeout_kind"].as_str()) {
             Some(kind) => kind == "execution",
-            None => execution_deadline.is_some_and(|deadline| deadline <= at),
+            None => execution_deadline.is_some_and(|deadline| deadline <= now()),
         };
         let (timeout_kind, mut message) = if execution_timed_out {
             ("execution_timeout", format!("Workflow execution deadline expired at {}.", iso(execution_deadline).unwrap_or_default()))
