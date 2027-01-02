@@ -14,7 +14,8 @@ async fn no_event_is_older_than_the_task_that_writes_it() {
     let ahead = now() + TimeDelta::seconds(2);
     fast.test_claim_at = Some(ahead);
     let task = fast.poll(json!({"worker_id": "w", "task_queue": "test", "timeout_seconds": 0}), "workflow", "1.20").await.unwrap()["task"].clone();
-    assert_eq!(task["started_at"], timestamp(ahead));
+    // Right behind the handout itself.
+    assert_eq!(task["started_at"], timestamp(ahead + TimeDelta::milliseconds(1)));
     let mut all = commands("condition that is true", 1);
     all.extend(commands("timer", 1));
     complete(&runtime, &task, all).await;
