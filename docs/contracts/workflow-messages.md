@@ -62,8 +62,15 @@ waiting. It doesn't matter how that task ended: with a completion, with the
 acknowledgement that the workflow waits, because the delivery of a cancellation
 has to wait, or because a local activity gets a retry. Before there is such a
 task, it's 0. A task that failed or whose claim expired doesn't change it, and
-neither does a record in the middle of a task, or a completion whose end the
-Server held back because a signal had arrived.
+neither does a record in the middle of a task. The same goes for two completions
+after which the workflow hasn't gone on yet: the Server held its end back because
+a signal had arrived, or an update's handler cancels a scope.
+
+The Server can tell the second one by the `update_id` of its
+`request_scope_cancellation`, because a handler can't wait: the workflow stopped at
+the handler, and whatever it did before in the same task has a record of its own,
+which a message is never shown before. An SDK whose handlers can wait would need
+another rule here.
 
 The workflow sees a message as soon as both are true:
 

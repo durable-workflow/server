@@ -5675,10 +5675,14 @@ where
         }
         // PHP's executor leaves every run a completed task did not close
         // waiting, even when the task recorded only markers or side effects.
-        // An end that is held back counts as not reached: what the workflow
-        // knew at its last wait stays.
+        // What the workflow knew at its last wait stays if it doesn't go on in
+        // this task: its end is held back, or an update's handler cancels a
+        // scope, which the next task brings. Handlers can't wait, so the
+        // workflow stopped at this one, and what it did before in the same
+        // task has a record of its own.
         if Self::open_run_status(&run_status) {
-            let held = commands.iter().any(is_terminal);
+            let held = commands.iter().any(|command| is_terminal(command)
+                || command["type"] == "request_scope_cancellation" && command["update_id"].is_string());
             let known = if held { DB::number(&run, super::claims::SEEN_THROUGH)? } else { given };
             Self::leave_run_waiting(&mut tx, &run_id, known).await?;
             run_status = "waiting".into();
