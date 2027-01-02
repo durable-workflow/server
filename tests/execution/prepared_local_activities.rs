@@ -323,6 +323,28 @@ async fn an_expired_prepared_attempt_retries_and_times_out_on_workflow_tasks() {
     assert_eq!((timed_out["payload"]["execution_mode"].clone(), timed_out["payload"]["local_activity"].clone()), (json!("local"), json!(true)), "{timed_out}");
 }
 
+/// A worker stops an attempt when a Server tells it that a limit is over. The
+/// Server that gets the report takes it, also if its own clock is behind.
+#[tokio::test]
+async fn a_timeout_that_a_faster_server_saw_is_taken() {
+    let database = TestDatabase::new().await;
+    let app = router(database.open().await.unwrap());
+    register(&app, "slow-worker", json!(["cooperative_cancellation", PREPARED])).await;
+    let run = start(&app, "prepared-early-timeout").await;
+    let task = claim(&app, "slow-worker").await;
+    let (status, first) = prepare(&app, &task, 1, "first",
+        descriptor(json!({"start_to_close_timeout":30,"schedule_to_close_timeout":60}))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let report = json!({"report":{"outcome":"timed_out"}});
+    let (status, taken) = operate(&app, &task, &first["activity_attempt_id"], "outcome", report.clone()).await;
+    assert_eq!((status, &taken["recorded"], &taken["event_type"]), (StatusCode::OK, &json!(true), &json!("ActivityTimedOut")), "{taken}");
+    let (status, again) = operate(&app, &task, &first["activity_attempt_id"], "outcome", report).await;
+    assert_eq!((status, &again["event_id"]), (StatusCode::OK, &taken["event_id"]), "{again}");
+    let history = run_history(&app, &run["workflow_id"], &run["run_id"]).await;
+    let ended: Vec<_> = history.as_array().unwrap().iter().filter(|event| event["event_type"] == "ActivityTimedOut").collect();
+    assert_eq!((ended.len(), &ended[0]["payload"]["timeout_kind"]), (1, &json!("start_to_close")), "{history}");
+}
+
 async fn recover(app: &Router, task: &Value, sequence: i64, descriptor: Value) -> (StatusCode, Value) {
     request_protocol(app, "POST", &format!("/api/worker/workflow-tasks/{}/local-activities/recover", task["task_id"].as_str().unwrap()),
         json!({"lease_owner":task["lease_owner"],"workflow_task_attempt":task["workflow_task_attempt"],"sequence":sequence,"descriptor":descriptor}),

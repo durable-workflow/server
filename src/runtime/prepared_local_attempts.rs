@@ -341,16 +341,30 @@ fn recovery_receipt(event_id: &str, event_type: &str, task_id: &Value, recorded_
     })
 }
 
+const LOCAL_LIMITS: [(&str, &str); 3] = [("schedule_to_close", "schedule_to_close_deadline_at"), ("heartbeat", "heartbeat_deadline_at"),
+    ("start_to_close", "close_deadline_at")];
+
 /// `LocalActivityExecutor::timeoutKind`: the first due deadline, in Core's order.
 fn local_timeout_kind<DB: super::backend::Backend>(execution: &DB::Row, at: DateTime<Utc>) -> Result<Option<&'static str>> {
-    for (kind, field) in [("schedule_to_close", "schedule_to_close_deadline_at"), ("heartbeat", "heartbeat_deadline_at"),
-        ("start_to_close", "close_deadline_at")]
-    {
+    for (kind, field) in LOCAL_LIMITS {
         if DB::optional_instant(execution, field)?.is_some_and(|deadline| at >= deadline) {
             return Ok(Some(kind));
         }
     }
     Ok(None)
+}
+
+/// The limit that ends the attempt first.
+fn next_local_limit<DB: super::backend::Backend>(execution: &DB::Row) -> Result<Option<&'static str>> {
+    let mut next: Option<(DateTime<Utc>, &'static str)> = None;
+    for (kind, field) in LOCAL_LIMITS {
+        if let Some(deadline) = DB::optional_instant(execution, field)?
+            && next.is_none_or(|(earliest, _)| deadline < earliest)
+        {
+            next = Some((deadline, kind));
+        }
+    }
+    Ok(next.map(|(_, kind)| kind))
 }
 
 /// `LocalActivityExecutor::timeoutMessage`.
@@ -2162,8 +2176,13 @@ store_methods! {
         let local_outcome = json!({"version": 1, "report_fingerprint": fingerprint, "workflow_task_attempt": task_attempt,
             "submitted_outcome": report["outcome"]});
         // A due deadline outranks the report: the backend records its own
-        // timeout outcome.
-        if let Some(kind) = local_timeout_kind::<DB>(&execution_row, at)? {
+        // timeout outcome. A worker that reports a timeout has stopped the
+        // attempt, perhaps because a Server with a faster clock told it to.
+        let timed_out = match local_timeout_kind::<DB>(&execution_row, at)? {
+            None if report["outcome"] == "timed_out" => next_local_limit::<DB>(&execution_row)?,
+            due => due,
+        };
+        if let Some(kind) = timed_out {
             Self::settle_local(tx, &run, &task_id, &execution_row, attempt_id, Some(kind), Some(("local_outcome", local_outcome)), at).await?;
             return self.recorded_outcome(tx, &run_id, attempt_id).await;
         }

@@ -4125,7 +4125,9 @@ components:
                   additionalProperties: false
                   required: [outcome]
                   properties:
-                    outcome: { const: timed_out }
+                    outcome:
+                      const: timed_out
+                      description: The worker stopped the attempt at one of its limits. The Server takes it also while the limit isn't over by its own clock, because another Server may have told the worker to stop.
     PreparedLocalStopRequest:
       allOf:
         - $ref: "#/components/schemas/PreparedLocalClaimRequest"
