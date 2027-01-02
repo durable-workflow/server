@@ -40,8 +40,8 @@ import urllib.error
 import urllib.request
 
 REGISTRY = "ghcr.io/durable-workflow/server"
-PREVIOUS = "3.84.0"
-PREVIOUS_IMAGE = f"{REGISTRY}@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573"
+PREVIOUS = "3.85.0"
+PREVIOUS_IMAGE = f"{REGISTRY}@sha256:1df02e93f5171a67b9c6a707f1ab5f455d5b7b5e55c32e024d614cd8dbb1dd6e"
 DATABASES = {
     "mysql": "mirror.gcr.io/library/mysql:8.0",
     "mariadb": "mirror.gcr.io/library/mariadb:10.11",
